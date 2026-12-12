@@ -1,0 +1,18 @@
+[package]
+name = "teatro-system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive"], optional = true }
+teatro-core = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "example-cloud-to-things"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+teatro = { workspace = true, features = ["serde"] }
+embedded-hal-async = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true
