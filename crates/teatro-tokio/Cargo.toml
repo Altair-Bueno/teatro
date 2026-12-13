@@ -1,0 +1,25 @@
+[package]
+name = "teatro-tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Tokio binding and timer grains for teatro silos."
+
+[dependencies]
+teatro = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-std = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+teatro-silo = { workspace = true, features = ["conformance"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "test-util"] }
+example-cloud-to-things = { path = "../example-cloud-to-things" }
+embedded-hal-async = { workspace = true }
+futures-executor = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+//! The conformance suite on the local binding, on a current-thread runtime.
+
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+
+use core::future::Future;
+
+use teatro_tokio::TokioLocal;
+use tokio::runtime::Builder;
+
+struct Harness;
+
+impl teatro_silo::conformance::Harness for Harness {
+    type Binding = TokioLocal;
+
+    fn run<F, T>(test: F)
+    where
+        F: FnOnce(TokioLocal) -> T,
+        T: Future<Output = ()> + 'static,
+    {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let binding = TokioLocal::new(runtime.handle().clone());
+        let driver = binding.clone();
+        runtime.block_on(driver.run_until(test(binding)));
+    }
+}
+
+teatro_silo::conformance_tests!(Harness);

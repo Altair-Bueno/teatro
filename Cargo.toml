@@ -27,6 +27,8 @@ parking_lot = { version = "0.13.0", default-features = false }
 turso = { version = "0.8.4", default-features = false }
 async-lock = { version = "3.5.0", default-features = false }
 pollster = { version = "1.0.3", default-features = false }
+teatro-std = { path = "crates/teatro-std" }
+tokio = { version = "1.54.2", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
