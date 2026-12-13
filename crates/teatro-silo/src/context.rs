@@ -7,8 +7,8 @@ use core::pin::{Pin, pin};
 use core::time::Duration;
 
 use futures_util::future::{Either, select};
-use teatro::runtime::Respond;
-use teatro::system::{Frame, IngressApi, LinkApi, Receive, Spawn as Run, SpawnApi};
+use teatro::runtime::{Encode, Fingerprint, Respond};
+use teatro::system::{Continuation, Frame, IngressApi, LinkApi, Receive, Spawn as Run, SpawnApi};
 use teatro::{
     Accepts, Activation, CallInto, Caller, Capability, Clock, ForKey, GrainId, GrainInterface,
     LocalCallInto, LocalCaller, LocalForKey, LocalMessenger, LocalOnSilo, Message, Messenger,
@@ -17,12 +17,14 @@ use teatro::{
 
 use crate::activator::ActivatorApi;
 use crate::binding::{Binding, Channels as _, LocalTask, Route, SendChannels, SendTask, Silo};
-use crate::cluster::{Awaits, BufferOf, CallsApi, Encoded, PeerOf, Replies, Sends};
+use crate::cluster::{
+    Awaits, BufferOf, CallsApi, CodecOf, Encoded, PeerOf, Replies, Sends, encode,
+};
 use crate::config::SiloSettings as _;
 use crate::delivery::{local, shared};
 use crate::host::{
-    ChannelsOf, Continue, Envelope, Mailbox, Reply, ReplyReceiver, ReplySender, Resolution,
-    Resolver, Sink,
+    ChannelsOf, Continue, Envelope, Mailbox, Proceed, Reply, ReplyReceiver, ReplySender,
+    Resolution, Resolver, Sink,
 };
 
 /// Collects the reply of a turn of a grain of interface `I` on silo `S`,
@@ -188,7 +190,55 @@ pub(crate) fn deadline_of<S: Silo, M: Message>(
 /// The continuation of a [`CallInto`]: the outcome of the call becomes a
 /// message `R` to `reply_to`, sent by a task that `task` builds and the
 /// silo's spawner grain runs, so that waiting for room in `reply_to`'s
-/// mailbox holds up neither the callee nor the caller.
+/// mailbox holds up neither the callee nor the caller. A call crossing to
+/// another silo carries it encoded, and the callee's silo sends the outcome
+/// to `reply_to` itself.
+struct IntoReply<S: Silo, M: Message, K: GrainInterface, R: Outcome<M>, F> {
+    reply_to: K::Key,
+    context: R::Context,
+    task: fn(&'static S, K::Key, R) -> F,
+    message: PhantomData<fn() -> M>,
+}
+
+impl<S, M, K, R, F> Proceed<S> for IntoReply<S, M, K, R, F>
+where
+    S: Route<K> + Route<SpawnApi<F>>,
+    K: Accepts<R> + GrainInterface<Key: Hash + Send>,
+    M: Message,
+    R: Outcome<M, Context: Send>,
+    F: Future<Output = ()> + 'static,
+    CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
+{
+    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>) {
+        let Self {
+            reply_to,
+            context,
+            task,
+            ..
+        } = *self;
+        let outcome = outcome.and_then(downcast::<M::Reply>);
+        let task = task(silo, reply_to, R::from((context, outcome)));
+        let _spawner_full =
+            Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| Envelope {
+                key,
+                request: Run(task),
+                sink: Sink::ignore(),
+                deadline: None,
+            });
+    }
+
+    fn continuation(&self, silo: &'static S) -> Option<Continuation<BufferOf<S>>> {
+        let network = silo.network()?;
+        Some(Continuation {
+            interface: Fingerprint::interface::<K>(),
+            version: K::VERSION,
+            key: encode(&network.codec, &self.reply_to, network.frame_limit)?,
+            message: Fingerprint::message::<R>(),
+            context: encode(&network.codec, &self.context, network.frame_limit)?,
+        })
+    }
+}
+
 fn reply_into<S, M, K, R, F>(
     reply_to: K::Key,
     context: R::Context,
@@ -200,17 +250,13 @@ where
     M: Message,
     R: Outcome<M, Context: Send>,
     F: Future<Output = ()> + 'static,
+    CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    Box::new(move |silo: &'static S, outcome: Result<Reply, NoReply>| {
-        let outcome = outcome.and_then(downcast::<M::Reply>);
-        let task = task(silo, reply_to, R::from((context, outcome)));
-        let _spawner_full =
-            Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| Envelope {
-                key,
-                request: Run(task),
-                sink: Sink::ignore(),
-                deadline: None,
-            });
+    Box::new(IntoReply::<S, M, K, R, F> {
+        reply_to,
+        context,
+        task,
+        message: PhantomData,
     })
 }
 
@@ -446,6 +492,7 @@ macro_rules! messaging {
             K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message,
             R: Outcome<M, Context: Send>,
+            CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
         {
             fn call_into(
                 &mut self,
@@ -471,6 +518,7 @@ macro_rules! messaging {
             K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message + Send,
             R: Outcome<M, Context: Send> + Send,
+            CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
             Envelope<K, S>: Send,
             Envelope<ActivatorApi<K, S>, S>: Send,
             Mailbox<K, S>: Send,

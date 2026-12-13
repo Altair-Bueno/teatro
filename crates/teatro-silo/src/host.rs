@@ -10,11 +10,12 @@ use core::time::Duration;
 use futures_util::future::join_all;
 use hashbrown::HashMap;
 use teatro::runtime::Fingerprint;
+use teatro::system::Continuation;
 use teatro::{GrainInterface, NoReply};
 
 use crate::activator::ActivatorApi;
 use crate::binding::{Binding, Channels, Silo};
-use crate::cluster::PeerOf;
+use crate::cluster::{BufferOf, OnUndelivered, PeerOf};
 use crate::config::Deferral;
 use crate::spawner::Refused;
 
@@ -41,7 +42,28 @@ pub type Mailbox<I, S> = <ChannelsOf<S> as Channels>::Sender<Envelope<I, S>>;
 /// Receiving end of a grain's mailbox.
 pub type Inbox<I, S> = <ChannelsOf<S> as Channels>::Receiver<Envelope<I, S>>;
 
-pub(crate) type Continue<S> = Box<dyn FnOnce(&'static S, Result<Reply, NoReply>) + Send>;
+/// What becomes of the outcome of a request whose caller does not await
+/// it: a message to another grain, or a frame back to another silo.
+pub(crate) trait Proceed<S: Silo>: Send {
+    /// Hand on `outcome`.
+    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>);
+
+    /// Where the outcome goes, encoded for a frame, when the request
+    /// crosses to another silo; `None` when it cannot.
+    fn continuation(&self, silo: &'static S) -> Option<Continuation<BufferOf<S>>>;
+}
+
+impl<S: Silo, F: FnOnce(&'static S, Result<Reply, NoReply>) + Send> Proceed<S> for F {
+    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>) {
+        self(silo, outcome);
+    }
+
+    fn continuation(&self, _: &'static S) -> Option<Continuation<BufferOf<S>>> {
+        None
+    }
+}
+
+pub(crate) type Continue<S> = Box<dyn Proceed<S>>;
 
 enum Outcome<S: Silo> {
     Ignore,
@@ -56,7 +78,7 @@ impl<S: Silo> Outcome<S> {
             Self::Await(sender) => {
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
             }
-            Self::Continue(silo, next) => next(silo, outcome),
+            Self::Continue(silo, next) => next.proceed(silo, outcome),
         }
     }
 }
@@ -121,6 +143,14 @@ impl<S: Silo> Sink<S> {
     /// Whether the outcome becomes a message to another grain.
     pub(crate) const fn continues(&self) -> bool {
         matches!(self.outcome, Some(Outcome::Continue(..)))
+    }
+
+    /// Where the outcome goes, encoded for a frame to another silo.
+    pub(crate) fn continuation(&self) -> Option<Continuation<BufferOf<S>>> {
+        match &self.outcome {
+            Some(Outcome::Continue(silo, next)) => next.continuation(silo),
+            Some(Outcome::Ignore | Outcome::Await(_)) | None => None,
+        }
     }
 
     /// Drop the sink without answering: someone else answers its caller.
@@ -258,6 +288,7 @@ pub(crate) type Fence<S> = fn(&'static S);
 pub(crate) struct Hooks<S: Silo> {
     pub(crate) relocations: Vec<(Fingerprint, Relocate<S>)>,
     pub(crate) fences: Vec<Fence<S>>,
+    pub(crate) undelivered: Vec<OnUndelivered<S>>,
 }
 
 /// Starts the silo's network once every host registered its hooks.
@@ -276,6 +307,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("drains", &self.drains.len())
             .field("relocations", &self.hooks.relocations.len())
             .field("fences", &self.hooks.fences.len())
+            .field("undelivered", &self.hooks.undelivered.len())
             .field("networked", &self.join.is_some())
             .finish()
     }
@@ -297,6 +329,7 @@ impl<S: Silo> Boot<S> {
             hooks: Hooks {
                 relocations: Vec::new(),
                 fences: Vec::new(),
+                undelivered: Vec::new(),
             },
             join: None,
         }
@@ -310,6 +343,14 @@ impl<S: Silo> Boot<S> {
     /// Retire activations with `fence` when the silo loses its lease.
     pub(crate) fn on_fence(&mut self, fence: Fence<S>) {
         self.hooks.fences.push(fence);
+    }
+
+    /// Call `hook` with every frame the silo's network drops: a request
+    /// forwarded too often, one no grain here serves or could take, one it
+    /// could not decode, or one no link would carry on. Silos without a
+    /// network drop no frames.
+    pub fn on_undelivered(&mut self, hook: OnUndelivered<S>) {
+        self.hooks.undelivered.push(hook);
     }
 
     /// Start the silo's network with `join`, after every grain started.

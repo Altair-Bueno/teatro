@@ -315,9 +315,11 @@ macro_rules! delivery {
                 M: Message,
                 $($remote)*
             {
-                if sink.continues() {
-                    return Offered::Failed(msg, sink);
-                }
+                let continuation = match (sink.continues(), sink.continuation()) {
+                    (false, _) => None,
+                    (true, Some(continuation)) => Some(continuation),
+                    (true, None) => return Offered::Failed(msg, sink),
+                };
                 let encoded = silo.network().and_then(|network| {
                     let encoded = <J::Placement as Sends<S, J, M>>::request(
                         &network.codec,
@@ -356,7 +358,7 @@ macro_rules! delivery {
                     },
                     key: encoded_key,
                     payload,
-                    continuation: None,
+                    continuation,
                     peer: None,
                 };
                 if transmit_frame(silo, peer, frame).await {

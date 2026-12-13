@@ -98,8 +98,8 @@ pub use binding::{
 };
 pub use cluster::{
     Answer, Awaits, BufferOf, Calls, CallsApi, CallsRequest, Cluster, CodecOf, Decoder, Directory,
-    Expect, Exposed, Forget, Ingress, Ingresses, Joining, Links, Network, PeerOf, Replies, Sends,
-    Standalone, Unencodable,
+    Expect, Exposed, Forget, Ingress, Ingresses, Joining, Links, Loss, Network, OnUndelivered,
+    PeerOf, Replies, Sends, Standalone, Undeliverable, Unencodable,
 };
 pub use config::{
     ClusterConfig, ClusterConfigWith, ClusterSettings, HostConfig, HostConfigWith, HostSettings,

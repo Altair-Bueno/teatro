@@ -45,8 +45,8 @@ use teatro::{
 
 use crate::{
     Awaits, Binding, Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host,
-    HostConfig, HostSettings, Joining, LocalTask, Network, Responder, Route, Running, Sends, Silo,
-    SiloConfig, SpawnLocal, local,
+    HostConfig, HostSettings, Joining, LocalTask, Loss, Network, Responder, Route, Running, Sends,
+    Silo, SiloConfig, SpawnLocal, Undeliverable, local,
 };
 
 /// Runs the suite on a binding.
@@ -1506,7 +1506,27 @@ impl DecodeRequest<KitCodec> for CounterApi {
             .or_else(|| decode_as::<Fail, _>(message, payload))
             .or_else(|| decode_as::<Activations, _>(message, payload))
             .or_else(|| decode_as::<Poke, _>(message, payload))
+            .or_else(|| decode_as::<Survey, _>(message, payload))
+            .or_else(|| decode_as::<LastReport, _>(message, payload))
             .unwrap_or(Err(DecodeError::UnknownMessage))
+    }
+
+    fn decode_outcome(
+        _: &KitCodec,
+        message: Fingerprint,
+        context: &[u8],
+        reply: Option<&[u8]>,
+    ) -> Result<CounterRequest, DecodeError<Unreadable>> {
+        if message != Fingerprint::message::<Reported>() {
+            return Err(DecodeError::UnknownMessage);
+        }
+        let unreadable = DecodeError::Codec(Unreadable);
+        let from = u32::read(context).ok_or(unreadable)?;
+        let count = match reply {
+            Some(reply) => Ok(u32::read(reply).ok_or(unreadable)?),
+            None => Err(NoReply),
+        };
+        Ok(Reported(from, count).into())
     }
 }
 
@@ -2022,6 +2042,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             links,
             directory,
         };
+        boot.on_undelivered(lost::<B>);
         let network = local::network(&mut boot, joining, exposed);
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -2060,6 +2081,24 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             "the binding refused a link reader"
         );
     }
+}
+
+/// The counter that counts the frames the suite's silos dropped for
+/// having been forwarded too often.
+pub const LOST: u32 = 99;
+
+/// Count, in counter [`LOST`], every frame dropped for having been
+/// forwarded too often.
+fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undeliverable<KitPeer>) {
+    if undeliverable.loss != Loss::Forwarded {
+        return;
+    }
+    let counted: LocalTask = Box::pin(async move {
+        let _uncounted = Client::new(silo)
+            .post_local(&GrainId::<CounterApi>::new(LOST), Add(1))
+            .await;
+    });
+    let _refused = silo.binding().spawn_local(counted);
 }
 
 /// The suite's two-silo cluster on `binding`, started: [`LEFT`] and
@@ -2272,6 +2311,73 @@ pub async fn stale_locations_are_forwarded<H: Harness>(binding: H::Binding) {
     assert_eq!(count(right, 11).await, Ok(6));
 }
 
+/// A silo that is not to forward requests any further drops one whose
+/// grain moved on, and tells its hooks.
+pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Binding) {
+    let idle = Duration::from_millis(20);
+    let config = ClusterConfig::builder().max_forwards(0).build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle), config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(right, 11, Add(4)).await, Ok(4));
+    assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(5));
+    binding.sleep(idle * 10).await;
+    let interface = Fingerprint::interface::<CounterApi>();
+    let claimed = directory(left, Claim::new(interface, counter_key(11))).await;
+    assert_eq!(claimed, Ok(Ok(())));
+    assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Err(NoReply));
+    assert!(eventually(&binding, || async { count(right, LOST).await == Ok(1) }).await);
+}
+
+/// Claim grain `key` of `interface` in the suite's directory as `holder`.
+async fn claim_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32) {
+    let claim = Claim::new(Fingerprint::interface::<CounterApi>(), counter_key(key));
+    let claimed = match client
+        .request_local(&GrainId::<KitClaimsApi>::new(holder), claim)
+        .await
+    {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    };
+    assert_eq!(claimed, Ok(Ok(())));
+}
+
+/// The outcome of a call made with `call_into` to a grain on another silo
+/// comes back as a message to the caller.
+pub async fn outcomes_cross_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(left, 21, Add(1)).await, Ok(1));
+    assert_eq!(ask::<_, CounterApi, _>(right, 22, Add(5)).await, Ok(5));
+    assert_eq!(ask::<_, CounterApi, _>(left, 21, Survey(22)).await, Ok(()));
+    assert!(
+        eventually(&binding, || async {
+            ask::<_, CounterApi, _>(left, 21, LastReport).await == Ok(Some(Ok(5)))
+        })
+        .await
+    );
+    assert_eq!(ask::<_, CounterApi, _>(right, 22, Activations).await, Ok(1));
+}
+
+/// A call made with `call_into` whose turn fails on another silo comes
+/// back to the caller as no outcome.
+pub async fn failed_turns_on_other_silos_answer_no_outcome<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(left, 23, Add(1)).await, Ok(1));
+    claim_as(right, RIGHT, UNREADABLE).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, 23, Survey(UNREADABLE)).await,
+        Ok(())
+    );
+    assert!(
+        eventually(&binding, || async {
+            ask::<_, CounterApi, _>(left, 23, LastReport).await == Ok(Some(Err(NoReply)))
+        })
+        .await
+    );
+}
+
 /// A drained silo withdraws its advertisements, so the directory places
 /// no more grains on it.
 pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H::Binding) {
@@ -2395,6 +2501,9 @@ macro_rules! conformance_tests {
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
             grains_no_silo_hosts_are_undelivered,
+            frames_forwarded_too_often_are_reported,
+            outcomes_cross_silos,
+            failed_turns_on_other_silos_answer_no_outcome,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {

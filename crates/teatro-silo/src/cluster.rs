@@ -13,7 +13,7 @@ use core::fmt;
 use core::hash::Hash;
 
 use teatro::runtime::{Codec, Decode, Encode};
-use teatro::system::{DirectoryApi, IngressApi, LinkApi};
+use teatro::system::{DirectoryApi, Header, IngressApi, LinkApi};
 use teatro::{Anywhere, GrainInterface, Message, NextTo, SiloOnly, Worker};
 
 pub use calls::{Answer, Calls, CallsApi, CallsRequest, Expect, Forget};
@@ -87,6 +87,39 @@ pub type BufferOf<S> = <<S as Silo>::Cluster as Cluster>::Buffer;
 
 /// Peer address of silo `S`.
 pub type PeerOf<S> = <<S as Silo>::Cluster as Cluster>::Peer;
+
+/// Why a silo's network dropped a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Loss {
+    /// No grain the silo serves to other silos is of the frame's
+    /// interface, and the directory knows no other silo for it.
+    Unserved,
+    /// The frame's key, message or continuation could not be decoded.
+    Undecodable,
+    /// The grain could not take it: its silo may not host it, no
+    /// activation could start, or its mailbox stayed full.
+    Refused,
+    /// It was forwarded as often as the silo allows, chasing a grain that
+    /// kept moving.
+    Forwarded,
+    /// No link would carry it on to the silo holding the grain.
+    Unreachable,
+}
+
+/// A frame a silo's network dropped, as reported to the hooks registered
+/// with [`Boot::on_undelivered`](crate::Boot::on_undelivered).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undeliverable<P> {
+    /// Routing information of the frame.
+    pub header: Header,
+    /// The silo that sent the frame first.
+    pub origin: P,
+    /// Why it was dropped.
+    pub loss: Loss,
+}
+
+/// Hears of every frame the network of silo `S` drops.
+pub type OnUndelivered<S> = fn(&'static S, &Undeliverable<PeerOf<S>>);
 
 /// The host of a silo's links to its peers.
 pub type Links<S> = Host<LinkApi<BufferOf<S>, PeerOf<S>>, S>;
