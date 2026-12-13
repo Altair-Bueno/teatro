@@ -13,6 +13,7 @@ use teatro::{GrainInterface, NoReply};
 
 use crate::activator::ActivatorApi;
 use crate::binding::{Binding, Channels, Silo};
+use crate::cluster::PeerOf;
 use crate::config::Deferral;
 use crate::spawner::Refused;
 
@@ -64,26 +65,70 @@ impl<S: Silo> Outcome<S> {
 /// A sink dropped without an outcome answers [`NoReply`], so a request lost
 /// anywhere in the silo, such as in a full or closed mailbox, still answers
 /// its caller.
-pub(crate) struct Sink<S: Silo>(Option<Outcome<S>>);
+pub(crate) struct Sink<S: Silo> {
+    outcome: Option<Outcome<S>>,
+    wire: bool,
+}
 
 impl<S: Silo> Sink<S> {
     /// A one-way message: nobody waits.
     pub(crate) const fn ignore() -> Self {
-        Self(Some(Outcome::Ignore))
+        Self {
+            outcome: Some(Outcome::Ignore),
+            wire: false,
+        }
     }
 
     /// A caller awaits the reply.
     pub(crate) const fn awaiting(sender: ReplySender<S>) -> Self {
-        Self(Some(Outcome::Await(sender)))
+        Self {
+            outcome: Some(Outcome::Await(sender)),
+            wire: false,
+        }
     }
 
     /// The outcome becomes a message to another grain.
     pub(crate) fn then(silo: &'static S, next: Continue<S>) -> Self {
-        Self(Some(Outcome::Continue(silo, next)))
+        Self {
+            outcome: Some(Outcome::Continue(silo, next)),
+            wire: false,
+        }
+    }
+
+    /// The reply crosses a link back to a caller on another silo: the turn
+    /// encodes it, and `next` sends it.
+    pub(crate) fn wire(silo: &'static S, next: Continue<S>) -> Self {
+        Self {
+            outcome: Some(Outcome::Continue(silo, next)),
+            wire: true,
+        }
+    }
+
+    /// Whether the turn encodes its reply for the wire.
+    pub(crate) const fn is_wire(&self) -> bool {
+        self.wire
+    }
+
+    /// The channel a caller awaits the reply on, if one does.
+    pub(crate) fn awaited(&self) -> Option<ReplySender<S>> {
+        match &self.outcome {
+            Some(Outcome::Await(sender)) => Some(sender.clone()),
+            Some(Outcome::Ignore | Outcome::Continue(..)) | None => None,
+        }
+    }
+
+    /// Whether the outcome becomes a message to another grain.
+    pub(crate) const fn continues(&self) -> bool {
+        matches!(self.outcome, Some(Outcome::Continue(..)))
+    }
+
+    /// Drop the sink without answering: someone else answers its caller.
+    pub(crate) fn release(mut self) {
+        self.outcome = None;
     }
 
     pub(crate) fn complete(mut self, outcome: Result<Reply, NoReply>) {
-        if let Some(sink) = self.0.take() {
+        if let Some(sink) = self.outcome.take() {
             sink.deliver(outcome);
         }
     }
@@ -95,7 +140,7 @@ impl<S: Silo> Sink<S> {
 
 impl<S: Silo> Drop for Sink<S> {
     fn drop(&mut self) {
-        if let Some(sink) = self.0.take() {
+        if let Some(sink) = self.outcome.take() {
             sink.deliver(Err(NoReply));
         }
     }
@@ -125,13 +170,31 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
     }
 }
 
-/// Sending end of the channel on which the activator answers a sender
-/// with the mailbox of an activation.
-pub type Resolver<I, S> = <ChannelsOf<S> as Channels>::Sender<Mailbox<I, S>>;
+/// Where an activator sends a sender: to the mailbox of an activation on
+/// this silo, or to the peer that holds the grain.
+pub enum Resolved<I: GrainInterface, S: Silo> {
+    /// The mailbox of an activation on this silo.
+    Local(Mailbox<I, S>),
+    /// The silo holding the grain.
+    Remote(PeerOf<S>),
+}
 
-/// Receiving end of the channel on which a sender awaits the mailbox of an
-/// activation.
-pub type Resolution<I, S> = <ChannelsOf<S> as Channels>::Receiver<Mailbox<I, S>>;
+impl<I: GrainInterface, S: Silo> fmt::Debug for Resolved<I, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(_) => f.write_str("Local"),
+            Self::Remote(peer) => f.debug_tuple("Remote").field(peer).finish(),
+        }
+    }
+}
+
+/// Sending end of the channel on which the activator answers a sender
+/// with where its message goes.
+pub type Resolver<I, S> = <ChannelsOf<S> as Channels>::Sender<Resolved<I, S>>;
+
+/// Receiving end of the channel on which a sender awaits where its message
+/// goes.
+pub type Resolution<I, S> = <ChannelsOf<S> as Channels>::Receiver<Resolved<I, S>>;
 
 /// Held by an activation until it ends.
 pub type Done<S> = <ChannelsOf<S> as Channels>::Sender<()>;
@@ -354,6 +417,19 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
         }
     }
 
+    /// A host reaching the same pinned grains, for another silo of the same
+    /// type in this process, such as a store or directory backend that two
+    /// silos share. `None` for hosts that start activations, which belong
+    /// to their own silo.
+    #[must_use]
+    pub fn share(&self) -> Option<Self> {
+        match &self.hosting {
+            Hosting::Nothing => Some(Self::nothing()),
+            Hosting::Pinned { keys, any } => Some(Self::pinned(keys.clone(), any.clone())),
+            Hosting::Activated { .. } => None,
+        }
+    }
+
     pub(crate) const fn idle(&self) -> Option<Duration> {
         match &self.hosting {
             Hosting::Activated { idle, .. } => *idle,
@@ -377,6 +453,16 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
 }
 
 impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
+    /// The keys pinned grains serve, and whether one serves every key.
+    pub(crate) fn pinned_keys(&self) -> (impl Iterator<Item = &I::Key>, bool) {
+        match &self.hosting {
+            Hosting::Pinned { keys, any } => {
+                (Some(keys.keys()).into_iter().flatten(), any.is_some())
+            }
+            Hosting::Nothing | Hosting::Activated { .. } => (None.into_iter().flatten(), false),
+        }
+    }
+
     /// Whether a pinned grain serves `key`.
     pub(crate) fn pins(&self, key: &I::Key) -> bool {
         match &self.hosting {
@@ -397,7 +483,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
             Hosting::Activated {
                 activator, allows, ..
             } => {
-                if allows(silo, key) {
+                if allows(silo, key) || silo.network().is_some() {
                     Target::Activator(activator)
                 } else {
                     Target::Refused

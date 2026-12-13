@@ -2,12 +2,13 @@ use alloc::boxed::Box;
 use core::fmt;
 use core::future::{Future, poll_fn};
 use core::hash::Hash;
+use core::marker::PhantomData;
 use core::pin::{Pin, pin};
 use core::time::Duration;
 
 use futures_util::future::{Either, select};
 use teatro::runtime::Respond;
-use teatro::system::{Spawn as Run, SpawnApi};
+use teatro::system::{Frame, IngressApi, LinkApi, Receive, Spawn as Run, SpawnApi};
 use teatro::{
     Accepts, Activation, CallInto, Caller, Capability, Clock, ForKey, GrainId, GrainInterface,
     LocalCallInto, LocalCaller, LocalForKey, LocalMessenger, LocalOnSilo, Message, Messenger,
@@ -16,6 +17,7 @@ use teatro::{
 
 use crate::activator::ActivatorApi;
 use crate::binding::{Binding, Channels as _, LocalTask, Route, SendChannels, SendTask, Silo};
+use crate::cluster::{BufferOf, CallsApi, Encoded, PeerOf, Wire};
 use crate::config::SiloSettings as _;
 use crate::delivery::{local, shared};
 use crate::host::{
@@ -23,26 +25,55 @@ use crate::host::{
     Resolver, Sink,
 };
 
-/// Collects the reply of a turn, holding it until the turn is saved, or
-/// until it ends when it skips or defers its save.
-#[derive(Default)]
-pub struct Responder(Option<Reply>);
+/// Collects the reply of a turn of a grain of interface `I` on silo `S`,
+/// holding it until the turn is saved, or until it ends when it skips or
+/// defers its save. A reply bound for another silo is encoded as the turn
+/// gives it, by the [`Wire`] of the interface's placement.
+pub struct Responder<S: Silo, I: GrainInterface> {
+    reply: Option<Reply>,
+    wire: Option<&'static S>,
+    interface: PhantomData<fn() -> I>,
+}
 
-impl fmt::Debug for Responder {
+impl<S: Silo, I: GrainInterface> fmt::Debug for Responder<S, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Responder").field(&self.0.is_some()).finish()
+        f.debug_struct("Responder")
+            .field("replied", &self.reply.is_some())
+            .field("wire", &self.wire.is_some())
+            .finish()
     }
 }
 
-impl Responder {
+impl<S: Silo, I: GrainInterface> Responder<S, I> {
+    /// A responder for the request whose outcome goes to `sink`.
+    pub(crate) fn of(silo: &'static S, sink: &Sink<S>) -> Self {
+        Self {
+            reply: None,
+            wire: sink.is_wire().then_some(silo),
+            interface: PhantomData,
+        }
+    }
+
     pub(crate) fn take(self) -> Result<Reply, NoReply> {
-        self.0.ok_or(NoReply)
+        self.reply.ok_or(NoReply)
     }
 }
 
-impl<M: Message<Reply: Send>> Respond<M> for Responder {
+impl<S, I, M> Respond<M> for Responder<S, I>
+where
+    S: Silo,
+    I: GrainInterface<Placement: Wire<S, I, M>>,
+    M: Message<Reply: Send>,
+{
     fn respond(&mut self, reply: M::Reply) {
-        self.0 = Some(Reply(Box::new(reply)));
+        self.reply = match self.wire.map(Silo::network) {
+            None => Some(Reply(Box::new(reply))),
+            Some(None) => None,
+            Some(Some(network)) => {
+                <I::Placement as Wire<S, I, M>>::reply(&network.codec, &reply, network.frame_limit)
+                    .map(|encoded| Reply(Box::new(Encoded(encoded))))
+            }
+        };
     }
 }
 
@@ -185,7 +216,7 @@ where
 fn send_local<S, K, R>(silo: &'static S, to: K::Key, msg: R) -> LocalTask
 where
     S: Route<K>,
-    K: Accepts<R> + GrainInterface<Key: Hash>,
+    K: Accepts<R> + GrainInterface<Key: Hash, Placement: Wire<S, K, R>>,
     R: Message,
 {
     let sent = local::sending::<S, K, R>(silo, None, to, msg);
@@ -198,7 +229,7 @@ where
 fn send_shared<S, K, R>(silo: &'static S, to: K::Key, msg: R) -> SendTask
 where
     S: Route<K> + Sync,
-    K: Accepts<R> + GrainInterface<Key: Hash + Send>,
+    K: Accepts<R> + GrainInterface<Key: Hash + Send, Placement: Wire<S, K, R>>,
     R: Message + Send,
     ChannelsOf<S>: SendChannels,
     Envelope<K, S>: Send,
@@ -209,6 +240,11 @@ where
     Resolver<K, S>: Send,
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Mailbox<CallsApi<S>, S>: Send,
+    Envelope<CallsApi<S>, S>: Send,
+    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
     let sent = shared::sending::<S, K, R>(silo, None, to, msg);
     Box::pin(async move {
@@ -229,7 +265,7 @@ pub(crate) fn downcast<T: 'static>(reply: Reply) -> Result<T, NoReply> {
 pub struct Awaiting<S: Silo, T> {
     silo: &'static S,
     receiver: ReplyReceiver<S>,
-    reply: core::marker::PhantomData<fn() -> T>,
+    reply: PhantomData<fn() -> T>,
 }
 
 impl<S: Silo, T> fmt::Debug for Awaiting<S, T> {
@@ -243,7 +279,7 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
         Self {
             silo,
             receiver,
-            reply: core::marker::PhantomData,
+            reply: PhantomData,
         }
     }
 
@@ -288,7 +324,7 @@ macro_rules! messaging {
         where
             S: Route<J>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
             M: Message,
         {
             fn send(
@@ -303,7 +339,7 @@ macro_rules! messaging {
         impl<S, $($param,)* J, M> Messenger<J, M> for $ty<S, $($param),*>
         where
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
             M: Message + Send,
             S: Route<J> + Sync,
             ChannelsOf<S>: SendChannels,
@@ -316,6 +352,11 @@ macro_rules! messaging {
         Resolver<J, S>: Send,
             <S::Binding as Binding>::Sleep: Send,
             ReplySender<S>: Send,
+            ReplyReceiver<S>: Send,
+            Mailbox<CallsApi<S>, S>: Send,
+            Envelope<CallsApi<S>, S>: Send,
+            Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+            Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         {
             fn send(
                 &mut self,
@@ -330,8 +371,8 @@ macro_rules! messaging {
         where
             S: Route<J>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote, Key: Hash>,
-            M: Message,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
+            M: Message<Reply: Send>,
         {
             type Pending = LocalPending<M::Reply>;
 
@@ -352,7 +393,7 @@ macro_rules! messaging {
         impl<S, $($param,)* J, M> Caller<J, M> for $ty<S, $($param),*>
         where
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
             M: Message<Reply: Send> + Send,
             ReplyReceiver<S>: Send,
             S: Route<J> + Sync,
@@ -366,6 +407,11 @@ macro_rules! messaging {
         Resolver<J, S>: Send,
             <S::Binding as Binding>::Sleep: Send,
             ReplySender<S>: Send,
+            ReplyReceiver<S>: Send,
+            Mailbox<CallsApi<S>, S>: Send,
+            Envelope<CallsApi<S>, S>: Send,
+            Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+            Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         {
             type Pending = SendPending<M::Reply>;
 
@@ -387,8 +433,8 @@ macro_rules! messaging {
         where
             S: Route<J> + Route<K> + Route<SpawnApi<LocalTask>>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote, Key: Hash>,
-            K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
+            K: Accepts<R> + GrainInterface<Placement: Remote + Wire<S, K, R>, Key: Hash + Send>,
             M: Message,
             R: Outcome<M, Context: Send>,
         {
@@ -412,8 +458,8 @@ macro_rules! messaging {
         where
             S: Route<K> + Route<SpawnApi<SendTask>>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote, Key: Hash>,
-            K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
+            K: Accepts<R> + GrainInterface<Placement: Remote + Wire<S, K, R>, Key: Hash + Send>,
             M: Message + Send,
             R: Outcome<M, Context: Send> + Send,
             Envelope<K, S>: Send,
@@ -433,6 +479,11 @@ macro_rules! messaging {
         Resolver<J, S>: Send,
             <S::Binding as Binding>::Sleep: Send,
             ReplySender<S>: Send,
+            ReplyReceiver<S>: Send,
+            Mailbox<CallsApi<S>, S>: Send,
+            Envelope<CallsApi<S>, S>: Send,
+            Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+            Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         {
             fn call_into(
                 &mut self,
@@ -460,7 +511,7 @@ where
     S: Route<C>,
     I: GrainInterface,
     C: Capability<Key: Hash> + Accepts<M>,
-    M: Message,
+    M: Message<Reply: Send>,
 {
     fn call_local(
         &mut self,
@@ -493,6 +544,10 @@ where
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
     ReplyReceiver<S>: Send,
+    Mailbox<CallsApi<S>, S>: Send,
+    Envelope<CallsApi<S>, S>: Send,
+    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
     fn call_local(
         &mut self,
@@ -514,7 +569,7 @@ where
     I: GrainInterface<Placement = NextTo<C>>,
     C: Capability<Key = I::Key> + Accepts<M>,
     C::Key: Hash,
-    M: Message,
+    M: Message<Reply: Send>,
 {
     fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, NoReply>> {
         ask(local::call::<S, C, M>(
@@ -544,6 +599,10 @@ where
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
     ReplyReceiver<S>: Send,
+    Mailbox<CallsApi<S>, S>: Send,
+    Envelope<CallsApi<S>, S>: Send,
+    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
     fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, NoReply>> + Send {
         ask(shared::call::<S, C, M>(
@@ -571,7 +630,7 @@ impl<S: Silo> Client<S> {
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + use<S, J, M>
     where
         S: Route<J>,
-        J: Accepts<M> + GrainInterface<Key: Hash>,
+        J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
         M: Message,
     {
         local::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
@@ -610,8 +669,8 @@ impl<S: Silo> Client<S> {
     ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + use<S, J, M>
     where
         S: Route<J>,
-        J: Accepts<M> + GrainInterface<Key: Hash>,
-        M: Message,
+        J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
+        M: Message<Reply: Send>,
     {
         local::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
@@ -631,7 +690,7 @@ impl<S: Silo> Client<S> {
         J: Accepts<M>,
         M: Message + Send,
         S: Route<J> + Sync,
-        J: GrainInterface<Key: Hash + Send>,
+        J: GrainInterface<Key: Hash + Send, Placement: Wire<S, J, M>>,
         ChannelsOf<S>: SendChannels,
         Envelope<J, S>: Send,
         Envelope<ActivatorApi<J, S>, S>: Send,
@@ -641,6 +700,11 @@ impl<S: Silo> Client<S> {
         Resolver<J, S>: Send,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         shared::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
@@ -685,10 +749,10 @@ impl<S: Silo> Client<S> {
     ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + Send + use<S, J, M>
     where
         J: Accepts<M>,
-        M: Message + Send,
+        M: Message<Reply: Send> + Send,
         ReplyReceiver<S>: Send,
         S: Route<J> + Sync,
-        J: GrainInterface<Key: Hash + Send>,
+        J: GrainInterface<Key: Hash + Send, Placement: Wire<S, J, M>>,
         ChannelsOf<S>: SendChannels,
         Envelope<J, S>: Send,
         Envelope<ActivatorApi<J, S>, S>: Send,
@@ -698,8 +762,68 @@ impl<S: Silo> Client<S> {
         Resolver<J, S>: Send,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         shared::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
+    }
+}
+
+impl<S: Silo> Client<S> {
+    /// Hand a frame a link read from `from` to the silo's ingress grain,
+    /// waiting while its mailbox is full, as a future that stays on the
+    /// current thread. Links call it from the task that reads their
+    /// transport.
+    ///
+    /// # Errors
+    ///
+    /// Hands the frame back when the silo has no network, or its ingress
+    /// mailbox closed or stayed full until the response timeout.
+    pub fn receive_local(
+        &self,
+        from: PeerOf<S>,
+        frame: Frame<BufferOf<S>>,
+    ) -> impl Future<Output = Result<(), Frame<BufferOf<S>>>> + use<S> {
+        let received = local::to_pinned(
+            self.silo,
+            crate::cluster::ingress::<S>,
+            (),
+            Receive { from, frame },
+            None,
+            ignored,
+        );
+        async move { received.await.map_err(|Receive { frame, .. }| frame) }
+    }
+
+    /// [`receive_local`](Self::receive_local), as a future that moves
+    /// between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands the frame back when the silo cannot take it.
+    pub fn receive(
+        &self,
+        from: PeerOf<S>,
+        frame: Frame<BufferOf<S>>,
+    ) -> impl Future<Output = Result<(), Frame<BufferOf<S>>>> + Send + use<S>
+    where
+        S: Sync,
+        ChannelsOf<S>: SendChannels,
+        <S::Binding as Binding>::Sleep: Send,
+        Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    {
+        let received = shared::to_pinned(
+            self.silo,
+            crate::cluster::ingress::<S>,
+            (),
+            Receive { from, frame },
+            None,
+            ignored,
+        );
+        async move { received.await.map_err(|Receive { frame, .. }| frame) }
     }
 }
 

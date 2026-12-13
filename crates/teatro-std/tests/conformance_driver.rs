@@ -10,6 +10,7 @@ use futures_util::future::{Either, select};
 use teatro_silo::{Binding, Capacity, LocalDriver, LocalTask, SpawnLocal};
 use teatro_std::{StdChannels, block_on};
 
+#[derive(Clone)]
 struct Driven {
     origin: Instant,
     driver: LocalDriver<StdChannels>,
@@ -38,6 +39,10 @@ struct Harness;
 
 impl teatro_silo::conformance::Harness for Harness {
     type Binding = Driven;
+
+    fn entropy() -> u64 {
+        teatro_std::entropy()
+    }
 
     fn run<F, T>(test: F)
     where

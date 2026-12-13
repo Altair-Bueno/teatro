@@ -38,8 +38,8 @@ use tokio::runtime::{Handle, TryCurrentError};
 use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::{Instant, Sleep};
 
-pub use teatro_std::MemoryStore;
 pub use teatro_std::StdChannels;
+pub use teatro_std::{MemoryStore, entropy};
 pub use timers::Timers;
 
 /// The clock of the runtime behind a handle, read in that runtime's context

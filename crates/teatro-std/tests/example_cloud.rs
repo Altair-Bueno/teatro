@@ -144,6 +144,7 @@ struct Cloud {
 impl Silo for Cloud {
     type Binding = Threads;
     type Config = SiloConfig;
+    type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Threads {
         &self.binding
@@ -228,8 +229,9 @@ fn cloud() -> (Client<Cloud>, Wires) {
 fn ask<I, M>(client: Client<Cloud>, key: I::Key, msg: M) -> Result<M::Reply, NoReply>
 where
     Cloud: Route<I>,
-    I: Accepts<M> + GrainInterface<Key: core::hash::Hash>,
-    M: Message,
+    I: Accepts<M>
+        + GrainInterface<Key: core::hash::Hash, Placement: teatro_silo::Wire<Cloud, I, M>>,
+    M: Message<Reply: Send>,
 {
     block_on(async {
         let awaiting = client

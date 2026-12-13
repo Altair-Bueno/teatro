@@ -18,6 +18,7 @@ hashbrown = { workspace = true }
 
 [dev-dependencies]
 teatro-silo = { workspace = true, features = ["conformance"] }
+getrandom = { workspace = true }
 example-cloud-to-things = { path = "../example-cloud-to-things" }
 embedded-hal-async = { workspace = true }
 embassy-time = { workspace = true, features = ["std", "generic-queue-64"] }

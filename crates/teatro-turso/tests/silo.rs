@@ -142,6 +142,7 @@ struct Edge {
 impl Silo for Edge {
     type Binding = Local;
     type Config = SiloConfig;
+    type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Local {
         &self.binding
@@ -193,7 +194,7 @@ const IDLE: Duration = Duration::from_millis(100);
 
 async fn ask<M>(client: Client<Edge>, msg: M) -> Result<M::Reply, NoReply>
 where
-    M: Message,
+    M: Message<Reply: Send>,
     DeviceApi: Accepts<M>,
 {
     let awaiting = client
@@ -357,6 +358,7 @@ struct Orchard {
 impl Silo for Orchard {
     type Binding = Threads;
     type Config = SiloConfig;
+    type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Threads {
         &self.binding

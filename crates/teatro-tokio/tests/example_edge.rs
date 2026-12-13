@@ -116,6 +116,7 @@ struct Edge {
 impl Silo for Edge {
     type Binding = TokioLocal;
     type Config = SiloConfig;
+    type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &TokioLocal {
         &self.binding

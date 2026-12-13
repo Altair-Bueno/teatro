@@ -9,6 +9,10 @@ struct Harness;
 impl teatro_silo::conformance::Harness for Harness {
     type Binding = Local;
 
+    fn entropy() -> u64 {
+        teatro_std::entropy()
+    }
+
     fn run<F, T>(test: F)
     where
         F: FnOnce(Local) -> T,

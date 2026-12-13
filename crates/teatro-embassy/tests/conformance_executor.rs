@@ -32,6 +32,10 @@ struct Harness;
 impl teatro_silo::conformance::Harness for Harness {
     type Binding = Embassy<SUITE_CAPACITY, SUITE_CAPACITY>;
 
+    fn entropy() -> u64 {
+        getrandom::u64().unwrap_or_default()
+    }
+
     fn run<F, T>(test: F)
     where
         F: FnOnce(Self::Binding) -> T,

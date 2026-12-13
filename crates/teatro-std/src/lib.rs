@@ -11,6 +11,7 @@
 //! - [`block_on`] lets synchronous code wait for a silo, such as a client
 //!   awaiting a reply.
 //! - [`MemoryStore`] and [`Timers`] are system grains kept in memory.
+//! - [`entropy`] draws correlation ids for calls between silos.
 
 extern crate alloc;
 
@@ -29,6 +30,20 @@ pub use channels::{MAX_BOUNDED, StdChannels};
 pub use futures_executor::{LocalPool, block_on};
 pub use store::MemoryStore;
 pub use timers::Timers;
+
+/// A random correlation id from the operating system, for
+/// [`Joining::entropy`](teatro_silo::Joining::entropy). Falls back to the
+/// time since the Unix epoch when the operating system cannot provide one.
+#[must_use]
+pub fn entropy() -> u64 {
+    getrandom::u64().unwrap_or_else(|_| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos() & u128::from(u64::MAX)).unwrap_or_default()
+            })
+    })
+}
 
 /// Runs activations on a thread pool.
 #[derive(Debug, Clone)]

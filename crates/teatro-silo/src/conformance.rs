@@ -25,24 +25,36 @@ use core::num::NonZeroU32;
 use core::pin::pin;
 use core::time::Duration;
 
+use core::future::poll_fn;
+
 use futures_util::future::{join, join_all, select};
-use teatro::runtime::{Access, LocalDispatch, Respond};
-use teatro::system::{Clear, Conflict, ETag, Load, Save, Saved, SpawnApi, StoreApi, StoreRequest};
+use teatro::runtime::{
+    Access, Codec, Decode, DecodeError, DecodeRequest, Encode, Fingerprint, LocalDispatch, Respond,
+};
+use teatro::system::{
+    Advertise, Claim, Claimed, Clear, Conflict, DirectoryApi, DirectoryRequest, ETag, Eligible,
+    LinkApi, Load, Locate, Receive, Refused, Release, Save, Saved, SpawnApi, StoreApi,
+    StoreRequest, Transmit,
+};
 use teatro::{
     Accepts, Activated, Activation as _, Anywhere, Grain, GrainId, GrainInterface, LocalCallInto,
-    LocalCaller, LocalForKey, LocalMessenger, Message, NextTo, NoReply, Outcome, Persist as _,
-    Persistence, Pinned, SiloOnly, Stateless, Virtual, Worker,
+    LocalCaller, LocalForKey, LocalMessenger, LocalOnSilo, Message, NextTo, NoReply, Outcome,
+    Persist as _, Persistence, Pinned, SiloOnly, Stateless, Virtual, Worker,
 };
 
 use crate::{
-    Binding, Boot, Capacity, Client, Cx, Host, HostConfig, HostSettings, LocalTask, Responder,
-    Route, Running, Silo, SiloConfig, SpawnLocal, local,
+    Binding, Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host,
+    HostConfig, HostSettings, Joining, LocalTask, Network, Responder, Route, Running, Silo,
+    SiloConfig, SpawnLocal, Wire, local,
 };
 
 /// Runs the suite on a binding.
 pub trait Harness: 'static {
     /// The binding under test.
-    type Binding: Binding + SpawnLocal;
+    type Binding: Binding + SpawnLocal + Clone;
+
+    /// Random correlation ids for calls between the suite's silos.
+    fn entropy() -> u64;
 
     /// Build a binding and run `test` on it to completion, driving every
     /// task the silo spawns meanwhile.
@@ -189,7 +201,9 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> for Counter {
+impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Kit<B>, CounterApi>>
+    for Counter
+{
     fn access(request: &CounterRequest) -> Access {
         match request {
             CounterRequest::Get(_)
@@ -217,7 +231,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
         &mut self,
         request: CounterRequest,
         cx: &mut Cx<Kit<B>, CounterApi>,
-        responder: &mut Responder,
+        responder: &mut Responder<Kit<B>, CounterApi>,
     ) -> Result<(), ()> {
         match request {
             CounterRequest::Add(Add(n)) => {
@@ -287,7 +301,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
         &self,
         request: CounterRequest,
         cx: &mut Cx<Kit<B>, CounterApi>,
-        responder: &mut Responder,
+        responder: &mut Responder<Kit<B>, CounterApi>,
     ) -> Result<Result<(), ()>, CounterRequest> {
         match request {
             CounterRequest::Get(_) => Respond::<Get>::respond(responder, self.count),
@@ -440,7 +454,9 @@ impl Grain for Reader {
 
 impl Stateless for Reader {}
 
-impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder> for Reader {
+impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder<Kit<B>, WorkerApi>>
+    for Reader
+{
     fn access(request: &WorkerRequest) -> Access {
         match request {
             WorkerRequest::Total(_) => Access::Read,
@@ -452,7 +468,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder> fo
         &mut self,
         request: WorkerRequest,
         cx: &mut Cx<Kit<B>, WorkerApi>,
-        responder: &mut Responder,
+        responder: &mut Responder<Kit<B>, WorkerApi>,
     ) -> Result<(), NoReply> {
         LocalDispatch::query(&*self, request, cx, responder)
             .await
@@ -463,7 +479,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder> fo
         &self,
         request: WorkerRequest,
         cx: &mut Cx<Kit<B>, WorkerApi>,
-        responder: &mut Responder,
+        responder: &mut Responder<Kit<B>, WorkerApi>,
     ) -> Result<Result<(), NoReply>, WorkerRequest> {
         match request {
             WorkerRequest::Total(_) => {
@@ -564,7 +580,9 @@ impl Grain for Meter {
 
 impl Virtual for Meter {}
 
-impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder> for Meter {
+impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder<Kit<B>, MeterApi>>
+    for Meter
+{
     fn access(_: &MeterRequest) -> Access {
         Access::Write
     }
@@ -573,7 +591,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder> for
         &mut self,
         request: MeterRequest,
         cx: &mut Cx<Kit<B>, MeterApi>,
-        responder: &mut Responder,
+        responder: &mut Responder<Kit<B>, MeterApi>,
     ) -> Result<(), NoReply> {
         match request {
             MeterRequest::Measure(_) => {
@@ -592,7 +610,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder> for
         &self,
         request: MeterRequest,
         _: &mut Cx<Kit<B>, MeterApi>,
-        _: &mut Responder,
+        _: &mut Responder<Kit<B>, MeterApi>,
     ) -> impl Future<Output = Result<Result<(), NoReply>, MeterRequest>> {
         ready(Err(request))
     }
@@ -624,6 +642,8 @@ pub struct Kit<B: Binding> {
     meters: Host<MeterApi, Self>,
     meter_store: Host<StoreApi<Meter>, Self>,
     nobody: Host<NobodyApi, Self>,
+    claims: Host<KitClaimsApi, Self>,
+    network: Option<Network<Self>>,
 }
 
 impl<B: Binding> fmt::Debug for Kit<B> {
@@ -635,6 +655,7 @@ impl<B: Binding> fmt::Debug for Kit<B> {
 impl<B: Binding> Silo for Kit<B> {
     type Binding = B;
     type Config = SiloConfig;
+    type Cluster = KitCluster;
 
     fn binding(&self) -> &B {
         &self.binding
@@ -642,6 +663,10 @@ impl<B: Binding> Silo for Kit<B> {
 
     fn config(&self) -> &SiloConfig {
         &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
     }
 }
 
@@ -666,6 +691,7 @@ routes! {
     MeterApi => meters,
     StoreApi<Meter> => meter_store,
     NobodyApi => nobody,
+    KitClaimsApi => claims,
 }
 
 /// Capacities of the suite silo, to run scenarios against small mailboxes.
@@ -741,6 +767,8 @@ impl<B: Binding + SpawnLocal> Kit<B> {
                 KitStore::<Meter>::default(),
             ),
             nobody: Host::nothing(),
+            claims: Host::nothing(),
+            network: None,
         }));
         let started = boot.start(silo);
         assert!(started.is_ok(), "the binding refused a suite grain");
@@ -755,8 +783,8 @@ async fn ask<B, I, M>(client: Client<Kit<B>>, key: u32, msg: M) -> Result<M::Rep
 where
     B: Binding,
     Kit<B>: Route<I>,
-    I: Accepts<M> + GrainInterface<Key = u32>,
-    M: Message,
+    I: Accepts<M> + GrainInterface<Key = u32, Placement: Wire<Kit<B>, I, M>>,
+    M: Message<Reply: Send>,
 {
     match client.request_local(&GrainId::<I>::new(key), msg).await {
         Ok(awaiting) => awaiting.reply().await,
@@ -1316,6 +1344,665 @@ pub async fn draining_after_an_abandoned_drain_waits<B: Binding + SpawnLocal>(bi
     assert_eq!(busy, Ok(()));
 }
 
+/// The suite's wire format: little-endian `u32`s, and nothing for messages
+/// without fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KitCodec;
+
+/// [`KitCodec`] could not write or read a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unreadable;
+
+impl Codec for KitCodec {
+    type Error = Unreadable;
+}
+
+/// How [`KitCodec`] writes and reads a value. Values the suite never sends
+/// across silos keep the defaults, which refuse.
+pub trait KitWire: Sized {
+    /// Write the value into `out`, returning how many bytes it took.
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let _ = out;
+        None
+    }
+
+    /// Read a value back.
+    #[must_use]
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let _ = bytes;
+        None
+    }
+}
+
+impl KitWire for u32 {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        out.get_mut(..4)?.copy_from_slice(&self.to_le_bytes());
+        Some(4)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        Some(Self::from_le_bytes(bytes.try_into().ok()?))
+    }
+}
+
+impl KitWire for () {
+    fn write(&self, _: &mut [u8]) -> Option<usize> {
+        Some(0)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.is_empty().then_some(())
+    }
+}
+
+macro_rules! kit_wire {
+    (units: $($unit:ident),*; numbers: $($number:ident),*; refused: $($refused:ty),* $(,)?) => {
+        $(
+            impl KitWire for $unit {
+                fn write(&self, _: &mut [u8]) -> Option<usize> {
+                    Some(0)
+                }
+
+                fn read(bytes: &[u8]) -> Option<Self> {
+                    bytes.is_empty().then_some($unit)
+                }
+            }
+        )*
+        $(
+            impl KitWire for $number {
+                fn write(&self, out: &mut [u8]) -> Option<usize> {
+                    self.0.write(out)
+                }
+
+                fn read(bytes: &[u8]) -> Option<Self> {
+                    u32::read(bytes).map($number)
+                }
+            }
+        )*
+        $(impl KitWire for $refused {})*
+    };
+}
+
+kit_wire!(
+    units: Get, Fail, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek;
+    numbers: Add, Stash, Note, Poke, Survey;
+    refused: Slow, Busy, Reported, Activated, Option<Result<u32, NoReply>>,
+);
+
+impl<T: KitWire> Encode<T> for KitCodec {
+    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, Unreadable> {
+        value.write(buf).ok_or(Unreadable)
+    }
+}
+
+impl<T: KitWire> Decode<T> for KitCodec {
+    fn decode(&self, bytes: &[u8]) -> Result<T, Unreadable> {
+        T::read(bytes).ok_or(Unreadable)
+    }
+}
+
+/// Decode message `M` into the mailbox `R` when `message` names it.
+fn decode_as<M, R>(
+    message: Fingerprint,
+    payload: &[u8],
+) -> Option<Result<R, DecodeError<Unreadable>>>
+where
+    M: Message + KitWire,
+    R: From<M>,
+{
+    (message == Fingerprint::message::<M>()).then(|| {
+        KitCodec
+            .decode(payload)
+            .map(R::from)
+            .map_err(DecodeError::Codec)
+    })
+}
+
+impl DecodeRequest<KitCodec> for CounterApi {
+    fn decode_request(
+        _: &KitCodec,
+        message: Fingerprint,
+        payload: &[u8],
+    ) -> Result<CounterRequest, DecodeError<Unreadable>> {
+        decode_as::<Add, _>(message, payload)
+            .or_else(|| decode_as::<Get, _>(message, payload))
+            .or_else(|| decode_as::<Fail, _>(message, payload))
+            .or_else(|| decode_as::<Activations, _>(message, payload))
+            .or_else(|| decode_as::<Poke, _>(message, payload))
+            .unwrap_or(Err(DecodeError::UnknownMessage))
+    }
+}
+
+/// Address of a silo of the suite's cluster.
+pub type KitPeer = u8;
+
+/// The silo the suite's scenarios call from.
+pub const LEFT: KitPeer = 1;
+
+/// The other silo of the suite's cluster.
+pub const RIGHT: KitPeer = 2;
+
+/// What the suite's silos carry across links: [`KitCodec`] frames in
+/// vectors, between [`KitPeer`]s.
+#[derive(Debug)]
+pub enum KitCluster {}
+
+impl Cluster for KitCluster {
+    type Codec = KitCodec;
+    type Buffer = Vec<u8>;
+    type Peer = KitPeer;
+}
+
+/// The directory of the suite's cluster, shared by its silos and keyed by
+/// the silo asking.
+#[derive(Debug)]
+pub enum KitClaimsApi {}
+
+impl GrainInterface for KitClaimsApi {
+    const NAME: &'static str = "kit.claims";
+    const VERSION: u16 = 1;
+    type Key = KitPeer;
+    type Request = DirectoryRequest<Vec<u8>, KitPeer>;
+    type Placement = SiloOnly;
+}
+
+impl Accepts<Advertise<Vec<u8>>> for KitClaimsApi {}
+impl Accepts<Claim<Vec<u8>, KitPeer>> for KitClaimsApi {}
+impl Accepts<Release<Vec<u8>>> for KitClaimsApi {}
+impl Accepts<Locate<Vec<u8>, KitPeer>> for KitClaimsApi {}
+
+/// The grains each silo advertises and the activations each holds.
+#[derive(Debug, Default)]
+pub struct KitClaims {
+    advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
+    claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
+}
+
+impl Grain for KitClaims {
+    type Interface = KitClaimsApi;
+    type Error = Infallible;
+}
+
+impl Pinned for KitClaims {}
+
+impl KitClaims {
+    fn holder(&self, interface: Fingerprint, key: &[u8]) -> Option<KitPeer> {
+        self.claims
+            .iter()
+            .find(|(at, held, _)| *at == interface && held == key)
+            .map(|&(_, _, holder)| holder)
+    }
+
+    fn locate(&self, interface: Fingerprint, version: u16, key: &[u8]) -> Option<KitPeer> {
+        if let Some(holder) = self.holder(interface, key) {
+            return Some(holder);
+        }
+        let eligible = || {
+            self.advertised.iter().filter(move |(at, eligible, _, _)| {
+                *at == interface
+                    && match eligible {
+                        Eligible::AnyKey => true,
+                        Eligible::Key(only) => only == key,
+                    }
+            })
+        };
+        eligible()
+            .find(|&&(_, _, _, at)| at >= version)
+            .or_else(|| eligible().next())
+            .map(|&(_, _, peer, _)| peer)
+    }
+}
+
+impl<C, R> LocalDispatch<C, R> for KitClaims
+where
+    C: teatro::Activation<Interface = KitClaimsApi>,
+    R: Respond<Advertise<Vec<u8>>>
+        + Respond<Claim<Vec<u8>, KitPeer>>
+        + Respond<Release<Vec<u8>>>
+        + Respond<Locate<Vec<u8>, KitPeer>>,
+{
+    fn access(_: &DirectoryRequest<Vec<u8>, KitPeer>) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        request: DirectoryRequest<Vec<u8>, KitPeer>,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        let asking = *cx.id().key();
+        match request {
+            DirectoryRequest::Advertise(advert) => {
+                self.advertised
+                    .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
+                if !advert.lease.is_zero() {
+                    self.advertised.push((
+                        advert.interface,
+                        advert.eligible,
+                        asking,
+                        advert.version,
+                    ));
+                }
+                Respond::<Advertise<Vec<u8>>>::respond(responder, ());
+            }
+            DirectoryRequest::Claim(claim) => {
+                let outcome = match self.holder(claim.interface, &claim.key) {
+                    Some(holder) if holder != asking => Err(Claimed(holder)),
+                    Some(_) => Ok(()),
+                    None => {
+                        self.claims.push((claim.interface, claim.key, asking));
+                        Ok(())
+                    }
+                };
+                Respond::<Claim<Vec<u8>, KitPeer>>::respond(responder, outcome);
+            }
+            DirectoryRequest::Release(release) => {
+                self.claims.retain(|(at, key, holder)| {
+                    !(*at == release.interface && *key == release.key && *holder == asking)
+                });
+                Respond::<Release<Vec<u8>>>::respond(responder, ());
+            }
+            DirectoryRequest::Locate(locate) => {
+                let found = self.locate(locate.interface, locate.version, &locate.key);
+                Respond::<Locate<Vec<u8>, KitPeer>>::respond(responder, found);
+            }
+        }
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        request: DirectoryRequest<Vec<u8>, KitPeer>,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Infallible>, DirectoryRequest<Vec<u8>, KitPeer>>>
+    {
+        ready(Err(request))
+    }
+}
+
+/// A silo's view of the suite's directory: it asks [`KitClaims`] as the
+/// silo `me`.
+#[derive(Debug)]
+pub struct KitDirectory {
+    me: KitPeer,
+}
+
+impl Grain for KitDirectory {
+    type Interface = DirectoryApi<Vec<u8>, KitPeer>;
+    type Error = NoReply;
+}
+
+impl Pinned for KitDirectory {}
+
+impl<B: Binding + SpawnLocal>
+    LocalDispatch<
+        Cx<Kit<B>, DirectoryApi<Vec<u8>, KitPeer>>,
+        Responder<Kit<B>, DirectoryApi<Vec<u8>, KitPeer>>,
+    > for KitDirectory
+{
+    fn access(_: &DirectoryRequest<Vec<u8>, KitPeer>) -> Access {
+        Access::Write
+    }
+
+    async fn dispatch(
+        &mut self,
+        request: DirectoryRequest<Vec<u8>, KitPeer>,
+        cx: &mut Cx<Kit<B>, DirectoryApi<Vec<u8>, KitPeer>>,
+        responder: &mut Responder<Kit<B>, DirectoryApi<Vec<u8>, KitPeer>>,
+    ) -> Result<(), NoReply> {
+        let me = self.me;
+        match request {
+            DirectoryRequest::Advertise(msg) => {
+                LocalOnSilo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                Respond::<Advertise<Vec<u8>>>::respond(responder, ());
+            }
+            DirectoryRequest::Claim(msg) => {
+                let outcome = LocalOnSilo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                Respond::<Claim<Vec<u8>, KitPeer>>::respond(responder, outcome);
+            }
+            DirectoryRequest::Release(msg) => {
+                LocalOnSilo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                Respond::<Release<Vec<u8>>>::respond(responder, ());
+            }
+            DirectoryRequest::Locate(msg) => {
+                let found = LocalOnSilo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                Respond::<Locate<Vec<u8>, KitPeer>>::respond(responder, found);
+            }
+        }
+        Ok(())
+    }
+
+    fn query(
+        &self,
+        request: DirectoryRequest<Vec<u8>, KitPeer>,
+        _: &mut Cx<Kit<B>, DirectoryApi<Vec<u8>, KitPeer>>,
+        _: &mut Responder<Kit<B>, DirectoryApi<Vec<u8>, KitPeer>>,
+    ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<Vec<u8>, KitPeer>>> {
+        ready(Err(request))
+    }
+}
+
+/// Frames on their way to one silo of the suite's cluster.
+pub type KitFrames<B> = <<B as Binding>::Channels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
+
+/// A silo's links to its peers: each frame goes straight into the channel
+/// its peer's reader task drains.
+pub struct KitLink<B: Binding> {
+    me: KitPeer,
+    peers: Vec<(KitPeer, KitFrames<B>)>,
+}
+
+impl<B: Binding> fmt::Debug for KitLink<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KitLink")
+            .field("me", &self.me)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Binding> Grain for KitLink<B> {
+    type Interface = LinkApi<Vec<u8>, KitPeer>;
+    type Error = Infallible;
+}
+
+impl<B: Binding> Pinned for KitLink<B> {}
+
+impl<B, C, R> LocalDispatch<C, R> for KitLink<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = LinkApi<Vec<u8>, KitPeer>>,
+    R: Respond<Transmit<Vec<u8>>>,
+{
+    fn access(_: &Transmit<Vec<u8>>) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        Transmit(frame): Transmit<Vec<u8>>,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        let to = *cx.id().key();
+        let from = self.me;
+        let sent = self
+            .peers
+            .iter()
+            .find(|(peer, _)| *peer == to)
+            .ok_or(Refused)
+            .and_then(|(_, wire)| {
+                B::Channels::try_send(wire, Receive { from, frame }).map_err(|_| Refused)
+            });
+        Respond::<Transmit<Vec<u8>>>::respond(responder, sent);
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        request: Transmit<Vec<u8>>,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Vec<u8>>>> {
+        ready(Err(request))
+    }
+}
+
+/// Whether a silo of the suite's cluster runs counters or reaches them on
+/// the other silo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// It hosts counters and serves them to the other silo.
+    Host,
+    /// It hosts no counter.
+    Remote,
+}
+
+/// The ends of the channels carrying frames to each silo.
+struct Wires<B: Binding> {
+    left: KitFrames<B>,
+    right: KitFrames<B>,
+}
+
+/// A host of `I` reaching the pinned grains `other` holds, or `own` when
+/// there is none to share.
+fn shared_or<I: GrainInterface, B: Binding>(
+    other: Option<&Host<I, Kit<B>>>,
+    own: impl FnOnce() -> Host<I, Kit<B>>,
+) -> Host<I, Kit<B>> {
+    other.and_then(Host::share).unwrap_or_else(own)
+}
+
+impl<B: Binding + SpawnLocal + Clone> Kit<B> {
+    /// A silo of the suite's cluster, not yet started, sharing the stores
+    /// and directory backend of `shared` when given.
+    fn member(
+        binding: B,
+        me: KitPeer,
+        role: Role,
+        idle: Option<Duration>,
+        shared: Option<&'static Self>,
+        wires: &Wires<B>,
+        entropy: fn() -> u64,
+    ) -> (&'static Self, Boot<Self>) {
+        let mut boot = Boot::new();
+        let config = HostConfig::default;
+        let counter_store = shared_or(shared.map(|other| &other.counter_store), || {
+            local::pin_all(&mut boot, config(), KitStore::<Counter>::default())
+        });
+        let meter_store = shared_or(shared.map(|other| &other.meter_store), || {
+            local::pin_all(&mut boot, config(), KitStore::<Meter>::default())
+        });
+        let claims = shared_or(shared.map(|other| &other.claims), || {
+            local::pin_all(&mut boot, config(), KitClaims::default())
+        });
+        let peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
+        let links = local::pin_all(&mut boot, config(), KitLink::<B> { me, peers });
+        let directory = local::pin_all(&mut boot, config(), KitDirectory { me });
+        let counters = HostConfig::builder().idle(idle).build();
+        let counters = match role {
+            Role::Host => local::host_virtual::<Counter, _>(&mut boot, counters),
+            Role::Remote => local::host_remote::<CounterApi, _>(&mut boot, counters),
+        };
+        let mut exposed = Exposed::new();
+        if role == Role::Host {
+            local::expose::<CounterApi, Self>(&mut exposed);
+        }
+        let joining = Joining {
+            me,
+            codec: KitCodec,
+            entropy,
+            config: ClusterConfig::default(),
+            links,
+            directory,
+        };
+        let network = local::network(&mut boot, joining, exposed);
+        let silo: &'static Self = Box::leak(Box::new(Self {
+            binding,
+            config: SiloConfig::builder()
+                .response_timeout(RESPONSE_TIMEOUT)
+                .build(),
+            spawner: local::spawner(&mut boot, config()),
+            counters,
+            counter_store,
+            workers: local::host_stateless::<Reader, _>(&mut boot, config()),
+            buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
+            meters: local::host_virtual::<Meter, _>(&mut boot, config()),
+            meter_store,
+            nobody: Host::nothing(),
+            claims,
+            network: Some(network),
+        }));
+        (silo, boot)
+    }
+
+    /// Deliver every frame arriving on `frames` to `silo`.
+    fn read(
+        silo: &'static Self,
+        mut frames: <B::Channels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>,
+    ) {
+        let reading: LocalTask = Box::pin(async move {
+            let client = Client::new(silo);
+            while let Some(Receive { from, frame }) =
+                poll_fn(|cx| B::Channels::poll_recv(&mut frames, cx)).await
+            {
+                let _refused = client.receive_local(from, frame).await;
+            }
+        });
+        assert!(
+            silo.binding().spawn_local(reading).is_ok(),
+            "the binding refused a link reader"
+        );
+    }
+}
+
+/// The suite's two-silo cluster on `binding`, started: [`LEFT`] and
+/// [`RIGHT`] share stores and a directory, and reach each other through
+/// channels.
+fn cluster<H: Harness>(
+    binding: H::Binding,
+    left: Role,
+    right: Role,
+    idle: Option<Duration>,
+) -> (&'static Kit<H::Binding>, &'static Kit<H::Binding>) {
+    let (to_left, left_frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let (to_right, right_frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let wires = Wires {
+        left: to_left,
+        right: to_right,
+    };
+    let (l, left_boot) = Kit::member(binding.clone(), LEFT, left, idle, None, &wires, H::entropy);
+    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &wires, H::entropy);
+    assert!(
+        left_boot.start(l).is_ok(),
+        "the binding refused a suite grain"
+    );
+    assert!(
+        right_boot.start(r).is_ok(),
+        "the binding refused a suite grain"
+    );
+    Kit::read(l, left_frames);
+    Kit::read(r, right_frames);
+    (l, r)
+}
+
+/// Wait until `check` holds, or give up after the response timeout.
+async fn eventually<B: Binding, F: Future<Output = bool>>(
+    binding: &B,
+    mut check: impl FnMut() -> F,
+) -> bool {
+    let until = binding.now().saturating_add(RESPONSE_TIMEOUT);
+    while binding.now() < until {
+        if check().await {
+            return true;
+        }
+        binding.sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
+/// Wait until the directory knows a silo that may host counters.
+async fn advertised<B: Binding + SpawnLocal>(binding: &B, client: Client<Kit<B>>) {
+    let key = alloc::vec![0; 4];
+    let found = eventually(binding, || {
+        let locate = Locate::new(Fingerprint::interface::<CounterApi>(), 1, key.clone());
+        async move {
+            let Ok(awaiting) = client
+                .request_local(&GrainId::<KitClaimsApi>::new(LEFT), locate)
+                .await
+            else {
+                return false;
+            };
+            matches!(awaiting.reply().await, Ok(Some(_)))
+        }
+    })
+    .await;
+    assert!(found, "no silo advertised counters");
+}
+
+/// A call to a grain hosted only by another silo crosses to it, and the
+/// grain keeps a single activation there.
+pub async fn calls_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(left, 7, Add(2)).await, Ok(2));
+    assert_eq!(ask::<_, CounterApi, _>(left, 7, Add(3)).await, Ok(5));
+    assert_eq!(count(right, 7).await, Ok(5));
+    assert_eq!(ask::<_, CounterApi, _>(left, 7, Activations).await, Ok(1));
+}
+
+/// A one-way message to a grain on another silo arrives.
+pub async fn one_way_messages_reach_other_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let sent = left
+        .post_local(&GrainId::<CounterApi>::new(8), Add(3))
+        .await;
+    assert!(sent.is_ok(), "the message was not delivered");
+    assert!(eventually(&binding, || async { count(right, 8).await == Ok(3) }).await);
+}
+
+/// A turn that fails on another silo answers its caller with no reply
+/// before the response timeout.
+pub async fn failed_turns_on_other_silos_answer_no_reply<H: Harness>(binding: H::Binding) {
+    let (left, _right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let left = Client::new(left);
+    advertised(&binding, left).await;
+    let asked = binding.now();
+    assert_eq!(ask::<_, CounterApi, _>(left, 4, Fail).await, Err(NoReply));
+    assert!(binding.now().saturating_sub(asked) < RESPONSE_TIMEOUT);
+}
+
+/// Silos that both may host a grain and both call it at once agree on
+/// one activation.
+pub async fn grains_have_one_activation_across_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding, Role::Host, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let (from_left, from_right) = join(
+        ask::<_, CounterApi, _>(left, 5, Add(1)),
+        ask::<_, CounterApi, _>(right, 5, Add(1)),
+    )
+    .await;
+    assert!(
+        from_left.is_ok() && from_right.is_ok(),
+        "{from_left:?} {from_right:?}"
+    );
+    assert_eq!(count(left, 5).await, Ok(2));
+    assert_eq!(count(right, 5).await, Ok(2));
+    assert_eq!(ask::<_, CounterApi, _>(right, 5, Activations).await, Ok(1));
+}
+
+/// A grain whose activation retired is claimed by the next silo that calls
+/// it, which loads what the first one saved.
+pub async fn retired_grains_move_to_their_next_caller<H: Harness>(binding: H::Binding) {
+    let idle = Duration::from_millis(20);
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle));
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(right, 9, Add(4)).await, Ok(4));
+    binding.sleep(idle * 10).await;
+    assert_eq!(ask::<_, CounterApi, _>(left, 9, Add(1)).await, Ok(5));
+    assert_eq!(ask::<_, CounterApi, _>(left, 9, Activations).await, Ok(2));
+    assert_eq!(count(right, 9).await, Ok(5));
+}
+
+/// A message to a grain no silo of the cluster hosts is handed back.
+pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Binding) {
+    let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
+    let left = Client::new(left);
+    let sent = left
+        .post_local(&GrainId::<CounterApi>::new(3), Add(1))
+        .await;
+    assert_eq!(
+        sent.map_err(|undelivered| *undelivered.message()),
+        Err(Add(1))
+    );
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -1358,6 +2045,24 @@ macro_rules! conformance_tests {
             many_activations_start_at_once,
             abandoned_activations_end_under_load,
         );
+        $crate::conformance_tests!(@cluster $harness;
+            calls_reach_grains_on_other_silos,
+            one_way_messages_reach_other_silos,
+            failed_turns_on_other_silos_answer_no_reply,
+            grains_have_one_activation_across_silos,
+            retired_grains_move_to_their_next_caller,
+            grains_no_silo_hosts_are_undelivered,
+        );
+    };
+    (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::conformance::Harness>::run(
+                    $crate::conformance::$scenario::<$harness>,
+                );
+            }
+        )*
     };
     (@tests $harness:ty; $($scenario:ident),* $(,)?) => {
         $(

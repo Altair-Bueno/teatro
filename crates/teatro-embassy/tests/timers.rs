@@ -120,6 +120,7 @@ struct Clock {
 impl Silo for Clock {
     type Binding = Embassy;
     type Config = SiloConfig;
+    type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Embassy {
         &self.binding

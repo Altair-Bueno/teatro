@@ -77,6 +77,7 @@ extern crate alloc;
 mod activation;
 mod activator;
 mod binding;
+mod cluster;
 mod config;
 #[cfg(feature = "conformance")]
 pub mod conformance;
@@ -88,18 +89,26 @@ mod placement;
 mod spawner;
 
 pub use activation::{local, shared};
-pub use activator::{Activator, ActivatorApi, ActivatorRequest, Drain, Resolve, Retired};
+pub use activator::{
+    Activator, ActivatorApi, ActivatorRequest, Drain, Evict, Resolve, Retired, Settled, Settlement,
+};
 pub use binding::{
     Binding, Capacity, Channels, LocalTask, Route, SendChannels, SendTask, Silo, Spawn, SpawnLocal,
 };
+pub use cluster::{
+    Answer, BufferOf, Calls, CallsApi, CallsRequest, Cluster, CodecOf, Decoder, Directory, Expect,
+    Exposed, Forget, Ingress, Ingresses, Joining, Links, Network, PeerOf, Standalone, Unencodable,
+    Wire,
+};
 pub use config::{
-    HostConfig, HostConfigWith, HostSettings, SiloConfig, SiloConfigWith, SiloSettings,
+    ClusterConfig, ClusterConfigWith, ClusterSettings, HostConfig, HostConfigWith, HostSettings,
+    SiloConfig, SiloConfigWith, SiloSettings,
 };
 pub use context::{Awaiting, Client, Cx, LocalPending, Responder, SendPending};
 pub use driver::{LocalDriver, LocalTasks};
 pub use host::{
     Boot, Done, Envelope, Finished, Host, Inbox, Mailbox, Reply, ReplyReceiver, ReplySender,
-    Resolution, Resolver, Running, Stop, Stopper,
+    Resolution, Resolved, Resolver, Running, Stop, Stopper,
 };
 pub use placement::Placed;
 pub use spawner::{Refused, Spawner};

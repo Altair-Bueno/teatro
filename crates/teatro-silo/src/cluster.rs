@@ -1,0 +1,314 @@
+//! What a silo needs to take part in a cluster: the types its frames carry,
+//! the encodings of the messages it sends, and the grains that move frames
+//! between it and its peers.
+
+mod calls;
+mod ingress;
+
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::fmt;
+use core::hash::Hash;
+
+use teatro::runtime::{Codec, Decode, Encode};
+use teatro::system::{DirectoryApi, IngressApi, LinkApi};
+use teatro::{Anywhere, GrainInterface, Message, NextTo, SiloOnly, Worker};
+
+pub use calls::{Answer, Calls, CallsApi, CallsRequest, Expect, Forget};
+pub use ingress::{Exposed, Ingress};
+pub(crate) use ingress::{local, shared};
+
+use crate::binding::{Capacity, Silo};
+use crate::config::ClusterSettings;
+use crate::host::{Host, Reply};
+
+/// The types a silo's frames carry across its links.
+///
+/// A silo that never leaves its process uses [`Standalone`].
+pub trait Cluster: 'static {
+    /// Encoding of keys, messages and replies on the wire. A clustered
+    /// silo can only register grains whose messages to grains on other
+    /// silos it can encode.
+    type Codec: Codec + Send + Sync + 'static;
+    /// Owned bytes of a frame: a `Vec<u8>`, or shared bytes.
+    type Buffer: AsRef<[u8]> + From<Vec<u8>> + Clone + fmt::Debug + Send + Sync + 'static;
+    /// Address of a peer silo.
+    type Peer: Clone + Eq + Hash + fmt::Debug + Send + Sync + 'static;
+}
+
+/// The cluster of a silo that has no peers.
+///
+/// Its codec claims every type and encodes none, so a standalone silo never
+/// asks its grains' messages for an encoding, and never needs one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Standalone;
+
+/// A [`Standalone`] silo was asked to encode or decode a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Unencodable;
+
+impl fmt::Display for Unencodable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a standalone silo encodes nothing")
+    }
+}
+
+impl core::error::Error for Unencodable {}
+
+impl Codec for Standalone {
+    type Error = Unencodable;
+}
+
+impl<T: ?Sized> Encode<T> for Standalone {
+    fn encode(&self, _: &T, _: &mut [u8]) -> Result<usize, Unencodable> {
+        Err(Unencodable)
+    }
+}
+
+impl<T> Decode<T> for Standalone {
+    fn decode(&self, _: &[u8]) -> Result<T, Unencodable> {
+        Err(Unencodable)
+    }
+}
+
+impl Cluster for Standalone {
+    type Codec = Self;
+    type Buffer = Vec<u8>;
+    type Peer = Infallible;
+}
+
+/// Codec of silo `S`.
+pub type CodecOf<S> = <<S as Silo>::Cluster as Cluster>::Codec;
+
+/// Frame buffer of silo `S`.
+pub type BufferOf<S> = <<S as Silo>::Cluster as Cluster>::Buffer;
+
+/// Peer address of silo `S`.
+pub type PeerOf<S> = <<S as Silo>::Cluster as Cluster>::Peer;
+
+/// The host of a silo's links to its peers.
+pub type Links<S> = Host<LinkApi<BufferOf<S>, PeerOf<S>>, S>;
+
+/// The host of a silo's view of the directory.
+pub type Directory<S> = Host<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>;
+
+/// The host of a silo's ingress grain.
+pub type Ingresses<S> = Host<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
+
+/// Encode `value` with `codec` into a buffer of at most `limit` bytes.
+pub(crate) fn encode<B, D, T>(codec: &D, value: &T, limit: usize) -> Option<B>
+where
+    B: From<Vec<u8>>,
+    D: Encode<T>,
+    T: ?Sized,
+{
+    let mut bytes = vec![0; limit];
+    let written = codec.encode(value, &mut bytes).ok()?;
+    bytes.truncate(written);
+    Some(B::from(bytes))
+}
+
+/// How message `M` to grains of interface `I` crosses a link from silo `S`,
+/// decided by the interface's placement.
+///
+/// Placements whose grains other silos reach require the codec of `S` to
+/// encode the key, the message and its reply; [`SiloOnly`] capabilities
+/// never leave their silo and require nothing. A standalone silo's codec
+/// satisfies every requirement.
+pub trait Wire<S: Silo, I: GrainInterface, M: Message> {
+    /// The encoded key and message, or `None` when they cannot cross a
+    /// link.
+    fn request(
+        codec: &CodecOf<S>,
+        key: &I::Key,
+        msg: &M,
+        limit: usize,
+    ) -> Option<(BufferOf<S>, BufferOf<S>)>;
+
+    /// The encoded reply, or `None` when it cannot cross a link.
+    fn reply(codec: &CodecOf<S>, reply: &M::Reply, limit: usize) -> Option<BufferOf<S>>;
+
+    /// The reply read back from `bytes`.
+    fn decode_reply(codec: &CodecOf<S>, bytes: &[u8]) -> Option<M::Reply>;
+}
+
+impl<S: Silo, I: GrainInterface, M: Message> Wire<S, I, M> for SiloOnly {
+    fn request(_: &CodecOf<S>, _: &I::Key, _: &M, _: usize) -> Option<(BufferOf<S>, BufferOf<S>)> {
+        None
+    }
+
+    fn reply(_: &CodecOf<S>, _: &M::Reply, _: usize) -> Option<BufferOf<S>> {
+        None
+    }
+
+    fn decode_reply(_: &CodecOf<S>, _: &[u8]) -> Option<M::Reply> {
+        None
+    }
+}
+
+macro_rules! remote_wire {
+    ($placement:ty $(, $param:ident)?) => {
+        impl<S, I, M $(, $param)?> Wire<S, I, M> for $placement
+        where
+            S: Silo,
+            I: GrainInterface,
+            M: Message,
+            CodecOf<S>: Encode<I::Key> + Encode<M> + Encode<M::Reply> + Decode<M::Reply>,
+        {
+            fn request(
+                codec: &CodecOf<S>,
+                key: &I::Key,
+                msg: &M,
+                limit: usize,
+            ) -> Option<(BufferOf<S>, BufferOf<S>)> {
+                Some((encode(codec, key, limit)?, encode(codec, msg, limit)?))
+            }
+
+            fn reply(codec: &CodecOf<S>, reply: &M::Reply, limit: usize) -> Option<BufferOf<S>> {
+                encode(codec, reply, limit)
+            }
+
+            fn decode_reply(codec: &CodecOf<S>, bytes: &[u8]) -> Option<M::Reply> {
+                codec.decode(bytes).ok()
+            }
+        }
+    };
+}
+
+remote_wire!(Anywhere);
+remote_wire!(Worker);
+remote_wire!(NextTo<C>, C);
+
+/// A reply encoded for the wire, travelling in a [`Reply`] back to the
+/// sink that sends it to the caller's silo.
+pub(crate) struct Encoded<B>(pub(crate) B);
+
+/// Decodes the reply of one awaited call.
+pub type Decoder<S> = fn(&CodecOf<S>, &[u8]) -> Option<Reply>;
+
+/// The [`Decoder`] for replies to message `M` sent to grains of `I`.
+pub(crate) fn decoder<S, I, M>() -> Decoder<S>
+where
+    S: Silo,
+    I: GrainInterface<Placement: Wire<S, I, M>>,
+    M: Message<Reply: Send>,
+{
+    |codec, bytes| {
+        <I::Placement as Wire<S, I, M>>::decode_reply(codec, bytes)
+            .map(|reply| Reply(Box::new(reply)))
+    }
+}
+
+/// A silo's part in its cluster: who it is, how it encodes, and the grains
+/// that reach its peers. Built by [`local::network`](crate::local::network)
+/// or [`shared::network`](crate::shared::network) and returned by
+/// [`Silo::network`].
+pub struct Network<S: Silo> {
+    pub(crate) me: PeerOf<S>,
+    pub(crate) codec: CodecOf<S>,
+    pub(crate) entropy: fn() -> u64,
+    pub(crate) frame_limit: usize,
+    pub(crate) links: Links<S>,
+    pub(crate) directory: Directory<S>,
+    pub(crate) calls: Host<CallsApi<S>, S>,
+    pub(crate) ingress: Ingresses<S>,
+}
+
+impl<S: Silo> fmt::Debug for Network<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Network")
+            .field("me", &self.me)
+            .field("frame_limit", &self.frame_limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Silo> Network<S> {
+    /// The address of this silo among its peers.
+    pub const fn me(&self) -> &PeerOf<S> {
+        &self.me
+    }
+
+    /// The host of the silo's ingress grain, where links deliver the frames
+    /// they read.
+    pub const fn ingress(&self) -> &Ingresses<S> {
+        &self.ingress
+    }
+}
+
+/// Finds the host of `J` on silo `S`, if the silo has one, so futures that
+/// move between threads hold a function rather than a reference.
+pub(crate) type Reach<J, S> = fn(&'static S) -> Option<&'static Host<J, S>>;
+
+/// The host the silo routes `J` to.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it is a `Reach`, whose other implementations may find no host"
+)]
+pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
+    silo: &'static S,
+) -> Option<&'static Host<J, S>> {
+    Some(crate::binding::Route::<J>::host(silo))
+}
+
+/// The silo's links.
+pub(crate) fn links<S: Silo>(silo: &'static S) -> Option<&'static Links<S>> {
+    silo.network().map(|network| &network.links)
+}
+
+/// The silo's view of the directory.
+pub(crate) fn directory<S: Silo>(silo: &'static S) -> Option<&'static Directory<S>> {
+    silo.network().map(|network| &network.directory)
+}
+
+/// The silo's ingress grain.
+pub(crate) fn ingress<S: Silo>(silo: &'static S) -> Option<&'static Ingresses<S>> {
+    silo.network().map(|network| &network.ingress)
+}
+
+/// The silo's calls grain.
+pub(crate) fn calls<S: Silo>(silo: &'static S) -> Option<&'static Host<CallsApi<S>, S>> {
+    silo.network().map(|network| &network.calls)
+}
+
+/// What a silo needs to join a cluster, given to
+/// [`local::network`](crate::local::network) or
+/// [`shared::network`](crate::shared::network).
+pub struct Joining<S: Silo, C: ClusterSettings> {
+    /// The address of this silo among its peers.
+    pub me: PeerOf<S>,
+    /// The codec of its frames.
+    pub codec: CodecOf<S>,
+    /// A source of random correlation ids for calls to other silos, such as
+    /// the operating system's or a hardware random number generator.
+    pub entropy: fn() -> u64,
+    /// Settings of the silo's part in the cluster.
+    pub config: C,
+    /// Links to its peers, keyed by peer.
+    pub links: Links<S>,
+    /// The silo's view of the cluster's directory.
+    pub directory: Directory<S>,
+}
+
+impl<S: Silo, C: ClusterSettings> fmt::Debug for Joining<S, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Joining")
+            .field("me", &self.me)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Which grains of an interface a silo advertises it may host, given the
+/// capabilities it hosts.
+pub(crate) type Eligibility<S> =
+    fn(&'static S, &CodecOf<S>, usize) -> Vec<teatro::system::Eligible<BufferOf<S>>>;
+
+/// The capacity of the table of awaited calls, as a bound on its length.
+pub(crate) const fn bound(capacity: Capacity) -> Option<usize> {
+    match capacity {
+        Capacity::Bounded(n) => Some(n.get()),
+        Capacity::Unbounded => None,
+    }
+}

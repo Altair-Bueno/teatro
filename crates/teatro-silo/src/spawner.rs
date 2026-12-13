@@ -39,7 +39,8 @@ impl<F: Future<Output = ()> + 'static> Grain for Spawner<F> {
 
 impl<F: Future<Output = ()> + 'static> Pinned for Spawner<F> {}
 
-impl<S> LocalDispatch<Cx<S, SpawnApi<LocalTask>>, Responder> for Spawner<LocalTask>
+impl<S> LocalDispatch<Cx<S, SpawnApi<LocalTask>>, Responder<S, SpawnApi<LocalTask>>>
+    for Spawner<LocalTask>
 where
     S: Silo<Binding: SpawnLocal>,
 {
@@ -51,7 +52,7 @@ where
         &mut self,
         Run(task): Run<LocalTask>,
         cx: &mut Cx<S, SpawnApi<LocalTask>>,
-        responder: &mut Responder,
+        responder: &mut Responder<S, SpawnApi<LocalTask>>,
     ) -> impl Future<Output = Result<(), Refused>> {
         let spawned = cx.silo().binding().spawn_local(task);
         ready(match spawned {
@@ -67,13 +68,13 @@ where
         &self,
         request: Run<LocalTask>,
         _: &mut Cx<S, SpawnApi<LocalTask>>,
-        _: &mut Responder,
+        _: &mut Responder<S, SpawnApi<LocalTask>>,
     ) -> impl Future<Output = Result<Result<(), Refused>, Run<LocalTask>>> {
         ready(Err(request))
     }
 }
 
-impl<S> Dispatch<Cx<S, SpawnApi<SendTask>>, Responder> for Spawner<SendTask>
+impl<S> Dispatch<Cx<S, SpawnApi<SendTask>>, Responder<S, SpawnApi<SendTask>>> for Spawner<SendTask>
 where
     S: Silo<Binding: Spawn> + Sync,
 {
@@ -85,7 +86,7 @@ where
         &mut self,
         Run(task): Run<SendTask>,
         cx: &mut Cx<S, SpawnApi<SendTask>>,
-        responder: &mut Responder,
+        responder: &mut Responder<S, SpawnApi<SendTask>>,
     ) -> impl Future<Output = Result<(), Refused>> + Send {
         let spawned = cx.silo().binding().spawn(task);
         ready(match spawned {
@@ -101,7 +102,7 @@ where
         &self,
         request: Run<SendTask>,
         _: &mut Cx<S, SpawnApi<SendTask>>,
-        _: &mut Responder,
+        _: &mut Responder<S, SpawnApi<SendTask>>,
     ) -> impl Future<Output = Result<Result<(), Refused>, Run<SendTask>>> + Send {
         ready(Err(request))
     }

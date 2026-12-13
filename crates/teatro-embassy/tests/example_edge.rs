@@ -119,6 +119,7 @@ struct Edge {
 impl Silo for Edge {
     type Binding = Embassy;
     type Config = SiloConfig;
+    type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Embassy {
         &self.binding

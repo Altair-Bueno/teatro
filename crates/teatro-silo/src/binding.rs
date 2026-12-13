@@ -7,6 +7,7 @@ use core::time::Duration;
 
 use teatro::GrainInterface;
 
+use crate::cluster::{Cluster, Network};
 use crate::config::SiloSettings;
 use crate::host::Host;
 
@@ -157,12 +158,21 @@ pub trait Silo: Sized + 'static {
     type Binding: Binding;
     /// Settings of the silo, usually a [`SiloConfig`](crate::SiloConfig).
     type Config: SiloSettings;
+    /// What its frames carry across links: [`Standalone`](crate::Standalone)
+    /// for a silo without peers.
+    type Cluster: Cluster;
 
     /// The silo's binding.
     fn binding(&self) -> &Self::Binding;
 
     /// The silo's settings.
     fn config(&self) -> &Self::Config;
+
+    /// The silo's part in its cluster, or `None` for a silo without peers,
+    /// whose messages to grains it does not host are handed back.
+    fn network(&self) -> Option<&Network<Self>> {
+        None
+    }
 }
 
 /// The silo hosts, or knows how to reach, grains of interface `I`.
