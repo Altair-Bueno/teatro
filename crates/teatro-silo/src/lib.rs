@@ -87,6 +87,7 @@ mod driver;
 mod host;
 mod placement;
 mod spawner;
+mod topic;
 
 pub use activation::{local, shared};
 pub use activator::{
@@ -113,4 +114,5 @@ pub use host::{
 };
 pub use placement::Placed;
 pub use spawner::{Refused, Spawner};
+pub use topic::{Publisher, Stream, StreamApi, StreamRequest, Subscriber};
 pub use teatro::runtime::activated;

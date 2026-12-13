@@ -1,0 +1,560 @@
+//! Two silos on a multi-thread runtime publishing and subscribing through
+//! the cluster's own topic backend, with frames encoded by postcard.
+
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+
+use core::future::{Future, poll_fn, ready};
+use core::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use teatro::runtime::{
+    Access, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint, Respond,
+};
+use teatro::system::{
+    Delivery, Presence, Publish, Receive, Silos, SpawnApi, StoreApi, SubscriptionApi,
+    Subscriptions, Topic, TopicApi,
+};
+use teatro::{Accepts, Activation as _, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply};
+use teatro_silo::conformance::{KitClaims, KitClaimsApi, KitDirectory, KitLink, KitPeer};
+use teatro_silo::{
+    Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host, HostConfig,
+    Joining, Network, Publisher, Route, SendTask, Silo, SiloConfig, Stream, StreamApi, Subscriber,
+    shared,
+};
+use teatro_tokio::{MemoryStore, StdChannels, Tokio};
+
+/// Encodes with postcard whatever serde can.
+#[derive(Debug, Clone, Copy, Default)]
+struct Postcard;
+
+impl Codec for Postcard {
+    type Error = postcard::Error;
+}
+
+impl<T: Serialize + ?Sized> Encode<T> for Postcard {
+    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
+        postcard::to_slice(value, buf).map(|written| written.len())
+    }
+}
+
+impl<T: DeserializeOwned> Decode<T> for Postcard {
+    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+/// Numbers said on channels keyed by number.
+enum Chatter {}
+
+impl Topic for Chatter {
+    const NAMESPACE: &'static str = "pool.chatter";
+    type Key = u32;
+    type Item = u32;
+}
+
+type Peers = Silos<KitPeer>;
+
+macro_rules! message {
+    ($name:ident $(($field:ty))?, $id:literal, $reply:ty) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct $name $(($field))?;
+
+        impl Message for $name {
+            const NAME: &'static str = $id;
+            type Reply = $reply;
+        }
+
+        impl Accepts<$name> for ListenerApi {}
+
+        impl From<$name> for ListenerRequest {
+            fn from(msg: $name) -> Self {
+                Self::$name(msg)
+            }
+        }
+    };
+}
+
+/// What a listener heard: items, with the context it subscribed with, and
+/// silos joining or leaving.
+type Log = (Vec<(u32, u32)>, Vec<Presence<KitPeer>>);
+
+message!(Listen(u32), "pool.listener.listen", bool);
+message!(Unlisten(u32), "pool.listener.unlisten", bool);
+message!(Watch, "pool.listener.watch", bool);
+message!(Logged, "pool.listener.logged", Log);
+
+/// An item of [`Chatter`], with the context its listener subscribed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Heard(u32, u32);
+
+impl Message for Heard {
+    const NAME: &'static str = "pool.listener.heard";
+    type Reply = ();
+}
+
+impl From<(u32, u32)> for Heard {
+    fn from((context, item): (u32, u32)) -> Self {
+        Self(context, item)
+    }
+}
+
+impl Delivery<Chatter> for Heard {
+    type Context = u32;
+}
+
+impl Accepts<Heard> for ListenerApi {}
+
+impl From<Heard> for ListenerRequest {
+    fn from(msg: Heard) -> Self {
+        Self::Heard(msg)
+    }
+}
+
+/// A silo joining or leaving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen(Presence<KitPeer>);
+
+impl Message for Seen {
+    const NAME: &'static str = "pool.listener.seen";
+    type Reply = ();
+}
+
+impl From<((), Presence<KitPeer>)> for Seen {
+    fn from(((), presence): ((), Presence<KitPeer>)) -> Self {
+        Self(presence)
+    }
+}
+
+impl Delivery<Peers> for Seen {
+    type Context = ();
+}
+
+impl Accepts<Seen> for ListenerApi {}
+
+impl From<Seen> for ListenerRequest {
+    fn from(msg: Seen) -> Self {
+        Self::Seen(msg)
+    }
+}
+
+/// A grain listening to [`Chatter`] and to silos joining and leaving.
+enum ListenerApi {}
+
+impl GrainInterface for ListenerApi {
+    const NAME: &'static str = "pool.listener";
+    const VERSION: u16 = 1;
+    type Key = u32;
+    type Request = ListenerRequest;
+    type Placement = Anywhere;
+}
+
+#[derive(Debug)]
+enum ListenerRequest {
+    Listen(Listen),
+    Unlisten(Unlisten),
+    Watch(Watch),
+    Logged(Logged),
+    Heard(Heard),
+    Seen(Seen),
+}
+
+fn decode<M: DeserializeOwned + Into<ListenerRequest>>(
+    payload: &[u8],
+) -> Result<ListenerRequest, DecodeError<postcard::Error>> {
+    Decode::<M>::decode(&Postcard, payload)
+        .map(Into::into)
+        .map_err(DecodeError::Codec)
+}
+
+impl DecodeRequest<Postcard> for ListenerApi {
+    fn decode_request(
+        _: &Postcard,
+        message: Fingerprint,
+        payload: &[u8],
+    ) -> Result<ListenerRequest, DecodeError<postcard::Error>> {
+        match message {
+            m if m == Fingerprint::message::<Listen>() => decode::<Listen>(payload),
+            m if m == Fingerprint::message::<Unlisten>() => decode::<Unlisten>(payload),
+            m if m == Fingerprint::message::<Watch>() => decode::<Watch>(payload),
+            m if m == Fingerprint::message::<Logged>() => decode::<Logged>(payload),
+            _ => Err(DecodeError::UnknownMessage),
+        }
+    }
+
+    fn decode_delivery(
+        codec: &Postcard,
+        message: Fingerprint,
+        context: &[u8],
+        item: &[u8],
+    ) -> Result<ListenerRequest, DecodeError<postcard::Error>> {
+        if message == Fingerprint::message::<Heard>() {
+            let context = Decode::<u32>::decode(codec, context).map_err(DecodeError::Codec)?;
+            let item = Decode::<u32>::decode(codec, item).map_err(DecodeError::Codec)?;
+            return Ok(Heard(context, item).into());
+        }
+        if message == Fingerprint::message::<Seen>() {
+            let presence = Decode::<Presence<KitPeer>>::decode(codec, item)
+                .map_err(DecodeError::Codec)?;
+            return Ok(Seen(presence).into());
+        }
+        Err(DecodeError::UnknownMessage)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct Listener {
+    heard: Vec<(u32, u32)>,
+    seen: Vec<Presence<KitPeer>>,
+}
+
+impl Grain for Listener {
+    type Interface = ListenerApi;
+    type Error = NoReply;
+}
+
+impl teatro::Virtual for Listener {}
+
+impl<R> Dispatch<Cx<Pool, ListenerApi>, R> for Listener
+where
+    R: Respond<Listen>
+        + Respond<Unlisten>
+        + Respond<Watch>
+        + Respond<Logged>
+        + Respond<Heard>
+        + Respond<Seen>
+        + Send,
+{
+    fn access(request: &ListenerRequest) -> Access {
+        match request {
+            ListenerRequest::Logged(_) => Access::Read,
+            ListenerRequest::Listen(_)
+            | ListenerRequest::Unlisten(_)
+            | ListenerRequest::Watch(_)
+            | ListenerRequest::Heard(_)
+            | ListenerRequest::Seen(_) => Access::Write,
+        }
+    }
+
+    async fn dispatch(
+        &mut self,
+        request: ListenerRequest,
+        cx: &mut Cx<Pool, ListenerApi>,
+        responder: &mut R,
+    ) -> Result<(), NoReply> {
+        let me = cx.id().clone();
+        match request {
+            ListenerRequest::Listen(Listen(stream)) => {
+                let context = me.key() * 10;
+                let subscribed =
+                    Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
+                        .await;
+                Respond::<Listen>::respond(responder, subscribed.is_ok());
+            }
+            ListenerRequest::Unlisten(Unlisten(stream)) => {
+                let unsubscribed =
+                    Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me)
+                        .await;
+                Respond::<Unlisten>::respond(responder, unsubscribed.is_ok());
+            }
+            ListenerRequest::Watch(_) => {
+                let subscribed =
+                    Subscriptions::<Peers, ListenerApi, Seen>::subscribe(cx, &(), &me, ()).await;
+                Respond::<Watch>::respond(responder, subscribed.is_ok());
+            }
+            ListenerRequest::Heard(heard) => {
+                self.heard.push((heard.0, heard.1));
+                Respond::<Heard>::respond(responder, ());
+            }
+            ListenerRequest::Seen(Seen(presence)) => {
+                self.seen.push(presence);
+                Respond::<Seen>::respond(responder, ());
+            }
+            ListenerRequest::Logged(_) => {
+                Respond::<Logged>::respond(responder, (self.heard.clone(), self.seen.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn query(
+        &self,
+        request: ListenerRequest,
+        _: &mut Cx<Pool, ListenerApi>,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), NoReply>, ListenerRequest>> + Send {
+        ready(match request {
+            ListenerRequest::Logged(_) => {
+                Respond::<Logged>::respond(responder, (self.heard.clone(), self.seen.clone()));
+                Ok(Ok(()))
+            }
+            write @ (ListenerRequest::Listen(_)
+            | ListenerRequest::Unlisten(_)
+            | ListenerRequest::Watch(_)
+            | ListenerRequest::Heard(_)
+            | ListenerRequest::Seen(_)) => Err(write),
+        })
+    }
+}
+
+const LEFT: KitPeer = 1;
+const RIGHT: KitPeer = 2;
+
+/// What the pool's silos carry across links.
+enum PoolCluster {}
+
+impl Cluster for PoolCluster {
+    type Codec = Postcard;
+    type Buffer = Vec<u8>;
+    type Peer = KitPeer;
+}
+
+/// A silo of the pool.
+struct Pool {
+    binding: Tokio,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<SendTask>, Self>,
+    listeners: Host<ListenerApi, Self>,
+    listener_store: Host<StoreApi<Listener>, Self>,
+    chatter: Host<TopicApi<Chatter>, Self>,
+    chatter_subscriptions: Host<SubscriptionApi<Chatter, Vec<u8>>, Self>,
+    chatter_streams: Host<StreamApi<Chatter, Vec<u8>>, Self>,
+    chatter_store: Host<StoreApi<Stream<Chatter, Self>>, Self>,
+    peers: Host<TopicApi<Peers>, Self>,
+    peer_subscriptions: Host<SubscriptionApi<Peers, Vec<u8>>, Self>,
+    peer_streams: Host<StreamApi<Peers, Vec<u8>>, Self>,
+    peer_store: Host<StoreApi<Stream<Peers, Self>>, Self>,
+    claims: Host<KitClaimsApi, Self>,
+    network: Option<Network<Self>>,
+}
+
+impl Silo for Pool {
+    type Binding = Tokio;
+    type Config = SiloConfig;
+    type Cluster = PoolCluster;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+}
+
+macro_rules! routes {
+    ($($interface:ty => $field:ident),* $(,)?) => {
+        $(
+            impl Route<$interface> for Pool {
+                fn host(&self) -> &Host<$interface, Self> {
+                    &self.$field
+                }
+            }
+        )*
+    };
+}
+
+routes! {
+    SpawnApi<SendTask> => spawner,
+    ListenerApi => listeners,
+    StoreApi<Listener> => listener_store,
+    TopicApi<Chatter> => chatter,
+    SubscriptionApi<Chatter, Vec<u8>> => chatter_subscriptions,
+    StreamApi<Chatter, Vec<u8>> => chatter_streams,
+    StoreApi<Stream<Chatter, Pool>> => chatter_store,
+    TopicApi<Peers> => peers,
+    SubscriptionApi<Peers, Vec<u8>> => peer_subscriptions,
+    StreamApi<Peers, Vec<u8>> => peer_streams,
+    StoreApi<Stream<Peers, Pool>> => peer_store,
+    KitClaimsApi => claims,
+}
+
+type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
+type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+
+/// A host of pinned grains `shared` already started, or new ones.
+fn share<I: GrainInterface>(
+    shared: Option<&Host<I, Pool>>,
+    own: impl FnOnce() -> Host<I, Pool>,
+) -> Host<I, Pool> {
+    shared.and_then(Host::share).unwrap_or_else(own)
+}
+
+/// A silo of the pool, not yet started, sharing the stores and directory
+/// backend of `shared` when given.
+fn member(
+    binding: Tokio,
+    me: KitPeer,
+    shared: Option<&'static Pool>,
+    peers: Vec<(KitPeer, Frames)>,
+) -> (&'static Pool, Boot<Pool>) {
+    let mut boot = Boot::new();
+    let config = HostConfig::default;
+    let listener_store = share(shared.map(|other| &other.listener_store), || {
+        shared::pin_all(&mut boot, config(), MemoryStore::<Listener>::default())
+    });
+    let chatter_store = share(shared.map(|other| &other.chatter_store), || {
+        shared::pin_all(&mut boot, config(), MemoryStore::<Stream<Chatter, Pool>>::default())
+    });
+    let peer_store = share(shared.map(|other| &other.peer_store), || {
+        shared::pin_all(&mut boot, config(), MemoryStore::<Stream<Peers, Pool>>::default())
+    });
+    let claims = share(shared.map(|other| &other.claims), || {
+        shared::pin_all(&mut boot, config(), KitClaims::default())
+    });
+    let links = shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(me, peers));
+    let directory = shared::pin_all(&mut boot, config(), KitDirectory::new(me));
+    let mut exposed = Exposed::new();
+    shared::expose::<ListenerApi, Pool>(&mut exposed);
+    shared::expose::<StreamApi<Chatter, Vec<u8>>, Pool>(&mut exposed);
+    shared::expose::<StreamApi<Peers, Vec<u8>>, Pool>(&mut exposed);
+    let joining = Joining {
+        me,
+        codec: Postcard,
+        entropy: teatro_tokio::entropy,
+        config: ClusterConfig::default(),
+        links,
+        directory,
+    };
+    let network = shared::network(&mut boot, joining, exposed);
+    let silo: &'static Pool = Box::leak(Box::new(Pool {
+        binding,
+        config: SiloConfig::builder()
+            .response_timeout(Duration::from_secs(2))
+            .build(),
+        spawner: shared::spawner(&mut boot, config()),
+        listeners: shared::host_virtual::<Listener, _>(&mut boot, config()),
+        listener_store,
+        chatter: shared::pin_all(&mut boot, config(), Publisher::<Chatter, Pool>::default()),
+        chatter_subscriptions: shared::pin_all(
+            &mut boot,
+            config(),
+            Subscriber::<Chatter, Pool>::default(),
+        ),
+        chatter_streams: shared::host_virtual::<Stream<Chatter, Pool>, _>(&mut boot, config()),
+        chatter_store,
+        peers: shared::pin_all(&mut boot, config(), Publisher::<Peers, Pool>::default()),
+        peer_subscriptions: shared::pin_all(
+            &mut boot,
+            config(),
+            Subscriber::<Peers, Pool>::default(),
+        ),
+        peer_streams: shared::host_virtual::<Stream<Peers, Pool>, _>(&mut boot, config()),
+        peer_store,
+        claims,
+        network: Some(network),
+    }));
+    (silo, boot)
+}
+
+/// Deliver every frame arriving on `frames` to `silo`.
+fn read(silo: &'static Pool, mut frames: Inbox) {
+    tokio::spawn(async move {
+        let client = Client::new(silo);
+        while let Some(Receive { from, frame }) =
+            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+        {
+            let _refused = client.receive(from, frame).await;
+        }
+    });
+}
+
+/// Two started silos.
+fn pool() -> (Client<Pool>, Client<Pool>) {
+    let binding = Tokio::new(tokio::runtime::Handle::current());
+    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
+    let (left, left_boot) = member(binding.clone(), LEFT, None, peers());
+    let (right, right_boot) = member(binding, RIGHT, Some(left), peers());
+    let _left_running = left_boot.start(left).unwrap();
+    let _right_running = right_boot.start(right).unwrap();
+    read(left, left_frames);
+    read(right, right_frames);
+    (Client::new(left), Client::new(right))
+}
+
+async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+where
+    M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
+    ListenerApi: Accepts<M>,
+{
+    let awaiting = client
+        .request(&GrainId::<ListenerApi>::new(key), msg)
+        .await
+        .map_err(|_| NoReply)?;
+    awaiting.reply().await
+}
+
+async fn say(client: Client<Pool>, stream: u32, item: u32) {
+    let said = client
+        .request(&GrainId::<TopicApi<Chatter>>::new(stream), Publish(item))
+        .await
+        .unwrap();
+    assert_eq!(said.reply().await, Ok(()));
+}
+
+/// Wait until `check` holds, for up to two seconds.
+async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
+    for _ in 0..400 {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
+async fn heard(client: Client<Pool>, key: u32) -> Vec<(u32, u32)> {
+    ask(client, key, Logged).await.map_or_default(|(heard, _)| heard)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribers_on_every_silo_hear_what_any_silo_publishes() {
+    let (left, right) = pool();
+    assert_eq!(ask(left, 1, Listen(5)).await, Ok(true));
+    assert_eq!(ask(right, 2, Listen(5)).await, Ok(true));
+    say(right, 5, 42).await;
+    assert!(eventually(|| async { heard(left, 1).await == [(10, 42)] }).await);
+    assert!(eventually(|| async { heard(right, 2).await == [(20, 42)] }).await);
+    say(left, 5, 43).await;
+    assert!(eventually(|| async { heard(right, 2).await == [(20, 42), (20, 43)] }).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsubscribed_grains_hear_nothing_more() {
+    let (left, right) = pool();
+    assert_eq!(ask(left, 1, Listen(6)).await, Ok(true));
+    assert_eq!(ask(right, 2, Listen(6)).await, Ok(true));
+    say(left, 6, 1).await;
+    assert!(eventually(|| async { heard(right, 2).await == [(20, 1)] }).await);
+    assert_eq!(ask(right, 2, Unlisten(6)).await, Ok(true));
+    say(right, 6, 2).await;
+    assert!(eventually(|| async { heard(left, 1).await == [(10, 1), (10, 2)] }).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(heard(right, 2).await, [(20, 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grains_hear_silos_join_and_leave() {
+    let (left, right) = pool();
+    assert_eq!(ask(left, 3, Watch).await, Ok(true));
+    for presence in [Presence::Joined(RIGHT), Presence::Left(RIGHT)] {
+        let published = right
+            .request(&GrainId::<TopicApi<Peers>>::new(()), Publish(presence))
+            .await
+            .unwrap();
+        assert_eq!(published.reply().await, Ok(()));
+    }
+    let seen = || async { ask(left, 3, Logged).await.map(|(_, seen)| seen) };
+    assert!(
+        eventually(|| async {
+            seen().await == Ok(vec![Presence::Joined(RIGHT), Presence::Left(RIGHT)])
+        })
+        .await
+    );
+}
