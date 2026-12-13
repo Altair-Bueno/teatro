@@ -46,8 +46,8 @@ use teatro::{
 
 use crate::{
     Awaits, Binding, Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host,
-    HostConfig, HostSettings, Joining, LocalTask, Loss, Network, Responder, Route, Running, Sends,
-    LocalStreamApi, Locals, Publisher, Silo, SiloConfig, SpawnLocal, Stream, StreamApi, Subscriber,
+    HostConfig, HostSettings, Joining, LocalStreamApi, LocalTask, Locals, Loss, Network, Publisher,
+    Responder, Route, Running, Sends, Silo, SiloConfig, SpawnLocal, Stream, StreamApi, Subscriber,
     Undeliverable, local,
 };
 
@@ -326,9 +326,10 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Ki
             CounterRequest::Listen(Listen(stream)) => {
                 let me = cx.id().clone();
                 let key = *me.key();
-                let subscribed =
-                    LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(cx, &stream, &me, key)
-                        .await;
+                let subscribed = LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(
+                    cx, &stream, &me, key,
+                )
+                .await;
                 cx.persist(Persistence::Skip);
                 Respond::<Listen>::respond(responder, subscribed.is_ok());
             }
@@ -730,7 +731,11 @@ impl<B: Binding + SpawnLocal> TickHosts<B> {
         let config = HostConfig::default;
         Self {
             ticks: local::pin_all(boot, config(), Publisher::<Ticks, Kit<B>>::default()),
-            tick_subscriptions: local::pin_all(boot, config(), Subscriber::<Ticks, Kit<B>>::default()),
+            tick_subscriptions: local::pin_all(
+                boot,
+                config(),
+                Subscriber::<Ticks, Kit<B>>::default(),
+            ),
             tick_streams: local::host_virtual::<Stream<Ticks, Kit<B>>, _>(boot, config()),
             tick_locals: local::pin_all(boot, config(), Locals::<Ticks, Kit<B>>::default()),
         }
@@ -1087,9 +1092,18 @@ async fn tick<B: Binding>(client: Client<Kit<B>>, stream: u32, item: u32) {
 pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 41, Listen(7)).await, Ok(true));
-    assert_eq!(ask::<B, CounterApi, _>(client, 42, Listen(7)).await, Ok(true));
-    assert_eq!(ask::<B, CounterApi, _>(client, 43, Listen(8)).await, Ok(true));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 41, Listen(7)).await,
+        Ok(true)
+    );
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 42, Listen(7)).await,
+        Ok(true)
+    );
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 43, Listen(8)).await,
+        Ok(true)
+    );
     tick(client, 7, 5).await;
     assert!(
         eventually(silo.binding(), || async {
@@ -1100,9 +1114,17 @@ pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding
         count(client, 41).await,
         count(client, 42).await
     );
-    assert_eq!(ask::<B, CounterApi, _>(client, 42, Unlisten(7)).await, Ok(true));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 42, Unlisten(7)).await,
+        Ok(true)
+    );
     tick(client, 7, 2).await;
-    assert!(eventually(silo.binding(), || async { count(client, 41).await == Ok(7) }).await);
+    assert!(
+        eventually(silo.binding(), || async {
+            count(client, 41).await == Ok(7)
+        })
+        .await
+    );
     silo.binding().sleep(Duration::from_millis(20)).await;
     assert_eq!(count(client, 42).await, Ok(5));
     assert_eq!(count(client, 43).await, Ok(0));
@@ -1112,11 +1134,25 @@ pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding
 pub async fn subscribing_twice_delivers_once<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 44, Listen(9)).await, Ok(true));
-    assert_eq!(ask::<B, CounterApi, _>(client, 44, Listen(9)).await, Ok(true));
-    assert_eq!(ask::<B, CounterApi, _>(client, 45, Listen(9)).await, Ok(true));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 44, Listen(9)).await,
+        Ok(true)
+    );
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 44, Listen(9)).await,
+        Ok(true)
+    );
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 45, Listen(9)).await,
+        Ok(true)
+    );
     tick(client, 9, 3).await;
-    assert!(eventually(silo.binding(), || async { count(client, 45).await == Ok(3) }).await);
+    assert!(
+        eventually(silo.binding(), || async {
+            count(client, 45).await == Ok(3)
+        })
+        .await
+    );
     silo.binding().sleep(Duration::from_millis(20)).await;
     assert_eq!(count(client, 44).await, Ok(3));
 }
@@ -2298,7 +2334,11 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             local::pin_all(&mut boot, config(), KitClaims::default())
         });
         let tick_store = shared_or(shared.map(|other| &other.tick_store), || {
-            local::pin_all(&mut boot, config(), KitStore::<Stream<Ticks, Self>>::default())
+            local::pin_all(
+                &mut boot,
+                config(),
+                KitStore::<Stream<Ticks, Self>>::default(),
+            )
         });
         let tick_hosts = TickHosts::new(&mut boot);
         let peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
@@ -2610,7 +2650,10 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
     let interface = Fingerprint::interface::<CounterApi>();
     let claimed = directory(left, Claim::new(interface, counter_key(11))).await;
     assert_eq!(claimed, Ok(Ok(())));
-    assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Err(NoReply));
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, 11, Add(1)).await,
+        Err(NoReply)
+    );
     assert!(eventually(&binding, || async { count(right, LOST).await == Ok(1) }).await);
 }
 
@@ -2696,8 +2739,14 @@ pub async fn subscribers_hear_items_from_other_silos<H: Harness>(binding: H::Bin
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
-    assert_eq!(ask::<_, CounterApi, _>(left, 47, Listen(11)).await, Ok(true));
-    assert_eq!(ask::<_, CounterApi, _>(right, 48, Listen(11)).await, Ok(true));
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, 47, Listen(11)).await,
+        Ok(true)
+    );
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, 48, Listen(11)).await,
+        Ok(true)
+    );
     tick(right, 11, 4).await;
     tick(left, 11, 1).await;
     let counts = || async { (count(left, 47).await, count(right, 48).await) };
@@ -2706,7 +2755,10 @@ pub async fn subscribers_hear_items_from_other_silos<H: Harness>(binding: H::Bin
         "{:?}",
         counts().await
     );
-    assert_eq!(ask::<_, CounterApi, _>(right, 48, Unlisten(11)).await, Ok(true));
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, 48, Unlisten(11)).await,
+        Ok(true)
+    );
     tick(right, 11, 2).await;
     assert!(eventually(&binding, || async { count(left, 47).await == Ok(7) }).await);
     assert_eq!(count(right, 48).await, Ok(5));

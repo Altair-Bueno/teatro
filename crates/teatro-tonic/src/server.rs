@@ -10,8 +10,8 @@ use teatro_silo::{Binding, Boot, Client, Cluster, Envelope, Mailbox, SendChannel
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
-use tonic_health::pb::health_server::HealthServer;
 use tonic_health::ServingStatus;
+use tonic_health::pb::health_server::HealthServer;
 use tonic_health::server::{HealthReporter, HealthService};
 
 use crate::config::TonicSettings;

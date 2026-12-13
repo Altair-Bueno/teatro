@@ -18,7 +18,6 @@ use teatro::system::{
     Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Frame, Header, Kind,
     LinkApi, Locate, Loss, Release, SpawnApi, StoreApi, Transmit, Undeliverable,
 };
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use teatro::{
     Accepts, Activated, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply, OnSilo, Pinned,
     SiloOnly, Virtual,
@@ -29,10 +28,11 @@ use teatro_silo::{
 };
 use teatro_tokio::{MemoryStore, Tokio};
 use teatro_tonic::{Listener, Peer, TonicConfig, TonicLink};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tonic::transport::Endpoint;
+use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
-use tonic_health::pb::HealthCheckRequest;
-use tonic::transport::Endpoint;
 
 /// Encodes with postcard whatever serde can.
 #[derive(Debug, Clone, Copy, Default)]
@@ -498,10 +498,7 @@ fn node_with(
 }
 
 /// [`node`], telling `lost` of every frame it reports undelivered.
-fn reporting(
-    me: Peer,
-    lost: UnboundedSender<Undeliverable<Peer>>,
-) -> (&'static Node, Boot<Node>) {
+fn reporting(me: Peer, lost: UnboundedSender<Undeliverable<Peer>>) -> (&'static Node, Boot<Node>) {
     build(me, false, None, &localhost(), Some(lost))
 }
 
@@ -772,13 +769,15 @@ async fn drained_silos_report_not_serving() {
     let running = serve(silo, boot, ear);
     let link = "teatro.link.v1.Link";
     assert!(
-        eventually(|| async { health(&address, link).await == Some(ServingStatus::Serving) })
-            .await
+        eventually(|| async { health(&address, link).await == Some(ServingStatus::Serving) }).await
     );
     assert_eq!(health(&address, "").await, Some(ServingStatus::Serving));
     running.drain().await;
     assert_eq!(health(&address, "").await, Some(ServingStatus::NotServing));
-    assert_eq!(health(&address, link).await, Some(ServingStatus::NotServing));
+    assert_eq!(
+        health(&address, link).await,
+        Some(ServingStatus::NotServing)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

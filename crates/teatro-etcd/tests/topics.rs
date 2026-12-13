@@ -30,8 +30,8 @@ use teatro_etcd::{EtcdConfig, EtcdDirectory};
 use teatro_silo::conformance::{KitLink, KitPeer};
 use teatro_silo::{
     Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host, HostConfig,
-    Joining, LocalStreamApi, Locals, Network, Publisher, Route, Running, SendTask, Silo, SiloConfig, Stream, StreamApi,
-    Subscriber, shared,
+    Joining, LocalStreamApi, Locals, Network, Publisher, Route, Running, SendTask, Silo,
+    SiloConfig, Stream, StreamApi, Subscriber, shared,
 };
 use teatro_tokio::{MemoryStore, StdChannels, Tokio};
 use tokio::process::{Child, Command};

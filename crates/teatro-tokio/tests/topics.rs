@@ -22,8 +22,7 @@ use teatro_silo::conformance::{KitClaims, KitClaimsApi, KitDirectory, KitLink, K
 use teatro_silo::{
     Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host, HostConfig,
     Joining, LocalStreamApi, Locals, Network, Publisher, Route, SendTask, Silo, SiloConfig, Stream,
-    StreamApi, Subscriber,
-    shared,
+    StreamApi, Subscriber, shared,
 };
 use teatro_tokio::{MemoryStore, StdChannels, Tokio};
 

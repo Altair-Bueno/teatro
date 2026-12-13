@@ -114,8 +114,8 @@ pub use host::{
 };
 pub use placement::Placed;
 pub use spawner::{Refused, Spawner};
+pub use teatro::runtime::activated;
 pub use topic::{
     Attach, Attachment, Detach, EncodeItem, Fanout, LocalStreamApi, LocalStreamRequest, Locals,
     Publisher, Stream, StreamApi, StreamRequest, Subscriber,
 };
-pub use teatro::runtime::activated;

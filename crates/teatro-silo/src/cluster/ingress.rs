@@ -16,12 +16,8 @@ use crate::host::{Envelope, Relocate, Sink};
 
 /// Builds the task that delivers one incoming frame to its grain, telling
 /// the hooks given when it drops the frame.
-pub(crate) type Inbound<S, F> = fn(
-    &'static S,
-    PeerOf<S>,
-    Frame<BufferOf<S>, PeerOf<S>>,
-    &'static [OnUndelivered<S>],
-) -> F;
+pub(crate) type Inbound<S, F> =
+    fn(&'static S, PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>, &'static [OnUndelivered<S>]) -> F;
 
 /// Tell every hook in `hooks` that the frame described by `header`, sent
 /// first by `origin`, was dropped for `loss`.

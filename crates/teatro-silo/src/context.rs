@@ -344,13 +344,8 @@ where
     R: Outcome<M>,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    let sent = local::forward_to::<K, S, _>(
-        silo,
-        to,
-        (context, outcome),
-        None,
-        outcome_of::<S, M, K, R>,
-    );
+    let sent =
+        local::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     Box::pin(async move {
         if let Err(local::Refusal::Remote(_, to, (context, outcome))) = sent.await {
             outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
@@ -396,13 +391,8 @@ where
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
 {
-    let sent = shared::forward_to::<K, S, _>(
-        silo,
-        to,
-        (context, outcome),
-        None,
-        outcome_of::<S, M, K, R>,
-    );
+    let sent =
+        shared::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     Box::pin(async move {
         if let Err(shared::Refusal::Remote(_, to, (context, outcome))) = sent.await {
             outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);

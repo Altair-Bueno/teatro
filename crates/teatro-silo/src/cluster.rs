@@ -13,8 +13,8 @@ use core::fmt;
 use core::hash::Hash;
 
 use teatro::runtime::{Codec, Decode, Encode};
-pub use teatro::system::{Loss, Undeliverable};
 use teatro::system::{DirectoryApi, IngressApi, LinkApi};
+pub use teatro::system::{Loss, Undeliverable};
 use teatro::{Anywhere, GrainInterface, Message, NextTo, SiloOnly, Worker};
 
 pub use calls::{Answer, Calls, CallsApi, CallsRequest, Expect, Forget};
