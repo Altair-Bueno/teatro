@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 teatro = { workspace = true, features = ["serde"] }
 embedded-hal-async = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "alloc"] }
 
 [dev-dependencies]
 postcard = { workspace = true }

@@ -5,6 +5,7 @@ use core::future::{Future, ready};
 use core::time::Duration;
 
 use embedded_hal_async::i2c::{ErrorKind, I2c};
+use serde::{Deserialize, Serialize};
 use teatro::runtime::{self, Access, LocalDispatch, Respond};
 use teatro::system::{Start, TimerApi};
 use teatro::{
@@ -27,7 +28,7 @@ pub const VERIFY_TIMER: &str = "verify-power";
 pub const POWER_REGISTER: u8 = 0x10;
 
 /// Power last applied to the unit. This is the persisted state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Device {
     power: Option<Power>,
 }

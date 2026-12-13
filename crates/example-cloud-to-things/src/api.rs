@@ -216,7 +216,7 @@ impl GrainInterface for DeviceApi {
 }
 
 /// Mailbox of [`DeviceApi`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum DeviceRequest {
     /// See [`SetPower`].
     SetPower(SetPower),

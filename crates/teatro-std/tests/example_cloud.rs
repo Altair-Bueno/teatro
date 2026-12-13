@@ -1,0 +1,267 @@
+//! The cloud grains of the example on the thread-pool binding: the
+//! stateless gateway calls the installation, which sends to devices and
+//! publishes dead letters.
+
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+
+extern crate alloc;
+
+use alloc::sync::Arc;
+use core::convert::Infallible;
+use core::future::{Future, ready};
+use core::time::Duration;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use example_cloud_to_things::api::{
+    DeadLetters, DeviceApi, DeviceDisconnected, DeviceId, DeviceRequest, GatewayApi,
+    GetDevicePower, GetPower, InstallationApi, InstallationId, PostPower, Power, RefreshPower,
+    SetPower, Timestamp, VerifyPower,
+};
+use example_cloud_to_things::cloud::{Gateway, Installation};
+use futures_executor::ThreadPool;
+use teatro::runtime::{Access, Dispatch, Respond};
+use teatro::system::{Publish, StoreApi, TopicApi};
+use teatro::{
+    Accepts, Activated, Activation, Clock, Grain, GrainId, GrainInterface, Message, NoReply, Pinned,
+};
+use teatro_silo::{Client, Host, Route, Silo, shared};
+use teatro_std::{MemoryStore, Threads, block_on};
+
+#[derive(Default)]
+struct Wires {
+    commands: Mutex<Vec<(DeviceId, Power)>>,
+    letters: Mutex<Vec<DeviceDisconnected>>,
+}
+
+/// Devices that record commands and report the power they were told.
+struct Devices(Arc<Wires>);
+
+impl Grain for Devices {
+    type Interface = DeviceApi;
+    type Error = Infallible;
+}
+
+impl Pinned for Devices {}
+
+impl<C, R> Dispatch<C, R> for Devices
+where
+    C: Activation<Interface = DeviceApi>,
+    R: Respond<SetPower> + Respond<GetPower> + Respond<VerifyPower> + Respond<Activated>,
+{
+    fn access(_: &DeviceRequest) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        request: DeviceRequest,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        let device = *cx.id().key();
+        let mut commands = self.0.commands.lock().unwrap();
+        match request {
+            DeviceRequest::SetPower(SetPower(power)) => {
+                commands.push((device, power));
+                Respond::<SetPower>::respond(responder, ());
+            }
+            DeviceRequest::GetPower(_) => {
+                let last = commands
+                    .iter()
+                    .rev()
+                    .find(|(d, _)| *d == device)
+                    .map(|(_, p)| *p);
+                Respond::<GetPower>::respond(responder, last.map(|_| Power::Off));
+            }
+            DeviceRequest::VerifyPower(_) => Respond::<VerifyPower>::respond(responder, ()),
+            DeviceRequest::Activated(_) => Respond::<Activated>::respond(responder, ()),
+        }
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        request: DeviceRequest,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Infallible>, DeviceRequest>> + Send {
+        ready(Err(request))
+    }
+}
+
+/// The dead-letter streams, recording what is published.
+struct Letters(Arc<Wires>);
+
+impl Grain for Letters {
+    type Interface = TopicApi<DeadLetters>;
+    type Error = Infallible;
+}
+
+impl Pinned for Letters {}
+
+impl<C, R: Respond<Publish<DeadLetters>>> Dispatch<C, R> for Letters {
+    fn access(_: &Publish<DeadLetters>) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        Publish(letter): Publish<DeadLetters>,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        self.0.letters.lock().unwrap().push(letter);
+        Respond::<Publish<DeadLetters>>::respond(responder, ());
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        request: Publish<DeadLetters>,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Infallible>, Publish<DeadLetters>>> + Send {
+        ready(Err(request))
+    }
+}
+
+struct Cloud {
+    binding: Threads,
+    gateways: Host<GatewayApi, Self>,
+    installations: Host<InstallationApi, Self>,
+    store: Host<StoreApi<Installation>, Self>,
+    devices: Host<DeviceApi, Self>,
+    letters: Host<TopicApi<DeadLetters>, Self>,
+}
+
+impl Silo for Cloud {
+    type Binding = Threads;
+
+    fn binding(&self) -> &Threads {
+        &self.binding
+    }
+
+    fn response_timeout(&self) -> Duration {
+        Duration::from_secs(2)
+    }
+}
+
+impl Clock for Cloud {
+    type Instant = Timestamp;
+
+    fn now(&self) -> Timestamp {
+        Timestamp(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+macro_rules! routes {
+    ($($interface:ty => $field:ident),* $(,)?) => {
+        $(
+            impl Route<$interface> for Cloud {
+                fn host(&self) -> &Host<$interface, Self> {
+                    &self.$field
+                }
+            }
+        )*
+    };
+}
+
+routes! {
+    GatewayApi => gateways,
+    InstallationApi => installations,
+    StoreApi<Installation> => store,
+    DeviceApi => devices,
+    TopicApi<DeadLetters> => letters,
+}
+
+const ONLINE: DeviceId = DeviceId(7);
+const OFFLINE: DeviceId = DeviceId(8);
+const HOME: InstallationId = InstallationId(1);
+
+fn cloud() -> (Client<Cloud>, Arc<Wires>) {
+    let wires = Arc::new(Wires::default());
+    let silo: &'static Cloud = Box::leak(Box::new(Cloud {
+        binding: Threads::new(ThreadPool::new().unwrap()),
+        gateways: Host::new(),
+        installations: Host::new(),
+        store: Host::new(),
+        devices: Host::new(),
+        letters: Host::new(),
+    }));
+    shared::pin(silo, None, MemoryStore::<Installation>::default());
+    shared::pin(silo, Some(ONLINE), Devices(Arc::clone(&wires)));
+    shared::pin(silo, None, Letters(Arc::clone(&wires)));
+    shared::host_virtual::<Installation, _>(silo);
+    shared::host_stateless::<Gateway, _>(silo);
+    (Client::new(silo), wires)
+}
+
+fn ask<I, M>(client: Client<Cloud>, key: I::Key, msg: M) -> Result<M::Reply, NoReply>
+where
+    Cloud: Route<I>,
+    I: Accepts<M> + GrainInterface<Key: core::hash::Hash>,
+    M: Message,
+{
+    let awaiting = client
+        .request(&GrainId::<I>::new(key), msg)
+        .map_err(|_| NoReply)?;
+    block_on(awaiting.reply())
+}
+
+#[test]
+fn the_gateway_switches_a_device_through_its_installation() {
+    let (client, wires) = cloud();
+    let post = PostPower {
+        device: ONLINE,
+        power: Power::On,
+    };
+    assert_eq!(ask::<GatewayApi, _>(client, HOME, post), Ok(()));
+    assert_eq!(*wires.commands.lock().unwrap(), [(ONLINE, Power::On)]);
+    let get = GetDevicePower { device: ONLINE };
+    assert_eq!(
+        ask::<InstallationApi, _>(client, HOME, get),
+        Ok(Some(Power::On))
+    );
+}
+
+#[test]
+fn an_unreachable_device_gets_a_dead_letter_and_no_state() {
+    let (client, wires) = cloud();
+    let post = PostPower {
+        device: OFFLINE,
+        power: Power::On,
+    };
+    assert_eq!(ask::<GatewayApi, _>(client, HOME, post), Err(NoReply));
+    let letters = wires.letters.lock().unwrap().clone();
+    assert_eq!(letters.len(), 1);
+    assert_eq!(
+        (letters[0].installation, letters[0].device),
+        (HOME, OFFLINE)
+    );
+    let get = GetDevicePower { device: OFFLINE };
+    assert_eq!(ask::<InstallationApi, _>(client, HOME, get), Ok(None));
+}
+
+#[test]
+fn a_refresh_records_the_power_the_device_reports() {
+    let (client, _wires) = cloud();
+    let post = PostPower {
+        device: ONLINE,
+        power: Power::On,
+    };
+    assert_eq!(ask::<GatewayApi, _>(client, HOME, post), Ok(()));
+    let refresh = RefreshPower { device: ONLINE };
+    assert_eq!(ask::<InstallationApi, _>(client, HOME, refresh), Ok(()));
+    let get = GetDevicePower { device: ONLINE };
+    let reported = (0..50).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        let power = ask::<InstallationApi, _>(client, HOME, get);
+        (power == Ok(Some(Power::Off))).then_some(power)
+    });
+    assert_eq!(reported, Some(Ok(Some(Power::Off))));
+}

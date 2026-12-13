@@ -3,6 +3,8 @@
 use alloc::collections::BTreeMap;
 use core::future::{Future, ready};
 
+use serde::{Deserialize, Serialize};
+
 use teatro::runtime::{Access, Dispatch, Respond};
 use teatro::system::{Publish, TopicApi};
 use teatro::{
@@ -61,7 +63,7 @@ where
 
 /// Power last commanded to, or reported by, each device of an installation.
 /// This map is the persisted state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Installation {
     devices: BTreeMap<DeviceId, Power>,
 }

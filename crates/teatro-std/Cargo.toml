@@ -1,0 +1,25 @@
+[package]
+name = "teatro-std"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Standard-library binding and in-memory system grains for teatro silos."
+
+[dependencies]
+teatro = { workspace = true }
+teatro-silo = { workspace = true }
+futures-executor = { workspace = true, features = ["std", "thread-pool"] }
+futures-timer = { workspace = true }
+futures-util = { workspace = true, features = ["alloc"] }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+teatro-silo = { workspace = true, features = ["conformance"] }
+example-cloud-to-things = { path = "../example-cloud-to-things" }
+embedded-hal-async = { workspace = true }
+
+[lints]
+workspace = true
