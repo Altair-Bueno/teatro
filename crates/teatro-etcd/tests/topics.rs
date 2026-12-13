@@ -1,0 +1,605 @@
+//! Silos sharing a directory kept in a private etcd, with a grain
+//! subscribed to the [`Silos`] topic through the cluster's own topic
+//! backend hearing silos join and leave as etcd tells.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stderr,
+    reason = "test fixtures fail loudly and say why they skip"
+)]
+
+use core::future::{Future, poll_fn, ready};
+use core::time::Duration;
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use teatro::runtime::{
+    Access, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint, Respond,
+};
+use teatro::system::{
+    Delivery, DirectoryApi, Presence, Receive, Silos, SpawnApi, StoreApi, SubscriptionApi,
+    Subscriptions, TopicApi,
+};
+use teatro::{
+    Accepts, Activation as _, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply,
+};
+use teatro_etcd::{EtcdConfig, EtcdDirectory};
+use teatro_silo::conformance::{KitLink, KitPeer};
+use teatro_silo::{
+    Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host, HostConfig,
+    Joining, Network, Publisher, Route, Running, SendTask, Silo, SiloConfig, Stream, StreamApi,
+    Subscriber, shared,
+};
+use teatro_tokio::{MemoryStore, StdChannels, Tokio};
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+
+/// Encodes with postcard whatever serde can.
+#[derive(Debug, Clone, Copy, Default)]
+struct Postcard;
+
+impl Codec for Postcard {
+    type Error = postcard::Error;
+}
+
+impl<T: Serialize + ?Sized> Encode<T> for Postcard {
+    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
+        postcard::to_slice(value, buf).map(|written| written.len())
+    }
+}
+
+impl<T: DeserializeOwned> Decode<T> for Postcard {
+    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+type Peers = Silos<KitPeer>;
+
+/// Subscribe to [`Silos`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Watch;
+
+impl Message for Watch {
+    const NAME: &'static str = "pool.watcher.watch";
+    type Reply = bool;
+}
+
+/// Every silo joining or leaving heard so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Logged;
+
+impl Message for Logged {
+    const NAME: &'static str = "pool.watcher.logged";
+    type Reply = Vec<Presence<KitPeer>>;
+}
+
+/// A silo joining or leaving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen(Presence<KitPeer>);
+
+impl Message for Seen {
+    const NAME: &'static str = "pool.watcher.seen";
+    type Reply = ();
+}
+
+impl From<((), Presence<KitPeer>)> for Seen {
+    fn from(((), presence): ((), Presence<KitPeer>)) -> Self {
+        Self(presence)
+    }
+}
+
+impl Delivery<Peers> for Seen {
+    type Context = ();
+}
+
+/// A grain listening to silos joining and leaving.
+enum WatcherApi {}
+
+impl GrainInterface for WatcherApi {
+    const NAME: &'static str = "pool.watcher";
+    const VERSION: u16 = 1;
+    type Key = u32;
+    type Request = WatcherRequest;
+    type Placement = Anywhere;
+}
+
+#[derive(Debug)]
+enum WatcherRequest {
+    Watch(Watch),
+    Logged(Logged),
+    Seen(Seen),
+}
+
+impl Accepts<Watch> for WatcherApi {}
+impl Accepts<Logged> for WatcherApi {}
+impl Accepts<Seen> for WatcherApi {}
+
+impl From<Watch> for WatcherRequest {
+    fn from(msg: Watch) -> Self {
+        Self::Watch(msg)
+    }
+}
+
+impl From<Logged> for WatcherRequest {
+    fn from(msg: Logged) -> Self {
+        Self::Logged(msg)
+    }
+}
+
+impl From<Seen> for WatcherRequest {
+    fn from(msg: Seen) -> Self {
+        Self::Seen(msg)
+    }
+}
+
+impl DecodeRequest<Postcard> for WatcherApi {
+    fn decode_request(
+        codec: &Postcard,
+        message: Fingerprint,
+        payload: &[u8],
+    ) -> Result<WatcherRequest, DecodeError<postcard::Error>> {
+        match message {
+            m if m == Fingerprint::message::<Watch>() => Decode::<Watch>::decode(codec, payload)
+                .map(Into::into)
+                .map_err(DecodeError::Codec),
+            m if m == Fingerprint::message::<Logged>() => Decode::<Logged>::decode(codec, payload)
+                .map(Into::into)
+                .map_err(DecodeError::Codec),
+            _ => Err(DecodeError::UnknownMessage),
+        }
+    }
+
+    fn decode_delivery(
+        codec: &Postcard,
+        message: Fingerprint,
+        _: &[u8],
+        item: &[u8],
+    ) -> Result<WatcherRequest, DecodeError<postcard::Error>> {
+        if message == Fingerprint::message::<Seen>() {
+            let presence =
+                Decode::<Presence<KitPeer>>::decode(codec, item).map_err(DecodeError::Codec)?;
+            return Ok(Seen(presence).into());
+        }
+        Err(DecodeError::UnknownMessage)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct Watcher {
+    seen: Vec<Presence<KitPeer>>,
+}
+
+impl Grain for Watcher {
+    type Interface = WatcherApi;
+    type Error = NoReply;
+}
+
+impl teatro::Virtual for Watcher {}
+
+impl<R> Dispatch<Cx<Pool, WatcherApi>, R> for Watcher
+where
+    R: Respond<Watch> + Respond<Logged> + Respond<Seen> + Send,
+{
+    fn access(request: &WatcherRequest) -> Access {
+        match request {
+            WatcherRequest::Logged(_) => Access::Read,
+            WatcherRequest::Watch(_) | WatcherRequest::Seen(_) => Access::Write,
+        }
+    }
+
+    async fn dispatch(
+        &mut self,
+        request: WatcherRequest,
+        cx: &mut Cx<Pool, WatcherApi>,
+        responder: &mut R,
+    ) -> Result<(), NoReply> {
+        let me = cx.id().clone();
+        match request {
+            WatcherRequest::Watch(_) => {
+                let subscribed =
+                    Subscriptions::<Peers, WatcherApi, Seen>::subscribe(cx, &(), &me, ()).await;
+                Respond::<Watch>::respond(responder, subscribed.is_ok());
+            }
+            WatcherRequest::Seen(Seen(presence)) => {
+                self.seen.push(presence);
+                Respond::<Seen>::respond(responder, ());
+            }
+            WatcherRequest::Logged(_) => {
+                Respond::<Logged>::respond(responder, self.seen.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn query(
+        &self,
+        request: WatcherRequest,
+        _: &mut Cx<Pool, WatcherApi>,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), NoReply>, WatcherRequest>> + Send {
+        ready(match request {
+            WatcherRequest::Logged(_) => {
+                Respond::<Logged>::respond(responder, self.seen.clone());
+                Ok(Ok(()))
+            }
+            write @ (WatcherRequest::Watch(_) | WatcherRequest::Seen(_)) => Err(write),
+        })
+    }
+}
+
+const LEFT: KitPeer = 1;
+const RIGHT: KitPeer = 2;
+const THIRD: KitPeer = 3;
+
+/// What the pool's silos carry across links.
+enum PoolCluster {}
+
+impl Cluster for PoolCluster {
+    type Codec = Postcard;
+    type Buffer = Vec<u8>;
+    type Peer = KitPeer;
+}
+
+type Dir = DirectoryApi<Vec<u8>, KitPeer>;
+type Etcd = EtcdDirectory<Vec<u8>, KitPeer, Postcard>;
+
+/// A silo of the pool.
+struct Pool {
+    binding: Tokio,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<SendTask>, Self>,
+    watchers: Host<WatcherApi, Self>,
+    watcher_store: Host<StoreApi<Watcher>, Self>,
+    peers: Host<TopicApi<Peers>, Self>,
+    peer_subscriptions: Host<SubscriptionApi<Peers, Vec<u8>>, Self>,
+    peer_streams: Host<StreamApi<Peers, Vec<u8>>, Self>,
+    peer_store: Host<StoreApi<Stream<Peers, Self>>, Self>,
+    directory: Host<Dir, Self>,
+    network: Option<Network<Self>>,
+}
+
+impl Silo for Pool {
+    type Binding = Tokio;
+    type Config = SiloConfig;
+    type Cluster = PoolCluster;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+}
+
+macro_rules! routes {
+    ($($interface:ty => $field:ident),* $(,)?) => {
+        $(
+            impl Route<$interface> for Pool {
+                fn host(&self) -> &Host<$interface, Self> {
+                    &self.$field
+                }
+            }
+        )*
+    };
+}
+
+routes! {
+    SpawnApi<SendTask> => spawner,
+    WatcherApi => watchers,
+    StoreApi<Watcher> => watcher_store,
+    TopicApi<Peers> => peers,
+    SubscriptionApi<Peers, Vec<u8>> => peer_subscriptions,
+    StreamApi<Peers, Vec<u8>> => peer_streams,
+    StoreApi<Stream<Peers, Pool>> => peer_store,
+    Dir => directory,
+}
+
+type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
+type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+
+/// A private etcd on free local ports, killed when dropped.
+struct Server {
+    child: Child,
+    endpoint: String,
+    data: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _killed = self.child.start_kill();
+        let _removed = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn etcd_binary() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("TEATRO_ETCD") {
+        return Some(PathBuf::from(path));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("etcd"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Start a private etcd, or `None` when no etcd binary is found.
+async fn server() -> Option<Server> {
+    let Some(binary) = etcd_binary() else {
+        eprintln!("skipped: no etcd binary; install etcd or set TEATRO_ETCD");
+        return None;
+    };
+    for _ in 0..5 {
+        if let Some(server) = start(&binary).await {
+            return Some(server);
+        }
+    }
+    panic!("etcd did not start");
+}
+
+async fn start(binary: &std::path::Path) -> Option<Server> {
+    let (client, peer) = (free_port(), free_port());
+    let data = std::env::temp_dir().join(format!(
+        "teatro-etcd-topics-{}-{client}",
+        std::process::id()
+    ));
+    let client_url = format!("http://127.0.0.1:{client}");
+    let peer_url = format!("http://127.0.0.1:{peer}");
+    let child = Command::new(binary)
+        .arg("--name=teatro")
+        .arg(format!("--data-dir={}", data.display()))
+        .arg(format!("--listen-client-urls={client_url}"))
+        .arg(format!("--advertise-client-urls={client_url}"))
+        .arg(format!("--listen-peer-urls={peer_url}"))
+        .arg(format!("--initial-advertise-peer-urls={peer_url}"))
+        .arg(format!("--initial-cluster=teatro={peer_url}"))
+        .arg("--log-level=error")
+        .arg("--unsafe-no-fsync")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut server = Server {
+        child,
+        endpoint: client_url,
+        data,
+    };
+    for _ in 0..400 {
+        if !matches!(server.child.try_wait(), Ok(None)) {
+            return None;
+        }
+        if let Ok(mut client) = etcd_client::Client::connect([&server.endpoint], None).await
+            && client.get("/", None).await.is_ok()
+        {
+            return Some(server);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    None
+}
+
+async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
+    let etcd = EtcdConfig::builder()
+        .endpoints(vec![endpoint.to_owned()])
+        .cluster(cluster.to_owned())
+        .request_timeout(Duration::from_millis(250))
+        .connect_timeout(Duration::from_millis(500))
+        .keepalive_every(Duration::from_millis(200))
+        .build();
+    EtcdDirectory::connect(
+        &me,
+        Postcard,
+        teatro_tokio::entropy,
+        &ClusterConfig::default(),
+        &etcd,
+    )
+    .await
+    .unwrap()
+}
+
+/// A host of pinned grains `shared` already started, or new ones.
+fn share<I: GrainInterface>(
+    shared: Option<&Host<I, Pool>>,
+    own: impl FnOnce() -> Host<I, Pool>,
+) -> Host<I, Pool> {
+    shared.and_then(Host::share).unwrap_or_else(own)
+}
+
+/// A silo of the pool, not yet started, sharing the stores of `shared`.
+fn member(
+    binding: Tokio,
+    me: KitPeer,
+    shared: Option<&'static Pool>,
+    peers: Vec<(KitPeer, Frames)>,
+    etcd: Etcd,
+) -> (&'static Pool, Boot<Pool>) {
+    let mut boot = Boot::new();
+    let config = HostConfig::default;
+    let watcher_store = share(shared.map(|other| &other.watcher_store), || {
+        shared::pin_all(&mut boot, config(), MemoryStore::<Watcher>::default())
+    });
+    let peer_store = share(shared.map(|other| &other.peer_store), || {
+        shared::pin_all(
+            &mut boot,
+            config(),
+            MemoryStore::<Stream<Peers, Pool>>::default(),
+        )
+    });
+    let links = shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(me, peers));
+    let directory = shared::pin_all(&mut boot, config(), etcd);
+    let mut exposed = Exposed::new();
+    shared::expose::<WatcherApi, Pool>(&mut exposed);
+    shared::expose::<StreamApi<Peers, Vec<u8>>, Pool>(&mut exposed);
+    let joining = Joining {
+        me,
+        codec: Postcard,
+        entropy: teatro_tokio::entropy,
+        config: ClusterConfig::default(),
+        links,
+        directory: directory.share().unwrap(),
+    };
+    let network = shared::network(&mut boot, joining, exposed);
+    let silo: &'static Pool = Box::leak(Box::new(Pool {
+        binding,
+        config: SiloConfig::builder()
+            .response_timeout(Duration::from_secs(2))
+            .build(),
+        spawner: shared::spawner(&mut boot, config()),
+        watchers: shared::host_virtual::<Watcher, _>(&mut boot, config()),
+        watcher_store,
+        peers: shared::pin_all(&mut boot, config(), Publisher::<Peers, Pool>::default()),
+        peer_subscriptions: shared::pin_all(
+            &mut boot,
+            config(),
+            Subscriber::<Peers, Pool>::default(),
+        ),
+        peer_streams: shared::host_virtual::<Stream<Peers, Pool>, _>(&mut boot, config()),
+        peer_store,
+        directory,
+        network: Some(network),
+    }));
+    (silo, boot)
+}
+
+/// Deliver every frame arriving on `frames` to `silo`.
+fn read(silo: &'static Pool, mut frames: Inbox) {
+    tokio::spawn(async move {
+        let client = Client::new(silo);
+        while let Some(Receive { from, frame }) =
+            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+        {
+            let _refused = client.receive(from, frame).await;
+        }
+    });
+}
+
+/// Background work of the pool, stopped when dropped.
+struct Tasks(Vec<JoinHandle<()>>);
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+where
+    M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
+    WatcherApi: Accepts<M>,
+{
+    let awaiting = client
+        .request(&GrainId::<WatcherApi>::new(key), msg)
+        .await
+        .map_err(|_| NoReply)?;
+    awaiting.reply().await
+}
+
+/// A silo joining or leaving, whatever revision it came with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Joined(KitPeer),
+    Left(KitPeer),
+}
+
+impl From<&Presence<KitPeer>> for Change {
+    fn from(presence: &Presence<KitPeer>) -> Self {
+        match *presence {
+            Presence::Joined { silo, .. } => Self::Joined(silo),
+            Presence::Left { silo, .. } => Self::Left(silo),
+        }
+    }
+}
+
+/// What the watcher heard once it heard `count` changes, or after five
+/// seconds, plus anything arriving shortly after.
+async fn heard(client: Client<Pool>, count: usize) -> Vec<Presence<KitPeer>> {
+    for _ in 0..1000 {
+        if ask(client, 3, Logged).await.unwrap().len() >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ask(client, 3, Logged).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribers_hear_every_silo_join_and_leave_once() {
+    let Some(server) = server().await else {
+        return;
+    };
+    let cluster = format!("topics-{}", free_port());
+    let binding = Tokio::new(tokio::runtime::Handle::current());
+    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
+    let left_etcd = connect(LEFT, &server.endpoint, &cluster).await;
+    let right_etcd = connect(RIGHT, &server.endpoint, &cluster).await;
+    let mut tasks = Tasks(vec![
+        tokio::spawn(left_etcd.keepalive()),
+        tokio::spawn(right_etcd.keepalive()),
+    ]);
+    let publishers = [left_etcd.publisher(), right_etcd.publisher()];
+    let (left, left_boot) = member(binding.clone(), LEFT, None, peers(), left_etcd);
+    let (right, right_boot) = member(binding, RIGHT, Some(left), peers(), right_etcd);
+    let _left_running: Running<Pool> = left_boot.start(left).unwrap();
+    let _right_running: Running<Pool> = right_boot.start(right).unwrap();
+    read(left, left_frames);
+    read(right, right_frames);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let mut watched = false;
+    for _ in 0..400 {
+        if ask(left, 3, Watch).await == Ok(true) {
+            watched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(watched, "the watcher could not subscribe");
+    for (publisher, client) in publishers.into_iter().zip([left, right]) {
+        tasks.0.push(tokio::spawn(publisher.publish(client)));
+    }
+    let third = connect(THIRD, &server.endpoint, &cluster).await;
+    let joined = heard(left, 3).await;
+    assert_eq!(
+        joined.iter().map(Change::from).collect::<Vec<_>>(),
+        [
+            Change::Joined(LEFT),
+            Change::Joined(RIGHT),
+            Change::Joined(THIRD)
+        ]
+    );
+    third.revoke().await.unwrap();
+    let all = heard(left, 4).await;
+    assert_eq!(
+        all.iter().map(Change::from).collect::<Vec<_>>(),
+        [
+            Change::Joined(LEFT),
+            Change::Joined(RIGHT),
+            Change::Joined(THIRD),
+            Change::Left(THIRD)
+        ]
+    );
+    assert!(
+        all.windows(2)
+            .all(|pair| pair[0].revision() < pair[1].revision()),
+        "revisions out of order: {all:?}"
+    );
+}
