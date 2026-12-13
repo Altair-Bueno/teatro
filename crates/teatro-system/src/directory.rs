@@ -229,13 +229,45 @@ impl<B, P> From<Locate<B, P>> for DirectoryRequest<B, P> {
 impl<B: 'static, P: 'static> Accepts<Locate<B, P>> for DirectoryApi<B, P> {}
 
 /// A silo joining or leaving the cluster.
+///
+/// Each event carries the `revision` of the cluster's presence history it
+/// came from: revisions grow with every change, and an event published
+/// again (after its publisher failed over, say) keeps its revision. A
+/// subscriber that remembers the highest revision it handled drops every
+/// event at or below it, and so sees each change once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Presence<P> {
     /// The silo advertised for the first time, or again after leaving.
-    Joined(P),
+    Joined {
+        /// The silo.
+        silo: P,
+        /// Where the change sits in the cluster's presence history.
+        revision: u64,
+    },
     /// The silo's leases lapsed or were withdrawn.
-    Left(P),
+    Left {
+        /// The silo.
+        silo: P,
+        /// Where the change sits in the cluster's presence history.
+        revision: u64,
+    },
+}
+
+impl<P> Presence<P> {
+    /// The silo that joined or left.
+    pub const fn silo(&self) -> &P {
+        match self {
+            Self::Joined { silo, .. } | Self::Left { silo, .. } => silo,
+        }
+    }
+
+    /// Where the change sits in the cluster's presence history.
+    pub const fn revision(&self) -> u64 {
+        match self {
+            Self::Joined { revision, .. } | Self::Left { revision, .. } => *revision,
+        }
+    }
 }
 
 /// The well-known topic of silo presence for peers of address type `P`, so

@@ -253,6 +253,22 @@ macro_rules! watcher_dispatch {
 watcher_dispatch!(LocalDispatch, []);
 watcher_dispatch!(Dispatch, [+ Send]);
 
+/// A silo joining or leaving, whatever revision it came with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Joined(KitPeer),
+    Left(KitPeer),
+}
+
+impl From<Presence<KitPeer>> for Change {
+    fn from(presence: Presence<KitPeer>) -> Self {
+        match presence {
+            Presence::Joined { silo, .. } => Self::Joined(silo),
+            Presence::Left { silo, .. } => Self::Left(silo),
+        }
+    }
+}
+
 const LEFT: KitPeer = 1;
 const RIGHT: KitPeer = 2;
 const THIRD: KitPeer = 3;
@@ -910,14 +926,18 @@ async fn presence_follows_leases() {
         &ClusterConfig::default(),
     )
     .await;
-    assert_eq!(next(&mut presences).await, Some(Presence::Joined(THIRD)));
+    let joined = next(&mut presences).await;
+    assert_eq!(Change::from(joined), Change::Joined(THIRD));
     third.revoke().await.unwrap();
-    assert_eq!(next(&mut presences).await, Some(Presence::Left(THIRD)));
+    let left = next(&mut presences).await;
+    assert_eq!(Change::from(left), Change::Left(THIRD));
+    assert!(left.revision() > joined.revision());
 }
 
-async fn next(presences: &mut Presences<KitPeer, Postcard>) -> Option<Presence<KitPeer>> {
+async fn next(presences: &mut Presences<KitPeer, Postcard>) -> Presence<KitPeer> {
     tokio::time::timeout(Duration::from_secs(5), presences.next())
         .await
+        .unwrap()
         .unwrap()
 }
 
@@ -1270,6 +1290,15 @@ async fn the_silos_topic_hears_silos_join_and_leave() {
         return;
     };
     assert_eq!(presence_leader(&pair.endpoint, &pair.cluster).await, LEFT);
+    let sightings = &mut pair.left.sightings;
+    assert_eq!(
+        Change::from(sighting(sightings).await),
+        Change::Joined(LEFT)
+    );
+    assert_eq!(
+        Change::from(sighting(sightings).await),
+        Change::Joined(RIGHT)
+    );
     let third = connect(
         THIRD,
         &pair.endpoint,
@@ -1278,14 +1307,11 @@ async fn the_silos_topic_hears_silos_join_and_leave() {
     )
     .await;
     assert_eq!(
-        sighting(&mut pair.left.sightings).await,
-        Presence::Joined(THIRD)
+        Change::from(sighting(sightings).await),
+        Change::Joined(THIRD)
     );
     third.revoke().await.unwrap();
-    assert_eq!(
-        sighting(&mut pair.left.sightings).await,
-        Presence::Left(THIRD)
-    );
+    assert_eq!(Change::from(sighting(sightings).await), Change::Left(THIRD));
 }
 
 /// The silo publishing presence in `cluster`, once one does.
@@ -1321,13 +1347,35 @@ async fn either(pair: &mut Pair) -> Presence<KitPeer> {
 
 /// Assert that the silos' [`Silos`] streams receive `expected`, and only
 /// once between them.
-async fn heard_once(pair: &mut Pair, expected: Presence<KitPeer>) {
+async fn heard_once(pair: &mut Pair, expected: Change) -> Presence<KitPeer> {
+    let first = heard(pair, expected).await;
+    let again = tokio::time::timeout(Duration::from_millis(500), either(pair)).await;
+    assert!(again.is_err(), "heard {expected:?} and then {again:?}");
+    first
+}
+
+/// Assert that the next item the silos' [`Silos`] streams receive is
+/// `expected`.
+async fn heard(pair: &mut Pair, expected: Change) -> Presence<KitPeer> {
     let first = tokio::time::timeout(Duration::from_secs(5), either(pair))
         .await
         .unwrap_or_else(|_| panic!("nobody heard {expected:?}"));
-    assert_eq!(first, expected);
-    let again = tokio::time::timeout(Duration::from_millis(500), either(pair)).await;
-    assert!(again.is_err(), "heard {expected:?} and then {again:?}");
+    assert_eq!(Change::from(first), expected);
+    first
+}
+
+/// The revision of the last presence event published in `cluster`, once
+/// one was.
+async fn cursor(etcd: &mut etcd_client::Client, cluster: &str) -> Option<i64> {
+    let found = etcd
+        .get(format!("/teatro/{cluster}/presence/cursor"), None)
+        .await
+        .unwrap();
+    found
+        .kvs()
+        .first()
+        .and_then(|kv| kv.value().first_chunk::<8>())
+        .map(|revision| i64::from_be_bytes(*revision))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1340,22 +1388,80 @@ async fn one_silo_publishes_presence_at_a_time() {
         return;
     };
     let leader = presence_leader(&pair.endpoint, &pair.cluster).await;
+    heard(&mut pair, Change::Joined(LEFT)).await;
+    heard_once(&mut pair, Change::Joined(RIGHT)).await;
     let config = ClusterConfig::default();
     let third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
-    heard_once(&mut pair, Presence::Joined(THIRD)).await;
+    heard_once(&mut pair, Change::Joined(THIRD)).await;
     let (revoker, follower) = if leader == LEFT {
         (pair.left.revoker.clone(), RIGHT)
     } else {
         (pair.right.revoker.clone(), LEFT)
     };
     revoker.revoke().await.unwrap();
-    heard_once(&mut pair, Presence::Left(leader)).await;
+    heard_once(&mut pair, Change::Left(leader)).await;
     assert_eq!(
         presence_leader(&pair.endpoint, &pair.cluster).await,
         follower
     );
     third.revoke().await.unwrap();
-    heard_once(&mut pair, Presence::Left(THIRD)).await;
+    heard_once(&mut pair, Change::Left(THIRD)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presence_published_again_keeps_its_revision() {
+    let setup = Setup {
+        publishing: [true, true],
+        ..Setup::new(false, false, ClusterConfig::default())
+    };
+    let Some((mut pair, _)) = pair_with(setup).await else {
+        return;
+    };
+    let leader = presence_leader(&pair.endpoint, &pair.cluster).await;
+    heard(&mut pair, Change::Joined(LEFT)).await;
+    heard_once(&mut pair, Change::Joined(RIGHT)).await;
+    let config = ClusterConfig::default();
+    let _third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
+    let joined = heard_once(&mut pair, Change::Joined(THIRD)).await;
+    let published = i64::try_from(joined.revision()).unwrap();
+    let mut etcd = etcd_client::Client::connect([&pair.endpoint], None)
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        if cursor(&mut etcd, &pair.cluster).await == Some(published) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(cursor(&mut etcd, &pair.cluster).await, Some(published));
+    etcd.put(
+        format!("/teatro/{}/presence/cursor", pair.cluster),
+        (published - 1).to_be_bytes().to_vec(),
+        None,
+    )
+    .await
+    .unwrap();
+    let revoker = if leader == LEFT {
+        pair.left.revoker.clone()
+    } else {
+        pair.right.revoker.clone()
+    };
+    revoker.revoke().await.unwrap();
+    let again = heard(&mut pair, Change::Joined(THIRD)).await;
+    assert_eq!(again, joined);
+    let left = heard_once(&mut pair, Change::Left(leader)).await;
+    assert!(left.revision() > joined.revision());
+    let mut latest = 0;
+    let unique: Vec<Change> = [joined, again, left]
+        .into_iter()
+        .filter(|presence| {
+            let fresh = presence.revision() > latest;
+            latest = latest.max(presence.revision());
+            fresh
+        })
+        .map(Change::from)
+        .collect();
+    assert_eq!(unique, [Change::Joined(THIRD), Change::Left(leader)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

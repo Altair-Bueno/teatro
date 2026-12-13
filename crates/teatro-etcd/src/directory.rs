@@ -719,16 +719,26 @@ impl<P, C> fmt::Debug for Presences<P, C> {
 /// keys tells, if any: a presence key written for the first time, or one
 /// deleted.
 fn presence_of<P>(event: &Event, codec: &impl Decode<P>) -> Option<Presence<P>> {
+    let revision = revision_of(event.kv()?.mod_revision());
     let (joined, kv) = match event.event_type() {
         EventType::Put => (true, event.kv().filter(|kv| kv.version() == 1)?),
         EventType::Delete => (false, event.prev_kv()?),
     };
-    let peer = split_record(kv.value()).and_then(|(_, peer)| codec.decode(peer).ok())?;
+    let silo = peer_of(kv, codec)?;
     Some(if joined {
-        Presence::Joined(peer)
+        Presence::Joined { silo, revision }
     } else {
-        Presence::Left(peer)
+        Presence::Left { silo, revision }
     })
+}
+
+/// The silo a presence key names.
+fn peer_of<P>(kv: &KeyValue, codec: &impl Decode<P>) -> Option<P> {
+    split_record(kv.value()).and_then(|(_, peer)| codec.decode(peer).ok())
+}
+
+fn revision_of(revision: i64) -> u64 {
+    u64::try_from(revision).unwrap_or(0)
 }
 
 impl<P, C: Decode<P>> Presences<P, C> {
@@ -815,9 +825,11 @@ impl LeaseWatch {
 /// cluster's presence leader key, on its lease, publishes; the others
 /// stand by and take over once that lease goes. The publishing silo keeps
 /// the revision of the last event it published in etcd, and its successor
-/// resumes from there, so no event is lost on the way. An event is
-/// published twice only when its publisher died between publishing it and
-/// recording it.
+/// resumes from there, so no event is lost on the way. The first silo to
+/// publish in a cluster starts by announcing every silo already
+/// registered. An event is published twice only when its publisher died
+/// between publishing it and recording it; both copies carry the same
+/// [`Presence::revision`], so subscribers drop the second.
 pub struct Publisher<P, C> {
     lease: Lease,
     keys: Keys,
@@ -838,10 +850,14 @@ impl<P, C> fmt::Debug for Publisher<P, C> {
     }
 }
 
-/// How a silo's bid to publish presence went: leading from a revision, or
-/// standing by as of one.
-enum Bid {
-    Leading(i64),
+/// How a silo's bid to publish presence went: leading from a revision,
+/// after announcing the silos already registered when nobody published
+/// before, or standing by as of a revision.
+enum Bid<P> {
+    Leading {
+        from: i64,
+        registered: Vec<(Presence<P>, i64)>,
+    },
     Standing(i64),
 }
 
@@ -863,9 +879,9 @@ impl<P, C: Decode<P>> Publisher<P, C> {
     }
 
     /// Take the leader key if nobody holds it, and tell where to resume
-    /// from: right after the last published event, or after the latest
-    /// revision when nobody published yet.
-    async fn bid(&self, client: &mut Client) -> Result<Bid, Error> {
+    /// from: right after the last published event, or, when nobody
+    /// published yet, after announcing every silo registered now.
+    async fn bid(&self, client: &mut Client) -> Result<Bid<P>, Error> {
         let leader = self.keys.leader();
         let put = PutOptions::new().with_lease(self.lease.id);
         let txn = Txn::new()
@@ -889,7 +905,48 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             .first()
             .and_then(|kv| kv.value().first_chunk::<8>())
             .map(|revision| i64::from_be_bytes(*revision));
-        Ok(Bid::Leading(published.unwrap_or(revision) + 1))
+        if let Some(published) = published {
+            return Ok(Bid::Leading {
+                from: published + 1,
+                registered: Vec::new(),
+            });
+        }
+        self.registered(client).await
+    }
+
+    /// Announce every silo registered now, oldest first, and lead from the
+    /// revision after; the last announcement records that revision as
+    /// published.
+    async fn registered(&self, client: &mut Client) -> Result<Bid<P>, Error> {
+        let options = GetOptions::new().with_prefix();
+        let found = within(
+            self.lease.timeout,
+            client.get(self.keys.silos(), Some(options)),
+        )
+        .await?;
+        let as_of = found.header().map_or(0, ResponseHeader::revision);
+        let mut silos: Vec<(i64, P)> = found
+            .kvs()
+            .iter()
+            .filter_map(|kv| Some((kv.create_revision(), peer_of(kv, &self.codec)?)))
+            .collect();
+        silos.sort_by_key(|(joined, _)| *joined);
+        let last = silos.len().saturating_sub(1);
+        let registered = silos
+            .into_iter()
+            .enumerate()
+            .map(|(at, (joined, silo))| {
+                let presence = Presence::Joined {
+                    silo,
+                    revision: revision_of(joined),
+                };
+                (presence, if at == last { as_of } else { joined })
+            })
+            .collect();
+        Ok(Bid::Leading {
+            from: as_of + 1,
+            registered,
+        })
     }
 
     /// Wait until the leader key is deleted after `revision`, or for
@@ -953,7 +1010,12 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             }
             let Some(stream) = &mut self.stream else {
                 match self.bid(client).await {
-                    Ok(Bid::Leading(from)) => self.lead(client, from).await,
+                    Ok(Bid::Leading { from, registered }) => {
+                        self.lead(client, from).await;
+                        if self.stream.is_some() {
+                            self.pending.extend(registered);
+                        }
+                    }
                     Ok(Bid::Standing(revision)) => self.stand_by(client, revision).await,
                     Err(_unreachable) => tokio::time::sleep(self.retry_every).await,
                 }
@@ -962,8 +1024,8 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             match stream.message().await {
                 Ok(Some(response)) if !response.canceled() => {
                     for event in response.events() {
-                        let revision = event.kv().map_or(0, KeyValue::mod_revision);
                         if let Some(presence) = presence_of(event, &self.codec) {
+                            let revision = i64::try_from(presence.revision()).unwrap_or(0);
                             self.pending.push_back((presence, revision));
                         }
                     }

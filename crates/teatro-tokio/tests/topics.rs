@@ -15,7 +15,9 @@ use teatro::system::{
     Delivery, Presence, Publish, Receive, Silos, SpawnApi, StoreApi, SubscriptionApi,
     Subscriptions, Topic, TopicApi,
 };
-use teatro::{Accepts, Activation as _, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply};
+use teatro::{
+    Accepts, Activation as _, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply,
+};
 use teatro_silo::conformance::{KitClaims, KitClaimsApi, KitDirectory, KitLink, KitPeer};
 use teatro_silo::{
     Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host, HostConfig,
@@ -194,8 +196,8 @@ impl DecodeRequest<Postcard> for ListenerApi {
             return Ok(Heard(context, item).into());
         }
         if message == Fingerprint::message::<Seen>() {
-            let presence = Decode::<Presence<KitPeer>>::decode(codec, item)
-                .map_err(DecodeError::Codec)?;
+            let presence =
+                Decode::<Presence<KitPeer>>::decode(codec, item).map_err(DecodeError::Codec)?;
             return Ok(Seen(presence).into());
         }
         Err(DecodeError::UnknownMessage)
@@ -246,9 +248,10 @@ where
         match request {
             ListenerRequest::Listen(Listen(stream)) => {
                 let context = me.key() * 10;
-                let subscribed =
-                    Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
-                        .await;
+                let subscribed = Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
+                    cx, &stream, &me, context,
+                )
+                .await;
                 Respond::<Listen>::respond(responder, subscribed.is_ok());
             }
             ListenerRequest::Unlisten(Unlisten(stream)) => {
@@ -398,10 +401,18 @@ fn member(
         shared::pin_all(&mut boot, config(), MemoryStore::<Listener>::default())
     });
     let chatter_store = share(shared.map(|other| &other.chatter_store), || {
-        shared::pin_all(&mut boot, config(), MemoryStore::<Stream<Chatter, Pool>>::default())
+        shared::pin_all(
+            &mut boot,
+            config(),
+            MemoryStore::<Stream<Chatter, Pool>>::default(),
+        )
     });
     let peer_store = share(shared.map(|other| &other.peer_store), || {
-        shared::pin_all(&mut boot, config(), MemoryStore::<Stream<Peers, Pool>>::default())
+        shared::pin_all(
+            &mut boot,
+            config(),
+            MemoryStore::<Stream<Peers, Pool>>::default(),
+        )
     });
     let claims = share(shared.map(|other| &other.claims), || {
         shared::pin_all(&mut boot, config(), KitClaims::default())
@@ -510,7 +521,9 @@ async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> b
 }
 
 async fn heard(client: Client<Pool>, key: u32) -> Vec<(u32, u32)> {
-    ask(client, key, Logged).await.map_or_default(|(heard, _)| heard)
+    ask(client, key, Logged)
+        .await
+        .map_or_default(|(heard, _)| heard)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -543,7 +556,17 @@ async fn unsubscribed_grains_hear_nothing_more() {
 async fn grains_hear_silos_join_and_leave() {
     let (left, right) = pool();
     assert_eq!(ask(left, 3, Watch).await, Ok(true));
-    for presence in [Presence::Joined(RIGHT), Presence::Left(RIGHT)] {
+    let changes = [
+        Presence::Joined {
+            silo: RIGHT,
+            revision: 1,
+        },
+        Presence::Left {
+            silo: RIGHT,
+            revision: 2,
+        },
+    ];
+    for presence in changes {
         let published = right
             .request(&GrainId::<TopicApi<Peers>>::new(()), Publish(presence))
             .await
@@ -551,10 +574,5 @@ async fn grains_hear_silos_join_and_leave() {
         assert_eq!(published.reply().await, Ok(()));
     }
     let seen = || async { ask(left, 3, Logged).await.map(|(_, seen)| seen) };
-    assert!(
-        eventually(|| async {
-            seen().await == Ok(vec![Presence::Joined(RIGHT), Presence::Left(RIGHT)])
-        })
-        .await
-    );
+    assert!(eventually(|| async { seen().await == Ok(changes.to_vec()) }).await);
 }
