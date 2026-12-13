@@ -28,3 +28,26 @@ new crate brings its own lock or cell types, add them to `clippy.toml`.
 
 Test fixtures follow the same rule: a fake that the test needs to observe or
 steer talks to the test over channels, and a stub that keeps state is a grain.
+
+## Configuration: no hardcoded defaults
+
+Every tunable value is configurable: capacities, timeouts, retry or attempt
+counts, buffer sizes, table names, limits.
+
+- **Run time, through a `bon` builder.** Settings live in a config struct
+  deriving `bon::Builder`, read by the code through a settings trait
+  (`SiloSettings`, `HostSettings`, `TursoSettings`, …), never as a bare
+  `const` or literal in the logic.
+- **Compile time, through const generics.** Each default comes from a const
+  parameter of the struct (`SiloConfigWith<const RESPONSE_TIMEOUT_MS: u64 =
+  30_000, …>`), applied with `#[builder(default = …)]`, plus an alias with
+  the default defaults (`SiloConfig = SiloConfigWith`) so `::default()` and
+  `::builder()` infer. Use `0` for "unbounded"/"never" where a const cannot
+  express `None`.
+- **Values const generics cannot hold** (strings, durations as `Option`)
+  still get a builder default, documented on the field.
+- Functions taking settings accept `impl …Settings`, so any compile-time
+  variant of the config struct works.
+- When adding a new tunable, add it to the relevant config struct, its
+  settings trait and its const parameters in the same change; when removing
+  the behaviour it tuned, remove the setting too.
