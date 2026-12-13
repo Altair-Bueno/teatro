@@ -30,7 +30,7 @@ use teatro_etcd::{EtcdConfig, EtcdDirectory};
 use teatro_silo::conformance::{KitLink, KitPeer};
 use teatro_silo::{
     Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host, HostConfig,
-    Joining, Network, Publisher, Route, Running, SendTask, Silo, SiloConfig, Stream, StreamApi,
+    Joining, LocalStreamApi, Locals, Network, Publisher, Route, Running, SendTask, Silo, SiloConfig, Stream, StreamApi,
     Subscriber, shared,
 };
 use teatro_tokio::{MemoryStore, StdChannels, Tokio};
@@ -257,6 +257,7 @@ struct Pool {
     peers: Host<TopicApi<Peers>, Self>,
     peer_subscriptions: Host<SubscriptionApi<Peers, Vec<u8>>, Self>,
     peer_streams: Host<StreamApi<Peers, Vec<u8>>, Self>,
+    peer_locals: Host<LocalStreamApi<Peers, Self>, Self>,
     peer_store: Host<StoreApi<Stream<Peers, Self>>, Self>,
     directory: Host<Dir, Self>,
     network: Option<Network<Self>>,
@@ -299,6 +300,7 @@ routes! {
     TopicApi<Peers> => peers,
     SubscriptionApi<Peers, Vec<u8>> => peer_subscriptions,
     StreamApi<Peers, Vec<u8>> => peer_streams,
+    LocalStreamApi<Peers, Pool> => peer_locals,
     StoreApi<Stream<Peers, Pool>> => peer_store,
     Dir => directory,
 }
@@ -469,6 +471,7 @@ fn member(
             Subscriber::<Peers, Pool>::default(),
         ),
         peer_streams: shared::host_virtual::<Stream<Peers, Pool>, _>(&mut boot, config()),
+        peer_locals: shared::pin_all(&mut boot, config(), Locals::<Peers, Pool>::default()),
         peer_store,
         directory,
         network: Some(network),
