@@ -23,7 +23,7 @@ use serde::de::DeserializeOwned;
 
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use example_cloud_to_things::api::{
-    DeadLetters, DeviceApi, DeviceDisconnected, DeviceId, DeviceRequest, GatewayApi,
+    COMMAND_TTL, DeadLetters, DeviceApi, DeviceDisconnected, DeviceId, DeviceRequest, GatewayApi,
     GetDevicePower, GetPower, HvacBusApi, InstallationApi, InstallationId, InstallationRequest,
     PostPower, Power, PowerReported, ReadPower, RefreshPower, SetDevicePower, SetPower, Timestamp,
     UnitFault, VerifyPower, WritePower,
@@ -31,18 +31,19 @@ use example_cloud_to_things::api::{
 use example_cloud_to_things::cloud::{Gateway, Installation, InstallationError};
 use example_cloud_to_things::edge::{Device, DeviceError, HvacBus, VERIFY_AFTER, VERIFY_TIMER};
 use teatro::runtime::{
-    Access, Capabilities, Codec, Decode, DecodeRequest, Dispatch, Encode, Fingerprint,
+    Access, Capabilities, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint,
     LocalDispatch, Respond,
 };
 use teatro::system::{
-    Continuation, DirectoryApi, Frame, Header, IngressApi, Kind, LinkApi, Locate, Publish, Receive,
-    Refused, Start, TimerApi, TopicApi, Transmit,
+    Claim, Claimed, Continuation, Delivery, DirectoryApi, Frame, Header, IngressApi, Kind, LinkApi,
+    LocalForget, LocalRemind, LocalSubscriptions, Locate, Publish, Receive, Refused, Register,
+    Release, ReminderName, Start, Subscribe, TimerApi, TopicApi, Transmit,
 };
 use teatro::{
     Accepts, Activation, Anywhere, CallInto, Caller, Capability, Clock, Grain, GrainId,
     GrainInterface, Handle, InterfaceId, LocalCallInto, LocalForKey, LocalHandle, LocalMessenger,
     LocalOnSilo, LocalQuery, Message, Messenger, NoReply, Outcome, Pinned, Placement as _, Remote,
-    Undelivered, Virtual,
+    Stateless, Undelivered, Virtual,
 };
 
 /// Every stub resolves immediately, so one poll finishes a turn.
@@ -83,7 +84,8 @@ impl Saves {
     }
 }
 
-/// A turn on a local executor: dispatch, then save if it was a write turn.
+/// A turn on a local executor: reads go through `query`, sharing the grain;
+/// writes through `dispatch`, then the grain is saved.
 async fn local_turn<G, C, R>(
     grain: &mut G,
     saves: &Saves,
@@ -95,12 +97,22 @@ where
     G: Virtual + LocalDispatch<C, R>,
 {
     let access = G::access(&request);
-    let outcome = grain.dispatch(request, cx, responder).await;
+    let outcome = match access {
+        Access::Read => match grain.query(request, cx, responder).await {
+            Ok(outcome) => outcome,
+            Err(_) => unreachable!("a read request was handed back as a write"),
+        },
+        Access::Write => grain.dispatch(request, cx, responder).await,
+    };
     saves.after(access);
     outcome
 }
 
-/// A turn on a work-stealing executor: the dispatch future must be `Send`.
+fn assert_send<F: Future + Send>(future: F) -> F {
+    future
+}
+
+/// A turn on a work-stealing executor: the turn futures must be `Send`.
 async fn send_turn<G, C, R>(
     grain: &mut G,
     saves: &Saves,
@@ -111,13 +123,29 @@ async fn send_turn<G, C, R>(
 where
     G: Virtual + Dispatch<C, R>,
 {
-    fn assert_send<F: Future + Send>(future: F) -> F {
-        future
-    }
     let access = G::access(&request);
-    let outcome = assert_send(grain.dispatch(request, cx, responder)).await;
+    let outcome = match access {
+        Access::Read => match assert_send(grain.query(request, cx, responder)).await {
+            Ok(outcome) => outcome,
+            Err(_) => unreachable!("a read request was handed back as a write"),
+        },
+        Access::Write => assert_send(grain.dispatch(request, cx, responder)).await,
+    };
     saves.after(access);
     outcome
+}
+
+/// A turn of a stateless grain: a fresh activation, queries only, never
+/// saved. A write request is handed back, and its caller gets no reply.
+async fn stateless_turn<G, C, R>(
+    request: <G::Interface as GrainInterface>::Request,
+    cx: &mut C,
+    responder: &mut R,
+) -> Result<Result<(), G::Error>, <G::Interface as GrainInterface>::Request>
+where
+    G: Stateless + Dispatch<C, R>,
+{
+    assert_send(G::default().query(request, cx, responder)).await
 }
 
 /// Cloud silo context for a grain of interface `I`.
@@ -382,8 +410,7 @@ fn installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_is_o
 }
 
 #[test]
-fn gateway_calls_the_installation_named_by_its_own_key() {
-    let saves = Saves::default();
+fn stateless_gateway_calls_the_installation_named_by_its_own_key() {
     let mut cx = CloudCx::<GatewayApi>::new(InstallationId(7));
     let mut replies = Replies::default();
     let post = PostPower {
@@ -391,20 +418,75 @@ fn gateway_calls_the_installation_named_by_its_own_key() {
         power: Power::Off,
     };
 
-    run(send_turn(
-        &mut Gateway,
-        &saves,
+    let outcome = run(stateless_turn::<Gateway, _, _>(
         post.into(),
         &mut cx,
         &mut replies,
-    ))
-    .unwrap();
+    ));
 
+    assert!(matches!(outcome, Ok(Ok(()))));
     let expected = SetDevicePower {
         device: DeviceId(3),
         power: Power::Off,
     };
     assert_eq!(cx.calls, [(InstallationId(7), expected)]);
+}
+
+#[test]
+fn a_query_turn_hands_a_write_request_back_unhandled() {
+    let mut cx = CloudCx::<InstallationApi>::new(InstallationId(1));
+    let installation = Installation::default();
+    let set = SetDevicePower {
+        device: DeviceId(9),
+        power: Power::On,
+    };
+
+    let outcome = run(Dispatch::query(
+        &installation,
+        set.into(),
+        &mut cx,
+        &mut Replies::default(),
+    ));
+
+    assert!(matches!(
+        outcome,
+        Err(InstallationRequest::SetDevicePower(handed_back)) if handed_back == set
+    ));
+    assert_eq!(cx.sent, []);
+}
+
+#[test]
+fn an_activated_device_reapplies_its_stored_power_before_anything_else() {
+    let saves = Saves::default();
+    let mut cx = EdgeCx::new(DeviceId(9));
+    let mut replies = Replies::default();
+    let mut device = Device::default();
+    let set = DeviceRequest::from(SetPower(Power::On));
+    run(local_turn(&mut device, &saves, set, &mut cx, &mut replies)).unwrap();
+    // The silo restarts: the unit lost its state, the store kept the device.
+    cx.force_unit(Power::Off).unwrap();
+
+    let first = <Device as LocalDispatch<EdgeCx, Replies>>::activated().unwrap();
+    run(local_turn(
+        &mut device,
+        &saves,
+        first,
+        &mut cx,
+        &mut replies,
+    ))
+    .unwrap();
+
+    assert_eq!(cx.unit(), Ok(Power::On));
+    assert_eq!(
+        saves.0.get(),
+        2,
+        "the activation turn is a saved write turn"
+    );
+}
+
+#[test]
+fn grains_that_do_not_accept_activated_get_no_first_turn() {
+    assert!(<HvacBus<Registers> as LocalDispatch<(), Replies>>::activated().is_none());
 }
 
 #[test]
@@ -615,26 +697,59 @@ impl<C> Handle<Transmit<Bytes>, C> for QueueLink {
     }
 }
 
+/// Activations claimed across the cluster: the backend every silo's
+/// directory client shares.
+#[derive(Clone, Default)]
+struct Claims(Arc<Mutex<Vec<(Fingerprint, Bytes, Peer)>>>);
+
 /// The grain directory as one silo sees it: a pinned grain answering where
-/// grains are activated.
+/// grains are activated, and claiming activations for its own silo.
 #[derive(Default)]
-struct Directory(Vec<(Fingerprint, Bytes, Peer)>);
+struct Directory {
+    /// Silos that may host a grain, at the interface version they run.
+    advertised: Vec<(Fingerprint, Bytes, Peer, u16)>,
+    claims: Claims,
+    me: Peer,
+}
 
 impl Directory {
-    fn knows<I: GrainInterface>(mut self, key: &I::Key, peer: Peer) -> Self
+    fn knows<I: GrainInterface>(self, key: &I::Key, peer: Peer) -> Self
+    where
+        Postcard: Encode<I::Key>,
+    {
+        self.knows_at::<I>(key, peer, I::VERSION)
+    }
+
+    fn knows_at<I: GrainInterface>(mut self, key: &I::Key, peer: Peer, version: u16) -> Self
     where
         Postcard: Encode<I::Key>,
     {
         let key = encoded(key).unwrap_or_default();
-        self.0.push((Fingerprint::interface::<I>(), key, peer));
+        self.advertised
+            .push((Fingerprint::interface::<I>(), key, peer, version));
         self
     }
 
-    fn find(&self, interface: Fingerprint, key: &[u8]) -> Option<Peer> {
-        self.0
-            .iter()
-            .find(|(at, stored, _)| *at == interface && stored == key)
-            .map(|&(_, _, peer)| peer)
+    fn of(me: Peer, claims: &Claims) -> Self {
+        Self {
+            me,
+            claims: claims.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The silo to send to: one advertising at least the caller's version
+    /// when there is one, any advertiser otherwise.
+    fn find(&self, interface: Fingerprint, version: u16, key: &[u8]) -> Option<Peer> {
+        let eligible = || {
+            self.advertised
+                .iter()
+                .filter(move |(at, stored, _, _)| *at == interface && stored == key)
+        };
+        eligible()
+            .find(|&&(_, _, _, at)| at >= version)
+            .or_else(|| eligible().next())
+            .map(|&(_, _, peer, _)| peer)
     }
 }
 
@@ -651,7 +766,46 @@ impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Directory {
         locate: Locate<Bytes, Peer>,
         _: &mut C,
     ) -> impl Future<Output = Result<Option<Peer>, Infallible>> {
-        ready(Ok(self.find(locate.interface, &locate.key)))
+        ready(Ok(self.find(locate.interface, locate.version, &locate.key)))
+    }
+}
+
+impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Directory {
+    fn handle(
+        &mut self,
+        claim: Claim<Bytes, Peer>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, Infallible>> {
+        let mut claims = self.claims.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = claims
+            .iter()
+            .find(|(at, key, _)| *at == claim.interface && *key == claim.key);
+        let outcome = match held {
+            Some(&(_, _, holder)) if holder != self.me => Err(Claimed(holder)),
+            Some(_) => Ok(()),
+            None => {
+                claims.push((claim.interface, claim.key, self.me));
+                Ok(())
+            }
+        };
+        ready(Ok(outcome))
+    }
+}
+
+impl<C> LocalHandle<Release<Bytes>, C> for Directory {
+    fn handle(
+        &mut self,
+        release: Release<Bytes>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        self.claims
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(at, key, holder)| {
+                !(*at == release.interface && *key == release.key && *holder == self.me)
+            });
+        ready(Ok(()))
     }
 }
 
@@ -684,10 +838,12 @@ impl SiloCx {
 
     /// Locate the target of `frame` and hand the frame to the link there.
     async fn route(&mut self, frame: Frame<Bytes>) -> Result<(), Refused> {
-        let interface = frame.header.interface;
+        let Header {
+            interface, version, ..
+        } = frame.header;
         let Ok(Some(peer)) = LocalHandle::handle(
             &mut self.directory,
-            Locate::new(interface, frame.key.clone()),
+            Locate::new(interface, version, frame.key.clone()),
             &mut (),
         )
         .await
@@ -742,6 +898,7 @@ where
             version: I::VERSION,
             message: Fingerprint::message::<M>(),
             kind,
+            ttl: M::TTL,
         },
         key: encoded(key)?,
         payload: encoded(msg)?,
@@ -813,7 +970,12 @@ impl Answer {
             },
             (
                 _,
-                Kind::Send | Kind::Reply(_) | Kind::NoReply(_) | Kind::Outcome | Kind::NoOutcome,
+                Kind::Send
+                | Kind::Reply(_)
+                | Kind::NoReply(_)
+                | Kind::Outcome
+                | Kind::NoOutcome
+                | Kind::Delivery,
             ) => Self::Nothing,
         }
     }
@@ -846,7 +1008,7 @@ where
             (peer, frame)
         }
         Answer::Continue(to) => {
-            let locate = Locate::new(to.interface, to.key.clone());
+            let locate = Locate::new(to.interface, to.version, to.key.clone());
             let Ok(Some(peer)) = cx.call_local(&(), locate).await else {
                 return;
             };
@@ -859,6 +1021,7 @@ where
                 version: to.version,
                 message: to.message,
                 kind,
+                ttl: None,
             };
             let frame = Frame {
                 header,
@@ -912,6 +1075,9 @@ impl<I: GrainInterface> Router<I> {
                 I::decode_outcome(&Postcard, message, &to.context, Some(&frame.payload))
             }
             (Kind::NoOutcome, Some(to)) => I::decode_outcome(&Postcard, message, &to.context, None),
+            (Kind::Delivery, Some(to)) => {
+                I::decode_delivery(&Postcard, message, &to.context, &frame.payload)
+            }
             _ => I::decode_request(&Postcard, message, &frame.payload),
         };
         Some((GrainId::new(key), request.ok()?))
@@ -1156,6 +1322,24 @@ fn a_command_is_located_crosses_the_byte_link_and_runs_on_the_edge() {
 }
 
 #[test]
+fn a_command_carries_its_time_to_live_across_the_link() {
+    let to_edge = Wire::default();
+    let mut cloud = InstallationCx::new(cloud_silo(&to_edge, &Wire::default()));
+    let mut installation = Installation::default();
+
+    installation_turn(
+        &mut installation,
+        &mut cloud,
+        set_device_power(9, Power::On),
+    )
+    .unwrap();
+
+    let frame = to_edge.frame().unwrap();
+    assert_eq!(frame.header.ttl, Some(COMMAND_TTL));
+    assert_eq!(SetPower::TTL, Some(COMMAND_TTL));
+}
+
+#[test]
 fn a_device_no_silo_is_known_to_host_is_undelivered() {
     let mut cloud = InstallationCx::new(SiloCx::new(Directory::default()));
     let mut installation = Installation::default();
@@ -1298,6 +1482,7 @@ where
             version: I::VERSION,
             message,
             kind,
+            ttl: None,
         },
         key: encoded(key)?,
         payload: encoded::<()>(&())?,
@@ -1354,9 +1539,12 @@ impl<T: DeserializeOwned> Future for PendingReply<T> {
             None => Poll::Pending,
             Some(frame) => Poll::Ready(match frame.header.kind {
                 Kind::Reply(_) => Postcard.decode(&frame.payload).map_err(|_| NoReply),
-                Kind::Send | Kind::Call(_) | Kind::NoReply(_) | Kind::Outcome | Kind::NoOutcome => {
-                    Err(NoReply)
-                }
+                Kind::Send
+                | Kind::Call(_)
+                | Kind::NoReply(_)
+                | Kind::Outcome
+                | Kind::NoOutcome
+                | Kind::Delivery => Err(NoReply),
             }),
         }
     }
@@ -1567,4 +1755,335 @@ fn fingerprints_tell_generic_interfaces_apart() {
         Fingerprint::interface::<TimerApi<DeviceApi>>(),
         Fingerprint::interface::<TimerApi<InstallationApi>>()
     );
+}
+
+#[test]
+fn a_second_silo_cannot_claim_an_activation_until_it_is_released() {
+    let claims = Claims::default();
+    let mut cloud_a = Directory::of("cloud-a", &claims);
+    let mut cloud_b = Directory::of("cloud-b", &claims);
+    let interface = Fingerprint::interface::<InstallationApi>();
+    let key = encoded(&InstallationId(1)).unwrap();
+    let claim = |directory: &mut Directory| {
+        let Ok(outcome) = run(LocalHandle::handle(
+            directory,
+            Claim::new(interface, key.clone()),
+            &mut (),
+        ));
+        outcome
+    };
+
+    assert_eq!(claim(&mut cloud_a), Ok(()));
+    assert_eq!(claim(&mut cloud_b), Err(Claimed("cloud-a")));
+    let release = Release {
+        interface,
+        key: key.clone(),
+    };
+    let Ok(()) = run(LocalHandle::handle(&mut cloud_a, release, &mut ()));
+    assert_eq!(claim(&mut cloud_b), Ok(()));
+}
+
+#[test]
+fn locate_prefers_a_silo_at_or_above_the_callers_version() {
+    let mut directory = Directory::default()
+        .knows_at::<InstallationApi>(&InstallationId(1), "v1", 1)
+        .knows_at::<InstallationApi>(&InstallationId(1), "v2", 2);
+    let mut locate = |version| {
+        let key = encoded(&InstallationId(1)).unwrap();
+        let interface = Fingerprint::interface::<InstallationApi>();
+        let Ok(peer) = run(LocalHandle::handle(
+            &mut directory,
+            Locate::new(interface, version, key),
+            &mut (),
+        ));
+        peer
+    };
+
+    assert_eq!(locate(2), Some("v2"));
+    assert_eq!(
+        locate(3),
+        Some("v1"),
+        "with no newer silo, an older one still serves the messages it knows"
+    );
+}
+
+/// A test-only operator console that watches dead letters.
+#[derive(Debug)]
+enum OperatorApi {}
+
+impl GrainInterface for OperatorApi {
+    const NAME: &'static str = "test.operator";
+    const VERSION: u16 = 1;
+    type Key = u8;
+    type Request = LetterReceived;
+    type Placement = Anywhere;
+}
+
+/// A dead letter, delivered with the shift the console subscribed for.
+#[derive(Debug, PartialEq, Eq)]
+struct LetterReceived {
+    shift: u8,
+    letter: DeviceDisconnected,
+}
+
+impl Message for LetterReceived {
+    const NAME: &'static str = "test.operator.letter_received";
+    type Reply = ();
+}
+
+impl Accepts<LetterReceived> for OperatorApi {}
+
+impl Delivery<DeadLetters> for LetterReceived {
+    type Context = u8;
+}
+
+impl From<(u8, DeviceDisconnected)> for LetterReceived {
+    fn from((shift, letter): (u8, DeviceDisconnected)) -> Self {
+        Self { shift, letter }
+    }
+}
+
+impl DecodeRequest<Postcard> for OperatorApi {
+    fn decode_request(
+        _: &Postcard,
+        _: Fingerprint,
+        _: &[u8],
+    ) -> Result<LetterReceived, DecodeError<postcard::Error>> {
+        Err(DecodeError::UnknownMessage)
+    }
+
+    fn decode_delivery(
+        codec: &Postcard,
+        message: Fingerprint,
+        context: &[u8],
+        item: &[u8],
+    ) -> Result<LetterReceived, DecodeError<postcard::Error>> {
+        if message != Fingerprint::message::<LetterReceived>() {
+            return Err(DecodeError::UnknownMessage);
+        }
+        let shift = Decode::<u8>::decode(codec, context).map_err(DecodeError::Codec)?;
+        let letter =
+            Decode::<DeviceDisconnected>::decode(codec, item).map_err(DecodeError::Codec)?;
+        Ok(LetterReceived::from((shift, letter)))
+    }
+}
+
+/// The dead-letter topic's backend, also standing in for the subscribing
+/// grain's context: it keeps one `Subscribe` per stream and subscriber, and
+/// sends a delivery frame to each when an item is published.
+#[derive(Default)]
+struct DeadLetterTopic {
+    subscriptions: Vec<(DeviceId, Subscribe<Bytes>)>,
+}
+
+impl DeadLetterTopic {
+    fn publish(&self, stream: DeviceId, item: &DeviceDisconnected, wire: &Wire) {
+        let subscribers = self
+            .subscriptions
+            .iter()
+            .filter(|(at, _)| *at == stream)
+            .map(|(_, Subscribe { subscriber })| subscriber);
+        for subscriber in subscribers {
+            let frame = Frame {
+                header: Header {
+                    interface: subscriber.interface,
+                    version: subscriber.version,
+                    message: subscriber.message,
+                    kind: Kind::Delivery,
+                    ttl: None,
+                },
+                key: subscriber.key.clone(),
+                payload: encoded(item).unwrap_or_default(),
+                continuation: Some(subscriber.clone()),
+            };
+            wire.push(encoded(&frame).unwrap_or_default());
+        }
+    }
+
+    fn forget(&mut self, stream: DeviceId, interface: Fingerprint, key: &[u8]) {
+        self.subscriptions.retain(|(at, Subscribe { subscriber })| {
+            !(*at == stream && subscriber.interface == interface && subscriber.key == key)
+        });
+    }
+}
+
+impl<J, R> LocalSubscriptions<DeadLetters, J, R> for DeadLetterTopic
+where
+    J: Accepts<R> + GrainInterface<Placement: Remote, Key: Serialize>,
+    R: Delivery<DeadLetters, Context: Serialize>,
+{
+    fn subscribe(
+        &mut self,
+        stream: &DeviceId,
+        subscriber: &GrainId<J>,
+        context: R::Context,
+    ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> {
+        let (Some(key), Some(encoded_context)) = (encoded(subscriber.key()), encoded(&context))
+        else {
+            return ready(Err(Undelivered::new(context)));
+        };
+        self.forget(*stream, Fingerprint::interface::<J>(), &key);
+        let subscriber = Continuation {
+            interface: Fingerprint::interface::<J>(),
+            version: J::VERSION,
+            key,
+            message: Fingerprint::message::<R>(),
+            context: encoded_context,
+        };
+        self.subscriptions.push((*stream, Subscribe { subscriber }));
+        ready(Ok(()))
+    }
+
+    fn unsubscribe(
+        &mut self,
+        stream: &DeviceId,
+        subscriber: &GrainId<J>,
+    ) -> impl Future<Output = Result<(), Undelivered<()>>> {
+        ready(match encoded(subscriber.key()) {
+            Some(key) => {
+                self.forget(*stream, Fingerprint::interface::<J>(), &key);
+                Ok(())
+            }
+            None => Err(Undelivered::new(())),
+        })
+    }
+}
+
+fn a_dead_letter() -> DeviceDisconnected {
+    DeviceDisconnected {
+        installation: InstallationId(1),
+        device: DeviceId(9),
+        message: SetPower(Power::On),
+        at: Timestamp(Duration::from_secs(1)),
+    }
+}
+
+#[test]
+fn a_dead_letter_reaches_a_subscribed_operator_as_its_own_message() {
+    let mut topic = DeadLetterTopic::default();
+    let console = GrainId::<OperatorApi>::new(1);
+    run(
+        LocalSubscriptions::<DeadLetters, _, LetterReceived>::subscribe(
+            &mut topic,
+            &DeviceId(9),
+            &console,
+            7,
+        ),
+    )
+    .unwrap();
+    let to_operator = Wire::default();
+
+    topic.publish(DeviceId(9), &a_dead_letter(), &to_operator);
+    topic.publish(DeviceId(8), &a_dead_letter(), &to_operator);
+
+    let mut router = Router::<OperatorApi>::new(Awaiting::default());
+    let mut silo = SiloCx::new(Directory::default());
+    deliver(&mut router, &mut silo, "topics", &to_operator);
+    let inbound = router.inbox.pop_front().unwrap();
+    assert_eq!(inbound.target, console);
+    let expected = LetterReceived {
+        shift: 7,
+        letter: a_dead_letter(),
+    };
+    assert_eq!(inbound.request, expected);
+    assert!(matches!(inbound.answer, Answer::Nothing));
+    assert!(to_operator.pop().is_none(), "nobody watches device 8");
+}
+
+#[test]
+fn an_unsubscribed_operator_receives_nothing() {
+    let mut topic = DeadLetterTopic::default();
+    let console = GrainId::<OperatorApi>::new(1);
+    run(
+        LocalSubscriptions::<DeadLetters, _, LetterReceived>::subscribe(
+            &mut topic,
+            &DeviceId(9),
+            &console,
+            7,
+        ),
+    )
+    .unwrap();
+    run(
+        LocalSubscriptions::<DeadLetters, _, LetterReceived>::unsubscribe(
+            &mut topic,
+            &DeviceId(9),
+            &console,
+        ),
+    )
+    .unwrap();
+    let to_operator = Wire::default();
+
+    topic.publish(DeviceId(9), &a_dead_letter(), &to_operator);
+
+    assert!(to_operator.pop().is_none());
+}
+
+/// A device's context registering reminders on itself: it encodes each
+/// message with the silo's codec into the `Register` its reminder grain
+/// stores.
+struct ReminderCx {
+    id: GrainId<DeviceApi>,
+    reminders: Vec<(ReminderName, Register<Bytes>)>,
+}
+
+impl Activation for ReminderCx {
+    type Interface = DeviceApi;
+
+    fn id(&self) -> &GrainId<DeviceApi> {
+        &self.id
+    }
+}
+
+impl<M> LocalRemind<M> for ReminderCx
+where
+    DeviceApi: Accepts<M>,
+    M: Message + Serialize,
+{
+    fn remind(
+        &mut self,
+        name: ReminderName,
+        due: Duration,
+        period: Duration,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> {
+        let Some(payload) = encoded(&msg) else {
+            return ready(Err(Undelivered::new(msg)));
+        };
+        self.reminders.retain(|(at, _)| *at != name);
+        let register = Register {
+            due,
+            period,
+            message: Fingerprint::message::<M>(),
+            payload,
+        };
+        self.reminders.push((name, register));
+        ready(Ok(()))
+    }
+}
+
+impl LocalForget for ReminderCx {
+    fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), Undelivered<()>>> {
+        self.reminders.retain(|(at, _)| *at != name);
+        ready(Ok(()))
+    }
+}
+
+const WAKE: ReminderName = ReminderName::new("wake");
+
+#[test]
+fn a_stored_reminder_fires_as_the_message_it_was_registered_with() {
+    let mut cx = ReminderCx {
+        id: GrainId::new(DeviceId(9)),
+        reminders: Vec::new(),
+    };
+    let hour = Duration::from_secs(3600);
+    run(cx.remind(WAKE, hour, hour, VerifyPower)).unwrap();
+
+    // After a restart, the reminder grain fires what it stored.
+    let (_, stored) = cx.reminders.first().unwrap();
+    let fired = DeviceApi::decode_request(&Postcard, stored.message, &stored.payload).unwrap();
+    assert!(matches!(fired, DeviceRequest::VerifyPower(VerifyPower)));
+
+    run(cx.forget(WAKE)).unwrap();
+    assert_eq!(cx.reminders, []);
 }

@@ -1,8 +1,9 @@
 use core::fmt;
 use core::future::Future;
 use core::hash::{Hash, Hasher};
+use core::time::Duration;
 
-use crate::{InterfaceId, Placement};
+use crate::{InterfaceId, Placement, SingleActivation, Worker};
 
 /// A typed message.
 ///
@@ -12,6 +13,16 @@ use crate::{InterfaceId, Placement};
 pub trait Message: 'static {
     /// Stable name on the wire.
     const NAME: &'static str;
+    /// How long the message stays worth delivering after it is sent, such
+    /// as a few seconds for a command to an actuator. `None` never expires.
+    ///
+    /// The time left travels with the message: each silo subtracts the time
+    /// the message spent with it on its own monotonic clock, and each link
+    /// the time it spent in transit, so silos need not agree on the time. An
+    /// expired request is never handled; its caller sees
+    /// [`NoReply`](crate::NoReply). A call made during a turn expires no
+    /// later than the request that turn is handling.
+    const TTL: Option<Duration> = None;
     /// Value returned to a caller by a successful turn.
     type Reply: 'static;
 }
@@ -88,8 +99,9 @@ impl<I: GrainInterface> fmt::Debug for GrainId<I> {
 
 /// A grain implementation: the only building block of teatro.
 ///
-/// Grains come in two kinds, [`Virtual`] and [`Pinned`], which share every
-/// trait in this module and differ only in how they are activated.
+/// Grains come in three kinds, [`Virtual`], [`Stateless`] and [`Pinned`],
+/// which share every trait in this module and differ only in how they are
+/// activated and whether they are stored.
 pub trait Grain: 'static {
     /// The interface this grain implements.
     type Interface: GrainInterface;
@@ -107,7 +119,45 @@ pub trait Grain: 'static {
 ///
 /// A silo can host the grain only if its context provides every capability
 /// the handlers ask for, which is checked when the silo registers the grain.
-pub trait Virtual: Grain + Default {}
+///
+/// Its interface must be placed with a [`SingleActivation`] placement, so a
+/// stored grain is never activated twice:
+///
+/// ```compile_fail,E0277
+/// use teatro_core::{Grain, GrainInterface, Virtual, Worker};
+///
+/// enum Counter {}
+/// impl GrainInterface for Counter {
+///     const NAME: &'static str = "counter";
+///     const VERSION: u16 = 1;
+///     type Key = u8;
+///     type Request = ();
+///     type Placement = Worker;
+/// }
+///
+/// #[derive(Default)]
+/// struct Count(u64);
+/// impl Grain for Count {
+///     type Interface = Counter;
+///     type Error = ();
+/// }
+/// // Workers run many activations at once: their counts would diverge.
+/// impl Virtual for Count {}
+/// ```
+pub trait Virtual: Grain<Interface: GrainInterface<Placement: SingleActivation>> + Default {}
+
+/// A grain without state: never loaded or stored, activated as many times as
+/// needed on any silo that registered it, and dropped between turns.
+///
+/// Its interface is placed [`Worker`], so callers know to activate it on
+/// their own silo without asking the directory. It implements only
+/// [`LocalQuery`] and [`Query`]: changes made by a write turn would be lost,
+/// so the runtime only runs its requests through the dispatch traits' `query`
+/// and answers any write request with [`NoReply`](crate::NoReply). It never
+/// receives [`Activated`]. Because it never blocks a call cycle, it is where
+/// turns that await replies with [`Caller`](crate::Caller) belong, such as an
+/// API entry point.
+pub trait Stateless: Grain<Interface: GrainInterface<Placement = Worker>> + Default {}
 
 /// A grain created by its silo, together with resources such as a bus, a
 /// socket or a key, and never stored or moved.
@@ -158,9 +208,15 @@ pub trait Query<M: Message, C>: Grain<Interface: Accepts<M>> + Sync {
 }
 
 /// Whether a request runs as a [`LocalHandle`] or a [`LocalQuery`] turn.
+///
+/// Query turns of one activation run alongside each other; a write turn runs
+/// alone. A write turn holds the grain across its awaits, so a call that
+/// cycles back to a grain in a write turn waits until the response timeout
+/// ends the cycle with [`NoReply`](crate::NoReply).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Access {
-    /// Query turn: never saved.
+    /// Query turn: leaves the grain's own value unchanged, whatever messages
+    /// it sends. Never saved.
     Read,
     /// Handle turn: saved after it ends, whatever its outcome.
     Write,
@@ -181,9 +237,21 @@ pub trait Respond<M: Message> {
 ///
 /// This is what the runtime calls; grain authors implement
 /// [`LocalHandle`] and [`LocalQuery`] and let a derive generate this trait.
+///
+/// The runtime runs read requests through [`query`](Self::query), so several
+/// can share the activation, and write requests through
+/// [`dispatch`](Self::dispatch), alone.
 pub trait LocalDispatch<C, R>: Grain {
     /// Whether `request` needs a write turn.
     fn access(request: &<Self::Interface as GrainInterface>::Request) -> Access;
+
+    /// The request delivered as the first turn of every activation: the
+    /// [`Activated`] message, when the interface accepts it. The derive
+    /// overrides it for such interfaces.
+    #[must_use]
+    fn activated() -> Option<<Self::Interface as GrainInterface>::Request> {
+        None
+    }
 
     /// Run the handler for `request` and send its reply to `responder`.
     fn dispatch(
@@ -192,12 +260,31 @@ pub trait LocalDispatch<C, R>: Grain {
         cx: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// Run the query handler for a read `request` and send its reply to
+    /// `responder`. A write request is handed back as `Err`, unhandled.
+    fn query(
+        &self,
+        request: <Self::Interface as GrainInterface>::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<
+        Output = Result<Result<(), Self::Error>, <Self::Interface as GrainInterface>::Request>,
+    >;
 }
 
 /// [`LocalDispatch`] for work-stealing executors.
-pub trait Dispatch<C, R>: Grain + Send {
+pub trait Dispatch<C, R>: Grain + Send + Sync {
     /// Whether `request` needs a write turn.
     fn access(request: &<Self::Interface as GrainInterface>::Request) -> Access;
+
+    /// The request delivered as the first turn of every activation: the
+    /// [`Activated`] message, when the interface accepts it. The derive
+    /// overrides it for such interfaces.
+    #[must_use]
+    fn activated() -> Option<<Self::Interface as GrainInterface>::Request> {
+        None
+    }
 
     /// Run the handler for `request` and send its reply to `responder`.
     fn dispatch(
@@ -206,6 +293,41 @@ pub trait Dispatch<C, R>: Grain + Send {
         cx: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Run the query handler for a read `request` and send its reply to
+    /// `responder`. A write request is handed back as `Err`, unhandled.
+    fn query(
+        &self,
+        request: <Self::Interface as GrainInterface>::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<
+        Output = Result<Result<(), Self::Error>, <Self::Interface as GrainInterface>::Request>,
+    > + Send;
+}
+
+/// Delivered by the runtime as the first turn of every activation of a grain
+/// whose interface accepts it, before any queued request.
+///
+/// It is an ordinary write turn with the grain's usual context, saved like
+/// any other: a device grain can re-apply its stored state to the hardware.
+/// Only runtimes send it: it has no wire encoding, and runtimes build it
+/// with [`runtime::activated`](crate::runtime::activated) and find out
+/// whether a grain wants it through `LocalDispatch::activated`. A grain that must
+/// wake up after its silo restarts registers a reminder: the reminder's
+/// delivery activates it, and `Activated` runs first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Activated(());
+
+impl Activated {
+    pub(crate) const fn new() -> Self {
+        Self(())
+    }
+}
+
+impl Message for Activated {
+    const NAME: &'static str = "teatro.activated";
+    type Reply = ();
 }
 
 /// Capability: the identity of the running activation.

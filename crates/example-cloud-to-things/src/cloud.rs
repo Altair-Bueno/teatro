@@ -6,7 +6,8 @@ use core::future::{Future, ready};
 use teatro::runtime::{Access, Dispatch, Respond};
 use teatro::system::{Publish, TopicApi};
 use teatro::{
-    Activation, CallInto, Caller, Clock, Grain, GrainId, Handle, Messenger, NoReply, Query, Virtual,
+    Activation, CallInto, Caller, Clock, Grain, GrainId, Handle, Messenger, NoReply, Query,
+    Stateless, Virtual,
 };
 
 use crate::api::{
@@ -34,15 +35,17 @@ impl Grain for Gateway {
     type Error = NotApplied;
 }
 
-impl Virtual for Gateway {}
+impl Stateless for Gateway {}
 
-impl<C> Handle<PostPower, C> for Gateway
+/// Awaiting the installation's reply here is safe: a stateless grain never
+/// blocks a call cycle, since any call back finds a free activation.
+impl<C> Query<PostPower, C> for Gateway
 where
     C: Activation<Interface = GatewayApi>
         + Caller<InstallationApi, SetDevicePower, Pending: Send>
         + Send,
 {
-    async fn handle(&mut self, msg: PostPower, cx: &mut C) -> Result<(), NotApplied> {
+    async fn query(&self, msg: PostPower, cx: &mut C) -> Result<(), NotApplied> {
         let installation = GrainId::new(*cx.id().key());
         let request = SetDevicePower {
             device: msg.device,
@@ -162,7 +165,7 @@ where
 {
     fn access(request: &GatewayRequest) -> Access {
         match request {
-            GatewayRequest::PostPower(_) => Access::Write,
+            GatewayRequest::PostPower(_) => Access::Read,
         }
     }
 
@@ -174,10 +177,23 @@ where
     ) -> Result<(), NotApplied> {
         match request {
             GatewayRequest::PostPower(msg) => {
-                Respond::<PostPower>::respond(responder, Handle::handle(self, msg, cx).await?);
+                Respond::<PostPower>::respond(responder, Query::query(&*self, msg, cx).await?);
             }
         }
         Ok(())
+    }
+
+    async fn query(
+        &self,
+        request: GatewayRequest,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<Result<(), NotApplied>, GatewayRequest> {
+        Ok(match request {
+            GatewayRequest::PostPower(msg) => Query::query(self, msg, cx)
+                .await
+                .map(|reply| Respond::<PostPower>::respond(responder, reply)),
+        })
     }
 }
 
@@ -225,5 +241,21 @@ where
             }
         }
         Ok(())
+    }
+
+    async fn query(
+        &self,
+        request: InstallationRequest,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<Result<(), InstallationError>, InstallationRequest> {
+        match request {
+            InstallationRequest::GetDevicePower(msg) => Ok(Query::query(self, msg, cx)
+                .await
+                .map(|reply| Respond::<GetDevicePower>::respond(responder, reply))),
+            write @ (InstallationRequest::SetDevicePower(_)
+            | InstallationRequest::RefreshPower(_)
+            | InstallationRequest::PowerReported(_)) => Err(write),
+        }
     }
 }

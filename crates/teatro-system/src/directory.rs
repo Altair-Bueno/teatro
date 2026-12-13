@@ -1,15 +1,21 @@
 use core::fmt;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use teatro_core::runtime::Fingerprint;
 use teatro_core::{Accepts, GrainInterface, Message, SiloOnly};
 
-/// The grain directory as seen from one silo: which peer of address type `P`
-/// hosts the activation of a grain, keyed by encoded keys of type `B`.
+use crate::Topic;
+
+/// The cluster as seen from one silo: which silos may host which grains,
+/// which silo holds each activation, and which silos are alive. Peers have
+/// address type `P`; keys are encoded in buffers of type `B`.
 ///
-/// Routers ask it before handing a frame to a link. The client is a pinned
-/// grain; the directory behind it may be local, replicated or a cluster
-/// service. Registering activations arrives with cluster membership.
+/// The client is a pinned grain; the backend behind it may be a static
+/// table on a microcontroller, MQTT retained messages with last will on an
+/// edge, or etcd or a SQL table in the cloud. Silos announce themselves with
+/// leases, so a silo whose lease lapses is gone; the backend then publishes
+/// [`Presence::Left`] on [`Silos`].
 pub struct DirectoryApi<B, P>(PhantomData<fn(B, P)>);
 
 impl<B, P> fmt::Debug for DirectoryApi<B, P> {
@@ -22,13 +28,82 @@ impl<B: 'static, P: 'static> GrainInterface for DirectoryApi<B, P> {
     const NAME: &'static str = "teatro.directory";
     const VERSION: u16 = 1;
     type Key = ();
-    type Request = Locate<B, P>;
+    type Request = DirectoryRequest<B, P>;
     type Placement = SiloOnly;
 }
 
-/// Where is the activation of grain `key` of `interface`? The reply is
-/// `None` when no silo is known to host it.
-pub struct Locate<B, P> {
+/// Mailbox of [`DirectoryApi`].
+pub enum DirectoryRequest<B, P> {
+    /// See [`Advertise`].
+    Advertise(Advertise<B>),
+    /// See [`Claim`].
+    Claim(Claim<B, P>),
+    /// See [`Release`].
+    Release(Release<B>),
+    /// See [`Locate`].
+    Locate(Locate<B, P>),
+}
+
+impl<B, P> fmt::Debug for DirectoryRequest<B, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Advertise(_) => "Advertise",
+            Self::Claim(_) => "Claim",
+            Self::Release(_) => "Release",
+            Self::Locate(_) => "Locate",
+        })
+    }
+}
+
+/// Which grains of an interface a silo may host, as its own
+/// [`Placement`](teatro_core::Placement) decided when it registered them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Eligible<B> {
+    /// Any key: interfaces placed [`Anywhere`](teatro_core::Anywhere) or
+    /// [`Worker`](teatro_core::Worker).
+    AnyKey,
+    /// One encoded key: an interface placed
+    /// [`NextTo`](teatro_core::NextTo) a capability the silo hosts for that
+    /// key, or a grain of a client connected to the silo.
+    Key(B),
+}
+
+/// Announce that this silo may host `eligible` grains of `interface` at
+/// `version`, for `lease`. Advertise again before the lease ends to renew
+/// it; a zero lease withdraws the advertisement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advertise<B> {
+    /// Interface the silo registered.
+    pub interface: Fingerprint,
+    /// Version of that interface the silo was built with.
+    pub version: u16,
+    /// Which keys the silo may host.
+    pub eligible: Eligible<B>,
+    /// How long the advertisement holds without renewal.
+    pub lease: Duration,
+}
+
+impl<B: 'static> Message for Advertise<B> {
+    const NAME: &'static str = "teatro.directory.advertise";
+    type Reply = ();
+}
+
+impl<B, P> From<Advertise<B>> for DirectoryRequest<B, P> {
+    fn from(msg: Advertise<B>) -> Self {
+        Self::Advertise(msg)
+    }
+}
+
+impl<B: 'static, P: 'static> Accepts<Advertise<B>> for DirectoryApi<B, P> {}
+
+/// The activation is held by another silo, which callers should use instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Claimed<P>(pub P);
+
+/// Record that this silo activates grain `key` of `interface`, unless
+/// another silo already holds the activation. This is what guarantees a
+/// single activation per virtual grain.
+pub struct Claim<B, P> {
     /// Interface of the grain.
     pub interface: Fingerprint,
     /// Encoded key of the grain.
@@ -36,11 +111,83 @@ pub struct Locate<B, P> {
     peer: PhantomData<fn() -> P>,
 }
 
-impl<B, P> Locate<B, P> {
-    /// Look up grain `key` of `interface`.
+impl<B, P> Claim<B, P> {
+    /// Claim grain `key` of `interface`.
     pub const fn new(interface: Fingerprint, key: B) -> Self {
         Self {
             interface,
+            key,
+            peer: PhantomData,
+        }
+    }
+}
+
+impl<B: fmt::Debug, P> fmt::Debug for Claim<B, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Claim")
+            .field("interface", &self.interface)
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+impl<B: 'static, P: 'static> Message for Claim<B, P> {
+    const NAME: &'static str = "teatro.directory.claim";
+    type Reply = Result<(), Claimed<P>>;
+}
+
+impl<B, P> From<Claim<B, P>> for DirectoryRequest<B, P> {
+    fn from(msg: Claim<B, P>) -> Self {
+        Self::Claim(msg)
+    }
+}
+
+impl<B: 'static, P: 'static> Accepts<Claim<B, P>> for DirectoryApi<B, P> {}
+
+/// This silo no longer activates grain `key` of `interface`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release<B> {
+    /// Interface of the grain.
+    pub interface: Fingerprint,
+    /// Encoded key of the grain.
+    pub key: B,
+}
+
+impl<B: 'static> Message for Release<B> {
+    const NAME: &'static str = "teatro.directory.release";
+    type Reply = ();
+}
+
+impl<B, P> From<Release<B>> for DirectoryRequest<B, P> {
+    fn from(msg: Release<B>) -> Self {
+        Self::Release(msg)
+    }
+}
+
+impl<B: 'static, P: 'static> Accepts<Release<B>> for DirectoryApi<B, P> {}
+
+/// Where should a message to grain `key` of `interface` go? The reply is
+/// the silo holding its activation, or else one chosen among the silos
+/// advertising it, preferring those at `version` or above; `None` when no
+/// silo may host it. How to choose is the backend's policy: random,
+/// hashed, closest to the caller or least loaded.
+pub struct Locate<B, P> {
+    /// Interface of the grain.
+    pub interface: Fingerprint,
+    /// Version of that interface the caller was built against.
+    pub version: u16,
+    /// Encoded key of the grain.
+    pub key: B,
+    peer: PhantomData<fn() -> P>,
+}
+
+impl<B, P> Locate<B, P> {
+    /// Look up grain `key` of `interface` for a caller built against
+    /// `version`.
+    pub const fn new(interface: Fingerprint, version: u16, key: B) -> Self {
+        Self {
+            interface,
+            version,
             key,
             peer: PhantomData,
         }
@@ -51,6 +198,7 @@ impl<B: fmt::Debug, P> fmt::Debug for Locate<B, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Locate")
             .field("interface", &self.interface)
+            .field("version", &self.version)
             .field("key", &self.key)
             .finish()
     }
@@ -61,4 +209,36 @@ impl<B: 'static, P: 'static> Message for Locate<B, P> {
     type Reply = Option<P>;
 }
 
+impl<B, P> From<Locate<B, P>> for DirectoryRequest<B, P> {
+    fn from(msg: Locate<B, P>) -> Self {
+        Self::Locate(msg)
+    }
+}
+
 impl<B: 'static, P: 'static> Accepts<Locate<B, P>> for DirectoryApi<B, P> {}
+
+/// A silo joining or leaving the cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Presence<P> {
+    /// The silo advertised for the first time, or again after leaving.
+    Joined(P),
+    /// The silo's leases lapsed or were withdrawn.
+    Left(P),
+}
+
+/// The well-known topic of silo presence for peers of address type `P`, so
+/// that grains can react when, for example, an edge silo comes back.
+pub struct Silos<P>(PhantomData<fn() -> P>);
+
+impl<P> fmt::Debug for Silos<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Silos")
+    }
+}
+
+impl<P: 'static> Topic for Silos<P> {
+    const NAMESPACE: &'static str = "teatro.silos";
+    type Key = ();
+    type Item = Presence<P>;
+}

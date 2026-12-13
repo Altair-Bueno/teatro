@@ -5,11 +5,11 @@ use core::future::{Future, ready};
 use core::time::Duration;
 
 use embedded_hal_async::i2c::{ErrorKind, I2c};
-use teatro::runtime::{Access, LocalDispatch, Respond};
+use teatro::runtime::{self, Access, LocalDispatch, Respond};
 use teatro::system::{Start, TimerApi};
 use teatro::{
-    Accepts, Activation, Grain, LocalForKey, LocalHandle, LocalOnSilo, LocalQuery, Message,
-    NoReply, Pinned, Virtual,
+    Accepts, Activated, Activation, Grain, LocalForKey, LocalHandle, LocalOnSilo, LocalQuery,
+    Message, NoReply, Pinned, Virtual,
 };
 
 use crate::api::{
@@ -97,6 +97,20 @@ where
     }
 }
 
+/// On activation, after a reboot or a move, the unit may not match the
+/// stored power: apply it again before serving anything else.
+impl<C> LocalHandle<Activated, C> for Device
+where
+    C: LocalForKey<HvacBusApi, WritePower>,
+{
+    async fn handle(&mut self, _: Activated, cx: &mut C) -> Result<(), DeviceError> {
+        match self.power {
+            Some(power) => on_bus(cx, WritePower(power)).await,
+            None => Ok(()),
+        }
+    }
+}
+
 impl<C> LocalQuery<GetPower, C> for Device {
     fn query(
         &self,
@@ -113,13 +127,19 @@ where
         + LocalForKey<HvacBusApi, ReadPower>
         + LocalForKey<HvacBusApi, WritePower>
         + LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>>,
-    R: Respond<SetPower> + Respond<GetPower> + Respond<VerifyPower>,
+    R: Respond<SetPower> + Respond<GetPower> + Respond<VerifyPower> + Respond<Activated>,
 {
     fn access(request: &DeviceRequest) -> Access {
         match request {
-            DeviceRequest::SetPower(_) | DeviceRequest::VerifyPower(_) => Access::Write,
+            DeviceRequest::SetPower(_)
+            | DeviceRequest::VerifyPower(_)
+            | DeviceRequest::Activated(_) => Access::Write,
             DeviceRequest::GetPower(_) => Access::Read,
         }
+    }
+
+    fn activated() -> Option<DeviceRequest> {
+        Some(runtime::activated().into())
     }
 
     async fn dispatch(
@@ -141,8 +161,27 @@ where
                     LocalHandle::handle(self, msg, cx).await?,
                 );
             }
+            DeviceRequest::Activated(msg) => {
+                Respond::<Activated>::respond(responder, LocalHandle::handle(self, msg, cx).await?);
+            }
         }
         Ok(())
+    }
+
+    async fn query(
+        &self,
+        request: DeviceRequest,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<Result<(), DeviceError>, DeviceRequest> {
+        match request {
+            DeviceRequest::GetPower(msg) => Ok(LocalQuery::query(self, msg, cx)
+                .await
+                .map(|reply| Respond::<GetPower>::respond(responder, reply))),
+            write @ (DeviceRequest::SetPower(_)
+            | DeviceRequest::VerifyPower(_)
+            | DeviceRequest::Activated(_)) => Err(write),
+        }
     }
 }
 
@@ -256,5 +295,14 @@ where
             }
         }
         Ok(())
+    }
+
+    fn query(
+        &self,
+        request: HvacBusRequest,
+        _cx: &mut C,
+        _responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Infallible>, HvacBusRequest>> {
+        ready(Err(request))
     }
 }

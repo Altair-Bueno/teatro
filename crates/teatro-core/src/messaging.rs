@@ -78,7 +78,12 @@ pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Messag
 /// `call` resolves once the framework took responsibility for the message.
 /// Awaiting the returned [`Pending`](LocalCaller::Pending) waits for the
 /// reply inside the current turn; dropping it ignores the reply. A reply is
-/// only sent once the target turn has been saved.
+/// only sent once the target turn has been saved, and a reply that does not
+/// arrive within the runtime's response timeout becomes [`NoReply`].
+///
+/// Awaiting replies belongs in stateless grains and clients. A stateful grain
+/// that awaits a call which cycles back to it waits for the whole timeout;
+/// see the crate documentation on call cycles, and prefer [`LocalCallInto`].
 pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
     /// Future resolving to the reply.
     type Pending: Future<Output = Result<M::Reply, NoReply>>;

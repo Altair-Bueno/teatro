@@ -1,32 +1,9 @@
 use core::fmt;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use teatro_core::runtime::Fingerprint;
 use teatro_core::{Accepts, GrainInterface, Message, SiloOnly};
-
-/// Fingerprints on the wire are their raw 64-bit hash.
-#[cfg(feature = "serde")]
-mod fingerprint {
-    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
-    use teatro_core::runtime::Fingerprint;
-
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "serde's `with` calls this with a reference"
-    )]
-    pub(super) fn serialize<S: Serializer>(
-        fingerprint: &Fingerprint,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        fingerprint.get().serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Fingerprint, D::Error> {
-        u64::deserialize(deserializer).map(Fingerprint::from)
-    }
-}
 
 /// What a frame carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,6 +23,9 @@ pub enum Kind {
     /// A call whose outcome goes to the frame's [`Continuation`] produced no
     /// reply.
     NoOutcome,
+    /// An item published on a topic, delivered to the subscriber named by
+    /// the frame's [`Continuation`].
+    Delivery,
 }
 
 /// Routing information of a frame.
@@ -53,15 +33,18 @@ pub enum Kind {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Header {
     /// Interface of the target grain.
-    #[cfg_attr(feature = "serde", serde(with = "fingerprint"))]
+    #[cfg_attr(feature = "serde", serde(with = "crate::fingerprint"))]
     pub interface: Fingerprint,
     /// Version of that interface the sender was built against.
     pub version: u16,
     /// Message, or the message being replied to.
-    #[cfg_attr(feature = "serde", serde(with = "fingerprint"))]
+    #[cfg_attr(feature = "serde", serde(with = "crate::fingerprint"))]
     pub message: Fingerprint,
     /// What the frame carries.
     pub kind: Kind,
+    /// Time left before the request expires, from
+    /// [`Message::TTL`](teatro_core::Message::TTL); `None` never expires.
+    pub ttl: Option<Duration>,
 }
 
 /// Where the outcome of a call goes when nobody awaits it: message `message`
@@ -75,14 +58,14 @@ pub struct Header {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Continuation<B> {
     /// Interface of the grain receiving the outcome.
-    #[cfg_attr(feature = "serde", serde(with = "fingerprint"))]
+    #[cfg_attr(feature = "serde", serde(with = "crate::fingerprint"))]
     pub interface: Fingerprint,
     /// Version of that interface the caller was built against.
     pub version: u16,
     /// Encoded key of that grain.
     pub key: B,
     /// Message the outcome is delivered as.
-    #[cfg_attr(feature = "serde", serde(with = "fingerprint"))]
+    #[cfg_attr(feature = "serde", serde(with = "crate::fingerprint"))]
     pub message: Fingerprint,
     /// Encoded context the caller attached to the call.
     pub context: B,
@@ -118,6 +101,14 @@ pub struct Frame<B> {
 /// soon as the frame is handed to the transport, and replies come back as
 /// frames through [`IngressApi`]. Transports with richer models of their own,
 /// such as D-Bus, implement the messaging traits directly instead.
+///
+/// A link accounts for the time a frame spends in transit: it maps
+/// [`Header::ttl`] onto the transport's own expiry (the MQTT 5 message
+/// expiry interval, a Kafka record's timestamp) and subtracts the transit
+/// time on receipt. A link that cannot bound transit time, such as a
+/// store-and-forward line without a clock, refuses frames that carry a TTL,
+/// so their senders get [`Undelivered`](teatro_core::Undelivered) instead of
+/// a stale delivery.
 pub struct LinkApi<B, P>(PhantomData<fn(B, P)>);
 
 impl<B, P> fmt::Debug for LinkApi<B, P> {

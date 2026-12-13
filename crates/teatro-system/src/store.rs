@@ -6,8 +6,16 @@ use teatro_core::{Accepts, GrainId, GrainInterface, InterfaceId, Message, SiloOn
 /// Durable state of virtual grains of type `G`, used by the runtime to load
 /// and save them. One store grain is keyed by the grain it stores.
 ///
-/// The store picks how to encode `G`; an in-memory store may not encode at
-/// all. Entity tags give optimistic concurrency between activations.
+/// The store picks how to encode `G` and how to read values written by
+/// earlier versions of `G`: a version tag, a schema registry, migrations. An
+/// in-memory store may not encode at all. Entity tags give optimistic
+/// concurrency between activations.
+///
+/// [`Load`] answers `None` only for a grain that was never stored. A store
+/// holding a value it cannot read fails its turn instead, so the runtime
+/// sees [`NoReply`](teatro_core::NoReply) and never activates the grain:
+/// activating it from [`Default`] would overwrite the stored value at the
+/// next save.
 pub struct StoreApi<G>(PhantomData<fn() -> G>);
 
 impl<G> fmt::Debug for StoreApi<G> {

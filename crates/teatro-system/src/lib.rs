@@ -8,12 +8,18 @@
 //! through [`LocalOnSilo`](teatro_core::LocalOnSilo) and only run on silos
 //! that host them.
 //!
+//! Some capabilities are reached through context traits of their own, such
+//! as [`LocalRemind`] and [`LocalSubscriptions`]: the context encodes the
+//! typed message for the system grain, so business code never handles bytes.
+//!
 //! Every message travels like any other: asynchronously, and failing only as
 //! [`Undelivered`](teatro_core::Undelivered) or
 //! [`NoReply`](teatro_core::NoReply).
 #![no_std]
 
 mod directory;
+#[cfg(feature = "serde")]
+mod fingerprint;
 mod link;
 mod reminder;
 mod spawn;
@@ -21,12 +27,21 @@ mod store;
 mod timer;
 mod topic;
 
-pub use directory::{DirectoryApi, Locate};
+pub use directory::{
+    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Locate, Presence, Release,
+    Silos,
+};
 pub use link::{
     Continuation, Frame, Header, IngressApi, Kind, LinkApi, Receive, Refused, Transmit,
 };
-pub use reminder::{Register, ReminderApi, ReminderRequest, Unregister};
+pub use reminder::{
+    Forget, LocalForget, LocalRemind, Register, Remind, ReminderApi, ReminderName, ReminderRequest,
+    Unregister,
+};
 pub use spawn::{Spawn, SpawnApi};
 pub use store::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
 pub use timer::{Start, Stop, TimerApi, TimerRequest};
-pub use topic::{Publish, Topic, TopicApi};
+pub use topic::{
+    Delivery, LocalSubscriptions, Publish, Subscribe, SubscriptionApi, SubscriptionRequest,
+    Subscriptions, Topic, TopicApi, Unsubscribe,
+};

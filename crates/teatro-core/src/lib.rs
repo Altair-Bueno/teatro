@@ -6,13 +6,37 @@
 //! holds only traits and the small types they exchange: it does not allocate,
 //! spawn or encode anything.
 //!
-//! # Virtual and pinned grains
+//! # Virtual, stateless and pinned grains
 //!
 //! - **Virtual grains** ([`Virtual`]) are addressed by interface and key
 //!   ([`GrainId`]), activated on demand, and resumable on another silo
 //!   because the grain value *is* its persisted state.
+//! - **Stateless grains** ([`Stateless`]) are never stored and run as many
+//!   activations as needed on the caller's silo; their interfaces are placed
+//!   [`Worker`].
 //! - **Pinned grains** ([`Pinned`]) are created by their silo with resources
 //!   such as a bus, a socket or a key, and never stored or moved.
+//!
+//! A grain whose interface accepts [`Activated`] gets it as the first turn
+//! of every activation.
+//!
+//! # Clients
+//!
+//! A context that implements the messaging traits but not [`Activation`] is
+//! a client: code outside any grain, such as an HTTP handler, calling into
+//! the cluster. A client that must receive pushes hosts a grain and
+//! subscribes it to a topic.
+//!
+//! # Turns, interleaving and call cycles
+//!
+//! Query turns of one activation run alongside each other; a write turn runs
+//! alone and holds the grain across its awaits. A call that cycles back to a
+//! grain in a write turn therefore cannot be let in: it waits until the
+//! runtime's response timeout answers [`NoReply`]. Stateful grains talk to
+//! other grains with [`Messenger`] and [`CallInto`], which never wait inside
+//! the turn; awaiting a reply with [`Caller`] belongs in stateless grains
+//! and clients, which never block a cycle. Capabilities are leaves: they
+//! never await the grains they serve.
 //!
 //! # Capabilities and placement
 //!
@@ -24,8 +48,8 @@
 //! reminders never hosts a grain that needs them.
 //!
 //! Callers place grains knowing only their interface, so the interface
-//! declares its [`Placement`]: [`Anywhere`], or [`NextTo`] a capability, as a
-//! device grain next to its own bus driver. `LocalForKey<C, _>` is only
+//! declares its [`Placement`]: [`Anywhere`], [`Worker`], or [`NextTo`] a
+//! capability, as a device grain next to its own bus driver. `LocalForKey<C, _>` is only
 //! available to grains placed `NextTo<C>`, so the two cannot drift apart.
 //!
 //! # Send and local variants
@@ -59,11 +83,11 @@ mod wire;
 
 pub use capability::{
     Anywhere, Capability, ForKey, LocalForKey, LocalOnSilo, NextTo, OnSilo, Placement, Remote,
-    SiloOnly,
+    SiloOnly, SingleActivation, Worker,
 };
 pub use grain::{
-    Accepts, Activation, Grain, GrainId, GrainInterface, Handle, LocalHandle, LocalQuery, Message,
-    Pinned, Query, Virtual,
+    Accepts, Activated, Activation, Grain, GrainId, GrainInterface, Handle, LocalHandle,
+    LocalQuery, Message, Pinned, Query, Stateless, Virtual,
 };
 pub use identity::InterfaceId;
 pub use messaging::{

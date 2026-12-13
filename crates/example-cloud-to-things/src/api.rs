@@ -9,7 +9,14 @@ use serde::{Deserialize, Serialize};
 
 use teatro::runtime::{Decode, DecodeError, DecodeRequest, Fingerprint};
 use teatro::system::Topic;
-use teatro::{Accepts, Anywhere, GrainInterface, Message, NextTo, NoReply, Outcome, SiloOnly};
+use teatro::{
+    Accepts, Activated, Anywhere, GrainInterface, Message, NextTo, NoReply, Outcome, SiloOnly,
+    Worker,
+};
+
+/// How long a power command stays worth applying: a command stuck in a
+/// queue for longer is dropped rather than switching a unit unexpectedly.
+pub const COMMAND_TTL: Duration = Duration::from_secs(30);
 
 /// Wall-clock time as reported by cloud silos: time since the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -32,7 +39,8 @@ pub enum Power {
     On,
 }
 
-/// `POST /api/{installation}/power`.
+/// `POST /api/{installation}/power`: a stateless entry point, activated on
+/// whichever silo receives the HTTP request.
 #[derive(Debug)]
 pub enum GatewayApi {}
 
@@ -41,7 +49,7 @@ impl GrainInterface for GatewayApi {
     const VERSION: u16 = 1;
     type Key = InstallationId;
     type Request = GatewayRequest;
-    type Placement = Anywhere;
+    type Placement = Worker;
 }
 
 /// Mailbox of [`GatewayApi`].
@@ -109,6 +117,7 @@ pub struct SetDevicePower {
 
 impl Message for SetDevicePower {
     const NAME: &'static str = "hvac.installation.set_device_power";
+    const TTL: Option<Duration> = Some(COMMAND_TTL);
     type Reply = ();
 }
 
@@ -215,7 +224,17 @@ pub enum DeviceRequest {
     GetPower(GetPower),
     /// See [`VerifyPower`].
     VerifyPower(VerifyPower),
+    /// The device was activated: re-apply its stored power to the unit.
+    Activated(Activated),
 }
+
+impl From<Activated> for DeviceRequest {
+    fn from(msg: Activated) -> Self {
+        Self::Activated(msg)
+    }
+}
+
+impl Accepts<Activated> for DeviceApi {}
 
 /// Switch the unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +242,7 @@ pub struct SetPower(pub Power);
 
 impl Message for SetPower {
     const NAME: &'static str = "hvac.device.set_power";
+    const TTL: Option<Duration> = Some(COMMAND_TTL);
     type Reply = ();
 }
 

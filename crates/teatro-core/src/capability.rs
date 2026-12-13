@@ -7,7 +7,11 @@ use crate::{Accepts, Activation, GrainId, GrainInterface, Message, NoReply};
 /// Where grains of an interface may run, declared by the interface so that
 /// any silo can place them knowing only the interface.
 ///
-/// Implemented by [`Anywhere`], [`NextTo`] and [`SiloOnly`].
+/// Implemented by [`Anywhere`], [`NextTo`], [`Worker`] and [`SiloOnly`].
+///
+/// Each silo evaluates it against its own [`Capabilities`] when it registers
+/// a grain, and advertises the result to the directory. Choosing among the
+/// silos that allow a grain is the directory's policy.
 pub trait Placement<I: GrainInterface> {
     /// Whether `silo` may host `grain`, beyond having registered its type.
     fn allows<S: Capabilities + ?Sized>(silo: &S, grain: &GrainId<I>) -> bool;
@@ -39,15 +43,40 @@ pub struct NextTo<C>(PhantomData<fn() -> C>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SiloOnly;
 
+/// [`Stateless`](crate::Stateless) grains: activated on the caller's silo
+/// when it registered the grain, without asking the directory, and as many
+/// times as needed. A silo that did not register it routes the message to
+/// one that did; if it knows none, the sender gets
+/// [`Undelivered`](crate::Undelivered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Worker;
+
 impl<C> fmt::Debug for NextTo<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("NextTo")
     }
 }
 
+/// Placements whose grains have a single activation in the cluster,
+/// recorded in the directory: the placements of [`Virtual`](crate::Virtual)
+/// grains. [`Worker`] is not one, so a stored grain cannot be placed there.
+pub trait SingleActivation {}
+
+impl SingleActivation for Anywhere {}
+
+impl<C> SingleActivation for NextTo<C> {}
+
 impl Remote for Anywhere {}
 
 impl<C> Remote for NextTo<C> {}
+
+impl Remote for Worker {}
+
+impl<I: GrainInterface> Placement<I> for Worker {
+    fn allows<S: Capabilities + ?Sized>(_: &S, _: &GrainId<I>) -> bool {
+        true
+    }
+}
 
 impl<I: GrainInterface> Placement<I> for Anywhere {
     fn allows<S: Capabilities + ?Sized>(_: &S, _: &GrainId<I>) -> bool {
