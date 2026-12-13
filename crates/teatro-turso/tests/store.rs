@@ -1,0 +1,547 @@
+//! Store grains driven turn by turn, as a silo's runtime would.
+
+use core::any::Any;
+use core::future::Future;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use teatro_core::runtime::{Codec, Decode, Dispatch, Encode, LocalDispatch, Respond};
+use teatro_core::{Activation, Anywhere, Grain, GrainId, GrainInterface, Message, Virtual};
+use teatro_system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
+use teatro_turso::{StoreError, StoreGrain, TursoStore};
+
+struct Postcard;
+
+impl Codec for Postcard {
+    type Error = postcard::Error;
+}
+
+impl<T: Serialize + ?Sized> Encode<T> for Postcard {
+    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
+        postcard::to_slice(value, buf).map(|written| written.len())
+    }
+}
+
+impl<T: DeserializeOwned> Decode<T> for Postcard {
+    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+enum CounterApi {}
+
+impl GrainInterface for CounterApi {
+    const NAME: &'static str = "test.counter";
+    const VERSION: u16 = 1;
+    type Key = u32;
+    type Request = ();
+    type Placement = Anywhere;
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Counter(u64);
+
+impl Grain for Counter {
+    type Interface = CounterApi;
+    type Error = ();
+}
+
+impl Virtual for Counter {}
+
+enum ThermostatApi {}
+
+impl GrainInterface for ThermostatApi {
+    const NAME: &'static str = "test.thermostat";
+    const VERSION: u16 = 1;
+    type Key = u32;
+    type Request = ();
+    type Placement = Anywhere;
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Thermostat {
+    target: String,
+}
+
+impl Grain for Thermostat {
+    type Interface = ThermostatApi;
+    type Error = ();
+}
+
+impl Virtual for Thermostat {}
+
+enum BlobApi {}
+
+impl GrainInterface for BlobApi {
+    const NAME: &'static str = "test.blob";
+    const VERSION: u16 = 1;
+    type Key = u32;
+    type Request = ();
+    type Placement = Anywhere;
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Blob(Vec<u8>);
+
+impl Grain for Blob {
+    type Interface = BlobApi;
+    type Error = ();
+}
+
+impl Virtual for Blob {}
+
+struct Cx<G: Virtual>(GrainId<StoreApi<G>>);
+
+impl<G: Virtual> Cx<G> {
+    fn of(key: <G::Interface as GrainInterface>::Key) -> Self {
+        Self(GrainId::new(GrainId::new(key)))
+    }
+}
+
+impl<G: Virtual> Activation for Cx<G> {
+    type Interface = StoreApi<G>;
+    fn id(&self) -> &GrainId<StoreApi<G>> {
+        &self.0
+    }
+}
+
+#[derive(Default)]
+struct Replies(Vec<Box<dyn Any + Send>>);
+
+impl<M: Message<Reply: Send>> Respond<M> for Replies {
+    fn respond(&mut self, reply: M::Reply) {
+        self.0.push(Box::new(reply));
+    }
+}
+
+impl Replies {
+    #[expect(clippy::expect_used, reason = "a missing reply fails the test")]
+    fn take<T: 'static>(&mut self) -> T {
+        *self
+            .0
+            .pop()
+            .expect("a reply")
+            .downcast()
+            .expect("a reply of this type")
+    }
+}
+
+type Failure = StoreError<postcard::Error>;
+
+fn turn<G>(
+    store: &mut StoreGrain<G, Postcard>,
+    key: <G::Interface as GrainInterface>::Key,
+    request: impl Into<StoreRequest<G>>,
+) -> (Result<(), Failure>, Replies)
+where
+    G: Virtual + Serialize + DeserializeOwned + Send,
+    <G::Interface as GrainInterface>::Key: Serialize,
+{
+    let mut replies = Replies::default();
+    let mut cx = Cx::<G>::of(key);
+    let outcome = pollster::block_on(LocalDispatch::dispatch(
+        store,
+        request.into(),
+        &mut cx,
+        &mut replies,
+    ));
+    (outcome, replies)
+}
+
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn load<G>(
+    store: &mut StoreGrain<G, Postcard>,
+    key: <G::Interface as GrainInterface>::Key,
+) -> Option<(G, ETag)>
+where
+    G: Virtual + Serialize + DeserializeOwned + Send,
+    <G::Interface as GrainInterface>::Key: Serialize,
+{
+    let (outcome, mut replies) = turn(store, key, Load::new());
+    outcome.expect("load succeeds");
+    replies.take()
+}
+
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn save<G>(
+    store: &mut StoreGrain<G, Postcard>,
+    key: <G::Interface as GrainInterface>::Key,
+    grain: G,
+    expected: Option<ETag>,
+) -> Saved<G>
+where
+    G: Virtual + Serialize + DeserializeOwned + Send,
+    <G::Interface as GrainInterface>::Key: Serialize,
+{
+    let (outcome, mut replies) = turn(store, key, Save { grain, expected });
+    outcome.expect("save succeeds");
+    replies.take()
+}
+
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn clear<G>(
+    store: &mut StoreGrain<G, Postcard>,
+    key: <G::Interface as GrainInterface>::Key,
+    expected: ETag,
+) -> Result<(), Conflict>
+where
+    G: Virtual + Serialize + DeserializeOwned + Send,
+    <G::Interface as GrainInterface>::Key: Serialize,
+{
+    let (outcome, mut replies) = turn(store, key, Clear::new(expected));
+    outcome.expect("clear succeeds");
+    replies.take()
+}
+
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn memory() -> TursoStore<Postcard> {
+    pollster::block_on(TursoStore::memory(Postcard)).expect("in-memory database")
+}
+
+#[test]
+fn every_request_is_a_write_turn_and_query_hands_it_back() {
+    let store = memory().grain::<Counter>();
+    let request = StoreRequest::Load(Load::new());
+    assert_eq!(
+        <StoreGrain<Counter, Postcard> as LocalDispatch<Cx<Counter>, Replies>>::access(&request),
+        teatro_core::runtime::Access::Write
+    );
+    let handed_back = pollster::block_on(LocalDispatch::query(
+        &store,
+        request,
+        &mut Cx::<Counter>::of(1),
+        &mut Replies::default(),
+    ));
+    assert!(matches!(handed_back, Err(StoreRequest::Load(_))));
+}
+
+#[test]
+fn a_grain_never_stored_loads_as_none() {
+    let mut store = memory().grain::<Counter>();
+    assert_eq!(load(&mut store, 7), None);
+}
+
+#[test]
+fn a_saved_grain_loads_back_with_its_tag() {
+    let mut store = memory().grain::<Counter>();
+    let saved = save(&mut store, 7, Counter(42), None);
+    assert_eq!(saved.grain, Counter(42));
+    let tag = saved.outcome.expect("a new grain is saved");
+    assert_eq!(load(&mut store, 7), Some((Counter(42), tag)));
+
+    let resaved = save(&mut store, 7, Counter(43), Some(tag));
+    let next = resaved.outcome.expect("the current tag is accepted");
+    assert_ne!(next, tag);
+    assert_eq!(load(&mut store, 7), Some((Counter(43), next)));
+}
+
+#[test]
+fn a_stale_tag_conflicts_and_hands_the_grain_back() {
+    let mut store = memory().grain::<Counter>();
+    let first = save(&mut store, 7, Counter(1), None)
+        .outcome
+        .expect("saved");
+    let second = save(&mut store, 7, Counter(2), Some(first))
+        .outcome
+        .expect("saved");
+
+    let stale = save(&mut store, 7, Counter(3), Some(first));
+    assert_eq!(stale.grain, Counter(3));
+    assert_eq!(stale.outcome, Err(Conflict));
+    assert_eq!(load(&mut store, 7), Some((Counter(2), second)));
+}
+
+#[test]
+fn saving_a_new_grain_over_a_stored_one_conflicts() {
+    let mut store = memory().grain::<Counter>();
+    let tag = save(&mut store, 7, Counter(1), None)
+        .outcome
+        .expect("saved");
+
+    let duplicate = save(&mut store, 7, Counter(9), None);
+    assert_eq!(duplicate.grain, Counter(9));
+    assert_eq!(duplicate.outcome, Err(Conflict));
+    assert_eq!(load(&mut store, 7), Some((Counter(1), tag)));
+}
+
+#[test]
+fn saving_with_a_tag_a_grain_never_stored_conflicts() {
+    let mut store = memory().grain::<Counter>();
+    let saved = save(&mut store, 7, Counter(1), Some(ETag(1)));
+    assert_eq!(saved.outcome, Err(Conflict));
+    assert_eq!(load(&mut store, 7), None);
+}
+
+#[test]
+fn clear_compares_the_tag() {
+    let mut store = memory().grain::<Counter>();
+    let tag = save(&mut store, 7, Counter(1), None)
+        .outcome
+        .expect("saved");
+
+    assert_eq!(clear(&mut store, 7, ETag(tag.0 + 1)), Err(Conflict));
+    assert_eq!(load(&mut store, 7), Some((Counter(1), tag)));
+
+    assert_eq!(clear(&mut store, 7, tag), Ok(()));
+    assert_eq!(load(&mut store, 7), None);
+    assert_eq!(clear(&mut store, 7, tag), Err(Conflict));
+}
+
+#[test]
+fn clearing_a_grain_never_stored_conflicts() {
+    let mut store = memory().grain::<Counter>();
+    assert_eq!(clear(&mut store, 7, ETag(1)), Err(Conflict));
+}
+
+#[test]
+fn a_tag_from_before_a_clear_never_matches_again() {
+    let mut store = memory().grain::<Counter>();
+    let old = save(&mut store, 7, Counter(1), None)
+        .outcome
+        .expect("saved");
+    clear(&mut store, 7, old).expect("cleared");
+
+    let new = save(&mut store, 7, Counter(2), None)
+        .outcome
+        .expect("a cleared grain is saved as new");
+    assert_ne!(new, old);
+    assert_eq!(
+        save(&mut store, 7, Counter(3), Some(old)).outcome,
+        Err(Conflict)
+    );
+    assert_eq!(load(&mut store, 7), Some((Counter(2), new)));
+}
+
+#[test]
+fn an_unreadable_stored_value_fails_the_turn() {
+    let handle = memory();
+    let mut store = handle.grain::<Counter>();
+    save(&mut store, 7, Counter(1), None)
+        .outcome
+        .expect("saved");
+    pollster::block_on(async {
+        handle
+            .connection()
+            .await
+            .execute("UPDATE teatro_grains SET value = x''", ())
+            .await
+    })
+    .expect("corrupted");
+
+    let (outcome, replies) = turn(&mut store, 7, Load::new());
+    assert!(matches!(outcome, Err(StoreError::Decode(_))));
+    assert!(replies.0.is_empty());
+}
+
+#[test]
+fn grain_types_and_keys_do_not_collide() {
+    let handle = memory();
+    let mut counters = handle.grain::<Counter>();
+    let mut thermostats = handle.grain::<Thermostat>();
+
+    save(&mut counters, 1, Counter(10), None)
+        .outcome
+        .expect("saved");
+    save(&mut counters, 2, Counter(20), None)
+        .outcome
+        .expect("saved");
+    assert_eq!(load(&mut thermostats, 1), None);
+
+    let warm = Thermostat {
+        target: "21C".to_owned(),
+    };
+    save(&mut thermostats, 1, warm.clone(), None)
+        .outcome
+        .expect("a thermostat shares no row with the counter of the same key");
+
+    assert_eq!(load(&mut counters, 1).map(|(c, _)| c), Some(Counter(10)));
+    assert_eq!(load(&mut counters, 2).map(|(c, _)| c), Some(Counter(20)));
+    assert_eq!(load(&mut thermostats, 1).map(|(t, _)| t), Some(warm));
+}
+
+#[test]
+fn grains_larger_than_the_first_buffer_are_stored() {
+    let mut store = memory().grain::<Blob>();
+    let big = Blob(vec![7; 10_000]);
+    save(&mut store, 1, big.clone(), None)
+        .outcome
+        .expect("saved");
+    assert_eq!(load(&mut store, 1).map(|(b, _)| b), Some(big));
+}
+
+#[test]
+fn grains_beyond_the_maximum_length_fail_the_turn() {
+    let mut store = memory().with_max_encoded_len(64).grain::<Blob>();
+    let (outcome, replies) = turn(
+        &mut store,
+        1,
+        Save {
+            grain: Blob(vec![7; 100]),
+            expected: None,
+        },
+    );
+    assert!(matches!(outcome, Err(StoreError::Encode(_))));
+    assert!(replies.0.is_empty());
+}
+
+fn assert_send<F: Future + Send>(future: F) -> F {
+    future
+}
+
+#[test]
+fn turns_run_on_work_stealing_executors() {
+    let mut store = memory().grain::<Counter>();
+    let mut cx = Cx::<Counter>::of(3);
+    let mut replies = Replies::default();
+    let request = StoreRequest::Save(Save {
+        grain: Counter(5),
+        expected: None,
+    });
+    pollster::block_on(assert_send(Dispatch::dispatch(
+        &mut store,
+        request,
+        &mut cx,
+        &mut replies,
+    )))
+    .expect("saved");
+    let saved: Saved<Counter> = replies.take();
+    assert!(saved.outcome.is_ok());
+}
+
+#[test]
+fn a_file_backed_store_survives_reopening() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teatro-turso-{}.db", std::process::id()));
+    let path = path.to_str().expect("a UTF-8 path");
+
+    let tag = {
+        let handle = pollster::block_on(TursoStore::open(path, Postcard)).expect("opened");
+        let mut store = handle.grain::<Counter>();
+        save(&mut store, 9, Counter(99), None)
+            .outcome
+            .expect("saved")
+    };
+
+    let written: u64 = ["", "-wal"]
+        .iter()
+        .filter_map(|suffix| std::fs::metadata(format!("{path}{suffix}")).ok())
+        .map(|file| file.len())
+        .sum();
+    assert!(written > 0, "the grain reached the file");
+
+    let handle = pollster::block_on(TursoStore::open(path, Postcard)).expect("reopened");
+    let mut store = handle.grain::<Counter>();
+    assert_eq!(load(&mut store, 9), Some((Counter(99), tag)));
+    drop(store);
+    drop(handle);
+
+    for suffix in ["", "-wal", "-shm"] {
+        drop(std::fs::remove_file(format!("{path}{suffix}")));
+    }
+}
+
+fn send_turn<G>(
+    store: &mut StoreGrain<G, Postcard>,
+    key: <G::Interface as GrainInterface>::Key,
+    request: StoreRequest<G>,
+) -> (Result<(), Failure>, Replies)
+where
+    G: Virtual + Serialize + DeserializeOwned + Send,
+    <G::Interface as GrainInterface>::Key: Serialize,
+{
+    let mut replies = Replies::default();
+    let mut cx = Cx::<G>::of(key);
+    let outcome = pollster::block_on(assert_send(Dispatch::dispatch(
+        store,
+        request,
+        &mut cx,
+        &mut replies,
+    )));
+    (outcome, replies)
+}
+
+#[test]
+fn grains_sharing_the_connection_save_in_parallel() {
+    const ROUNDS: u64 = 300;
+    let handle = memory();
+    let mut counters = handle.grain::<Counter>();
+    let mut thermostats = handle.grain::<Thermostat>();
+
+    let (counted, set) = std::thread::scope(|scope| {
+        let counting = scope.spawn(|| {
+            let mut tag = None;
+            for n in 0..ROUNDS {
+                let request = StoreRequest::Save(Save {
+                    grain: Counter(n),
+                    expected: tag,
+                });
+                let (outcome, mut replies) = send_turn(&mut counters, 1, request);
+                outcome.expect("the turn succeeds");
+                let saved: Saved<Counter> = replies.take();
+                tag = Some(saved.outcome.expect("no other writer"));
+            }
+            tag
+        });
+        let setting = scope.spawn(|| {
+            let mut tag = None;
+            for n in 0..ROUNDS {
+                let request = StoreRequest::Save(Save {
+                    grain: Thermostat {
+                        target: n.to_string(),
+                    },
+                    expected: tag,
+                });
+                let (outcome, mut replies) = send_turn(&mut thermostats, 1, request);
+                outcome.expect("the turn succeeds");
+                let saved: Saved<Thermostat> = replies.take();
+                tag = Some(saved.outcome.expect("no other writer"));
+            }
+            tag
+        });
+        (
+            counting.join().expect("counter thread"),
+            setting.join().expect("thermostat thread"),
+        )
+    });
+
+    assert_eq!(
+        load(&mut counters, 1),
+        Some((Counter(ROUNDS - 1), counted.expect("saved")))
+    );
+    assert_eq!(
+        load(&mut thermostats, 1),
+        Some((
+            Thermostat {
+                target: (ROUNDS - 1).to_string()
+            },
+            set.expect("saved")
+        ))
+    );
+}
+
+#[test]
+fn racing_saves_of_one_new_grain_admit_exactly_one() {
+    for key in 0..100 {
+        let handle = memory();
+        let mut left = handle.grain::<Counter>();
+        let mut right = handle.grain::<Counter>();
+        let race = |store: &mut StoreGrain<Counter, Postcard>, n| {
+            let request = StoreRequest::Save(Save {
+                grain: Counter(n),
+                expected: None,
+            });
+            let (outcome, mut replies) = send_turn(store, key, request);
+            outcome.expect("the turn succeeds");
+            replies.take::<Saved<Counter>>().outcome
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| race(&mut left, 1));
+            let b = scope.spawn(|| race(&mut right, 2));
+            (a.join().expect("left"), b.join().expect("right"))
+        });
+        assert!(
+            matches!((a, b), (Ok(_), Err(Conflict)) | (Err(Conflict), Ok(_))),
+            "{a:?} {b:?}"
+        );
+    }
+}
