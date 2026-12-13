@@ -20,6 +20,7 @@ teatro-silo = { workspace = true }
 teatro-std = { path = "../teatro-std" }
 example-cloud-to-things = { path = "../example-cloud-to-things" }
 embedded-hal-async = { workspace = true }
+futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 pollster = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive"] }

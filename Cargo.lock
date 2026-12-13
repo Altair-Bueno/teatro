@@ -2248,6 +2248,7 @@ dependencies = [
  "bon",
  "embedded-hal-async",
  "example-cloud-to-things",
+ "futures-executor",
  "pollster",
  "postcard",
  "serde",

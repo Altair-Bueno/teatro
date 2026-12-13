@@ -1,16 +1,40 @@
 //! Durable [`StoreApi`] grains backed by SQLite through [`turso`].
 //!
-//! A [`TursoStore`] is a shared handle to one turso [`Database`] and a codec.
-//! It hands out one [`StoreGrain`] per stored grain type `G`: a
-//! [`Pinned`] grain that a silo creates once and that serves every key of
-//! [`StoreApi<G>`], learning which grain a turn is about from its context's
-//! [`Activation`] id.
+//! Two kinds of grain cooperate:
 //!
-//! Every store grain owns its own [`Connection`] to the database, so the
-//! exclusive `&mut self` of a turn is the only access the connection ever
-//! sees, and store grains of different types run their statements in
-//! parallel. Connections of one database, in memory or on disk, see the
-//! same rows.
+//! - [`Database`] is a [`Pinned`] grain owning the silo's one [`Connection`]
+//!   to the database. It implements the [`DatabaseApi`] capability, whose
+//!   messages are byte operations on rows: [`LoadRow`], [`SaveRow`] and
+//!   [`ClearRow`]. It knows nothing about grains or codecs.
+//! - [`StoreGrain`] is the [`StoreApi<G>`] grain of one stored grain type
+//!   `G`, handed out by a [`TursoStore`]. It encodes and decodes `G` and its
+//!   key with the store's codec and asks the database grain of its silo to
+//!   read and write the bytes, through [`LocalOnSilo`] or [`OnSilo`]. One
+//!   pinned instance per silo serves every key of `G`, learning which grain
+//!   a turn is about from its context's [`Activation`] id.
+//!
+//! A silo hosts the database grain once, serving the [`DatabaseApi`] key
+//! `()`, next to one store grain per stored type:
+//!
+//! ```ignore
+//! let database = Database::memory(&DatabaseConfig::default()).await?;
+//! let store = TursoStore::new(Postcard, &TursoConfig::default());
+//! let databases = local::pin_all(&mut boot, HostConfig::default(), database);
+//! let devices = local::pin_all(&mut boot, HostConfig::default(), store.grain::<Device>());
+//! ```
+//!
+//! and routes [`DatabaseApi`] to the first host and each [`StoreApi<G>`] to
+//! its own.
+//!
+//! Because every statement of a silo runs in a turn of its one database
+//! grain, store grains of different types never contend for SQLite's single
+//! write lock: their requests queue in the database grain's mailbox instead
+//! of failing as busy or spinning on a busy timeout. A store grain has at
+//! most one request in flight, so a database grain whose mailbox holds one
+//! request per store grain of its silo never turns one away; a smaller
+//! mailbox may refuse a request, which fails the store turn. A statement
+//! that still finds the database locked, by a connection other than the
+//! database grain's, fails its turn at once.
 //!
 //! Every grain type shares one table, `teatro_grains` unless configured
 //! otherwise, keyed by the [`Fingerprint`] of the stored grain's interface
@@ -19,12 +43,11 @@
 //! written by an earlier version of `G` is the codec's job.
 //!
 //! Saves and clears are single conditional statements, so the compare and
-//! set on the [`ETag`] is atomic even when several connections write the
-//! same row. SQLite admits one writer at a time: a statement that finds the
-//! database locked retries until the configured busy timeout runs out and
-//! then fails its turn, leaving the stored row untouched. A cleared grain
-//! leaves a tombstone row whose tag keeps counting, so a tag handed out
-//! before a clear never matches a grain saved after it.
+//! set on the [`ETag`] is atomic even against other connections writing the
+//! same rows. A cleared grain leaves a tombstone row whose tag keeps
+//! counting, so a tag handed out before a clear never matches a grain saved
+//! after it. A failed database turn reaches the store grain as [`NoReply`],
+//! and the store grain fails its own turn, leaving the stored row untouched.
 //!
 //! The crate spawns nothing and owns no executor: every operation is a
 //! future the silo's runtime polls.
@@ -41,31 +64,32 @@ use core::error::Error;
 use core::fmt;
 use core::future::{Future, ready};
 use core::marker::PhantomData;
-use core::time::Duration;
 
 use teatro_core::runtime::{
     Access, Codec, Decode, Dispatch, Encode, Fingerprint, LocalDispatch, Respond,
 };
-use teatro_core::{Activation, Grain, GrainInterface, Pinned, Virtual};
+use teatro_core::{
+    Accepts, Activation, Grain, GrainInterface, LocalOnSilo, Message, NoReply, OnSilo, Pinned,
+    SiloOnly, Virtual,
+};
 use teatro_system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
-use turso::{Builder, Connection, Database, IntoParams, Row, Value};
+use turso::{Builder, Connection, IntoParams, Row, Value};
 
 /// Store settings with the default compile-time defaults.
 pub type TursoConfig = TursoConfigWith;
 
-/// Settings of a [`TursoStore`].
+/// Settings of a [`TursoStore`]: how its store grains encode grains and
+/// keys.
 ///
 /// Every numeric value has a builder default given by a const parameter, so
 /// a deployment can change the defaults at compile time, as in
 /// `TursoConfigWith::<{ 64 << 10 }>::builder()`, and any value at run time
 /// through the builder. [`TursoConfig`] names it with the default defaults:
-/// encodings of up to 1 MiB, a first encoding buffer of 256 bytes, a busy
-/// timeout of 5 seconds and the table `teatro_grains`.
+/// encodings of up to 1 MiB and a first encoding buffer of 256 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct TursoConfigWith<
     const MAX_ENCODED_LEN: usize = 1_048_576,
     const INITIAL_BUFFER_LEN: usize = 256,
-    const BUSY_TIMEOUT_MS: u64 = 5_000,
 > {
     /// Largest encoded grain or key the store accepts; longer ones fail
     /// their turn.
@@ -76,16 +100,9 @@ pub struct TursoConfigWith<
     /// `max_encoded_len`, because a codec cannot report the size it needs.
     #[builder(default = INITIAL_BUFFER_LEN)]
     initial_buffer_len: usize,
-    /// How long a statement retries while another connection holds the
-    /// database's write lock before it fails its turn; zero fails at once.
-    #[builder(default = Duration::from_millis(BUSY_TIMEOUT_MS))]
-    busy_timeout: Duration,
-    /// Name of the table every grain type is stored in.
-    #[builder(into, default = Cow::Borrowed("teatro_grains"))]
-    table: Cow<'static, str>,
 }
 
-impl<const M: usize, const I: usize, const B: u64> Default for TursoConfigWith<M, I, B> {
+impl<const M: usize, const I: usize> Default for TursoConfigWith<M, I> {
     fn default() -> Self {
         Self::builder().build()
     }
@@ -98,13 +115,9 @@ pub trait TursoSettings {
     fn max_encoded_len(&self) -> usize;
     /// Size of the first buffer a grain or key is encoded into.
     fn initial_buffer_len(&self) -> usize;
-    /// How long a statement waits for the database's write lock.
-    fn busy_timeout(&self) -> Duration;
-    /// Name of the table every grain type is stored in.
-    fn table(&self) -> &str;
 }
 
-impl<const M: usize, const I: usize, const B: u64> TursoSettings for TursoConfigWith<M, I, B> {
+impl<const M: usize, const I: usize> TursoSettings for TursoConfigWith<M, I> {
     fn max_encoded_len(&self) -> usize {
         self.max_encoded_len
     }
@@ -112,15 +125,144 @@ impl<const M: usize, const I: usize, const B: u64> TursoSettings for TursoConfig
     fn initial_buffer_len(&self) -> usize {
         self.initial_buffer_len
     }
+}
 
-    fn busy_timeout(&self) -> Duration {
-        self.busy_timeout
+/// Settings of a [`Database`] grain.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct DatabaseConfig {
+    /// Name of the table every row is stored in, `teatro_grains` by
+    /// default.
+    #[builder(into, default = Cow::Borrowed("teatro_grains"))]
+    table: Cow<'static, str>,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self::builder().build()
     }
+}
 
-    fn table(&self) -> &str {
+impl DatabaseConfig {
+    /// Name of the table every row is stored in.
+    #[must_use]
+    pub fn table(&self) -> &str {
         &self.table
     }
 }
+
+/// The capability of reading and writing stored rows, implemented by the
+/// [`Database`] grain a silo hosts. Its only key is `()`: a silo has one
+/// database grain, because one connection is what keeps its writes from
+/// contending for SQLite's write lock.
+#[derive(Debug)]
+pub enum DatabaseApi {}
+
+impl GrainInterface for DatabaseApi {
+    const NAME: &'static str = "teatro.turso.database";
+    const VERSION: u16 = 1;
+    type Key = ();
+    type Request = DatabaseRequest;
+    type Placement = SiloOnly;
+}
+
+/// Address of a stored row: the interface of the stored grain and its
+/// encoded key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RowId {
+    /// Fingerprint of the stored grain's interface.
+    pub interface: Fingerprint,
+    /// The stored grain's key, encoded.
+    pub key: Vec<u8>,
+}
+
+impl RowId {
+    /// The row of the grain of interface `I` whose encoded key is `key`.
+    #[must_use]
+    pub const fn of<I: GrainInterface>(key: Vec<u8>) -> Self {
+        Self {
+            interface: Fingerprint::interface::<I>(),
+            key,
+        }
+    }
+}
+
+/// Mailbox of [`DatabaseApi`].
+#[derive(Debug)]
+pub enum DatabaseRequest {
+    /// See [`LoadRow`].
+    Load(LoadRow),
+    /// See [`SaveRow`].
+    Save(SaveRow),
+    /// See [`ClearRow`].
+    Clear(ClearRow),
+}
+
+/// Read a row; the reply is its value and tag, or `None` if it was never
+/// saved or was cleared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadRow(pub RowId);
+
+impl Message for LoadRow {
+    const NAME: &'static str = "teatro.turso.database.load";
+    type Reply = Option<(Vec<u8>, ETag)>;
+}
+
+impl From<LoadRow> for DatabaseRequest {
+    fn from(msg: LoadRow) -> Self {
+        Self::Load(msg)
+    }
+}
+
+impl Accepts<LoadRow> for DatabaseApi {}
+
+/// Write `value` to a row if its tag still equals `expected`; the reply is
+/// the row's new tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveRow {
+    /// The row to write.
+    pub row: RowId,
+    /// The encoded value.
+    pub value: Vec<u8>,
+    /// Tag returned by the last load or save; `None` for a row never saved
+    /// or cleared since.
+    pub expected: Option<ETag>,
+}
+
+impl Message for SaveRow {
+    const NAME: &'static str = "teatro.turso.database.save";
+    type Reply = Result<ETag, Conflict>;
+}
+
+impl From<SaveRow> for DatabaseRequest {
+    fn from(msg: SaveRow) -> Self {
+        Self::Save(msg)
+    }
+}
+
+impl Accepts<SaveRow> for DatabaseApi {}
+
+/// Clear a row if its tag still equals `expected`, leaving a tombstone
+/// whose tag keeps counting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearRow {
+    /// The row to clear.
+    pub row: RowId,
+    /// Tag returned by the last load or save.
+    pub expected: ETag,
+}
+
+impl Message for ClearRow {
+    const NAME: &'static str = "teatro.turso.database.clear";
+    type Reply = Result<(), Conflict>;
+}
+
+impl From<ClearRow> for DatabaseRequest {
+    fn from(msg: ClearRow) -> Self {
+        Self::Clear(msg)
+    }
+}
+
+impl Accepts<ClearRow> for DatabaseApi {}
 
 struct Statements {
     load: String,
@@ -170,29 +312,289 @@ fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Why a [`Database`] turn failed. The runtime reports it to the caller as
+/// [`NoReply`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DatabaseError {
+    /// The database refused or failed the statement.
+    Sql(turso::Error),
+    /// A stored row does not have the shape this crate writes.
+    Malformed,
+}
+
+impl fmt::Display for DatabaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sql(e) => write!(f, "database error: {e}"),
+            Self::Malformed => f.write_str("malformed stored row"),
+        }
+    }
+}
+
+impl Error for DatabaseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Sql(e) => Some(e),
+            Self::Malformed => None,
+        }
+    }
+}
+
+impl From<turso::Error> for DatabaseError {
+    fn from(e: turso::Error) -> Self {
+        Self::Sql(e)
+    }
+}
+
+/// The [`DatabaseApi`] grain: a [`Pinned`] grain owning the one connection
+/// through which a silo reads and writes stored rows. A silo hosts it once,
+/// serving the key `()`. Every request runs as a write turn.
+pub struct Database {
+    connection: Connection,
+    statements: Statements,
+}
+
+impl fmt::Debug for Database {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Database")
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Database {
+    /// Open a fresh in-memory database, lost when the grain drops.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database or its table cannot be created.
+    pub async fn memory(config: &DatabaseConfig) -> Result<Self, turso::Error> {
+        Self::open(":memory:", config).await
+    }
+
+    /// Open the database file at `path`, creating it if needed;
+    /// `":memory:"` opens an in-memory database.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be opened or its table created.
+    pub async fn open(path: &str, config: &DatabaseConfig) -> Result<Self, turso::Error> {
+        let database = Builder::new_local(path).build().await?;
+        Self::new(&database, config).await
+    }
+
+    /// Connect to an existing database once, creating the table if missing.
+    /// Other connections to the same database contend with this one for its
+    /// write lock, and their statements fail as busy when they lose.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database refuses a connection or the table cannot be
+    /// created.
+    pub async fn new(
+        database: &turso::Database,
+        config: &DatabaseConfig,
+    ) -> Result<Self, turso::Error> {
+        let table = quote_identifier(config.table());
+        let connection = database.connect()?;
+        connection.execute(Statements::schema(&table), ()).await?;
+        Ok(Self {
+            connection,
+            statements: Statements::new(&table),
+        })
+    }
+
+    async fn query_one(
+        &mut self,
+        sql: fn(&Statements) -> &str,
+        params: impl IntoParams,
+    ) -> Result<Option<Row>, turso::Error> {
+        let mut rows = self.connection.query(sql(&self.statements), params).await?;
+        let first = rows.next().await?;
+        if first.is_some() {
+            while rows.next().await?.is_some() {}
+        }
+        Ok(first)
+    }
+
+    async fn load(&mut self, LoadRow(row): LoadRow) -> Result<LoadReply, DatabaseError> {
+        let Some(found) = self
+            .query_one(|s| &s.load, (column(row.interface), row.key))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let value = match found.get_value(0)? {
+            Value::Null => return Ok(None),
+            Value::Blob(bytes) => bytes,
+            Value::Integer(_) | Value::Real(_) | Value::Text(_) => {
+                return Err(DatabaseError::Malformed);
+            }
+        };
+        Ok(Some((value, etag_of(&found.get_value(1)?)?)))
+    }
+
+    async fn save(&mut self, save: SaveRow) -> Result<Result<ETag, Conflict>, DatabaseError> {
+        let SaveRow {
+            row,
+            value,
+            expected,
+        } = save;
+        let interface = column(row.interface);
+        let found = match expected {
+            None => {
+                self.query_one(|s| &s.insert, (interface, row.key, value))
+                    .await?
+            }
+            Some(ETag(tag)) => {
+                let Ok(tag) = i64::try_from(tag) else {
+                    return Ok(Err(Conflict));
+                };
+                self.query_one(|s| &s.update, (interface, row.key, value, tag))
+                    .await?
+            }
+        };
+        match found {
+            Some(found) => Ok(Ok(etag_of(&found.get_value(0)?)?)),
+            None => Ok(Err(Conflict)),
+        }
+    }
+
+    async fn clear(&mut self, clear: ClearRow) -> Result<Result<(), Conflict>, DatabaseError> {
+        let ClearRow { row, expected } = clear;
+        let Ok(tag) = i64::try_from(expected.0) else {
+            return Ok(Err(Conflict));
+        };
+        let found = self
+            .query_one(|s| &s.clear, (column(row.interface), row.key, tag))
+            .await?;
+        Ok(found.map(|_| ()).ok_or(Conflict))
+    }
+
+    async fn run<R>(&mut self, request: DatabaseRequest, responder: &mut R) -> DatabaseTurn
+    where
+        R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow>,
+    {
+        match request {
+            DatabaseRequest::Load(msg) => {
+                let reply = self.load(msg).await?;
+                Respond::<LoadRow>::respond(responder, reply);
+            }
+            DatabaseRequest::Save(msg) => {
+                let reply = self.save(msg).await?;
+                Respond::<SaveRow>::respond(responder, reply);
+            }
+            DatabaseRequest::Clear(msg) => {
+                let reply = self.clear(msg).await?;
+                Respond::<ClearRow>::respond(responder, reply);
+            }
+        }
+        Ok(())
+    }
+}
+
+type LoadReply = <LoadRow as Message>::Reply;
+
+type DatabaseTurn = Result<(), DatabaseError>;
+
+const fn column(interface: Fingerprint) -> i64 {
+    interface.get().cast_signed()
+}
+
+fn etag_of(value: &Value) -> Result<ETag, DatabaseError> {
+    match value {
+        Value::Integer(tag) => u64::try_from(*tag)
+            .map(ETag)
+            .map_err(|_| DatabaseError::Malformed),
+        Value::Null | Value::Real(_) | Value::Text(_) | Value::Blob(_) => {
+            Err(DatabaseError::Malformed)
+        }
+    }
+}
+
+impl Grain for Database {
+    type Interface = DatabaseApi;
+    type Error = DatabaseError;
+}
+
+impl Pinned for Database {}
+
+impl<C, R> LocalDispatch<C, R> for Database
+where
+    R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow>,
+{
+    fn access(_: &DatabaseRequest) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        request: DatabaseRequest,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = DatabaseTurn> {
+        self.run(request, responder)
+    }
+
+    fn query(
+        &self,
+        request: DatabaseRequest,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<DatabaseTurn, DatabaseRequest>> {
+        ready(Err(request))
+    }
+}
+
+impl<C, R> Dispatch<C, R> for Database
+where
+    R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow> + Send,
+{
+    fn access(_: &DatabaseRequest) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        request: DatabaseRequest,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = DatabaseTurn> + Send {
+        self.run(request, responder)
+    }
+
+    fn query(
+        &self,
+        request: DatabaseRequest,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<DatabaseTurn, DatabaseRequest>> + Send {
+        ready(Err(request))
+    }
+}
+
 /// Why a store turn failed. The runtime reports it to the caller as
-/// [`NoReply`](teatro_core::NoReply).
+/// [`NoReply`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StoreError<E> {
-    /// The database refused or failed the statement.
-    Database(turso::Error),
+    /// The database grain did not answer: its turn failed, or the silo
+    /// could not reach it.
+    Database(NoReply),
     /// The codec could not encode the grain or its key within the
     /// configured maximum length.
     Encode(E),
     /// The stored value is not a valid encoding of the grain.
     Decode(E),
-    /// A stored row does not have the shape this crate writes.
-    Malformed,
 }
 
 impl<E: fmt::Display> fmt::Display for StoreError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Database(e) => write!(f, "database error: {e}"),
+            Self::Database(e) => write!(f, "database grain failed: {e}"),
             Self::Encode(e) => write!(f, "cannot encode grain: {e}"),
             Self::Decode(e) => write!(f, "cannot decode stored grain: {e}"),
-            Self::Malformed => f.write_str("malformed stored row"),
         }
     }
 }
@@ -202,27 +604,17 @@ impl<E: Error + 'static> Error for StoreError<E> {
         match self {
             Self::Database(e) => Some(e),
             Self::Encode(e) | Self::Decode(e) => Some(e),
-            Self::Malformed => None,
         }
     }
 }
 
-impl<E> From<turso::Error> for StoreError<E> {
-    fn from(e: turso::Error) -> Self {
-        Self::Database(e)
-    }
-}
-
 struct Shared<D> {
-    database: Database,
     codec: D,
-    statements: Statements,
     max_encoded_len: usize,
     initial_buffer_len: usize,
-    busy_timeout: Duration,
 }
 
-impl<D> Shared<D> {
+impl<D: Codec> Shared<D> {
     fn encode<T: ?Sized>(&self, value: &T) -> Result<Vec<u8>, StoreError<D::Error>>
     where
         D: Encode<T>,
@@ -247,8 +639,9 @@ impl<D> Shared<D> {
     }
 }
 
-/// Shared handle to a turso database and the codec that encodes grains and
-/// keys. Cloning it is cheap; every clone uses the same database.
+/// Shared handle to the codec that encodes grains and keys, handing out
+/// the store grains of a silo. Cloning it is cheap; every clone uses the
+/// same codec.
 pub struct TursoStore<D> {
     shared: Arc<Shared<D>>,
 }
@@ -266,116 +659,49 @@ impl<D> fmt::Debug for TursoStore<D> {
         f.debug_struct("TursoStore")
             .field("max_encoded_len", &self.shared.max_encoded_len)
             .field("initial_buffer_len", &self.shared.initial_buffer_len)
-            .field("busy_timeout", &self.shared.busy_timeout)
             .finish_non_exhaustive()
     }
 }
 
 impl<D> TursoStore<D> {
-    /// Open a fresh in-memory database, lost when the last handle and store
-    /// grain drop.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the database or its table cannot be created.
-    pub async fn memory(codec: D, settings: impl TursoSettings) -> Result<Self, turso::Error> {
-        Self::open(":memory:", codec, settings).await
-    }
-
-    /// Open the database file at `path`, creating it if needed;
-    /// `":memory:"` opens an in-memory database.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the database cannot be opened or its table created.
-    pub async fn open(
-        path: &str,
-        codec: D,
-        settings: impl TursoSettings,
-    ) -> Result<Self, turso::Error> {
-        let database = Builder::new_local(path).build().await?;
-        Self::new(database, codec, settings).await
-    }
-
-    /// Store grains in an existing database, creating the grains table if
-    /// missing.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the database refuses a connection or the table cannot be
-    /// created.
-    pub async fn new(
-        database: Database,
-        codec: D,
-        settings: impl TursoSettings,
-    ) -> Result<Self, turso::Error> {
-        let table = quote_identifier(settings.table());
-        let connection = database.connect()?;
-        connection.execute(Statements::schema(&table), ()).await?;
-        Ok(Self {
+    /// Encode grains and keys with `codec`.
+    #[must_use]
+    pub fn new(codec: D, settings: &impl TursoSettings) -> Self {
+        Self {
             shared: Arc::new(Shared {
-                database,
                 codec,
-                statements: Statements::new(&table),
                 max_encoded_len: settings.max_encoded_len(),
                 initial_buffer_len: settings.initial_buffer_len(),
-                busy_timeout: settings.busy_timeout(),
             }),
-        })
+        }
     }
 
-    /// The database grains are stored in.
+    /// The store grain for virtual grains of type `G`, storing them through
+    /// the [`Database`] grain of the silo that hosts it.
     #[must_use]
-    pub fn database(&self) -> &Database {
-        &self.shared.database
-    }
-
-    /// Open a new connection to the database, waiting for its write lock as
-    /// long as store grains do. It runs beside the store grains' own
-    /// connections; holding a write transaction on it makes their turns
-    /// wait and, past the busy timeout, fail.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the database refuses the connection.
-    pub fn connect(&self) -> Result<Connection, turso::Error> {
-        let connection = self.shared.database.connect()?;
-        connection.busy_timeout(self.shared.busy_timeout)?;
-        Ok(connection)
-    }
-
-    /// The store grain for virtual grains of type `G`, with a connection of
-    /// its own.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the database refuses the connection.
-    pub fn grain<G: Virtual>(&self) -> Result<StoreGrain<G, D>, turso::Error> {
-        Ok(StoreGrain {
-            connection: self.connect()?,
+    pub fn grain<G: Virtual>(&self) -> StoreGrain<G, D> {
+        StoreGrain {
             shared: Arc::clone(&self.shared),
             grain: PhantomData,
-        })
+        }
     }
 }
 
 /// The [`StoreApi<G>`] grain of a [`TursoStore`]: one pinned instance per
-/// silo serves every grain of type `G` through its own connection.
+/// silo serves every grain of type `G`.
 ///
-/// Its context must implement [`Activation`] for [`StoreApi<G>`]: the key of
-/// the running activation is the id of the grain to load, save or clear.
-/// Every request runs as a write turn.
+/// Its context must implement [`Activation`] for [`StoreApi<G>`], whose key
+/// is the id of the grain to load, save or clear, and [`LocalOnSilo`] or
+/// [`OnSilo`] for [`DatabaseApi`] and its messages, through which it reaches
+/// the silo's [`Database`] grain. Every request runs as a write turn.
 pub struct StoreGrain<G, D> {
-    connection: Connection,
     shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,
 }
 
 impl<G, D> fmt::Debug for StoreGrain<G, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoreGrain")
-            .field("connection", &self.connection)
-            .finish_non_exhaustive()
+        f.debug_struct("StoreGrain").finish_non_exhaustive()
     }
 }
 
@@ -388,160 +714,74 @@ impl<G: Virtual, D: Codec + 'static> Pinned for StoreGrain<G, D> {}
 
 type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 
-const fn interface_of<G: Virtual>() -> i64 {
-    Fingerprint::interface::<G::Interface>().get().cast_signed()
-}
-
-fn etag_of<E>(value: &Value) -> Result<ETag, StoreError<E>> {
-    match value {
-        Value::Integer(tag) => u64::try_from(*tag)
-            .map(ETag)
-            .map_err(|_| StoreError::Malformed),
-        Value::Null | Value::Real(_) | Value::Text(_) | Value::Blob(_) => {
-            Err(StoreError::Malformed)
-        }
-    }
-}
-
-async fn query_one(
-    connection: &mut Connection,
-    sql: &str,
-    params: impl IntoParams,
-) -> Result<Option<Row>, turso::Error> {
-    let mut rows = connection.query(sql, params).await?;
-    let first = rows.next().await?;
-    if first.is_some() {
-        while rows.next().await?.is_some() {}
-    }
-    Ok(first)
-}
-
 impl<G, D> StoreGrain<G, D>
 where
     G: Virtual,
-    D: Codec + Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
+    D: Codec + Decode<G> + Encode<KeyOf<G>>,
 {
-    fn key<C: Activation<Interface = StoreApi<G>>>(
+    fn row<C: Activation<Interface = StoreApi<G>>>(
         &self,
         cx: &C,
-    ) -> Result<Vec<u8>, StoreError<D::Error>> {
-        self.shared.encode(cx.id().key().key())
+    ) -> Result<RowId, StoreError<D::Error>> {
+        let key = self.shared.encode(cx.id().key().key())?;
+        Ok(RowId::of::<G::Interface>(key))
     }
 
-    async fn load(&mut self, key: Vec<u8>) -> Result<Option<(G, ETag)>, StoreError<D::Error>> {
-        let row = query_one(
-            &mut self.connection,
-            &self.shared.statements.load,
-            (interface_of::<G>(), key),
-        )
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let value = match row.get_value(0)? {
-            Value::Null => return Ok(None),
-            Value::Blob(bytes) => bytes,
-            Value::Integer(_) | Value::Real(_) | Value::Text(_) => {
-                return Err(StoreError::Malformed);
-            }
-        };
-        let tag = etag_of(&row.get_value(1)?)?;
-        let grain = self
-            .shared
-            .codec
-            .decode(&value)
-            .map_err(StoreError::Decode)?;
-        Ok(Some((grain, tag)))
+    fn decode(&self, stored: LoadReply) -> Result<Option<(G, ETag)>, StoreError<D::Error>> {
+        stored
+            .map(|(value, tag)| {
+                let grain = self.shared.codec.decode(&value);
+                grain.map(|grain| (grain, tag)).map_err(StoreError::Decode)
+            })
+            .transpose()
     }
+}
 
-    async fn save(
-        &mut self,
-        key: Vec<u8>,
-        save: Save<G>,
-    ) -> Result<Saved<G>, StoreError<D::Error>> {
-        let Save { grain, expected } = save;
-        let value = self.shared.encode(&grain)?;
-        let row = match expected {
-            None => {
-                query_one(
-                    &mut self.connection,
-                    &self.shared.statements.insert,
-                    (interface_of::<G>(), key, value),
-                )
-                .await?
+macro_rules! store_turn {
+    ($on_silo:ident, $store:ident, $request:ident, $cx:ident, $responder:ident) => {
+        async move {
+            let row = $store.row($cx)?;
+            match $request {
+                StoreRequest::Load(_) => {
+                    let stored =
+                        $on_silo::<DatabaseApi, LoadRow>::call_local($cx, &(), LoadRow(row))
+                            .await
+                            .map_err(StoreError::Database)?;
+                    Respond::<Load<G>>::respond($responder, $store.decode(stored)?);
+                }
+                StoreRequest::Save(Save { grain, expected }) => {
+                    let value = $store.shared.encode(&grain)?;
+                    let save = SaveRow {
+                        row,
+                        value,
+                        expected,
+                    };
+                    let outcome = $on_silo::<DatabaseApi, SaveRow>::call_local($cx, &(), save)
+                        .await
+                        .map_err(StoreError::Database)?;
+                    Respond::<Save<G>>::respond($responder, Saved { grain, outcome });
+                }
+                StoreRequest::Clear(Clear { expected, .. }) => {
+                    let clear = ClearRow { row, expected };
+                    let outcome = $on_silo::<DatabaseApi, ClearRow>::call_local($cx, &(), clear)
+                        .await
+                        .map_err(StoreError::Database)?;
+                    Respond::<Clear<G>>::respond($responder, outcome);
+                }
             }
-            Some(ETag(tag)) => {
-                let Ok(tag) = i64::try_from(tag) else {
-                    return Ok(Saved {
-                        grain,
-                        outcome: Err(Conflict),
-                    });
-                };
-                query_one(
-                    &mut self.connection,
-                    &self.shared.statements.update,
-                    (interface_of::<G>(), key, value, tag),
-                )
-                .await?
-            }
-        };
-        let outcome = match row {
-            Some(row) => Ok(etag_of(&row.get_value(0)?)?),
-            None => Err(Conflict),
-        };
-        Ok(Saved { grain, outcome })
-    }
-
-    async fn clear(
-        &mut self,
-        key: Vec<u8>,
-        Clear { expected, .. }: Clear<G>,
-    ) -> Result<Result<(), Conflict>, StoreError<D::Error>> {
-        let Ok(tag) = i64::try_from(expected.0) else {
-            return Ok(Err(Conflict));
-        };
-        let row = query_one(
-            &mut self.connection,
-            &self.shared.statements.clear,
-            (interface_of::<G>(), key, tag),
-        )
-        .await?;
-        Ok(row.map(|_| ()).ok_or(Conflict))
-    }
-
-    async fn run<R>(
-        &mut self,
-        request: StoreRequest<G>,
-        key: Result<Vec<u8>, StoreError<D::Error>>,
-        responder: &mut R,
-    ) -> Result<(), StoreError<D::Error>>
-    where
-        R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
-    {
-        let key = key?;
-        match request {
-            StoreRequest::Load(_) => {
-                let reply = self.load(key).await?;
-                Respond::<Load<G>>::respond(responder, reply);
-            }
-            StoreRequest::Save(save) => {
-                let reply = self.save(key, save).await?;
-                Respond::<Save<G>>::respond(responder, reply);
-            }
-            StoreRequest::Clear(clear) => {
-                let reply = self.clear(key, clear).await?;
-                Respond::<Clear<G>>::respond(responder, reply);
-            }
+            Ok(())
         }
-        Ok(())
-    }
+    };
 }
 
 impl<G, D, C, R> LocalDispatch<C, R> for StoreGrain<G, D>
 where
     G: Virtual,
     D: Codec + Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
-    C: Activation<Interface = StoreApi<G>>,
+    C: Activation<Interface = StoreApi<G>>
+        + LocalOnSilo<DatabaseApi, LoadRow>
+        + LocalOnSilo<DatabaseApi, SaveRow>
+        + LocalOnSilo<DatabaseApi, ClearRow>,
     R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
 {
     fn access(_: &StoreRequest<G>) -> Access {
@@ -554,8 +794,8 @@ where
         cx: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>> {
-        let key = self.key(cx);
-        self.run(request, key, responder)
+        let store = &*self;
+        store_turn!(LocalOnSilo, store, request, cx, responder)
     }
 
     fn query(
@@ -572,7 +812,11 @@ impl<G, D, C, R> Dispatch<C, R> for StoreGrain<G, D>
 where
     G: Virtual + Send,
     D: Codec<Error: Send> + Encode<G> + Decode<G> + Encode<KeyOf<G>> + Send + Sync + 'static,
-    C: Activation<Interface = StoreApi<G>>,
+    C: Activation<Interface = StoreApi<G>>
+        + OnSilo<DatabaseApi, LoadRow>
+        + OnSilo<DatabaseApi, SaveRow>
+        + OnSilo<DatabaseApi, ClearRow>
+        + Send,
     R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>> + Send,
 {
     fn access(_: &StoreRequest<G>) -> Access {
@@ -585,8 +829,8 @@ where
         cx: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        let key = self.key(cx);
-        self.run(request, key, responder)
+        let store = &*self;
+        store_turn!(OnSilo, store, request, cx, responder)
     }
 
     fn query(
