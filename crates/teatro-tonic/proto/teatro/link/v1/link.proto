@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package teatro.link.v1;
+
+service Link {
+  rpc Deliver(Delivery) returns (Accepted);
+}
+
+message Peer {
+  string endpoint = 1;
+  fixed64 incarnation = 2;
+}
+
+enum Kind {
+  KIND_SEND = 0;
+  KIND_CALL = 1;
+  KIND_REPLY = 2;
+  KIND_NO_REPLY = 3;
+  KIND_OUTCOME = 4;
+  KIND_NO_OUTCOME = 5;
+  KIND_DELIVERY = 6;
+  KIND_MOVED = 7;
+}
+
+message Continuation {
+  fixed64 interface = 1;
+  uint32 version = 2;
+  bytes key = 3;
+  fixed64 message = 4;
+  bytes context = 5;
+}
+
+message Frame {
+  fixed64 interface = 1;
+  uint32 version = 2;
+  fixed64 message = 3;
+  Kind kind = 4;
+  fixed64 correlation = 5;
+  optional uint64 ttl_nanos = 6;
+  uint32 hops = 7;
+  bytes key = 8;
+  bytes payload = 9;
+  Continuation continuation = 10;
+  Peer peer = 11;
+}
+
+message Delivery {
+  Frame frame = 1;
+  Peer from = 2;
+  fixed64 to = 3;
+}
+
+message Accepted {}

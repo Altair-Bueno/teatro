@@ -1,0 +1,37 @@
+[package]
+name = "teatro-tonic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "gRPC links between teatro silos, on tonic."
+
+[features]
+tls = ["tonic/tls-ring"]
+
+[dependencies]
+teatro = { workspace = true }
+teatro-silo = { workspace = true }
+bon = { workspace = true }
+bytes = { workspace = true, features = ["std"] }
+prost = { workspace = true, features = ["std", "derive"] }
+serde = { workspace = true, features = ["derive", "std"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["transport", "codegen", "router"] }
+tonic-health = { workspace = true }
+tonic-prost = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build = { workspace = true, features = ["transport"] }
+
+[dev-dependencies]
+teatro-tokio = { path = "../teatro-tokio" }
+postcard = { workspace = true, features = ["alloc"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
