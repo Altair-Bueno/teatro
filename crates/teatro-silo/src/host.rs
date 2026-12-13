@@ -348,12 +348,14 @@ impl<S: Silo> Boot<S> {
         for start in self.starts {
             start(silo)?;
         }
+        let fences = self.hooks.fences.clone();
         if let Some(join) = self.join {
             join(silo, self.hooks)?;
         }
         Ok(Running {
             silo,
             drains: self.drains,
+            fences,
         })
     }
 }
@@ -362,12 +364,14 @@ impl<S: Silo> Boot<S> {
 pub struct Running<S: Silo> {
     silo: &'static S,
     drains: Vec<DrainHook<S>>,
+    fences: Vec<Fence<S>>,
 }
 
 impl<S: Silo> fmt::Debug for Running<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Running")
             .field("drains", &self.drains.len())
+            .field("fences", &self.fences.len())
             .finish_non_exhaustive()
     }
 }
@@ -391,6 +395,50 @@ impl<S: Silo> Running<S> {
         let draining: Vec<_> = self.drains.iter().map(|drain| drain(self.silo)).collect();
         async move {
             join_all(draining).await;
+        }
+    }
+
+    /// A handle that fences the silo from wherever its directory learns
+    /// that the silo's lease ended, sooner than the next renewal would.
+    #[must_use]
+    pub fn fencer(&self) -> Fencer<S> {
+        Fencer {
+            silo: self.silo,
+            fences: self.fences.clone(),
+        }
+    }
+}
+
+/// Fences a started silo, from [`Running::fencer`].
+pub struct Fencer<S: Silo> {
+    silo: &'static S,
+    fences: Vec<Fence<S>>,
+}
+
+impl<S: Silo> Clone for Fencer<S> {
+    fn clone(&self) -> Self {
+        Self {
+            silo: self.silo,
+            fences: self.fences.clone(),
+        }
+    }
+}
+
+impl<S: Silo> fmt::Debug for Fencer<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fencer")
+            .field("fences", &self.fences.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Silo> Fencer<S> {
+    /// Retire every activation of the silo's virtual grains at once, as
+    /// the silo does when its lease ended: another silo may claim them
+    /// now. The next confirmed renewal lifts the fence.
+    pub fn fence(&self) {
+        for fence in &self.fences {
+            fence(self.silo);
         }
     }
 }

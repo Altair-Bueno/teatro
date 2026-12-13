@@ -108,8 +108,8 @@ pub use config::{
 pub use context::{Awaiting, Client, Cx, LocalPending, Responder, SendPending};
 pub use driver::{LocalDriver, LocalTasks};
 pub use host::{
-    Boot, Done, Envelope, Finished, Host, Inbox, Mailbox, Reply, ReplyReceiver, ReplySender,
-    Resolution, Resolved, Resolver, Running, Stop, Stopper,
+    Boot, Done, Envelope, Fencer, Finished, Host, Inbox, Mailbox, Reply, ReplyReceiver,
+    ReplySender, Resolution, Resolved, Resolver, Running, Stop, Stopper,
 };
 pub use placement::Placed;
 pub use spawner::{Refused, Spawner};
