@@ -2378,6 +2378,33 @@ pub async fn failed_turns_on_other_silos_answer_no_outcome<H: Harness>(binding: 
     );
 }
 
+/// The outcome of a call made with `call_into` to a grain on the caller's
+/// silo reaches the grain it is for on another silo.
+pub async fn outcomes_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let (mut left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(left, 25, Add(3)).await, Ok(3));
+    assert_eq!(ask::<_, CounterApi, _>(right, 26, Add(1)).await, Ok(1));
+    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+        &mut left,
+        &GrainId::new(25),
+        Get,
+        &GrainId::new(26),
+        25,
+    )
+    .await;
+    assert!(called.is_ok(), "the call was refused");
+    assert!(
+        eventually(&binding, || async {
+            ask::<_, CounterApi, _>(right, 26, LastReport).await == Ok(Some(Ok(3)))
+        })
+        .await,
+        "{:?}",
+        ask::<_, CounterApi, _>(right, 26, LastReport).await
+    );
+    assert_eq!(ask::<_, CounterApi, _>(left, 26, Activations).await, Ok(1));
+}
+
 /// A drained silo withdraws its advertisements, so the directory places
 /// no more grains on it.
 pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H::Binding) {
@@ -2504,6 +2531,7 @@ macro_rules! conformance_tests {
             frames_forwarded_too_often_are_reported,
             outcomes_cross_silos,
             failed_turns_on_other_silos_answer_no_outcome,
+            outcomes_reach_grains_on_other_silos,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {

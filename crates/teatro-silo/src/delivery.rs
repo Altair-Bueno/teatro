@@ -418,6 +418,25 @@ macro_rules! delivery {
                 deliver(silo, key, value, deadline, wrap)
             }
 
+            /// [`forward`], telling apart a value refused here from one
+            /// for a grain another silo holds.
+            pub(crate) fn forward_to<J, S, T>(
+                silo: &'static S,
+                key: J::Key,
+                value: T,
+                deadline: Option<Duration>,
+                wrap: impl FnOnce(J::Key, T) -> Envelope<J, S> $($send)* + 'static,
+            ) -> impl Future<Output = Result<(), Refusal<J, S, T>>> $($send)*
+            where
+                J: GrainInterface<Key: Hash>,
+                S: Route<J>,
+                T: 'static $($send)*,
+                $($deliver)*
+                $($forward)*
+            {
+                deliver_to(silo, routed::<J, S>, key, value, deadline, false, wrap)
+            }
+
 
             async fn post<S, J, M>(
                 silo: &'static S,

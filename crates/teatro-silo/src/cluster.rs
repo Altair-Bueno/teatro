@@ -19,7 +19,7 @@ use teatro::{Anywhere, GrainInterface, Message, NextTo, SiloOnly, Worker};
 
 pub use calls::{Answer, Calls, CallsApi, CallsRequest, Expect, Forget};
 pub use ingress::{Exposed, Ingress};
-pub(crate) use ingress::{local, shared};
+pub(crate) use ingress::{local, outcome_frame, route, shared};
 
 use crate::binding::{Capacity, Silo};
 use crate::config::ClusterSettings;

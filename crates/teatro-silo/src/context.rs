@@ -189,16 +189,33 @@ pub(crate) fn deadline_of<S: Silo, M: Message>(
     }
 }
 
+/// How the reply to message `M` is encoded for an outcome frame: the
+/// [`Replies`] of the callee's placement.
+type EncodeReply<S, M> = fn(&CodecOf<S>, &<M as Message>::Reply, usize) -> Option<BufferOf<S>>;
+
+/// Builds the task delivering the outcome of a [`CallInto`] to grain
+/// `reply_to` of `K`, from the caller's context and the callee's reply.
+type Deliver<S, M, K, R, F> = fn(
+    &'static S,
+    <K as GrainInterface>::Key,
+    <R as Outcome<M>>::Context,
+    Result<<M as Message>::Reply, NoReply>,
+    EncodeReply<S, M>,
+) -> F;
+
 /// The continuation of a [`CallInto`]: the outcome of the call becomes a
 /// message `R` to `reply_to`, sent by a task that `task` builds and the
 /// silo's spawner grain runs, so that waiting for room in `reply_to`'s
 /// mailbox holds up neither the callee nor the caller. A call crossing to
 /// another silo carries it encoded, and the callee's silo sends the outcome
-/// to `reply_to` itself.
+/// to `reply_to` itself; when the callee is here but `reply_to` lives on
+/// another silo, the task encodes the outcome with `reply` and sends it
+/// there in an outcome frame.
 struct IntoReply<S: Silo, M: Message, K: GrainInterface, R: Outcome<M>, F> {
     reply_to: K::Key,
     context: R::Context,
-    task: fn(&'static S, K::Key, R) -> F,
+    task: Deliver<S, M, K, R, F>,
+    reply: EncodeReply<S, M>,
     message: PhantomData<fn() -> M>,
 }
 
@@ -216,10 +233,11 @@ where
             reply_to,
             context,
             task,
+            reply,
             ..
         } = *self;
         let outcome = outcome.and_then(downcast::<M::Reply>);
-        let task = task(silo, reply_to, R::from((context, outcome)));
+        let task = task(silo, reply_to, context, outcome, reply);
         let _spawner_full =
             Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| Envelope {
                 key,
@@ -230,21 +248,39 @@ where
     }
 
     fn continuation(&self, silo: &'static S) -> Option<Continuation<BufferOf<S>>> {
-        let network = silo.network()?;
-        Some(Continuation {
-            interface: Fingerprint::interface::<K>(),
-            version: K::VERSION,
-            key: encode(&network.codec, &self.reply_to, network.frame_limit)?,
-            message: Fingerprint::message::<R>(),
-            context: encode(&network.codec, &self.context, network.frame_limit)?,
-        })
+        continuation_of::<S, M, K, R>(silo, &self.reply_to, &self.context)
     }
+}
+
+/// Where the outcome of a call goes when it crosses silos: message `R` of
+/// grain `reply_to` of `K`, with the caller's `context`, encoded.
+fn continuation_of<S, M, K, R>(
+    silo: &'static S,
+    reply_to: &K::Key,
+    context: &R::Context,
+) -> Option<Continuation<BufferOf<S>>>
+where
+    S: Silo,
+    M: Message,
+    K: GrainInterface,
+    R: Outcome<M>,
+    CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
+{
+    let network = silo.network()?;
+    Some(Continuation {
+        interface: Fingerprint::interface::<K>(),
+        version: K::VERSION,
+        key: encode(&network.codec, reply_to, network.frame_limit)?,
+        message: Fingerprint::message::<R>(),
+        context: encode(&network.codec, context, network.frame_limit)?,
+    })
 }
 
 fn reply_into<S, M, K, R, F>(
     reply_to: K::Key,
     context: R::Context,
-    task: fn(&'static S, K::Key, R) -> F,
+    task: Deliver<S, M, K, R, F>,
+    reply: EncodeReply<S, M>,
 ) -> Continue<S>
 where
     S: Route<K> + Route<SpawnApi<F>>,
@@ -258,41 +294,98 @@ where
         reply_to,
         context,
         task,
+        reply,
         message: PhantomData,
     })
 }
 
-/// A task delivering the outcome `msg` to `to` on this silo, on the current
-/// thread. Outcomes for grains on other silos cross as continuation frames,
-/// never as messages, so `msg` needs no encoding.
-fn send_local<S, K, R>(silo: &'static S, to: K::Key, msg: R) -> LocalTask
+/// Send the outcome of a call to grain `reply_to` of `K`, which lives on
+/// another silo, in an outcome frame routed through this silo's ingress:
+/// the reply encoded with `reply`, or no outcome when it failed or cannot
+/// be encoded.
+fn outcome_elsewhere<S, M, K, R>(
+    silo: &'static S,
+    reply_to: &K::Key,
+    context: &R::Context,
+    outcome: &Result<M::Reply, NoReply>,
+    reply: EncodeReply<S, M>,
+) where
+    S: Silo,
+    M: Message,
+    K: GrainInterface,
+    R: Outcome<M>,
+    CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
+{
+    let Some(continuation) = continuation_of::<S, M, K, R>(silo, reply_to, context) else {
+        return;
+    };
+    let reply = silo.network().and_then(|network| {
+        let replied = outcome.as_ref().ok()?;
+        reply(&network.codec, replied, network.frame_limit)
+    });
+    let frame = crate::cluster::outcome_frame::<S>(continuation, reply);
+    let _ingress_full = crate::cluster::route(silo, frame);
+}
+
+/// A task delivering the outcome of a call to `to` on this silo, on the
+/// current thread, as message `R` built from `context` and `outcome`; or,
+/// when `to` lives on another silo, sending it there encoded.
+fn send_local<S, M, K, R>(
+    silo: &'static S,
+    to: K::Key,
+    context: R::Context,
+    outcome: Result<M::Reply, NoReply>,
+    reply: EncodeReply<S, M>,
+) -> LocalTask
 where
     S: Route<K>,
     K: Accepts<R> + GrainInterface<Key: Hash>,
-    R: Message,
+    M: Message,
+    R: Outcome<M>,
+    CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    let sent = local::forward::<K, S, R>(silo, to, msg, None, outcome::<K, S, R>);
+    let sent = local::forward_to::<K, S, _>(
+        silo,
+        to,
+        (context, outcome),
+        None,
+        outcome_of::<S, M, K, R>,
+    );
     Box::pin(async move {
-        let _undelivered = sent.await;
+        if let Err(local::Refusal::Remote(_, to, (context, outcome))) = sent.await {
+            outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
+        }
     })
 }
 
-/// The envelope carrying outcome `msg` to grain `key`.
-fn outcome<K: Accepts<R>, S: Silo, R: Message>(key: K::Key, msg: R) -> Envelope<K, S> {
+/// The envelope carrying the outcome built from `context` and `outcome` to
+/// grain `key`.
+fn outcome_of<S: Silo, M: Message, K: Accepts<R>, R: Outcome<M>>(
+    key: K::Key,
+    (context, outcome): (R::Context, Result<M::Reply, NoReply>),
+) -> Envelope<K, S> {
     Envelope {
         key,
-        request: msg.into(),
+        request: R::from((context, outcome)).into(),
         sink: Sink::ignore(),
         deadline: None,
     }
 }
 
 /// [`send_local`], on any thread.
-fn send_shared<S, K, R>(silo: &'static S, to: K::Key, msg: R) -> SendTask
+fn send_shared<S, M, K, R>(
+    silo: &'static S,
+    to: K::Key,
+    context: R::Context,
+    outcome: Result<M::Reply, NoReply>,
+    reply: EncodeReply<S, M>,
+) -> SendTask
 where
     S: Route<K> + Sync,
     K: Accepts<R> + GrainInterface<Key: Hash + Send>,
-    R: Message + Send,
+    M: Message<Reply: Send>,
+    R: Outcome<M, Context: Send> + Send,
+    CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
     ChannelsOf<S>: SendChannels,
     Envelope<K, S>: Send,
     Envelope<ActivatorApi<K, S>, S>: Send,
@@ -303,9 +396,17 @@ where
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
 {
-    let sent = shared::forward::<K, S, R>(silo, to, msg, None, outcome::<K, S, R>);
+    let sent = shared::forward_to::<K, S, _>(
+        silo,
+        to,
+        (context, outcome),
+        None,
+        outcome_of::<S, M, K, R>,
+    );
     Box::pin(async move {
-        let _undelivered = sent.await;
+        if let Err(shared::Refusal::Remote(_, to, (context, outcome))) = sent.await {
+            outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
+        }
     })
 }
 
@@ -490,7 +591,7 @@ macro_rules! messaging {
         where
             S: Route<J> + Route<K> + Route<SpawnApi<LocalTask>>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M>, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Replies<S, J, M>, Key: Hash>,
             K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message,
             R: Outcome<M, Context: Send>,
@@ -506,7 +607,8 @@ macro_rules! messaging {
                 let then = reply_into::<S, M, K, R, LocalTask>(
                     reply_to.key().clone(),
                     context,
-                    send_local::<S, K, R>,
+                    send_local::<S, M, K, R>,
+                    <J::Placement as Replies<S, J, M>>::reply,
                 );
                 local::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
             }
@@ -516,9 +618,9 @@ macro_rules! messaging {
         where
             S: Route<K> + Route<SpawnApi<SendTask>>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M>, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Replies<S, J, M>, Key: Hash>,
             K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
-            M: Message + Send,
+            M: Message<Reply: Send> + Send,
             R: Outcome<M, Context: Send> + Send,
             CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
             Envelope<K, S>: Send,
@@ -554,7 +656,8 @@ macro_rules! messaging {
                 let then = reply_into::<S, M, K, R, SendTask>(
                     reply_to.key().clone(),
                     context,
-                    send_shared::<S, K, R>,
+                    send_shared::<S, M, K, R>,
+                    <J::Placement as Replies<S, J, M>>::reply,
                 );
                 shared::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
             }
