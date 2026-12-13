@@ -34,8 +34,8 @@ use teatro::runtime::{
 };
 use teatro::system::{
     Advertise, Claim, Claimed, Clear, Conflict, DirectoryApi, DirectoryRequest, ETag, Eligible,
-    Frame, LinkApi, Load, Locate, Receive, Refused, Release, Save, Saved, SpawnApi, StoreApi,
-    StoreRequest, Transmit,
+    Frame, Lapsed, LinkApi, Load, Locate, Receive, Refused, Release, Save, Saved, SpawnApi,
+    StoreApi, StoreRequest, Transmit,
 };
 use teatro::{
     Accepts, Activated, Activation as _, Anywhere, Grain, GrainId, GrainInterface, LocalCallInto,
@@ -1553,6 +1553,17 @@ impl Message for Outage {
     type Reply = ();
 }
 
+/// End the lease of the silo `0`, as an operator revoking it would: its
+/// claims and advertisements are dropped, and its next advertisement is
+/// answered with [`Lapsed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lapse(pub KitPeer);
+
+impl Message for Lapse {
+    const NAME: &'static str = "kit.claims.lapse";
+    type Reply = ();
+}
+
 /// Mailbox of [`KitClaimsApi`].
 #[derive(Debug)]
 pub enum KitClaimsRequest {
@@ -1560,6 +1571,8 @@ pub enum KitClaimsRequest {
     Directory(DirectoryRequest<Vec<u8>, KitPeer>),
     /// See [`Outage`].
     Outage(Outage),
+    /// See [`Lapse`].
+    Lapse(Lapse),
 }
 
 macro_rules! claims_request {
@@ -1591,11 +1604,20 @@ impl From<Outage> for KitClaimsRequest {
 
 impl Accepts<Outage> for KitClaimsApi {}
 
+impl From<Lapse> for KitClaimsRequest {
+    fn from(msg: Lapse) -> Self {
+        Self::Lapse(msg)
+    }
+}
+
+impl Accepts<Lapse> for KitClaimsApi {}
+
 /// The grains each silo advertises and the activations each holds.
 #[derive(Debug, Default)]
 pub struct KitClaims {
     advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
+    lapsed: Vec<KitPeer>,
     down: bool,
 }
 
@@ -1658,7 +1680,12 @@ impl KitClaims {
                         advert.version,
                     ));
                 }
-                Respond::<Advertise<Vec<u8>>>::respond(responder, ());
+                let lapsed = self.lapsed.contains(&asking) && !advert.lease.is_zero();
+                if lapsed {
+                    self.lapsed.retain(|&peer| peer != asking);
+                }
+                let renewal = if lapsed { Err(Lapsed) } else { Ok(()) };
+                Respond::<Advertise<Vec<u8>>>::respond(responder, renewal);
             }
             DirectoryRequest::Claim(claim) => {
                 let outcome = match self.holder(claim.interface, &claim.key) {
@@ -1694,7 +1721,8 @@ macro_rules! claims_dispatch {
                 + Respond<Claim<Vec<u8>, KitPeer>>
                 + Respond<Release<Vec<u8>>>
                 + Respond<Locate<Vec<u8>, KitPeer>>
-                + Respond<Outage>,
+                + Respond<Outage>
+                + Respond<Lapse>,
         {
             fn access(_: &KitClaimsRequest) -> Access {
                 Access::Write
@@ -1710,6 +1738,13 @@ macro_rules! claims_dispatch {
                     KitClaimsRequest::Outage(Outage(down)) => {
                         self.down = down;
                         Respond::<Outage>::respond(responder, ());
+                        Ok(())
+                    }
+                    KitClaimsRequest::Lapse(Lapse(asking)) => {
+                        self.claims.retain(|&(_, _, holder)| holder != asking);
+                        self.advertised.retain(|&(_, _, peer, _)| peer != asking);
+                        self.lapsed.push(asking);
+                        Respond::<Lapse>::respond(responder, ());
                         Ok(())
                     }
                     KitClaimsRequest::Directory(_) if self.down => Err(NoReply),
@@ -1786,8 +1821,9 @@ macro_rules! directory_dispatch {
                 async move {
                     match request {
                         DirectoryRequest::Advertise(msg) => {
-                            $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                            Respond::<Advertise<Vec<u8>>>::respond(responder, ());
+                            let renewal =
+                                $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                            Respond::<Advertise<Vec<u8>>>::respond(responder, renewal);
                         }
                         DirectoryRequest::Claim(msg) => {
                             let outcome =
@@ -2273,6 +2309,25 @@ pub async fn silos_that_lose_their_lease_fence_their_grains<H: Harness>(binding:
     assert_eq!(count(right, 12).await, Ok(1));
 }
 
+/// A silo told that its lease lapsed fences its grains on that renewal,
+/// without waiting out the lease, and keeps serving under the new one.
+pub async fn silos_whose_lease_lapsed_fence_at_once<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    assert_eq!(directory(left, Lapse(LEFT)).await, Ok(()));
+    assert_eq!(directory(right, Lapse(RIGHT)).await, Ok(()));
+    binding.sleep(Duration::from_millis(250)).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Activations).await, Ok(2));
+    assert_eq!(count(right, 12).await, Ok(1));
+}
+
 /// A message to a grain no silo of the cluster hosts is handed back.
 pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
@@ -2338,6 +2393,7 @@ macro_rules! conformance_tests {
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
+            silos_whose_lease_lapsed_fence_at_once,
             grains_no_silo_hosts_are_undelivered,
         );
     };

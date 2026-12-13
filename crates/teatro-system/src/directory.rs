@@ -71,6 +71,10 @@ pub enum Eligible<B> {
 /// Announce that this silo may host `eligible` grains of `interface` at
 /// `version`, for `lease`. Advertise again before the lease ends to renew
 /// it; a zero lease withdraws the advertisement.
+///
+/// The directory answers [`Lapsed`] when it finds that the silo's lease
+/// ended since the last renewal, so the silo fences its activations at
+/// once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advertise<B> {
     /// Interface the silo registered.
@@ -85,8 +89,15 @@ pub struct Advertise<B> {
 
 impl<B: 'static> Message for Advertise<B> {
     const NAME: &'static str = "teatro.directory.advertise";
-    type Reply = ();
+    type Reply = Result<(), Lapsed>;
 }
+
+/// The silo's lease ended before it was renewed: everything the silo
+/// claimed is gone, and other silos may already hold its grains. The
+/// directory took the advertisement under a new lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Lapsed;
 
 impl<B, P> From<Advertise<B>> for DirectoryRequest<B, P> {
     fn from(msg: Advertise<B>) -> Self {

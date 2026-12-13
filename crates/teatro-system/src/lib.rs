@@ -28,8 +28,8 @@ mod timer;
 mod topic;
 
 pub use directory::{
-    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Locate, Presence, Release,
-    Silos,
+    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Lapsed, Locate, Presence,
+    Release, Silos,
 };
 pub use link::{
     Continuation, Frame, Header, IngressApi, Kind, LinkApi, Receive, Refused, Transmit,

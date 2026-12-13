@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -5,6 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
+
 use core::marker::PhantomData;
 use core::time::Duration;
 
@@ -14,10 +16,14 @@ use etcd_client::{
 };
 use teatro::runtime::{Access, Decode, Dispatch, Encode, Fingerprint, LocalDispatch, Respond};
 use teatro::system::{
-    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Locate, Presence, Release,
+    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Lapsed, LinkApi, Locate,
+    Presence, Publish, Release, Silos, TopicApi,
 };
-use teatro::{Grain, NoReply, Pinned};
-use teatro_silo::ClusterSettings;
+use teatro::{Anywhere, Grain, GrainId, NoReply, Pinned};
+use teatro_silo::{
+    ActivatorApi, Binding, BufferOf, CallsApi, Client as SiloClient, ClusterSettings, Envelope,
+    Mailbox, PeerOf, ReplyReceiver, ReplySender, Resolution, Resolver, Route, SendChannels, Sends,
+};
 
 use crate::EtcdSettings;
 
@@ -73,21 +79,6 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    let digit = |c: u8| {
-        char::from(c)
-            .to_digit(16)
-            .and_then(|d| u8::try_from(d).ok())
-    };
-    text.as_bytes()
-        .chunks(2)
-        .map(|pair| match *pair {
-            [high, low] => Some(digit(high)? << 4 | digit(low)?),
-            _ => None,
-        })
-        .collect()
-}
-
 fn eligibility(eligible: &Eligible<impl AsRef<[u8]>>) -> String {
     match eligible {
         Eligible::AnyKey => String::from("any"),
@@ -129,6 +120,47 @@ fn ttl_seconds(ttl: Duration) -> i64 {
     i64::try_from(whole.max(1)).unwrap_or(i64::MAX)
 }
 
+/// The value of a silo's presence key: its lease id, then its encoded
+/// address.
+fn record(id: i64, me: &[u8]) -> Vec<u8> {
+    let mut record = id.to_be_bytes().to_vec();
+    record.extend_from_slice(me);
+    record
+}
+
+fn split_record(record: &[u8]) -> Option<(i64, &[u8])> {
+    let (id, peer) = record.split_first_chunk::<8>()?;
+    Some((i64::from_be_bytes(*id), peer))
+}
+
+fn connect_options(config: &impl EtcdSettings) -> ConnectOptions {
+    let mut options = ConnectOptions::new()
+        .with_connect_timeout(config.connect_timeout())
+        .with_timeout(config.request_timeout());
+    if let Some(credentials) = config.credentials() {
+        options = options.with_user(credentials.user(), credentials.password());
+    }
+    #[cfg(feature = "tls")]
+    if let Some(tls) = config.tls() {
+        use etcd_client::{Certificate, Identity, TlsOptions};
+        let mut client = TlsOptions::new();
+        if let Some(ca) = tls.ca() {
+            client = client.ca_certificate(Certificate::from_pem(ca));
+        }
+        if let (Some(certificate), Some(key)) = (tls.certificate(), tls.key()) {
+            client = client.identity(Identity::from_pem(certificate, key));
+        }
+        if let Some(domain) = tls.domain() {
+            client = client.domain_name(domain);
+        }
+        options = options.with_tls(client);
+    }
+    options
+}
+
+/// What etcd-client reports when keeping alive a lease etcd does not know.
+const LEASE_NOT_FOUND: &str = "lease not found";
+
 /// The silo's etcd lease, which its claims, advertisements and presence
 /// key hang from.
 #[derive(Clone)]
@@ -139,32 +171,68 @@ struct Lease {
     timeout: Duration,
     presence: String,
     me: Vec<u8>,
+    quarantine: Duration,
 }
 
 impl Lease {
+    /// Grant the lease and write the presence key under it. A lease that
+    /// another task granted first is taken as granted.
     async fn grant(&self, client: &mut Client) -> Result<(), Error> {
         let options = LeaseGrantOptions::new().with_id(self.id);
-        within(self.timeout, client.lease_grant(self.ttl, Some(options))).await?;
+        let _granted_or_held =
+            within(self.timeout, client.lease_grant(self.ttl, Some(options))).await;
         let put = PutOptions::new().with_lease(self.id);
         within(
             self.timeout,
-            client.put(self.presence.clone(), self.me.clone(), Some(put)),
+            client.put(self.presence.clone(), record(self.id, &self.me), Some(put)),
         )
         .await?;
         Ok(())
     }
 
-    async fn refresh(&self, client: &mut Client) -> Result<bool, Error> {
-        let (mut keeper, mut stream) =
-            within(self.timeout, client.lease_keep_alive(self.id)).await?;
-        within(self.timeout, keeper.keep_alive()).await?;
-        let alive = within(self.timeout, stream.message())
-            .await?
-            .is_some_and(|response| response.ttl() > 0);
-        if !alive {
-            self.grant(client).await?;
+    /// Keep the lease alive once, and report whether it still existed.
+    async fn alive(&self, client: &mut Client) -> Result<bool, Error> {
+        match within(self.timeout, client.lease_keep_alive(self.id)).await {
+            Ok(_kept) => Ok(true),
+            Err(Error::Etcd(etcd_client::Error::LeaseKeepAliveError(message)))
+                if message == LEASE_NOT_FOUND =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
-        Ok(alive)
+    }
+}
+
+/// Revokes a silo's etcd lease, from [`EtcdDirectory::revoker`].
+#[derive(Clone)]
+pub struct Revoker {
+    client: Client,
+    id: i64,
+    timeout: Duration,
+}
+
+impl fmt::Debug for Revoker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Revoker")
+            .field("lease", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Revoker {
+    /// Revoke the silo's lease, dropping its claims, advertisements and
+    /// presence at once. Call it once
+    /// [`Running::drain`](teatro_silo::Running::drain) returned, when the
+    /// silo holds no activation any more.
+    ///
+    /// # Errors
+    ///
+    /// Fails if etcd cannot be reached.
+    pub async fn revoke(&self) -> Result<(), Error> {
+        let mut client = self.client.clone();
+        within(self.timeout, client.lease_revoke(self.id)).await?;
+        Ok(())
     }
 }
 
@@ -178,6 +246,11 @@ impl Lease {
 /// confirmed only after the lease was kept alive, and the lease outlives
 /// the silo's own by a margin, so a silo cut off from etcd fences its
 /// activations before another silo may claim them.
+///
+/// A lease that ended while etcd stayed reachable, revoked by an operator
+/// or lost with etcd's data, is granted again by the next advertisement,
+/// which answers [`Lapsed`] so the silo fences at once. Until then claims
+/// fail, as etcd refuses keys under a lease it does not know.
 ///
 /// Peers of type `P` are written with the codec `C`; keys of type `B`
 /// are the cluster's encoded grain keys.
@@ -208,6 +281,10 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// its presence. `entropy` picks the lease id and spreads lookups
     /// among the silos advertising a grain.
     ///
+    /// With a [`name`](crate::EtcdConfigWith::name) that an earlier
+    /// incarnation of the silo still holds, that incarnation's lease is
+    /// revoked first, dropping its claims and advertisements.
+    ///
     /// # Errors
     ///
     /// Fails if `me` cannot be encoded within the cluster's frame limit, or
@@ -227,23 +304,28 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .encode(me, &mut me_bytes)
             .map_err(|_unencodable| Error::Encode)?;
         me_bytes.truncate(written);
-        let options = ConnectOptions::new()
-            .with_connect_timeout(config.connect_timeout())
-            .with_timeout(config.request_timeout());
         let timeout = config.connect_timeout() + config.request_timeout();
-        let mut client =
-            within(timeout, Client::connect(config.endpoints(), Some(options))).await?;
+        let mut client = Box::pin(within(
+            timeout,
+            Client::connect(config.endpoints(), Some(connect_options(config))),
+        ))
+        .await?;
         let keys = Keys::new(config.prefix(), config.cluster());
         let silo = hex(&me_bytes);
+        let known_as = config
+            .name()
+            .map_or_else(|| silo.clone(), |name| hex(name.as_bytes()));
         let lease = Lease {
             client: client.clone(),
             id: i64::try_from(entropy() >> 1).map_or(1, |id| id.max(1)),
             ttl: ttl_seconds(cluster.lease() + cluster.renew_every() + config.ttl_margin()),
             timeout: config.request_timeout(),
-            presence: format!("{}{silo}", keys.silos()),
+            presence: format!("{}{known_as}", keys.silos()),
             me: me_bytes,
+            quarantine: cluster.lease() + cluster.renew_every(),
         };
-        lease.grant(&mut client).await?;
+        Box::pin(lease.supersede(&mut client)).await?;
+        Box::pin(lease.grant(&mut client)).await?;
         Ok(Self {
             lease,
             keys,
@@ -255,17 +337,42 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         })
     }
 
-    /// Keep the silo's lease alive until dropped, granting it again if it
-    /// lapsed. Spawn it next to the silo.
+    /// Keep the silo's lease alive until dropped. A lease that ended is
+    /// left to the next advertisement to grant again, which tells the silo
+    /// to fence; only after a whole lease and renewal period without one,
+    /// as for a silo that advertises nothing, is it granted here.
     pub fn keepalive(&self) -> impl Future<Output = ()> + Send + 'static {
         let lease = self.lease.clone();
         let every = self.keepalive_every;
         async move {
             let mut client = lease.client.clone();
+            let mut lost: Option<tokio::time::Instant> = None;
             loop {
                 tokio::time::sleep(every).await;
-                let _alive_or_lost = lease.refresh(&mut client).await;
+                match lease.alive(&mut client).await {
+                    Ok(true) => lost = None,
+                    Ok(false) => {
+                        let since = *lost.get_or_insert_with(tokio::time::Instant::now);
+                        if since.elapsed() >= lease.quarantine
+                            && lease.grant(&mut client).await.is_ok()
+                        {
+                            lost = None;
+                        }
+                    }
+                    Err(_unreachable) => {}
+                }
             }
+        }
+    }
+
+    /// A handle that revokes the silo's lease, kept after the directory
+    /// moved into its silo.
+    #[must_use]
+    pub fn revoker(&self) -> Revoker {
+        Revoker {
+            client: self.lease.client.clone(),
+            id: self.lease.id,
+            timeout: self.lease.timeout,
         }
     }
 
@@ -276,9 +383,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     ///
     /// Fails if etcd cannot be reached.
     pub async fn revoke(&self) -> Result<(), Error> {
-        let mut client = self.lease.client.clone();
-        within(self.lease.timeout, client.lease_revoke(self.lease.id)).await?;
-        Ok(())
+        self.revoker().revoke().await
     }
 
     /// Watch silos join and leave the cluster: one [`Presence`] per silo
@@ -293,7 +398,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     {
         let mut client = self.lease.client.clone();
         let prefix = self.keys.silos();
-        let options = WatchOptions::new().with_prefix();
+        let options = WatchOptions::new().with_prefix().with_prev_key();
         let stream = within(
             self.lease.timeout,
             client.watch(prefix.clone(), Some(options)),
@@ -315,7 +420,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         self.codec.decode(bytes).map_err(|_undecodable| NoReply)
     }
 
-    async fn advertise(&self, advert: Advertise<B>) -> Result<(), Error>
+    async fn advertise(&self, advert: Advertise<B>) -> Result<Result<(), Lapsed>, Error>
     where
         B: AsRef<[u8]>,
     {
@@ -328,14 +433,17 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         );
         if advert.lease.is_zero() {
             within(self.lease.timeout, client.delete(key, None)).await?;
-            return Ok(());
+            return Ok(Ok(()));
         }
-        let alive = self.lease.refresh(&mut client).await?;
+        let alive = self.lease.alive(&mut client).await?;
+        if !alive {
+            self.lease.grant(&mut client).await?;
+        }
         let mut value = advert.version.to_be_bytes().to_vec();
         value.extend_from_slice(&self.lease.me);
         let put = PutOptions::new().with_lease(self.lease.id);
         within(self.lease.timeout, client.put(key, value, Some(put))).await?;
-        if alive { Ok(()) } else { Err(Error::Timeout) }
+        Ok(if alive { Ok(()) } else { Err(Lapsed) })
     }
 
     async fn claim(&self, claim: Claim<B, P>) -> Result<Result<(), Claimed<P>>, NoReply>
@@ -352,7 +460,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .or_else([TxnOp::get(key, None)]);
         let response = within(self.lease.timeout, client.txn(txn))
             .await
-            .map_err(|_unreachable| NoReply)?;
+            .map_err(|_unreachable_or_lapsed| NoReply)?;
         if response.succeeded() {
             return Ok(Ok(()));
         }
@@ -442,10 +550,11 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     {
         match request {
             DirectoryRequest::Advertise(advert) => {
-                self.advertise(advert)
+                let renewal = self
+                    .advertise(advert)
                     .await
                     .map_err(|_unconfirmed| NoReply)?;
-                Respond::<Advertise<B>>::respond(responder, ());
+                Respond::<Advertise<B>>::respond(responder, renewal);
             }
             DirectoryRequest::Claim(claim) => {
                 let outcome = self.claim(claim).await?;
@@ -459,6 +568,21 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                 let found = self.locate(locate).await?;
                 Respond::<Locate<B, P>>::respond(responder, found);
             }
+        }
+        Ok(())
+    }
+}
+
+impl Lease {
+    /// Revoke the lease of an earlier incarnation known by the same name,
+    /// so its claims and advertisements go with it.
+    async fn supersede(&self, client: &mut Client) -> Result<(), Error> {
+        let found = within(self.timeout, client.get(self.presence.clone(), None)).await?;
+        let Some((id, peer)) = found.kvs().first().and_then(|kv| split_record(kv.value())) else {
+            return Ok(());
+        };
+        if peer != self.me.as_slice() {
+            let _revoked_or_gone = within(self.timeout, client.lease_revoke(id)).await;
         }
         Ok(())
     }
@@ -559,24 +683,61 @@ impl<P, C: Decode<P>> Presences<P, C> {
             }
             let response = self.stream.message().await.ok()??;
             for event in response.events() {
-                let Some(kv) = event.kv() else { continue };
-                let Some(peer) = kv
-                    .key_str()
-                    .ok()
-                    .and_then(|key| key.strip_prefix(&self.prefix))
-                    .and_then(unhex)
-                    .and_then(|bytes| self.codec.decode(&bytes).ok())
+                let (joined, kv) = match event.event_type() {
+                    EventType::Put => match event.kv() {
+                        Some(kv) if kv.version() == 1 => (true, kv),
+                        _ => continue,
+                    },
+                    EventType::Delete => match event.prev_kv() {
+                        Some(kv) => (false, kv),
+                        None => continue,
+                    },
+                };
+                let Some(peer) =
+                    split_record(kv.value()).and_then(|(_, peer)| self.codec.decode(peer).ok())
                 else {
                     continue;
                 };
-                match event.event_type() {
-                    EventType::Put if kv.version() == 1 => {
-                        self.pending.push_back(Presence::Joined(peer));
-                    }
-                    EventType::Put => {}
-                    EventType::Delete => self.pending.push_back(Presence::Left(peer)),
-                }
+                self.pending.push_back(if joined {
+                    Presence::Joined(peer)
+                } else {
+                    Presence::Left(peer)
+                });
             }
+        }
+    }
+
+    /// Publish every silo joining or leaving on the silo's [`Silos`]
+    /// topic, until etcd ends the watch. Spawn it next to the silo once it
+    /// started.
+    ///
+    /// Each silo running it publishes what it sees, so the topic receives
+    /// one copy of each event per such silo; joining and leaving are
+    /// idempotent, so subscribers can take every copy as it comes.
+    pub async fn publish<S>(mut self, client: SiloClient<S>)
+    where
+        P: Send + 'static,
+        S: Route<TopicApi<Silos<P>>> + Sync,
+        C: Send,
+        Anywhere: Sends<S, TopicApi<Silos<P>>, Publish<Silos<P>>>,
+        <S::Binding as Binding>::Channels: SendChannels,
+        Envelope<TopicApi<Silos<P>>, S>: Send,
+        Envelope<ActivatorApi<TopicApi<Silos<P>>, S>, S>: Send,
+        Mailbox<TopicApi<Silos<P>>, S>: Send,
+        Mailbox<ActivatorApi<TopicApi<Silos<P>>, S>, S>: Send,
+        Resolution<TopicApi<Silos<P>>, S>: Send,
+        Resolver<TopicApi<Silos<P>>, S>: Send,
+        <S::Binding as Binding>::Sleep: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    {
+        let feed = GrainId::<TopicApi<Silos<P>>>::new(());
+        while let Some(presence) = self.next().await {
+            let _undelivered = client.post(&feed, Publish(presence)).await;
         }
     }
 }

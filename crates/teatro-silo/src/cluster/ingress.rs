@@ -102,8 +102,8 @@ macro_rules! flavor {
 
             use teatro::runtime::{Access, Decode, DecodeRequest, Fingerprint, Respond, $dispatch};
             use teatro::system::{
-                Advertise, Frame, Header, IngressApi, Kind, Receive, Spawn as Run, SpawnApi,
-                Transmit,
+                Advertise, Frame, Header, IngressApi, Kind, Lapsed, Receive, Spawn as Run,
+                SpawnApi, Transmit,
             };
             use teatro::GrainInterface;
 
@@ -438,17 +438,17 @@ macro_rules! flavor {
             }
 
             /// Advertise every exposed interface for `lease`, and report
-            /// whether the directory confirmed every advertisement.
+            /// how the directory answered.
             async fn advertise<S>(
                 silo: &'static S,
                 adverts: &[(Fingerprint, u16, crate::cluster::Eligibility<S>)],
                 lease: Duration,
-            ) -> bool
+            ) -> Renewal
             where
                 S: Silo,
                 $($bounds)*
             {
-                let mut confirmed = true;
+                let mut renewal = Renewal::Confirmed;
                 for &(interface, version, eligibility) in adverts {
                     let eligible = silo
                         .network()
@@ -456,10 +456,14 @@ macro_rules! flavor {
                         .unwrap_or_default();
                     for eligible in eligible {
                         let msg = Advertise { interface, version, eligible, lease };
-                        confirmed &= ask_directory(silo, msg).await.is_some();
+                        renewal = match (ask_directory(silo, msg).await, renewal) {
+                            (Some(Err(Lapsed)), _) | (_, Renewal::Lapsed) => Renewal::Lapsed,
+                            (None, _) | (_, Renewal::Unconfirmed) => Renewal::Unconfirmed,
+                            (Some(Ok(())), Renewal::Confirmed) => Renewal::Confirmed,
+                        };
                     }
                 }
-                confirmed
+                renewal
             }
 
             /// Withdraw every advertisement, as a draining silo does.
@@ -473,6 +477,17 @@ macro_rules! flavor {
                 let _unconfirmed = advertise(silo, &adverts, Duration::ZERO).await;
             }
 
+            /// How the directory answered a round of advertisements.
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            enum Renewal {
+                /// Every advertisement was confirmed.
+                Confirmed,
+                /// Some advertisement went unanswered.
+                Unconfirmed,
+                /// The silo's lease had lapsed.
+                Lapsed,
+            }
+
             /// Keeps a silo's advertisements alive in the directory.
             struct Membership<S: Silo> {
                 adverts: Vec<(Fingerprint, u16, crate::cluster::Eligibility<S>)>,
@@ -483,8 +498,9 @@ macro_rules! flavor {
             impl<S: Silo> Membership<S> {
                 /// Renew the advertisements every `renew_every` until a
                 /// drain stops it. Once renewals failed for a whole lease,
-                /// another silo may claim this silo's grains, so it fences
-                /// its activations; renewing again lifts the fence.
+                /// or the directory reports the lease lapsed, another silo
+                /// may claim this silo's grains, so it fences its
+                /// activations; renewing again lifts the fence.
                 async fn run(
                     self,
                     silo: &'static S,
@@ -499,9 +515,15 @@ macro_rules! flavor {
                     let mut confirmed = silo.binding().now();
                     let mut fenced = false;
                     loop {
-                        let renewed = advertise(silo, &self.adverts, self.lease).await;
+                        let renewal = advertise(silo, &self.adverts, self.lease).await;
                         let now = silo.binding().now();
-                        if renewed {
+                        if renewal == Renewal::Lapsed {
+                            for fence in &fences {
+                                fence(silo);
+                            }
+                            confirmed = now;
+                            fenced = false;
+                        } else if renewal == Renewal::Confirmed {
                             confirmed = now;
                             fenced = false;
                         } else if !fenced && now.saturating_sub(confirmed) >= self.lease {

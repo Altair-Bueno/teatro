@@ -282,7 +282,7 @@ where
                         advert.version,
                     ));
                 }
-                Respond::<Advertise<Bytes>>::respond(responder, ());
+                Respond::<Advertise<Bytes>>::respond(responder, Ok(()));
             }
             DirectoryRequest::Claim(claim) => {
                 let outcome = match self.holder(claim.interface, &claim.key) {
@@ -360,8 +360,8 @@ where
         async move {
             match request {
                 DirectoryRequest::Advertise(msg) => {
-                    OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
-                    Respond::<Advertise<Bytes>>::respond(responder, ());
+                    let renewal = OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
+                    Respond::<Advertise<Bytes>>::respond(responder, renewal);
                 }
                 DirectoryRequest::Claim(msg) => {
                     let outcome = OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
