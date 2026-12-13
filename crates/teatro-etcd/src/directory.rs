@@ -11,8 +11,9 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use etcd_client::{
-    Client, Compare, CompareOp, ConnectOptions, EventType, GetOptions, KeyValue, LeaseGrantOptions,
-    PutOptions, Txn, TxnOp, TxnOpResponse, WatchOptions, WatchStream,
+    Client, Compare, CompareOp, ConnectOptions, Event, EventType, GetOptions, KeyValue,
+    LeaseGrantOptions, PutOptions, ResponseHeader, Txn, TxnOp, TxnOpResponse, WatchOptions,
+    WatchStream,
 };
 use teatro::runtime::{Access, Decode, Dispatch, Encode, Fingerprint, LocalDispatch, Respond};
 use teatro::system::{
@@ -104,6 +105,14 @@ impl Keys {
 
     fn silos(&self) -> String {
         format!("{}/silos/", self.base)
+    }
+
+    fn leader(&self) -> String {
+        format!("{}/presence/leader", self.base)
+    }
+
+    fn cursor(&self) -> String {
+        format!("{}/presence/cursor", self.base)
     }
 
     fn adverts(&self, interface: Fingerprint) -> String {
@@ -260,6 +269,7 @@ pub struct EtcdDirectory<B, P, C> {
     codec: C,
     silo: String,
     keepalive_every: Duration,
+    retry_every: Duration,
     entropy: fn() -> u64,
     types: PhantomData<fn() -> (B, P)>,
 }
@@ -272,6 +282,7 @@ impl<B, P, C> fmt::Debug for EtcdDirectory<B, P, C> {
             .field("base", &self.keys.base)
             .field("silo", &self.silo)
             .field("keepalive_every", &self.keepalive_every)
+            .field("retry_every", &self.retry_every)
             .finish_non_exhaustive()
     }
 }
@@ -332,6 +343,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             codec,
             silo,
             keepalive_every: config.keepalive_every(),
+            retry_every: config.retry_every(),
             entropy,
             types: PhantomData,
         })
@@ -373,6 +385,35 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             client: self.lease.client.clone(),
             id: self.lease.id,
             timeout: self.lease.timeout,
+        }
+    }
+
+    /// A watch of the silo's own lease, kept after the directory moved into
+    /// its silo: run it with the silo's [`Fencer`](teatro_silo::Fencer) so
+    /// the silo fences as soon as etcd drops the lease.
+    #[must_use]
+    pub fn lease_watch(&self) -> LeaseWatch {
+        LeaseWatch {
+            lease: self.lease.clone(),
+            retry_every: self.retry_every,
+        }
+    }
+
+    /// The silo's turn at publishing silo presence on the [`Silos`] topic,
+    /// shared with every other silo of the cluster running one.
+    #[must_use]
+    pub fn publisher(&self) -> Publisher<P, C>
+    where
+        C: Clone,
+    {
+        Publisher {
+            lease: self.lease.clone(),
+            keys: self.keys.clone(),
+            codec: self.codec.clone(),
+            retry_every: self.retry_every,
+            stream: None,
+            pending: VecDeque::new(),
+            peer: PhantomData,
         }
     }
 
@@ -674,6 +715,22 @@ impl<P, C> fmt::Debug for Presences<P, C> {
     }
 }
 
+/// The silo joining or leaving that a watch event of the silos' presence
+/// keys tells, if any: a presence key written for the first time, or one
+/// deleted.
+fn presence_of<P>(event: &Event, codec: &impl Decode<P>) -> Option<Presence<P>> {
+    let (joined, kv) = match event.event_type() {
+        EventType::Put => (true, event.kv().filter(|kv| kv.version() == 1)?),
+        EventType::Delete => (false, event.prev_kv()?),
+    };
+    let peer = split_record(kv.value()).and_then(|(_, peer)| codec.decode(peer).ok())?;
+    Some(if joined {
+        Presence::Joined(peer)
+    } else {
+        Presence::Left(peer)
+    })
+}
+
 impl<P, C: Decode<P>> Presences<P, C> {
     /// The next silo to join or leave; `None` once etcd ends the watch.
     pub async fn next(&mut self) -> Option<Presence<P>> {
@@ -683,37 +740,261 @@ impl<P, C: Decode<P>> Presences<P, C> {
             }
             let response = self.stream.message().await.ok()??;
             for event in response.events() {
-                let (joined, kv) = match event.event_type() {
-                    EventType::Put => match event.kv() {
-                        Some(kv) if kv.version() == 1 => (true, kv),
-                        _ => continue,
-                    },
-                    EventType::Delete => match event.prev_kv() {
-                        Some(kv) => (false, kv),
-                        None => continue,
-                    },
-                };
-                let Some(peer) =
-                    split_record(kv.value()).and_then(|(_, peer)| self.codec.decode(peer).ok())
-                else {
-                    continue;
-                };
-                self.pending.push_back(if joined {
-                    Presence::Joined(peer)
-                } else {
-                    Presence::Left(peer)
-                });
+                if let Some(presence) = presence_of(event, &self.codec) {
+                    self.pending.push_back(presence);
+                }
+            }
+        }
+    }
+}
+
+/// Watches the silo's own lease, from [`EtcdDirectory::lease_watch`].
+#[derive(Clone)]
+pub struct LeaseWatch {
+    lease: Lease,
+    retry_every: Duration,
+}
+
+impl fmt::Debug for LeaseWatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LeaseWatch")
+            .field("lease", &self.lease.id)
+            .field("retry_every", &self.retry_every)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LeaseWatch {
+    /// Run `lost` whenever the silo's lease ends while the silo held it:
+    /// revoked by an operator, lost with etcd's data, expired, or
+    /// superseded by a newer incarnation of the same name. Hand it the
+    /// silo's [`Fencer::fence`](teatro_silo::Fencer::fence), so the silo
+    /// fences as soon as etcd drops its presence key instead of at its next
+    /// renewal. Runs until dropped; spawn it once the silo started.
+    pub async fn run(self, lost: impl Fn() + Send + 'static) {
+        let mut client = self.lease.client.clone();
+        let mine = record(self.lease.id, &self.lease.me);
+        let key = self.lease.presence.clone();
+        let mut held = true;
+        let mut track = move |present: bool| {
+            if held && !present {
+                lost();
+            }
+            held = present;
+        };
+        loop {
+            if let Ok(found) = within(self.lease.timeout, client.get(key.clone(), None)).await {
+                track(found.kvs().first().is_some_and(|kv| kv.value() == mine));
+                let from = found.header().map_or(0, ResponseHeader::revision) + 1;
+                let options = WatchOptions::new().with_start_revision(from);
+                if let Ok(mut stream) =
+                    within(self.lease.timeout, client.watch(key.clone(), Some(options))).await
+                {
+                    while let Ok(Some(response)) = stream.message().await {
+                        if response.canceled() {
+                            break;
+                        }
+                        for event in response.events() {
+                            track(
+                                event.event_type() == EventType::Put
+                                    && event.kv().is_some_and(|kv| kv.value() == mine),
+                            );
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(self.retry_every).await;
+        }
+    }
+}
+
+/// One silo's turn at publishing silo presence on the [`Silos`] topic,
+/// from [`EtcdDirectory::publisher`].
+///
+/// Every silo of the cluster may run one, but only the one holding the
+/// cluster's presence leader key, on its lease, publishes; the others
+/// stand by and take over once that lease goes. The publishing silo keeps
+/// the revision of the last event it published in etcd, and its successor
+/// resumes from there, so no event is lost on the way. An event is
+/// published twice only when its publisher died between publishing it and
+/// recording it.
+pub struct Publisher<P, C> {
+    lease: Lease,
+    keys: Keys,
+    codec: C,
+    retry_every: Duration,
+    stream: Option<WatchStream>,
+    pending: VecDeque<(Presence<P>, i64)>,
+    peer: PhantomData<fn() -> P>,
+}
+
+impl<P, C> fmt::Debug for Publisher<P, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Publisher")
+            .field("lease", &self.lease.id)
+            .field("leading", &self.stream.is_some())
+            .field("pending", &self.pending.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a silo's bid to publish presence went: leading from a revision, or
+/// standing by as of one.
+enum Bid {
+    Leading(i64),
+    Standing(i64),
+}
+
+impl<P, C: Decode<P>> Publisher<P, C> {
+    fn mine(&self) -> Vec<u8> {
+        record(self.lease.id, &self.lease.me)
+    }
+
+    fn leads(&self) -> Compare {
+        Compare::value(self.keys.leader(), CompareOp::Equal, self.mine())
+    }
+
+    /// Whether this silo still holds the leader key.
+    async fn leading(&self, client: &mut Client) -> Result<bool, Error> {
+        let txn = Txn::new().when([self.leads()]);
+        Ok(within(self.lease.timeout, client.txn(txn))
+            .await?
+            .succeeded())
+    }
+
+    /// Take the leader key if nobody holds it, and tell where to resume
+    /// from: right after the last published event, or after the latest
+    /// revision when nobody published yet.
+    async fn bid(&self, client: &mut Client) -> Result<Bid, Error> {
+        let leader = self.keys.leader();
+        let put = PutOptions::new().with_lease(self.lease.id);
+        let txn = Txn::new()
+            .when([Compare::create_revision(
+                leader.clone(),
+                CompareOp::Equal,
+                0,
+            )])
+            .and_then([TxnOp::put(leader.clone(), self.mine(), Some(put))])
+            .or_else([TxnOp::get(leader, None)]);
+        let response = within(self.lease.timeout, client.txn(txn)).await?;
+        let revision = response.header().map_or(0, ResponseHeader::revision);
+        let held = response.succeeded()
+            || first_value(response.op_responses().first()).is_some_and(|held| held == self.mine());
+        if !held {
+            return Ok(Bid::Standing(revision));
+        }
+        let cursor = within(self.lease.timeout, client.get(self.keys.cursor(), None)).await?;
+        let published = cursor
+            .kvs()
+            .first()
+            .and_then(|kv| kv.value().first_chunk::<8>())
+            .map(|revision| i64::from_be_bytes(*revision));
+        Ok(Bid::Leading(published.unwrap_or(revision) + 1))
+    }
+
+    /// Wait until the leader key is deleted after `revision`, or for
+    /// `retry_every`, whichever comes first.
+    async fn stand_by(&self, client: &mut Client, revision: i64) {
+        let options = WatchOptions::new().with_start_revision(revision + 1);
+        let watching = within(
+            self.lease.timeout,
+            client.watch(self.keys.leader(), Some(options)),
+        );
+        let deleted = async {
+            let Ok(mut stream) = watching.await else {
+                return;
+            };
+            while let Ok(Some(response)) = stream.message().await {
+                if response.canceled()
+                    || response
+                        .events()
+                        .iter()
+                        .any(|event| event.event_type() == EventType::Delete)
+                {
+                    return;
+                }
+            }
+        };
+        let _waited = tokio::time::timeout(self.retry_every, deleted).await;
+    }
+
+    /// Start leading from revision `from`.
+    async fn lead(&mut self, client: &mut Client, from: i64) {
+        let options = WatchOptions::new()
+            .with_prefix()
+            .with_prev_key()
+            .with_start_revision(from);
+        match within(
+            self.lease.timeout,
+            client.watch(self.keys.silos(), Some(options)),
+        )
+        .await
+        {
+            Ok(stream) => self.stream = Some(stream),
+            Err(_unreachable) => tokio::time::sleep(self.retry_every).await,
+        }
+    }
+
+    fn step_down(&mut self) {
+        self.pending.clear();
+        self.stream = None;
+    }
+
+    /// The next silo to join or leave, with the revision it happened at,
+    /// once this silo leads and still did when it returned.
+    async fn next(&mut self, client: &mut Client) -> (Presence<P>, i64) {
+        loop {
+            if let Some(next) = self.pending.pop_front() {
+                if matches!(self.leading(client).await, Ok(true)) {
+                    return next;
+                }
+                self.step_down();
+                continue;
+            }
+            let Some(stream) = &mut self.stream else {
+                match self.bid(client).await {
+                    Ok(Bid::Leading(from)) => self.lead(client, from).await,
+                    Ok(Bid::Standing(revision)) => self.stand_by(client, revision).await,
+                    Err(_unreachable) => tokio::time::sleep(self.retry_every).await,
+                }
+                continue;
+            };
+            match stream.message().await {
+                Ok(Some(response)) if !response.canceled() => {
+                    for event in response.events() {
+                        let revision = event.kv().map_or(0, KeyValue::mod_revision);
+                        if let Some(presence) = presence_of(event, &self.codec) {
+                            self.pending.push_back((presence, revision));
+                        }
+                    }
+                }
+                _ => {
+                    self.step_down();
+                    tokio::time::sleep(self.retry_every).await;
+                }
             }
         }
     }
 
+    /// Record that the event at `revision` was published, if this silo
+    /// still leads.
+    async fn published(&mut self, client: &mut Client, revision: i64) {
+        let txn = Txn::new().when([self.leads()]).and_then([TxnOp::put(
+            self.keys.cursor(),
+            revision.to_be_bytes().to_vec(),
+            None,
+        )]);
+        if !matches!(
+            within(self.lease.timeout, client.txn(txn)).await,
+            Ok(response) if response.succeeded()
+        ) {
+            self.step_down();
+        }
+    }
+
     /// Publish every silo joining or leaving on the silo's [`Silos`]
-    /// topic, until etcd ends the watch. Spawn it next to the silo once it
-    /// started.
-    ///
-    /// Each silo running it publishes what it sees, so the topic receives
-    /// one copy of each event per such silo; joining and leaving are
-    /// idempotent, so subscribers can take every copy as it comes.
+    /// topic while this silo leads, standing by while another does. Spawn
+    /// it next to the silo once it started; it runs until dropped.
     pub async fn publish<S>(mut self, client: SiloClient<S>)
     where
         P: Send + 'static,
@@ -736,8 +1017,11 @@ impl<P, C: Decode<P>> Presences<P, C> {
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         let feed = GrainId::<TopicApi<Silos<P>>>::new(());
-        while let Some(presence) = self.next().await {
+        let mut etcd = self.lease.client.clone();
+        loop {
+            let (presence, revision) = self.next(&mut etcd).await;
             let _undelivered = client.post(&feed, Publish(presence)).await;
+            self.published(&mut etcd, revision).await;
         }
     }
 }

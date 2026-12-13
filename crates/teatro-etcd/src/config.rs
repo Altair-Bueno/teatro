@@ -16,6 +16,7 @@ pub struct EtcdConfigWith<
     const REQUEST_TIMEOUT_MS: u64 = 5_000,
     const TTL_MARGIN_MS: u64 = 10_000,
     const KEEPALIVE_MS: u64 = 5_000,
+    const RETRY_MS: u64 = 1_000,
 > {
     /// etcd endpoints, such as `http://etcd.teatro.svc:2379`, or
     /// `https://…` with [`tls`](Self::tls).
@@ -60,6 +61,12 @@ pub struct EtcdConfigWith<
     /// that claim grains without advertising any.
     #[builder(default = Duration::from_millis(KEEPALIVE_MS))]
     keepalive_every: Duration,
+    /// How long the watches of the silo's lease and of silo presence wait
+    /// before trying again when etcd failed them, and how often a silo
+    /// standing by to publish presence checks for the publishing silo's
+    /// place.
+    #[builder(default = Duration::from_millis(RETRY_MS))]
+    retry_every: Duration,
 }
 
 /// [`EtcdConfigWith`] with the default defaults.
@@ -182,10 +189,12 @@ pub trait EtcdSettings {
     fn ttl_margin(&self) -> Duration;
     /// How often the lease is kept alive.
     fn keepalive_every(&self) -> Duration;
+    /// How long watches wait before trying again.
+    fn retry_every(&self) -> Duration;
 }
 
-impl<const C: u64, const R: u64, const T: u64, const K: u64> EtcdSettings
-    for EtcdConfigWith<C, R, T, K>
+impl<const C: u64, const R: u64, const T: u64, const K: u64, const W: u64> EtcdSettings
+    for EtcdConfigWith<C, R, T, K, W>
 {
     fn endpoints(&self) -> &[String] {
         &self.endpoints
@@ -226,5 +235,9 @@ impl<const C: u64, const R: u64, const T: u64, const K: u64> EtcdSettings
 
     fn keepalive_every(&self) -> Duration {
         self.keepalive_every
+    }
+
+    fn retry_every(&self) -> Duration {
+        self.retry_every
     }
 }

@@ -17,4 +17,4 @@ mod directory;
 #[cfg(feature = "tls")]
 pub use config::EtcdTls;
 pub use config::{Credentials, EtcdConfig, EtcdConfigWith, EtcdSettings};
-pub use directory::{Error, EtcdDirectory, Presences, Revoker};
+pub use directory::{Error, EtcdDirectory, LeaseWatch, Presences, Publisher, Revoker};
