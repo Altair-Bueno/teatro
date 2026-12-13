@@ -21,7 +21,8 @@ use teatro::{
 use teatro_silo::conformance::{KitClaims, KitClaimsApi, KitDirectory, KitLink, KitPeer};
 use teatro_silo::{
     Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host, HostConfig,
-    Joining, Network, Publisher, Route, SendTask, Silo, SiloConfig, Stream, StreamApi, Subscriber,
+    Joining, LocalStreamApi, Locals, Network, Publisher, Route, SendTask, Silo, SiloConfig, Stream,
+    StreamApi, Subscriber,
     shared,
 };
 use teatro_tokio::{MemoryStore, StdChannels, Tokio};
@@ -323,10 +324,12 @@ struct Pool {
     chatter_subscriptions: Host<SubscriptionApi<Chatter, Vec<u8>>, Self>,
     chatter_streams: Host<StreamApi<Chatter, Vec<u8>>, Self>,
     chatter_store: Host<StoreApi<Stream<Chatter, Self>>, Self>,
+    chatter_locals: Host<LocalStreamApi<Chatter, Self>, Self>,
     peers: Host<TopicApi<Peers>, Self>,
     peer_subscriptions: Host<SubscriptionApi<Peers, Vec<u8>>, Self>,
     peer_streams: Host<StreamApi<Peers, Vec<u8>>, Self>,
     peer_store: Host<StoreApi<Stream<Peers, Self>>, Self>,
+    peer_locals: Host<LocalStreamApi<Peers, Self>, Self>,
     claims: Host<KitClaimsApi, Self>,
     network: Option<Network<Self>>,
 }
@@ -369,10 +372,12 @@ routes! {
     SubscriptionApi<Chatter, Vec<u8>> => chatter_subscriptions,
     StreamApi<Chatter, Vec<u8>> => chatter_streams,
     StoreApi<Stream<Chatter, Pool>> => chatter_store,
+    LocalStreamApi<Chatter, Pool> => chatter_locals,
     TopicApi<Peers> => peers,
     SubscriptionApi<Peers, Vec<u8>> => peer_subscriptions,
     StreamApi<Peers, Vec<u8>> => peer_streams,
     StoreApi<Stream<Peers, Pool>> => peer_store,
+    LocalStreamApi<Peers, Pool> => peer_locals,
     KitClaimsApi => claims,
 }
 
@@ -448,6 +453,7 @@ fn member(
         ),
         chatter_streams: shared::host_virtual::<Stream<Chatter, Pool>, _>(&mut boot, config()),
         chatter_store,
+        chatter_locals: shared::pin_all(&mut boot, config(), Locals::<Chatter, Pool>::default()),
         peers: shared::pin_all(&mut boot, config(), Publisher::<Peers, Pool>::default()),
         peer_subscriptions: shared::pin_all(
             &mut boot,
@@ -456,6 +462,7 @@ fn member(
         ),
         peer_streams: shared::host_virtual::<Stream<Peers, Pool>, _>(&mut boot, config()),
         peer_store,
+        peer_locals: shared::pin_all(&mut boot, config(), Locals::<Peers, Pool>::default()),
         claims,
         network: Some(network),
     }));
