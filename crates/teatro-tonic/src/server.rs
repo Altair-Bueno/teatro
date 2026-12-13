@@ -6,11 +6,12 @@ use std::io;
 
 use bytes::Bytes;
 use teatro::system::IngressApi;
-use teatro_silo::{Binding, Client, Cluster, Envelope, Mailbox, SendChannels, Silo};
+use teatro_silo::{Binding, Boot, Client, Cluster, Envelope, Mailbox, SendChannels, Silo};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 use tonic_health::pb::health_server::HealthServer;
+use tonic_health::ServingStatus;
 use tonic_health::server::{HealthReporter, HealthService};
 
 use crate::config::TonicSettings;
@@ -129,6 +130,29 @@ impl Listener {
     #[must_use]
     pub fn health(&self) -> HealthReporter {
         self.reporter.clone()
+    }
+
+    /// Report the server as not serving, for the whole server and for its
+    /// link service, as soon as the silo booted by `boot` drains, so that
+    /// Kubernetes stops sending it traffic while its grains move away.
+    pub fn report_drains<S>(&self, boot: &mut Boot<S>)
+    where
+        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
+        <S::Binding as Binding>::Channels: SendChannels,
+        <S::Binding as Binding>::Sleep: Send,
+        Envelope<IngressApi<Bytes, Peer>, S>: Send,
+        Mailbox<IngressApi<Bytes, Peer>, S>: Send,
+    {
+        let reporter = self.reporter.clone();
+        boot.on_drain(move |_silo: &'static S| {
+            let reporter = reporter.clone();
+            async move {
+                reporter
+                    .set_service_status("", ServingStatus::NotServing)
+                    .await;
+                reporter.set_not_serving::<LinkServer<Ingress<S>>>().await;
+            }
+        });
     }
 
     /// Serve frames from peers to `silo` until `shutdown` resolves.

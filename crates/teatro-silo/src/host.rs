@@ -327,7 +327,9 @@ impl<S: Silo> Boot<S> {
         self.starts.push(Box::new(start));
     }
 
-    pub(crate) fn on_drain<F>(&mut self, drain: impl Fn(&'static S) -> F + 'static)
+    /// Run `drain` whenever the silo drains, alongside its activations
+    /// retiring: [`Running::drain`] resolves once every such future did.
+    pub fn on_drain<F>(&mut self, drain: impl Fn(&'static S) -> F + 'static)
     where
         F: Future<Output = ()> + 'static,
     {
