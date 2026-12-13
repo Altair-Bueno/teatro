@@ -84,6 +84,9 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
 /// Starts an activation for `key`, reading requests from the inbox.
 pub(crate) type Activate<I, S> = fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>);
 
+/// Whether the silo may host the grain `key`, as its placement decides.
+pub(crate) type Allows<I, S> = fn(&'static S, &<I as GrainInterface>::Key) -> bool;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// One activation per key, kept until it retires.
@@ -95,8 +98,23 @@ pub(crate) enum Mode {
 struct Table<I: GrainInterface, S: Silo> {
     active: HashMap<I::Key, Mailbox<I, S>>,
     any: Option<Mailbox<I, S>>,
-    activate: Option<(Activate<I, S>, Mode)>,
+    registered: Option<Registered<I, S>>,
 }
+
+/// How a host starts activations of its registered grain.
+struct Registered<I: GrainInterface, S: Silo> {
+    activate: Activate<I, S>,
+    mode: Mode,
+    allows: Allows<I, S>,
+}
+
+impl<I: GrainInterface, S: Silo> Clone for Registered<I, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Copy for Registered<I, S> {}
 
 /// The grains of interface `I` hosted by silo `S`: which activations are
 /// running and how to start new ones.
@@ -131,7 +149,7 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
             table: Mutex::new(Table {
                 active: HashMap::new(),
                 any: None,
-                activate: None,
+                registered: None,
             }),
             idle: None,
         }
@@ -148,8 +166,12 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
         self.idle
     }
 
-    pub(crate) fn register(&self, activate: Activate<I, S>, mode: Mode) {
-        self.table.lock().activate = Some((activate, mode));
+    pub(crate) fn register(&self, activate: Activate<I, S>, mode: Mode, allows: Allows<I, S>) {
+        self.table.lock().registered = Some(Registered {
+            activate,
+            mode,
+            allows,
+        });
     }
 }
 
@@ -162,6 +184,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
             }
             None => table.any = Some(mailbox),
         }
+    }
+
+    /// Whether a pinned grain serves `key`.
+    pub(crate) fn pins(&self, key: &I::Key) -> bool {
+        let table = self.table.lock();
+        table.any.is_some() || table.active.contains_key(key)
     }
 
     /// Queue `value`, wrapped into an envelope, for the activation of `key`,
@@ -188,9 +216,17 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
                 }
                 Some((None, _)) | None => {
                     table.active.remove(&key);
-                    let Some((activate, mode)) = table.activate else {
+                    let Some(Registered {
+                        activate,
+                        mode,
+                        allows,
+                    }) = table.registered
+                    else {
                         return Err(value);
                     };
+                    if !allows(silo, &key) {
+                        return Err(value);
+                    }
                     let (mailbox, inbox) = ChannelsOf::<S>::channel();
                     let lost = ChannelsOf::<S>::try_send(&mailbox, wrap(key.clone(), value)).err();
                     if mode == Mode::PerKey {

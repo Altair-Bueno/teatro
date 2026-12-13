@@ -11,8 +11,8 @@ use core::time::Duration;
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use example_cloud_to_things::api::{DeviceApi, DeviceId, GetPower, HvacBusApi, Power, SetPower};
 use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER, VERIFY_AFTER};
-use teatro::system::{StoreApi, TimerApi};
-use teatro::{GrainId, NoReply};
+use teatro::system::{Load, StoreApi, TimerApi};
+use teatro::{GrainId, NoReply, Undelivered};
 use teatro_silo::{Client, Host, Route, Silo, local};
 use teatro_std::{Local, LocalPool, MemoryStore, Timers};
 
@@ -138,13 +138,20 @@ fn a_device_switches_its_unit_and_remembers_the_power() {
 }
 
 #[test]
-fn a_device_without_a_bus_on_this_silo_gets_no_reply() {
+fn a_device_without_a_bus_on_this_silo_is_never_activated() {
     let mut pool = LocalPool::new();
     let client = edge(&pool, &Registers::default());
-    let elsewhere = DeviceId(4);
-    pool.run_until(async {
-        assert_eq!(switch(client, elsewhere, Power::On).await, Err(NoReply));
+    let elsewhere = GrainId::<DeviceApi>::new(DeviceId(4));
+    let undelivered = client.post(&elsewhere, SetPower(Power::On));
+    assert_eq!(
+        undelivered.map_err(Undelivered::into_message),
+        Err(SetPower(Power::On))
+    );
+    let stored = pool.run_until(async {
+        let store = GrainId::<StoreApi<Device>>::new(elsewhere);
+        client.request(&store, Load::new()).unwrap().reply().await
     });
+    assert!(matches!(stored, Ok(None)), "nothing was stored");
 }
 
 #[test]

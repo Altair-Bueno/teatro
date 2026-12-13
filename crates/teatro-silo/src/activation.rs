@@ -26,6 +26,7 @@ macro_rules! flavor {
             use crate::binding::{Binding, Channels, Route, Silo, $spawn};
             use crate::context::{Awaiting, Cx, Responder};
             use crate::host::{ChannelsOf, Envelope, Inbox, Mode, Reply, Sink};
+            use crate::placement::Placed;
 
             type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;
             type Of<G> = <G as teatro::Grain>::Interface;
@@ -257,18 +258,36 @@ macro_rules! flavor {
                 silo.binding().$method(Box::pin(run_virtual::<G, S>(silo, key, inbox)));
             }
 
+            fn placed<G, S>(silo: &'static S, key: &Key<G>) -> bool
+            where
+                G: teatro::Grain,
+                S: Silo,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
+            {
+                <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::allows(silo, key)
+            }
+
             /// Host virtual grains of type `G` on `silo`, activated on
-            /// demand and persisted through the silo's `StoreApi<G>`.
+            /// demand where their placement allows and persisted through
+            /// the silo's `StoreApi<G>`. A grain placed
+            /// [`NextTo`](teatro::NextTo) a capability is only activated
+            /// for keys the silo pins that capability for; messages to
+            /// other keys are handed back undelivered.
             pub fn host_virtual<G, S>(silo: &'static S)
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder> + Send,
                 S: Route<Of<G>> + Route<StoreApi<G>>,
                 S::Binding: $spawn,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
                 $($extra)*
             {
-                Route::<Of<G>>::host(silo).register(activate_virtual::<G, S>, Mode::PerKey);
+                Route::<Of<G>>::host(silo).register(
+                    activate_virtual::<G, S>,
+                    Mode::PerKey,
+                    placed::<G, S>,
+                );
             }
 
             async fn run_stateless<G, S>(silo: &'static S, key: Key<G>, mut inbox: Inbox<Of<G>, S>)
@@ -307,7 +326,11 @@ macro_rules! flavor {
                 Key<G>: Hash,
                 $($extra)*
             {
-                Route::<Of<G>>::host(silo).register(activate_stateless::<G, S>, Mode::PerRequest);
+                Route::<Of<G>>::host(silo).register(
+                    activate_stateless::<G, S>,
+                    Mode::PerRequest,
+                    placed::<G, S>,
+                );
             }
 
             async fn run_pinned<G, S>(

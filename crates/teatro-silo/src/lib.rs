@@ -47,11 +47,15 @@ mod channel;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 mod context;
+mod driver;
 mod host;
+mod placement;
 
 pub use activation::{local, shared};
 pub use binding::{Binding, Channels, LocalTask, Route, SendTask, Silo, Spawn, SpawnLocal};
 pub use channel::{LockedChannels, LockedReceiver, LockedSender};
 pub use context::{Awaiting, Client, Cx, LocalPending, Responder, SendPending};
+pub use driver::LocalDriver;
 pub use host::{Envelope, Host, Inbox, Reply};
+pub use placement::Placed;
 pub use teatro::runtime::activated;

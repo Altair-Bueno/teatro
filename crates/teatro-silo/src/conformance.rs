@@ -814,17 +814,24 @@ pub async fn stateless_workers_only_read<B: Binding + SpawnLocal>(binding: B) {
     );
 }
 
-/// A grain placed next to a capability reaches the one sharing its key, and
-/// gets no reply where there is none.
+/// A grain placed next to a capability reaches the one sharing its key.
 pub async fn colocated_capabilities_share_the_key<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
     assert_eq!(
         ask::<B, MeterApi, _>(client, BUS, Measure).await,
         Ok(BUS * 10)
     );
+}
+
+/// A grain placed next to a capability the silo does not pin for its key is
+/// never activated here: its messages are handed back.
+#[expect(clippy::unused_async, reason = "every scenario has the same shape")]
+pub async fn grains_are_only_activated_where_placement_allows<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    let undelivered = client.post(&GrainId::<MeterApi>::new(BUS + 1), Measure);
     assert_eq!(
-        ask::<B, MeterApi, _>(client, BUS + 1, Measure).await,
-        Err(NoReply)
+        undelivered.map_err(teatro::Undelivered::into_message),
+        Err(Measure)
     );
 }
 
@@ -856,6 +863,7 @@ macro_rules! conformance_tests {
             outcomes_arrive_as_messages,
             stateless_workers_only_read,
             colocated_capabilities_share_the_key,
+            grains_are_only_activated_where_placement_allows,
             unhosted_interfaces_hand_messages_back,
         );
     };
