@@ -10,8 +10,8 @@ use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
 use teatro::system::{Spawn as Run, SpawnApi, Start, Stop, TimerApi, TimerRequest};
 use teatro::{Activation as _, Grain, GrainId, GrainInterface, Pinned};
 use teatro_silo::{
-    ActivatorApi, Binding, Client, Cx, Envelope, LocalTask, Mailbox, Route, SendChannels, SendTask,
-    Silo,
+    ActivatorApi, Binding, Client, Cx, Envelope, LocalTask, Mailbox, Resolution, Resolver, Route,
+    SendChannels, SendTask, Silo,
 };
 
 /// Timers delivering requests to grains of interface `I`, running as tasks
@@ -83,6 +83,8 @@ fire!(fire_shared, deliver, [
     Envelope<ActivatorApi<I, S>, S>: Send,
     Mailbox<I, S>: Send,
     Mailbox<ActivatorApi<I, S>, S>: Send,
+    Resolution<I, S>: Send,
+    Resolver<I, S>: Send,
 ]);
 
 impl<I: GrainInterface<Key: Hash>> Timers<I> {
@@ -182,6 +184,10 @@ where
     Envelope<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
     Mailbox<SpawnApi<SendTask>, S>: Send,
     Mailbox<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
+    Resolution<I, S>: Send,
+    Resolver<I, S>: Send,
+    Resolution<SpawnApi<SendTask>, S>: Send,
+    Resolver<SpawnApi<SendTask>, S>: Send,
 {
     fn access(_: &TimerRequest<I>) -> Access {
         Access::Write

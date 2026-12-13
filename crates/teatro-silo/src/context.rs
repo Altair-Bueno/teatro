@@ -7,6 +7,7 @@ use core::time::Duration;
 
 use futures_util::future::{Either, select};
 use teatro::runtime::Respond;
+use teatro::system::{Spawn as Run, SpawnApi};
 use teatro::{
     Accepts, Activation, CallInto, Caller, Capability, Clock, ForKey, GrainId, GrainInterface,
     LocalCallInto, LocalCaller, LocalForKey, LocalMessenger, LocalOnSilo, Message, Messenger,
@@ -14,11 +15,12 @@ use teatro::{
 };
 
 use crate::activator::ActivatorApi;
-use crate::binding::{Binding, Channels as _, Route, SendChannels, Silo};
+use crate::binding::{Binding, Channels as _, LocalTask, Route, SendChannels, SendTask, Silo};
 use crate::config::SiloSettings as _;
 use crate::delivery::{local, shared};
 use crate::host::{
-    ChannelsOf, Continue, Envelope, Mailbox, Reply, ReplyReceiver, ReplySender, Sink,
+    ChannelsOf, Continue, Envelope, Mailbox, Reply, ReplyReceiver, ReplySender, Resolution,
+    Resolver, Sink,
 };
 
 /// Collects the reply of a turn, holding it until the turn is saved.
@@ -133,27 +135,66 @@ pub(crate) fn deadline_of<S: Silo, M: Message>(
 }
 
 /// The continuation of a [`CallInto`]: the outcome of the call becomes a
-/// message `R` to `reply_to`, queued without waiting.
-fn reply_into<S, M, K, R>(reply_to: K::Key, context: R::Context) -> Continue<S>
+/// message `R` to `reply_to`, sent by a task that `task` builds and the
+/// silo's spawner grain runs, so that waiting for room in `reply_to`'s
+/// mailbox holds up neither the callee nor the caller.
+fn reply_into<S, M, K, R, F>(
+    reply_to: K::Key,
+    context: R::Context,
+    task: fn(&'static S, K::Key, R) -> F,
+) -> Continue<S>
 where
-    S: Route<K>,
+    S: Route<K> + Route<SpawnApi<F>>,
     K: Accepts<R> + GrainInterface<Key: Hash + Send>,
     M: Message,
     R: Outcome<M, Context: Send>,
+    F: Future<Output = ()> + 'static,
 {
     Box::new(move |silo: &'static S, outcome: Result<Reply, NoReply>| {
         let outcome = outcome.and_then(downcast::<M::Reply>);
-        let _undelivered = Route::<K>::host(silo).try_deliver(
-            silo,
-            reply_to,
-            R::from((context, outcome)),
-            |key, msg| Envelope {
+        let task = task(silo, reply_to, R::from((context, outcome)));
+        let _spawner_full =
+            Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| Envelope {
                 key,
-                request: msg.into(),
+                request: Run(task),
                 sink: Sink::ignore(),
                 deadline: None,
-            },
-        );
+            });
+    })
+}
+
+/// A task sending `msg` to `to`, on the current thread.
+fn send_local<S, K, R>(silo: &'static S, to: K::Key, msg: R) -> LocalTask
+where
+    S: Route<K>,
+    K: Accepts<R> + GrainInterface<Key: Hash>,
+    R: Message,
+{
+    let sent = local::sending::<S, K, R>(silo, None, to, msg);
+    Box::pin(async move {
+        let _undelivered = sent.await;
+    })
+}
+
+/// A task sending `msg` to `to`, on any thread.
+fn send_shared<S, K, R>(silo: &'static S, to: K::Key, msg: R) -> SendTask
+where
+    S: Route<K> + Sync,
+    K: Accepts<R> + GrainInterface<Key: Hash + Send>,
+    R: Message + Send,
+    ChannelsOf<S>: SendChannels,
+    Envelope<K, S>: Send,
+    Envelope<ActivatorApi<K, S>, S>: Send,
+    Mailbox<K, S>: Send,
+    Mailbox<ActivatorApi<K, S>, S>: Send,
+    Resolution<K, S>: Send,
+    Resolver<K, S>: Send,
+    <S::Binding as Binding>::Sleep: Send,
+    ReplySender<S>: Send,
+{
+    let sent = shared::sending::<S, K, R>(silo, None, to, msg);
+    Box::pin(async move {
+        let _undelivered = sent.await;
     })
 }
 
@@ -253,6 +294,8 @@ macro_rules! messaging {
             Envelope<ActivatorApi<J, S>, S>: Send,
             Mailbox<J, S>: Send,
             Mailbox<ActivatorApi<J, S>, S>: Send,
+        Resolution<J, S>: Send,
+        Resolver<J, S>: Send,
             <S::Binding as Binding>::Sleep: Send,
             ReplySender<S>: Send,
         {
@@ -301,6 +344,8 @@ macro_rules! messaging {
             Envelope<ActivatorApi<J, S>, S>: Send,
             Mailbox<J, S>: Send,
             Mailbox<ActivatorApi<J, S>, S>: Send,
+        Resolution<J, S>: Send,
+        Resolver<J, S>: Send,
             <S::Binding as Binding>::Sleep: Send,
             ReplySender<S>: Send,
         {
@@ -322,7 +367,7 @@ macro_rules! messaging {
 
         impl<S, $($param,)* J, M, K, R> LocalCallInto<J, M, K, R> for $ty<S, $($param),*>
         where
-            S: Route<J> + Route<K>,
+            S: Route<J> + Route<K> + Route<SpawnApi<LocalTask>>,
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote, Key: Hash>,
             K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
@@ -336,19 +381,29 @@ macro_rules! messaging {
                 reply_to: &GrainId<K>,
                 context: R::Context,
             ) -> impl Future<Output = Result<(), Undelivered<M>>> {
-                let then = reply_into::<S, M, K, R>(reply_to.key().clone(), context);
+                let then = reply_into::<S, M, K, R, LocalTask>(
+                    reply_to.key().clone(),
+                    context,
+                    send_local::<S, K, R>,
+                );
                 local::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
             }
         }
 
         impl<S, $($param,)* J, M, K, R> CallInto<J, M, K, R> for $ty<S, $($param),*>
         where
-            S: Route<K>,
+            S: Route<K> + Route<SpawnApi<SendTask>>,
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote, Key: Hash>,
             K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message + Send,
-            R: Outcome<M, Context: Send>,
+            R: Outcome<M, Context: Send> + Send,
+            Envelope<K, S>: Send,
+            Envelope<ActivatorApi<K, S>, S>: Send,
+            Mailbox<K, S>: Send,
+            Mailbox<ActivatorApi<K, S>, S>: Send,
+            Resolution<K, S>: Send,
+            Resolver<K, S>: Send,
             S: Route<J> + Sync,
             ChannelsOf<S>: SendChannels,
             J::Key: Send,
@@ -356,6 +411,8 @@ macro_rules! messaging {
             Envelope<ActivatorApi<J, S>, S>: Send,
             Mailbox<J, S>: Send,
             Mailbox<ActivatorApi<J, S>, S>: Send,
+        Resolution<J, S>: Send,
+        Resolver<J, S>: Send,
             <S::Binding as Binding>::Sleep: Send,
             ReplySender<S>: Send,
         {
@@ -366,7 +423,11 @@ macro_rules! messaging {
                 reply_to: &GrainId<K>,
                 context: R::Context,
             ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send {
-                let then = reply_into::<S, M, K, R>(reply_to.key().clone(), context);
+                let then = reply_into::<S, M, K, R, SendTask>(
+                    reply_to.key().clone(),
+                    context,
+                    send_shared::<S, K, R>,
+                );
                 shared::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
             }
         }
@@ -409,6 +470,8 @@ where
     Envelope<ActivatorApi<C, S>, S>: Send,
     Mailbox<C, S>: Send,
     Mailbox<ActivatorApi<C, S>, S>: Send,
+    Resolution<C, S>: Send,
+    Resolver<C, S>: Send,
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
     ReplyReceiver<S>: Send,
@@ -458,6 +521,8 @@ where
     Envelope<ActivatorApi<C, S>, S>: Send,
     Mailbox<C, S>: Send,
     Mailbox<ActivatorApi<C, S>, S>: Send,
+    Resolution<C, S>: Send,
+    Resolver<C, S>: Send,
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
     ReplyReceiver<S>: Send,
@@ -554,6 +619,8 @@ impl<S: Silo> Client<S> {
         Envelope<ActivatorApi<J, S>, S>: Send,
         Mailbox<J, S>: Send,
         Mailbox<ActivatorApi<J, S>, S>: Send,
+        Resolution<J, S>: Send,
+        Resolver<J, S>: Send,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,
     {
@@ -580,6 +647,8 @@ impl<S: Silo> Client<S> {
         Envelope<ActivatorApi<J, S>, S>: Send,
         Mailbox<J, S>: Send,
         Mailbox<ActivatorApi<J, S>, S>: Send,
+        Resolution<J, S>: Send,
+        Resolver<J, S>: Send,
         <S::Binding as Binding>::Sleep: Send,
     {
         shared::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
@@ -607,6 +676,8 @@ impl<S: Silo> Client<S> {
         Envelope<ActivatorApi<J, S>, S>: Send,
         Mailbox<J, S>: Send,
         Mailbox<ActivatorApi<J, S>, S>: Send,
+        Resolution<J, S>: Send,
+        Resolver<J, S>: Send,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,
     {

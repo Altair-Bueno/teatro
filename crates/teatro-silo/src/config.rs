@@ -18,18 +18,26 @@ pub type SiloConfig = SiloConfigWith;
 ///
 /// Every value has a builder default given by a const parameter, so a
 /// deployment can change the defaults at compile time, as in
-/// `SiloConfigWith::<5_000>::builder()`, and any value at run time
+/// `SiloConfigWith::<5_000, 2>::builder()`, and any value at run time
 /// through the builder. [`SiloConfig`] names it with the default defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
-pub struct SiloConfigWith<const RESPONSE_TIMEOUT_MS: u64 = 30_000> {
+pub struct SiloConfigWith<const RESPONSE_TIMEOUT_MS: u64 = 30_000, const RESOLVE_ATTEMPTS: u32 = 2>
+{
     /// How long an awaited reply may take before it resolves to
     /// [`NoReply`](teatro::NoReply), and how long a sender waits for room
     /// in a full mailbox before the message is handed back undelivered.
     #[builder(default = Duration::from_millis(RESPONSE_TIMEOUT_MS))]
     response_timeout: Duration,
+    /// How many activations of a virtual grain a request may be offered
+    /// to: the one its activator named, and more if each ended before the
+    /// request reached it, as an idle activation does. Activations ending
+    /// every time mean the grain cannot be activated now, and the request
+    /// is handed back undelivered.
+    #[builder(default = RESOLVE_ATTEMPTS)]
+    resolve_attempts: u32,
 }
 
-impl<const R: u64> Default for SiloConfigWith<R> {
+impl<const R: u64, const A: u32> Default for SiloConfigWith<R, A> {
     fn default() -> Self {
         Self::builder().build()
     }
@@ -40,11 +48,17 @@ impl<const R: u64> Default for SiloConfigWith<R> {
 pub trait SiloSettings {
     /// How long an awaited reply, or a sender waiting for room, may take.
     fn response_timeout(&self) -> Duration;
+    /// How many activations of a virtual grain a request may be offered to.
+    fn resolve_attempts(&self) -> u32;
 }
 
-impl<const R: u64> SiloSettings for SiloConfigWith<R> {
+impl<const R: u64, const A: u32> SiloSettings for SiloConfigWith<R, A> {
     fn response_timeout(&self) -> Duration {
         self.response_timeout
+    }
+
+    fn resolve_attempts(&self) -> u32 {
+        self.resolve_attempts
     }
 }
 
@@ -62,7 +76,6 @@ pub struct HostConfigWith<
     const IDLE_MS: u64 = 0,
     const MAILBOX: usize = 0,
     const ACTIVATOR: usize = 0,
-    const BACKLOG: usize = 0,
 > {
     /// How long a virtual activation may receive nothing before it retires;
     /// `None` keeps it until the silo stops.
@@ -71,19 +84,13 @@ pub struct HostConfigWith<
     /// Mailbox of each activation or pinned grain.
     #[builder(default = Capacity::from_const(MAILBOX))]
     mailbox: Capacity,
-    /// Mailbox of the interface's activator: how many requests may wait to
-    /// be routed before senders get their message handed back.
+    /// Mailbox of the interface's activator: how many senders may wait for
+    /// it to resolve the mailbox of an activation.
     #[builder(default = Capacity::from_const(ACTIVATOR))]
     activator: Capacity,
-    /// Requests the activator holds for an activation whose mailbox is
-    /// full; beyond it, requests are answered with no reply.
-    #[builder(default = Capacity::from_const(BACKLOG))]
-    backlog: Capacity,
 }
 
-impl<const I: u64, const M: usize, const A: usize, const B: usize> Default
-    for HostConfigWith<I, M, A, B>
-{
+impl<const I: u64, const M: usize, const A: usize> Default for HostConfigWith<I, M, A> {
     fn default() -> Self {
         Self::builder().build()
     }
@@ -98,13 +105,9 @@ pub trait HostSettings {
     fn mailbox(&self) -> Capacity;
     /// Mailbox of the interface's activator.
     fn activator(&self) -> Capacity;
-    /// Requests held for an activation whose mailbox is full.
-    fn backlog(&self) -> Capacity;
 }
 
-impl<const I: u64, const M: usize, const A: usize, const B: usize> HostSettings
-    for HostConfigWith<I, M, A, B>
-{
+impl<const I: u64, const M: usize, const A: usize> HostSettings for HostConfigWith<I, M, A> {
     fn idle(&self) -> Option<Duration> {
         self.idle
     }
@@ -115,9 +118,5 @@ impl<const I: u64, const M: usize, const A: usize, const B: usize> HostSettings
 
     fn activator(&self) -> Capacity {
         self.activator
-    }
-
-    fn backlog(&self) -> Capacity {
-        self.backlog
     }
 }

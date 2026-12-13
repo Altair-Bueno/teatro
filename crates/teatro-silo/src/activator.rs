@@ -1,26 +1,29 @@
-use alloc::collections::VecDeque;
 use core::convert::Infallible;
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::Future;
 use core::hash::Hash;
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
-use sync_wrapper::SyncWrapper;
 use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
+use teatro::system::{Spawn as Run, SpawnApi};
 use teatro::{Accepts, Grain, GrainInterface, InterfaceId, Message, Pinned, SiloOnly};
 
-use crate::binding::{Capacity, Channels as _, Silo};
+use crate::binding::{Capacity, Channels as _, LocalTask, Route, SendTask, Silo};
 use crate::context::{Cx, Responder};
-use crate::host::{Activate, ChannelsOf, Envelope, Mailbox};
+use crate::host::{
+    Activate, ChannelsOf, Done, Envelope, Finished, Lineage, Mailbox, Resolver, Sink,
+};
 
 /// The activator of interface `I` on silo `S`: the pinned grain that owns
-/// the silo's activations of `I`, starting them on demand and forwarding
-/// every request to them.
+/// the silo's activations of `I`, starting them on demand and telling
+/// senders which mailbox reaches each.
 ///
-/// Being the only writer to each activation's mailbox, it knows how many
-/// requests each activation was given, which is how an idle activation
-/// retires without losing a request or racing a fresh activation.
+/// Senders wait for room in that mailbox themselves, so a busy activation
+/// only slows the senders of its own grain. An idle activation closes its
+/// mailbox, handles what was already queued and ends; the next sender
+/// finds the mailbox closed and asks again, and the activation started
+/// then waits for its predecessor to end before loading its grain.
 pub struct ActivatorApi<I, S>(PhantomData<fn() -> (I, S)>);
 
 impl<I, S> fmt::Debug for ActivatorApi<I, S> {
@@ -40,102 +43,82 @@ impl<I: GrainInterface, S: Silo> GrainInterface for ActivatorApi<I, S> {
 
 /// Mailbox of [`ActivatorApi`].
 pub enum ActivatorRequest<I: GrainInterface, S: Silo> {
-    /// See [`Deliver`].
-    Deliver(Deliver<I, S>),
-    /// See [`Drained`].
-    Drained(Drained<I>),
-    /// See [`Retire`].
-    Retire(Retire<I>),
+    /// See [`Resolve`].
+    Resolve(Resolve<I, S>),
+    /// See [`Retired`].
+    Retired(Retired<I>),
 }
 
 impl<I: GrainInterface, S: Silo> fmt::Debug for ActivatorRequest<I, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Deliver(Deliver(envelope)) => f.debug_tuple("Deliver").field(envelope).finish(),
-            Self::Drained(drained) => f.debug_tuple("Drained").field(drained).finish(),
-            Self::Retire(retire) => f.debug_tuple("Retire").field(retire).finish(),
+            Self::Resolve(resolve) => f.debug_tuple("Resolve").field(resolve).finish(),
+            Self::Retired(retired) => f.debug_tuple("Retired").field(retired).finish(),
         }
     }
 }
 
-/// The activation of `key` took a request from its full mailbox: requests
-/// held for it may move in.
-pub struct Drained<I: GrainInterface> {
-    /// The grain of the activation.
+/// Send `reply` the mailbox of the activation of `key`, starting one if
+/// there is none or its mailbox closed. `reply` is dropped unanswered when
+/// no activation could be started.
+pub struct Resolve<I: GrainInterface, S: Silo> {
+    /// The grain to reach.
     pub key: I::Key,
+    /// Where the mailbox goes.
+    pub reply: Resolver<I, S>,
 }
 
-impl<I: GrainInterface> fmt::Debug for Drained<I> {
+impl<I: GrainInterface, S: Silo> fmt::Debug for Resolve<I, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Drained").field("key", &self.key).finish()
-    }
-}
-
-impl<I: GrainInterface> Message for Drained<I> {
-    const NAME: &'static str = "teatro.activator.drained";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Drained<I>> for ActivatorRequest<I, S> {
-    fn from(msg: Drained<I>) -> Self {
-        Self::Drained(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Drained<I>> for ActivatorApi<I, S> {}
-
-/// Hand a request to the activation of its grain, starting one if needed.
-pub struct Deliver<I: GrainInterface, S: Silo>(pub Envelope<I, S>);
-
-impl<I: GrainInterface, S: Silo> fmt::Debug for Deliver<I, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Deliver").field(&self.0).finish()
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Message for Deliver<I, S> {
-    const NAME: &'static str = "teatro.activator.deliver";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Deliver<I, S>> for ActivatorRequest<I, S> {
-    fn from(msg: Deliver<I, S>) -> Self {
-        Self::Deliver(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Deliver<I, S>> for ActivatorApi<I, S> {}
-
-/// An idle activation asks to end, having taken `handled` requests from its
-/// mailbox. The reply is whether it may: only when it was given no more.
-pub struct Retire<I: GrainInterface> {
-    /// The grain of the activation.
-    pub key: I::Key,
-    /// How many requests it took from its mailbox.
-    pub handled: u64,
-}
-
-impl<I: GrainInterface> fmt::Debug for Retire<I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Retire")
+        f.debug_struct("Resolve")
             .field("key", &self.key)
-            .field("handled", &self.handled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Message for Resolve<I, S> {
+    const NAME: &'static str = "teatro.activator.resolve";
+    type Reply = ();
+}
+
+impl<I: GrainInterface, S: Silo> From<Resolve<I, S>> for ActivatorRequest<I, S> {
+    fn from(msg: Resolve<I, S>) -> Self {
+        Self::Resolve(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Accepts<Resolve<I, S>> for ActivatorApi<I, S> {}
+
+/// The activation `generation` of `key` ended: the activator forgets it
+/// unless a newer one replaced it.
+pub struct Retired<I: GrainInterface> {
+    /// The grain of the activation.
+    pub key: I::Key,
+    /// Which of its activations ended.
+    pub generation: u64,
+}
+
+impl<I: GrainInterface> fmt::Debug for Retired<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Retired")
+            .field("key", &self.key)
+            .field("generation", &self.generation)
             .finish()
     }
 }
 
-impl<I: GrainInterface> Message for Retire<I> {
-    const NAME: &'static str = "teatro.activator.retire";
-    type Reply = bool;
+impl<I: GrainInterface> Message for Retired<I> {
+    const NAME: &'static str = "teatro.activator.retired";
+    type Reply = ();
 }
 
-impl<I: GrainInterface, S: Silo> From<Retire<I>> for ActivatorRequest<I, S> {
-    fn from(msg: Retire<I>) -> Self {
-        Self::Retire(msg)
+impl<I: GrainInterface, S: Silo> From<Retired<I>> for ActivatorRequest<I, S> {
+    fn from(msg: Retired<I>) -> Self {
+        Self::Retired(msg)
     }
 }
 
-impl<I: GrainInterface, S: Silo> Accepts<Retire<I>> for ActivatorApi<I, S> {}
+impl<I: GrainInterface, S: Silo> Accepts<Retired<I>> for ActivatorApi<I, S> {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -145,22 +128,33 @@ pub(crate) enum Mode {
     PerRequest,
 }
 
+/// The latest activation of a key: its mailbox, and the channel that ends
+/// when it does.
 struct Slot<I: GrainInterface, S: Silo> {
     mailbox: Mailbox<I, S>,
-    forwarded: u64,
-    backlog: SyncWrapper<VecDeque<Envelope<I, S>>>,
+    finished: Finished<S>,
+    generation: u64,
 }
 
-/// The grain behind [`ActivatorApi`].
-pub struct Activator<I: GrainInterface, S: Silo> {
+/// What an activation is started from, handed back when the spawner grain
+/// could not take it.
+struct Seed<I: GrainInterface, S: Silo> {
+    key: I::Key,
+    inbox: crate::host::Inbox<I, S>,
+    lineage: Lineage<S>,
+}
+
+/// The grain behind [`ActivatorApi`], starting activations as tasks of type
+/// `F` through the silo's spawner grain.
+pub struct Activator<I: GrainInterface, S: Silo, F> {
     slots: HashMap<I::Key, Slot<I, S>>,
-    activate: Activate<I, S>,
+    activate: Activate<I, S, F>,
     mode: Mode,
     mailbox: Capacity,
-    backlog: Capacity,
+    generations: u64,
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for Activator<I, S> {
+impl<I: GrainInterface, S: Silo, F> fmt::Debug for Activator<I, S, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Activator")
             .field("interface", &I::NAME)
@@ -169,186 +163,203 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Activator<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> Grain for Activator<I, S> {
+impl<I: GrainInterface, S: Silo, F: 'static> Grain for Activator<I, S, F> {
     type Interface = ActivatorApi<I, S>;
     type Error = Infallible;
 }
 
-impl<I: GrainInterface, S: Silo> Pinned for Activator<I, S> {}
+impl<I: GrainInterface, S: Silo, F: 'static> Pinned for Activator<I, S, F> {}
 
-impl<I: GrainInterface, S: Silo> Slot<I, S> {
-    /// Move held requests into the mailbox while it has room.
-    fn flush(&mut self) {
-        while ChannelsOf::<S>::room(&self.mailbox).is_some_and(|room| room > 0) {
-            let Some(envelope) = self.backlog.get_mut().pop_front() else {
-                return;
-            };
-            match ChannelsOf::<S>::try_send(&self.mailbox, envelope) {
-                Ok(()) => self.forwarded += 1,
-                Err(envelope) => return self.backlog.get_mut().push_front(envelope),
-            }
-        }
-    }
+/// What a resolve turn does once it knows whether to start an activation.
+enum Plan<I: GrainInterface, S: Silo> {
+    Done,
+    Start(Seed<I, S>, Mailbox<I, S>, Finished<S>, Resolver<I, S>),
 }
 
-impl<I: GrainInterface<Key: Hash>, S: Silo> Activator<I, S> {
-    pub(crate) fn new(
-        activate: Activate<I, S>,
-        mode: Mode,
-        mailbox: Capacity,
-        backlog: Capacity,
-    ) -> Self {
+impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
+    pub(crate) fn new(activate: Activate<I, S, F>, mode: Mode, mailbox: Capacity) -> Self {
         Self {
             slots: HashMap::new(),
             activate,
             mode,
             mailbox,
-            backlog,
+            generations: 0,
         }
     }
 
-    /// Start an activation for `envelope`'s grain; a request the silo
-    /// cannot start an activation for is dropped, answering no reply.
-    fn start(&mut self, silo: &'static S, envelope: Envelope<I, S>) {
-        let key = envelope.key.clone();
-        let (mailbox, inbox) = ChannelsOf::<S>::channel(self.mailbox);
-        if !(self.activate)(silo, key.clone(), inbox, mailbox.clone()) {
-            return;
+    /// Answer with a live mailbox, or prepare a fresh activation that
+    /// follows the latest one.
+    fn plan(&mut self, Resolve { key, reply }: Resolve<I, S>) -> Plan<I, S> {
+        if let Some(slot) = self.slots.get(&key)
+            && ChannelsOf::<S>::room(&slot.mailbox).is_some()
+        {
+            let _caller_gone = ChannelsOf::<S>::try_send(&reply, slot.mailbox.clone());
+            return Plan::Done;
         }
-        let Ok(()) = ChannelsOf::<S>::try_send(&mailbox, envelope) else {
-            return;
+        let after = self.slots.remove(&key).map(|slot| slot.finished);
+        let (mailbox, inbox) = ChannelsOf::<S>::channel(self.mailbox);
+        let (done, finished): (Done<S>, Finished<S>) = ChannelsOf::<S>::channel(Capacity::ONE);
+        self.generations += 1;
+        let lineage = Lineage {
+            after,
+            done,
+            generation: self.generations,
         };
+        let seed = Seed {
+            key,
+            inbox,
+            lineage,
+        };
+        Plan::Start(seed, mailbox, finished, reply)
+    }
+
+    /// Record the activation `seed` started, and answer its mailbox.
+    fn started(
+        &mut self,
+        key: I::Key,
+        mailbox: Mailbox<I, S>,
+        finished: Finished<S>,
+        reply: &Resolver<I, S>,
+    ) {
+        let _caller_gone = ChannelsOf::<S>::try_send(reply, mailbox.clone());
         if self.mode == Mode::PerKey {
             self.slots.insert(
                 key,
                 Slot {
                     mailbox,
-                    forwarded: 1,
-                    backlog: SyncWrapper::new(VecDeque::new()),
+                    finished,
+                    generation: self.generations,
                 },
             );
         }
     }
 
-    fn deliver(&mut self, silo: &'static S, envelope: Envelope<I, S>) {
-        let Some(slot) = self.slots.get_mut(&envelope.key) else {
-            return self.start(silo, envelope);
-        };
-        if ChannelsOf::<S>::room(&slot.mailbox).is_none() {
-            let held = core::mem::take(slot.backlog.get_mut());
-            self.slots.remove(&envelope.key);
-            self.start(silo, envelope);
-            for envelope in held {
-                self.deliver(silo, envelope);
-            }
-            return;
-        }
-        let room = match self.backlog {
-            Capacity::Unbounded => true,
-            Capacity::Bounded(limit) => slot.backlog.get_mut().len() < limit.get(),
-        };
-        if room {
-            slot.backlog.get_mut().push_back(envelope);
-            slot.flush();
+    /// The activation in `seed` was never started: keep waiting on the one
+    /// it would have followed.
+    fn unstarted(&mut self, seed: Seed<I, S>) {
+        let Seed { key, lineage, .. } = seed;
+        if let Some(after) = lineage.after {
+            let (mailbox, _closed) = ChannelsOf::<S>::channel(Capacity::ONE);
+            self.slots.insert(
+                key,
+                Slot {
+                    mailbox,
+                    finished: after,
+                    generation: lineage.generation,
+                },
+            );
         }
     }
 
-    fn drained(&mut self, Drained { key }: Drained<I>) {
-        if let Some(slot) = self.slots.get_mut(&key) {
-            slot.flush();
-        }
-    }
-
-    fn retire(&mut self, Retire { key, handled }: Retire<I>) -> bool {
-        let idle = self
+    fn retired(&mut self, Retired { key, generation }: Retired<I>) {
+        if self
             .slots
-            .get_mut(&key)
-            .is_none_or(|slot| slot.backlog.get_mut().is_empty() && slot.forwarded == handled);
-        if idle {
+            .get(&key)
+            .is_some_and(|slot| slot.generation == generation)
+        {
             self.slots.remove(&key);
         }
-        idle
     }
+}
 
-    fn turn(
-        &mut self,
-        silo: &'static S,
-        request: ActivatorRequest<I, S>,
-        responder: &mut Responder,
-    ) {
-        match request {
-            ActivatorRequest::Deliver(Deliver(envelope)) => {
-                self.deliver(silo, envelope);
-                Respond::<Deliver<I, S>>::respond(responder, ());
+macro_rules! dispatch {
+    ($dispatch:ident, $task:ty, $delivery:ident, [$($send:tt)*], [$($bounds:tt)*]) => {
+        impl<I, S> $dispatch<Cx<S, ActivatorApi<I, S>>, Responder> for Activator<I, S, $task>
+        where
+            I: GrainInterface<Key: Hash>,
+            S: Route<SpawnApi<$task>>,
+            $($bounds)*
+        {
+            fn access(_: &ActivatorRequest<I, S>) -> Access {
+                Access::Write
             }
-            ActivatorRequest::Drained(drained) => {
-                self.drained(drained);
-                Respond::<Drained<I>>::respond(responder, ());
+
+            fn dispatch(
+                &mut self,
+                request: ActivatorRequest<I, S>,
+                cx: &mut Cx<S, ActivatorApi<I, S>>,
+                responder: &mut Responder,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                let silo = cx.silo();
+                let plan = match request {
+                    ActivatorRequest::Resolve(resolve) => {
+                        Respond::<Resolve<I, S>>::respond(responder, ());
+                        self.plan(resolve)
+                    }
+                    ActivatorRequest::Retired(retired) => {
+                        Respond::<Retired<I>>::respond(responder, ());
+                        self.retired(retired);
+                        Plan::Done
+                    }
+                };
+                let activate = self.activate;
+                let start = match plan {
+                    Plan::Done => None,
+                    Plan::Start(seed, mailbox, finished, reply) => {
+                        let key = seed.key.clone();
+                        let spawning = crate::delivery::$delivery::forward::<SpawnApi<$task>, S, _>(
+                            silo,
+                            (),
+                            seed,
+                            None,
+                            move |key, seed: Seed<I, S>| Envelope {
+                                key,
+                                request: Run(activate(silo, seed.key, seed.inbox, seed.lineage)),
+                                sink: Sink::ignore(),
+                                deadline: None,
+                            },
+                        );
+                        Some((spawning, key, mailbox, finished, reply))
+                    }
+                };
+                async move {
+                    if let Some((spawning, key, mailbox, finished, reply)) = start {
+                        match spawning.await {
+                            Ok(()) => self.started(key, mailbox, finished, &reply),
+                            Err(seed) => self.unstarted(seed),
+                        }
+                    }
+                    Ok(())
+                }
             }
-            ActivatorRequest::Retire(retire) => {
-                let retired = self.retire(retire);
-                Respond::<Retire<I>>::respond(responder, retired);
+
+            fn query(
+                &self,
+                request: ActivatorRequest<I, S>,
+                _: &mut Cx<S, ActivatorApi<I, S>>,
+                _: &mut Responder,
+            ) -> impl Future<Output = Result<Result<(), Infallible>, ActivatorRequest<I, S>>> $($send)* {
+                core::future::ready(Err(request))
             }
         }
-    }
+    };
 }
 
-impl<I, S> LocalDispatch<Cx<S, ActivatorApi<I, S>>, Responder> for Activator<I, S>
-where
-    I: GrainInterface<Key: Hash>,
-    S: Silo,
-{
-    fn access(_: &ActivatorRequest<I, S>) -> Access {
-        Access::Write
-    }
+dispatch!(LocalDispatch, LocalTask, local, [], []);
 
-    fn dispatch(
-        &mut self,
-        request: ActivatorRequest<I, S>,
-        cx: &mut Cx<S, ActivatorApi<I, S>>,
-        responder: &mut Responder,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        self.turn(cx.silo(), request, responder);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: ActivatorRequest<I, S>,
-        _: &mut Cx<S, ActivatorApi<I, S>>,
-        _: &mut Responder,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, ActivatorRequest<I, S>>> {
-        ready(Err(request))
-    }
-}
-
-impl<I, S> Dispatch<Cx<S, ActivatorApi<I, S>>, Responder> for Activator<I, S>
-where
-    I: GrainInterface<Key: Hash>,
-    S: Silo,
-    Self: Send + Sync,
-    ActivatorRequest<I, S>: Send,
-{
-    fn access(_: &ActivatorRequest<I, S>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        request: ActivatorRequest<I, S>,
-        cx: &mut Cx<S, ActivatorApi<I, S>>,
-        responder: &mut Responder,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.turn(cx.silo(), request, responder);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: ActivatorRequest<I, S>,
-        _: &mut Cx<S, ActivatorApi<I, S>>,
-        _: &mut Responder,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, ActivatorRequest<I, S>>> + Send {
-        ready(Err(request))
-    }
-}
+dispatch!(
+    Dispatch,
+    SendTask,
+    shared,
+    [+ Send],
+    [
+        S: Sync,
+        Self: Send + Sync,
+        ActivatorRequest<I, S>: Send,
+        I::Key: Send,
+        crate::host::Inbox<I, S>: Send,
+        Done<S>: Send,
+        Mailbox<I, S>: Send,
+        Finished<S>: Send,
+        Resolver<I, S>: Send,
+        ChannelsOf<S>: crate::binding::SendChannels,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        Envelope<SpawnApi<SendTask>, S>: Send,
+        Envelope<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
+        Mailbox<SpawnApi<SendTask>, S>: Send,
+        Mailbox<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
+        crate::host::Resolution<SpawnApi<SendTask>, S>: Send,
+        Resolver<SpawnApi<SendTask>, S>: Send,
+        crate::host::ReplySender<S>: Send,
+    ]
+);

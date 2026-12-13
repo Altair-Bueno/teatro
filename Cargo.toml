@@ -19,7 +19,6 @@ xxhash-rust = { version = "0.8.21", default-features = false }
 postcard = { version = "1.2.0", default-features = false }
 teatro-silo = { path = "crates/teatro-silo", default-features = false }
 bon = { version = "3.10.3", default-features = false }
-sync_wrapper = { version = "1.0.3", default-features = false }
 hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher"] }
 futures-util = { version = "0.3.34", default-features = false }
 futures-executor = { version = "0.3.34", default-features = false }

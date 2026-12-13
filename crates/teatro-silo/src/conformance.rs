@@ -56,7 +56,7 @@ pub const RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Key of the counter whose stored value cannot be read.
 pub const UNREADABLE: u32 = 13;
 
-/// Key of the counter whose first save conflicts.
+/// Key of the counter whose first write after `Activated` conflicts.
 pub const CONFLICTING: u32 = 14;
 
 /// Key of the only bus the suite pins.
@@ -296,11 +296,12 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
 }
 
 /// Stores grains of type `G` in memory; loads of [`UNREADABLE`] fail and
-/// the first save of [`CONFLICTING`] conflicts.
+/// the second save of [`CONFLICTING`] conflicts: the first write turn after
+/// the `Activated` turn of its first activation.
 pub struct KitStore<G> {
     grains: BTreeMap<u32, (G, ETag)>,
     issued: u64,
-    conflicted: bool,
+    conflicting_saves: u32,
 }
 
 impl<G> fmt::Debug for KitStore<G> {
@@ -314,7 +315,7 @@ impl<G> Default for KitStore<G> {
         Self {
             grains: BTreeMap::new(),
             issued: 0,
-            conflicted: false,
+            conflicting_saves: 0,
         }
     }
 }
@@ -352,8 +353,10 @@ where
                 Ok(())
             }
             StoreRequest::Save(Save { grain, expected }) => {
-                let conflict = key == CONFLICTING && !self.conflicted;
-                self.conflicted |= conflict;
+                if key == CONFLICTING {
+                    self.conflicting_saves += 1;
+                }
+                let conflict = key == CONFLICTING && self.conflicting_saves == 2;
                 let outcome = if !conflict && current == expected {
                     self.issued += 1;
                     let tag = ETag(self.issued);
@@ -913,11 +916,9 @@ pub async fn retiring_activations_lose_no_requests<B: Binding + SpawnLocal>(bind
     );
 }
 
-/// Requests beyond a full activation mailbox wait for it in the activator
-/// and are all handled, in order.
-pub async fn full_mailboxes_hold_requests_for_their_activation<B: Binding + SpawnLocal>(
-    binding: B,
-) {
+/// Senders wait for room in a full activation mailbox, and every request is
+/// handled.
+pub async fn full_mailboxes_make_senders_wait<B: Binding + SpawnLocal>(binding: B) {
     const BURST: u32 = 20;
     let tight = Tight {
         mailbox: Capacity::from_const(2),
@@ -952,6 +953,37 @@ pub async fn full_activators_make_senders_wait<B: Binding + SpawnLocal>(binding:
     assert_eq!(count(client, 1).await, Ok(POSTS));
 }
 
+/// A sender whose target's mailbox stays full until the response timeout
+/// gets its message back, while the message already queued is kept.
+pub async fn mailboxes_that_stay_full_hand_messages_back<B: Binding + SpawnLocal>(binding: B) {
+    let tight = Tight {
+        mailbox: Capacity::from_const(1),
+        ..Tight::LOOSE
+    };
+    let silo = Kit::build(binding, None, tight);
+    let client = Client::new(silo);
+    let counter = GrainId::<CounterApi>::new(1);
+    assert_eq!(count(client, 1).await, Ok(0));
+    let busy = client
+        .post_local(&counter, Busy(RESPONSE_TIMEOUT * 3))
+        .await;
+    assert!(busy.is_ok(), "the idle activation took the busy request");
+    silo.binding().sleep(Duration::from_millis(20)).await;
+    let queued = client.post_local(&counter, Add(1)).await;
+    assert!(queued.is_ok(), "the empty mailbox took a request");
+    let started = silo.binding().now();
+    let refused = client.post_local(&counter, Add(2)).await;
+    let waited = silo.binding().now().saturating_sub(started);
+    assert_eq!(
+        refused.map_err(teatro::Undelivered::into_message),
+        Err(Add(2))
+    );
+    assert!(
+        waited >= RESPONSE_TIMEOUT / 2,
+        "the sender waited {waited:?}"
+    );
+}
+
 /// Many activations starting at once wait for a store whose mailbox is
 /// full instead of failing.
 pub async fn many_activations_start_at_once<B: Binding + SpawnLocal>(binding: B) {
@@ -966,8 +998,9 @@ pub async fn many_activations_start_at_once<B: Binding + SpawnLocal>(binding: B)
     }
 }
 
-/// An activation that cannot load ends even while its activator's mailbox
-/// is full, answering everything given to it.
+/// Activations that cannot load end while their activator's mailbox is
+/// full, every request to their grain is answered, and other grains of the
+/// interface are still activated.
 pub async fn abandoned_activations_end_under_load<B: Binding + SpawnLocal>(binding: B) {
     let tight = Tight {
         activator: Capacity::from_const(2),
@@ -1001,7 +1034,8 @@ macro_rules! conformance_tests {
             grains_are_only_activated_where_placement_allows,
             unhosted_interfaces_hand_messages_back,
             retiring_activations_lose_no_requests,
-            full_mailboxes_hold_requests_for_their_activation,
+            full_mailboxes_make_senders_wait,
+            mailboxes_that_stay_full_hand_messages_back,
             full_activators_make_senders_wait,
             many_activations_start_at_once,
             abandoned_activations_end_under_load,

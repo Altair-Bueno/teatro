@@ -8,7 +8,7 @@ use core::time::Duration;
 use hashbrown::HashMap;
 use teatro::{GrainInterface, NoReply};
 
-use crate::activator::{ActivatorApi, Deliver};
+use crate::activator::ActivatorApi;
 use crate::binding::{Binding, Channels, Silo};
 use crate::spawner::Refused;
 
@@ -121,69 +121,34 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
     }
 }
 
-/// A mailbox being read, counting the requests taken from it and noticing
-/// when taking one freed a full mailbox.
-pub(crate) struct Mail<I: GrainInterface, S: Silo> {
-    inbox: Inbox<I, S>,
-    own: Option<Mailbox<I, S>>,
-    pub(crate) taken: u64,
-    drained: bool,
-}
+/// Sending end of the channel on which the activator answers a sender
+/// with the mailbox of an activation.
+pub type Resolver<I, S> = <ChannelsOf<S> as Channels>::Sender<Mailbox<I, S>>;
 
-impl<I: GrainInterface, S: Silo> Mail<I, S> {
-    /// Read `inbox`, watching how full it is through `own`, a sender of the
-    /// same mailbox, when its writer keeps a backlog.
-    pub(crate) const fn new(inbox: Inbox<I, S>, own: Option<Mailbox<I, S>>) -> Self {
-        Self {
-            inbox,
-            own,
-            taken: 0,
-            drained: false,
-        }
-    }
+/// Receiving end of the channel on which a sender awaits the mailbox of an
+/// activation.
+pub type Resolution<I, S> = <ChannelsOf<S> as Channels>::Receiver<Mailbox<I, S>>;
 
-    fn took(&mut self) {
-        self.taken += 1;
-        if let Some(own) = &self.own
-            && ChannelsOf::<S>::room(own) == Some(1)
-        {
-            self.drained = true;
-        }
-    }
+/// Held by an activation until it ends.
+pub type Done<S> = <ChannelsOf<S> as Channels>::Sender<()>;
 
-    /// Whether a request taken since the last call freed a full mailbox.
-    pub(crate) const fn drained(&mut self) -> bool {
-        core::mem::replace(&mut self.drained, false)
-    }
+/// Ends once the activation holding its [`Done`] ended.
+pub type Finished<S> = <ChannelsOf<S> as Channels>::Receiver<()>;
 
-    pub(crate) fn poll_recv(
-        &mut self,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Option<Envelope<I, S>>> {
-        let polled = ChannelsOf::<S>::poll_recv(&mut self.inbox, cx);
-        if let core::task::Poll::Ready(Some(_)) = &polled {
-            self.took();
-        }
-        polled
-    }
-
-    pub(crate) fn try_recv(&mut self) -> Option<Envelope<I, S>> {
-        let next = ChannelsOf::<S>::try_recv(&mut self.inbox);
-        if next.is_some() {
-            self.took();
-        }
-        next
-    }
+/// Where an activation stands among the activations of its grain: the one
+/// it must wait for, the signal it gives when it ends, and its number.
+pub(crate) struct Lineage<S: Silo> {
+    pub(crate) after: Option<Finished<S>>,
+    pub(crate) done: Done<S>,
+    pub(crate) generation: u64,
 }
 
 /// Whether the silo may host the grain `key`, as its placement decides.
 pub(crate) type Allows<I, S> = fn(&'static S, &<I as GrainInterface>::Key) -> bool;
 
-/// Starts an activation of the grain `key` reading `inbox`, given a sender
-/// of the same mailbox to watch its fill level. Returns whether the
-/// activation was started.
-pub(crate) type Activate<I, S> =
-    fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>, Mailbox<I, S>) -> bool;
+/// Builds the task of an activation of the grain `key` reading `inbox`.
+pub(crate) type Activate<I, S, F> =
+    fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>, Lineage<S>) -> F;
 
 /// Work deferred until the silo is shared: starting the loops of its pinned
 /// grains, activators included.
@@ -353,10 +318,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
         }
     }
 
-    /// Queue `value`, wrapped into an envelope, for the grain `key` without
-    /// waiting. Hands `value` back when the silo cannot take it now: no
-    /// grain serves the key, its placement forbids it here, or the mailbox
-    /// is full or closed.
+    /// Queue `value`, wrapped into an envelope, for the pinned grain `key`
+    /// without waiting. Hands `value` back when the silo cannot take it now:
+    /// no pinned grain serves the key, or its mailbox is full or closed.
     pub(crate) fn try_deliver<T>(
         &self,
         silo: &'static S,
@@ -365,25 +329,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
         wrap: impl FnOnce(I::Key, T) -> Envelope<I, S>,
     ) -> Result<(), T> {
         match self.target(silo, &key) {
-            Target::Refused => Err(value),
+            Target::Refused | Target::Activator(_) => Err(value),
             Target::Grain(mailbox) => {
                 if matches!(ChannelsOf::<S>::room(mailbox), None | Some(0)) {
                     return Err(value);
                 }
                 let _answered_on_drop = ChannelsOf::<S>::try_send(mailbox, wrap(key, value));
-                Ok(())
-            }
-            Target::Activator(activator) => {
-                if matches!(ChannelsOf::<S>::room(activator), None | Some(0)) {
-                    return Err(value);
-                }
-                let envelope = Envelope {
-                    key: (),
-                    request: Deliver(wrap(key, value)).into(),
-                    sink: Sink::ignore(),
-                    deadline: None,
-                };
-                let _answered_on_drop = ChannelsOf::<S>::try_send(activator, envelope);
                 Ok(())
             }
         }

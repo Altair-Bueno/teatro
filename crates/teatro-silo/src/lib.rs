@@ -2,7 +2,7 @@
 //!
 //! A silo hosts grains: it starts their activations, runs their turns and
 //! routes the messages they send. This crate implements the rules every
-//! runtime follows, as laid down in [`teatro::runtime`], and leaves locks,
+//! runtime follows, as laid down in [`teatro::runtime`], and leaves
 //! channels, timers and task spawning to a [`Binding`] for each executor.
 //!
 //! # Declaring a silo
@@ -31,6 +31,21 @@
 //!   without running, and awaited replies resolve to it after the silo's
 //!   response timeout.
 //!
+//! # Delivery
+//!
+//! Every send, call and engine message waits while the target's mailbox is
+//! full, until the silo's response timeout or the message's time to live.
+//! A message is handed back [`Undelivered`](teatro::Undelivered) only when
+//! no grain serves it here, its placement forbids it, no activation could
+//! be started for it, or its mailbox stayed full.
+//!
+//! Messages to a virtual grain first ask the [`ActivatorApi`] of its
+//! interface for the mailbox of its activation, then wait for room in that
+//! mailbox, so a busy activation only slows its own senders. An idle
+//! activation closes its mailbox, handles what was already queued and
+//! ends; a sender finding the mailbox closed asks again, and the new
+//! activation waits for the old one to end before loading its grain.
+//!
 //! Messages, replies and virtual grains must be `Send`, so that the same
 //! queues serve both kinds of executor.
 #![no_std]
@@ -55,7 +70,7 @@ mod placement;
 mod spawner;
 
 pub use activation::{local, shared};
-pub use activator::{Activator, ActivatorApi, ActivatorRequest, Deliver, Drained, Retire};
+pub use activator::{Activator, ActivatorApi, ActivatorRequest, Resolve, Retired};
 pub use binding::{
     Binding, Capacity, Channels, LocalTask, Route, SendChannels, SendTask, Silo, Spawn, SpawnLocal,
 };
@@ -64,7 +79,10 @@ pub use config::{
 };
 pub use context::{Awaiting, Client, Cx, LocalPending, Responder, SendPending};
 pub use driver::{LocalDriver, LocalTasks};
-pub use host::{Boot, Envelope, Host, Inbox, Mailbox, Reply, ReplyReceiver, ReplySender};
+pub use host::{
+    Boot, Done, Envelope, Finished, Host, Inbox, Mailbox, Reply, ReplyReceiver, ReplySender,
+    Resolution, Resolver,
+};
 pub use placement::Placed;
 pub use spawner::{Refused, Spawner};
 pub use teatro::runtime::activated;
