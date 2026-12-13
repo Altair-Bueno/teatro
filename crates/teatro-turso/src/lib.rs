@@ -13,8 +13,10 @@
 //! version of `G` is the codec's job.
 //!
 //! Saves and clears are single conditional statements, so the compare and
-//! set on the [`ETag`] is atomic even when many grains share the
-//! connection. A cleared grain leaves a tombstone row whose tag keeps
+//! set on the [`ETag`] is atomic. A turso connection refuses concurrent
+//! statements, so every grain of a store takes turns on its connection
+//! through an executor-agnostic async lock, whether turns interleave on one
+//! thread or run in parallel on many. A cleared grain leaves a tombstone row whose tag keeps
 //! counting, so a tag handed out before a clear never matches a grain saved
 //! after it.
 //!
@@ -31,12 +33,13 @@ use core::fmt;
 use core::future::{Future, ready};
 use core::marker::PhantomData;
 
+use async_lock::{Mutex, MutexGuard};
 use teatro_core::runtime::{
     Access, Codec, Decode, Dispatch, Encode, Fingerprint, LocalDispatch, Respond,
 };
 use teatro_core::{Activation, Grain, GrainInterface, Pinned, Virtual};
 use teatro_system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
-use turso::{Builder, Connection, Row, Rows, Value};
+use turso::{Builder, Connection, IntoParams, Row, Value};
 
 /// Largest encoded grain or key a store accepts unless configured otherwise
 /// with [`TursoStore::with_max_encoded_len`]: 1 MiB.
@@ -112,7 +115,7 @@ impl<E> From<turso::Error> for StoreError<E> {
 }
 
 struct Shared<D> {
-    connection: Connection,
+    connection: Mutex<Connection>,
     codec: D,
 }
 
@@ -135,7 +138,6 @@ impl<D> Clone for TursoStore<D> {
 impl<D> fmt::Debug for TursoStore<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TursoStore")
-            .field("connection", &self.shared.connection)
             .field("max_encoded_len", &self.max_encoded_len)
             .finish_non_exhaustive()
     }
@@ -170,7 +172,10 @@ impl<D> TursoStore<D> {
     pub async fn new(connection: Connection, codec: D) -> Result<Self, turso::Error> {
         connection.execute(SCHEMA, ()).await?;
         Ok(Self {
-            shared: Arc::new(Shared { connection, codec }),
+            shared: Arc::new(Shared {
+                connection: Mutex::new(connection),
+                codec,
+            }),
             max_encoded_len: DEFAULT_MAX_ENCODED_LEN,
         })
     }
@@ -186,10 +191,24 @@ impl<D> TursoStore<D> {
         self
     }
 
-    /// The connection grains are stored through.
-    #[must_use]
-    pub fn connection(&self) -> &Connection {
-        &self.shared.connection
+    /// Wait for the connection grains are stored through. Store turns wait
+    /// while the guard is held.
+    pub async fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.shared.connection.lock().await
+    }
+
+    async fn query_one(
+        &self,
+        sql: &str,
+        params: impl IntoParams,
+    ) -> Result<Option<Row>, turso::Error> {
+        let connection = self.connection().await;
+        let mut rows = connection.query(sql, params).await?;
+        let first = rows.next().await?;
+        if first.is_some() {
+            while rows.next().await?.is_some() {}
+        }
+        Ok(first)
     }
 
     /// The store grain for virtual grains of type `G`.
@@ -254,14 +273,6 @@ const fn interface_of<G: Virtual>() -> i64 {
     Fingerprint::interface::<G::Interface>().get().cast_signed()
 }
 
-async fn first_row(mut rows: Rows) -> Result<Option<Row>, turso::Error> {
-    let first = rows.next().await?;
-    if first.is_some() {
-        while rows.next().await?.is_some() {}
-    }
-    Ok(first)
-}
-
 fn etag_of<E>(value: &Value) -> Result<ETag, StoreError<E>> {
     match value {
         Value::Integer(tag) => u64::try_from(*tag)
@@ -286,12 +297,11 @@ where
     }
 
     async fn load(&self, key: Vec<u8>) -> Result<Option<(G, ETag)>, StoreError<D::Error>> {
-        let rows = self
+        let row = self
             .store
-            .connection()
-            .query(LOAD, (interface_of::<G>(), key))
+            .query_one(LOAD, (interface_of::<G>(), key))
             .await?;
-        let Some(row) = first_row(rows).await? else {
+        let Some(row) = row else {
             return Ok(None);
         };
         let value = match row.get_value(0)? {
@@ -314,11 +324,10 @@ where
     async fn save(&self, key: Vec<u8>, save: Save<G>) -> Result<Saved<G>, StoreError<D::Error>> {
         let Save { grain, expected } = save;
         let value = self.store.encode(&grain)?;
-        let connection = self.store.connection();
-        let rows = match expected {
+        let row = match expected {
             None => {
-                connection
-                    .query(INSERT, (interface_of::<G>(), key, value))
+                self.store
+                    .query_one(INSERT, (interface_of::<G>(), key, value))
                     .await?
             }
             Some(ETag(tag)) => {
@@ -328,12 +337,12 @@ where
                         outcome: Err(Conflict),
                     });
                 };
-                connection
-                    .query(UPDATE, (interface_of::<G>(), key, value, tag))
+                self.store
+                    .query_one(UPDATE, (interface_of::<G>(), key, value, tag))
                     .await?
             }
         };
-        let outcome = match first_row(rows).await? {
+        let outcome = match row {
             Some(row) => Ok(etag_of(&row.get_value(0)?)?),
             None => Err(Conflict),
         };
@@ -348,12 +357,11 @@ where
         let Ok(tag) = i64::try_from(expected.0) else {
             return Ok(Err(Conflict));
         };
-        let rows = self
+        let row = self
             .store
-            .connection()
-            .query(CLEAR, (interface_of::<G>(), key, tag))
+            .query_one(CLEAR, (interface_of::<G>(), key, tag))
             .await?;
-        Ok(first_row(rows).await?.map(|_| ()).ok_or(Conflict))
+        Ok(row.map(|_| ()).ok_or(Conflict))
     }
 
     async fn run<R>(

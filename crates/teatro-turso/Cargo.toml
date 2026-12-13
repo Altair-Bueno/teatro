@@ -9,6 +9,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+async-lock = { workspace = true, features = ["std"] }
 teatro-core = { workspace = true }
 teatro-system = { workspace = true }
 turso = { workspace = true }

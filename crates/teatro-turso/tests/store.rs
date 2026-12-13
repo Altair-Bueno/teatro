@@ -319,11 +319,13 @@ fn an_unreadable_stored_value_fails_the_turn() {
     save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
-    pollster::block_on(
+    pollster::block_on(async {
         handle
             .connection()
-            .execute("UPDATE teatro_grains SET value = x''", ()),
-    )
+            .await
+            .execute("UPDATE teatro_grains SET value = x''", ())
+            .await
+    })
     .expect("corrupted");
 
     let (outcome, replies) = turn(&mut store, 7, Load::new());
@@ -420,6 +422,13 @@ fn a_file_backed_store_survives_reopening() {
             .expect("saved")
     };
 
+    let written: u64 = ["", "-wal"]
+        .iter()
+        .filter_map(|suffix| std::fs::metadata(format!("{path}{suffix}")).ok())
+        .map(|file| file.len())
+        .sum();
+    assert!(written > 0, "the grain reached the file");
+
     let handle = pollster::block_on(TursoStore::open(path, Postcard)).expect("reopened");
     let mut store = handle.grain::<Counter>();
     assert_eq!(load(&mut store, 9), Some((Counter(99), tag)));
@@ -428,5 +437,111 @@ fn a_file_backed_store_survives_reopening() {
 
     for suffix in ["", "-wal", "-shm"] {
         drop(std::fs::remove_file(format!("{path}{suffix}")));
+    }
+}
+
+fn send_turn<G>(
+    store: &mut StoreGrain<G, Postcard>,
+    key: <G::Interface as GrainInterface>::Key,
+    request: StoreRequest<G>,
+) -> (Result<(), Failure>, Replies)
+where
+    G: Virtual + Serialize + DeserializeOwned + Send,
+    <G::Interface as GrainInterface>::Key: Serialize,
+{
+    let mut replies = Replies::default();
+    let mut cx = Cx::<G>::of(key);
+    let outcome = pollster::block_on(assert_send(Dispatch::dispatch(
+        store,
+        request,
+        &mut cx,
+        &mut replies,
+    )));
+    (outcome, replies)
+}
+
+#[test]
+fn grains_sharing_the_connection_save_in_parallel() {
+    const ROUNDS: u64 = 300;
+    let handle = memory();
+    let mut counters = handle.grain::<Counter>();
+    let mut thermostats = handle.grain::<Thermostat>();
+
+    let (counted, set) = std::thread::scope(|scope| {
+        let counting = scope.spawn(|| {
+            let mut tag = None;
+            for n in 0..ROUNDS {
+                let request = StoreRequest::Save(Save {
+                    grain: Counter(n),
+                    expected: tag,
+                });
+                let (outcome, mut replies) = send_turn(&mut counters, 1, request);
+                outcome.expect("the turn succeeds");
+                let saved: Saved<Counter> = replies.take();
+                tag = Some(saved.outcome.expect("no other writer"));
+            }
+            tag
+        });
+        let setting = scope.spawn(|| {
+            let mut tag = None;
+            for n in 0..ROUNDS {
+                let request = StoreRequest::Save(Save {
+                    grain: Thermostat {
+                        target: n.to_string(),
+                    },
+                    expected: tag,
+                });
+                let (outcome, mut replies) = send_turn(&mut thermostats, 1, request);
+                outcome.expect("the turn succeeds");
+                let saved: Saved<Thermostat> = replies.take();
+                tag = Some(saved.outcome.expect("no other writer"));
+            }
+            tag
+        });
+        (
+            counting.join().expect("counter thread"),
+            setting.join().expect("thermostat thread"),
+        )
+    });
+
+    assert_eq!(
+        load(&mut counters, 1),
+        Some((Counter(ROUNDS - 1), counted.expect("saved")))
+    );
+    assert_eq!(
+        load(&mut thermostats, 1),
+        Some((
+            Thermostat {
+                target: (ROUNDS - 1).to_string()
+            },
+            set.expect("saved")
+        ))
+    );
+}
+
+#[test]
+fn racing_saves_of_one_new_grain_admit_exactly_one() {
+    for key in 0..100 {
+        let handle = memory();
+        let mut left = handle.grain::<Counter>();
+        let mut right = handle.grain::<Counter>();
+        let race = |store: &mut StoreGrain<Counter, Postcard>, n| {
+            let request = StoreRequest::Save(Save {
+                grain: Counter(n),
+                expected: None,
+            });
+            let (outcome, mut replies) = send_turn(store, key, request);
+            outcome.expect("the turn succeeds");
+            replies.take::<Saved<Counter>>().outcome
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| race(&mut left, 1));
+            let b = scope.spawn(|| race(&mut right, 2));
+            (a.join().expect("left"), b.join().expect("right"))
+        });
+        assert!(
+            matches!((a, b), (Ok(_), Err(Conflict)) | (Err(Conflict), Ok(_))),
+            "{a:?} {b:?}"
+        );
     }
 }
