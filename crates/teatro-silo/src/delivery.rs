@@ -29,7 +29,7 @@ macro_rules! delivery {
             use crate::activator::{Evict, Resolve};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
-                BufferOf, CallsApi, Decoder, Expect, Forget, PeerOf, Reach, Wire, calls, links,
+                Awaits, BufferOf, CallsApi, Decoder, Expect, Forget, PeerOf, Reach, Sends, calls, links,
                 routed,
             };
             use crate::config::SiloSettings as _;
@@ -309,7 +309,7 @@ macro_rules! delivery {
             ) -> Offered<M, S>
             where
                 S: Silo,
-                J: Accepts<M> + GrainInterface<Placement: Wire<S, J, M>>,
+                J: Accepts<M> + GrainInterface<Placement: Sends<S, J, M>>,
                 M: Message,
                 $($remote)*
             {
@@ -317,7 +317,7 @@ macro_rules! delivery {
                     return Offered::Failed(msg, sink);
                 }
                 let encoded = silo.network().and_then(|network| {
-                    let encoded = <J::Placement as Wire<S, J, M>>::request(
+                    let encoded = <J::Placement as Sends<S, J, M>>::request(
                         &network.codec,
                         &key,
                         &msg,
@@ -412,24 +412,6 @@ macro_rules! delivery {
                 deliver(silo, key, value, deadline, wrap)
             }
 
-            /// [`send`], as a future whose `Send`-ness is declared rather
-            /// than inferred.
-            pub(crate) fn sending<S, J, M>(
-                silo: &'static S,
-                deadline: Option<Duration>,
-                key: J::Key,
-                msg: M,
-            ) -> impl Future<Output = Result<(), Undelivered<M>>> $($send)*
-            where
-                S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
-                M: Message $($send)*,
-                $($deliver)*
-                $($forward)*
-                $($remote)*
-            {
-                send::<S, J, M>(silo, deadline, key, msg)
-            }
 
             async fn post<S, J, M>(
                 silo: &'static S,
@@ -441,7 +423,7 @@ macro_rules! delivery {
             ) -> Result<(), (M, Sink<S>)>
             where
                 S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
+                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
                 M: Message,
                 $($deliver)*
                 $($remote)*
@@ -491,7 +473,7 @@ macro_rules! delivery {
             ) -> Result<(), Undelivered<M>>
             where
                 S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
+                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
                 M: Message,
                 $($deliver)*
                 $($remote)*
@@ -510,7 +492,7 @@ macro_rules! delivery {
             ) -> Result<Awaiting<S, M::Reply>, Undelivered<M>>
             where
                 S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
+                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
                 M: Message<Reply: Send>,
                 $($deliver)*
                 $($remote)*
@@ -534,7 +516,7 @@ macro_rules! delivery {
             ) -> Result<(), Undelivered<M>>
             where
                 S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
+                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
                 M: Message,
                 $($deliver)*
                 $($remote)*

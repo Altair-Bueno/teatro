@@ -96,9 +96,9 @@ pub use binding::{
     Binding, Capacity, Channels, LocalTask, Route, SendChannels, SendTask, Silo, Spawn, SpawnLocal,
 };
 pub use cluster::{
-    Answer, BufferOf, Calls, CallsApi, CallsRequest, Cluster, CodecOf, Decoder, Directory, Expect,
-    Exposed, Forget, Ingress, Ingresses, Joining, Links, Network, PeerOf, Standalone, Unencodable,
-    Wire,
+    Answer, Awaits, BufferOf, Calls, CallsApi, CallsRequest, Cluster, CodecOf, Decoder, Directory,
+    Expect, Exposed, Forget, Ingress, Ingresses, Joining, Links, Network, PeerOf, Replies, Sends,
+    Standalone, Unencodable,
 };
 pub use config::{
     ClusterConfig, ClusterConfigWith, ClusterSettings, HostConfig, HostConfigWith, HostSettings,

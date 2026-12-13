@@ -17,7 +17,7 @@ use teatro::{
 
 use crate::activator::ActivatorApi;
 use crate::binding::{Binding, Channels as _, LocalTask, Route, SendChannels, SendTask, Silo};
-use crate::cluster::{BufferOf, CallsApi, Encoded, PeerOf, Wire};
+use crate::cluster::{Awaits, BufferOf, CallsApi, Encoded, PeerOf, Replies, Sends};
 use crate::config::SiloSettings as _;
 use crate::delivery::{local, shared};
 use crate::host::{
@@ -28,7 +28,7 @@ use crate::host::{
 /// Collects the reply of a turn of a grain of interface `I` on silo `S`,
 /// holding it until the turn is saved, or until it ends when it skips or
 /// defers its save. A reply bound for another silo is encoded as the turn
-/// gives it, by the [`Wire`] of the interface's placement.
+/// gives it, by the [`Replies`] of the interface's placement.
 pub struct Responder<S: Silo, I: GrainInterface> {
     reply: Option<Reply>,
     wire: Option<&'static S>,
@@ -62,17 +62,19 @@ impl<S: Silo, I: GrainInterface> Responder<S, I> {
 impl<S, I, M> Respond<M> for Responder<S, I>
 where
     S: Silo,
-    I: GrainInterface<Placement: Wire<S, I, M>>,
+    I: GrainInterface<Placement: Replies<S, I, M>>,
     M: Message<Reply: Send>,
 {
     fn respond(&mut self, reply: M::Reply) {
         self.reply = match self.wire.map(Silo::network) {
             None => Some(Reply(Box::new(reply))),
             Some(None) => None,
-            Some(Some(network)) => {
-                <I::Placement as Wire<S, I, M>>::reply(&network.codec, &reply, network.frame_limit)
-                    .map(|encoded| Reply(Box::new(Encoded(encoded))))
-            }
+            Some(Some(network)) => <I::Placement as Replies<S, I, M>>::reply(
+                &network.codec,
+                &reply,
+                network.frame_limit,
+            )
+            .map(|encoded| Reply(Box::new(Encoded(encoded)))),
         };
     }
 }
@@ -212,24 +214,36 @@ where
     })
 }
 
-/// A task sending `msg` to `to`, on the current thread.
+/// A task delivering the outcome `msg` to `to` on this silo, on the current
+/// thread. Outcomes for grains on other silos cross as continuation frames,
+/// never as messages, so `msg` needs no encoding.
 fn send_local<S, K, R>(silo: &'static S, to: K::Key, msg: R) -> LocalTask
 where
     S: Route<K>,
-    K: Accepts<R> + GrainInterface<Key: Hash, Placement: Wire<S, K, R>>,
+    K: Accepts<R> + GrainInterface<Key: Hash>,
     R: Message,
 {
-    let sent = local::sending::<S, K, R>(silo, None, to, msg);
+    let sent = local::forward::<K, S, R>(silo, to, msg, None, outcome::<K, S, R>);
     Box::pin(async move {
         let _undelivered = sent.await;
     })
 }
 
-/// A task sending `msg` to `to`, on any thread.
+/// The envelope carrying outcome `msg` to grain `key`.
+fn outcome<K: Accepts<R>, S: Silo, R: Message>(key: K::Key, msg: R) -> Envelope<K, S> {
+    Envelope {
+        key,
+        request: msg.into(),
+        sink: Sink::ignore(),
+        deadline: None,
+    }
+}
+
+/// [`send_local`], on any thread.
 fn send_shared<S, K, R>(silo: &'static S, to: K::Key, msg: R) -> SendTask
 where
     S: Route<K> + Sync,
-    K: Accepts<R> + GrainInterface<Key: Hash + Send, Placement: Wire<S, K, R>>,
+    K: Accepts<R> + GrainInterface<Key: Hash + Send>,
     R: Message + Send,
     ChannelsOf<S>: SendChannels,
     Envelope<K, S>: Send,
@@ -240,13 +254,8 @@ where
     Resolver<K, S>: Send,
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
-    ReplyReceiver<S>: Send,
-    Mailbox<CallsApi<S>, S>: Send,
-    Envelope<CallsApi<S>, S>: Send,
-    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
-    let sent = shared::sending::<S, K, R>(silo, None, to, msg);
+    let sent = shared::forward::<K, S, R>(silo, to, msg, None, outcome::<K, S, R>);
     Box::pin(async move {
         let _undelivered = sent.await;
     })
@@ -324,7 +333,7 @@ macro_rules! messaging {
         where
             S: Route<J>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M>, Key: Hash>,
             M: Message,
         {
             fn send(
@@ -339,7 +348,7 @@ macro_rules! messaging {
         impl<S, $($param,)* J, M> Messenger<J, M> for $ty<S, $($param),*>
         where
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M>, Key: Hash>,
             M: Message + Send,
             S: Route<J> + Sync,
             ChannelsOf<S>: SendChannels,
@@ -371,7 +380,7 @@ macro_rules! messaging {
         where
             S: Route<J>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>, Key: Hash>,
             M: Message<Reply: Send>,
         {
             type Pending = LocalPending<M::Reply>;
@@ -393,7 +402,7 @@ macro_rules! messaging {
         impl<S, $($param,)* J, M> Caller<J, M> for $ty<S, $($param),*>
         where
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>, Key: Hash>,
             M: Message<Reply: Send> + Send,
             ReplyReceiver<S>: Send,
             S: Route<J> + Sync,
@@ -433,8 +442,8 @@ macro_rules! messaging {
         where
             S: Route<J> + Route<K> + Route<SpawnApi<LocalTask>>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
-            K: Accepts<R> + GrainInterface<Placement: Remote + Wire<S, K, R>, Key: Hash + Send>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M>, Key: Hash>,
+            K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message,
             R: Outcome<M, Context: Send>,
         {
@@ -458,8 +467,8 @@ macro_rules! messaging {
         where
             S: Route<K> + Route<SpawnApi<SendTask>>,
             $($param: GrainInterface,)*
-            J: Accepts<M> + GrainInterface<Placement: Remote + Wire<S, J, M>, Key: Hash>,
-            K: Accepts<R> + GrainInterface<Placement: Remote + Wire<S, K, R>, Key: Hash + Send>,
+            J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M>, Key: Hash>,
+            K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message + Send,
             R: Outcome<M, Context: Send> + Send,
             Envelope<K, S>: Send,
@@ -630,7 +639,7 @@ impl<S: Silo> Client<S> {
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + use<S, J, M>
     where
         S: Route<J>,
-        J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
+        J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
         M: Message,
     {
         local::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
@@ -669,7 +678,7 @@ impl<S: Silo> Client<S> {
     ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + use<S, J, M>
     where
         S: Route<J>,
-        J: Accepts<M> + GrainInterface<Key: Hash, Placement: Wire<S, J, M>>,
+        J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
         M: Message<Reply: Send>,
     {
         local::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
@@ -690,7 +699,7 @@ impl<S: Silo> Client<S> {
         J: Accepts<M>,
         M: Message + Send,
         S: Route<J> + Sync,
-        J: GrainInterface<Key: Hash + Send, Placement: Wire<S, J, M>>,
+        J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M>>,
         ChannelsOf<S>: SendChannels,
         Envelope<J, S>: Send,
         Envelope<ActivatorApi<J, S>, S>: Send,
@@ -752,7 +761,7 @@ impl<S: Silo> Client<S> {
         M: Message<Reply: Send> + Send,
         ReplyReceiver<S>: Send,
         S: Route<J> + Sync,
-        J: GrainInterface<Key: Hash + Send, Placement: Wire<S, J, M>>,
+        J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
         ChannelsOf<S>: SendChannels,
         Envelope<J, S>: Send,
         Envelope<ActivatorApi<J, S>, S>: Send,

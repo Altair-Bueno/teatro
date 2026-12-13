@@ -230,7 +230,10 @@ async fn ask<I, M>(client: Client<Cloud>, key: I::Key, msg: M) -> Result<M::Repl
 where
     Cloud: Route<I>,
     I: Accepts<M>
-        + GrainInterface<Key: core::hash::Hash, Placement: teatro_silo::Wire<Cloud, I, M>>,
+        + GrainInterface<
+            Key: core::hash::Hash,
+            Placement: teatro_silo::Sends<Cloud, I, M> + teatro_silo::Awaits<Cloud, I, M>,
+        >,
     M: Message<Reply: Send>,
 {
     let awaiting = client

@@ -154,7 +154,8 @@ pub type HostConfig = HostConfigWith;
 /// Capacities given as const parameters use `0` for
 /// [`Capacity::Unbounded`]; `IDLE_MS` uses `0` for activations that never
 /// retire; `DEFER_TURNS` and `DEFER_MS` use `0` for no such bound;
-/// `LOCATION_TTL_MS` uses `0` for locations trusted until they fail.
+/// `LOCATION_TTL_MS` uses `0` for locations trusted until a link refuses
+/// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct HostConfigWith<
     const IDLE_MS: u64 = 0,
@@ -163,7 +164,7 @@ pub struct HostConfigWith<
     const DEFER_TURNS: u32 = 0,
     const DEFER_MS: u64 = 0,
     const LOCATIONS: usize = 0,
-    const LOCATION_TTL_MS: u64 = 0,
+    const LOCATION_TTL_MS: u64 = 30_000,
     const PREFER_LOCAL: bool = true,
 > {
     /// How long a virtual activation may receive nothing before it retires;

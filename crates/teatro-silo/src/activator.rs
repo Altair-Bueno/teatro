@@ -299,6 +299,9 @@ pub struct Activator<I: GrainInterface, S: Silo, F> {
     remembered: usize,
     generations: u64,
     draining: bool,
+    /// Held while draining, until every activation ended and its claim's
+    /// release reached the directory.
+    drained: Option<Done<S>>,
 }
 
 impl<I: GrainInterface, S: Silo, F> fmt::Debug for Activator<I, S, F> {
@@ -352,6 +355,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
             remembered: 0,
             generations: 0,
             draining: false,
+            drained: None,
         }
     }
 
@@ -592,6 +596,18 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
             if let Slot::Active(active) = slot {
                 let _ended = ChannelsOf::<S>::try_send(&active.stopper, done.clone());
             }
+        }
+        self.drained = Some(done);
+    }
+
+    /// Let a drain finish once no activation runs here any more.
+    fn settle_drain(&mut self) {
+        let running = self
+            .slots
+            .values()
+            .any(|slot| matches!(slot, Slot::Active(_)));
+        if !running {
+            self.drained = None;
         }
     }
 
@@ -879,6 +895,7 @@ macro_rules! dispatch {
                             }
                         }
                     }
+                    self.settle_drain();
                     Ok(())
                 }
             }

@@ -97,27 +97,39 @@ pub type Directory<S> = Host<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>;
 /// The host of a silo's ingress grain.
 pub type Ingresses<S> = Host<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 
-/// Encode `value` with `codec` into a buffer of at most `limit` bytes.
+/// The first buffer [`encode`] tries, doubled until the value fits.
+const FIRST_GUESS: usize = 64;
+
+/// Encode `value` with `codec` into a buffer of at most `limit` bytes,
+/// trying small buffers first so small values stay cheap.
 pub(crate) fn encode<B, D, T>(codec: &D, value: &T, limit: usize) -> Option<B>
 where
     B: From<Vec<u8>>,
     D: Encode<T>,
     T: ?Sized,
 {
-    let mut bytes = vec![0; limit];
-    let written = codec.encode(value, &mut bytes).ok()?;
-    bytes.truncate(written);
-    Some(B::from(bytes))
+    let mut size = FIRST_GUESS.min(limit);
+    loop {
+        let mut bytes = vec![0; size];
+        if let Ok(written) = codec.encode(value, &mut bytes) {
+            bytes.truncate(written);
+            return Some(B::from(bytes));
+        }
+        if size >= limit {
+            return None;
+        }
+        size = size.saturating_mul(2).min(limit);
+    }
 }
 
-/// How message `M` to grains of interface `I` crosses a link from silo `S`,
-/// decided by the interface's placement.
+/// How a caller on silo `S` sends message `M` to grains of interface `I`
+/// on another silo, decided by the interface's placement.
 ///
 /// Placements whose grains other silos reach require the codec of `S` to
-/// encode the key, the message and its reply; [`SiloOnly`] capabilities
-/// never leave their silo and require nothing. A standalone silo's codec
-/// satisfies every requirement.
-pub trait Wire<S: Silo, I: GrainInterface, M: Message> {
+/// encode the key and the message; [`SiloOnly`] capabilities never leave
+/// their silo and require nothing. A standalone silo's codec satisfies
+/// every requirement.
+pub trait Sends<S: Silo, I: GrainInterface, M: Message> {
     /// The encoded key and message, or `None` when they cannot cross a
     /// link.
     fn request(
@@ -126,36 +138,48 @@ pub trait Wire<S: Silo, I: GrainInterface, M: Message> {
         msg: &M,
         limit: usize,
     ) -> Option<(BufferOf<S>, BufferOf<S>)>;
+}
 
-    /// The encoded reply, or `None` when it cannot cross a link.
-    fn reply(codec: &CodecOf<S>, reply: &M::Reply, limit: usize) -> Option<BufferOf<S>>;
-
-    /// The reply read back from `bytes`.
+/// How a caller on silo `S` reads the reply to message `M` from grains of
+/// interface `I` on another silo.
+pub trait Awaits<S: Silo, I: GrainInterface, M: Message> {
+    /// The reply read back from `bytes`, or `None` when it cannot be read.
     fn decode_reply(codec: &CodecOf<S>, bytes: &[u8]) -> Option<M::Reply>;
 }
 
-impl<S: Silo, I: GrainInterface, M: Message> Wire<S, I, M> for SiloOnly {
+/// How a grain of interface `I` on silo `S` answers message `M` from a
+/// caller on another silo.
+pub trait Replies<S: Silo, I: GrainInterface, M: Message> {
+    /// The encoded reply, or `None` when it cannot cross a link.
+    fn reply(codec: &CodecOf<S>, reply: &M::Reply, limit: usize) -> Option<BufferOf<S>>;
+}
+
+impl<S: Silo, I: GrainInterface, M: Message> Sends<S, I, M> for SiloOnly {
     fn request(_: &CodecOf<S>, _: &I::Key, _: &M, _: usize) -> Option<(BufferOf<S>, BufferOf<S>)> {
         None
     }
+}
 
-    fn reply(_: &CodecOf<S>, _: &M::Reply, _: usize) -> Option<BufferOf<S>> {
+impl<S: Silo, I: GrainInterface, M: Message> Awaits<S, I, M> for SiloOnly {
+    fn decode_reply(_: &CodecOf<S>, _: &[u8]) -> Option<M::Reply> {
         None
     }
+}
 
-    fn decode_reply(_: &CodecOf<S>, _: &[u8]) -> Option<M::Reply> {
+impl<S: Silo, I: GrainInterface, M: Message> Replies<S, I, M> for SiloOnly {
+    fn reply(_: &CodecOf<S>, _: &M::Reply, _: usize) -> Option<BufferOf<S>> {
         None
     }
 }
 
 macro_rules! remote_wire {
     ($placement:ty $(, $param:ident)?) => {
-        impl<S, I, M $(, $param)?> Wire<S, I, M> for $placement
+        impl<S, I, M $(, $param)?> Sends<S, I, M> for $placement
         where
             S: Silo,
             I: GrainInterface,
             M: Message,
-            CodecOf<S>: Encode<I::Key> + Encode<M> + Encode<M::Reply> + Decode<M::Reply>,
+            CodecOf<S>: Encode<I::Key> + Encode<M>,
         {
             fn request(
                 codec: &CodecOf<S>,
@@ -165,13 +189,29 @@ macro_rules! remote_wire {
             ) -> Option<(BufferOf<S>, BufferOf<S>)> {
                 Some((encode(codec, key, limit)?, encode(codec, msg, limit)?))
             }
+        }
 
-            fn reply(codec: &CodecOf<S>, reply: &M::Reply, limit: usize) -> Option<BufferOf<S>> {
-                encode(codec, reply, limit)
-            }
-
+        impl<S, I, M $(, $param)?> Awaits<S, I, M> for $placement
+        where
+            S: Silo,
+            I: GrainInterface,
+            M: Message,
+            CodecOf<S>: Decode<M::Reply>,
+        {
             fn decode_reply(codec: &CodecOf<S>, bytes: &[u8]) -> Option<M::Reply> {
                 codec.decode(bytes).ok()
+            }
+        }
+
+        impl<S, I, M $(, $param)?> Replies<S, I, M> for $placement
+        where
+            S: Silo,
+            I: GrainInterface,
+            M: Message,
+            CodecOf<S>: Encode<M::Reply>,
+        {
+            fn reply(codec: &CodecOf<S>, reply: &M::Reply, limit: usize) -> Option<BufferOf<S>> {
+                encode(codec, reply, limit)
             }
         }
     };
@@ -192,11 +232,11 @@ pub type Decoder<S> = fn(&CodecOf<S>, &[u8]) -> Option<Reply>;
 pub(crate) fn decoder<S, I, M>() -> Decoder<S>
 where
     S: Silo,
-    I: GrainInterface<Placement: Wire<S, I, M>>,
+    I: GrainInterface<Placement: Awaits<S, I, M>>,
     M: Message<Reply: Send>,
 {
     |codec, bytes| {
-        <I::Placement as Wire<S, I, M>>::decode_reply(codec, bytes)
+        <I::Placement as Awaits<S, I, M>>::decode_reply(codec, bytes)
             .map(|reply| Reply(Box::new(reply)))
     }
 }
