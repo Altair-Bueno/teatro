@@ -413,6 +413,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             retry_every: self.retry_every,
             stream: None,
             pending: VecDeque::new(),
+            compacted: false,
             peer: PhantomData,
         }
     }
@@ -830,6 +831,13 @@ impl LeaseWatch {
 /// registered. An event is published twice only when its publisher died
 /// between publishing it and recording it; both copies carry the same
 /// [`Presence::revision`], so subscribers drop the second.
+///
+/// When etcd compacted its history past the last published event, the
+/// events in between are gone: the publishing silo announces every silo
+/// registered now again and resumes after that. A silo that joined in the
+/// compacted range is announced then; one that left in it is never
+/// announced as gone. Silos announced before carry the same revision as
+/// the first time, so subscribers drop them as repeats.
 pub struct Publisher<P, C> {
     lease: Lease,
     keys: Keys,
@@ -837,6 +845,7 @@ pub struct Publisher<P, C> {
     retry_every: Duration,
     stream: Option<WatchStream>,
     pending: VecDeque<(Presence<P>, i64)>,
+    compacted: bool,
     peer: PhantomData<fn() -> P>,
 }
 
@@ -880,7 +889,8 @@ impl<P, C: Decode<P>> Publisher<P, C> {
 
     /// Take the leader key if nobody holds it, and tell where to resume
     /// from: right after the last published event, or, when nobody
-    /// published yet, after announcing every silo registered now.
+    /// published yet or etcd compacted past it, after announcing every
+    /// silo registered now.
     async fn bid(&self, client: &mut Client) -> Result<Bid<P>, Error> {
         let leader = self.keys.leader();
         let put = PutOptions::new().with_lease(self.lease.id);
@@ -905,7 +915,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             .first()
             .and_then(|kv| kv.value().first_chunk::<8>())
             .map(|revision| i64::from_be_bytes(*revision));
-        if let Some(published) = published {
+        if let Some(published) = published.filter(|_| !self.compacted) {
             return Ok(Bid::Leading {
                 from: published + 1,
                 registered: Vec::new(),
@@ -1013,6 +1023,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                     Ok(Bid::Leading { from, registered }) => {
                         self.lead(client, from).await;
                         if self.stream.is_some() {
+                            self.compacted = false;
                             self.pending.extend(registered);
                         }
                     }
@@ -1029,6 +1040,10 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                             self.pending.push_back((presence, revision));
                         }
                     }
+                }
+                Ok(Some(response)) if response.compact_revision() > 0 => {
+                    self.compacted = true;
+                    self.step_down();
                 }
                 _ => {
                     self.step_down();

@@ -1465,6 +1465,59 @@ async fn presence_published_again_keeps_its_revision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presence_resumes_after_etcd_compacts_its_history() {
+    let setup = Setup {
+        publishing: [true, true],
+        ..Setup::new(false, false, ClusterConfig::default())
+    };
+    let Some((mut pair, _)) = pair_with(setup).await else {
+        return;
+    };
+    let leader = presence_leader(&pair.endpoint, &pair.cluster).await;
+    heard(&mut pair, Change::Joined(LEFT)).await;
+    heard_once(&mut pair, Change::Joined(RIGHT)).await;
+    let config = ClusterConfig::default();
+    let third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
+    let joined = heard_once(&mut pair, Change::Joined(THIRD)).await;
+    let published = i64::try_from(joined.revision()).unwrap();
+    let mut etcd = etcd_client::Client::connect([&pair.endpoint], None)
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        if cursor(&mut etcd, &pair.cluster).await == Some(published) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    etcd.put(
+        format!("/teatro/{}/presence/cursor", pair.cluster),
+        1_i64.to_be_bytes().to_vec(),
+        None,
+    )
+    .await
+    .unwrap();
+    let now = etcd
+        .get(format!("/teatro/{}/presence/cursor", pair.cluster), None)
+        .await
+        .unwrap()
+        .header()
+        .unwrap()
+        .revision();
+    etcd.compact(now, None).await.unwrap();
+    let (revoker, follower) = if leader == LEFT {
+        (pair.left.revoker.clone(), RIGHT)
+    } else {
+        (pair.right.revoker.clone(), LEFT)
+    };
+    revoker.revoke().await.unwrap();
+    heard(&mut pair, Change::Joined(follower)).await;
+    let again = heard_once(&mut pair, Change::Joined(THIRD)).await;
+    assert_eq!(again, joined);
+    third.revoke().await.unwrap();
+    heard_once(&mut pair, Change::Left(THIRD)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_fence_as_soon_as_etcd_drops_their_lease() {
     let config = ClusterConfig::builder()
         .lease(Duration::from_secs(30))
