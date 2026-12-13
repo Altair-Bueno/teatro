@@ -29,11 +29,9 @@
 //! Because every statement of a silo runs in a turn of its one database
 //! grain, store grains of different types never contend for SQLite's single
 //! write lock: their requests queue in the database grain's mailbox instead
-//! of failing as busy or spinning on a busy timeout. A store grain has at
-//! most one request in flight, so a database grain whose mailbox holds one
-//! request per store grain of its silo never turns one away; a smaller
-//! mailbox may refuse a request, which fails the store turn. A statement
-//! that still finds the database locked, by a connection other than the
+//! of failing as busy or spinning on a busy timeout. A store grain finding
+//! that mailbox full waits for room, like any sender. A statement that
+//! still finds the database locked, by a connection other than the
 //! database grain's, fails its turn at once.
 //!
 //! Every grain type shares one table, `teatro_grains` unless configured

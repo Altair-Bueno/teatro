@@ -413,7 +413,7 @@ where
     Orchard: Route<TallyApi<F>>,
 {
     let sent = client.request(&GrainId::<TallyApi<F>>::new(key), Add(n));
-    sent.map_err(|_| NoReply).expect("delivered")
+    block_on(sent).map_err(|_| NoReply).expect("delivered")
 }
 
 #[test]
