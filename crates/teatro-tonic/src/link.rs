@@ -187,7 +187,9 @@ impl TonicLink {
 }
 
 /// Deliver `frame` to `to`, report how it fared, and tell this silo what
-/// the failure means for the frame's call and grain.
+/// the failure means for the frame's call and grain: a call learns it has
+/// no reply, and a one-way message comes back to this silo, to be delivered
+/// wherever its grain lives now.
 async fn deliver<S>(
     silo: &'static S,
     mut client: LinkClient<Channel>,
@@ -204,6 +206,8 @@ async fn deliver<S>(
 {
     let header = frame.header;
     let key = frame.key.clone();
+    let started = silo.binding().now();
+    let resend = matches!(header.kind, Kind::Send).then(|| frame.clone());
     let mut request = Request::new(Delivery {
         frame: Some(wire::frame(frame)),
         from: Some(me.clone().into()),
@@ -229,11 +233,22 @@ async fn deliver<S>(
     let here = Client::new(silo);
     if code == Code::FailedPrecondition {
         let _ingress_full = here
-            .receive(to.clone(), wire::forget(header, key, me))
+            .receive(to.clone(), wire::forget(header, key, me.clone()))
             .await;
     }
     if let Kind::Call(id) = header.kind {
         let _ingress_full = here.receive(to, wire::no_reply(header, id)).await;
+        return;
+    }
+    let undelivered = matches!(
+        code,
+        Code::Unavailable | Code::FailedPrecondition | Code::ResourceExhausted
+    );
+    let elapsed = silo.binding().now().saturating_sub(started);
+    if let Some(frame) = resend.filter(|_| undelivered)
+        && let Some(frame) = wire::resend(frame, elapsed)
+    {
+        let _ingress_full = here.receive(me, frame).await;
     }
 }
 

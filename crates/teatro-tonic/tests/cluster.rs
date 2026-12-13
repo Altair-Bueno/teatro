@@ -28,6 +28,10 @@ use teatro_silo::{
 };
 use teatro_tokio::{MemoryStore, Tokio};
 use teatro_tonic::{Listener, Peer, TonicConfig, TonicLink};
+use tonic_health::pb::health_check_response::ServingStatus;
+use tonic_health::pb::health_client::HealthClient;
+use tonic_health::pb::HealthCheckRequest;
+use tonic::transport::Endpoint;
 
 /// Encodes with postcard whatever serde can.
 #[derive(Debug, Clone, Copy, Default)]
@@ -451,16 +455,29 @@ impl Route<RegistryApi> for Node {
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn listener() -> Listener {
-    let config = TonicConfig::builder()
+fn localhost() -> TonicConfig {
+    TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .build();
-    Listener::bind(&config, teatro_tokio::entropy).unwrap()
+        .build()
+}
+
+fn listener() -> Listener {
+    Listener::bind(&localhost(), teatro_tokio::entropy).unwrap()
 }
 
 /// A silo known to its cluster as `me`, not yet started, sharing the store
 /// and registry of `shared` when given.
 fn node(me: Peer, hosts: bool, shared: Option<&'static Node>) -> (&'static Node, Boot<Node>) {
+    node_with(me, hosts, shared, &localhost())
+}
+
+/// [`node`], linked to its peers as `settings` say.
+fn node_with(
+    me: Peer,
+    hosts: bool,
+    shared: Option<&'static Node>,
+    settings: &TonicConfig,
+) -> (&'static Node, Boot<Node>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let store = shared
@@ -469,10 +486,7 @@ fn node(me: Peer, hosts: bool, shared: Option<&'static Node>) -> (&'static Node,
     let registry = shared
         .and_then(|other| other.registry.share())
         .unwrap_or_else(|| shared::pin_all(&mut boot, config(), Registry::default()));
-    let settings = TonicConfig::builder()
-        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .build();
-    let links = shared::pin_all(&mut boot, config(), TonicLink::new(me.clone(), &settings));
+    let links = shared::pin_all(&mut boot, config(), TonicLink::new(me.clone(), settings));
     let directory = shared::pin_all(&mut boot, config(), View { me: me.clone() });
     let tallies = if hosts {
         shared::host_virtual::<Tally, _>(&mut boot, config())
@@ -643,6 +657,92 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
     assert_eq!(ask(right, 3, Read).await, Ok((0, 1)));
 }
 
+/// Make the registry forget that `silo` advertises or holds tally `key`.
+async fn forget(client: Client<Node>, silo: &Peer, key: u32) {
+    let mut buf = [0; 8];
+    let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
+    let interface = Fingerprint::interface::<TallyApi>();
+    let registry = GrainId::<RegistryApi>::new(silo.clone());
+    let release = Release {
+        interface,
+        key: Bytes::copy_from_slice(&buf[..written]),
+    };
+    let released = client.request(&registry, release).await.unwrap();
+    assert!(released.reply().await.is_ok());
+    let withdraw = Advertise {
+        interface,
+        version: TallyApi::VERSION,
+        eligible: Eligible::AnyKey,
+        lease: Duration::ZERO,
+    };
+    let withdrawn = client.request(&registry, withdraw).await.unwrap();
+    assert!(withdrawn.reply().await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_messages_follow_grains_whose_silo_went_away() {
+    let (left_ear, right_ear) = (listener(), listener());
+    let gone = right_ear.me().clone();
+    let (left, left_boot) = node(left_ear.me().clone(), true, None);
+    let (right, right_boot) = node(gone.clone(), true, Some(left));
+    let _left = serve(left, left_boot, left_ear);
+    let _right = right_boot.start(right).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(right_ear.serve(right, async {
+        let _stopped = stopped.await;
+    }));
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert!(
+        advertised(left, &anyone()).await,
+        "no silo advertised tallies"
+    );
+    assert_eq!(ask(right, 4, Bump(1)).await, Ok(1));
+    assert_eq!(ask(left, 4, Read).await, Ok((1, 1)));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    forget(left, &gone, 4).await;
+    let sent = left.post(&GrainId::<TallyApi>::new(4), Bump(3)).await;
+    assert!(sent.is_ok(), "the message was refused");
+    assert!(
+        eventually(|| async { ask(left, 4, Read).await == Ok((4, 2)) }).await,
+        "{:?}",
+        ask(left, 4, Read).await
+    );
+}
+
+async fn health(address: &str, service: &str) -> Option<ServingStatus> {
+    let channel = Endpoint::from_shared(address.to_owned())
+        .unwrap()
+        .connect()
+        .await
+        .ok()?;
+    let checked = HealthClient::new(channel)
+        .check(HealthCheckRequest {
+            service: service.to_owned(),
+        })
+        .await
+        .ok()?;
+    Some(checked.into_inner().status())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drained_silos_report_not_serving() {
+    let ear = listener();
+    let address = format!("http://{}", ear.local_addr().unwrap());
+    let (silo, mut boot) = node(ear.me().clone(), true, None);
+    ear.report_drains(&mut boot);
+    let running = serve(silo, boot, ear);
+    let link = "teatro.link.v1.Link";
+    assert!(
+        eventually(|| async { health(&address, link).await == Some(ServingStatus::Serving) })
+            .await
+    );
+    assert_eq!(health(&address, "").await, Some(ServingStatus::Serving));
+    running.drain().await;
+    assert_eq!(health(&address, "").await, Some(ServingStatus::NotServing));
+    assert_eq!(health(&address, link).await, Some(ServingStatus::NotServing));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_to_unreachable_silos_answer_no_reply_early() {
     let (left_ear, right_ear) = (listener(), listener());
@@ -670,4 +770,96 @@ async fn calls_to_unreachable_silos_answer_no_reply_early() {
         "{:?}",
         asked.elapsed()
     );
+}
+
+#[cfg(feature = "tls")]
+mod tls {
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use std::time::Instant;
+    use teatro_tonic::Tls;
+    use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
+
+    use super::{
+        Bump, Client, Listener, NoReply, Node, RESPONSE_TIMEOUT, SocketAddr, TonicConfig,
+        advertised, anyone, ask, node_with, serve,
+    };
+
+    type Authority = CertifiedIssuer<'static, KeyPair>;
+
+    fn authority() -> Authority {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+    }
+
+    fn identity(by: &Authority) -> Identity {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let certificate = params.signed_by(&key, by).unwrap();
+        Identity::from_pem(certificate.pem(), key.serialize_pem())
+    }
+
+    /// Settings of a silo trusting `trusted`, its certificates signed `by`.
+    fn settings(trusted: &Authority, by: &Authority) -> TonicConfig {
+        let root = Certificate::from_pem(trusted.pem());
+        let tls = Tls {
+            server: ServerTlsConfig::new()
+                .identity(identity(by))
+                .client_ca_root(root.clone()),
+            client: ClientTlsConfig::new()
+                .ca_certificate(root)
+                .identity(identity(by))
+                .domain_name("localhost"),
+        };
+        TonicConfig::builder()
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .tls(tls)
+            .build()
+    }
+
+    /// A silo calling one that hosts tallies over mutual TLS, the caller's
+    /// certificates signed by `caller`.
+    fn pair(trusted: &Authority, caller: &Authority) -> (Client<Node>, Client<Node>) {
+        let left_settings = settings(trusted, caller);
+        let right_settings = settings(trusted, trusted);
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        assert!(right_ear.me().endpoint.starts_with("https://"));
+        let (left, left_boot) = node_with(left_ear.me().clone(), false, None, &left_settings);
+        let (right, right_boot) =
+            node_with(right_ear.me().clone(), true, Some(left), &right_settings);
+        let _left = serve(left, left_boot, left_ear);
+        let _right = serve(right, right_boot, right_ear);
+        (Client::new(left), Client::new(right))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn calls_cross_mutual_tls() {
+        let trusted = authority();
+        let (left, right) = pair(&trusted, &trusted);
+        assert!(
+            advertised(left, &anyone()).await,
+            "no silo advertised tallies"
+        );
+        assert_eq!(ask(left, 7, Bump(2)).await, Ok(2));
+        assert_eq!(ask(right, 7, Bump(3)).await, Ok(5));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn silos_without_a_trusted_certificate_are_refused() {
+        let (trusted, rogue) = (authority(), authority());
+        let (left, right) = pair(&trusted, &rogue);
+        assert!(
+            advertised(left, &anyone()).await,
+            "no silo advertised tallies"
+        );
+        let asked = Instant::now();
+        assert_eq!(ask(left, 7, Bump(2)).await, Err(NoReply));
+        assert!(
+            asked.elapsed() < RESPONSE_TIMEOUT / 2,
+            "{:?}",
+            asked.elapsed()
+        );
+        assert_eq!(ask(right, 7, Bump(3)).await, Ok(3));
+    }
 }
