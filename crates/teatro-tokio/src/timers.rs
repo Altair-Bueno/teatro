@@ -21,8 +21,10 @@ type TimerKey<I> = (GrainId<I>, &'static str);
 /// when stopped, replaced or when this grain is dropped. Requests are cloned
 /// for each delivery.
 ///
-/// Periodic deliveries keep a fixed rate from the first one: a late
-/// delivery does not push back the next.
+/// Periodic deliveries keep a fixed rate from the first one while on time.
+/// Ticks missed while the task could not run collapse into the late
+/// delivery, and the next one comes a full period after it. A `due` too far away to represent never
+/// fires.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
 pub struct Timers<I: GrainInterface> {
@@ -75,7 +77,12 @@ async fn fire<S, I>(
     while let Some(due) = next {
         sleep_until(due).await;
         let _gone = client.deliver(&target, request.clone());
-        next = period.and_then(|period| due.checked_add(period));
+        next = period.and_then(|period| {
+            let now = Instant::now();
+            due.checked_add(period)
+                .filter(|at| *at > now)
+                .or_else(|| now.checked_add(period))
+        });
     }
 }
 

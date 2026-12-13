@@ -239,6 +239,37 @@ async fn shared_timers_fire_on_a_multi_thread_runtime() {
     assert_eq!(seen(), stopped, "the stopped timer was aborted");
 }
 
+#[tokio::test(start_paused = true)]
+async fn missed_ticks_collapse_into_one_delivery() {
+    let count = Arc::new(AtomicU32::new(0));
+    let silo = clocks(Tokio::current().unwrap());
+    shared::pin(silo, None, Ticks(Arc::clone(&count)));
+    shared::pin(silo, None, Timers::<TickApi>::default());
+    let client = Client::new(silo);
+    let seen = || count.load(Ordering::SeqCst);
+    start(client, "beat", every(1, Some(1))).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    wait(0.5).await;
+    assert_eq!(seen(), 1, "ten missed ticks are delivered once");
+    wait(1.0).await;
+    assert_eq!(seen(), 2);
+}
+
+#[test]
+fn local_silos_are_built_and_called_before_the_set_runs() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let count = Arc::new(AtomicU32::new(0));
+    let silo = clocks(TokioLocal::new(runtime.handle().clone()));
+    local::pin(silo, None, Ticks(Arc::clone(&count)));
+    let client = Client::new(silo);
+    let awaiting = client.request(&GrainId::<TickApi>::new(1), Tick).unwrap();
+    let reply = runtime.block_on(silo.binding().run_until(awaiting.reply()));
+    assert_eq!(reply, Ok(1));
+}
+
 #[test]
 fn clients_outside_the_runtime_await_replies() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
