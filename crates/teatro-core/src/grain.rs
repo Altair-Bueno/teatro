@@ -115,7 +115,8 @@ pub trait Grain: 'static {
 /// A grain never stored before starts from [`Default`]. After every
 /// [`LocalHandle`] turn, `Ok` or `Err`, the runtime saves the value: a
 /// handler that must not change state on failure leaves it untouched until
-/// it knows the outcome. [`LocalQuery`] turns never save.
+/// it knows the outcome. A turn that succeeds may skip or defer its save
+/// through [`Persist`](crate::Persist). [`LocalQuery`] turns never save.
 ///
 /// A silo can host the grain only if its context provides every capability
 /// the handlers ask for, which is checked when the silo registers the grain.
@@ -170,8 +171,9 @@ pub trait Pinned: Grain {}
 ///
 /// Runs on single-threaded or thread-per-core executors.
 pub trait LocalHandle<M: Message, C>: Grain<Interface: Accepts<M>> {
-    /// Handle one message. The state is saved either way; `Err` means the
-    /// caller gets no reply.
+    /// Handle one message. The state is saved either way, unless an `Ok`
+    /// turn chose otherwise through [`Persist`](crate::Persist); `Err`
+    /// means the caller gets no reply.
     fn handle(&mut self, msg: M, cx: &mut C)
     -> impl Future<Output = Result<M::Reply, Self::Error>>;
 }
@@ -181,8 +183,9 @@ pub trait LocalHandle<M: Message, C>: Grain<Interface: Accepts<M>> {
 /// A local executor can run it too, provided its context implements the
 /// `Send` variants of the capabilities the grain asks for.
 pub trait Handle<M: Message, C>: Grain<Interface: Accepts<M>> + Send {
-    /// Handle one message. The state is saved either way; `Err` means the
-    /// caller gets no reply.
+    /// Handle one message. The state is saved either way, unless an `Ok`
+    /// turn chose otherwise through [`Persist`](crate::Persist); `Err`
+    /// means the caller gets no reply.
     fn handle(
         &mut self,
         msg: M,
@@ -218,7 +221,8 @@ pub enum Access {
     /// Query turn: leaves the grain's own value unchanged, whatever messages
     /// it sends. Never saved.
     Read,
-    /// Handle turn: saved after it ends, whatever its outcome.
+    /// Handle turn: saved after it ends, whatever its outcome, unless it
+    /// succeeded and chose otherwise through [`Persist`](crate::Persist).
     Write,
 }
 
@@ -226,8 +230,9 @@ pub enum Access {
 ///
 /// The runtime picks the representation: a local responder moves the reply
 /// into the caller's slot, a wire responder encodes it with its codec. Either
-/// way it holds the reply until the turn is saved; if the save fails the
-/// caller sees [`NoReply`](crate::NoReply).
+/// way it holds the reply until the turn is saved, or released, when the
+/// turn skipped or deferred its save; if the save fails the caller sees
+/// [`NoReply`](crate::NoReply).
 pub trait Respond<M: Message> {
     /// Hand over the reply of a successful handler.
     fn respond(&mut self, reply: M::Reply);

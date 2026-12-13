@@ -23,8 +23,8 @@ use crate::host::{
     Resolver, Sink,
 };
 
-/// Collects the reply of a turn, holding it until the turn is saved or its
-/// save is skipped.
+/// Collects the reply of a turn, holding it until the turn is saved, or
+/// until it ends when it skips or defers its save.
 #[derive(Default)]
 pub struct Responder(Option<Reply>);
 

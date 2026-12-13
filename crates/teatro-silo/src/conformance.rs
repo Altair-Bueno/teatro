@@ -34,8 +34,8 @@ use teatro::{
 };
 
 use crate::{
-    Binding, Boot, Capacity, Client, Cx, Host, HostConfig, LocalTask, Responder, Route, Silo,
-    SiloConfig, SpawnLocal, local,
+    Binding, Boot, Capacity, Client, Cx, Host, HostConfig, HostSettings, LocalTask, Responder,
+    Route, Silo, SiloConfig, SpawnLocal, local,
 };
 
 /// Runs the suite on a binding.
@@ -708,7 +708,11 @@ impl<B: Binding + SpawnLocal> Kit<B> {
 
     /// A silo hosting every suite grain on `binding`, with `counters` for
     /// counters and `counter_store` for their store.
-    pub fn with(binding: B, counters: HostConfig, counter_store: HostConfig) -> &'static Self {
+    pub fn with(
+        binding: B,
+        counters: impl HostSettings,
+        counter_store: impl HostSettings,
+    ) -> &'static Self {
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -1164,6 +1168,25 @@ pub async fn retiring_activations_save_deferred_turns<B: Binding + SpawnLocal>(b
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Activations).await, Ok(2));
 }
 
+/// Deferred turns whose save fails are lost, although their callers saw
+/// them succeed, and the activation ends.
+pub async fn failed_saves_lose_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(deferring(binding, None, 2, None));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, CONFLICTING, Note(1)).await,
+        Ok(1)
+    );
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, CONFLICTING, Note(1)).await,
+        Ok(2)
+    );
+    assert_eq!(count(client, CONFLICTING).await, Ok(0));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, CONFLICTING, Activations).await,
+        Ok(2)
+    );
+}
+
 /// Without bounds on deferring, a deferred turn is saved like any other.
 pub async fn unbounded_hosts_save_deferred_turns_at_once<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
@@ -1187,6 +1210,7 @@ macro_rules! conformance_tests {
             busy_grains_save_deferred_turns_in_time,
             saved_turns_store_deferred_ones,
             retiring_activations_save_deferred_turns,
+            failed_saves_lose_deferred_turns,
             unbounded_hosts_save_deferred_turns_at_once,
             unreadable_grains_are_never_activated,
             conflicting_saves_discard_the_turn,

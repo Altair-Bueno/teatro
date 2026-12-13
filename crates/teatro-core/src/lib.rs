@@ -67,8 +67,9 @@
 //! branch it gets the outcome without the reason: [`Undelivered`] hands a
 //! message back, [`NoReply`] says a call produced no reply. A virtual grain
 //! is saved after every write turn, whatever its outcome, and replies leave
-//! only after that save; a turn that succeeds may skip the save through
-//! [`Persist`].
+//! only after that save; a turn that succeeds may skip its save, or defer
+//! it and reply first, through [`Persist`]. A deferred turn whose save
+//! later fails is lost, although its caller saw it succeed.
 //!
 //! The crate root is the API for application code. Traits that only
 //! runtimes implement or call live in [`runtime`].
