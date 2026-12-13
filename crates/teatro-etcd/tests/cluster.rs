@@ -1,0 +1,898 @@
+//! Silos on a multi-thread runtime sharing a directory kept in a private
+//! etcd, reaching each other through channel-backed links.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stderr,
+    reason = "test fixtures fail loudly and say why they skip"
+)]
+
+use core::future::{Future, poll_fn, ready};
+use core::time::Duration;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Instant;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use teatro::runtime::{
+    Access, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint, Respond,
+};
+use teatro::system::{
+    Advertise, Claim, Claimed, DirectoryApi, Eligible, Locate, Presence, Receive, Release,
+    SpawnApi, StoreApi,
+};
+use teatro::{
+    Accepts, Activated, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply, Virtual,
+};
+use teatro_etcd::{EtcdConfig, EtcdDirectory, Presences};
+use teatro_silo::conformance::{KitLink, KitPeer};
+use teatro_silo::{
+    Boot, Capacity, Channels, Client, Cluster, ClusterConfig, ClusterSettings as _, Exposed, Host,
+    HostConfig, Joining, Network, Route, Running, SendTask, Silo, SiloConfig, shared,
+};
+use teatro_tokio::{MemoryStore, StdChannels, Tokio};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
+use tokio::task::{JoinHandle, JoinSet};
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Postcard;
+
+impl Codec for Postcard {
+    type Error = postcard::Error;
+}
+
+impl<T: Serialize + ?Sized> Encode<T> for Postcard {
+    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
+        postcard::to_slice(value, buf).map(|written| written.len())
+    }
+}
+
+impl<T: DeserializeOwned> Decode<T> for Postcard {
+    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
+        postcard::from_bytes(bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Bump(u32);
+
+impl Message for Bump {
+    const NAME: &'static str = "etcd.tally.bump";
+    type Reply = u32;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Read;
+
+impl Message for Read {
+    const NAME: &'static str = "etcd.tally.read";
+    type Reply = (u32, u32);
+}
+
+enum TallyApi {}
+
+impl GrainInterface for TallyApi {
+    const NAME: &'static str = "etcd.tally";
+    const VERSION: u16 = 1;
+    type Key = u32;
+    type Request = TallyRequest;
+    type Placement = Anywhere;
+}
+
+#[derive(Debug)]
+enum TallyRequest {
+    Bump(Bump),
+    Read(Read),
+    Activated(Activated),
+}
+
+impl From<Bump> for TallyRequest {
+    fn from(msg: Bump) -> Self {
+        Self::Bump(msg)
+    }
+}
+
+impl From<Read> for TallyRequest {
+    fn from(msg: Read) -> Self {
+        Self::Read(msg)
+    }
+}
+
+impl From<Activated> for TallyRequest {
+    fn from(msg: Activated) -> Self {
+        Self::Activated(msg)
+    }
+}
+
+impl Accepts<Bump> for TallyApi {}
+impl Accepts<Read> for TallyApi {}
+impl Accepts<Activated> for TallyApi {}
+
+impl DecodeRequest<Postcard> for TallyApi {
+    fn decode_request(
+        codec: &Postcard,
+        message: Fingerprint,
+        payload: &[u8],
+    ) -> Result<TallyRequest, DecodeError<postcard::Error>> {
+        if message == Fingerprint::message::<Bump>() {
+            return Decode::<Bump>::decode(codec, payload)
+                .map(TallyRequest::from)
+                .map_err(DecodeError::Codec);
+        }
+        if message == Fingerprint::message::<Read>() {
+            return Decode::<Read>::decode(codec, payload)
+                .map(TallyRequest::from)
+                .map_err(DecodeError::Codec);
+        }
+        Err(DecodeError::UnknownMessage)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct Tally {
+    count: u32,
+    activations: u32,
+}
+
+impl Grain for Tally {
+    type Interface = TallyApi;
+    type Error = NoReply;
+}
+
+impl Virtual for Tally {}
+
+impl<C, R> Dispatch<C, R> for Tally
+where
+    C: Send,
+    R: Respond<Bump> + Respond<Read> + Respond<Activated> + Send,
+{
+    fn access(request: &TallyRequest) -> Access {
+        match request {
+            TallyRequest::Read(_) => Access::Read,
+            TallyRequest::Bump(_) | TallyRequest::Activated(_) => Access::Write,
+        }
+    }
+
+    fn activated() -> Option<TallyRequest> {
+        Some(teatro::runtime::activated().into())
+    }
+
+    fn dispatch(
+        &mut self,
+        request: TallyRequest,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        match request {
+            TallyRequest::Bump(Bump(by)) => {
+                self.count += by;
+                Respond::<Bump>::respond(responder, self.count);
+            }
+            TallyRequest::Activated(_) => {
+                self.activations += 1;
+                Respond::<Activated>::respond(responder, ());
+            }
+            TallyRequest::Read(_) => {
+                Respond::<Read>::respond(responder, (self.count, self.activations));
+            }
+        }
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        request: TallyRequest,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyRequest>> + Send {
+        ready(match request {
+            TallyRequest::Read(_) => {
+                Respond::<Read>::respond(responder, (self.count, self.activations));
+                Ok(Ok(()))
+            }
+            write @ (TallyRequest::Bump(_) | TallyRequest::Activated(_)) => Err(write),
+        })
+    }
+}
+
+const LEFT: KitPeer = 1;
+const RIGHT: KitPeer = 2;
+const THIRD: KitPeer = 3;
+
+enum PoolCluster {}
+
+impl Cluster for PoolCluster {
+    type Codec = Postcard;
+    type Buffer = Vec<u8>;
+    type Peer = KitPeer;
+}
+
+type Dir = DirectoryApi<Vec<u8>, KitPeer>;
+type Etcd = EtcdDirectory<Vec<u8>, KitPeer, Postcard>;
+
+struct Pool {
+    binding: Tokio,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<SendTask>, Self>,
+    tallies: Host<TallyApi, Self>,
+    store: Host<StoreApi<Tally>, Self>,
+    directory: Host<Dir, Self>,
+    network: Option<Network<Self>>,
+}
+
+impl Silo for Pool {
+    type Binding = Tokio;
+    type Config = SiloConfig;
+    type Cluster = PoolCluster;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+}
+
+impl Route<SpawnApi<SendTask>> for Pool {
+    fn host(&self) -> &Host<SpawnApi<SendTask>, Self> {
+        &self.spawner
+    }
+}
+
+impl Route<TallyApi> for Pool {
+    fn host(&self) -> &Host<TallyApi, Self> {
+        &self.tallies
+    }
+}
+
+impl Route<StoreApi<Tally>> for Pool {
+    fn host(&self) -> &Host<StoreApi<Tally>, Self> {
+        &self.store
+    }
+}
+
+impl Route<Dir> for Pool {
+    fn host(&self) -> &Host<Dir, Self> {
+        &self.directory
+    }
+}
+
+type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
+type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+
+/// A private etcd on free local ports, killed when dropped.
+struct Server {
+    child: Child,
+    endpoint: String,
+    data: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _killed = self.child.start_kill();
+        let _removed = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn etcd_binary() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("TEATRO_ETCD") {
+        return Some(PathBuf::from(path));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("etcd"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Start a private etcd, or `None` when no etcd binary is found. Ports
+/// picked free may be taken again before etcd binds them, so a server
+/// that does not come up is started anew on other ports.
+async fn server() -> Option<Server> {
+    let Some(binary) = etcd_binary() else {
+        eprintln!("skipped: no etcd binary; install etcd or set TEATRO_ETCD");
+        return None;
+    };
+    for _ in 0..5 {
+        if let Some(server) = start(&binary).await {
+            return Some(server);
+        }
+    }
+    panic!("etcd did not start");
+}
+
+async fn start(binary: &std::path::Path) -> Option<Server> {
+    let (client, peer) = (free_port(), free_port());
+    let data = std::env::temp_dir().join(format!("teatro-etcd-{}-{client}", std::process::id()));
+    let client_url = format!("http://127.0.0.1:{client}");
+    let peer_url = format!("http://127.0.0.1:{peer}");
+    let child = Command::new(binary)
+        .arg("--name=teatro")
+        .arg(format!("--data-dir={}", data.display()))
+        .arg(format!("--listen-client-urls={client_url}"))
+        .arg(format!("--advertise-client-urls={client_url}"))
+        .arg(format!("--listen-peer-urls={peer_url}"))
+        .arg(format!("--initial-advertise-peer-urls={peer_url}"))
+        .arg(format!("--initial-cluster=teatro={peer_url}"))
+        .arg("--log-level=error")
+        .arg("--unsafe-no-fsync")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut server = Server {
+        child,
+        endpoint: client_url,
+        data,
+    };
+    for _ in 0..400 {
+        if !matches!(server.child.try_wait(), Ok(None)) {
+            return None;
+        }
+        if let Ok(mut client) = etcd_client::Client::connect([&server.endpoint], None).await
+            && client.get("/", None).await.is_ok()
+        {
+            return Some(server);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    None
+}
+
+/// Forwards connections to `endpoint` until aborted, which cuts every
+/// connection it carries.
+async fn proxy(endpoint: &str) -> (String, JoinHandle<()>) {
+    let target = endpoint.trim_start_matches("http://").to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut carried = JoinSet::new();
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let target = target.clone();
+            carried.spawn(async move {
+                if let Ok(mut outbound) = TcpStream::connect(target).await {
+                    let _copied = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+    (address, task)
+}
+
+fn fast() -> ClusterConfig {
+    ClusterConfig::builder()
+        .lease(Duration::from_millis(1_000))
+        .renew_every(Duration::from_millis(100))
+        .build()
+}
+
+async fn connect(me: KitPeer, endpoint: &str, cluster: &str, config: &ClusterConfig) -> Etcd {
+    let etcd = EtcdConfig::builder()
+        .endpoints(vec![endpoint.to_owned()])
+        .cluster(cluster.to_owned())
+        .request_timeout(Duration::from_millis(250))
+        .connect_timeout(Duration::from_millis(500))
+        .ttl_margin(Duration::from_millis(600))
+        .keepalive_every(Duration::from_millis(200))
+        .build();
+    EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, config, &etcd)
+        .await
+        .unwrap()
+}
+
+/// A silo of the pool, not yet started, sharing the store of `shared`.
+fn member(
+    binding: Tokio,
+    me: KitPeer,
+    hosts: bool,
+    shared: Option<&'static Pool>,
+    peers: Vec<(KitPeer, Frames)>,
+    etcd: Etcd,
+    config: ClusterConfig,
+) -> (&'static Pool, Boot<Pool>) {
+    let mut boot = Boot::new();
+    let host = HostConfig::default;
+    let store = shared
+        .and_then(|other| other.store.share())
+        .unwrap_or_else(|| shared::pin_all(&mut boot, host(), MemoryStore::<Tally>::default()));
+    let links = shared::pin_all(&mut boot, host(), KitLink::<Tokio>::new(me, peers));
+    let directory = shared::pin_all(&mut boot, host(), etcd);
+    let tallies = if hosts {
+        shared::host_virtual::<Tally, _>(&mut boot, host())
+    } else {
+        shared::host_remote::<TallyApi, _>(&mut boot, host())
+    };
+    let mut exposed = Exposed::new();
+    if hosts {
+        shared::expose::<TallyApi, Pool>(&mut exposed);
+    }
+    let joining = Joining {
+        me,
+        codec: Postcard,
+        entropy: teatro_tokio::entropy,
+        config,
+        links,
+        directory: directory.share().unwrap(),
+    };
+    let network = shared::network(&mut boot, joining, exposed);
+    let silo: &'static Pool = Box::leak(Box::new(Pool {
+        binding,
+        config: SiloConfig::builder()
+            .response_timeout(Duration::from_secs(2))
+            .build(),
+        spawner: shared::spawner(&mut boot, host()),
+        tallies,
+        store,
+        directory,
+        network: Some(network),
+    }));
+    (silo, boot)
+}
+
+fn read(silo: &'static Pool, mut frames: Inbox) {
+    tokio::spawn(async move {
+        let client = Client::new(silo);
+        while let Some(Receive { from, frame }) =
+            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+        {
+            let _refused = client.receive(from, frame).await;
+        }
+    });
+}
+
+struct Side {
+    client: Client<Pool>,
+    running: Running<Pool>,
+    keepalive: JoinHandle<()>,
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        self.keepalive.abort();
+    }
+}
+
+struct Pair {
+    left: Side,
+    right: Side,
+    endpoint: String,
+    cluster: String,
+    _server: Server,
+}
+
+/// Two started silos sharing a private etcd; `left_hosts` and
+/// `right_hosts` say which host tallies.
+async fn pair(
+    left_hosts: bool,
+    right_hosts: bool,
+    config: ClusterConfig,
+) -> Option<(Pair, Option<JoinHandle<()>>)> {
+    pair_with(left_hosts, right_hosts, config, false).await
+}
+
+/// Like [`pair`]; with `proxied`, the left silo reaches etcd through a
+/// proxy whose task the caller aborts to cut it off.
+async fn pair_with(
+    left_hosts: bool,
+    right_hosts: bool,
+    config: ClusterConfig,
+    proxied: bool,
+) -> Option<(Pair, Option<JoinHandle<()>>)> {
+    let server = server().await?;
+    let cluster = format!("test-{}", free_port());
+    let (left_endpoint, cut) = if proxied {
+        let (address, task) = proxy(&server.endpoint).await;
+        (address, Some(task))
+    } else {
+        (server.endpoint.clone(), None)
+    };
+    let binding = Tokio::new(tokio::runtime::Handle::current());
+    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
+    let left_etcd = connect(LEFT, &left_endpoint, &cluster, &config).await;
+    let right_etcd = connect(RIGHT, &server.endpoint, &cluster, &config).await;
+    let left_keepalive = tokio::spawn(left_etcd.keepalive());
+    let right_keepalive = tokio::spawn(right_etcd.keepalive());
+    let (left, left_boot) = member(
+        binding.clone(),
+        LEFT,
+        left_hosts,
+        None,
+        peers(),
+        left_etcd,
+        config,
+    );
+    let (right, right_boot) = member(
+        binding,
+        RIGHT,
+        right_hosts,
+        Some(left),
+        peers(),
+        right_etcd,
+        config,
+    );
+    let left_running = left_boot.start(left).unwrap();
+    let right_running = right_boot.start(right).unwrap();
+    read(left, left_frames);
+    read(right, right_frames);
+    Some((
+        Pair {
+            left: Side {
+                client: Client::new(left),
+                running: left_running,
+                keepalive: left_keepalive,
+            },
+            right: Side {
+                client: Client::new(right),
+                running: right_running,
+                keepalive: right_keepalive,
+            },
+            endpoint: server.endpoint.clone(),
+            cluster,
+            _server: server,
+        },
+        cut,
+    ))
+}
+
+async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+where
+    M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
+    TallyApi: Accepts<M>,
+{
+    let awaiting = client
+        .request(&GrainId::<TallyApi>::new(key), msg)
+        .await
+        .map_err(|_| NoReply)?;
+    awaiting.reply().await
+}
+
+async fn directory<M>(client: Client<Pool>, msg: M) -> Result<M::Reply, NoReply>
+where
+    M: Message<Reply: Send> + Send,
+    Dir: Accepts<M>,
+{
+    let awaiting = client
+        .request(&GrainId::<Dir>::new(()), msg)
+        .await
+        .map_err(|_| NoReply)?;
+    awaiting.reply().await
+}
+
+fn encoded(key: u32) -> Vec<u8> {
+    postcard::to_allocvec(&key).unwrap()
+}
+
+fn tallies() -> Fingerprint {
+    Fingerprint::interface::<TallyApi>()
+}
+
+fn other() -> Fingerprint {
+    Fingerprint::from(0x5eed)
+}
+
+fn locate(interface: Fingerprint, version: u16, key: &[u8]) -> Locate<Vec<u8>, KitPeer> {
+    Locate::new(interface, version, key.to_vec())
+}
+
+fn claim(interface: Fingerprint, key: &[u8]) -> Claim<Vec<u8>, KitPeer> {
+    Claim::new(interface, key.to_vec())
+}
+
+fn advertise(version: u16, eligible: Eligible<Vec<u8>>, lease: Duration) -> Advertise<Vec<u8>> {
+    Advertise {
+        interface: other(),
+        version,
+        eligible,
+        lease,
+    }
+}
+
+async fn advertised(client: Client<Pool>) -> bool {
+    for _ in 0..400 {
+        if matches!(
+            directory(client, locate(tallies(), 1, &encoded(0))).await,
+            Ok(Some(_))
+        ) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claims_are_exclusive_until_released() {
+    let Some((pair, _)) = pair(false, false, ClusterConfig::default()).await else {
+        return;
+    };
+    let (left, right) = (pair.left.client, pair.right.client);
+    let key = b"a/b\0c";
+    assert_eq!(directory(left, claim(other(), key)).await, Ok(Ok(())));
+    assert_eq!(
+        directory(right, claim(other(), key)).await,
+        Ok(Err(Claimed(LEFT)))
+    );
+    assert_eq!(directory(left, claim(other(), key)).await, Ok(Ok(())));
+    assert_eq!(
+        directory(
+            right,
+            Release {
+                interface: other(),
+                key: key.to_vec()
+            }
+        )
+        .await,
+        Ok(())
+    );
+    assert_eq!(
+        directory(right, claim(other(), key)).await,
+        Ok(Err(Claimed(LEFT)))
+    );
+    assert_eq!(
+        directory(
+            left,
+            Release {
+                interface: other(),
+                key: key.to_vec()
+            }
+        )
+        .await,
+        Ok(())
+    );
+    assert_eq!(directory(right, claim(other(), key)).await, Ok(Ok(())));
+    assert_eq!(
+        directory(left, locate(other(), 1, key)).await,
+        Ok(Some(RIGHT))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookups_prefer_holders_then_current_versions() {
+    let Some((pair, _)) = pair(false, false, ClusterConfig::default()).await else {
+        return;
+    };
+    let (left, right) = (pair.left.client, pair.right.client);
+    let lease = Duration::from_secs(30);
+    assert_eq!(directory(left, locate(other(), 1, b"k")).await, Ok(None));
+    assert_eq!(
+        directory(left, advertise(2, Eligible::AnyKey, lease)).await,
+        Ok(())
+    );
+    assert_eq!(
+        directory(right, advertise(1, Eligible::AnyKey, lease)).await,
+        Ok(())
+    );
+    for _ in 0..16 {
+        assert_eq!(
+            directory(right, locate(other(), 2, b"k")).await,
+            Ok(Some(LEFT))
+        );
+    }
+    let mut seen = Vec::new();
+    for _ in 0..64 {
+        seen.push(
+            directory(left, locate(other(), 1, b"k"))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert!(seen.contains(&LEFT) && seen.contains(&RIGHT), "{seen:?}");
+    assert_eq!(directory(right, claim(other(), b"k")).await, Ok(Ok(())));
+    for _ in 0..16 {
+        assert_eq!(
+            directory(left, locate(other(), 2, b"k")).await,
+            Ok(Some(RIGHT))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn advertisements_honour_keys_and_withdrawals() {
+    let Some((pair, _)) = pair(false, false, ClusterConfig::default()).await else {
+        return;
+    };
+    let left = pair.left.client;
+    let lease = Duration::from_secs(30);
+    let only = Eligible::Key(b"mine".to_vec());
+    assert_eq!(
+        directory(left, advertise(1, only.clone(), lease)).await,
+        Ok(())
+    );
+    assert_eq!(
+        directory(left, locate(other(), 1, b"mine")).await,
+        Ok(Some(LEFT))
+    );
+    assert_eq!(
+        directory(left, locate(other(), 1, b"yours")).await,
+        Ok(None)
+    );
+    assert_eq!(
+        directory(left, advertise(1, only, Duration::ZERO)).await,
+        Ok(())
+    );
+    assert_eq!(directory(left, locate(other(), 1, b"mine")).await, Ok(None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lapsed_leases_drop_their_claims() {
+    let Some((pair, _)) = pair(false, false, fast()).await else {
+        return;
+    };
+    pair.left.keepalive.abort();
+    let (left, right) = (pair.left.client, pair.right.client);
+    assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
+    assert_eq!(
+        directory(right, claim(other(), b"k")).await,
+        Ok(Err(Claimed(LEFT)))
+    );
+    let started = Instant::now();
+    while directory(right, claim(other(), b"k")).await != Ok(Ok(())) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the lease never lapsed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_000),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presence_follows_leases() {
+    let Some((pair, _)) = pair(false, false, ClusterConfig::default()).await else {
+        return;
+    };
+    let watcher = connect(
+        THIRD + 1,
+        &pair.endpoint,
+        &pair.cluster,
+        &ClusterConfig::default(),
+    )
+    .await;
+    let mut presences: Presences<KitPeer, Postcard> = watcher.presence().await.unwrap();
+    let third = connect(
+        THIRD,
+        &pair.endpoint,
+        &pair.cluster,
+        &ClusterConfig::default(),
+    )
+    .await;
+    assert_eq!(next(&mut presences).await, Some(Presence::Joined(THIRD)));
+    third.revoke().await.unwrap();
+    assert_eq!(next(&mut presences).await, Some(Presence::Left(THIRD)));
+}
+
+async fn next(presences: &mut Presences<KitPeer, Postcard>) -> Option<Presence<KitPeer>> {
+    tokio::time::timeout(Duration::from_secs(5), presences.next())
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grains_have_one_activation_across_silos() {
+    let Some((pair, _)) = pair(true, true, ClusterConfig::default()).await else {
+        return;
+    };
+    let (left, right) = (pair.left.client, pair.right.client);
+    assert!(advertised(left).await, "no silo advertised tallies");
+    for key in 0..16 {
+        let (from_left, from_right) =
+            tokio::join!(ask(left, key, Bump(1)), ask(right, key, Bump(1)));
+        assert!(
+            from_left.is_ok() && from_right.is_ok(),
+            "{from_left:?} {from_right:?}"
+        );
+        assert_eq!(ask(left, key, Read).await, Ok((2, 1)));
+        assert_eq!(ask(right, key, Read).await, Ok((2, 1)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_reach_grains_through_the_directory() {
+    let Some((pair, _)) = pair(false, true, ClusterConfig::default()).await else {
+        return;
+    };
+    let (left, right) = (pair.left.client, pair.right.client);
+    assert!(advertised(left).await, "no silo advertised tallies");
+    assert_eq!(ask(left, 7, Bump(2)).await, Ok(2));
+    assert_eq!(ask(left, 7, Bump(3)).await, Ok(5));
+    assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drained_silos_hand_their_grains_over() {
+    let Some((pair, _)) = pair(true, true, ClusterConfig::default()).await else {
+        return;
+    };
+    let (left, right) = (pair.left.client, pair.right.client);
+    assert!(advertised(left).await, "no silo advertised tallies");
+    assert_eq!(ask(left, 6, Bump(4)).await, Ok(4));
+    assert_eq!(
+        directory(right, locate(tallies(), 1, &encoded(6))).await,
+        Ok(Some(LEFT))
+    );
+    pair.left.running.drain().await;
+    assert_eq!(ask(right, 6, Bump(1)).await, Ok(5));
+    assert_eq!(ask(right, 6, Read).await, Ok((5, 2)));
+    assert_eq!(
+        directory(right, locate(tallies(), 1, &encoded(6))).await,
+        Ok(Some(RIGHT))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_millis(3_000))
+        .renew_every(Duration::from_millis(100))
+        .build();
+    let Some((pair, cut)) = pair_with(true, true, config, true).await else {
+        return;
+    };
+    let (left, right) = (pair.left.client, pair.right.client);
+    assert!(advertised(left).await, "no silo advertised tallies");
+    assert_eq!(ask(left, 9, Bump(1)).await, Ok(1));
+    let mut etcd = etcd_client::Client::connect([&pair.endpoint], None)
+        .await
+        .unwrap();
+    let claims = format!("/teatro/{}/claims/", pair.cluster);
+    let options = etcd_client::GetOptions::new().with_prefix();
+    let held = etcd
+        .get(claims.clone(), Some(options.clone()))
+        .await
+        .unwrap();
+    assert_eq!(held.kvs().len(), 1);
+    cut.unwrap().abort();
+    let started = Instant::now();
+    let mut fenced = None;
+    let mut lapsed = None;
+    while fenced.is_none() || lapsed.is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "fenced {fenced:?}, lapsed {lapsed:?}"
+        );
+        if fenced.is_none() && ask(left, 9, Read).await.is_err() {
+            fenced = Some(started.elapsed());
+        }
+        if lapsed.is_none()
+            && etcd
+                .get(claims.clone(), Some(options.clone()))
+                .await
+                .unwrap()
+                .kvs()
+                .is_empty()
+        {
+            lapsed = Some(started.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (fenced, lapsed) = (fenced.unwrap(), lapsed.unwrap());
+    assert!(fenced >= config.lease(), "fenced after {fenced:?}");
+    assert!(
+        fenced < lapsed,
+        "fenced after {fenced:?}, claims lapsed after {lapsed:?}"
+    );
+    assert_eq!(ask(right, 9, Bump(1)).await, Ok(2));
+    assert_eq!(ask(right, 9, Read).await, Ok((2, 2)));
+}

@@ -1,0 +1,26 @@
+[package]
+name = "teatro-etcd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Cluster directory for teatro silos, kept in etcd."
+
+[dependencies]
+teatro = { workspace = true }
+teatro-silo = { workspace = true }
+etcd-client = { workspace = true }
+bon = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+teatro-silo = { workspace = true, features = ["conformance"] }
+teatro-tokio = { path = "../teatro-tokio" }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "net", "io-util", "process"] }
+serde = { workspace = true, features = ["derive"] }
+postcard = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true
