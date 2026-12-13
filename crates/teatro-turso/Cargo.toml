@@ -1,0 +1,22 @@
+[package]
+name = "teatro-turso"
+description = "SQLite-backed store grains for teatro, built on turso"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+teatro-core = { workspace = true }
+teatro-system = { workspace = true }
+turso = { workspace = true }
+
+[dev-dependencies]
+pollster = { workspace = true }
+postcard = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true
