@@ -1,0 +1,21 @@
+[package]
+name = "teatro-silo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Executor-agnostic silo engine for teatro: activations, turns and routing."
+
+[features]
+conformance = []
+
+[dependencies]
+teatro = { workspace = true }
+lock_api = { workspace = true }
+hashbrown = { workspace = true }
+futures-util = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true
