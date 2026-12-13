@@ -27,7 +27,7 @@ macro_rules! flavor {
             use hashbrown::HashMap;
             use teatro::runtime::{Access, $dispatch};
             use teatro::system::{ETag, Load, Save, Saved, SpawnApi, StoreApi};
-            use teatro::{GrainId, GrainInterface, NoReply, Pinned, Stateless, Virtual};
+            use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
             use crate::activator::{Activator, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
@@ -195,9 +195,10 @@ macro_rules! flavor {
                 }
             }
 
-            /// Run a write turn of a virtual grain and save it. Returns the
-            /// grain and its new tag, or `None` when the turn could not be
-            /// saved and the activation must end.
+            /// Run a write turn of a virtual grain and save it, unless it
+            /// succeeded and skipped its save. Returns the grain and its
+            /// tag, or `None` when the turn could not be saved and the
+            /// activation must end.
             async fn write_turn<G, S>(
                 silo: &'static S,
                 id: &GrainId<Of<G>>,
@@ -206,7 +207,7 @@ macro_rules! flavor {
                 request: <Of<G> as GrainInterface>::Request,
                 deadline: Option<Duration>,
                 sink: Sink<S>,
-            ) -> Option<(G, ETag)>
+            ) -> Option<(G, Option<ETag>)>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder> + Send,
                 S: Route<StoreApi<G>>,
@@ -217,12 +218,16 @@ macro_rules! flavor {
                 let mut cx = Cx::new(silo, id.clone(), deadline);
                 let mut responder = Responder::default();
                 let handled = grain.dispatch(request, &mut cx, &mut responder).await;
+                if handled.is_ok() && cx.persistence() == Persistence::Skip {
+                    sink.complete(responder.take());
+                    return Some((grain, expected));
+                }
                 let saved = store::<G, S, Save<G>>(silo, id, Save { grain, expected }).await;
                 match saved {
                     Ok(Saved { grain, outcome: Ok(tag) }) => {
                         let reply = handled.map_err(|_| NoReply).and_then(|()| responder.take());
                         sink.complete(reply);
-                        Some((grain, tag))
+                        Some((grain, Some(tag)))
                     }
                     Ok(Saved { outcome: Err(_), .. }) | Err(_) => {
                         sink.fail();
@@ -311,9 +316,9 @@ macro_rules! flavor {
                     }
                     let Envelope { request, sink, deadline, .. } = envelope;
                     match write_turn(silo, &id, grain, tag, request, deadline, sink).await {
-                        Some((saved, new_tag)) => {
-                            grain = saved;
-                            tag = Some(new_tag);
+                        Some((kept, new_tag)) => {
+                            grain = kept;
+                            tag = new_tag;
                         }
                         None => break,
                     }

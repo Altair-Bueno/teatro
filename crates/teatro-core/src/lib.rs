@@ -67,7 +67,8 @@
 //! branch it gets the outcome without the reason: [`Undelivered`] hands a
 //! message back, [`NoReply`] says a call produced no reply. A virtual grain
 //! is saved after every write turn, whatever its outcome, and replies leave
-//! only after that save.
+//! only after that save; a turn that succeeds may skip the save through
+//! [`Persist`].
 //!
 //! The crate root is the API for application code. Traits that only
 //! runtimes implement or call live in [`runtime`].
@@ -77,6 +78,7 @@ mod capability;
 mod grain;
 mod identity;
 mod messaging;
+mod persistence;
 pub mod runtime;
 mod time;
 mod wire;
@@ -94,4 +96,5 @@ pub use messaging::{
     CallInto, Caller, LocalCallInto, LocalCaller, LocalMessenger, Messenger, NoReply, Outcome,
     Undelivered,
 };
+pub use persistence::{Persist, Persistence};
 pub use time::Clock;

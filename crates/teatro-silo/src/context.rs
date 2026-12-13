@@ -11,7 +11,7 @@ use teatro::system::{Spawn as Run, SpawnApi};
 use teatro::{
     Accepts, Activation, CallInto, Caller, Capability, Clock, ForKey, GrainId, GrainInterface,
     LocalCallInto, LocalCaller, LocalForKey, LocalMessenger, LocalOnSilo, Message, Messenger,
-    NextTo, NoReply, OnSilo, Outcome, Remote, Undelivered,
+    NextTo, NoReply, OnSilo, Outcome, Persist, Persistence, Remote, SingleActivation, Undelivered,
 };
 
 use crate::activator::ActivatorApi;
@@ -23,7 +23,8 @@ use crate::host::{
     Resolver, Sink,
 };
 
-/// Collects the reply of a turn, holding it until the turn is saved.
+/// Collects the reply of a turn, holding it until the turn is saved or its
+/// save is skipped.
 #[derive(Default)]
 pub struct Responder(Option<Reply>);
 
@@ -53,6 +54,7 @@ pub struct Cx<S: Silo, I: GrainInterface> {
     silo: &'static S,
     id: GrainId<I>,
     deadline: Option<Duration>,
+    persistence: Persistence,
 }
 
 impl<S: Silo, I: GrainInterface> fmt::Debug for Cx<S, I> {
@@ -60,13 +62,23 @@ impl<S: Silo, I: GrainInterface> fmt::Debug for Cx<S, I> {
         f.debug_struct("Cx")
             .field("id", &self.id)
             .field("deadline", &self.deadline)
+            .field("persistence", &self.persistence)
             .finish_non_exhaustive()
     }
 }
 
 impl<S: Silo, I: GrainInterface> Cx<S, I> {
     pub(crate) const fn new(silo: &'static S, id: GrainId<I>, deadline: Option<Duration>) -> Self {
-        Self { silo, id, deadline }
+        Self {
+            silo,
+            id,
+            deadline,
+            persistence: Persistence::Save,
+        }
+    }
+
+    pub(crate) const fn persistence(&self) -> Persistence {
+        self.persistence
     }
 
     /// The silo running the turn.
@@ -81,6 +93,12 @@ impl<S: Silo, I: GrainInterface> Activation for Cx<S, I> {
 
     fn id(&self) -> &GrainId<I> {
         &self.id
+    }
+}
+
+impl<S: Silo, I: GrainInterface<Placement: SingleActivation>> Persist for Cx<S, I> {
+    fn persist(&mut self, persistence: Persistence) {
+        self.persistence = persistence;
     }
 }
 

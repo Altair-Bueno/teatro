@@ -28,8 +28,8 @@ use teatro::runtime::{Access, LocalDispatch, Respond};
 use teatro::system::{Clear, Conflict, ETag, Load, Save, Saved, SpawnApi, StoreApi, StoreRequest};
 use teatro::{
     Accepts, Activated, Activation as _, Anywhere, Grain, GrainId, GrainInterface, LocalCallInto,
-    LocalCaller, LocalForKey, LocalMessenger, Message, NextTo, NoReply, Outcome, Pinned, SiloOnly,
-    Stateless, Virtual, Worker,
+    LocalCaller, LocalForKey, LocalMessenger, Message, NextTo, NoReply, Outcome, Persist as _,
+    Persistence, Pinned, SiloOnly, Stateless, Virtual, Worker,
 };
 
 use crate::{
@@ -102,6 +102,7 @@ macro_rules! mailbox {
 message!(Add(u32), "kit.counter.add", u32);
 message!(Get, "kit.counter.get", u32);
 message!(Fail, "kit.counter.fail", ());
+message!(Stash(u32), "kit.counter.stash", u32);
 message!(Slow(Duration), "kit.counter.slow", u32);
 message!(Busy(Duration), "kit.counter.busy", ());
 message!(
@@ -156,6 +157,7 @@ mailbox!(
         Add,
         Get,
         Fail,
+        Stash,
         Slow,
         Busy,
         Expiring,
@@ -192,6 +194,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
             | CounterRequest::LastReport(_) => Access::Read,
             CounterRequest::Add(_)
             | CounterRequest::Fail(_)
+            | CounterRequest::Stash(_)
             | CounterRequest::Busy(_)
             | CounterRequest::Expiring(_)
             | CounterRequest::Poke(_)
@@ -218,7 +221,13 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
             }
             CounterRequest::Fail(_) => {
                 self.count += 1000;
+                cx.persist(Persistence::Skip);
                 return Err(());
+            }
+            CounterRequest::Stash(Stash(n)) => {
+                self.count += n;
+                cx.persist(Persistence::Skip);
+                Respond::<Stash>::respond(responder, self.count);
             }
             CounterRequest::Busy(Busy(duration)) => {
                 cx.silo().binding().sleep(duration).await;
@@ -284,6 +293,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
             }
             write @ (CounterRequest::Add(_)
             | CounterRequest::Fail(_)
+            | CounterRequest::Stash(_)
             | CounterRequest::Busy(_)
             | CounterRequest::Expiring(_)
             | CounterRequest::Poke(_)
@@ -514,6 +524,7 @@ impl<C: teatro::Activation<Interface = BusApi>, R: Respond<Sense>> LocalDispatch
 }
 
 message!(Measure, "kit.meter.measure", u32);
+message!(Peek, "kit.meter.peek", u32);
 
 /// A virtual grain placed next to its bus.
 #[derive(Debug)]
@@ -527,7 +538,7 @@ impl GrainInterface for MeterApi {
     type Placement = NextTo<BusApi>;
 }
 
-mailbox!(MeterApi, MeterRequest { Measure });
+mailbox!(MeterApi, MeterRequest { Measure, Peek });
 
 /// Reads its bus and keeps the last reading.
 #[derive(Debug, Default, Clone)]
@@ -549,12 +560,20 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder> for
 
     async fn dispatch(
         &mut self,
-        MeterRequest::Measure(_): MeterRequest,
+        request: MeterRequest,
         cx: &mut Cx<Kit<B>, MeterApi>,
         responder: &mut Responder,
     ) -> Result<(), NoReply> {
-        self.last = LocalForKey::<BusApi, Sense>::call_colocated(cx, Sense).await?;
-        Respond::<Measure>::respond(responder, self.last);
+        match request {
+            MeterRequest::Measure(_) => {
+                self.last = LocalForKey::<BusApi, Sense>::call_colocated(cx, Sense).await?;
+                Respond::<Measure>::respond(responder, self.last);
+            }
+            MeterRequest::Peek(_) => {
+                cx.persist(Persistence::Skip);
+                Respond::<Peek>::respond(responder, self.last);
+            }
+        }
         Ok(())
     }
 
@@ -741,11 +760,47 @@ pub async fn retired_grains_reload_their_saved_state<B: Binding + SpawnLocal>(bi
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Activations).await, Ok(2));
 }
 
-/// A failed write turn is saved anyway, and its caller gets no reply.
+/// A failed write turn is saved anyway, even when it asked to skip its
+/// save, and its caller gets no reply.
 pub async fn failed_write_turns_are_saved_without_a_reply<B: Binding + SpawnLocal>(binding: B) {
-    let client = Client::new(Kit::start(binding, None));
+    let silo = Kit::start(binding, Some(Duration::from_millis(50)));
+    let client = Client::new(silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Fail).await, Err(NoReply));
     assert_eq!(count(client, 1).await, Ok(1000));
+    silo.binding().sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(client, 1).await, Ok(1000));
+}
+
+/// A write turn that skips its save replies without storing its change.
+pub async fn skipped_saves_store_nothing<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, Some(Duration::from_millis(50)));
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Stash(5)).await, Ok(6));
+    assert_eq!(count(client, 1).await, Ok(6));
+    silo.binding().sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(client, 1).await, Ok(1));
+}
+
+/// A skipped save keeps the entity tag, so the next saved turn stores the
+/// skipped change along with its own.
+pub async fn skipped_saves_keep_the_entity_tag<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, Some(Duration::from_millis(50)));
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Stash(2)).await, Ok(3));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(6));
+    silo.binding().sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(client, 1).await, Ok(6));
+}
+
+/// A grain never stored that skips its first save is stored as new by the
+/// next saved turn.
+pub async fn skipped_saves_of_new_grains_stay_new<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    assert_eq!(ask::<B, MeterApi, _>(client, BUS, Peek).await, Ok(0));
+    assert_eq!(ask::<B, MeterApi, _>(client, BUS, Measure).await, Ok(10));
+    assert_eq!(ask::<B, MeterApi, _>(client, BUS, Peek).await, Ok(10));
 }
 
 /// A grain whose stored value cannot be read is never activated.
@@ -1022,6 +1077,9 @@ macro_rules! conformance_tests {
             virtual_grains_start_from_default_and_keep_writes,
             retired_grains_reload_their_saved_state,
             failed_write_turns_are_saved_without_a_reply,
+            skipped_saves_store_nothing,
+            skipped_saves_keep_the_entity_tag,
+            skipped_saves_of_new_grains_stay_new,
             unreadable_grains_are_never_activated,
             conflicting_saves_discard_the_turn,
             reads_interleave,
