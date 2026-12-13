@@ -18,6 +18,8 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 teatro-silo = { workspace = true, features = ["conformance"] }
 teatro-tokio = { path = "../teatro-tokio" }
+teatro-tonic = { path = "../teatro-tonic" }
+bytes = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "net", "io-util", "process"] }
 serde = { workspace = true, features = ["derive"] }
 postcard = { workspace = true, features = ["alloc"] }

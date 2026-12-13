@@ -2646,12 +2646,14 @@ name = "teatro-etcd"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "bytes",
  "etcd-client",
  "postcard",
  "serde",
  "teatro",
  "teatro-silo",
  "teatro-tokio",
+ "teatro-tonic",
  "tokio",
 ]
 
