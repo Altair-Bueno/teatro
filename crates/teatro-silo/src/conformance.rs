@@ -35,7 +35,7 @@ use teatro::{
 
 use crate::{
     Binding, Boot, Capacity, Client, Cx, Host, HostConfig, HostSettings, LocalTask, Responder,
-    Route, Silo, SiloConfig, SpawnLocal, local,
+    Route, Running, Silo, SiloConfig, SpawnLocal, local,
 };
 
 /// Runs the suite on a binding.
@@ -713,6 +713,15 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         counters: impl HostSettings,
         counter_store: impl HostSettings,
     ) -> &'static Self {
+        Self::running(binding, counters, counter_store).0
+    }
+
+    /// [`with`](Self::with), keeping the handle that drains the silo.
+    pub fn running(
+        binding: B,
+        counters: impl HostSettings,
+        counter_store: impl HostSettings,
+    ) -> (&'static Self, Running<Self>) {
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -732,11 +741,12 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             ),
             nobody: Host::nothing(),
         }));
-        assert!(
-            boot.start(silo).is_ok(),
-            "the binding refused a suite grain"
-        );
-        silo
+        let started = boot.start(silo);
+        assert!(started.is_ok(), "the binding refused a suite grain");
+        let Ok(running) = started else {
+            unreachable!("asserted above");
+        };
+        (silo, running)
     }
 }
 
@@ -1110,12 +1120,11 @@ fn deferring<B: Binding + SpawnLocal>(
     turns: u32,
     within: Option<Duration>,
 ) -> &'static Kit<B> {
-    let counters = HostConfig::builder()
-        .idle(idle)
-        .defer_turns(NonZeroU32::new(turns))
-        .defer_for(within)
-        .build();
-    Kit::with(binding, counters, HostConfig::default())
+    Kit::with(
+        binding,
+        counters(idle, turns, within),
+        HostConfig::default(),
+    )
 }
 
 /// Deferred turns reply before they are saved, and are saved once enough
@@ -1194,6 +1203,96 @@ pub async fn unbounded_hosts_save_deferred_turns_at_once<B: Binding + SpawnLocal
     assert_eq!(stored(client, 1).await, Some(2));
 }
 
+/// Counter settings retiring after `idle` and deferring up to `turns`
+/// turns for up to `within`.
+fn counters(idle: Option<Duration>, turns: u32, within: Option<Duration>) -> HostConfig {
+    HostConfig::builder()
+        .idle(idle)
+        .defer_turns(NonZeroU32::new(turns))
+        .defer_for(within)
+        .build()
+}
+
+/// A silo whose counters never retire and defer up to ten turns, with the
+/// handle that drains it.
+fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Kit<B>, Running<Kit<B>>) {
+    Kit::running(binding, counters(None, 10, None), HostConfig::default())
+}
+
+/// Draining saves deferred turns, without an idle timeout or a bound
+/// reached.
+pub async fn draining_saves_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, running) = drainable(binding);
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    assert_eq!(stored(client, 1).await, Some(0));
+    running.drain().await;
+    assert_eq!(stored(client, 1).await, Some(2));
+}
+
+/// Requests queued when draining starts are all handled.
+pub async fn draining_handles_queued_requests<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, running) = drainable(binding);
+    let client = Client::new(silo);
+    assert_eq!(count(client, 1).await, Ok(0));
+    let (busy, (added, ())) = join(
+        ask::<B, CounterApi, _>(client, 1, Busy(Duration::from_millis(100))),
+        join(
+            async {
+                silo.binding().sleep(Duration::from_millis(10)).await;
+                ask::<B, CounterApi, _>(client, 1, Add(1)).await
+            },
+            async {
+                silo.binding().sleep(Duration::from_millis(30)).await;
+                running.drain().await;
+            },
+        ),
+    )
+    .await;
+    assert_eq!(busy, Ok(()));
+    assert_eq!(added, Ok(1));
+    assert_eq!(stored(client, 1).await, Some(1));
+}
+
+/// Draining waits for a turn outlasting the response timeout.
+pub async fn draining_outlasts_the_response_timeout<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, running) = drainable(binding);
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(3)).await, Ok(3));
+    let long = RESPONSE_TIMEOUT.saturating_add(Duration::from_millis(200));
+    let (_timed_out, ()) = join(ask::<B, CounterApi, _>(client, 1, Busy(long)), async {
+        silo.binding().sleep(Duration::from_millis(20)).await;
+        running.drain().await;
+    })
+    .await;
+    assert_eq!(stored(client, 1).await, Some(3));
+}
+
+/// A drained silo starts no activation and hands requests back.
+pub async fn drained_grains_refuse_requests<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, running) = drainable(binding);
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
+    running.drain().await;
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Add(1)).await,
+        Err(NoReply)
+    );
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 2, Add(1)).await,
+        Err(NoReply)
+    );
+    assert_eq!(stored(client, 1).await, Some(1));
+    assert_eq!(stored(client, 2).await, None);
+}
+
+/// Draining a silo without activations, or draining it again, returns.
+pub async fn draining_twice_returns<B: Binding + SpawnLocal>(binding: B) {
+    let (_silo, running) = drainable(binding);
+    running.drain().await;
+    running.drain().await;
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -1212,6 +1311,11 @@ macro_rules! conformance_tests {
             retiring_activations_save_deferred_turns,
             failed_saves_lose_deferred_turns,
             unbounded_hosts_save_deferred_turns_at_once,
+            draining_saves_deferred_turns,
+            draining_handles_queued_requests,
+            draining_outlasts_the_response_timeout,
+            drained_grains_refuse_requests,
+            draining_twice_returns,
             unreadable_grains_are_never_activated,
             conflicting_saves_discard_the_turn,
             reads_interleave,

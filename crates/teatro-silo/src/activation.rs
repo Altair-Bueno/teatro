@@ -17,9 +17,10 @@ macro_rules! flavor {
         #[doc = $doc]
         pub mod $flavor {
             use alloc::boxed::Box;
-            use core::future::poll_fn;
+            use core::future::{Future as _, poll_fn};
             use core::hash::Hash;
             use core::pin::pin;
+            use core::task::Poll;
             use core::time::Duration;
 
             use futures_util::future::{Either, select};
@@ -29,13 +30,14 @@ macro_rules! flavor {
             use teatro::system::{ETag, Load, Save, Saved, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
-            use crate::activator::{Activator, Mode, Retired};
+            use crate::activator::{Activator, Drain, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::config::{Deferral, HostSettings};
             use crate::context::{Awaiting, Cx, Responder};
             use crate::delivery::$flavor as delivery;
             use crate::host::{
-                Activate, Boot, ChannelsOf, Envelope, Finished, Host, Inbox, Lineage, Sink,
+                Activate, Boot, ChannelsOf, Done, Envelope, Finished, Host, Inbox, Lineage, Sink,
+                Stop,
             };
             use crate::placement::Placed;
             use crate::spawner::{Refused, Spawner};
@@ -78,10 +80,48 @@ macro_rules! flavor {
                 .await;
             }
 
+            /// Drain the activator of `I`: see
+            /// [`Running::drain`](crate::Running::drain).
+            async fn drain<I, S>(silo: &'static S)
+            where
+                I: GrainInterface<Key: Hash>,
+                S: Route<I>,
+                $($reach)*
+            {
+                let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
+                    return;
+                };
+                let (done, finished) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let mut msg = Drain::<S> { done };
+                loop {
+                    let until = delivery::until(silo, None);
+                    let offered =
+                        delivery::offer(silo, activator.clone(), until, msg, |msg| Envelope {
+                            key: (),
+                            request: msg.into(),
+                            sink: Sink::ignore(),
+                            deadline: None,
+                        })
+                        .await;
+                    match offered {
+                        Ok(()) => break,
+                        Err(_) if ChannelsOf::<S>::room(&activator).is_none() => return,
+                        Err(refused) => msg = refused,
+                    }
+                }
+                crate::host::finished::<S>(finished).await;
+            }
+
             /// End an activation: refuse further requests, answer those
             /// still queued with no reply, let the activation following it
             /// start, and tell its activator.
-            async fn end<I, S>(silo: &'static S, key: I::Key, mut inbox: Inbox<I, S>, lineage: Lineage<S>)
+            async fn end<I, S>(
+                silo: &'static S,
+                key: I::Key,
+                mut inbox: Inbox<I, S>,
+                done: Done<S>,
+                generation: u64,
+            )
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
@@ -89,7 +129,6 @@ macro_rules! flavor {
             {
                 ChannelsOf::<S>::close(&mut inbox);
                 drop(inbox);
-                let Lineage { done, generation, .. } = lineage;
                 drop(done);
                 retired::<I, S>(silo, key, generation).await;
             }
@@ -328,43 +367,79 @@ macro_rules! flavor {
                 Ended,
             }
 
+            /// What woke an activation waiting for its next request.
+            enum Woke<I: GrainInterface, S: Silo> {
+                Arrived(Option<Envelope<I, S>>),
+                Asked(Option<Done<S>>),
+                Elapsed,
+            }
+
+            /// Whether an activation still listens for a request to
+            /// retire, and the drain it holds until it ends once asked.
+            struct Retiring<S: Silo> {
+                stop: Stop<S>,
+                listening: bool,
+                held: Option<Done<S>>,
+            }
+
             /// The next request for an activation reading `inbox`, or
             /// [`Next::Flush`] once `flush_at` passes first. Past the idle
-            /// timeout of `I` without a request, the inbox is closed and
-            /// only what was already queued comes, then [`Next::Ended`].
+            /// timeout of `I` without a request, or once asked to retire,
+            /// the inbox is closed and only what was already queued comes,
+            /// then [`Next::Ended`].
             async fn next_request<I, S>(
                 silo: &'static S,
                 inbox: &mut Inbox<I, S>,
                 closed: &mut bool,
                 flush_at: Option<Duration>,
+                retiring: &mut Retiring<S>,
             ) -> Next<I, S>
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
             {
-                let idle = Route::<I>::host(silo).idle().filter(|_| !*closed);
-                let flush_in = flush_at.map(|at| at.saturating_sub(silo.binding().now()));
-                let (wait, flushing) = match (flush_in, idle) {
-                    (Some(flush), Some(idle)) if idle < flush => (idle, false),
-                    (Some(flush), _) => (flush, true),
-                    (None, Some(idle)) => (idle, false),
-                    (None, None) => return recv(inbox).await.map_or(Next::Ended, Next::Request),
-                };
-                let timeout = silo.binding().sleep(wait);
-                let arrived = {
-                    let incoming = pin!(recv(inbox));
-                    match select(incoming, pin!(timeout)).await {
-                        Either::Left((next, _)) => Some(next),
-                        Either::Right(((), _)) => None,
-                    }
-                };
-                match arrived {
-                    Some(next) => next.map_or(Next::Ended, Next::Request),
-                    None if flushing => Next::Flush,
-                    None => {
-                        ChannelsOf::<S>::close(inbox);
-                        *closed = true;
-                        recv(inbox).await.map_or(Next::Ended, Next::Request)
+                loop {
+                    let idle = Route::<I>::host(silo).idle().filter(|_| !*closed);
+                    let flush_in = flush_at.map(|at| at.saturating_sub(silo.binding().now()));
+                    let (wait, flushing) = match (flush_in, idle) {
+                        (Some(flush), Some(idle)) if idle < flush => (Some(idle), false),
+                        (Some(flush), _) => (Some(flush), true),
+                        (None, idle) => (idle, false),
+                    };
+                    let listening = retiring.listening && !*closed;
+                    let mut timeout = pin!(wait.map(|wait| silo.binding().sleep(wait)));
+                    let stop = &mut retiring.stop;
+                    let woke = poll_fn(|cx| {
+                        if let Poll::Ready(next) = ChannelsOf::<S>::poll_recv(inbox, cx) {
+                            return Poll::Ready(Woke::Arrived(next));
+                        }
+                        if listening
+                            && let Poll::Ready(asked) = ChannelsOf::<S>::poll_recv(stop, cx)
+                        {
+                            return Poll::Ready(Woke::Asked(asked));
+                        }
+                        if let Some(timeout) = timeout.as_mut().as_pin_mut()
+                            && timeout.poll(cx).is_ready()
+                        {
+                            return Poll::Ready(Woke::Elapsed);
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+                    match woke {
+                        Woke::Arrived(next) => return next.map_or(Next::Ended, Next::Request),
+                        Woke::Elapsed if flushing => return Next::Flush,
+                        Woke::Asked(None) => retiring.listening = false,
+                        Woke::Asked(Some(done)) => {
+                            retiring.listening = false;
+                            retiring.held = Some(done);
+                            ChannelsOf::<S>::close(inbox);
+                            *closed = true;
+                        }
+                        Woke::Elapsed => {
+                            ChannelsOf::<S>::close(inbox);
+                            *closed = true;
+                        }
                     }
                 }
             }
@@ -373,7 +448,7 @@ macro_rules! flavor {
                 silo: &'static S,
                 key: Key<G>,
                 mut inbox: Inbox<Of<G>, S>,
-                mut lineage: Lineage<S>,
+                lineage: Lineage<S>,
             ) where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder> + Send,
                 S: Route<Of<G>> + Route<StoreApi<G>>,
@@ -382,13 +457,15 @@ macro_rules! flavor {
                 $($stored)*
                 $($activated)*
             {
-                follow::<S>(lineage.after.take()).await;
+                let Lineage { after, done, generation, stop } = lineage;
+                let mut retiring = Retiring::<S> { stop, listening: true, held: None };
+                follow::<S>(after).await;
                 let id = GrainId::<Of<G>>::new(key.clone());
                 let loaded = store::<G, S, Load<G>>(silo, &id, Load::new()).await;
                 let (mut grain, mut tag) = match loaded {
                     Ok(Some((grain, tag))) => (grain, Some(tag)),
                     Ok(None) => (G::default(), None),
-                    Err(_) => return end::<Of<G>, S>(silo, key, inbox, lineage).await,
+                    Err(_) => return end::<Of<G>, S>(silo, key, inbox, done, generation).await,
                 };
                 let mut held = G::activated().map(|request| Envelope {
                     key: key.clone(),
@@ -404,7 +481,14 @@ macro_rules! flavor {
                     } else if let Some(envelope) = held.take() {
                         Next::Request(envelope)
                     } else {
-                        next_request::<Of<G>, S>(silo, &mut inbox, &mut closed, unsaved.until).await
+                        next_request::<Of<G>, S>(
+                            silo,
+                            &mut inbox,
+                            &mut closed,
+                            unsaved.until,
+                            &mut retiring,
+                        )
+                        .await
                     };
                     let envelope = match next {
                         Next::Request(envelope) => envelope,
@@ -441,7 +525,8 @@ macro_rules! flavor {
                         None => break,
                     }
                 }
-                end::<Of<G>, S>(silo, key, inbox, lineage).await;
+                end::<Of<G>, S>(silo, key, inbox, done, generation).await;
+                drop(retiring);
             }
 
             fn activate_virtual<G, S>(
@@ -481,7 +566,7 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S>
             where
                 G: teatro::Grain,
-                S: Silo,
+                S: Route<Of<G>>,
                 S: Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
@@ -498,6 +583,9 @@ macro_rules! flavor {
                         )))
                         .map_err(|_task| Refused)
                 });
+                if mode == Mode::PerKey {
+                    boot.on_drain(drain::<Of<G>, S>);
+                }
                 Host::activated(mailbox, placed::<G, S>, config.idle(), Deferral::of(config))
             }
 
@@ -738,7 +826,9 @@ flavor!(
     [
         Inbox<crate::ActivatorApi<Of<G>, S>, S>: Send,
         Activator<Of<G>, S, crate::binding::SendTask>: Send + Sync,
-        crate::host::Done<S>: Send,
+        Done<S>: Send,
+        Stop<S>: Send,
+        crate::host::Stopper<S>: Send,
         Finished<S>: Send,
         crate::host::Resolver<Of<G>, S>: Send,
         Envelope<SpawnApi<crate::binding::SendTask>, S>: Send,

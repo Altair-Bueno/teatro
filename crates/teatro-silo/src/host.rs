@@ -2,9 +2,12 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
+use core::future::{Future, poll_fn};
 use core::hash::Hash;
+use core::pin::Pin;
 use core::time::Duration;
 
+use futures_util::future::join_all;
 use hashbrown::HashMap;
 use teatro::{GrainInterface, NoReply};
 
@@ -136,12 +139,29 @@ pub type Done<S> = <ChannelsOf<S> as Channels>::Sender<()>;
 /// Ends once the activation holding its [`Done`] ended.
 pub type Finished<S> = <ChannelsOf<S> as Channels>::Receiver<()>;
 
+/// Sending end of the channel on which an activator asks an activation to
+/// retire, handing it a [`Done`] to hold until it ends.
+pub type Stopper<S> = <ChannelsOf<S> as Channels>::Sender<Done<S>>;
+
+/// Receiving end of a [`Stopper`]'s channel, read by the activation.
+pub type Stop<S> = <ChannelsOf<S> as Channels>::Receiver<Done<S>>;
+
 /// Where an activation stands among the activations of its grain: the one
-/// it must wait for, the signal it gives when it ends, and its number.
+/// it must wait for, the signal it gives when it ends, its number, and
+/// where it is asked to retire.
 pub(crate) struct Lineage<S: Silo> {
     pub(crate) after: Option<Finished<S>>,
     pub(crate) done: Done<S>,
     pub(crate) generation: u64,
+    pub(crate) stop: Stop<S>,
+}
+
+/// Wait until every holder of the [`Done`] behind `finished` dropped it.
+pub(crate) async fn finished<S: Silo>(mut finished: Finished<S>) {
+    while poll_fn(|cx| ChannelsOf::<S>::poll_recv(&mut finished, cx))
+        .await
+        .is_some()
+    {}
 }
 
 /// Whether the silo may host the grain `key`, as its placement decides.
@@ -152,18 +172,23 @@ pub(crate) type Activate<I, S, F> =
     fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>, Lineage<S>) -> F;
 
 /// Work deferred until the silo is shared: starting the loops of its pinned
-/// grains, activators included.
+/// grains, activators included, and learning how to drain them.
 pub struct Boot<S: Silo> {
     starts: Vec<Start<S>>,
+    drains: Vec<DrainHook<S>>,
 }
 
 /// Starts one deferred grain.
 type Start<S> = Box<dyn FnOnce(&'static S) -> Result<(), Refused>>;
 
+/// Drains the activations of one interface.
+type DrainHook<S> = Box<dyn Fn(&'static S) -> Pin<Box<dyn Future<Output = ()>>>>;
+
 impl<S: Silo> fmt::Debug for Boot<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Boot")
             .field("pending", &self.starts.len())
+            .field("drains", &self.drains.len())
             .finish()
     }
 }
@@ -178,7 +203,10 @@ impl<S: Silo> Boot<S> {
     /// Nothing to start yet.
     #[must_use]
     pub const fn new() -> Self {
-        Self { starts: Vec::new() }
+        Self {
+            starts: Vec::new(),
+            drains: Vec::new(),
+        }
     }
 
     pub(crate) fn defer(
@@ -188,17 +216,66 @@ impl<S: Silo> Boot<S> {
         self.starts.push(Box::new(start));
     }
 
-    /// Start every grain registered while building `silo`.
+    pub(crate) fn on_drain<F>(&mut self, drain: impl Fn(&'static S) -> F + 'static)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        self.drains
+            .push(Box::new(move |silo| Box::pin(drain(silo))));
+    }
+
+    /// Start every grain registered while building `silo`, and hand back
+    /// the handle that drains it.
     ///
     /// # Errors
     ///
     /// [`Refused`] when the binding could not take one of their tasks; the
     /// grains started before it keep running.
-    pub fn start(self, silo: &'static S) -> Result<(), Refused> {
+    pub fn start(self, silo: &'static S) -> Result<Running<S>, Refused> {
         for start in self.starts {
             start(silo)?;
         }
-        Ok(())
+        Ok(Running {
+            silo,
+            drains: self.drains,
+        })
+    }
+}
+
+/// A started silo, which [`drain`](Self::drain) shuts down gracefully.
+pub struct Running<S: Silo> {
+    silo: &'static S,
+    drains: Vec<DrainHook<S>>,
+}
+
+impl<S: Silo> fmt::Debug for Running<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Running")
+            .field("drains", &self.drains.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Silo> Running<S> {
+    /// Retire every activation of the silo's virtual grains, as an idle
+    /// timeout does: each closes its mailbox, handles the requests already
+    /// queued, saves its deferred turns and ends. From then on the silo
+    /// starts no activation of them, and messages to them are handed back
+    /// undelivered.
+    ///
+    /// Resolves once every such activation ended. Pinned and stateless
+    /// grains keep running, so that the last saves reach their stores.
+    /// Draining again waits for the same activations. Bound the wait by
+    /// racing it against a timer: dropping the future leaves the
+    /// activations retiring.
+    ///
+    /// The future is not `Send`: await it where the silo was built, or in
+    /// the program's main task.
+    pub fn drain(&self) -> impl Future<Output = ()> + use<S> {
+        let draining: Vec<_> = self.drains.iter().map(|drain| drain(self.silo)).collect();
+        async move {
+            join_all(draining).await;
+        }
     }
 }
 

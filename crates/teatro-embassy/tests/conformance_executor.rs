@@ -16,12 +16,12 @@ use teatro_embassy::{Embassy, Tasks, drive};
 
 const SUITE_CAPACITY: usize = 32;
 
-#[embassy_executor::task(pool_size = 32)]
+#[embassy_executor::task(pool_size = 64)]
 async fn silo(tasks: Tasks<SUITE_CAPACITY>) -> ! {
     drive(tasks).await
 }
 
-#[embassy_executor::task(pool_size = 32)]
+#[embassy_executor::task(pool_size = 64)]
 async fn scenario(test: Pin<Box<dyn Future<Output = ()>>>, done: Sender<()>) {
     test.await;
     done.send(()).unwrap();

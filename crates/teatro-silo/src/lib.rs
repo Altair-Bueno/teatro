@@ -55,6 +55,17 @@
 //!
 //! Messages, replies and virtual grains must be `Send`, so that the same
 //! queues serve both kinds of executor.
+//!
+//! # Shutdown
+//!
+//! [`Boot::start`] hands back a [`Running`] silo, whose
+//! [`drain`](Running::drain) retires every virtual activation the way an
+//! idle timeout does: each handles what was already queued, saves its
+//! deferred turns and ends. Meanwhile its activators start nothing new, so
+//! messages to virtual grains, including those that the last queued turns
+//! send, are handed back undelivered. Pinned and stateless grains keep
+//! running, so stores stay reachable for the last saves. Stop the executor
+//! once the drain returns.
 #![no_std]
 #![expect(
     clippy::redundant_pub_crate,
@@ -77,7 +88,7 @@ mod placement;
 mod spawner;
 
 pub use activation::{local, shared};
-pub use activator::{Activator, ActivatorApi, ActivatorRequest, Resolve, Retired};
+pub use activator::{Activator, ActivatorApi, ActivatorRequest, Drain, Resolve, Retired};
 pub use binding::{
     Binding, Capacity, Channels, LocalTask, Route, SendChannels, SendTask, Silo, Spawn, SpawnLocal,
 };
@@ -88,7 +99,7 @@ pub use context::{Awaiting, Client, Cx, LocalPending, Responder, SendPending};
 pub use driver::{LocalDriver, LocalTasks};
 pub use host::{
     Boot, Done, Envelope, Finished, Host, Inbox, Mailbox, Reply, ReplyReceiver, ReplySender,
-    Resolution, Resolver,
+    Resolution, Resolver, Running, Stop, Stopper,
 };
 pub use placement::Placed;
 pub use spawner::{Refused, Spawner};
