@@ -13,12 +13,11 @@
 //! version of `G` is the codec's job.
 //!
 //! Saves and clears are single conditional statements, so the compare and
-//! set on the [`ETag`] is atomic. A turso connection refuses concurrent
-//! statements, so every grain of a store takes turns on its connection
-//! through an executor-agnostic async lock, whether turns interleave on one
-//! thread or run in parallel on many. A cleared grain leaves a tombstone row whose tag keeps
-//! counting, so a tag handed out before a clear never matches a grain saved
-//! after it.
+//! set on the [`ETag`] is atomic. A turso connection fails statements that
+//! step on it from several threads at once, so every grain of a store runs
+//! its statements one at a time through an executor-agnostic async lock. A
+//! cleared grain leaves a tombstone row whose tag keeps counting, so a tag
+//! handed out before a clear never matches a grain saved after it.
 //!
 //! The crate spawns nothing and owns no executor: every operation is a
 //! future the silo's runtime polls.
@@ -166,6 +165,10 @@ impl<D> TursoStore<D> {
 
     /// Use an existing connection, creating the grains table if missing.
     ///
+    /// The store must be the connection's only user: a clone of it used
+    /// elsewhere bypasses the store's lock and can fail store turns while
+    /// both step at once. Use [`connection`](Self::connection) instead.
+    ///
     /// # Errors
     ///
     /// Fails if the table cannot be created.
@@ -191,8 +194,8 @@ impl<D> TursoStore<D> {
         self
     }
 
-    /// Wait for the connection grains are stored through. Store turns wait
-    /// while the guard is held.
+    /// Lock the connection that grains are stored through. Store turns wait
+    /// until the returned guard is dropped.
     pub async fn connection(&self) -> MutexGuard<'_, Connection> {
         self.shared.connection.lock().await
     }
