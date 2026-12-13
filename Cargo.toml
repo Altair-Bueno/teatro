@@ -97,3 +97,7 @@ unnecessary_safety_doc = "warn"
 
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+
+disallowed_types = "deny"
+disallowed_macros = "deny"
+disallowed_methods = "deny"

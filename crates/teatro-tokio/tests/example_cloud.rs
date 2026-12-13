@@ -7,11 +7,10 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use core::convert::Infallible;
 use core::future::{Future, ready};
 use core::time::Duration;
-use std::sync::Mutex;
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use example_cloud_to_things::api::{
@@ -28,14 +27,18 @@ use teatro::{
 use teatro_silo::{Boot, Client, Host, HostConfig, Route, SendTask, Silo, SiloConfig, shared};
 use teatro_tokio::{MemoryStore, Tokio};
 
-#[derive(Default)]
+/// What the test observes of the stub grains.
 struct Wires {
-    commands: Mutex<Vec<(DeviceId, Power)>>,
-    letters: Mutex<Vec<DeviceDisconnected>>,
+    commands: mpsc::Receiver<(DeviceId, Power)>,
+    letters: mpsc::Receiver<DeviceDisconnected>,
 }
 
-/// Devices that record commands and report the power they were told.
-struct Devices(Arc<Wires>);
+/// Devices that keep the commands they were given, report each on a
+/// channel, and report the power they were told.
+struct Devices {
+    commands: Vec<(DeviceId, Power)>,
+    seen: mpsc::Sender<(DeviceId, Power)>,
+}
 
 impl Grain for Devices {
     type Interface = DeviceApi;
@@ -60,14 +63,15 @@ where
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
         let device = *cx.id().key();
-        let mut commands = self.0.commands.lock().unwrap();
         match request {
             DeviceRequest::SetPower(SetPower(power)) => {
-                commands.push((device, power));
+                self.commands.push((device, power));
+                let _test_gone = self.seen.send((device, power));
                 Respond::<SetPower>::respond(responder, ());
             }
             DeviceRequest::GetPower(_) => {
-                let last = commands
+                let last = self
+                    .commands
                     .iter()
                     .rev()
                     .find(|(d, _)| *d == device)
@@ -90,8 +94,8 @@ where
     }
 }
 
-/// The dead-letter streams, recording what is published.
-struct Letters(Arc<Wires>);
+/// The dead-letter streams, reporting what is published on a channel.
+struct Letters(mpsc::Sender<DeviceDisconnected>);
 
 impl Grain for Letters {
     type Interface = TopicApi<DeadLetters>;
@@ -111,7 +115,7 @@ impl<C, R: Respond<Publish<DeadLetters>>> Dispatch<C, R> for Letters {
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.0.letters.lock().unwrap().push(letter);
+        let _test_gone = self.0.send(letter);
         Respond::<Publish<DeadLetters>>::respond(responder, ());
         ready(Ok(()))
     }
@@ -187,8 +191,9 @@ const ONLINE: DeviceId = DeviceId(7);
 const OFFLINE: DeviceId = DeviceId(8);
 const HOME: InstallationId = InstallationId(1);
 
-fn cloud() -> (Client<Cloud>, Arc<Wires>) {
-    let wires = Arc::new(Wires::default());
+fn cloud() -> (Client<Cloud>, Wires) {
+    let (seen, commands) = mpsc::channel();
+    let (published, letters) = mpsc::channel();
     let mut boot = Boot::new();
     let silo: &'static Cloud = Box::leak(Box::new(Cloud {
         binding: Tokio::current().unwrap(),
@@ -206,16 +211,18 @@ fn cloud() -> (Client<Cloud>, Arc<Wires>) {
         devices: shared::pin(
             &mut boot,
             HostConfig::default(),
-            [(ONLINE, Devices(Arc::clone(&wires)))],
+            [(
+                ONLINE,
+                Devices {
+                    commands: Vec::new(),
+                    seen,
+                },
+            )],
         ),
-        letters: shared::pin_all(
-            &mut boot,
-            HostConfig::default(),
-            Letters(Arc::clone(&wires)),
-        ),
+        letters: shared::pin_all(&mut boot, HostConfig::default(), Letters(published)),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    (Client::new(silo), wires)
+    (Client::new(silo), Wires { commands, letters })
 }
 
 async fn ask<I, M>(client: Client<Cloud>, key: I::Key, msg: M) -> Result<M::Reply, NoReply>
@@ -238,7 +245,10 @@ async fn the_gateway_switches_a_device_through_its_installation() {
         power: Power::On,
     };
     assert_eq!(ask::<GatewayApi, _>(client, HOME, post).await, Ok(()));
-    assert_eq!(*wires.commands.lock().unwrap(), [(ONLINE, Power::On)]);
+    assert_eq!(
+        wires.commands.try_iter().collect::<Vec<_>>(),
+        [(ONLINE, Power::On)]
+    );
     let get = GetDevicePower { device: ONLINE };
     assert_eq!(
         ask::<InstallationApi, _>(client, HOME, get).await,
@@ -254,7 +264,7 @@ async fn an_unreachable_device_gets_a_dead_letter_and_no_state() {
         power: Power::On,
     };
     assert_eq!(ask::<GatewayApi, _>(client, HOME, post).await, Err(NoReply));
-    let letters = wires.letters.lock().unwrap().clone();
+    let letters: Vec<_> = wires.letters.try_iter().collect();
     assert_eq!(letters.len(), 1);
     assert_eq!(
         (letters[0].installation, letters[0].device),

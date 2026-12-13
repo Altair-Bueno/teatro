@@ -4,12 +4,10 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
-use core::cell::RefCell;
 use core::future::{Future, ready};
 use core::pin::{Pin, pin};
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use embassy_executor::{Executor, Spawner};
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
@@ -24,41 +22,83 @@ use teatro_silo::{
     Binding as _, Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local,
 };
 
-/// An I2C register file standing in for the HVAC unit.
-#[derive(Clone)]
-struct Registers(Rc<RefCell<[u8; 256]>>);
+/// What the unit saw happen to its power register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Wrote(u8),
+    Read(u8),
+}
 
-impl Default for Registers {
-    fn default() -> Self {
-        Self(Rc::new(RefCell::new([0; 256])))
+/// An I2C register file standing in for the HVAC unit. It reports every
+/// access to the power register on `seen`, and before each transaction
+/// applies the `(register, value)` pairs injected on `drift`.
+struct Unit {
+    registers: [u8; 256],
+    seen: Sender<Seen>,
+    drift: Receiver<(u8, u8)>,
+}
+
+/// The test's side of a [`Unit`].
+struct Probe {
+    seen: Receiver<Seen>,
+    drift: Sender<(u8, u8)>,
+}
+
+impl Probe {
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.try_iter().collect()
     }
 }
 
-impl ErrorType for Registers {
+fn unit() -> (Unit, Probe) {
+    let (seen, observed) = mpsc::channel();
+    let (drift, drifts) = mpsc::channel();
+    let unit = Unit {
+        registers: [0; 256],
+        seen,
+        drift: drifts,
+    };
+    let probe = Probe {
+        seen: observed,
+        drift,
+    };
+    (unit, probe)
+}
+
+impl ErrorType for Unit {
     type Error = ErrorKind;
 }
 
-impl I2c for Registers {
+impl I2c for Unit {
     fn transaction(
         &mut self,
         _: u8,
         operations: &mut [Operation<'_>],
     ) -> impl Future<Output = Result<(), ErrorKind>> {
-        let mut registers = self.0.borrow_mut();
+        for (register, value) in self.drift.try_iter() {
+            self.registers[usize::from(register)] = value;
+        }
+        let power = usize::from(POWER_REGISTER);
         let mut cursor = 0;
         for operation in operations {
             match operation {
                 Operation::Write([register, values @ ..]) => {
                     cursor = usize::from(*register);
                     for value in values {
-                        registers[cursor] = *value;
+                        self.registers[cursor] = *value;
+                        if cursor == power {
+                            let _ = self.seen.send(Seen::Wrote(*value));
+                        }
                         cursor += 1;
                     }
                 }
                 Operation::Write([]) => {}
                 Operation::Read(buffer) => {
                     let len = buffer.len();
-                    buffer.copy_from_slice(&registers[cursor..cursor + len]);
+                    buffer.copy_from_slice(&self.registers[cursor..cursor + len]);
+                    if (cursor..cursor + len).contains(&power) {
+                        let _ = self.seen.send(Seen::Read(self.registers[power]));
+                    }
                 }
             }
         }
@@ -111,7 +151,7 @@ routes! {
 
 const DEVICE: DeviceId = DeviceId(3);
 
-fn edge(unit: &Registers) -> (&'static Edge, Tasks) {
+fn edge(unit: Unit) -> (&'static Edge, Tasks) {
     let (binding, tasks) = Embassy::new();
     let mut boot = Boot::new();
     let silo: &'static Edge = Box::leak(Box::new(Edge {
@@ -127,7 +167,7 @@ fn edge(unit: &Registers) -> (&'static Edge, Tasks) {
         buses: local::pin(
             &mut boot,
             HostConfig::default(),
-            [(DEVICE, HvacBus::new(unit.clone(), 0x42))],
+            [(DEVICE, HvacBus::new(unit, 0x42))],
         ),
         timers: local::pin_all(
             &mut boot,
@@ -163,20 +203,21 @@ fn run<T>(tasks: Tasks, test: impl Future<Output = T>) -> T {
 
 #[test]
 fn a_device_switches_its_unit_and_remembers_the_power() {
-    let unit = Registers::default();
-    let (silo, tasks) = edge(&unit);
+    let (unit, probe) = unit();
+    let (silo, tasks) = edge(unit);
     let client = Client::new(silo);
     run(tasks, async {
         assert_eq!(power(client, DEVICE).await, Ok(None));
         assert_eq!(switch(client, DEVICE, Power::On).await, Ok(()));
         assert_eq!(power(client, DEVICE).await, Ok(Some(Power::On)));
     });
-    assert_eq!(unit.0.borrow()[usize::from(POWER_REGISTER)], 1);
+    assert_eq!(probe.seen(), [Seen::Wrote(1)]);
 }
 
 #[test]
 fn a_device_without_a_bus_on_this_silo_is_never_activated() {
-    let (silo, tasks) = edge(&Registers::default());
+    let (unit, probe) = unit();
+    let (silo, tasks) = edge(unit);
     let client = Client::new(silo);
     let elsewhere = GrainId::<DeviceApi>::new(DeviceId(4));
     let undelivered = client.post(&elsewhere, SetPower(Power::On));
@@ -189,22 +230,26 @@ fn a_device_without_a_bus_on_this_silo_is_never_activated() {
         client.request(&store, Load::new()).unwrap().reply().await
     });
     assert!(matches!(stored, Ok(None)), "nothing was stored");
+    assert_eq!(probe.seen(), [], "the unit was never touched");
 }
 
-async fn drift_and_wait(silo: &'static Edge, unit: Registers) {
+async fn drift_and_wait(silo: &'static Edge, drift: Sender<(u8, u8)>) {
     assert_eq!(switch(Client::new(silo), DEVICE, Power::On).await, Ok(()));
-    unit.0.borrow_mut()[usize::from(POWER_REGISTER)] = 0;
+    assert!(drift.send((POWER_REGISTER, 0)).is_ok(), "the unit is gone");
     silo.binding()
         .sleep(VERIFY_AFTER + Duration::from_millis(300))
         .await;
 }
 
+/// Switched on, read back as off after the drift, then switched on again.
+const RESTORED: [Seen; 3] = [Seen::Wrote(1), Seen::Read(0), Seen::Wrote(1)];
+
 #[test]
 fn the_read_back_timer_restores_a_unit_that_drifted() {
-    let unit = Registers::default();
-    let (silo, tasks) = edge(&unit);
-    run(tasks, drift_and_wait(silo, unit.clone()));
-    assert_eq!(unit.0.borrow()[usize::from(POWER_REGISTER)], 1);
+    let (unit, probe) = unit();
+    let (silo, tasks) = edge(unit);
+    run(tasks, drift_and_wait(silo, probe.drift.clone()));
+    assert_eq!(probe.seen(), RESTORED);
 }
 
 #[embassy_executor::task]
@@ -213,29 +258,29 @@ async fn driver(tasks: Tasks) -> ! {
 }
 
 #[embassy_executor::task]
-async fn scenario(test: Pin<Box<dyn Future<Output = ()>>>, done: &'static AtomicBool) {
+async fn scenario(test: Pin<Box<dyn Future<Output = ()>>>, done: Sender<()>) {
     test.await;
-    done.store(true, Ordering::Release);
+    assert!(done.send(()).is_ok(), "the executor stopped waiting");
 }
 
 #[test]
 fn the_read_back_timer_runs_on_an_embassy_executor() {
-    let restored = std::thread::spawn(|| {
-        let unit = Registers::default();
-        let (silo, tasks) = edge(&unit);
-        let done: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let seen = std::thread::spawn(|| {
+        let (unit, probe) = unit();
+        let (silo, tasks) = edge(unit);
+        let (done, finished) = mpsc::channel();
         let executor: &'static mut Executor = Box::leak(Box::new(Executor::new()));
-        let test = Box::pin(drift_and_wait(silo, unit.clone()));
+        let test = Box::pin(drift_and_wait(silo, probe.drift.clone()));
         executor.run_until(
             |spawner: Spawner| {
                 spawner.spawn(driver(tasks).unwrap());
                 spawner.spawn(scenario(test, done).unwrap());
             },
-            || done.load(Ordering::Acquire),
+            || finished.try_recv().is_ok(),
         );
-        unit.0.borrow()[usize::from(POWER_REGISTER)]
+        probe.seen()
     })
     .join()
     .unwrap();
-    assert_eq!(restored, 1);
+    assert_eq!(seen, RESTORED);
 }

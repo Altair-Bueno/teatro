@@ -2,11 +2,9 @@
 
 extern crate alloc;
 
-use alloc::rc::Rc;
 use alloc::sync::Arc;
-use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use futures_util::task::{ArcWake, waker};
 use teatro_embassy::EmbassyChannels;
@@ -14,21 +12,27 @@ use teatro_silo::{Capacity, Channels as _};
 
 type Small = EmbassyChannels<4>;
 
-struct Counted(Rc<Cell<u32>>);
+/// Reports its own drop on a channel.
+struct Counted(Sender<()>);
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.set(self.0.get() + 1);
+        let _ = self.0.send(());
     }
 }
 
-#[derive(Default)]
-struct Wakes(AtomicUsize);
+/// Reports every wake on a channel.
+struct Wakes(Sender<()>);
 
 impl ArcWake for Wakes {
     fn wake_by_ref(arc_self: &Arc<Self>) {
-        arc_self.0.fetch_add(1, Ordering::SeqCst);
+        let _ = arc_self.0.send(());
     }
+}
+
+fn wakes() -> (Arc<Wakes>, Receiver<()>) {
+    let (sender, receiver) = mpsc::channel();
+    (Arc::new(Wakes(sender)), receiver)
 }
 
 #[test]
@@ -66,20 +70,21 @@ fn capacities_above_n_and_unbounded_ones_queue_n() {
 
 #[test]
 fn a_dropped_receiver_refuses_values_and_drops_the_queued_ones() {
-    let dropped = Rc::new(Cell::new(0));
+    let (drops, dropped) = mpsc::channel();
     let (sender, receiver) = Small::channel::<Counted>(Capacity::Unbounded);
-    assert!(Small::try_send(&sender, Counted(Rc::clone(&dropped))).is_ok());
+    assert!(Small::try_send(&sender, Counted(drops.clone())).is_ok());
+    assert_eq!(dropped.try_iter().count(), 0);
     drop(receiver);
-    assert_eq!(dropped.get(), 1);
+    assert_eq!(dropped.try_iter().count(), 1);
     assert_eq!(Small::room(&sender), None);
-    let refused = Small::try_send(&sender, Counted(Rc::clone(&dropped)));
+    let refused = Small::try_send(&sender, Counted(drops));
     assert!(refused.is_err());
 }
 
 #[test]
 fn receiving_ends_after_the_queue_once_every_sender_is_gone() {
-    let tally = Arc::new(Wakes::default());
-    let waker = waker(Arc::clone(&tally));
+    let (tally, woken) = wakes();
+    let waker = waker(tally);
     let mut cx = Context::from_waker(&waker);
     let (sender, mut receiver) = Small::channel::<u32>(Capacity::Unbounded);
     let other = sender.clone();
@@ -90,10 +95,10 @@ fn receiving_ends_after_the_queue_once_every_sender_is_gone() {
         Poll::Ready(Some(7))
     );
     assert_eq!(Small::poll_recv(&mut receiver, &mut cx), Poll::Pending);
-    let before = tally.0.load(Ordering::SeqCst);
+    let _ = woken.try_iter().count();
     drop(sender);
     assert!(
-        tally.0.load(Ordering::SeqCst) > before,
+        woken.try_iter().count() > 0,
         "dropping the last sender tally the receiver"
     );
     assert_eq!(Small::poll_recv(&mut receiver, &mut cx), Poll::Ready(None));
@@ -102,7 +107,7 @@ fn receiving_ends_after_the_queue_once_every_sender_is_gone() {
 
 #[test]
 fn values_queued_before_the_last_sender_left_are_still_received() {
-    let tally = Arc::new(Wakes::default());
+    let (tally, _woken) = wakes();
     let waker = waker(tally);
     let mut cx = Context::from_waker(&waker);
     let (sender, mut receiver) = Small::channel::<u32>(Capacity::Unbounded);

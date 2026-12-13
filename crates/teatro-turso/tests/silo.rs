@@ -3,10 +3,9 @@
 
 extern crate alloc;
 
-use alloc::rc::Rc;
-use core::cell::RefCell;
 use core::future::{Future, ready};
 use core::time::Duration;
+use std::sync::mpsc;
 
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use example_cloud_to_things::api::{DeviceApi, DeviceId, GetPower, HvacBusApi, Power, SetPower};
@@ -40,17 +39,50 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
-#[derive(Clone)]
-struct Registers(Rc<RefCell<[u8; 256]>>);
+/// The HVAC unit behind an I2C bus: a register file owned by the bus grain.
+/// It reports every value written to the power register on `written`, and
+/// applies values sent on `drift` before its next transaction, as a unit
+/// changed by hand would.
+struct Registers {
+    values: [u8; 256],
+    written: mpsc::Sender<u8>,
+    drift: mpsc::Receiver<u8>,
+}
 
-impl Registers {
-    fn power(&self) -> u8 {
-        self.0.borrow()[usize::from(POWER_REGISTER)]
+/// The test's side of a [`Registers`].
+struct Unit {
+    written: mpsc::Receiver<u8>,
+    drift: mpsc::Sender<u8>,
+}
+
+impl Unit {
+    /// Values written to the power register since the last call.
+    fn writes(&self) -> Vec<u8> {
+        self.written.try_iter().collect()
     }
 
-    fn force(&self, value: u8) {
-        self.0.borrow_mut()[usize::from(POWER_REGISTER)] = value;
+    /// Set the power register behind the bus grain's back.
+    fn drift(&self, value: u8) {
+        assert!(self.drift.send(value).is_ok(), "the unit is gone");
     }
+}
+
+/// A unit and the register file its bus grain owns.
+fn hvac_unit() -> (Registers, Unit) {
+    let (written, observed) = mpsc::channel();
+    let (drift, drifted) = mpsc::channel();
+    let registers = Registers {
+        values: [0; 256],
+        written,
+        drift: drifted,
+    };
+    (
+        registers,
+        Unit {
+            written: observed,
+            drift,
+        },
+    )
 }
 
 impl ErrorType for Registers {
@@ -63,21 +95,27 @@ impl I2c for Registers {
         _: u8,
         operations: &mut [Operation<'_>],
     ) -> impl Future<Output = Result<(), ErrorKind>> {
-        let mut registers = self.0.borrow_mut();
+        let power = usize::from(POWER_REGISTER);
+        for value in self.drift.try_iter() {
+            self.values[power] = value;
+        }
         let mut cursor = 0;
         for operation in operations {
             match operation {
                 Operation::Write([register, values @ ..]) => {
                     cursor = usize::from(*register);
                     for value in values {
-                        registers[cursor] = *value;
+                        self.values[cursor] = *value;
+                        if cursor == power {
+                            let _test_gone = self.written.send(*value);
+                        }
                         cursor += 1;
                     }
                 }
                 Operation::Write([]) => {}
                 Operation::Read(buffer) => {
                     let len = buffer.len();
-                    buffer.copy_from_slice(&registers[cursor..cursor + len]);
+                    buffer.copy_from_slice(&self.values[cursor..cursor + len]);
                 }
             }
         }
@@ -155,7 +193,7 @@ where
 #[test]
 fn a_retired_device_reloads_its_power_from_sqlite_and_reapplies_it() {
     let mut pool = LocalPool::new();
-    let unit = Registers(Rc::new(RefCell::new([0; 256])));
+    let (registers, unit) = hvac_unit();
     let store = pool
         .run_until(TursoStore::memory(Postcard, TursoConfig::default()))
         .unwrap();
@@ -176,7 +214,7 @@ fn a_retired_device_reloads_its_power_from_sqlite_and_reapplies_it() {
         buses: local::pin(
             &mut boot,
             HostConfig::default(),
-            [(DEVICE, HvacBus::new(unit.clone(), 0x42))],
+            [(DEVICE, HvacBus::new(registers, 0x42))],
         ),
         timers: local::pin_all(
             &mut boot,
@@ -189,10 +227,10 @@ fn a_retired_device_reloads_its_power_from_sqlite_and_reapplies_it() {
 
     pool.run_until(async {
         assert_eq!(ask(client, SetPower(Power::On)).await, Ok(()));
-        assert_eq!(unit.power(), 1);
+        assert_eq!(unit.writes(), [1]);
         silo.binding().sleep(IDLE * 3).await;
-        unit.force(0);
+        unit.drift(0);
         assert_eq!(ask(client, GetPower).await, Ok(Some(Power::On)));
     });
-    assert_eq!(unit.power(), 1, "Activated re-applied the stored power");
+    assert_eq!(unit.writes(), [1], "Activated re-applied the stored power");
 }

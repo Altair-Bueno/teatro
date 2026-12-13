@@ -1,6 +1,6 @@
 //! The conformance suite on a real embassy executor: each scenario runs as
 //! an embassy task next to the task driving the silo, on the std platform
-//! executor, which stops once the scenario task raises its flag.
+//! executor, which stops once the scenario task reports on its channel.
 
 #![expect(clippy::unwrap_used, reason = "the harness sets up each test")]
 
@@ -9,7 +9,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 
 use embassy_executor::{Executor, Spawner};
 use teatro_embassy::{Embassy, Tasks, drive};
@@ -22,9 +22,9 @@ async fn silo(tasks: Tasks<SUITE_CAPACITY>) -> ! {
 }
 
 #[embassy_executor::task(pool_size = 32)]
-async fn scenario(test: Pin<Box<dyn Future<Output = ()>>>, done: &'static AtomicBool) {
+async fn scenario(test: Pin<Box<dyn Future<Output = ()>>>, done: Sender<()>) {
     test.await;
-    done.store(true, Ordering::Release);
+    done.send(()).unwrap();
 }
 
 struct Harness;
@@ -37,7 +37,7 @@ impl teatro_silo::conformance::Harness for Harness {
         F: FnOnce(Self::Binding) -> T,
         T: Future<Output = ()> + 'static,
     {
-        let done: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let (done, finished) = mpsc::channel();
         let executor: &'static mut Executor = Box::leak(Box::new(Executor::new()));
         let (binding, tasks) = Embassy::new();
         let test: Pin<Box<dyn Future<Output = ()>>> = Box::pin(test(binding));
@@ -46,7 +46,7 @@ impl teatro_silo::conformance::Harness for Harness {
                 spawner.spawn(silo(tasks).unwrap());
                 spawner.spawn(scenario(test, done).unwrap());
             },
-            || done.load(Ordering::Acquire),
+            || finished.try_recv().is_ok(),
         );
     }
 }

@@ -2,15 +2,19 @@ use core::fmt;
 use core::task::{Context, Poll};
 
 use teatro_silo::{Capacity, Channels};
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 /// [`Channels`] over tokio's multi-producer, single-consumer channels:
 /// [`mpsc::channel`] when bounded and [`mpsc::unbounded_channel`] otherwise.
 ///
-/// Tokio caps bounded channels at [`Semaphore::MAX_PERMITS`]; larger
-/// capacities are clamped to it.
+/// Tokio caps bounded channels at [`MAX_BOUNDED`]; larger capacities are
+/// clamped to it.
 pub struct TokioChannels(());
+
+/// The largest capacity of a bounded tokio channel: the permit limit of
+/// tokio's semaphore, `usize::MAX >> 3`, above which `mpsc::channel`
+/// panics.
+pub const MAX_BOUNDED: usize = usize::MAX >> 3;
 
 impl fmt::Debug for TokioChannels {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,7 +72,7 @@ impl Channels for TokioChannels {
     fn channel<T: 'static>(capacity: Capacity) -> (Self::Sender<T>, Self::Receiver<T>) {
         match capacity {
             Capacity::Bounded(capacity) => {
-                let (sender, receiver) = mpsc::channel(capacity.get().min(Semaphore::MAX_PERMITS));
+                let (sender, receiver) = mpsc::channel(capacity.get().min(MAX_BOUNDED));
                 (
                     TokioSender::Bounded(sender),
                     TokioReceiver::Bounded(receiver),

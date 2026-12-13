@@ -39,7 +39,7 @@ use tokio::runtime::{Handle, TryCurrentError};
 use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::{Instant, Sleep};
 
-pub use channels::{TokioChannels, TokioReceiver, TokioSender};
+pub use channels::{MAX_BOUNDED, TokioChannels, TokioReceiver, TokioSender};
 pub use teatro_std::MemoryStore;
 pub use timers::Timers;
 

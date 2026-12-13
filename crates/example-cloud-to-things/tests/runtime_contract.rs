@@ -6,9 +6,7 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
-use alloc::sync::Arc;
 use core::any::Any;
-use core::cell::Cell;
 use core::convert::Infallible;
 use core::future::{Future, Ready, ready};
 use core::marker::PhantomData;
@@ -16,7 +14,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::pin::pin;
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -73,14 +71,9 @@ impl Replies {
 }
 
 /// The runtime's view of a store grain: counts saves.
-#[derive(Default)]
-struct Saves(Cell<u32>);
-
-impl Saves {
-    fn after(&self, access: Access) {
-        if access == Access::Write {
-            self.0.set(self.0.get() + 1);
-        }
+fn save_after(saves: &mut u32, access: Access) {
+    if access == Access::Write {
+        *saves += 1;
     }
 }
 
@@ -88,7 +81,7 @@ impl Saves {
 /// writes through `dispatch`, then the grain is saved.
 async fn local_turn<G, C, R>(
     grain: &mut G,
-    saves: &Saves,
+    saves: &mut u32,
     request: <G::Interface as GrainInterface>::Request,
     cx: &mut C,
     responder: &mut R,
@@ -104,7 +97,7 @@ where
         },
         Access::Write => grain.dispatch(request, cx, responder).await,
     };
-    saves.after(access);
+    save_after(saves, access);
     outcome
 }
 
@@ -115,7 +108,7 @@ fn assert_send<F: Future + Send>(future: F) -> F {
 /// A turn on a work-stealing executor: the turn futures must be `Send`.
 async fn send_turn<G, C, R>(
     grain: &mut G,
-    saves: &Saves,
+    saves: &mut u32,
     request: <G::Interface as GrainInterface>::Request,
     cx: &mut C,
     responder: &mut R,
@@ -131,7 +124,7 @@ where
         },
         Access::Write => assert_send(grain.dispatch(request, cx, responder)).await,
     };
-    saves.after(access);
+    save_after(saves, access);
     outcome
 }
 
@@ -336,7 +329,7 @@ impl LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>> for EdgeCx {
 
 #[test]
 fn installation_saves_power_when_the_device_accepts() {
-    let saves = Saves::default();
+    let mut saves = 0;
     let mut cx = CloudCx::<InstallationApi>::new(InstallationId(1));
     let mut replies = Replies::default();
     let mut installation = Installation::default();
@@ -347,7 +340,7 @@ fn installation_saves_power_when_the_device_accepts() {
 
     run(send_turn(
         &mut installation,
-        &saves,
+        &mut saves,
         set.into(),
         &mut cx,
         &mut replies,
@@ -358,7 +351,7 @@ fn installation_saves_power_when_the_device_accepts() {
     });
     run(send_turn(
         &mut installation,
-        &saves,
+        &mut saves,
         get,
         &mut cx,
         &mut replies,
@@ -367,12 +360,12 @@ fn installation_saves_power_when_the_device_accepts() {
 
     assert_eq!(cx.sent, [(DeviceId(9), SetPower(Power::On))]);
     assert_eq!(replies.last::<Option<Power>>(), Some(&Some(Power::On)));
-    assert_eq!(saves.0.get(), 1, "the query turn must not save");
+    assert_eq!(saves, 1, "the query turn must not save");
 }
 
 #[test]
 fn installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_is_offline() {
-    let saves = Saves::default();
+    let mut saves = 0;
     let mut cx = CloudCx::<InstallationApi>::new(InstallationId(1));
     cx.device_online = false;
     let mut replies = Replies::default();
@@ -384,7 +377,7 @@ fn installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_is_o
 
     let result = run(send_turn(
         &mut installation,
-        &saves,
+        &mut saves,
         set.into(),
         &mut cx,
         &mut replies,
@@ -394,7 +387,7 @@ fn installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_is_o
     });
     run(send_turn(
         &mut installation,
-        &saves,
+        &mut saves,
         get,
         &mut cx,
         &mut replies,
@@ -402,7 +395,7 @@ fn installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_is_o
     .unwrap();
 
     assert_eq!(result, Err(InstallationError::DeviceUnreachable));
-    assert_eq!(saves.0.get(), 1, "failed write turns are saved too");
+    assert_eq!(saves, 1, "failed write turns are saved too");
     assert_eq!(replies.last::<Option<Power>>(), Some(&None));
     assert_eq!(cx.dead_letters.len(), 1);
     assert_eq!(cx.dead_letters[0].message, SetPower(Power::On));
@@ -457,19 +450,26 @@ fn a_query_turn_hands_a_write_request_back_unhandled() {
 
 #[test]
 fn an_activated_device_reapplies_its_stored_power_before_anything_else() {
-    let saves = Saves::default();
+    let mut saves = 0;
     let mut cx = EdgeCx::new(DeviceId(9));
     let mut replies = Replies::default();
     let mut device = Device::default();
     let set = DeviceRequest::from(SetPower(Power::On));
-    run(local_turn(&mut device, &saves, set, &mut cx, &mut replies)).unwrap();
+    run(local_turn(
+        &mut device,
+        &mut saves,
+        set,
+        &mut cx,
+        &mut replies,
+    ))
+    .unwrap();
     // The silo restarts: the unit lost its state, the store kept the device.
     cx.force_unit(Power::Off).unwrap();
 
     let first = <Device as LocalDispatch<EdgeCx, Replies>>::activated().unwrap();
     run(local_turn(
         &mut device,
-        &saves,
+        &mut saves,
         first,
         &mut cx,
         &mut replies,
@@ -477,11 +477,7 @@ fn an_activated_device_reapplies_its_stored_power_before_anything_else() {
     .unwrap();
 
     assert_eq!(cx.unit(), Ok(Power::On));
-    assert_eq!(
-        saves.0.get(),
-        2,
-        "the activation turn is a saved write turn"
-    );
+    assert_eq!(saves, 2, "the activation turn is a saved write turn");
 }
 
 #[test]
@@ -491,40 +487,61 @@ fn grains_that_do_not_accept_activated_get_no_first_turn() {
 
 #[test]
 fn device_writes_the_unit_and_starts_a_read_back_timer() {
-    let saves = Saves::default();
+    let mut saves = 0;
     let mut cx = EdgeCx::new(DeviceId(9));
     let mut replies = Replies::default();
     let mut device = Device::default();
     let set = DeviceRequest::from(SetPower(Power::On));
 
-    run(local_turn(&mut device, &saves, set, &mut cx, &mut replies)).unwrap();
+    run(local_turn(
+        &mut device,
+        &mut saves,
+        set,
+        &mut cx,
+        &mut replies,
+    ))
+    .unwrap();
 
     assert_eq!(cx.unit(), Ok(Power::On));
     assert_eq!(cx.timers, [(VERIFY_TIMER, VERIFY_AFTER)]);
-    assert_eq!(saves.0.get(), 1);
+    assert_eq!(saves, 1);
 }
 
 #[test]
 fn device_read_back_restores_a_unit_that_drifted() {
-    let saves = Saves::default();
+    let mut saves = 0;
     let mut cx = EdgeCx::new(DeviceId(9));
     let mut replies = Replies::default();
     let mut device = Device::default();
     let set = DeviceRequest::from(SetPower(Power::On));
-    run(local_turn(&mut device, &saves, set, &mut cx, &mut replies)).unwrap();
+    run(local_turn(
+        &mut device,
+        &mut saves,
+        set,
+        &mut cx,
+        &mut replies,
+    ))
+    .unwrap();
     cx.force_unit(Power::Off).unwrap();
 
     let verify = DeviceRequest::from(VerifyPower);
     run(local_turn(
         &mut device,
-        &saves,
+        &mut saves,
         verify,
         &mut cx,
         &mut replies,
     ))
     .unwrap();
     let get = DeviceRequest::from(GetPower);
-    run(local_turn(&mut device, &saves, get, &mut cx, &mut replies)).unwrap();
+    run(local_turn(
+        &mut device,
+        &mut saves,
+        get,
+        &mut cx,
+        &mut replies,
+    ))
+    .unwrap();
 
     assert_eq!(cx.unit(), Ok(Power::On));
     assert_eq!(replies.last::<Option<Power>>(), Some(&Some(Power::On)));
@@ -532,25 +549,32 @@ fn device_read_back_restores_a_unit_that_drifted() {
 
 #[test]
 fn device_turn_fails_but_is_saved_when_the_unit_reports_garbage() {
-    let saves = Saves::default();
+    let mut saves = 0;
     let mut cx = EdgeCx::new(DeviceId(9));
     let mut replies = Replies::default();
     let mut device = Device::default();
     let set = DeviceRequest::from(SetPower(Power::On));
-    run(local_turn(&mut device, &saves, set, &mut cx, &mut replies)).unwrap();
+    run(local_turn(
+        &mut device,
+        &mut saves,
+        set,
+        &mut cx,
+        &mut replies,
+    ))
+    .unwrap();
     cx.hvac = HvacBus::new(Registers([0xff; 256]), 0x42);
 
     let verify = DeviceRequest::from(VerifyPower);
     let result = run(local_turn(
         &mut device,
-        &saves,
+        &mut saves,
         verify,
         &mut cx,
         &mut replies,
     ));
 
     assert_eq!(result, Err(DeviceError::Unit(UnitFault::InvalidReading)));
-    assert_eq!(saves.0.get(), 2);
+    assert_eq!(saves, 2);
 }
 
 /// What a silo advertises about the bus capabilities it hosts.
@@ -633,22 +657,26 @@ where
 }
 
 /// Bytes in flight towards one silo: whole frames, encoded with the codec.
-#[derive(Clone, Default)]
-struct Wire(Arc<Mutex<VecDeque<Bytes>>>);
+/// Writers hold a clone of its sender; the test reads from its receiver.
+struct Wire {
+    tx: Sender<Bytes>,
+    rx: Receiver<Bytes>,
+}
+
+impl Default for Wire {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Self { tx, rx }
+    }
+}
 
 impl Wire {
     fn push(&self, bytes: Bytes) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(bytes);
+        let _never_disconnected = self.tx.send(bytes);
     }
 
     fn pop(&self) -> Option<Bytes> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()
+        self.rx.try_recv().ok()
     }
 
     /// The next frame on the wire, decoded as its reader would.
@@ -660,14 +688,14 @@ impl Wire {
 /// A pinned link grain to one peer: it writes each frame as bytes, and
 /// refuses frames while the peer is offline.
 struct QueueLink {
-    wire: Wire,
+    wire: Sender<Bytes>,
     online: bool,
 }
 
 impl QueueLink {
     fn to(wire: &Wire) -> Self {
         Self {
-            wire: wire.clone(),
+            wire: wire.tx.clone(),
             online: true,
         }
     }
@@ -688,7 +716,7 @@ impl<C> Handle<Transmit<Bytes>, C> for QueueLink {
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> + Send {
         let sent = match encoded(&frame) {
             Some(bytes) if self.online => {
-                self.wire.push(bytes);
+                let _unread_when_nobody_listens = self.wire.send(bytes);
                 Ok(())
             }
             Some(_) | None => Err(Refused),
@@ -698,9 +726,10 @@ impl<C> Handle<Transmit<Bytes>, C> for QueueLink {
 }
 
 /// Activations claimed across the cluster: the backend every silo's
-/// directory client shares.
-#[derive(Clone, Default)]
-struct Claims(Arc<Mutex<Vec<(Fingerprint, Bytes, Peer)>>>);
+/// directory reaches through its context. Whoever drives a directory's turn
+/// lends it the backend for that turn, so there is one owner and no sharing.
+#[derive(Default)]
+struct Claims(Vec<(Fingerprint, Bytes, Peer)>);
 
 /// The grain directory as one silo sees it: a pinned grain answering where
 /// grains are activated, and claiming activations for its own silo.
@@ -708,7 +737,6 @@ struct Claims(Arc<Mutex<Vec<(Fingerprint, Bytes, Peer)>>>);
 struct Directory {
     /// Silos that may host a grain, at the interface version they run.
     advertised: Vec<(Fingerprint, Bytes, Peer, u16)>,
-    claims: Claims,
     me: Peer,
 }
 
@@ -730,10 +758,9 @@ impl Directory {
         self
     }
 
-    fn of(me: Peer, claims: &Claims) -> Self {
+    fn of(me: Peer) -> Self {
         Self {
             me,
-            claims: claims.clone(),
             ..Self::default()
         }
     }
@@ -770,13 +797,12 @@ impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Directory {
     }
 }
 
-impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Directory {
+impl LocalHandle<Claim<Bytes, Peer>, Claims> for Directory {
     fn handle(
         &mut self,
         claim: Claim<Bytes, Peer>,
-        _: &mut C,
+        Claims(claims): &mut Claims,
     ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, Infallible>> {
-        let mut claims = self.claims.0.lock().unwrap_or_else(PoisonError::into_inner);
         let held = claims
             .iter()
             .find(|(at, key, _)| *at == claim.interface && *key == claim.key);
@@ -792,19 +818,15 @@ impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Directory {
     }
 }
 
-impl<C> LocalHandle<Release<Bytes>, C> for Directory {
+impl LocalHandle<Release<Bytes>, Claims> for Directory {
     fn handle(
         &mut self,
         release: Release<Bytes>,
-        _: &mut C,
+        Claims(claims): &mut Claims,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        self.claims
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(at, key, holder)| {
-                !(*at == release.interface && *key == release.key && *holder == self.me)
-            });
+        claims.retain(|(at, key, holder)| {
+            !(*at == release.interface && *key == release.key && *holder == self.me)
+        });
         ready(Ok(()))
     }
 }
@@ -924,24 +946,48 @@ where
         .map_err(|Refused| Undelivered::new(msg))
 }
 
-/// Reply frames for calls made from this silo, filed by its router.
-#[derive(Clone, Default)]
-struct Awaiting(Arc<Mutex<Vec<Frame<Bytes>>>>);
+/// Where the reply to one call goes: the caller's own reply channel.
+type ReplyTo = (u64, Sender<Frame<Bytes>>);
+
+/// The caller's end of a silo's awaited calls: it registers each call's
+/// correlation and reply channel with the router.
+type Calls = Sender<ReplyTo>;
+
+/// The router's end of the calls made from this silo: it owns the table of
+/// awaited calls, and files each reply frame to the channel registered for
+/// its correlation.
+struct Awaiting {
+    calls: Receiver<ReplyTo>,
+    waiting: Vec<ReplyTo>,
+}
+
+impl Default for Awaiting {
+    fn default() -> Self {
+        awaiting().1
+    }
+}
+
+/// A silo's awaited calls: callers register on the sender, the router files.
+fn awaiting() -> (Calls, Awaiting) {
+    let (calls, registered) = channel();
+    let awaiting = Awaiting {
+        calls: registered,
+        waiting: Vec::new(),
+    };
+    (calls, awaiting)
+}
 
 impl Awaiting {
-    fn file(&self, frame: Frame<Bytes>) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(frame);
-    }
-
-    fn take(&self, correlation: u64) -> Option<Frame<Bytes>> {
-        let mut frames = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = frames.iter().position(|frame| {
-            matches!(frame.header.kind, Kind::Reply(id) | Kind::NoReply(id) if id == correlation)
-        })?;
-        Some(frames.swap_remove(at))
+    fn file(&mut self, frame: Frame<Bytes>) {
+        let (Kind::Reply(correlation) | Kind::NoReply(correlation)) = frame.header.kind else {
+            return;
+        };
+        self.waiting.extend(self.calls.try_iter());
+        let Some(at) = self.waiting.iter().position(|(id, _)| *id == correlation) else {
+            return;
+        };
+        let (_, reply_to) = self.waiting.swap_remove(at);
+        let _caller_gave_up = reply_to.send(frame);
     }
 }
 
@@ -1266,7 +1312,7 @@ fn installation_turn(
 ) -> Result<(), InstallationError> {
     run(send_turn(
         installation,
-        &Saves::default(),
+        &mut 0,
         request,
         cx,
         &mut Replies::default(),
@@ -1280,7 +1326,7 @@ fn known_power(installation: &mut Installation, cx: &mut InstallationCx) -> Opti
     };
     let asked = run(send_turn(
         installation,
-        &Saves::default(),
+        &mut 0,
         get.into(),
         cx,
         &mut replies,
@@ -1310,7 +1356,7 @@ fn a_command_is_located_crosses_the_byte_link_and_runs_on_the_edge() {
     let mut device = Device::default();
     run(local_turn(
         &mut device,
-        &Saves::default(),
+        &mut 0,
         inbound.request,
         &mut edge,
         &mut Replies::default(),
@@ -1394,7 +1440,7 @@ fn a_continuation_delivers_the_device_power_to_the_installation_later() {
     let mut device = Device::default();
     run(local_turn(
         &mut device,
-        &Saves::default(),
+        &mut 0,
         SetPower(Power::On).into(),
         &mut edge,
         &mut Replies::default(),
@@ -1407,7 +1453,7 @@ fn a_continuation_delivers_the_device_power_to_the_installation_later() {
     let mut responder = WireResponder::default();
     let reply = run(local_turn(
         &mut device,
-        &Saves::default(),
+        &mut 0,
         inbound.request,
         &mut edge,
         &mut responder,
@@ -1526,8 +1572,7 @@ fn the_router_drops_one_way_frames_for_other_interfaces_and_unknown_messages() {
 
 /// A reply slot at the caller, filled when the router files the reply.
 struct PendingReply<T> {
-    awaiting: Awaiting,
-    correlation: u64,
+    frame: Receiver<Frame<Bytes>>,
     reply: PhantomData<fn() -> T>,
 }
 
@@ -1535,9 +1580,10 @@ impl<T: DeserializeOwned> Future for PendingReply<T> {
     type Output = Result<T, NoReply>;
 
     fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.awaiting.take(self.correlation) {
-            None => Poll::Pending,
-            Some(frame) => Poll::Ready(match frame.header.kind {
+        match self.frame.try_recv() {
+            Err(TryRecvError::Empty) => Poll::Pending,
+            Err(TryRecvError::Disconnected) => Poll::Ready(Err(NoReply)),
+            Ok(frame) => Poll::Ready(match frame.header.kind {
                 Kind::Reply(_) => Postcard.decode(&frame.payload).map_err(|_| NoReply),
                 Kind::Send
                 | Kind::Call(_)
@@ -1554,7 +1600,7 @@ impl<T: DeserializeOwned> Future for PendingReply<T> {
 /// byte link.
 struct GatewayCx {
     installations: QueueLink,
-    awaiting: Awaiting,
+    calls: Calls,
     next: u64,
 }
 
@@ -1575,13 +1621,16 @@ where
         let Some(frame) = encode_frame::<InstallationApi, M>(kind, to.key(), &msg, None) else {
             return Err(Undelivered::new(msg));
         };
+        let (reply_to, reply) = channel();
+        if self.calls.send((self.next, reply_to)).is_err() {
+            return Err(Undelivered::new(msg));
+        }
         let Ok(Ok(())) = Handle::handle(&mut self.installations, Transmit(frame), &mut ()).await
         else {
             return Err(Undelivered::new(msg));
         };
         Ok(PendingReply {
-            awaiting: self.awaiting.clone(),
-            correlation: self.next,
+            frame: reply,
             reply: PhantomData,
         })
     }
@@ -1591,10 +1640,10 @@ where
 fn a_call_reply_travels_back_through_both_routers() {
     let to_cloud = Wire::default();
     let to_gateway = Wire::default();
-    let gateway_awaiting = Awaiting::default();
+    let (calls, gateway_awaiting) = awaiting();
     let mut gateway = GatewayCx {
         installations: QueueLink::to(&to_cloud),
-        awaiting: gateway_awaiting.clone(),
+        calls,
         next: 0,
     };
     let mut cloud = InstallationCx::new(SiloCx::new(Directory::default()));
@@ -1614,7 +1663,7 @@ fn a_call_reply_travels_back_through_both_routers() {
     let mut responder = WireResponder::default();
     let reply = run(send_turn(
         &mut installation,
-        &Saves::default(),
+        &mut 0,
         inbound.request,
         &mut cloud,
         &mut responder,
@@ -1720,7 +1769,7 @@ fn an_in_process_continuation_builds_its_outcome_without_a_codec() {
     let mut device = Device::default();
     run(local_turn(
         &mut device,
-        &Saves::default(),
+        &mut 0,
         SetPower(Power::On).into(),
         &mut edge,
         &mut Replies::default(),
@@ -1759,28 +1808,28 @@ fn fingerprints_tell_generic_interfaces_apart() {
 
 #[test]
 fn a_second_silo_cannot_claim_an_activation_until_it_is_released() {
-    let claims = Claims::default();
-    let mut cloud_a = Directory::of("cloud-a", &claims);
-    let mut cloud_b = Directory::of("cloud-b", &claims);
+    let mut claims = Claims::default();
+    let mut cloud_a = Directory::of("cloud-a");
+    let mut cloud_b = Directory::of("cloud-b");
     let interface = Fingerprint::interface::<InstallationApi>();
     let key = encoded(&InstallationId(1)).unwrap();
-    let claim = |directory: &mut Directory| {
+    let claim = |directory: &mut Directory, claims: &mut Claims| {
         let Ok(outcome) = run(LocalHandle::handle(
             directory,
             Claim::new(interface, key.clone()),
-            &mut (),
+            claims,
         ));
         outcome
     };
 
-    assert_eq!(claim(&mut cloud_a), Ok(()));
-    assert_eq!(claim(&mut cloud_b), Err(Claimed("cloud-a")));
+    assert_eq!(claim(&mut cloud_a, &mut claims), Ok(()));
+    assert_eq!(claim(&mut cloud_b, &mut claims), Err(Claimed("cloud-a")));
     let release = Release {
         interface,
         key: key.clone(),
     };
-    let Ok(()) = run(LocalHandle::handle(&mut cloud_a, release, &mut ()));
-    assert_eq!(claim(&mut cloud_b), Ok(()));
+    let Ok(()) = run(LocalHandle::handle(&mut cloud_a, release, &mut claims));
+    assert_eq!(claim(&mut cloud_b, &mut claims), Ok(()));
 }
 
 #[test]

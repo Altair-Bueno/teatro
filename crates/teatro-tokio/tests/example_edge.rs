@@ -6,10 +6,9 @@
 
 extern crate alloc;
 
-use alloc::rc::Rc;
-use core::cell::RefCell;
 use core::future::{Future, ready};
 use core::time::Duration;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
@@ -20,14 +19,50 @@ use teatro::{GrainId, NoReply, Undelivered};
 use teatro_silo::{Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local};
 use teatro_tokio::{MemoryStore, Timers, TokioLocal};
 
-/// An I2C register file standing in for the HVAC unit.
-#[derive(Clone)]
-struct Registers(Rc<RefCell<[u8; 256]>>);
+/// The HVAC unit behind an I2C bus: a register file owned by the bus grain.
+/// It reports every value written to the power register on `written`, and
+/// applies values sent on `drift` before its next transaction, as a unit
+/// changed by hand would.
+struct Registers {
+    values: [u8; 256],
+    written: mpsc::Sender<u8>,
+    drift: mpsc::Receiver<u8>,
+}
 
-impl Default for Registers {
-    fn default() -> Self {
-        Self(Rc::new(RefCell::new([0; 256])))
+/// The test's side of a [`Registers`].
+struct Unit {
+    written: mpsc::Receiver<u8>,
+    drift: mpsc::Sender<u8>,
+}
+
+impl Unit {
+    /// Values written to the power register since the last call.
+    fn writes(&self) -> Vec<u8> {
+        self.written.try_iter().collect()
     }
+
+    /// Set the power register behind the bus grain's back.
+    fn drift(&self, value: u8) {
+        assert!(self.drift.send(value).is_ok(), "the unit is gone");
+    }
+}
+
+/// A unit and the register file its bus grain owns.
+fn hvac_unit() -> (Registers, Unit) {
+    let (written, observed) = mpsc::channel();
+    let (drift, drifted) = mpsc::channel();
+    let registers = Registers {
+        values: [0; 256],
+        written,
+        drift: drifted,
+    };
+    (
+        registers,
+        Unit {
+            written: observed,
+            drift,
+        },
+    )
 }
 
 impl ErrorType for Registers {
@@ -40,21 +75,27 @@ impl I2c for Registers {
         _: u8,
         operations: &mut [Operation<'_>],
     ) -> impl Future<Output = Result<(), ErrorKind>> {
-        let mut registers = self.0.borrow_mut();
+        let power = usize::from(POWER_REGISTER);
+        for value in self.drift.try_iter() {
+            self.values[power] = value;
+        }
         let mut cursor = 0;
         for operation in operations {
             match operation {
                 Operation::Write([register, values @ ..]) => {
                     cursor = usize::from(*register);
                     for value in values {
-                        registers[cursor] = *value;
+                        self.values[cursor] = *value;
+                        if cursor == power {
+                            let _test_gone = self.written.send(*value);
+                        }
                         cursor += 1;
                     }
                 }
                 Operation::Write([]) => {}
                 Operation::Read(buffer) => {
                     let len = buffer.len();
-                    buffer.copy_from_slice(&registers[cursor..cursor + len]);
+                    buffer.copy_from_slice(&self.values[cursor..cursor + len]);
                 }
             }
         }
@@ -107,7 +148,7 @@ routes! {
 
 const DEVICE: DeviceId = DeviceId(3);
 
-fn edge(unit: &Registers) -> (&'static Edge, Client<Edge>) {
+fn edge(registers: Registers) -> (&'static Edge, Client<Edge>) {
     let mut boot = Boot::new();
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding: TokioLocal::current().unwrap(),
@@ -122,7 +163,7 @@ fn edge(unit: &Registers) -> (&'static Edge, Client<Edge>) {
         buses: local::pin(
             &mut boot,
             HostConfig::default(),
-            [(DEVICE, HvacBus::new(unit.clone(), 0x42))],
+            [(DEVICE, HvacBus::new(registers, 0x42))],
         ),
         timers: local::pin_all(
             &mut boot,
@@ -150,8 +191,8 @@ async fn switch(client: Client<Edge>, device: DeviceId, to: Power) -> Result<(),
 
 #[tokio::test(start_paused = true)]
 async fn a_device_switches_its_unit_and_remembers_the_power() {
-    let unit = Registers::default();
-    let (silo, client) = edge(&unit);
+    let (registers, unit) = hvac_unit();
+    let (silo, client) = edge(registers);
     silo.binding()
         .run_until(async {
             assert_eq!(power(client, DEVICE).await, Ok(None));
@@ -159,12 +200,12 @@ async fn a_device_switches_its_unit_and_remembers_the_power() {
             assert_eq!(power(client, DEVICE).await, Ok(Some(Power::On)));
         })
         .await;
-    assert_eq!(unit.0.borrow()[usize::from(POWER_REGISTER)], 1);
+    assert_eq!(unit.writes(), [1]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_device_without_a_bus_on_this_silo_is_never_activated() {
-    let (silo, client) = edge(&Registers::default());
+    let (silo, client) = edge(hvac_unit().0);
     let elsewhere = GrainId::<DeviceApi>::new(DeviceId(4));
     let undelivered = client.post(&elsewhere, SetPower(Power::On));
     assert_eq!(
@@ -183,16 +224,21 @@ async fn a_device_without_a_bus_on_this_silo_is_never_activated() {
 
 #[tokio::test(start_paused = true)]
 async fn the_read_back_timer_restores_a_unit_that_drifted() {
-    let unit = Registers::default();
-    let (silo, client) = edge(&unit);
+    let (registers, unit) = hvac_unit();
+    let (silo, client) = edge(registers);
     let started = Instant::now();
     silo.binding()
         .run_until(async {
             assert_eq!(switch(client, DEVICE, Power::On).await, Ok(()));
-            unit.0.borrow_mut()[usize::from(POWER_REGISTER)] = 0;
+            assert_eq!(unit.writes(), [1]);
+            unit.drift(0);
             tokio::time::sleep(VERIFY_AFTER + Duration::from_millis(300)).await;
         })
         .await;
-    assert_eq!(unit.0.borrow()[usize::from(POWER_REGISTER)], 1);
+    assert_eq!(
+        unit.writes(),
+        [1],
+        "the read-back restored the drifted unit"
+    );
     assert!(started.elapsed() < VERIFY_AFTER, "time was paused");
 }
