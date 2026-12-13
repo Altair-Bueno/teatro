@@ -32,7 +32,8 @@ pub use directory::{
     Release, Silos,
 };
 pub use link::{
-    Continuation, Frame, Header, IngressApi, Kind, LinkApi, Receive, Refused, Transmit,
+    Continuation, Frame, Header, IngressApi, IngressRequest, Kind, LinkApi, Loss, Receive,
+    Refused, Transmit, Undeliverable,
 };
 pub use reminder::{
     Forget, LocalForget, LocalRemind, Register, Remind, ReminderApi, ReminderName, ReminderRequest,

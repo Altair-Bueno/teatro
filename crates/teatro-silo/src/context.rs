@@ -8,7 +8,9 @@ use core::time::Duration;
 
 use futures_util::future::{Either, select};
 use teatro::runtime::{Encode, Fingerprint, Respond};
-use teatro::system::{Continuation, Frame, IngressApi, LinkApi, Receive, Spawn as Run, SpawnApi};
+use teatro::system::{
+    Continuation, Frame, IngressApi, LinkApi, Receive, Spawn as Run, SpawnApi, Undeliverable,
+};
 use teatro::{
     Accepts, Activation, CallInto, Caller, Capability, Clock, ForKey, GrainId, GrainInterface,
     LocalCallInto, LocalCaller, LocalForKey, LocalMessenger, LocalOnSilo, Message, Messenger,
@@ -849,7 +851,7 @@ impl<S: Silo> Client<S> {
             (),
             Receive { from, frame },
             None,
-            ignored,
+            ignored_into,
         );
         async move { received.await.map_err(|Receive { frame, .. }| frame) }
     }
@@ -878,10 +880,68 @@ impl<S: Silo> Client<S> {
             (),
             Receive { from, frame },
             None,
-            ignored,
+            ignored_into,
         );
         async move { received.await.map_err(|Receive { frame, .. }| frame) }
     }
+
+    /// Tell the silo's [`on_undelivered`](crate::Boot::on_undelivered)
+    /// hooks of a frame a link took but could not carry, through the
+    /// silo's ingress grain, as a future that stays on the current thread.
+    ///
+    /// # Errors
+    ///
+    /// Hands the report back when the silo has no network, or its ingress
+    /// mailbox closed or stayed full until the response timeout.
+    pub fn undelivered_local(
+        &self,
+        undeliverable: Undeliverable<PeerOf<S>>,
+    ) -> impl Future<Output = Result<(), Undeliverable<PeerOf<S>>>> + use<S> {
+        local::to_pinned(
+            self.silo,
+            crate::cluster::ingress::<S>,
+            (),
+            undeliverable,
+            None,
+            ignored_into,
+        )
+    }
+
+    /// [`undelivered_local`](Self::undelivered_local), as a future that
+    /// moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands the report back when the silo cannot take it.
+    pub fn undelivered(
+        &self,
+        undeliverable: Undeliverable<PeerOf<S>>,
+    ) -> impl Future<Output = Result<(), Undeliverable<PeerOf<S>>>> + Send + use<S>
+    where
+        S: Sync,
+        ChannelsOf<S>: SendChannels,
+        <S::Binding as Binding>::Sleep: Send,
+        Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    {
+        shared::to_pinned(
+            self.silo,
+            crate::cluster::ingress::<S>,
+            (),
+            undeliverable,
+            None,
+            ignored_into,
+        )
+    }
+}
+
+/// A request nobody awaits the outcome of, converted into its interface's
+/// request.
+fn ignored_into<I: GrainInterface, S: Silo, T: Into<I::Request>>(
+    key: I::Key,
+    value: T,
+) -> Envelope<I, S> {
+    ignored(key, value.into())
 }
 
 /// A request nobody awaits the outcome of.

@@ -15,9 +15,10 @@ use teatro::runtime::{
     Access, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint, Respond,
 };
 use teatro::system::{
-    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Locate, Release, SpawnApi,
-    StoreApi,
+    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Frame, Header, Kind,
+    LinkApi, Locate, Loss, Release, SpawnApi, StoreApi, Transmit, Undeliverable,
 };
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use teatro::{
     Accepts, Activated, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply, OnSilo, Pinned,
     SiloOnly, Virtual,
@@ -408,7 +409,22 @@ struct Node {
     tallies: Host<TallyApi, Self>,
     store: Host<StoreApi<Tally>, Self>,
     registry: Host<RegistryApi, Self>,
+    links: Option<Host<LinkApi<Bytes, Peer>, Self>>,
+    lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     network: Option<Network<Self>>,
+}
+
+impl Route<LinkApi<Bytes, Peer>> for Node {
+    fn host(&self) -> &Host<LinkApi<Bytes, Peer>, Self> {
+        self.links.as_ref().unwrap()
+    }
+}
+
+/// Tell the test of a frame the silo reports undelivered.
+fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
+    if let Some(lost) = &silo.lost {
+        let _test_gone = lost.send(undeliverable.clone());
+    }
 }
 
 impl Silo for Node {
@@ -478,7 +494,26 @@ fn node_with(
     shared: Option<&'static Node>,
     settings: &TonicConfig,
 ) -> (&'static Node, Boot<Node>) {
+    build(me, hosts, shared, settings, None)
+}
+
+/// [`node`], telling `lost` of every frame it reports undelivered.
+fn reporting(
+    me: Peer,
+    lost: UnboundedSender<Undeliverable<Peer>>,
+) -> (&'static Node, Boot<Node>) {
+    build(me, false, None, &localhost(), Some(lost))
+}
+
+fn build(
+    me: Peer,
+    hosts: bool,
+    shared: Option<&'static Node>,
+    settings: &TonicConfig,
+    lost: Option<UnboundedSender<Undeliverable<Peer>>>,
+) -> (&'static Node, Boot<Node>) {
     let mut boot = Boot::new();
+    boot.on_undelivered(report);
     let config = HostConfig::default;
     let store = shared
         .and_then(|other| other.store.share())
@@ -487,6 +522,7 @@ fn node_with(
         .and_then(|other| other.registry.share())
         .unwrap_or_else(|| shared::pin_all(&mut boot, config(), Registry::default()));
     let links = shared::pin_all(&mut boot, config(), TonicLink::new(me.clone(), settings));
+    let link_host = links.share();
     let directory = shared::pin_all(&mut boot, config(), View { me: me.clone() });
     let tallies = if hosts {
         shared::host_virtual::<Tally, _>(&mut boot, config())
@@ -515,6 +551,8 @@ fn node_with(
         tallies,
         store,
         registry,
+        links: link_host,
+        lost,
         network: Some(network),
     }));
     (silo, boot)
@@ -770,6 +808,46 @@ async fn calls_to_unreachable_silos_answer_no_reply_early() {
         "{:?}",
         asked.elapsed()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_links_could_not_carry_are_reported() {
+    let (ear, gone) = (listener(), listener());
+    let (tx, mut rx) = unbounded_channel();
+    let (silo, boot) = reporting(ear.me().clone(), tx);
+    let dead = gone.me().clone();
+    drop(gone);
+    let _running = serve(silo, boot, ear);
+    let header = Header {
+        interface: Fingerprint::interface::<TallyApi>(),
+        version: TallyApi::VERSION,
+        message: Fingerprint::message::<Bump>(),
+        kind: Kind::Delivery,
+        ttl: None,
+        hops: 0,
+    };
+    let frame = Frame {
+        header,
+        key: Bytes::new(),
+        payload: Bytes::new(),
+        continuation: None,
+        peer: None,
+    };
+    let link = GrainId::<LinkApi<Bytes, Peer>>::new(dead);
+    let taken = Client::new(silo)
+        .request(&link, Transmit(frame))
+        .await
+        .unwrap()
+        .reply()
+        .await;
+    assert_eq!(taken, Ok(Ok(())));
+    let lost = tokio::time::timeout(RESPONSE_TIMEOUT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lost.header, header);
+    assert_eq!(lost.loss, Loss::Lost);
+    assert_eq!(&lost.origin, silo.network.as_ref().unwrap().me());
 }
 
 #[cfg(feature = "tls")]

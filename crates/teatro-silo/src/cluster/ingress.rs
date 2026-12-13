@@ -83,7 +83,7 @@ pub(crate) fn route<S: Silo>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<
         .ingress
         .try_deliver(silo, (), Receive { from, frame }, |key, request| Envelope {
             key,
-            request,
+            request: request.into(),
             sink: Sink::ignore(),
             deadline: None,
         })
@@ -177,8 +177,8 @@ macro_rules! flavor {
 
             use teatro::runtime::{Access, Decode, DecodeRequest, Fingerprint, Respond, $dispatch};
             use teatro::system::{
-                Advertise, Continuation, Frame, Header, IngressApi, Kind, Lapsed, Locate, Receive,
-                Spawn as Run, SpawnApi, Transmit,
+                Advertise, Continuation, Frame, Header, IngressApi, IngressRequest, Kind, Lapsed,
+                Locate, Receive, Spawn as Run, SpawnApi, Transmit, Undeliverable,
             };
             use teatro::GrainInterface;
 
@@ -798,30 +798,44 @@ macro_rules! flavor {
                 S: Route<SpawnApi<$task>>,
                 $($bounds)*
             {
-                fn access(_: &Receive<BufferOf<S>, PeerOf<S>>) -> Access {
+                fn access(_: &IngressRequest<BufferOf<S>, PeerOf<S>>) -> Access {
                     Access::Write
                 }
 
                 fn dispatch(
                     &mut self,
-                    Receive { from, frame }: Receive<BufferOf<S>, PeerOf<S>>,
+                    request: IngressRequest<BufferOf<S>, PeerOf<S>>,
                     cx: &mut Cx<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
                     responder: &mut Responder<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
                 ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                    Respond::<Receive<BufferOf<S>, PeerOf<S>>>::respond(responder, ());
                     let silo = cx.silo();
+                    let received = match request {
+                        IngressRequest::Receive(Receive { from, frame }) => {
+                            Respond::<Receive<BufferOf<S>, PeerOf<S>>>::respond(responder, ());
+                            Some((from, frame))
+                        }
+                        IngressRequest::Undelivered(undeliverable) => {
+                            Respond::<Undeliverable<PeerOf<S>>>::respond(responder, ());
+                            for hook in self.undelivered {
+                                hook(silo, &undeliverable);
+                            }
+                            None
+                        }
+                    };
                     async move {
-                        self.receive(silo, from, frame).await;
+                        if let Some((from, frame)) = received {
+                            self.receive(silo, from, frame).await;
+                        }
                         Ok(())
                     }
                 }
 
                 fn query(
                     &self,
-                    request: Receive<BufferOf<S>, PeerOf<S>>,
+                    request: IngressRequest<BufferOf<S>, PeerOf<S>>,
                     _: &mut Cx<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
                     _: &mut Responder<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
-                ) -> impl Future<Output = Result<Result<(), Infallible>, Receive<BufferOf<S>, PeerOf<S>>>> $($send)* {
+                ) -> impl Future<Output = Result<Result<(), Infallible>, IngressRequest<BufferOf<S>, PeerOf<S>>>> $($send)* {
                     core::future::ready(Err(request))
                 }
             }

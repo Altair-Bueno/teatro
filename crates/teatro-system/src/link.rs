@@ -173,9 +173,71 @@ impl<B: 'static, P: 'static> GrainInterface for IngressApi<B, P> {
     const NAME: &'static str = "teatro.ingress";
     const VERSION: u16 = 1;
     type Key = ();
-    type Request = Receive<B, P>;
+    type Request = IngressRequest<B, P>;
     type Placement = SiloOnly;
 }
+
+/// Mailbox of [`IngressApi`].
+#[derive(Debug)]
+pub enum IngressRequest<B, P> {
+    /// See [`Receive`].
+    Receive(Receive<B, P>),
+    /// See [`Undeliverable`].
+    Undelivered(Undeliverable<P>),
+}
+
+impl<B, P> From<Receive<B, P>> for IngressRequest<B, P> {
+    fn from(msg: Receive<B, P>) -> Self {
+        Self::Receive(msg)
+    }
+}
+
+impl<B, P> From<Undeliverable<P>> for IngressRequest<B, P> {
+    fn from(msg: Undeliverable<P>) -> Self {
+        Self::Undelivered(msg)
+    }
+}
+
+/// Why a frame never reached its grain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Loss {
+    /// No grain the silo serves to other silos is of the frame's
+    /// interface, and the directory knows no other silo for it.
+    Unserved,
+    /// The frame's key, message or continuation could not be decoded.
+    Undecodable,
+    /// The grain could not take it: its silo may not host it, no
+    /// activation could start, or its mailbox stayed full.
+    Refused,
+    /// It was forwarded as often as the silo allows, chasing a grain that
+    /// kept moving.
+    Forwarded,
+    /// No link would carry it on to the silo holding the grain.
+    Unreachable,
+    /// A link took it, but the peer never received it, and it could not be
+    /// sent anywhere else.
+    Lost,
+}
+
+/// A frame that never reached its grain. The silo's network reports the
+/// frames it drops itself; links report the frames they took but could not
+/// carry, by sending this to the silo's ingress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undeliverable<P> {
+    /// Routing information of the frame.
+    pub header: Header,
+    /// The silo that sent the frame first.
+    pub origin: P,
+    /// Why it was dropped.
+    pub loss: Loss,
+}
+
+impl<P: 'static> Message for Undeliverable<P> {
+    const NAME: &'static str = "teatro.ingress.undelivered";
+    type Reply = ();
+}
+
+impl<B: 'static, P: 'static> Accepts<Undeliverable<P>> for IngressApi<B, P> {}
 
 /// A frame received from a peer.
 #[derive(Debug)]

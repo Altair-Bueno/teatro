@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use teatro::runtime::{Access, Dispatch, Respond};
-use teatro::system::{Frame, IngressApi, Kind, LinkApi, Refused, Transmit};
+use teatro::system::{Frame, IngressApi, Kind, LinkApi, Loss, Refused, Transmit, Undeliverable};
 use teatro::{Activation as _, Grain, Pinned};
 use teatro_silo::{
     Binding, Client, Cluster, Cx, Envelope, Mailbox, Responder, SendChannels, Silo, Spawn,
@@ -206,6 +206,7 @@ async fn deliver<S>(
 {
     let header = frame.header;
     let key = frame.key.clone();
+    let origin = frame.peer.clone();
     let started = silo.binding().now();
     let resend = matches!(header.kind, Kind::Send).then(|| frame.clone());
     let mut request = Request::new(Delivery {
@@ -249,7 +250,14 @@ async fn deliver<S>(
         && let Some(frame) = wire::resend(frame, elapsed)
     {
         let _ingress_full = here.receive(me, frame).await;
+        return;
     }
+    let lost = Undeliverable {
+        header,
+        origin: origin.unwrap_or(me),
+        loss: Loss::Lost,
+    };
+    let _ingress_full = here.undelivered(lost).await;
 }
 
 impl<S> Dispatch<Cx<S, LinkApi<Bytes, Peer>>, Responder<S, LinkApi<Bytes, Peer>>> for TonicLink
