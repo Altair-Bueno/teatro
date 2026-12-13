@@ -1,15 +1,23 @@
-//! Store grains driven turn by turn, as a silo's runtime would.
+//! Store grains driven turn by turn, as a silo's runtime would, reaching a
+//! database grain that runs on a thread of its own.
 
 use core::any::Any;
-use core::future::Future;
-use core::time::Duration;
+use core::future::{Future, ready};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use teatro_core::runtime::{Codec, Decode, Dispatch, Encode, LocalDispatch, Respond};
-use teatro_core::{Activation, Anywhere, Grain, GrainId, GrainInterface, Message, Virtual};
+use teatro_core::{
+    Accepts, Activation, Anywhere, Grain, GrainId, GrainInterface, LocalOnSilo, Message, NoReply,
+    OnSilo, Virtual,
+};
 use teatro_system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
-use teatro_turso::{StoreError, StoreGrain, TursoConfig, TursoStore};
+use teatro_turso::{
+    Database, DatabaseApi, DatabaseConfig, DatabaseRequest, LoadRow, RowId, SaveRow, StoreError,
+    StoreGrain, TursoConfig, TursoStore,
+};
 
 struct Postcard;
 
@@ -91,21 +99,6 @@ impl Grain for Blob {
 
 impl Virtual for Blob {}
 
-struct Cx<G: Virtual>(GrainId<StoreApi<G>>);
-
-impl<G: Virtual> Cx<G> {
-    fn of(key: <G::Interface as GrainInterface>::Key) -> Self {
-        Self(GrainId::new(GrainId::new(key)))
-    }
-}
-
-impl<G: Virtual> Activation for Cx<G> {
-    type Interface = StoreApi<G>;
-    fn id(&self) -> &GrainId<StoreApi<G>> {
-        &self.0
-    }
-}
-
 #[derive(Default)]
 struct Replies(Vec<Box<dyn Any + Send>>);
 
@@ -127,10 +120,189 @@ impl Replies {
     }
 }
 
+type Answer = Result<Box<dyn Any + Send>, NoReply>;
+
+/// A request to the database grain and where its reply goes.
+type Job = (DatabaseRequest, mpsc::Sender<Answer>);
+
+/// The database grain running turn after turn on a thread of its own, as
+/// a silo hosts it, fed over a channel.
+struct DatabaseThread {
+    jobs: mpsc::Sender<Job>,
+    thread: JoinHandle<()>,
+}
+
+impl DatabaseThread {
+    fn start(mut database: Database) -> Self {
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let thread = std::thread::spawn(move || {
+            for (request, reply_to) in inbox {
+                let mut replies = Replies::default();
+                let outcome = pollster::block_on(LocalDispatch::<(), Replies>::dispatch(
+                    &mut database,
+                    request,
+                    &mut (),
+                    &mut replies,
+                ));
+                let answer = outcome
+                    .map_err(|_| NoReply)
+                    .and_then(|()| replies.0.pop().ok_or(NoReply));
+                let _caller_gone = reply_to.send(answer);
+            }
+        });
+        Self { jobs, thread }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a crashed database grain fails the test"
+    )]
+    fn stop(self) {
+        drop(self.jobs);
+        self.thread.join().expect("the database grain stops");
+    }
+}
+
+fn call<M>(jobs: &mpsc::Sender<Job>, msg: M) -> Result<M::Reply, NoReply>
+where
+    M: Message<Reply: Send>,
+    DatabaseRequest: From<M>,
+{
+    let (reply_to, replied) = mpsc::channel();
+    jobs.send((msg.into(), reply_to)).map_err(|_| NoReply)?;
+    let answer = replied.recv().map_err(|_| NoReply)??;
+    answer.downcast().map(|reply| *reply).map_err(|_| NoReply)
+}
+
+/// The context of a store turn: the stored grain's id and the way to the
+/// database grain.
+struct Cx<G: Virtual> {
+    id: GrainId<StoreApi<G>>,
+    database: mpsc::Sender<Job>,
+}
+
+impl<G: Virtual> Activation for Cx<G> {
+    type Interface = StoreApi<G>;
+    fn id(&self) -> &GrainId<StoreApi<G>> {
+        &self.id
+    }
+}
+
+impl<G, M> LocalOnSilo<DatabaseApi, M> for Cx<G>
+where
+    G: Virtual,
+    M: Message<Reply: Send>,
+    DatabaseApi: Accepts<M>,
+    DatabaseRequest: From<M>,
+{
+    fn call_local(&mut self, (): &(), msg: M) -> impl Future<Output = Result<M::Reply, NoReply>> {
+        ready(call(&self.database, msg))
+    }
+}
+
+impl<G, M> OnSilo<DatabaseApi, M> for Cx<G>
+where
+    G: Virtual,
+    M: Message<Reply: Send>,
+    DatabaseApi: Accepts<M>,
+    DatabaseRequest: From<M>,
+{
+    fn call_local(
+        &mut self,
+        (): &(),
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, NoReply>> + Send {
+        ready(call(&self.database, msg))
+    }
+}
+
+/// A database grain and the store whose grains use it.
+struct Fixture {
+    raw: Option<turso::Database>,
+    database: DatabaseThread,
+    store: TursoStore<Postcard>,
+}
+
+impl Fixture {
+    /// An in-memory database the test can also reach through connections
+    /// of its own.
+    #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+    fn memory(database: &DatabaseConfig, store: &TursoConfig) -> Self {
+        let raw = pollster::block_on(turso::Builder::new_local(":memory:").build());
+        let raw = raw.expect("opened");
+        let grain = pollster::block_on(Database::new(&raw, database)).expect("a table");
+        Self {
+            raw: Some(raw),
+            database: DatabaseThread::start(grain),
+            store: TursoStore::new(Postcard, store),
+        }
+    }
+
+    #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+    fn file(path: &str) -> Self {
+        let grain = pollster::block_on(Database::open(path, &DatabaseConfig::default()));
+        Self {
+            raw: None,
+            database: DatabaseThread::start(grain.expect("opened")),
+            store: TursoStore::new(Postcard, &TursoConfig::default()),
+        }
+    }
+
+    #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+    fn connect(&self) -> Result<turso::Connection, turso::Error> {
+        self.raw.as_ref().expect("an in-memory fixture").connect()
+    }
+
+    fn grain<G: Virtual>(&self) -> Store<G> {
+        Store {
+            grain: self.store.grain(),
+            database: self.database.jobs.clone(),
+        }
+    }
+
+    fn call<M>(&self, msg: M) -> Result<M::Reply, NoReply>
+    where
+        M: Message<Reply: Send>,
+        DatabaseRequest: From<M>,
+    {
+        call(&self.database.jobs, msg)
+    }
+
+    fn count(&self, sql: &str) -> Result<Option<i64>, turso::Error> {
+        pollster::block_on(async {
+            let connection = self.connect()?;
+            let mut rows = connection.query(sql, ()).await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            Ok(row.get_value(0)?.as_integer().copied())
+        })
+    }
+
+    fn close(self) {
+        self.database.stop();
+    }
+}
+
+/// A store grain and the way to the database grain it uses.
+struct Store<G> {
+    grain: StoreGrain<G, Postcard>,
+    database: mpsc::Sender<Job>,
+}
+
+impl<G: Virtual> Store<G> {
+    fn cx(&self, key: <G::Interface as GrainInterface>::Key) -> Cx<G> {
+        Cx {
+            id: GrainId::new(GrainId::new(key)),
+            database: self.database.clone(),
+        }
+    }
+}
+
 type Failure = StoreError<postcard::Error>;
 
 fn turn<G>(
-    store: &mut StoreGrain<G, Postcard>,
+    store: &mut Store<G>,
     key: <G::Interface as GrainInterface>::Key,
     request: impl Into<StoreRequest<G>>,
 ) -> (Result<(), Failure>, Replies)
@@ -139,9 +311,9 @@ where
     <G::Interface as GrainInterface>::Key: Serialize,
 {
     let mut replies = Replies::default();
-    let mut cx = Cx::<G>::of(key);
+    let mut cx = store.cx(key);
     let outcome = pollster::block_on(LocalDispatch::dispatch(
-        store,
+        &mut store.grain,
         request.into(),
         &mut cx,
         &mut replies,
@@ -150,10 +322,7 @@ where
 }
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
-fn load<G>(
-    store: &mut StoreGrain<G, Postcard>,
-    key: <G::Interface as GrainInterface>::Key,
-) -> Option<(G, ETag)>
+fn load<G>(store: &mut Store<G>, key: <G::Interface as GrainInterface>::Key) -> Option<(G, ETag)>
 where
     G: Virtual + Serialize + DeserializeOwned + Send,
     <G::Interface as GrainInterface>::Key: Serialize,
@@ -165,7 +334,7 @@ where
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
 fn save<G>(
-    store: &mut StoreGrain<G, Postcard>,
+    store: &mut Store<G>,
     key: <G::Interface as GrainInterface>::Key,
     grain: G,
     expected: Option<ETag>,
@@ -181,7 +350,7 @@ where
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
 fn clear<G>(
-    store: &mut StoreGrain<G, Postcard>,
+    store: &mut Store<G>,
     key: <G::Interface as GrainInterface>::Key,
     expected: ETag,
 ) -> Result<(), Conflict>
@@ -194,32 +363,27 @@ where
     replies.take()
 }
 
-#[expect(clippy::expect_used, reason = "a failed setup fails the test")]
-fn memory_with(config: TursoConfig) -> TursoStore<Postcard> {
-    pollster::block_on(TursoStore::memory(Postcard, config)).expect("in-memory database")
+fn memory_with(database: &DatabaseConfig, store: &TursoConfig) -> Fixture {
+    Fixture::memory(database, store)
 }
 
-fn memory() -> TursoStore<Postcard> {
-    memory_with(TursoConfig::default())
-}
-
-#[expect(clippy::expect_used, reason = "a failed setup fails the test")]
-fn grain<G: Virtual>(store: &TursoStore<Postcard>) -> StoreGrain<G, Postcard> {
-    store.grain().expect("a connection")
+fn memory() -> Fixture {
+    memory_with(&DatabaseConfig::default(), &TursoConfig::default())
 }
 
 #[test]
 fn every_request_is_a_write_turn_and_query_hands_it_back() {
-    let store = grain::<Counter>(&memory());
+    let fixture = memory();
+    let store = fixture.grain::<Counter>();
     let request = StoreRequest::Load(Load::new());
     assert_eq!(
         <StoreGrain<Counter, Postcard> as LocalDispatch<Cx<Counter>, Replies>>::access(&request),
         teatro_core::runtime::Access::Write
     );
     let handed_back = pollster::block_on(LocalDispatch::query(
-        &store,
+        &store.grain,
         request,
-        &mut Cx::<Counter>::of(1),
+        &mut store.cx(1),
         &mut Replies::default(),
     ));
     assert!(matches!(handed_back, Err(StoreRequest::Load(_))));
@@ -227,13 +391,13 @@ fn every_request_is_a_write_turn_and_query_hands_it_back() {
 
 #[test]
 fn a_grain_never_stored_loads_as_none() {
-    let mut store = grain::<Counter>(&memory());
+    let mut store = memory().grain::<Counter>();
     assert_eq!(load(&mut store, 7), None);
 }
 
 #[test]
 fn a_saved_grain_loads_back_with_its_tag() {
-    let mut store = grain::<Counter>(&memory());
+    let mut store = memory().grain::<Counter>();
     let saved = save(&mut store, 7, Counter(42), None);
     assert_eq!(saved.grain, Counter(42));
     let tag = saved.outcome.expect("a new grain is saved");
@@ -247,7 +411,7 @@ fn a_saved_grain_loads_back_with_its_tag() {
 
 #[test]
 fn a_stale_tag_conflicts_and_hands_the_grain_back() {
-    let mut store = grain::<Counter>(&memory());
+    let mut store = memory().grain::<Counter>();
     let first = save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
@@ -263,7 +427,7 @@ fn a_stale_tag_conflicts_and_hands_the_grain_back() {
 
 #[test]
 fn saving_a_new_grain_over_a_stored_one_conflicts() {
-    let mut store = grain::<Counter>(&memory());
+    let mut store = memory().grain::<Counter>();
     let tag = save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
@@ -276,7 +440,7 @@ fn saving_a_new_grain_over_a_stored_one_conflicts() {
 
 #[test]
 fn saving_with_a_tag_a_grain_never_stored_conflicts() {
-    let mut store = grain::<Counter>(&memory());
+    let mut store = memory().grain::<Counter>();
     let saved = save(&mut store, 7, Counter(1), Some(ETag(1)));
     assert_eq!(saved.outcome, Err(Conflict));
     assert_eq!(load(&mut store, 7), None);
@@ -284,7 +448,7 @@ fn saving_with_a_tag_a_grain_never_stored_conflicts() {
 
 #[test]
 fn clear_compares_the_tag() {
-    let mut store = grain::<Counter>(&memory());
+    let mut store = memory().grain::<Counter>();
     let tag = save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
@@ -299,13 +463,13 @@ fn clear_compares_the_tag() {
 
 #[test]
 fn clearing_a_grain_never_stored_conflicts() {
-    let mut store = grain::<Counter>(&memory());
+    let mut store = memory().grain::<Counter>();
     assert_eq!(clear(&mut store, 7, ETag(1)), Err(Conflict));
 }
 
 #[test]
 fn a_tag_from_before_a_clear_never_matches_again() {
-    let mut store = grain::<Counter>(&memory());
+    let mut store = memory().grain::<Counter>();
     let old = save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
@@ -323,20 +487,36 @@ fn a_tag_from_before_a_clear_never_matches_again() {
 }
 
 #[test]
-fn an_unreadable_stored_value_fails_the_turn() {
-    let handle = memory();
-    let mut store = grain::<Counter>(&handle);
-    save(&mut store, 7, Counter(1), None)
+fn the_database_grain_stores_rows_by_interface_and_encoded_key() {
+    let fixture = memory();
+    let mut store = fixture.grain::<Counter>();
+    let tag = save(&mut store, 7, Counter(5), None)
         .outcome
         .expect("saved");
-    pollster::block_on(async {
-        handle
-            .connect()
-            .expect("a connection")
-            .execute("UPDATE teatro_grains SET value = x''", ())
-            .await
-    })
-    .expect("corrupted");
+    let key = postcard::to_allocvec(&7_u32).expect("an encoded key");
+
+    let row = fixture.call(LoadRow(RowId::of::<CounterApi>(key.clone())));
+    let expected = postcard::to_allocvec(&Counter(5)).expect("an encoded grain");
+    assert_eq!(row, Ok(Some((expected, tag))));
+    assert_eq!(
+        fixture.call(LoadRow(RowId::of::<ThermostatApi>(key))),
+        Ok(None)
+    );
+}
+
+#[test]
+fn an_unreadable_stored_value_fails_the_turn() {
+    let fixture = memory();
+    let mut store = fixture.grain::<Counter>();
+    let tag = save(&mut store, 7, Counter(1), None)
+        .outcome
+        .expect("saved");
+    let corrupt = SaveRow {
+        row: RowId::of::<CounterApi>(postcard::to_allocvec(&7_u32).expect("an encoded key")),
+        value: Vec::new(),
+        expected: Some(tag),
+    };
+    assert!(matches!(fixture.call(corrupt), Ok(Ok(_))), "corrupted");
 
     let (outcome, replies) = turn(&mut store, 7, Load::new());
     assert!(matches!(outcome, Err(StoreError::Decode(_))));
@@ -344,10 +524,49 @@ fn an_unreadable_stored_value_fails_the_turn() {
 }
 
 #[test]
+fn a_malformed_row_fails_the_database_turn_and_the_store_turn() {
+    let fixture = memory();
+    let mut store = fixture.grain::<Counter>();
+    save(&mut store, 7, Counter(1), None)
+        .outcome
+        .expect("saved");
+    assert_eq!(
+        fixture
+            .count("UPDATE teatro_grains SET etag = 'stale' RETURNING 0")
+            .ok(),
+        Some(Some(0))
+    );
+
+    let (outcome, replies) = turn(&mut store, 7, Load::new());
+    assert!(
+        matches!(outcome, Err(StoreError::Database(NoReply))),
+        "{outcome:?}"
+    );
+    assert!(replies.0.is_empty());
+}
+
+#[test]
+fn an_unreachable_database_grain_fails_the_turn() {
+    let fixture = memory();
+    let mut store = fixture.grain::<Counter>();
+    store.database = mpsc::channel().0;
+    let (outcome, replies) = turn(
+        &mut store,
+        1,
+        Save {
+            grain: Counter(1),
+            expected: None,
+        },
+    );
+    assert!(matches!(outcome, Err(StoreError::Database(NoReply))));
+    assert!(replies.0.is_empty());
+}
+
+#[test]
 fn grain_types_and_keys_do_not_collide() {
-    let handle = memory();
-    let mut counters = grain::<Counter>(&handle);
-    let mut thermostats = grain::<Thermostat>(&handle);
+    let fixture = memory();
+    let mut counters = fixture.grain::<Counter>();
+    let mut thermostats = fixture.grain::<Thermostat>();
 
     save(&mut counters, 1, Counter(10), None)
         .outcome
@@ -371,7 +590,7 @@ fn grain_types_and_keys_do_not_collide() {
 
 #[test]
 fn grains_larger_than_the_first_buffer_are_stored() {
-    let mut store = grain::<Blob>(&memory());
+    let mut store = memory().grain::<Blob>();
     let big = Blob(vec![7; 10_000]);
     save(&mut store, 1, big.clone(), None)
         .outcome
@@ -381,9 +600,11 @@ fn grains_larger_than_the_first_buffer_are_stored() {
 
 #[test]
 fn grains_beyond_the_maximum_length_fail_the_turn() {
-    let mut store = grain::<Blob>(&memory_with(
-        TursoConfig::builder().max_encoded_len(64).build(),
-    ));
+    let fixture = memory_with(
+        &DatabaseConfig::default(),
+        &TursoConfig::builder().max_encoded_len(64).build(),
+    );
+    let mut store = fixture.grain::<Blob>();
     let (outcome, replies) = turn(
         &mut store,
         1,
@@ -400,73 +621,19 @@ fn assert_send<F: Future + Send>(future: F) -> F {
     future
 }
 
-#[test]
-fn turns_run_on_work_stealing_executors() {
-    let mut store = grain::<Counter>(&memory());
-    let mut cx = Cx::<Counter>::of(3);
-    let mut replies = Replies::default();
-    let request = StoreRequest::Save(Save {
-        grain: Counter(5),
-        expected: None,
-    });
-    pollster::block_on(assert_send(Dispatch::dispatch(
-        &mut store,
-        request,
-        &mut cx,
-        &mut replies,
-    )))
-    .expect("saved");
-    let saved: Saved<Counter> = replies.take();
-    assert!(saved.outcome.is_ok());
-}
-
-#[test]
-fn a_file_backed_store_survives_reopening() {
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("teatro-turso-{}.db", std::process::id()));
-    let path = path.to_str().expect("a UTF-8 path");
-
-    let tag = {
-        let handle = pollster::block_on(TursoStore::open(path, Postcard, TursoConfig::default()))
-            .expect("opened");
-        let mut store = grain::<Counter>(&handle);
-        save(&mut store, 9, Counter(99), None)
-            .outcome
-            .expect("saved")
-    };
-
-    let written: u64 = ["", "-wal"]
-        .iter()
-        .filter_map(|suffix| std::fs::metadata(format!("{path}{suffix}")).ok())
-        .map(|file| file.len())
-        .sum();
-    assert!(written > 0, "the grain reached the file");
-
-    let handle = pollster::block_on(TursoStore::open(path, Postcard, TursoConfig::default()))
-        .expect("reopened");
-    let mut store = grain::<Counter>(&handle);
-    assert_eq!(load(&mut store, 9), Some((Counter(99), tag)));
-    drop(store);
-    drop(handle);
-
-    for suffix in ["", "-wal", "-shm"] {
-        drop(std::fs::remove_file(format!("{path}{suffix}")));
-    }
-}
-
 fn send_turn<G>(
-    store: &mut StoreGrain<G, Postcard>,
+    store: &mut Store<G>,
     key: <G::Interface as GrainInterface>::Key,
     request: StoreRequest<G>,
 ) -> (Result<(), Failure>, Replies)
 where
     G: Virtual + Serialize + DeserializeOwned + Send,
-    <G::Interface as GrainInterface>::Key: Serialize,
+    <G::Interface as GrainInterface>::Key: Serialize + Send,
 {
     let mut replies = Replies::default();
-    let mut cx = Cx::<G>::of(key);
+    let mut cx = store.cx(key);
     let outcome = pollster::block_on(assert_send(Dispatch::dispatch(
-        store,
+        &mut store.grain,
         request,
         &mut cx,
         &mut replies,
@@ -475,11 +642,76 @@ where
 }
 
 #[test]
+fn turns_run_on_work_stealing_executors() {
+    let mut store = memory().grain::<Counter>();
+    let request = StoreRequest::Save(Save {
+        grain: Counter(5),
+        expected: None,
+    });
+    let (outcome, mut replies) = send_turn(&mut store, 3, request);
+    outcome.expect("saved");
+    let saved: Saved<Counter> = replies.take();
+    assert!(saved.outcome.is_ok());
+}
+
+struct DatabaseFile(String);
+
+impl DatabaseFile {
+    fn new(name: &str) -> Self {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("teatro-turso-{name}-{}.db", std::process::id()));
+        let file = Self(path.to_string_lossy().into_owned());
+        file.remove();
+        file
+    }
+
+    fn open(&self) -> Fixture {
+        Fixture::file(&self.0)
+    }
+
+    fn remove(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            drop(std::fs::remove_file(format!("{}{suffix}", self.0)));
+        }
+    }
+}
+
+impl Drop for DatabaseFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+#[test]
+fn a_file_backed_store_survives_reopening() {
+    let file = DatabaseFile::new("reopening");
+
+    let fixture = file.open();
+    let tag = save(&mut fixture.grain::<Counter>(), 9, Counter(99), None)
+        .outcome
+        .expect("saved");
+    fixture.close();
+
+    let written: u64 = ["", "-wal"]
+        .iter()
+        .filter_map(|suffix| std::fs::metadata(format!("{}{suffix}", file.0)).ok())
+        .map(|file| file.len())
+        .sum();
+    assert!(written > 0, "the grain reached the file");
+
+    let fixture = file.open();
+    let mut store = fixture.grain::<Counter>();
+    assert_eq!(load(&mut store, 9), Some((Counter(99), tag)));
+    drop(store);
+    fixture.close();
+}
+
+#[test]
 fn store_grains_of_different_types_save_in_parallel() {
     const ROUNDS: u64 = 300;
-    let handle = memory();
-    let mut counters = grain::<Counter>(&handle);
-    let mut thermostats = grain::<Thermostat>(&handle);
+    let fixture = memory();
+    let mut counters = fixture.grain::<Counter>();
+    let mut thermostats = fixture.grain::<Thermostat>();
 
     let (counted, set) = std::thread::scope(|scope| {
         let counting = scope.spawn(|| {
@@ -533,42 +765,12 @@ fn store_grains_of_different_types_save_in_parallel() {
     );
 }
 
-struct DatabaseFile(String);
-
-impl DatabaseFile {
-    fn new(name: &str) -> Self {
-        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("teatro-turso-{name}-{}.db", std::process::id()));
-        let file = Self(path.to_string_lossy().into_owned());
-        file.remove();
-        file
-    }
-
-    #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
-    fn open(&self) -> TursoStore<Postcard> {
-        pollster::block_on(TursoStore::open(&self.0, Postcard, TursoConfig::default()))
-            .expect("opened")
-    }
-
-    fn remove(&self) {
-        for suffix in ["", "-wal", "-shm"] {
-            drop(std::fs::remove_file(format!("{}{suffix}", self.0)));
-        }
-    }
-}
-
-impl Drop for DatabaseFile {
-    fn drop(&mut self) {
-        self.remove();
-    }
-}
-
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
-fn racing_saves_of_one_new_grain_admit_exactly_one(handle: &TursoStore<Postcard>) {
+fn racing_saves_of_one_new_grain_admit_exactly_one(fixture: &Fixture) {
     for key in 0..100 {
-        let mut left = grain::<Counter>(handle);
-        let mut right = grain::<Counter>(handle);
-        let race = |store: &mut StoreGrain<Counter, Postcard>, n| {
+        let mut left = fixture.grain::<Counter>();
+        let mut right = fixture.grain::<Counter>();
+        let race = |store: &mut Store<Counter>, n| {
             let request = StoreRequest::Save(Save {
                 grain: Counter(n),
                 expected: None,
@@ -597,33 +799,33 @@ fn racing_saves_of_one_new_grain_in_memory_admit_exactly_one() {
 #[test]
 fn racing_saves_of_one_new_grain_on_file_admit_exactly_one() {
     let file = DatabaseFile::new("racing-creates");
-    racing_saves_of_one_new_grain_admit_exactly_one(&file.open());
+    let fixture = file.open();
+    racing_saves_of_one_new_grain_admit_exactly_one(&fixture);
+    fixture.close();
 }
 
 #[test]
 fn store_grains_of_one_store_share_the_database() {
-    let handle = memory();
-    let mut writer = grain::<Counter>(&handle);
-    let mut reader = grain::<Counter>(&handle);
+    let fixture = memory();
+    let mut writer = fixture.grain::<Counter>();
+    let mut reader = fixture.grain::<Counter>();
     let tag = save(&mut writer, 4, Counter(8), None)
         .outcome
         .expect("saved");
     assert_eq!(load(&mut reader, 4), Some((Counter(8), tag)));
-    drop(handle);
-    assert_eq!(load(&mut reader, 4), Some((Counter(8), tag)));
 }
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
-fn racing_compare_and_set_loses_no_update(handle: &TursoStore<Postcard>) {
+fn racing_compare_and_set_loses_no_update(fixture: &Fixture) {
     const WRITERS: u64 = 8;
     const INCREMENTS: u64 = 50;
-    let mut seed = grain::<Counter>(handle);
+    let mut seed = fixture.grain::<Counter>();
     let first = save(&mut seed, 1, Counter(0), None).outcome.expect("saved");
 
     let conflicts: u64 = std::thread::scope(|scope| {
         let writers: Vec<_> = (0..WRITERS)
             .map(|_| {
-                let mut store = grain::<Counter>(handle);
+                let mut store = fixture.grain::<Counter>();
                 scope.spawn(move || {
                     let mut conflicts = 0;
                     let mut done = 0;
@@ -671,17 +873,19 @@ fn racing_compare_and_set_in_memory_loses_no_update() {
 #[test]
 fn racing_compare_and_set_on_file_loses_no_update() {
     let file = DatabaseFile::new("racing-updates");
-    racing_compare_and_set_loses_no_update(&file.open());
+    let fixture = file.open();
+    racing_compare_and_set_loses_no_update(&fixture);
+    fixture.close();
 }
 
 #[test]
-fn a_locked_database_fails_the_turn_and_keeps_the_row() {
-    let handle = memory_with(TursoConfig::builder().busy_timeout(Duration::ZERO).build());
-    let mut store = grain::<Counter>(&handle);
+fn a_database_locked_by_another_connection_fails_the_turn_at_once_and_keeps_the_row() {
+    let fixture = memory();
+    let mut store = fixture.grain::<Counter>();
     let tag = save(&mut store, 2, Counter(1), None)
         .outcome
         .expect("saved");
-    let holder = handle.connect().expect("a connection");
+    let holder = fixture.connect().expect("a connection");
 
     pollster::block_on(holder.execute("BEGIN IMMEDIATE", ())).expect("write lock held");
     let (outcome, replies) = turn(
@@ -693,7 +897,7 @@ fn a_locked_database_fails_the_turn_and_keeps_the_row() {
         },
     );
     assert!(
-        matches!(outcome, Err(StoreError::Database(turso::Error::Busy(_)))),
+        matches!(outcome, Err(StoreError::Database(NoReply))),
         "{outcome:?}"
     );
     assert!(replies.0.is_empty());
@@ -706,26 +910,13 @@ fn a_locked_database_fails_the_turn_and_keeps_the_row() {
     assert_eq!(load(&mut store, 2), Some((Counter(3), next)));
 }
 
-fn count(handle: &TursoStore<Postcard>, sql: &str) -> Result<Option<i64>, turso::Error> {
-    pollster::block_on(async {
-        let connection = handle.connect()?;
-        let mut rows = connection.query(sql, ()).await?;
-        let Some(row) = rows.next().await? else {
-            return Ok(None);
-        };
-        Ok(row.get_value(0)?.as_integer().copied())
-    })
-}
-
 #[test]
 fn grains_are_stored_in_the_configured_table() {
-    let handle = memory_with(
-        TursoConfig::builder()
-            .table("custom \"grains\"")
-            .initial_buffer_len(1)
-            .build(),
+    let fixture = memory_with(
+        &DatabaseConfig::builder().table("custom \"grains\"").build(),
+        &TursoConfig::builder().initial_buffer_len(1).build(),
     );
-    let mut store = grain::<Blob>(&handle);
+    let mut store = fixture.grain::<Blob>();
     let big = Blob(vec![3; 1_000]);
     save(&mut store, 5, big.clone(), None)
         .outcome
@@ -733,8 +924,10 @@ fn grains_are_stored_in_the_configured_table() {
     assert_eq!(load(&mut store, 5).map(|(b, _)| b), Some(big));
 
     assert_eq!(
-        count(&handle, "SELECT count(*) FROM \"custom \"\"grains\"\"\"").ok(),
+        fixture
+            .count("SELECT count(*) FROM \"custom \"\"grains\"\"\"")
+            .ok(),
         Some(Some(1))
     );
-    assert!(count(&handle, "SELECT count(*) FROM teatro_grains").is_err());
+    assert!(fixture.count("SELECT count(*) FROM teatro_grains").is_err());
 }
