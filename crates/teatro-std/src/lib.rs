@@ -25,7 +25,7 @@ use futures_executor::{LocalSpawner, ThreadPool};
 use futures_util::task::{LocalSpawn as _, LocalSpawnExt as _};
 use teatro_silo::{Binding, LocalTask, SendTask, Spawn, SpawnLocal};
 
-pub use channels::{MAX_BOUNDED, StdChannels, StdPermit, StdReceiver, StdSender};
+pub use channels::{MAX_BOUNDED, StdChannels};
 pub use futures_executor::{LocalPool, block_on};
 pub use store::MemoryStore;
 pub use timers::Timers;

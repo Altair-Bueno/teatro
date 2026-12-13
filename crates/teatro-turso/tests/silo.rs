@@ -389,7 +389,7 @@ routes!(Orchard {
 });
 
 #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
-fn orchard() -> Client<Orchard> {
+fn orchard(idle: Option<Duration>) -> Client<Orchard> {
     let database = block_on(Database::memory(&DatabaseConfig::default())).expect("a database");
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let mut boot = Boot::new();
@@ -397,8 +397,14 @@ fn orchard() -> Client<Orchard> {
         binding: Threads::new(ThreadPool::new().expect("a thread pool")),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
-        apples: shared::host_virtual::<Tally<Apples>, _>(&mut boot, HostConfig::default()),
-        pears: shared::host_virtual::<Tally<Pears>, _>(&mut boot, HostConfig::default()),
+        apples: shared::host_virtual::<Tally<Apples>, _>(
+            &mut boot,
+            HostConfig::builder().idle(idle).build(),
+        ),
+        pears: shared::host_virtual::<Tally<Pears>, _>(
+            &mut boot,
+            HostConfig::builder().idle(idle).build(),
+        ),
         stored_apples: shared::pin_all(&mut boot, HostConfig::default(), store.grain()),
         stored_pears: shared::pin_all(&mut boot, HostConfig::default(), store.grain()),
         databases: shared::pin_all(&mut boot, HostConfig::default(), database),
@@ -416,11 +422,9 @@ where
     block_on(sent).map_err(|_| NoReply).expect("delivered")
 }
 
-#[test]
-fn grains_of_two_types_save_at_once_through_one_database_grain() {
+fn tally_concurrently(client: Client<Orchard>) {
     const KEYS: u32 = 16;
     const ROUNDS: u64 = 8;
-    let client = orchard();
     let mut apples = Vec::new();
     let mut pears = Vec::new();
     for _ in 0..ROUNDS {
@@ -441,4 +445,14 @@ fn grains_of_two_types_save_at_once_through_one_database_grain() {
             Ok(2 * ROUNDS)
         );
     }
+}
+
+#[test]
+fn grains_of_two_types_save_at_once_through_one_database_grain() {
+    tally_concurrently(orchard(None));
+}
+
+#[test]
+fn activations_retiring_on_many_threads_lose_no_saves() {
+    tally_concurrently(orchard(Some(Duration::from_millis(1))));
 }
