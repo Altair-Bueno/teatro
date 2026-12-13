@@ -1,3 +1,4 @@
+use core::num::NonZeroU32;
 use core::time::Duration;
 
 use crate::binding::Capacity;
@@ -70,12 +71,14 @@ pub type HostConfig = HostConfigWith;
 ///
 /// Capacities given as const parameters use `0` for
 /// [`Capacity::Unbounded`]; `IDLE_MS` uses `0` for activations that never
-/// retire.
+/// retire; `DEFER_TURNS` and `DEFER_MS` use `0` for no such bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct HostConfigWith<
     const IDLE_MS: u64 = 0,
     const MAILBOX: usize = 0,
     const ACTIVATOR: usize = 0,
+    const DEFER_TURNS: u32 = 0,
+    const DEFER_MS: u64 = 0,
 > {
     /// How long a virtual activation may receive nothing before it retires;
     /// `None` keeps it until the silo stops.
@@ -88,9 +91,23 @@ pub struct HostConfigWith<
     /// it to resolve the mailbox of an activation.
     #[builder(default = Capacity::from_const(ACTIVATOR))]
     activator: Capacity,
+    /// How many deferred turns a virtual activation may hold unsaved; the
+    /// one reaching it is saved before the next request runs.
+    #[builder(required, default = NonZeroU32::new(DEFER_TURNS))]
+    defer_turns: Option<NonZeroU32>,
+    /// How long the first unsaved deferred turn of a virtual activation may
+    /// wait for its save.
+    ///
+    /// With neither bound, a deferred turn is saved like any other.
+    /// Deferred turns are also saved by the next turn that saves, and
+    /// before the activation ends.
+    #[builder(required, default = millis(DEFER_MS))]
+    defer_for: Option<Duration>,
 }
 
-impl<const I: u64, const M: usize, const A: usize> Default for HostConfigWith<I, M, A> {
+impl<const I: u64, const M: usize, const A: usize, const T: u32, const D: u64> Default
+    for HostConfigWith<I, M, A, T, D>
+{
     fn default() -> Self {
         Self::builder().build()
     }
@@ -105,9 +122,15 @@ pub trait HostSettings {
     fn mailbox(&self) -> Capacity;
     /// Mailbox of the interface's activator.
     fn activator(&self) -> Capacity;
+    /// How many deferred turns a virtual activation may hold unsaved.
+    fn defer_turns(&self) -> Option<NonZeroU32>;
+    /// How long a deferred turn may wait for its save.
+    fn defer_for(&self) -> Option<Duration>;
 }
 
-impl<const I: u64, const M: usize, const A: usize> HostSettings for HostConfigWith<I, M, A> {
+impl<const I: u64, const M: usize, const A: usize, const T: u32, const D: u64> HostSettings
+    for HostConfigWith<I, M, A, T, D>
+{
     fn idle(&self) -> Option<Duration> {
         self.idle
     }
@@ -118,5 +141,42 @@ impl<const I: u64, const M: usize, const A: usize> HostSettings for HostConfigWi
 
     fn activator(&self) -> Capacity {
         self.activator
+    }
+
+    fn defer_turns(&self) -> Option<NonZeroU32> {
+        self.defer_turns
+    }
+
+    fn defer_for(&self) -> Option<Duration> {
+        self.defer_for
+    }
+}
+
+/// When the deferred turns of a virtual activation are saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Deferral {
+    /// How many unsaved deferred turns trigger a save.
+    pub(crate) turns: Option<NonZeroU32>,
+    /// How long the first unsaved deferred turn waits for its save.
+    pub(crate) within: Option<Duration>,
+}
+
+impl Deferral {
+    /// Deferred turns are saved like any other.
+    pub(crate) const NEVER: Self = Self {
+        turns: None,
+        within: None,
+    };
+
+    pub(crate) fn of(config: &impl HostSettings) -> Self {
+        Self {
+            turns: config.defer_turns(),
+            within: config.defer_for(),
+        }
+    }
+
+    /// Whether a deferred turn may reply before it is saved.
+    pub(crate) const fn defers(&self) -> bool {
+        self.turns.is_some() || self.within.is_some()
     }
 }

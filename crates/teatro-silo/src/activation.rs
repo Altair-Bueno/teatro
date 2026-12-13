@@ -31,7 +31,7 @@ macro_rules! flavor {
 
             use crate::activator::{Activator, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
-            use crate::config::HostSettings;
+            use crate::config::{Deferral, HostSettings};
             use crate::context::{Awaiting, Cx, Responder};
             use crate::delivery::$flavor as delivery;
             use crate::host::{
@@ -195,64 +195,162 @@ macro_rules! flavor {
                 }
             }
 
-            /// Run a write turn of a virtual grain and save it, unless it
-            /// succeeded and skipped its save. Returns the grain and its
-            /// tag, or `None` when the turn could not be saved and the
+            /// Deferred turns of an activation that replied before being
+            /// saved.
+            #[derive(Default)]
+            struct Unsaved {
+                turns: u32,
+                until: Option<Duration>,
+            }
+
+            impl Unsaved {
+                fn any(&self) -> bool {
+                    self.turns > 0
+                }
+
+                fn due<S: Silo>(&self, silo: &'static S) -> bool {
+                    self.until.is_some_and(|until| silo.binding().now() >= until)
+                }
+            }
+
+            /// Save `grain` if the store still holds `expected`.
+            async fn save<G, S>(
+                silo: &'static S,
+                id: &GrainId<Of<G>>,
+                grain: G,
+                expected: Option<ETag>,
+            ) -> Option<(G, ETag)>
+            where
+                G: Virtual,
+                S: Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                match store::<G, S, Save<G>>(silo, id, Save { grain, expected }).await {
+                    Ok(Saved { grain, outcome: Ok(tag) }) => Some((grain, tag)),
+                    Ok(Saved { outcome: Err(_), .. }) | Err(_) => None,
+                }
+            }
+
+            /// Save the deferred turns of an activation. Returns the grain
+            /// and its new tag, or `None` when they could not be saved and
+            /// the activation must end.
+            async fn flush<G, S>(
+                silo: &'static S,
+                id: &GrainId<Of<G>>,
+                grain: G,
+                expected: Option<ETag>,
+                unsaved: &mut Unsaved,
+            ) -> Option<(G, Option<ETag>)>
+            where
+                G: Virtual,
+                S: Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                let (grain, tag) = save::<G, S>(silo, id, grain, expected).await?;
+                *unsaved = Unsaved::default();
+                Some((grain, Some(tag)))
+            }
+
+            /// Run a write turn of a virtual grain and persist it as the
+            /// turn asked: saved before its reply, skipped, or deferred.
+            /// A failed turn is always saved. Returns the grain and its
+            /// tag, or `None` when the grain could not be saved and the
             /// activation must end.
             async fn write_turn<G, S>(
                 silo: &'static S,
                 id: &GrainId<Of<G>>,
                 mut grain: G,
                 expected: Option<ETag>,
-                request: <Of<G> as GrainInterface>::Request,
-                deadline: Option<Duration>,
-                sink: Sink<S>,
+                unsaved: &mut Unsaved,
+                envelope: Envelope<Of<G>, S>,
             ) -> Option<(G, Option<ETag>)>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder> + Send,
-                S: Route<StoreApi<G>>,
+                S: Route<Of<G>> + Route<StoreApi<G>>,
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
                 $($stored)*
             {
+                let Envelope { request, sink, deadline, .. } = envelope;
                 let mut cx = Cx::new(silo, id.clone(), deadline);
                 let mut responder = Responder::default();
                 let handled = grain.dispatch(request, &mut cx, &mut responder).await;
-                if handled.is_ok() && cx.persistence() == Persistence::Skip {
-                    sink.complete(responder.take());
-                    return Some((grain, expected));
+                let persistence = match handled {
+                    Ok(()) => cx.persistence(),
+                    Err(_) => Persistence::Save,
+                };
+                let deferral = Route::<Of<G>>::host(silo).deferral();
+                match persistence {
+                    Persistence::Skip => {
+                        sink.complete(responder.take());
+                        return Some((grain, expected));
+                    }
+                    Persistence::Defer if deferral.defers() => {
+                        sink.complete(responder.take());
+                        unsaved.turns = unsaved.turns.saturating_add(1);
+                        if unsaved.until.is_none() {
+                            unsaved.until = deferral
+                                .within
+                                .map(|within| silo.binding().now().saturating_add(within));
+                        }
+                        if deferral.turns.is_some_and(|turns| unsaved.turns >= turns.get()) {
+                            return flush::<G, S>(silo, id, grain, expected, unsaved).await;
+                        }
+                        return Some((grain, expected));
+                    }
+                    Persistence::Save | Persistence::Defer => {}
                 }
-                let saved = store::<G, S, Save<G>>(silo, id, Save { grain, expected }).await;
-                match saved {
-                    Ok(Saved { grain, outcome: Ok(tag) }) => {
+                match save::<G, S>(silo, id, grain, expected).await {
+                    Some((grain, tag)) => {
+                        *unsaved = Unsaved::default();
                         let reply = handled.map_err(|_| NoReply).and_then(|()| responder.take());
                         sink.complete(reply);
                         Some((grain, Some(tag)))
                     }
-                    Ok(Saved { outcome: Err(_), .. }) | Err(_) => {
+                    None => {
                         sink.fail();
                         None
                     }
                 }
             }
 
-            /// The next request for an activation reading `inbox`. Past the
-            /// idle timeout of `I` without one, the inbox is closed and only
-            /// what was already queued comes, then `None`.
+            /// What an activation does next.
+            enum Next<I: GrainInterface, S: Silo> {
+                /// Run this request.
+                Request(Envelope<I, S>),
+                /// Save the deferred turns: they waited long enough.
+                Flush,
+                /// The inbox is closed and empty.
+                Ended,
+            }
+
+            /// The next request for an activation reading `inbox`, or
+            /// [`Next::Flush`] once `flush_at` passes first. Past the idle
+            /// timeout of `I` without a request, the inbox is closed and
+            /// only what was already queued comes, then [`Next::Ended`].
             async fn next_request<I, S>(
                 silo: &'static S,
                 inbox: &mut Inbox<I, S>,
                 closed: &mut bool,
-            ) -> Option<Envelope<I, S>>
+                flush_at: Option<Duration>,
+            ) -> Next<I, S>
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
             {
-                let idle = match Route::<I>::host(silo).idle() {
-                    Some(idle) if !*closed => idle,
-                    Some(_) | None => return recv(inbox).await,
+                let idle = Route::<I>::host(silo).idle().filter(|_| !*closed);
+                let flush_in = flush_at.map(|at| at.saturating_sub(silo.binding().now()));
+                let (wait, flushing) = match (flush_in, idle) {
+                    (Some(flush), Some(idle)) if idle < flush => (idle, false),
+                    (Some(flush), _) => (flush, true),
+                    (None, Some(idle)) => (idle, false),
+                    (None, None) => return recv(inbox).await.map_or(Next::Ended, Next::Request),
                 };
-                let timeout = silo.binding().sleep(idle);
+                let timeout = silo.binding().sleep(wait);
                 let arrived = {
                     let incoming = pin!(recv(inbox));
                     match select(incoming, pin!(timeout)).await {
@@ -261,11 +359,12 @@ macro_rules! flavor {
                     }
                 };
                 match arrived {
-                    Some(next) => next,
+                    Some(next) => next.map_or(Next::Ended, Next::Request),
+                    None if flushing => Next::Flush,
                     None => {
                         ChannelsOf::<S>::close(inbox);
                         *closed = true;
-                        recv(inbox).await
+                        recv(inbox).await.map_or(Next::Ended, Next::Request)
                     }
                 }
             }
@@ -298,13 +397,33 @@ macro_rules! flavor {
                     deadline: None,
                 });
                 let mut closed = false;
+                let mut unsaved = Unsaved::default();
                 loop {
-                    let envelope = match held.take() {
-                        Some(envelope) => envelope,
-                        None => match next_request::<Of<G>, S>(silo, &mut inbox, &mut closed).await {
-                            Some(envelope) => envelope,
-                            None => break,
-                        },
+                    let next = if unsaved.due(silo) {
+                        Next::Flush
+                    } else if let Some(envelope) = held.take() {
+                        Next::Request(envelope)
+                    } else {
+                        next_request::<Of<G>, S>(silo, &mut inbox, &mut closed, unsaved.until).await
+                    };
+                    let envelope = match next {
+                        Next::Request(envelope) => envelope,
+                        Next::Flush => {
+                            match flush::<G, S>(silo, &id, grain, tag, &mut unsaved).await {
+                                Some((saved, new_tag)) => {
+                                    grain = saved;
+                                    tag = new_tag;
+                                    continue;
+                                }
+                                None => break,
+                            }
+                        }
+                        Next::Ended => {
+                            if unsaved.any() {
+                                let _saved_or_lost = save::<G, S>(silo, &id, grain, tag).await;
+                            }
+                            break;
+                        }
                     };
                     if envelope.expired(silo) {
                         envelope.sink.fail();
@@ -314,8 +433,7 @@ macro_rules! flavor {
                         held = read_batch(silo, &grain, &id, envelope, &mut inbox).await;
                         continue;
                     }
-                    let Envelope { request, sink, deadline, .. } = envelope;
-                    match write_turn(silo, &id, grain, tag, request, deadline, sink).await {
+                    match write_turn(silo, &id, grain, tag, &mut unsaved, envelope).await {
                         Some((kept, new_tag)) => {
                             grain = kept;
                             tag = new_tag;
@@ -380,7 +498,7 @@ macro_rules! flavor {
                         )))
                         .map_err(|_task| Refused)
                 });
-                Host::activated(mailbox, placed::<G, S>, config.idle())
+                Host::activated(mailbox, placed::<G, S>, config.idle(), Deferral::of(config))
             }
 
             /// Host virtual grains of type `G`: activated on demand by an

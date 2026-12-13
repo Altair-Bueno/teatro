@@ -13,6 +13,13 @@ pub enum Persistence {
     /// activation and is stored by the next saved turn, or lost when the
     /// activation ends before one. A turn that fails is saved regardless.
     Skip,
+    /// Reply before the grain is saved, and save it later with other
+    /// turns: once the runtime's bound on unsaved turns or on how long they
+    /// wait is reached, when a later turn saves, or before the activation
+    /// ends. A crash or a failed save loses the deferred turns, although
+    /// their callers saw them succeed. A runtime with no such bounds saves
+    /// the turn as [`Save`](Self::Save) does.
+    Defer,
 }
 
 /// Context capability: choose how the runtime persists the running write

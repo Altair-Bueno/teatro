@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::{Future, ready};
+use core::num::NonZeroU32;
 use core::time::Duration;
 
 use futures_util::future::{join, join_all};
@@ -103,6 +104,7 @@ message!(Add(u32), "kit.counter.add", u32);
 message!(Get, "kit.counter.get", u32);
 message!(Fail, "kit.counter.fail", ());
 message!(Stash(u32), "kit.counter.stash", u32);
+message!(Note(u32), "kit.counter.note", u32);
 message!(Slow(Duration), "kit.counter.slow", u32);
 message!(Busy(Duration), "kit.counter.busy", ());
 message!(
@@ -158,6 +160,7 @@ mailbox!(
         Get,
         Fail,
         Stash,
+        Note,
         Slow,
         Busy,
         Expiring,
@@ -195,6 +198,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
             CounterRequest::Add(_)
             | CounterRequest::Fail(_)
             | CounterRequest::Stash(_)
+            | CounterRequest::Note(_)
             | CounterRequest::Busy(_)
             | CounterRequest::Expiring(_)
             | CounterRequest::Poke(_)
@@ -228,6 +232,11 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
                 self.count += n;
                 cx.persist(Persistence::Skip);
                 Respond::<Stash>::respond(responder, self.count);
+            }
+            CounterRequest::Note(Note(n)) => {
+                self.count += n;
+                cx.persist(Persistence::Defer);
+                Respond::<Note>::respond(responder, self.count);
             }
             CounterRequest::Busy(Busy(duration)) => {
                 cx.silo().binding().sleep(duration).await;
@@ -294,6 +303,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder> f
             write @ (CounterRequest::Add(_)
             | CounterRequest::Fail(_)
             | CounterRequest::Stash(_)
+            | CounterRequest::Note(_)
             | CounterRequest::Busy(_)
             | CounterRequest::Expiring(_)
             | CounterRequest::Poke(_)
@@ -693,6 +703,12 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             .activator(tight.activator)
             .build();
         let counter_store = HostConfig::builder().mailbox(tight.store).build();
+        Self::with(binding, counters, counter_store)
+    }
+
+    /// A silo hosting every suite grain on `binding`, with `counters` for
+    /// counters and `counter_store` for their store.
+    pub fn with(binding: B, counters: HostConfig, counter_store: HostConfig) -> &'static Self {
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -1069,6 +1085,92 @@ pub async fn abandoned_activations_end_under_load<B: Binding + SpawnLocal>(bindi
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
 }
 
+/// The count the store holds for counter `key`.
+async fn stored<B: Binding>(client: Client<Kit<B>>, key: u32) -> Option<u32> {
+    let store = GrainId::<StoreApi<Counter>>::new(GrainId::new(key));
+    let Ok(awaiting) = client.request_local(&store, Load::new()).await else {
+        return None;
+    };
+    awaiting
+        .reply()
+        .await
+        .ok()
+        .flatten()
+        .map(|(counter, _)| counter.count)
+}
+
+/// A silo whose counters defer up to `turns` turns for up to `within`.
+fn deferring<B: Binding + SpawnLocal>(
+    binding: B,
+    idle: Option<Duration>,
+    turns: u32,
+    within: Option<Duration>,
+) -> &'static Kit<B> {
+    let counters = HostConfig::builder()
+        .idle(idle)
+        .defer_turns(NonZeroU32::new(turns))
+        .defer_for(within)
+        .build();
+    Kit::with(binding, counters, HostConfig::default())
+}
+
+/// Deferred turns reply before they are saved, and are saved once enough
+/// of them are unsaved.
+pub async fn deferred_turns_are_saved_after_enough_turns<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(deferring(binding, None, 3, None));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(1)).await, Ok(1));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(1)).await, Ok(2));
+    assert_eq!(stored(client, 1).await, Some(0));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(1)).await, Ok(3));
+    assert_eq!(stored(client, 1).await, Some(3));
+}
+
+/// Deferred turns are saved once the first of them waited long enough.
+pub async fn deferred_turns_are_saved_after_waiting<B: Binding + SpawnLocal>(binding: B) {
+    let silo = deferring(binding, None, 0, Some(Duration::from_millis(50)));
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(4)).await, Ok(4));
+    assert_eq!(stored(client, 1).await, Some(0));
+    silo.binding().sleep(Duration::from_millis(200)).await;
+    assert_eq!(stored(client, 1).await, Some(4));
+}
+
+/// A stream of deferred turns does not hold back their save.
+pub async fn busy_grains_save_deferred_turns_in_time<B: Binding + SpawnLocal>(binding: B) {
+    let silo = deferring(binding, None, 0, Some(Duration::from_millis(50)));
+    let client = Client::new(silo);
+    for _ in 0..20 {
+        assert!(ask::<B, CounterApi, _>(client, 1, Note(1)).await.is_ok());
+        silo.binding().sleep(Duration::from_millis(10)).await;
+    }
+    assert!(stored(client, 1).await.is_some_and(|count| count > 0));
+}
+
+/// A turn that saves stores the deferred turns before it.
+pub async fn saved_turns_store_deferred_ones<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(deferring(binding, None, 10, None));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(3));
+    assert_eq!(stored(client, 1).await, Some(3));
+}
+
+/// Deferred turns are saved before their activation retires.
+pub async fn retiring_activations_save_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
+    let silo = deferring(binding, Some(Duration::from_millis(50)), 10, None);
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    silo.binding().sleep(Duration::from_millis(200)).await;
+    assert_eq!(stored(client, 1).await, Some(2));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Activations).await, Ok(2));
+}
+
+/// Without bounds on deferring, a deferred turn is saved like any other.
+pub async fn unbounded_hosts_save_deferred_turns_at_once<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    assert_eq!(stored(client, 1).await, Some(2));
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -1080,6 +1182,12 @@ macro_rules! conformance_tests {
             skipped_saves_store_nothing,
             skipped_saves_keep_the_entity_tag,
             skipped_saves_of_new_grains_stay_new,
+            deferred_turns_are_saved_after_enough_turns,
+            deferred_turns_are_saved_after_waiting,
+            busy_grains_save_deferred_turns_in_time,
+            saved_turns_store_deferred_ones,
+            retiring_activations_save_deferred_turns,
+            unbounded_hosts_save_deferred_turns_at_once,
             unreadable_grains_are_never_activated,
             conflicting_saves_discard_the_turn,
             reads_interleave,

@@ -25,10 +25,15 @@
 //!   it is answered with [`NoReply`](teatro::NoReply).
 //! - Read requests run alongside each other; a write request runs alone,
 //!   and the grain is saved after it, whatever its outcome. Its reply leaves
-//!   only once the save succeeded. A turn that succeeds and asks to skip
-//!   its save through [`Persist`](teatro::Persist) replies at once and
-//!   keeps its entity tag. A failed or conflicting save ends the
+//!   only once the save succeeded. A turn that succeeds may choose another
+//!   [`Persistence`](teatro::Persistence) through
+//!   [`Persist`](teatro::Persist): a skipped turn replies at once and keeps
+//!   its entity tag; a deferred one replies at once and is saved later,
+//!   within the bounds its host sets, by the next turn that saves, or
+//!   before the activation ends. A failed or conflicting save ends the
 //!   activation, so the next request reloads the stored value.
+//! - A long run of overlapping read turns delays a due save of deferred
+//!   turns until it ends.
 //! - Expired requests are answered with [`NoReply`](teatro::NoReply)
 //!   without running, and awaited replies resolve to it after the silo's
 //!   response timeout.

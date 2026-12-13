@@ -10,6 +10,7 @@ use teatro::{GrainInterface, NoReply};
 
 use crate::activator::ActivatorApi;
 use crate::binding::{Binding, Channels, Silo};
+use crate::config::Deferral;
 use crate::spawner::Refused;
 
 /// A reply on its way back to its caller, before it is downcast to the
@@ -211,6 +212,7 @@ enum Hosting<I: GrainInterface, S: Silo> {
         activator: Mailbox<ActivatorApi<I, S>, S>,
         allows: Allows<I, S>,
         idle: Option<Duration>,
+        deferral: Deferral,
     },
 }
 
@@ -263,12 +265,14 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
         activator: Mailbox<ActivatorApi<I, S>, S>,
         allows: Allows<I, S>,
         idle: Option<Duration>,
+        deferral: Deferral,
     ) -> Self {
         Self {
             hosting: Hosting::Activated {
                 activator,
                 allows,
                 idle,
+                deferral,
             },
         }
     }
@@ -277,6 +281,13 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
         match &self.hosting {
             Hosting::Activated { idle, .. } => *idle,
             Hosting::Nothing | Hosting::Pinned { .. } => None,
+        }
+    }
+
+    pub(crate) const fn deferral(&self) -> Deferral {
+        match &self.hosting {
+            Hosting::Activated { deferral, .. } => *deferral,
+            Hosting::Nothing | Hosting::Pinned { .. } => Deferral::NEVER,
         }
     }
 
