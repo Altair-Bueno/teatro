@@ -249,7 +249,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
             .unzip();
         let (mailbox, inbox) = ChannelsOf::<S>::channel(self.mailbox);
         let (done, finished): (Done<S>, Finished<S>) = ChannelsOf::<S>::channel(Capacity::ONE);
-        let (stopper, stop) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let (stopper, stop) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         self.generations += 1;
         let lineage = Lineage {
             after,

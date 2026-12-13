@@ -22,9 +22,10 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::{Future, ready};
 use core::num::NonZeroU32;
+use core::pin::pin;
 use core::time::Duration;
 
-use futures_util::future::{join, join_all};
+use futures_util::future::{join, join_all, select};
 use teatro::runtime::{Access, LocalDispatch, Respond};
 use teatro::system::{Clear, Conflict, ETag, Load, Save, Saved, SpawnApi, StoreApi, StoreRequest};
 use teatro::{
@@ -1293,6 +1294,28 @@ pub async fn draining_twice_returns<B: Binding + SpawnLocal>(binding: B) {
     running.drain().await;
 }
 
+/// A drain started after an abandoned one, while a turn runs, still waits
+/// for the activation to end.
+pub async fn draining_after_an_abandoned_drain_waits<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, running) = drainable(binding);
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    let busy = ask::<B, CounterApi, _>(client, 1, Busy(Duration::from_millis(200)));
+    let (busy, ()) = join(busy, async {
+        silo.binding().sleep(Duration::from_millis(10)).await;
+        let abandoned = pin!(running.drain());
+        let _gave_up = select(
+            abandoned,
+            pin!(silo.binding().sleep(Duration::from_millis(20))),
+        )
+        .await;
+        running.drain().await;
+        assert_eq!(stored(client, 1).await, Some(2));
+    })
+    .await;
+    assert_eq!(busy, Ok(()));
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -1316,6 +1339,7 @@ macro_rules! conformance_tests {
             draining_outlasts_the_response_timeout,
             drained_grains_refuse_requests,
             draining_twice_returns,
+            draining_after_an_abandoned_drain_waits,
             unreadable_grains_are_never_activated,
             conflicting_saves_discard_the_turn,
             reads_interleave,
