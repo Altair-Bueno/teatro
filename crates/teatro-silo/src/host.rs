@@ -1,13 +1,14 @@
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 use core::hash::Hash;
 use core::time::Duration;
 
 use hashbrown::HashMap;
-use lock_api::Mutex;
 use teatro::{GrainInterface, NoReply};
 
+use crate::activator::{ActivatorApi, Deliver};
 use crate::binding::{Binding, Channels, Silo};
 
 /// A reply on its way back to its caller, before it is downcast to the
@@ -21,12 +22,13 @@ impl fmt::Debug for Reply {
 }
 
 pub(crate) type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
-pub(crate) type RawMutexOf<S> = <<S as Silo>::Binding as Binding>::RawMutex;
 pub(crate) type ReplySender<S> = <ChannelsOf<S> as Channels>::Sender<Result<Reply, NoReply>>;
 pub(crate) type ReplyReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Result<Reply, NoReply>>;
-pub(crate) type Mailbox<I, S> = <ChannelsOf<S> as Channels>::Sender<Envelope<I, S>>;
 
-/// Receiving end of an activation's mailbox.
+/// Sending end of a grain's mailbox.
+pub type Mailbox<I, S> = <ChannelsOf<S> as Channels>::Sender<Envelope<I, S>>;
+
+/// Receiving end of a grain's mailbox.
 pub type Inbox<I, S> = <ChannelsOf<S> as Channels>::Receiver<Envelope<I, S>>;
 
 pub(crate) type Continue<S> = Box<dyn FnOnce(&'static S, Result<Reply, NoReply>) + Send>;
@@ -57,7 +59,7 @@ impl<S: Silo> Sink<S> {
     }
 }
 
-/// One request queued for an activation.
+/// One request queued for a grain.
 pub struct Envelope<I: GrainInterface, S: Silo> {
     pub(crate) key: I::Key,
     pub(crate) request: I::Request,
@@ -81,120 +83,181 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
     }
 }
 
-/// Starts an activation for `key`, reading requests from the inbox.
-pub(crate) type Activate<I, S> = fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>);
+/// A mailbox being read, counting the requests taken from it.
+pub(crate) struct Mail<I: GrainInterface, S: Silo> {
+    pub(crate) inbox: Inbox<I, S>,
+    pub(crate) taken: u64,
+}
+
+impl<I: GrainInterface, S: Silo> Mail<I, S> {
+    pub(crate) const fn new(inbox: Inbox<I, S>) -> Self {
+        Self { inbox, taken: 0 }
+    }
+
+    pub(crate) fn poll_recv(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Envelope<I, S>>> {
+        let polled = ChannelsOf::<S>::poll_recv(&mut self.inbox, cx);
+        if let core::task::Poll::Ready(Some(_)) = &polled {
+            self.taken += 1;
+        }
+        polled
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Option<Envelope<I, S>> {
+        let next = ChannelsOf::<S>::try_recv(&mut self.inbox);
+        if next.is_some() {
+            self.taken += 1;
+        }
+        next
+    }
+}
 
 /// Whether the silo may host the grain `key`, as its placement decides.
 pub(crate) type Allows<I, S> = fn(&'static S, &<I as GrainInterface>::Key) -> bool;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
-    /// One activation per key, kept until it retires.
-    PerKey,
-    /// A fresh activation for every request.
-    PerRequest,
+/// Starts an activation of the grain `key`, reading the given inbox.
+pub(crate) type Activate<I, S> = fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>);
+
+/// Work deferred until the silo is shared: starting the loops of its pinned
+/// grains, activators included.
+pub struct Boot<S: Silo> {
+    starts: Vec<Box<dyn FnOnce(&'static S)>>,
 }
 
-struct Table<I: GrainInterface, S: Silo> {
-    active: HashMap<I::Key, Mailbox<I, S>>,
-    any: Option<Mailbox<I, S>>,
-    registered: Option<Registered<I, S>>,
-}
-
-/// How a host starts activations of its registered grain.
-struct Registered<I: GrainInterface, S: Silo> {
-    activate: Activate<I, S>,
-    mode: Mode,
-    allows: Allows<I, S>,
-}
-
-impl<I: GrainInterface, S: Silo> Clone for Registered<I, S> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Copy for Registered<I, S> {}
-
-/// The grains of interface `I` hosted by silo `S`: which activations are
-/// running and how to start new ones.
-///
-/// A silo declares one host per interface it serves, and grains are
-/// registered on it with the functions of this crate.
-pub struct Host<I: GrainInterface, S: Silo> {
-    table: Mutex<RawMutexOf<S>, Table<I, S>>,
-    idle: Option<Duration>,
-}
-
-impl<I: GrainInterface, S: Silo> fmt::Debug for Host<I, S> {
+impl<S: Silo> fmt::Debug for Boot<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Host")
-            .field("interface", &I::NAME)
-            .field("idle", &self.idle)
-            .finish_non_exhaustive()
+        f.debug_struct("Boot")
+            .field("pending", &self.starts.len())
+            .finish()
     }
 }
 
-impl<I: GrainInterface, S: Silo> Default for Host<I, S> {
+impl<S: Silo> Default for Boot<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<I: GrainInterface, S: Silo> Host<I, S> {
-    /// A host with no grain registered, whose activations never retire.
+impl<S: Silo> Boot<S> {
+    /// Nothing to start yet.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
+        Self { starts: Vec::new() }
+    }
+
+    pub(crate) fn defer(&mut self, start: impl FnOnce(&'static S) + 'static) {
+        self.starts.push(Box::new(start));
+    }
+
+    /// Start every grain registered while building `silo`.
+    pub fn start(self, silo: &'static S) {
+        for start in self.starts {
+            start(silo);
+        }
+    }
+}
+
+enum Hosting<I: GrainInterface, S: Silo> {
+    Nothing,
+    Pinned {
+        keys: HashMap<I::Key, Mailbox<I, S>>,
+        any: Option<Mailbox<I, S>>,
+    },
+    Activated {
+        activator: Mailbox<ActivatorApi<I, S>, S>,
+        allows: Allows<I, S>,
+        idle: Option<Duration>,
+    },
+}
+
+/// How silo `S` serves grains of interface `I`: through the fixed mailboxes
+/// of pinned grains, or through the activator grain that starts activations
+/// on demand. A host never changes once built.
+pub struct Host<I: GrainInterface, S: Silo> {
+    hosting: Hosting<I, S>,
+}
+
+impl<I: GrainInterface, S: Silo> fmt::Debug for Host<I, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match &self.hosting {
+            Hosting::Nothing => "nothing",
+            Hosting::Pinned { .. } => "pinned",
+            Hosting::Activated { .. } => "activated",
+        };
+        f.debug_struct("Host")
+            .field("interface", &I::NAME)
+            .field("hosting", &kind)
+            .finish()
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Default for Host<I, S> {
+    fn default() -> Self {
+        Self::nothing()
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Host<I, S> {
+    /// A host serving no grain: every message is handed back.
+    #[must_use]
+    pub const fn nothing() -> Self {
         Self {
-            table: Mutex::new(Table {
-                active: HashMap::new(),
-                any: None,
-                registered: None,
-            }),
-            idle: None,
+            hosting: Hosting::Nothing,
         }
     }
 
-    /// Retire virtual activations that received nothing for `idle`.
-    #[must_use]
-    pub const fn with_idle_timeout(mut self, idle: Duration) -> Self {
-        self.idle = Some(idle);
-        self
+    pub(crate) const fn pinned(
+        keys: HashMap<I::Key, Mailbox<I, S>>,
+        any: Option<Mailbox<I, S>>,
+    ) -> Self {
+        Self {
+            hosting: Hosting::Pinned { keys, any },
+        }
+    }
+
+    pub(crate) const fn activated(
+        activator: Mailbox<ActivatorApi<I, S>, S>,
+        allows: Allows<I, S>,
+        idle: Option<Duration>,
+    ) -> Self {
+        Self {
+            hosting: Hosting::Activated {
+                activator,
+                allows,
+                idle,
+            },
+        }
     }
 
     pub(crate) const fn idle(&self) -> Option<Duration> {
-        self.idle
+        match &self.hosting {
+            Hosting::Activated { idle, .. } => *idle,
+            Hosting::Nothing | Hosting::Pinned { .. } => None,
+        }
     }
 
-    pub(crate) fn register(&self, activate: Activate<I, S>, mode: Mode, allows: Allows<I, S>) {
-        self.table.lock().registered = Some(Registered {
-            activate,
-            mode,
-            allows,
-        });
+    pub(crate) const fn activator(&self) -> Option<&Mailbox<ActivatorApi<I, S>, S>> {
+        match &self.hosting {
+            Hosting::Activated { activator, .. } => Some(activator),
+            Hosting::Nothing | Hosting::Pinned { .. } => None,
+        }
     }
 }
 
 impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
-    pub(crate) fn pin(&self, key: Option<I::Key>, mailbox: Mailbox<I, S>) {
-        let mut table = self.table.lock();
-        match key {
-            Some(key) => {
-                table.active.insert(key, mailbox);
-            }
-            None => table.any = Some(mailbox),
+    /// Whether a pinned grain serves `key`.
+    pub(crate) fn pins(&self, key: &I::Key) -> bool {
+        match &self.hosting {
+            Hosting::Pinned { keys, any } => any.is_some() || keys.contains_key(key),
+            Hosting::Nothing | Hosting::Activated { .. } => false,
         }
     }
 
-    /// Whether a pinned grain serves `key`.
-    pub(crate) fn pins(&self, key: &I::Key) -> bool {
-        let table = self.table.lock();
-        table.any.is_some() || table.active.contains_key(key)
-    }
-
-    /// Queue `value`, wrapped into an envelope, for the activation of `key`,
-    /// starting one if needed. Hands `value` back when no activation can
-    /// take it.
+    /// Queue `value`, wrapped into an envelope, for the grain `key`. Hands
+    /// `value` back when the silo cannot take it: no grain serves the key,
+    /// its placement forbids it here, or the mailbox is full or closed.
     pub(crate) fn deliver<T>(
         &self,
         silo: &'static S,
@@ -202,66 +265,42 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
         value: T,
         wrap: impl FnOnce(I::Key, T) -> Envelope<I, S>,
     ) -> Result<(), T> {
-        let lost = {
-            let mut table = self.table.lock();
-            let open = table
-                .active
-                .get(&key)
-                .or(table.any.as_ref())
-                .map(|mailbox| (ChannelsOf::<S>::room(mailbox), mailbox));
-            match open {
-                Some((Some(0), _)) => return Err(value),
-                Some((Some(_), mailbox)) => {
-                    ChannelsOf::<S>::try_send(mailbox, wrap(key, value)).err()
+        match &self.hosting {
+            Hosting::Nothing => Err(value),
+            Hosting::Pinned { keys, any } => {
+                let Some(mailbox) = keys.get(&key).or(any.as_ref()) else {
+                    return Err(value);
+                };
+                if matches!(ChannelsOf::<S>::room(mailbox), None | Some(0)) {
+                    return Err(value);
                 }
-                Some((None, _)) | None => {
-                    table.active.remove(&key);
-                    let Some(Registered {
-                        activate,
-                        mode,
-                        allows,
-                    }) = table.registered
-                    else {
-                        return Err(value);
-                    };
-                    if !allows(silo, &key) {
-                        return Err(value);
-                    }
-                    let (mailbox, inbox) = ChannelsOf::<S>::channel();
-                    let lost = ChannelsOf::<S>::try_send(&mailbox, wrap(key.clone(), value)).err();
-                    if mode == Mode::PerKey {
-                        table.active.insert(key.clone(), mailbox);
-                    }
-                    drop(table);
-                    activate(silo, key, inbox);
-                    lost
+                if let Err(lost) = ChannelsOf::<S>::try_send(mailbox, wrap(key, value)) {
+                    lost.sink.fail(silo);
                 }
+                Ok(())
             }
-        };
-        if let Some(envelope) = lost {
-            envelope.sink.fail(silo);
-        }
-        Ok(())
-    }
-
-    /// End the activation of `key` unless a request arrived meanwhile, which
-    /// is handed back.
-    pub(crate) fn retire(&self, key: &I::Key, inbox: &mut Inbox<I, S>) -> Option<Envelope<I, S>> {
-        let mut table = self.table.lock();
-        let next = ChannelsOf::<S>::try_recv(inbox);
-        if next.is_none() {
-            table.active.remove(key);
-        }
-        next
-    }
-
-    /// End the activation of `key` now, answering everything still queued
-    /// with [`NoReply`].
-    pub(crate) fn abandon(&self, silo: &'static S, key: &I::Key, inbox: &mut Inbox<I, S>) {
-        let removed = self.table.lock().active.remove(key);
-        drop(removed);
-        while let Some(envelope) = ChannelsOf::<S>::try_recv(inbox) {
-            envelope.sink.fail(silo);
+            Hosting::Activated {
+                activator, allows, ..
+            } => {
+                if !allows(silo, &key) || matches!(ChannelsOf::<S>::room(activator), None | Some(0))
+                {
+                    return Err(value);
+                }
+                let envelope = Envelope {
+                    key: (),
+                    request: Deliver(wrap(key, value)).into(),
+                    sink: Sink::Ignore,
+                    deadline: None,
+                };
+                if let Err(lost) = ChannelsOf::<S>::try_send(activator, envelope) {
+                    let crate::activator::ActivatorRequest::Deliver(Deliver(lost)) = lost.request
+                    else {
+                        return Ok(());
+                    };
+                    lost.sink.fail(silo);
+                }
+                Ok(())
+            }
         }
     }
 }

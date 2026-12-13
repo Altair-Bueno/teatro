@@ -14,7 +14,7 @@ use core::time::Duration;
 use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
 use teatro::system::{Start, Stop, TimerApi};
 use teatro::{Accepts, Anywhere, Grain, GrainId, GrainInterface, Message, Pinned};
-use teatro_silo::{Binding, Client, Host, Route, Silo, local, shared};
+use teatro_silo::{Binding, Boot, Client, Host, Route, Silo, local, shared};
 use teatro_tokio::{Timers, Tokio, TokioLocal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,12 +131,38 @@ impl<B: Binding> Route<TimerApi<TickApi>> for Clocks<B> {
     }
 }
 
-fn clocks<B: Binding>(binding: B) -> &'static Clocks<B> {
-    Box::leak(Box::new(Clocks {
+fn local_clocks(
+    binding: TokioLocal,
+    count: &Arc<AtomicU32>,
+    timers: bool,
+) -> &'static Clocks<TokioLocal> {
+    let mut boot = Boot::new();
+    let silo = Box::leak(Box::new(Clocks {
         binding,
-        ticks: Host::new(),
-        timers: Host::new(),
-    }))
+        ticks: local::pin_all(&mut boot, Ticks(Arc::clone(count))),
+        timers: if timers {
+            local::pin_all(&mut boot, Timers::<TickApi>::default())
+        } else {
+            Host::nothing()
+        },
+    }));
+    boot.start(silo);
+    silo
+}
+
+fn shared_clocks(binding: Tokio, count: &Arc<AtomicU32>, timers: bool) -> &'static Clocks<Tokio> {
+    let mut boot = Boot::new();
+    let silo = Box::leak(Box::new(Clocks {
+        binding,
+        ticks: shared::pin_all(&mut boot, Ticks(Arc::clone(count))),
+        timers: if timers {
+            shared::pin_all(&mut boot, Timers::<TickApi>::default())
+        } else {
+            Host::nothing()
+        },
+    }));
+    boot.start(silo);
+    silo
 }
 
 fn timer(name: &'static str) -> GrainId<TimerApi<TickApi>> {
@@ -168,9 +194,7 @@ async fn wait(secs: f64) {
 #[tokio::test(start_paused = true)]
 async fn local_timers_fire_until_replaced_or_stopped() {
     let count = Arc::new(AtomicU32::new(0));
-    let silo = clocks(TokioLocal::current().unwrap());
-    local::pin(silo, None, Ticks(Arc::clone(&count)));
-    local::pin(silo, None, Timers::<TickApi>::default());
+    let silo = local_clocks(TokioLocal::current().unwrap(), &count, true);
     let client = Client::new(silo);
     let seen = || count.load(Ordering::SeqCst);
     silo.binding()
@@ -198,9 +222,7 @@ async fn local_timers_fire_until_replaced_or_stopped() {
 #[tokio::test(start_paused = true)]
 async fn shared_timers_fire_until_stopped() {
     let count = Arc::new(AtomicU32::new(0));
-    let silo = clocks(Tokio::current().unwrap());
-    shared::pin(silo, None, Ticks(Arc::clone(&count)));
-    shared::pin(silo, None, Timers::<TickApi>::default());
+    let silo = shared_clocks(Tokio::current().unwrap(), &count, true);
     let client = Client::new(silo);
     let seen = || count.load(Ordering::SeqCst);
     start(client, "beat", every(1, Some(1))).await;
@@ -215,9 +237,7 @@ async fn shared_timers_fire_until_stopped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_timers_fire_on_a_multi_thread_runtime() {
     let count = Arc::new(AtomicU32::new(0));
-    let silo = clocks(Tokio::current().unwrap());
-    shared::pin(silo, None, Ticks(Arc::clone(&count)));
-    shared::pin(silo, None, Timers::<TickApi>::default());
+    let silo = shared_clocks(Tokio::current().unwrap(), &count, true);
     let client = Client::new(silo);
     let seen = || count.load(Ordering::SeqCst);
     let fast = Start {
@@ -242,9 +262,7 @@ async fn shared_timers_fire_on_a_multi_thread_runtime() {
 #[tokio::test(start_paused = true)]
 async fn missed_ticks_collapse_into_one_delivery() {
     let count = Arc::new(AtomicU32::new(0));
-    let silo = clocks(Tokio::current().unwrap());
-    shared::pin(silo, None, Ticks(Arc::clone(&count)));
-    shared::pin(silo, None, Timers::<TickApi>::default());
+    let silo = shared_clocks(Tokio::current().unwrap(), &count, true);
     let client = Client::new(silo);
     let seen = || count.load(Ordering::SeqCst);
     start(client, "beat", every(1, Some(1))).await;
@@ -262,8 +280,7 @@ fn local_silos_are_built_and_called_before_the_set_runs() {
         .build()
         .unwrap();
     let count = Arc::new(AtomicU32::new(0));
-    let silo = clocks(TokioLocal::new(runtime.handle().clone()));
-    local::pin(silo, None, Ticks(Arc::clone(&count)));
+    let silo = local_clocks(TokioLocal::new(runtime.handle().clone()), &count, false);
     let client = Client::new(silo);
     let awaiting = client.request(&GrainId::<TickApi>::new(1), Tick).unwrap();
     let reply = runtime.block_on(silo.binding().run_until(awaiting.reply()));
@@ -278,8 +295,7 @@ fn clients_outside_the_runtime_await_replies() {
         .build()
         .unwrap();
     let count = Arc::new(AtomicU32::new(0));
-    let silo = clocks(Tokio::new(runtime.handle().clone()));
-    shared::pin(silo, None, Ticks(Arc::clone(&count)));
+    let silo = shared_clocks(Tokio::new(runtime.handle().clone()), &count, false);
     let client = Client::new(silo);
     let replies = std::thread::spawn(move || {
         (0..3)

@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use teatro::runtime::{Codec, Decode, Encode};
 use teatro::system::{StoreApi, TimerApi};
 use teatro::{GrainId, Message, NoReply};
-use teatro_silo::{Binding as _, Client, Host, Route, Silo, local};
+use teatro_silo::{Binding as _, Boot, Client, Host, Route, Silo, local};
 use teatro_std::{Local, LocalPool, Timers};
 use teatro_turso::TursoStore;
 
@@ -142,17 +142,15 @@ fn a_retired_device_reloads_its_power_from_sqlite_and_reapplies_it() {
     let mut pool = LocalPool::new();
     let unit = Registers(Rc::new(RefCell::new([0; 256])));
     let store = pool.run_until(TursoStore::memory(Postcard)).unwrap();
+    let mut boot = Boot::new();
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding: Local::new(pool.spawner()),
-        devices: Host::new().with_idle_timeout(IDLE),
-        store: Host::new(),
-        buses: Host::new(),
-        timers: Host::new(),
+        devices: local::host_virtual::<Device, _>(&mut boot, Some(IDLE)),
+        store: local::pin_all(&mut boot, store.grain::<Device>()),
+        buses: local::pin(&mut boot, [(DEVICE, HvacBus::new(unit.clone(), 0x42))]),
+        timers: local::pin_all(&mut boot, Timers::<DeviceApi>::default()),
     }));
-    local::pin(silo, None, store.grain::<Device>());
-    local::pin(silo, None, Timers::<DeviceApi>::default());
-    local::pin(silo, Some(DEVICE), HvacBus::new(unit.clone(), 0x42));
-    local::host_virtual::<Device, _>(silo);
+    boot.start(silo);
     let client = Client::new(silo);
 
     pool.run_until(async {

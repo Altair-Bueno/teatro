@@ -42,6 +42,7 @@
 extern crate alloc;
 
 mod activation;
+mod activator;
 mod binding;
 mod channel;
 #[cfg(feature = "conformance")]
@@ -52,10 +53,11 @@ mod host;
 mod placement;
 
 pub use activation::{local, shared};
+pub use activator::{Activator, ActivatorApi, ActivatorRequest, Deliver, Retire};
 pub use binding::{Binding, Channels, LocalTask, Route, SendTask, Silo, Spawn, SpawnLocal};
 pub use channel::{LockedChannels, LockedReceiver, LockedSender};
 pub use context::{Awaiting, Client, Cx, LocalPending, Responder, SendPending};
 pub use driver::LocalDriver;
-pub use host::{Envelope, Host, Inbox, Reply};
+pub use host::{Boot, Envelope, Host, Inbox, Mailbox, Reply};
 pub use placement::Placed;
 pub use teatro::runtime::activated;

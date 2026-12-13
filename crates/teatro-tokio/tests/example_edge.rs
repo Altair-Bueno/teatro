@@ -17,7 +17,7 @@ use example_cloud_to_things::api::{DeviceApi, DeviceId, GetPower, HvacBusApi, Po
 use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER, VERIFY_AFTER};
 use teatro::system::{Load, StoreApi, TimerApi};
 use teatro::{GrainId, NoReply, Undelivered};
-use teatro_silo::{Client, Host, Route, Silo, local};
+use teatro_silo::{Boot, Client, Host, Route, Silo, local};
 use teatro_tokio::{MemoryStore, Timers, TokioLocal};
 
 /// An I2C register file standing in for the HVAC unit.
@@ -100,17 +100,15 @@ routes! {
 const DEVICE: DeviceId = DeviceId(3);
 
 fn edge(unit: &Registers) -> (&'static Edge, Client<Edge>) {
+    let mut boot = Boot::new();
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding: TokioLocal::current().unwrap(),
-        devices: Host::new(),
-        store: Host::new(),
-        buses: Host::new(),
-        timers: Host::new(),
+        devices: local::host_virtual::<Device, _>(&mut boot, None),
+        store: local::pin_all(&mut boot, MemoryStore::<Device>::default()),
+        buses: local::pin(&mut boot, [(DEVICE, HvacBus::new(unit.clone(), 0x42))]),
+        timers: local::pin_all(&mut boot, Timers::<DeviceApi>::default()),
     }));
-    local::pin(silo, None, MemoryStore::<Device>::default());
-    local::pin(silo, None, Timers::<DeviceApi>::default());
-    local::pin(silo, Some(DEVICE), HvacBus::new(unit.clone(), 0x42));
-    local::host_virtual::<Device, _>(silo);
+    boot.start(silo);
     (silo, Client::new(silo))
 }
 

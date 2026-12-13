@@ -22,7 +22,7 @@ use core::fmt;
 use core::future::{Future, ready};
 use core::time::Duration;
 
-use futures_util::future::join;
+use futures_util::future::{join, join_all};
 use teatro::runtime::{Access, LocalDispatch, Respond};
 use teatro::system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
 use teatro::{
@@ -31,7 +31,7 @@ use teatro::{
     Stateless, Virtual, Worker,
 };
 
-use crate::{Binding, Client, Cx, Host, Responder, Route, Silo, SpawnLocal, local};
+use crate::{Binding, Boot, Client, Cx, Host, Responder, Route, Silo, SpawnLocal, local};
 
 /// Runs the suite on a binding.
 pub trait Harness: 'static {
@@ -631,26 +631,18 @@ impl<B: Binding + SpawnLocal> Kit<B> {
     /// A silo hosting every suite grain on `binding`. Counters retire after
     /// `idle` without requests, when given.
     pub fn start(binding: B, idle: Option<Duration>) -> &'static Self {
-        let counters = match idle {
-            Some(idle) => Host::new().with_idle_timeout(idle),
-            None => Host::new(),
-        };
+        let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
-            counters,
-            counter_store: Host::new(),
-            workers: Host::new(),
-            buses: Host::new(),
-            meters: Host::new(),
-            meter_store: Host::new(),
-            nobody: Host::new(),
+            counters: local::host_virtual::<Counter, _>(&mut boot, idle),
+            counter_store: local::pin_all(&mut boot, KitStore::<Counter>::default()),
+            workers: local::host_stateless::<Reader, _>(&mut boot),
+            buses: local::pin(&mut boot, [(BUS, Bus)]),
+            meters: local::host_virtual::<Meter, _>(&mut boot, None),
+            meter_store: local::pin_all(&mut boot, KitStore::<Meter>::default()),
+            nobody: Host::nothing(),
         }));
-        local::pin(silo, None, KitStore::<Counter>::default());
-        local::pin(silo, None, KitStore::<Meter>::default());
-        local::pin(silo, Some(BUS), Bus);
-        local::host_virtual::<Counter, _>(silo);
-        local::host_virtual::<Meter, _>(silo);
-        local::host_stateless::<Reader, _>(silo);
+        boot.start(silo);
         silo
     }
 }
@@ -846,6 +838,30 @@ pub async fn unhosted_interfaces_hand_messages_back<B: Binding + SpawnLocal>(bin
     );
 }
 
+/// Activations retiring between bursts of writes lose no request and never
+/// run twice at once: a second activation would conflict on save and
+/// answer no reply.
+pub async fn retiring_activations_lose_no_requests<B: Binding + SpawnLocal>(binding: B) {
+    const BURST: u32 = 5;
+    const ROUNDS: u32 = 20;
+    let silo = Kit::start(binding, Some(Duration::from_millis(5)));
+    let client = Client::new(silo);
+    for round in 0..ROUNDS {
+        let burst = join_all((0..BURST).map(|_| ask::<B, CounterApi, _>(client, 1, Add(1))));
+        for reply in burst.await {
+            assert!(reply.is_ok(), "round {round}: {reply:?}");
+        }
+        let pause = Duration::from_millis(u64::from(round % 4) * 3);
+        silo.binding().sleep(pause).await;
+    }
+    assert_eq!(count(client, 1).await, Ok(BURST * ROUNDS));
+    let activations = ask::<B, CounterApi, _>(client, 1, Activations).await;
+    assert!(
+        activations.is_ok_and(|n| n > 1),
+        "activations retired: {activations:?}"
+    );
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -865,6 +881,7 @@ macro_rules! conformance_tests {
             colocated_capabilities_share_the_key,
             grains_are_only_activated_where_placement_allows,
             unhosted_interfaces_hand_messages_back,
+            retiring_activations_lose_no_requests,
         );
     };
     (@tests $harness:ty; $($scenario:ident),* $(,)?) => {

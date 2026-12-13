@@ -20,7 +20,7 @@ use futures_util::future::{Either, select};
 use teatro::system::{Load, StoreApi, TimerApi};
 use teatro::{GrainId, NoReply, Undelivered};
 use teatro_embassy::{Driver, Embassy, MemoryStore, Timers, drive};
-use teatro_silo::{Client, Host, Route, Silo, local};
+use teatro_silo::{Boot, Client, Host, Route, Silo, local};
 
 /// An I2C register file standing in for the HVAC unit.
 #[derive(Clone)]
@@ -102,17 +102,15 @@ routes! {
 const DEVICE: DeviceId = DeviceId(3);
 
 fn edge(binding: Embassy, unit: &Registers) -> Client<Edge> {
+    let mut boot = Boot::new();
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding,
-        devices: Host::new(),
-        store: Host::new(),
-        buses: Host::new(),
-        timers: Host::new(),
+        devices: local::host_virtual::<Device, _>(&mut boot, None),
+        store: local::pin_all(&mut boot, MemoryStore::<Device>::default()),
+        buses: local::pin(&mut boot, [(DEVICE, HvacBus::new(unit.clone(), 0x42))]),
+        timers: local::pin_all(&mut boot, Timers::<DeviceApi>::default()),
     }));
-    local::pin(silo, None, MemoryStore::<Device>::default());
-    local::pin(silo, None, Timers::<DeviceApi>::default());
-    local::pin(silo, Some(DEVICE), HvacBus::new(unit.clone(), 0x42));
-    local::host_virtual::<Device, _>(silo);
+    boot.start(silo);
     Client::new(silo)
 }
 

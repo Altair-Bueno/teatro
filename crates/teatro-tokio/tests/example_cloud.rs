@@ -25,7 +25,7 @@ use teatro::system::{Publish, StoreApi, TopicApi};
 use teatro::{
     Accepts, Activated, Activation, Clock, Grain, GrainId, GrainInterface, Message, NoReply, Pinned,
 };
-use teatro_silo::{Client, Host, Route, Silo, shared};
+use teatro_silo::{Boot, Client, Host, Route, Silo, shared};
 use teatro_tokio::{MemoryStore, Tokio};
 
 #[derive(Default)]
@@ -185,19 +185,16 @@ const HOME: InstallationId = InstallationId(1);
 
 fn cloud() -> (Client<Cloud>, Arc<Wires>) {
     let wires = Arc::new(Wires::default());
+    let mut boot = Boot::new();
     let silo: &'static Cloud = Box::leak(Box::new(Cloud {
         binding: Tokio::current().unwrap(),
-        gateways: Host::new(),
-        installations: Host::new(),
-        store: Host::new(),
-        devices: Host::new(),
-        letters: Host::new(),
+        gateways: shared::host_stateless::<Gateway, _>(&mut boot),
+        installations: shared::host_virtual::<Installation, _>(&mut boot, None),
+        store: shared::pin_all(&mut boot, MemoryStore::<Installation>::default()),
+        devices: shared::pin(&mut boot, [(ONLINE, Devices(Arc::clone(&wires)))]),
+        letters: shared::pin_all(&mut boot, Letters(Arc::clone(&wires))),
     }));
-    shared::pin(silo, None, MemoryStore::<Installation>::default());
-    shared::pin(silo, Some(ONLINE), Devices(Arc::clone(&wires)));
-    shared::pin(silo, None, Letters(Arc::clone(&wires)));
-    shared::host_virtual::<Installation, _>(silo);
-    shared::host_stateless::<Gateway, _>(silo);
+    boot.start(silo);
     (Client::new(silo), wires)
 }
 
