@@ -1,0 +1,32 @@
+[package]
+name = "teatro-embassy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Embassy binding and no_std system grains for teatro silos."
+
+[dependencies]
+teatro = { workspace = true }
+teatro-silo = { workspace = true }
+lock_api = { workspace = true }
+critical-section = { workspace = true }
+embassy-time = { workspace = true }
+embassy-sync = { workspace = true }
+futures-util = { workspace = true, features = ["alloc"] }
+hashbrown = { workspace = true }
+
+[dev-dependencies]
+teatro-silo = { workspace = true, features = ["conformance"] }
+example-cloud-to-things = { path = "../example-cloud-to-things" }
+embedded-hal-async = { workspace = true }
+embassy-time = { workspace = true, features = ["std", "generic-queue-64"] }
+embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }
+critical-section = { workspace = true, features = ["std"] }
+futures-executor = { workspace = true, features = ["std"] }
+futures-util = { workspace = true }
+
+[lints]
+workspace = true
