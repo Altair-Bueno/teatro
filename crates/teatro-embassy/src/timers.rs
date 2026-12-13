@@ -18,9 +18,11 @@ use crate::deadline;
 /// Timers delivering requests to grains of interface `I`, each running as a
 /// task of the silo's binding and waiting on [`embassy_time::Timer`].
 ///
-/// Periodic timers keep to their schedule: each delivery is due one period
-/// after the previous one was due, however late it ran. Requests are cloned
-/// for each delivery. Restarting a timer replaces it, and stopping it drops
+/// As with the timers of `teatro-std`, each period is waited after the
+/// previous delivery, so a late delivery delays the next ones rather than
+/// bursting to catch up with a mailbox of bounded capacity. Requests are
+/// cloned for each delivery. A delivery finding the target's mailbox full
+/// is dropped. Restarting a timer replaces it, and stopping it drops
 /// its task.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
@@ -62,13 +64,11 @@ async fn fire<S, I>(
     I: GrainInterface<Key: Hash, Request: Clone>,
 {
     let client = Client::new(silo);
-    let mut at = deadline(Instant::now(), due);
-    Timer::at(at).await;
+    Timer::at(deadline(Instant::now(), due)).await;
     let _gone = client.deliver(&target, request.clone());
     if let Some(period) = period {
         loop {
-            at = deadline(at, period);
-            Timer::at(at).await;
+            Timer::at(deadline(Instant::now(), period)).await;
             let _gone = client.deliver(&target, request.clone());
         }
     }

@@ -15,7 +15,8 @@ impl<R> Lock for R where R: lock_api::RawMutex + ScopedRawMutex + ConstInit + 's
 /// [`CriticalSectionRawMutex`] it has locked: how many are locked, and the
 /// restore state of the outermost acquisition.
 ///
-/// It is only read or written inside a critical section.
+/// It is only read or written inside a critical section, as long as guards
+/// keep to the rule in the documentation of [`CriticalSectionRawMutex`].
 static HELD: critical_section::Mutex<Cell<(usize, Option<RestoreState>)>> =
     critical_section::Mutex::new(Cell::new((0, None)));
 
@@ -31,6 +32,17 @@ static HELD: critical_section::Mutex<Cell<(usize, Option<RestoreState>)>> =
 ///
 /// Locking a mutex that the current context already holds never returns: it
 /// is a deadlock, as with any non-reentrant mutex.
+///
+/// # Soundness
+///
+/// Guards of [`lock_api`] are free values, while critical sections are
+/// scoped. Counting only orders this type's own acquisitions: a guard taken
+/// inside a critical section entered by other code, such as
+/// [`critical_section::with`], must be dropped before that section ends.
+/// Keeping it longer leaves the guard's data unprotected, and releases the
+/// critical section out of order. Nothing enforces this; prefer
+/// [`LocalRawMutex`] unless the silo is reached from interrupt handlers or
+/// other cores.
 pub struct CriticalSectionRawMutex {
     locked: critical_section::Mutex<Cell<bool>>,
 }
@@ -111,7 +123,11 @@ impl ConstInit for CriticalSectionRawMutex {
 // enter meanwhile; the critical section's acquire and release orderings give
 // the required acquire and release semantics. Guards are `!Send`, since a
 // critical section must be released where it was acquired. A forgotten guard
-// keeps the critical section held, which blocks but is sound.
+// keeps the critical section held, which blocks but is sound. This holds
+// only while no guard outlives a critical section entered by other code
+// before it was locked, as the type's documentation requires: then the
+// section `enter` counts the guard in ends early, and `unlock` and `HELD`
+// run outside any critical section.
 unsafe impl lock_api::RawMutex for CriticalSectionRawMutex {
     const INIT: Self = Self::new();
 
@@ -177,7 +193,12 @@ unsafe impl ScopedRawMutex for CriticalSectionRawMutex {
 /// A lock for silos whose locks are only ever taken by one executor on one
 /// thread, and never from interrupt handlers: it only flags that it is
 /// held, without entering a critical section. It is not `Sync`, so the
-/// compiler rejects sharing it with another thread.
+/// compiler rejects sharing it, or a silo built on it, with another thread
+/// or with a task spawned through a `SendSpawner`.
+///
+/// This is all a silo of grains implementing
+/// [`LocalDispatch`](teatro::runtime::LocalDispatch) needs when its clients
+/// are tasks of the executor running its [`Driver`](crate::Driver).
 ///
 /// Locking a mutex that is already held never returns: it is a deadlock, as
 /// with any non-reentrant mutex.

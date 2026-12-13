@@ -37,9 +37,25 @@
 //!
 //! The driver runs many activations inside one embassy task, and polls each
 //! with a waker of its own rather than the task's. Embassy's integrated
-//! timer queue only accepts wakers of embassy tasks, so applications must
-//! enable one of the `generic-queue-*` features of `embassy-time`. A full
-//! generic queue wakes its earliest timer early, which only costs a poll.
+//! timer queue only accepts wakers of embassy tasks, and panics on any
+//! other, so applications must enable one of the `generic-queue-*` features
+//! of `embassy-time`.
+//!
+//! The generic queue keeps one entry per waker. Size it for everything that
+//! may sleep at once: each armed [`Timers`] timer, each activation awaiting
+//! an idle timeout or a reply with its response timeout, each read turn
+//! awaiting a reply, plus the application's own timers. Over capacity, the
+//! queue wakes its most recent entry to make room, which polls it again and
+//! makes it register again: correct, but a busy loop while it lasts.
+//!
+//! # Capacity
+//!
+//! Every channel holds at most `N` values, `N` being a parameter of
+//! [`Embassy`]. That includes the mailbox of each pinned store: when more
+//! than `N` activations start at once, the loads that find the store's
+//! mailbox full are lost, and those activations answer their requests with
+//! [`NoReply`](teatro::NoReply). Choose `N` above the largest burst of new
+//! activations. Single-reply channels get `N` slots too.
 #![no_std]
 
 extern crate alloc;
@@ -62,23 +78,24 @@ pub use store::MemoryStore;
 pub use timers::Timers;
 
 /// Runs the activations of a silo on lock `R` inside one embassy task.
-pub type Driver<R = CriticalSectionRawMutex> = LocalDriver<R>;
+pub type Driver<R = LocalRawMutex> = LocalDriver<R>;
 
-/// Default capacity of every channel of an [`Embassy`] binding.
+/// Default capacity of every channel of an [`Embassy`] binding; see
+/// [Capacity](crate#capacity).
 pub const CAPACITY: usize = 8;
 
 /// The binding of silos running on embassy.
 ///
-/// - `R` guards the silo's tables and channels:
-///   [`CriticalSectionRawMutex`] when wakers or grains are shared with
-///   interrupt handlers or other cores, [`LocalRawMutex`] when the silo
-///   stays on one executor.
+/// - `R` guards the silo's tables and channels: [`LocalRawMutex`] when the
+///   silo and its clients stay on one executor, [`CriticalSectionRawMutex`]
+///   when they are reached from interrupt handlers or other cores.
 /// - `N` is the capacity of every channel: a mailbox holding `N` requests
-///   hands further ones back to their sender.
+///   hands further ones back to their sender. See
+///   [Capacity](crate#capacity).
 ///
 /// Activations are queued to a [`Driver`] that one embassy task runs with
 /// [`drive`]. Copies of the binding share it.
-pub struct Embassy<R: Lock = CriticalSectionRawMutex, const N: usize = CAPACITY> {
+pub struct Embassy<R: Lock = LocalRawMutex, const N: usize = CAPACITY> {
     origin: Instant,
     driver: &'static Driver<R>,
 }
