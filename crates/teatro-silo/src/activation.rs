@@ -7,8 +7,10 @@ macro_rules! flavor {
         $flavor:ident,
         $dispatch:ident,
         $spawn:ident :: $method:ident,
+        $task:ty,
         [$($extra:tt)*],
-        [$($activated:tt)*]
+        [$($activated:tt)*],
+        [$($spawner:tt)*]
     ) => {
         #[doc = $doc]
         pub mod $flavor {
@@ -22,14 +24,18 @@ macro_rules! flavor {
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
             use teatro::runtime::{Access, $dispatch};
-            use teatro::system::{ETag, Load, Save, Saved, StoreApi};
+            use teatro::system::{ETag, Load, Save, Saved, Spawn as Run, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Pinned, Stateless, Virtual};
 
-            use crate::activator::{Activator, ActivatorApi, Mode, Retire};
-            use crate::binding::{Binding, Channels, Route, Silo, $spawn};
+            use crate::activator::{Activator, Drained, Mode, Retire};
+            use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
+            use crate::config::{HostSettings, SiloSettings};
             use crate::context::{Awaiting, Cx, Responder};
-            use crate::host::{Boot, ChannelsOf, Envelope, Host, Inbox, Mail, Reply, Sink};
+            use crate::host::{
+                Activate, Boot, ChannelsOf, Envelope, Host, Inbox, Mail, Mailbox, Reply, Sink,
+            };
             use crate::placement::Placed;
+            use crate::spawner::{Refused, Spawner};
 
             type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;
             type Of<G> = <G as teatro::Grain>::Interface;
@@ -40,29 +46,56 @@ macro_rules! flavor {
                 poll_fn(|cx| mail.poll_recv(cx)).await
             }
 
-            /// Send `msg` to the pinned grain behind `mailbox`, returning
-            /// the reply to await.
-            fn ask<J, S, M>(
+            /// Whether the response timeout started at `started` elapsed.
+            fn expired<S: Silo>(silo: &'static S, started: Duration) -> bool {
+                let waited = silo.binding().now().saturating_sub(started);
+                waited >= silo.config().response_timeout()
+            }
+
+            /// Hand `msg` to the activator of `I`, offering it again after
+            /// the silo's retry pause while the activator's mailbox is full,
+            /// until the response timeout. Returns the reply to await when
+            /// `reply` is set.
+            async fn to_activator<I, S, M>(
                 silo: &'static S,
-                mailbox: &crate::host::Mailbox<J, S>,
-                key: J::Key,
                 msg: M,
-            ) -> Option<Awaiting<S, M::Reply>>
+            ) -> Result<Option<Awaiting<S, M::Reply>>, NoReply>
             where
-                J: teatro::Accepts<M>,
-                S: Silo,
+                I: GrainInterface<Key: Hash>,
+                S: Route<I>,
+                crate::ActivatorRequest<I, S>: From<M>,
                 M: teatro::Message,
             {
-                let (sender, receiver) = ChannelsOf::<S>::channel::<Result<Reply, NoReply>>();
-                let envelope = Envelope {
-                    key,
-                    request: msg.into(),
-                    sink: Sink::Await(sender),
-                    deadline: None,
-                };
-                ChannelsOf::<S>::try_send(mailbox, envelope)
-                    .ok()
-                    .map(|()| Awaiting::new(silo, receiver))
+                let started = silo.binding().now();
+                loop {
+                    let room = match Route::<I>::host(silo).activator() {
+                        None => return Ok(None),
+                        Some(activator) => ChannelsOf::<S>::room(activator),
+                    };
+                    match room {
+                        None => return Err(NoReply),
+                        Some(0) => {
+                            if expired(silo, started) {
+                                return Err(NoReply);
+                            }
+                            silo.binding().sleep(silo.config().retry()).await;
+                        }
+                        Some(_) => {
+                            let Some(activator) = Route::<I>::host(silo).activator() else {
+                                return Ok(None);
+                            };
+                            let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+                            let envelope = Envelope {
+                                key: (),
+                                request: msg.into(),
+                                sink: Sink::awaiting(sender),
+                                deadline: None,
+                            };
+                            let _answered_on_drop = ChannelsOf::<S>::try_send(activator, envelope);
+                            return Ok(Some(Awaiting::new(silo, receiver)));
+                        }
+                    }
+                }
             }
 
             /// Ask the activator of `I` whether the activation of `key` may
@@ -72,20 +105,26 @@ macro_rules! flavor {
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
             {
-                let awaiting = match Route::<I>::host(silo).activator() {
-                    None => return true,
-                    Some(activator) => {
-                        let msg = Retire::<I> {
-                            key: key.clone(),
-                            handled,
-                        };
-                        ask::<ActivatorApi<I, S>, S, _>(silo, activator, (), msg)
-                    }
+                let msg = Retire::<I> {
+                    key: key.clone(),
+                    handled,
                 };
-                match awaiting {
-                    Some(awaiting) => awaiting.reply().await.unwrap_or(false),
-                    None => false,
+                match to_activator::<I, S, _>(silo, msg).await {
+                    Ok(None) => true,
+                    Ok(Some(awaiting)) => awaiting.reply().await.unwrap_or(false),
+                    Err(NoReply) => false,
                 }
+            }
+
+            /// Tell the activator of `I` that the activation of `key` freed
+            /// its full mailbox.
+            async fn drained<I, S>(silo: &'static S, key: &I::Key)
+            where
+                I: GrainInterface<Key: Hash>,
+                S: Route<I>,
+            {
+                let msg = Drained::<I> { key: key.clone() };
+                let _gone = to_activator::<I, S, _>(silo, msg).await;
             }
 
             /// End the activation of `key` now, answering everything given
@@ -97,7 +136,7 @@ macro_rules! flavor {
             {
                 loop {
                     while let Some(envelope) = mail.try_recv() {
-                        envelope.sink.fail(silo);
+                        envelope.sink.fail();
                     }
                     if retire::<I, S>(silo, key, mail.taken).await {
                         return;
@@ -119,17 +158,27 @@ macro_rules! flavor {
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
             {
-                let (sender, receiver) = ChannelsOf::<S>::channel::<Result<Reply, NoReply>>();
-                let store = Route::<StoreApi<G>>::host(silo);
-                let delivered = store.deliver(silo, id.clone(), msg, |key, msg| Envelope {
-                    key,
-                    request: msg.into(),
-                    sink: Sink::Await(sender),
-                    deadline: None,
-                });
-                match delivered {
-                    Ok(()) => Awaiting::<S, M::Reply>::new(silo, receiver).reply().await,
-                    Err(_undelivered) => Err(NoReply),
+                let started = silo.binding().now();
+                let mut msg = msg;
+                loop {
+                    let (sender, receiver) = ChannelsOf::<S>::channel::<Result<Reply, NoReply>>(Capacity::ONE);
+                    let store = Route::<StoreApi<G>>::host(silo);
+                    let delivered = store.deliver(silo, id.clone(), msg, |key, msg| Envelope {
+                        key,
+                        request: msg.into(),
+                        sink: Sink::awaiting(sender),
+                        deadline: None,
+                    });
+                    match delivered {
+                        Ok(()) => return Awaiting::<S, M::Reply>::new(silo, receiver).reply().await,
+                        Err(refused) => {
+                            if expired(silo, started) {
+                                return Err(NoReply);
+                            }
+                            msg = refused;
+                            silo.binding().sleep(silo.config().retry()).await;
+                        }
+                    }
                 }
             }
 
@@ -145,8 +194,8 @@ macro_rules! flavor {
                 let mut cx = Cx::new(silo, id.clone(), envelope.deadline);
                 let mut responder = Responder::default();
                 match grain.query(envelope.request, &mut cx, &mut responder).await {
-                    Ok(Ok(())) => envelope.sink.complete(silo, responder.take()),
-                    Ok(Err(_)) | Err(_) => envelope.sink.fail(silo),
+                    Ok(Ok(())) => envelope.sink.complete(responder.take()),
+                    Ok(Err(_)) | Err(_) => envelope.sink.fail(),
                 }
             }
 
@@ -183,7 +232,7 @@ macro_rules! flavor {
                         Either::Left(None) => return None,
                         Either::Right(Some(envelope)) => {
                             if envelope.expired(silo) {
-                                envelope.sink.fail(silo);
+                                envelope.sink.fail();
                             } else if G::access(&envelope.request) == Access::Write {
                                 while running.next().await.is_some() {}
                                 return Some(envelope);
@@ -224,11 +273,11 @@ macro_rules! flavor {
                 match saved {
                     Ok(Saved { grain, outcome: Ok(tag) }) => {
                         let reply = handled.map_err(|_| NoReply).and_then(|()| responder.take());
-                        sink.complete(silo, reply);
+                        sink.complete(reply);
                         Some((grain, tag))
                     }
                     Ok(Saved { outcome: Err(_), .. }) | Err(_) => {
-                        sink.fail(silo);
+                        sink.fail();
                         None
                     }
                 }
@@ -268,14 +317,18 @@ macro_rules! flavor {
                 }
             }
 
-            async fn run_virtual<G, S>(silo: &'static S, key: Key<G>, inbox: Inbox<Of<G>, S>)
-            where
+            async fn run_virtual<G, S>(
+                silo: &'static S,
+                key: Key<G>,
+                inbox: Inbox<Of<G>, S>,
+                own: Mailbox<Of<G>, S>,
+            ) where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder> + Send,
                 S: Route<Of<G>> + Route<StoreApi<G>>,
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
             {
-                let mut mail = Mail::new(inbox);
+                let mut mail = Mail::new(inbox, Some(own));
                 let id = GrainId::<Of<G>>::new(key.clone());
                 let loaded = store::<G, S, Load<G>>(silo, &id, Load::new()).await;
                 let (mut grain, mut tag) = match loaded {
@@ -286,10 +339,13 @@ macro_rules! flavor {
                 let mut held = G::activated().map(|request| Envelope {
                     key: key.clone(),
                     request,
-                    sink: Sink::Ignore,
+                    sink: Sink::ignore(),
                     deadline: None,
                 });
                 loop {
+                    if mail.drained() {
+                        drained::<Of<G>, S>(silo, &key).await;
+                    }
                     let envelope = match held.take() {
                         Some(envelope) => envelope,
                         None => match next_request::<Of<G>, S>(silo, &key, &mut mail).await {
@@ -298,7 +354,7 @@ macro_rules! flavor {
                         },
                     };
                     if envelope.expired(silo) {
-                        envelope.sink.fail(silo);
+                        envelope.sink.fail();
                         continue;
                     }
                     if G::access(&envelope.request) == Access::Read {
@@ -316,16 +372,36 @@ macro_rules! flavor {
                 }
             }
 
-            fn activate_virtual<G, S>(silo: &'static S, key: Key<G>, inbox: Inbox<Of<G>, S>)
+            /// Hand `task` to the silo's spawner grain; whether it took it.
+            fn spawn<S>(silo: &'static S, task: $task) -> bool
+            where
+                S: Route<SpawnApi<$task>>,
+            {
+                Route::<SpawnApi<$task>>::host(silo)
+                    .deliver(silo, (), task, |key, task| Envelope {
+                        key,
+                        request: Run(task),
+                        sink: Sink::ignore(),
+                        deadline: None,
+                    })
+                    .is_ok()
+            }
+
+            fn activate_virtual<G, S>(
+                silo: &'static S,
+                key: Key<G>,
+                inbox: Inbox<Of<G>, S>,
+                own: Mailbox<Of<G>, S>,
+            ) -> bool
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder> + Send,
-                S: Route<Of<G>> + Route<StoreApi<G>>,
-                S::Binding: $spawn,
+                S: Route<Of<G>> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
                 $($extra)*
+                $($activated)*
             {
-                silo.binding().$method(Box::pin(run_virtual::<G, S>(silo, key, inbox)));
+                spawn::<S>(silo, Box::pin(run_virtual::<G, S>(silo, key, inbox, own)))
             }
 
             fn placed<G, S>(silo: &'static S, key: &Key<G>) -> bool
@@ -341,8 +417,9 @@ macro_rules! flavor {
             /// shared, and build the host that reaches it.
             fn activated<G, S>(
                 boot: &mut Boot<S>,
-                activator: Activator<Of<G>, S>,
-                idle: Option<Duration>,
+                activate: Activate<Of<G>, S>,
+                mode: Mode,
+                config: &impl HostSettings,
             ) -> Host<Of<G>, S>
             where
                 G: teatro::Grain,
@@ -353,27 +430,33 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
             {
-                let (mailbox, inbox) = ChannelsOf::<S>::channel();
+                let activator = Activator::new(activate, mode, config.mailbox(), config.backlog());
+                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator());
                 boot.defer(move |silo| {
-                    silo.binding().$method(Box::pin(run_pinned::<Activator<Of<G>, S>, S>(
-                        silo, None, activator, inbox,
-                    )));
+                    silo.binding()
+                        .$method(Box::pin(run_pinned::<Activator<Of<G>, S>, S>(
+                            silo, None, activator, inbox,
+                        )))
+                        .map_err(|_task| Refused)
                 });
-                Host::activated(mailbox, placed::<G, S>, idle)
+                Host::activated(mailbox, placed::<G, S>, config.idle())
             }
 
             /// Host virtual grains of type `G`: activated on demand by an
-            /// activator grain, where their placement allows, and persisted
-            /// through the silo's `StoreApi<G>`. An activation retires after
-            /// `idle` without requests, when given.
+            /// activator grain, where their placement allows, started by the
+            /// silo's spawner grain, and persisted through its
+            /// `StoreApi<G>`.
             ///
             /// A grain placed [`NextTo`](teatro::NextTo) a capability is only
             /// activated for keys the silo pins that capability for;
             /// messages to other keys are handed back undelivered.
-            pub fn host_virtual<G, S>(boot: &mut Boot<S>, idle: Option<Duration>) -> Host<Of<G>, S>
+            pub fn host_virtual<G, S>(
+                boot: &mut Boot<S>,
+                config: impl HostSettings,
+            ) -> Host<Of<G>, S>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder> + Send,
-                S: Route<Of<G>> + Route<StoreApi<G>>,
+                S: Route<Of<G>> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash,
@@ -381,8 +464,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
             {
-                let activator = Activator::new(activate_virtual::<G, S>, Mode::PerKey);
-                activated::<G, S>(boot, activator, idle)
+                activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config)
             }
 
             async fn run_stateless<G, S>(silo: &'static S, key: Key<G>, inbox: Inbox<Of<G>, S>)
@@ -390,41 +472,54 @@ macro_rules! flavor {
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder>,
                 S: Silo,
             {
-                let mut mail = Mail::new(inbox);
+                let mut mail = Mail::new(inbox, None);
                 let Some(envelope) = recv(&mut mail).await else {
                     return;
                 };
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
-                    envelope.sink.fail(silo);
+                    envelope.sink.fail();
                     return;
                 }
                 let grain = G::default();
                 query_turn(silo, &grain, &GrainId::new(key), envelope).await;
             }
 
-            fn activate_stateless<G, S>(silo: &'static S, key: Key<G>, inbox: Inbox<Of<G>, S>)
+            fn activate_stateless<G, S>(
+                silo: &'static S,
+                key: Key<G>,
+                inbox: Inbox<Of<G>, S>,
+                _own: Mailbox<Of<G>, S>,
+            ) -> bool
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder>,
-                S: Silo,
-                S::Binding: $spawn,
+                S: Route<SpawnApi<$task>>,
                 $($extra)*
+                $($activated)*
             {
-                silo.binding().$method(Box::pin(run_stateless::<G, S>(silo, key, inbox)));
+                spawn::<S>(silo, Box::pin(run_stateless::<G, S>(silo, key, inbox)))
             }
 
             /// Host stateless grains of type `G`: a fresh activation for
-            /// every request, started by an activator grain, never stored.
-            pub fn host_stateless<G, S>(boot: &mut Boot<S>) -> Host<Of<G>, S>
+            /// every request, started through the silo's spawner grain,
+            /// never stored.
+            pub fn host_stateless<G, S>(
+                boot: &mut Boot<S>,
+                config: impl HostSettings,
+            ) -> Host<Of<G>, S>
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder>,
-                S: Route<Of<G>>,
+                S: Route<Of<G>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 Key<G>: Hash,
                 $($extra)*
                 $($activated)*
             {
-                let activator = Activator::new(activate_stateless::<G, S>, Mode::PerRequest);
-                activated::<G, S>(boot, activator, None)
+                activated::<G, S>(
+                    boot,
+                    activate_stateless::<G, S>,
+                    Mode::PerRequest,
+                    &config,
+                )
             }
 
             async fn run_pinned<G, S>(
@@ -436,12 +531,12 @@ macro_rules! flavor {
                 G: Pinned + $dispatch<Cx<S, Of<G>>, Responder>,
                 S: Silo,
             {
-                let mut mail = Mail::new(inbox);
+                let mut mail = Mail::new(inbox, None);
                 let mut held = key.and_then(|key| {
                     G::activated().map(|request| Envelope {
                         key,
                         request,
-                        sink: Sink::Ignore,
+                        sink: Sink::ignore(),
                         deadline: None,
                     })
                 });
@@ -454,7 +549,7 @@ macro_rules! flavor {
                         },
                     };
                     if envelope.expired(silo) {
-                        envelope.sink.fail(silo);
+                        envelope.sink.fail();
                         continue;
                     }
                     let id = GrainId::new(envelope.key.clone());
@@ -466,7 +561,7 @@ macro_rules! flavor {
                     let mut responder = Responder::default();
                     let handled = grain.dispatch(envelope.request, &mut cx, &mut responder).await;
                     let reply = handled.map_err(|_| NoReply).and_then(|()| responder.take());
-                    envelope.sink.complete(silo, reply);
+                    envelope.sink.complete(reply);
                 }
             }
 
@@ -474,6 +569,7 @@ macro_rules! flavor {
             /// started once the silo is shared.
             pub fn pin<G, S>(
                 boot: &mut Boot<S>,
+                config: impl HostSettings,
                 grains: impl IntoIterator<Item = (Key<G>, G)>,
             ) -> Host<Of<G>, S>
             where
@@ -485,15 +581,12 @@ macro_rules! flavor {
             {
                 let mut keys = HashMap::new();
                 for (key, grain) in grains {
-                    let (mailbox, inbox) = ChannelsOf::<S>::channel();
+                    let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox());
                     keys.insert(key.clone(), mailbox);
                     boot.defer(move |silo| {
-                        silo.binding().$method(Box::pin(run_pinned::<G, S>(
-                            silo,
-                            Some(key),
-                            grain,
-                            inbox,
-                        )));
+                        silo.binding()
+                            .$method(Box::pin(run_pinned::<G, S>(silo, Some(key), grain, inbox)))
+                            .map_err(|_task| Refused)
                     });
                 }
                 Host::pinned(keys, None)
@@ -501,7 +594,11 @@ macro_rules! flavor {
 
             /// Host one pinned grain serving every key of its interface,
             /// started once the silo is shared.
-            pub fn pin_all<G, S>(boot: &mut Boot<S>, grain: G) -> Host<Of<G>, S>
+            pub fn pin_all<G, S>(
+                boot: &mut Boot<S>,
+                config: impl HostSettings,
+                grain: G,
+            ) -> Host<Of<G>, S>
             where
                 G: Pinned + $dispatch<Cx<S, Of<G>>, Responder>,
                 S: Silo,
@@ -509,9 +606,37 @@ macro_rules! flavor {
                 Key<G>: Hash,
                 $($extra)*
             {
-                let (mailbox, inbox) = ChannelsOf::<S>::channel();
+                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox());
                 boot.defer(move |silo| {
-                    silo.binding().$method(Box::pin(run_pinned::<G, S>(silo, None, grain, inbox)));
+                    silo.binding()
+                        .$method(Box::pin(run_pinned::<G, S>(silo, None, grain, inbox)))
+                        .map_err(|_task| Refused)
+                });
+                Host::pinned(HashMap::new(), Some(mailbox))
+            }
+
+            /// Host the silo's spawner grain, which starts every activation
+            /// of grains hosted with this flavor.
+            pub fn spawner<S>(
+                boot: &mut Boot<S>,
+                config: impl HostSettings,
+            ) -> Host<SpawnApi<$task>, S>
+            where
+                S: Silo,
+                S::Binding: $spawn,
+                Spawner<$task>: $dispatch<Cx<S, SpawnApi<$task>>, Responder>,
+                $($spawner)*
+            {
+                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox());
+                boot.defer(move |silo| {
+                    silo.binding()
+                        .$method(Box::pin(run_pinned::<Spawner<$task>, S>(
+                            silo,
+                            None,
+                            Spawner::default(),
+                            inbox,
+                        )))
+                        .map_err(|_task| Refused)
                 });
                 Host::pinned(HashMap::new(), Some(mailbox))
             }
@@ -525,6 +650,8 @@ flavor!(
     local,
     LocalDispatch,
     SpawnLocal::spawn_local,
+    crate::binding::LocalTask,
+    [],
     [],
     []
 );
@@ -534,6 +661,7 @@ flavor!(
     shared,
     Dispatch,
     Spawn::spawn,
+    crate::binding::SendTask,
     [
         S: Sync,
         <S::Binding as Binding>::Sleep: Send,
@@ -544,10 +672,18 @@ flavor!(
         <Of<G> as GrainInterface>::Request: Send,
         <G as teatro::Grain>::Error: Send,
         Host<Of<G>, S>: Sync,
+        Mailbox<Of<G>, S>: Send,
     ],
     [
-        Inbox<ActivatorApi<Of<G>, S>, S>: Send,
+        Inbox<crate::ActivatorApi<Of<G>, S>, S>: Send,
         Activator<Of<G>, S>: Send + Sync,
         crate::ActivatorRequest<Of<G>, S>: Send,
+        Mailbox<crate::ActivatorApi<Of<G>, S>, S>: Send + Sync,
+    ],
+    [
+        S: Sync,
+        Inbox<SpawnApi<crate::binding::SendTask>, S>: Send,
+        Mailbox<SpawnApi<crate::binding::SendTask>, S>: Send,
+        crate::host::ReplySender<S>: Send,
     ]
 );

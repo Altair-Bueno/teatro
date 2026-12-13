@@ -1,33 +1,38 @@
 //! Embassy binding for teatro silos, and system grains that need neither
 //! `std` nor dynamic task spawning.
 //!
-//! - [`Embassy`] is the [`Binding`]: locks from [`Lock`], channels from
-//!   [`EmbassyChannels`], time from [`embassy_time`]. It hosts grains
-//!   implementing [`LocalDispatch`](teatro::runtime::LocalDispatch).
+//! - [`Embassy`] is the [`Binding`]: channels from [`EmbassyChannels`], on
+//!   embassy-sync's [`Channel`](embassy_sync::channel::Channel), and time
+//!   from [`embassy_time`]. It hosts grains implementing
+//!   [`LocalDispatch`](teatro::runtime::LocalDispatch).
 //! - Embassy tasks are allocated statically, so a silo cannot spawn one per
-//!   activation. Every activation runs inside one [`Driver`] instead, which
-//!   a single embassy task drives with [`drive`].
+//!   activation. The binding queues every activation to a [`Driver`]
+//!   instead, and a single embassy task runs them all with [`drive`].
 //! - [`MemoryStore`] and [`Timers`] are system grains kept in memory.
+//!
+//! The binding shares nothing across threads: its channels and driver are
+//! reference counted with [`Rc`](alloc::rc::Rc) and use no atomics, so the
+//! silo, its clients and the driving task stay on one executor.
 //!
 //! # Wiring a silo into an embassy application
 //!
 //! Embassy tasks cannot be generic, so the task driving the silo names the
-//! concrete driver type. The silo, like the driver, lives for the whole
-//! program; both need the global allocator.
+//! concrete runner type. The silo lives for the whole program, and the
+//! binding needs the global allocator.
 //!
 //! ```no_run
 //! use embassy_executor::Spawner;
-//! use teatro_embassy::{Driver, Embassy, drive};
+//! use teatro_embassy::{Embassy, Tasks, drive};
 //!
 //! #[embassy_executor::task]
-//! async fn silo(driver: &'static Driver) -> ! {
-//!     drive(driver).await
+//! async fn silo(tasks: Tasks) -> ! {
+//!     drive(tasks).await
 //! }
 //!
 //! fn start(spawner: Spawner) -> Result<(), embassy_executor::SpawnError> {
-//!     let binding: Embassy = Embassy::new();
-//!     spawner.spawn(silo(binding.driver())?);
-//!     // Build the silo with `binding`, leak it, and register its grains.
+//!     let (_binding, tasks): (Embassy, Tasks) = Embassy::new();
+//!     spawner.spawn(silo(tasks)?);
+//!     // Build the silo with the binding, leak it, and start its grains.
 //!     Ok(())
 //! }
 //! # fn main() {}
@@ -44,116 +49,118 @@
 //! The generic queue keeps one entry per waker. Size it for everything that
 //! may sleep at once: each armed [`Timers`] timer, each activation awaiting
 //! an idle timeout or a reply with its response timeout, each read turn
-//! awaiting a reply, plus the application's own timers. Over capacity, the
-//! queue wakes its most recent entry to make room, which polls it again and
-//! makes it register again: correct, but a busy loop while it lasts.
+//! awaiting a reply, each activation waiting for room in a full mailbox,
+//! plus the application's own timers. Over capacity, the queue wakes its
+//! most recent entry to make room, which polls it again and makes it
+//! register again: correct, but a busy loop while it lasts.
 //!
 //! # Capacity
 //!
-//! Every channel holds at most `N` values, `N` being a parameter of
-//! [`Embassy`]. That includes the mailbox of each pinned store: when more
-//! than `N` activations start at once, the loads that find the store's
-//! mailbox full are lost, and those activations answer their requests with
-//! [`NoReply`](teatro::NoReply). Choose `N` above the largest burst of new
-//! activations. Single-reply channels get `N` slots too.
+//! Embassy channels hold a fixed number of values, so every channel of an
+//! [`Embassy`] binding allocates `N` slots, `N` being a parameter of the
+//! binding, and queues at most `min(n, N)` values when configured with
+//! [`Capacity::Bounded(n)`](teatro_silo::Capacity::Bounded) and `N` when
+//! configured as [`Capacity::Unbounded`].
+//! Single-reply channels take `N` slots too, though they hold one value.
+//!
+//! Queues the silo configures as unbounded by default, such as activator
+//! and spawner mailboxes, therefore hand requests back once `N` are
+//! waiting. Choose `N` above the largest burst of requests one interface
+//! receives before the driver runs again: a burst of `N + 1` new
+//! activations finds the activator's mailbox full.
+//!
+//! The [`Driver`]'s task queue has a capacity of its own, `T`, the second
+//! parameter of [`Embassy`]. It must hold every task handed to the binding
+//! before the driver runs: one per pinned grain and activator when the
+//! silo starts, and the activations the spawner grain starts in one turn
+//! of the driver. A task the queue cannot take is handed back, making
+//! [`Boot::start`](teatro_silo::Boot::start) fail with
+//! [`Refused`](teatro_silo::Refused), or the activation answer no reply.
 #![no_std]
 
 extern crate alloc;
 
 mod channel;
-mod lock;
 mod store;
 mod timers;
 
-use alloc::boxed::Box;
 use core::fmt;
 use core::time::Duration;
 
 use embassy_time::{Instant, Timer};
-use teatro_silo::{Binding, LocalDriver, LocalTask, SpawnLocal};
+use teatro_silo::{Binding, Capacity, LocalDriver, LocalTask, LocalTasks, SpawnLocal};
 
 pub use channel::{EmbassyChannels, EmbassyReceiver, EmbassySender};
-pub use lock::{CriticalSectionRawMutex, LocalRawMutex, Lock};
 pub use store::MemoryStore;
 pub use timers::Timers;
-
-/// Runs the activations of a silo on lock `R` inside one embassy task.
-pub type Driver<R = LocalRawMutex> = LocalDriver<R>;
 
 /// Default capacity of every channel of an [`Embassy`] binding; see
 /// [Capacity](crate#capacity).
 pub const CAPACITY: usize = 8;
 
+/// Default number of tasks the [`Driver`] of an [`Embassy`] binding queues
+/// before its [`Tasks`] pick them up; see [Capacity](crate#capacity).
+pub const TASK_CAPACITY: usize = 16;
+
+/// Queues up to `T` activations of an [`Embassy`] binding for its
+/// [`Tasks`].
+pub type Driver<const T: usize = TASK_CAPACITY> = LocalDriver<EmbassyChannels<T>>;
+
+/// Runs the activations queued to its [`Driver`]s inside one embassy task;
+/// see [`drive`].
+pub type Tasks<const T: usize = TASK_CAPACITY> = LocalTasks<EmbassyChannels<T>>;
+
 /// The binding of silos running on embassy.
 ///
-/// - `R` guards the silo's tables and channels: [`LocalRawMutex`] when the
-///   silo and its clients stay on one executor, [`CriticalSectionRawMutex`]
-///   when they are reached from interrupt handlers or other cores.
-/// - `N` is the capacity of every channel: a mailbox holding `N` requests
-///   hands further ones back to their sender. See
-///   [Capacity](crate#capacity).
+/// - `N` is the capacity of every channel of the silo: no mailbox or reply
+///   channel holds more than `N` values, whatever its configured capacity.
+/// - `T` is the capacity of the [`Driver`]'s task queue: it must hold every
+///   task the silo starts before the driver runs, such as the pinned grains
+///   and activators [`Boot::start`](teatro_silo::Boot::start) hands it.
 ///
-/// Activations are queued to a [`Driver`] that one embassy task runs with
-/// [`drive`]. Copies of the binding share it.
-pub struct Embassy<R: Lock = LocalRawMutex, const N: usize = CAPACITY> {
+/// See [Capacity](crate#capacity).
+///
+/// Activations are queued to a [`Driver`] whose [`Tasks`] one embassy task
+/// runs with [`drive`]. Clones of the binding share the driver.
+#[derive(Clone)]
+pub struct Embassy<const N: usize = CAPACITY, const T: usize = TASK_CAPACITY> {
     origin: Instant,
-    driver: &'static Driver<R>,
+    driver: Driver<T>,
 }
 
-impl<R: Lock, const N: usize> fmt::Debug for Embassy<R, N> {
+impl<const N: usize, const T: usize> fmt::Debug for Embassy<N, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Embassy")
             .field("origin", &self.origin)
             .field("capacity", &N)
+            .field("task_capacity", &T)
             .finish_non_exhaustive()
     }
 }
 
-impl<R: Lock, const N: usize> Clone for Embassy<R, N> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<R: Lock, const N: usize> Copy for Embassy<R, N> {}
-
-impl<R: Lock, const N: usize> Default for Embassy<R, N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<R: Lock, const N: usize> Embassy<R, N> {
-    /// A binding queuing activations to a new driver, allocated for the
-    /// rest of the program. Its clock starts now.
-    ///
-    /// The driver cannot live in a `static`: the tasks it holds are not
-    /// `Send`, so neither is the driver `Sync`.
+impl<const N: usize, const T: usize> Embassy<N, T> {
+    /// A binding queuing activations to a new driver holding up to `T`
+    /// tasks not yet picked up, and the runner of those tasks. Its clock
+    /// starts now.
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_driver(Box::leak(Box::new(LocalDriver::new())))
+    pub fn new() -> (Self, Tasks<T>) {
+        let (driver, tasks) = Driver::new(Capacity::Unbounded);
+        (Self::with_driver(driver), tasks)
     }
 
-    /// A binding queuing activations to `driver`. Its clock starts now.
+    /// A binding queuing activations to `driver`, such as one made with
+    /// [`LocalDriver::new`] for a smaller task queue. Its clock starts now.
     #[must_use]
-    pub fn with_driver(driver: &'static Driver<R>) -> Self {
+    pub fn with_driver(driver: Driver<T>) -> Self {
         Self {
             origin: Instant::now(),
             driver,
         }
     }
-
-    /// The driver running this binding's activations, for the embassy task
-    /// that calls [`drive`].
-    #[must_use]
-    pub const fn driver(&self) -> &'static Driver<R> {
-        self.driver
-    }
 }
 
-impl<R: Lock, const N: usize> Binding for Embassy<R, N> {
-    type RawMutex = R;
-    type Channels = EmbassyChannels<R, N>;
+impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
+    type Channels = EmbassyChannels<N>;
     type Sleep = Timer;
 
     fn now(&self) -> Duration {
@@ -167,16 +174,16 @@ impl<R: Lock, const N: usize> Binding for Embassy<R, N> {
     }
 }
 
-impl<R: Lock, const N: usize> SpawnLocal for Embassy<R, N> {
-    fn spawn_local(&self, task: LocalTask) {
-        self.driver.spawn(task);
+impl<const N: usize, const T: usize> SpawnLocal for Embassy<N, T> {
+    fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        self.driver.spawn(task)
     }
 }
 
-/// Run every activation queued to `driver`, forever. Await it from the one
-/// embassy task dedicated to the silo.
-pub async fn drive<R: Lock>(driver: &Driver<R>) -> ! {
-    match driver.run().await {}
+/// Run every activation queued to the drivers of `tasks`, forever. Await it
+/// from the one embassy task dedicated to the silo.
+pub async fn drive<const T: usize>(tasks: Tasks<T>) -> ! {
+    match tasks.run().await {}
 }
 
 /// The instant `after` past `from`, rounded up to the next tick; the end of

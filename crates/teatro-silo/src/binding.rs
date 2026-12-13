@@ -1,11 +1,13 @@
 use alloc::boxed::Box;
 use core::future::Future;
+use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
 
 use teatro::GrainInterface;
 
+use crate::config::SiloSettings;
 use crate::host::Host;
 
 /// A future the silo hands to its binding to run on the current thread.
@@ -14,14 +16,16 @@ pub type LocalTask = Pin<Box<dyn Future<Output = ()>>>;
 /// A future the silo hands to its binding to run on any thread.
 pub type SendTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// The executor-specific primitives a silo runs on: locks, channels and
-/// time. Implemented once per executor by crates such as `teatro-tokio` or
-/// `teatro-embassy`.
+/// The executor-specific primitives a silo runs on: channels, time and
+/// spawning. Implemented once per executor by crates such as `teatro-tokio`
+/// or `teatro-embassy`.
+///
+/// The silo shares no mutable state outside grains, so a binding provides no
+/// locks: channels are its only means of synchronisation. `now` and `sleep`
+/// may be called from any thread that awaits a reply, including threads
+/// outside the binding's executor.
 pub trait Binding: 'static {
-    /// Lock guarding the silo's activation tables. Critical sections never
-    /// span an `.await`.
-    type RawMutex: lock_api::RawMutex;
-    /// Channels carrying requests to activations and replies to callers.
+    /// Channels carrying requests to grains and replies to callers.
     type Channels: Channels;
     /// Future returned by [`sleep`](Self::sleep).
     type Sleep: Future<Output = ()>;
@@ -38,14 +42,47 @@ pub trait Binding: 'static {
 /// [`LocalDispatch`](teatro::runtime::LocalDispatch) on the current thread.
 pub trait SpawnLocal: Binding {
     /// Run `task` to completion, detached.
-    fn spawn_local(&self, task: LocalTask);
+    ///
+    /// # Errors
+    ///
+    /// Hands `task` back when the executor cannot take it, such as a full
+    /// task queue.
+    fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask>;
 }
 
 /// Run activations of grains implementing
 /// [`Dispatch`](teatro::runtime::Dispatch) on any thread.
 pub trait Spawn: Binding {
     /// Run `task` to completion, detached.
-    fn spawn(&self, task: SendTask);
+    ///
+    /// # Errors
+    ///
+    /// Hands `task` back when the executor cannot take it.
+    fn spawn(&self, task: SendTask) -> Result<(), SendTask>;
+}
+
+/// How many values a channel queues before refusing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Capacity {
+    /// At most this many.
+    Bounded(NonZeroUsize),
+    /// As many as memory allows.
+    Unbounded,
+}
+
+impl Capacity {
+    /// Room for a single value, as a reply needs.
+    pub const ONE: Self = Self::Bounded(NonZeroUsize::MIN);
+
+    /// `Bounded(n)`, or `Unbounded` for zero: the encoding used by
+    /// const-generic defaults.
+    #[must_use]
+    pub const fn from_const(n: usize) -> Self {
+        match NonZeroUsize::new(n) {
+            Some(n) => Self::Bounded(n),
+            None => Self::Unbounded,
+        }
+    }
 }
 
 /// Multi-producer, single-consumer channels with a non-blocking send.
@@ -55,8 +92,8 @@ pub trait Channels: 'static {
     /// Receiving half.
     type Receiver<T: 'static>;
 
-    /// A new channel.
-    fn channel<T: 'static>() -> (Self::Sender<T>, Self::Receiver<T>);
+    /// A new channel queueing up to `capacity` values.
+    fn channel<T: 'static>(capacity: Capacity) -> (Self::Sender<T>, Self::Receiver<T>);
 
     /// Queue `value` without waiting.
     ///
@@ -89,15 +126,14 @@ pub trait Channels: 'static {
 pub trait Silo: Sized + 'static {
     /// Primitives the silo runs on.
     type Binding: Binding;
+    /// Settings of the silo, usually a [`SiloConfig`](crate::SiloConfig).
+    type Config: SiloSettings;
 
     /// The silo's binding.
     fn binding(&self) -> &Self::Binding;
 
-    /// How long an awaited reply may take before it resolves to
-    /// [`NoReply`](teatro::NoReply).
-    fn response_timeout(&self) -> Duration {
-        Duration::from_secs(30)
-    }
+    /// The silo's settings.
+    fn config(&self) -> &Self::Config;
 }
 
 /// The silo hosts, or knows how to reach, grains of interface `I`.

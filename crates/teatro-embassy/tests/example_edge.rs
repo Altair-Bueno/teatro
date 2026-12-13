@@ -17,10 +17,12 @@ use example_cloud_to_things::api::{DeviceApi, DeviceId, GetPower, HvacBusApi, Po
 use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER, VERIFY_AFTER};
 use futures_executor::block_on;
 use futures_util::future::{Either, select};
-use teatro::system::{Load, StoreApi, TimerApi};
+use teatro::system::{Load, SpawnApi, StoreApi, TimerApi};
 use teatro::{GrainId, NoReply, Undelivered};
-use teatro_embassy::{Driver, Embassy, MemoryStore, Timers, drive};
-use teatro_silo::{Boot, Client, Host, Route, Silo, local};
+use teatro_embassy::{Embassy, MemoryStore, Tasks, Timers, drive};
+use teatro_silo::{
+    Binding as _, Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local,
+};
 
 /// An I2C register file standing in for the HVAC unit.
 #[derive(Clone)]
@@ -66,6 +68,8 @@ impl I2c for Registers {
 
 struct Edge {
     binding: Embassy,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
     devices: Host<DeviceApi, Self>,
     store: Host<StoreApi<Device>, Self>,
     buses: Host<HvacBusApi, Self>,
@@ -74,9 +78,14 @@ struct Edge {
 
 impl Silo for Edge {
     type Binding = Embassy;
+    type Config = SiloConfig;
 
     fn binding(&self) -> &Embassy {
         &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
     }
 }
 
@@ -93,6 +102,7 @@ macro_rules! routes {
 }
 
 routes! {
+    SpawnApi<LocalTask> => spawner,
     DeviceApi => devices,
     StoreApi<Device> => store,
     HvacBusApi => buses,
@@ -101,17 +111,32 @@ routes! {
 
 const DEVICE: DeviceId = DeviceId(3);
 
-fn edge(binding: Embassy, unit: &Registers) -> Client<Edge> {
+fn edge(unit: &Registers) -> (&'static Edge, Tasks) {
+    let (binding, tasks) = Embassy::new();
     let mut boot = Boot::new();
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding,
-        devices: local::host_virtual::<Device, _>(&mut boot, None),
-        store: local::pin_all(&mut boot, MemoryStore::<Device>::default()),
-        buses: local::pin(&mut boot, [(DEVICE, HvacBus::new(unit.clone(), 0x42))]),
-        timers: local::pin_all(&mut boot, Timers::<DeviceApi>::default()),
+        config: SiloConfig::default(),
+        spawner: local::spawner(&mut boot, HostConfig::default()),
+        devices: local::host_virtual::<Device, _>(&mut boot, HostConfig::default()),
+        store: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            MemoryStore::<Device>::default(),
+        ),
+        buses: local::pin(
+            &mut boot,
+            HostConfig::default(),
+            [(DEVICE, HvacBus::new(unit.clone(), 0x42))],
+        ),
+        timers: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            Timers::<DeviceApi>::default(),
+        ),
     }));
-    boot.start(silo);
-    Client::new(silo)
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    (silo, tasks)
 }
 
 async fn power(client: Client<Edge>, device: DeviceId) -> Result<Option<Power>, NoReply> {
@@ -129,8 +154,8 @@ async fn switch(client: Client<Edge>, device: DeviceId, to: Power) -> Result<(),
 }
 
 /// Run `test` to completion, driving the silo's activations meanwhile.
-fn run<T>(binding: Embassy, test: impl Future<Output = T>) -> T {
-    match block_on(select(pin!(test), pin!(drive(binding.driver())))) {
+fn run<T>(tasks: Tasks, test: impl Future<Output = T>) -> T {
+    match block_on(select(pin!(test), pin!(drive(tasks)))) {
         Either::Left((done, _)) => done,
         Either::Right((never, _)) => match never {},
     }
@@ -138,10 +163,10 @@ fn run<T>(binding: Embassy, test: impl Future<Output = T>) -> T {
 
 #[test]
 fn a_device_switches_its_unit_and_remembers_the_power() {
-    let binding = Embassy::new();
     let unit = Registers::default();
-    let client = edge(binding, &unit);
-    run(binding, async {
+    let (silo, tasks) = edge(&unit);
+    let client = Client::new(silo);
+    run(tasks, async {
         assert_eq!(power(client, DEVICE).await, Ok(None));
         assert_eq!(switch(client, DEVICE, Power::On).await, Ok(()));
         assert_eq!(power(client, DEVICE).await, Ok(Some(Power::On)));
@@ -151,39 +176,40 @@ fn a_device_switches_its_unit_and_remembers_the_power() {
 
 #[test]
 fn a_device_without_a_bus_on_this_silo_is_never_activated() {
-    let binding = Embassy::new();
-    let client = edge(binding, &Registers::default());
+    let (silo, tasks) = edge(&Registers::default());
+    let client = Client::new(silo);
     let elsewhere = GrainId::<DeviceApi>::new(DeviceId(4));
     let undelivered = client.post(&elsewhere, SetPower(Power::On));
     assert_eq!(
         undelivered.map_err(Undelivered::into_message),
         Err(SetPower(Power::On))
     );
-    let stored = run(binding, async {
+    let stored = run(tasks, async {
         let store = GrainId::<StoreApi<Device>>::new(elsewhere);
         client.request(&store, Load::new()).unwrap().reply().await
     });
     assert!(matches!(stored, Ok(None)), "nothing was stored");
 }
 
-async fn drift_and_wait(binding: Embassy, client: Client<Edge>, unit: Registers) {
-    assert_eq!(switch(client, DEVICE, Power::On).await, Ok(()));
+async fn drift_and_wait(silo: &'static Edge, unit: Registers) {
+    assert_eq!(switch(Client::new(silo), DEVICE, Power::On).await, Ok(()));
     unit.0.borrow_mut()[usize::from(POWER_REGISTER)] = 0;
-    teatro_silo::Binding::sleep(&binding, VERIFY_AFTER + Duration::from_millis(300)).await;
+    silo.binding()
+        .sleep(VERIFY_AFTER + Duration::from_millis(300))
+        .await;
 }
 
 #[test]
 fn the_read_back_timer_restores_a_unit_that_drifted() {
-    let binding = Embassy::new();
     let unit = Registers::default();
-    let client = edge(binding, &unit);
-    run(binding, drift_and_wait(binding, client, unit.clone()));
+    let (silo, tasks) = edge(&unit);
+    run(tasks, drift_and_wait(silo, unit.clone()));
     assert_eq!(unit.0.borrow()[usize::from(POWER_REGISTER)], 1);
 }
 
 #[embassy_executor::task]
-async fn silo(driver: &'static Driver) -> ! {
-    drive(driver).await
+async fn driver(tasks: Tasks) -> ! {
+    drive(tasks).await
 }
 
 #[embassy_executor::task]
@@ -195,15 +221,14 @@ async fn scenario(test: Pin<Box<dyn Future<Output = ()>>>, done: &'static Atomic
 #[test]
 fn the_read_back_timer_runs_on_an_embassy_executor() {
     let restored = std::thread::spawn(|| {
-        let binding = Embassy::new();
         let unit = Registers::default();
-        let client = edge(binding, &unit);
+        let (silo, tasks) = edge(&unit);
         let done: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
         let executor: &'static mut Executor = Box::leak(Box::new(Executor::new()));
-        let test = Box::pin(drift_and_wait(binding, client, unit.clone()));
+        let test = Box::pin(drift_and_wait(silo, unit.clone()));
         executor.run_until(
             |spawner: Spawner| {
-                spawner.spawn(silo(binding.driver()).unwrap());
+                spawner.spawn(driver(tasks).unwrap());
                 spawner.spawn(scenario(test, done).unwrap());
             },
             || done.load(Ordering::Acquire),

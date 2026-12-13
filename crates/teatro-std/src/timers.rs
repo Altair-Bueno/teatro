@@ -7,12 +7,13 @@ use std::collections::HashMap;
 
 use futures_util::future::{AbortHandle, Abortable};
 use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
-use teatro::system::{Start, Stop, TimerApi, TimerRequest};
+use teatro::system::{Spawn as Run, SpawnApi, Start, Stop, TimerApi, TimerRequest};
 use teatro::{Activation as _, Grain, GrainId, GrainInterface, Pinned};
-use teatro_silo::{Binding, Client, Cx, Route, Silo, Spawn, SpawnLocal};
+use teatro_silo::{Binding, Client, Cx, LocalTask, Route, SendTask, Silo};
 
 /// Timers delivering requests to grains of interface `I`, running as tasks
-/// of the silo's binding. Requests are cloned for each delivery.
+/// started by the silo's spawner grain. Requests are cloned for each
+/// delivery.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
 pub struct Timers<I: GrainInterface> {
@@ -91,8 +92,7 @@ impl<I: GrainInterface<Key: Hash>> Timers<I> {
 
 impl<S, I, R> LocalDispatch<Cx<S, TimerApi<I>>, R> for Timers<I>
 where
-    S: Route<I>,
-    S::Binding: SpawnLocal,
+    S: Route<I> + Route<SpawnApi<LocalTask>>,
     I: GrainInterface<Key: Hash, Request: Clone>,
     R: Respond<Start<I>> + Respond<Stop>,
 {
@@ -112,9 +112,11 @@ where
                     cx,
                     start,
                     |silo, task| {
-                        silo.binding().spawn_local(Box::pin(async move {
+                        let task: LocalTask = Box::pin(async move {
                             let _aborted = task.await;
-                        }));
+                        });
+                        let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
+                        let _refused = Client::new(silo).deliver(&spawner, Run(task));
                     },
                     fire::<S, I>,
                 );
@@ -140,8 +142,7 @@ where
 
 impl<S, I, R> Dispatch<Cx<S, TimerApi<I>>, R> for Timers<I>
 where
-    S: Route<I> + Sync,
-    S::Binding: Spawn,
+    S: Route<I> + Route<SpawnApi<SendTask>> + Sync,
     <S::Binding as Binding>::Sleep: Send,
     I: GrainInterface<Key: Hash + Send + Sync, Request: Clone + Send + Sync>,
     R: Respond<Start<I>> + Respond<Stop>,
@@ -162,9 +163,11 @@ where
                     cx,
                     start,
                     |silo, task| {
-                        silo.binding().spawn(Box::pin(async move {
+                        let task: SendTask = Box::pin(async move {
                             let _aborted = task.await;
-                        }));
+                        });
+                        let spawner = GrainId::<SpawnApi<SendTask>>::new(());
+                        let _refused = Client::new(silo).deliver(&spawner, Run(task));
                     },
                     fire::<S, I>,
                 );

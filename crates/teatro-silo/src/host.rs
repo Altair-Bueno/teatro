@@ -10,6 +10,7 @@ use teatro::{GrainInterface, NoReply};
 
 use crate::activator::{ActivatorApi, Deliver};
 use crate::binding::{Binding, Channels, Silo};
+use crate::spawner::Refused;
 
 /// A reply on its way back to its caller, before it is downcast to the
 /// reply type of its message.
@@ -33,29 +34,63 @@ pub type Inbox<I, S> = <ChannelsOf<S> as Channels>::Receiver<Envelope<I, S>>;
 
 pub(crate) type Continue<S> = Box<dyn FnOnce(&'static S, Result<Reply, NoReply>) + Send>;
 
-/// Where the outcome of a request goes once its turn is saved.
-pub(crate) enum Sink<S: Silo> {
-    /// A one-way message: nobody waits.
+enum Outcome<S: Silo> {
     Ignore,
-    /// A caller awaits the reply.
     Await(ReplySender<S>),
-    /// The outcome becomes a message to another grain.
-    Continue(Continue<S>),
+    Continue(&'static S, Continue<S>),
 }
 
-impl<S: Silo> Sink<S> {
-    pub(crate) fn complete(self, silo: &'static S, outcome: Result<Reply, NoReply>) {
+impl<S: Silo> Outcome<S> {
+    fn deliver(self, outcome: Result<Reply, NoReply>) {
         match self {
             Self::Ignore => {}
             Self::Await(sender) => {
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
             }
-            Self::Continue(next) => next(silo, outcome),
+            Self::Continue(silo, next) => next(silo, outcome),
+        }
+    }
+}
+
+/// Where the outcome of a request goes once its turn is saved.
+///
+/// A sink dropped without an outcome answers [`NoReply`], so a request lost
+/// anywhere in the silo, such as in a full or closed mailbox, still answers
+/// its caller.
+pub(crate) struct Sink<S: Silo>(Option<Outcome<S>>);
+
+impl<S: Silo> Sink<S> {
+    /// A one-way message: nobody waits.
+    pub(crate) const fn ignore() -> Self {
+        Self(Some(Outcome::Ignore))
+    }
+
+    /// A caller awaits the reply.
+    pub(crate) const fn awaiting(sender: ReplySender<S>) -> Self {
+        Self(Some(Outcome::Await(sender)))
+    }
+
+    /// The outcome becomes a message to another grain.
+    pub(crate) fn then(silo: &'static S, next: Continue<S>) -> Self {
+        Self(Some(Outcome::Continue(silo, next)))
+    }
+
+    pub(crate) fn complete(mut self, outcome: Result<Reply, NoReply>) {
+        if let Some(sink) = self.0.take() {
+            sink.deliver(outcome);
         }
     }
 
-    pub(crate) fn fail(self, silo: &'static S) {
-        self.complete(silo, Err(NoReply));
+    pub(crate) fn fail(self) {
+        self.complete(Err(NoReply));
+    }
+}
+
+impl<S: Silo> Drop for Sink<S> {
+    fn drop(&mut self) {
+        if let Some(sink) = self.0.take() {
+            sink.deliver(Err(NoReply));
+        }
     }
 }
 
@@ -83,15 +118,39 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
     }
 }
 
-/// A mailbox being read, counting the requests taken from it.
+/// A mailbox being read, counting the requests taken from it and noticing
+/// when taking one freed a full mailbox.
 pub(crate) struct Mail<I: GrainInterface, S: Silo> {
-    pub(crate) inbox: Inbox<I, S>,
+    inbox: Inbox<I, S>,
+    own: Option<Mailbox<I, S>>,
     pub(crate) taken: u64,
+    drained: bool,
 }
 
 impl<I: GrainInterface, S: Silo> Mail<I, S> {
-    pub(crate) const fn new(inbox: Inbox<I, S>) -> Self {
-        Self { inbox, taken: 0 }
+    /// Read `inbox`, watching how full it is through `own`, a sender of the
+    /// same mailbox, when its writer keeps a backlog.
+    pub(crate) const fn new(inbox: Inbox<I, S>, own: Option<Mailbox<I, S>>) -> Self {
+        Self {
+            inbox,
+            own,
+            taken: 0,
+            drained: false,
+        }
+    }
+
+    fn took(&mut self) {
+        self.taken += 1;
+        if let Some(own) = &self.own
+            && ChannelsOf::<S>::room(own) == Some(1)
+        {
+            self.drained = true;
+        }
+    }
+
+    /// Whether a request taken since the last call freed a full mailbox.
+    pub(crate) const fn drained(&mut self) -> bool {
+        core::mem::replace(&mut self.drained, false)
     }
 
     pub(crate) fn poll_recv(
@@ -100,7 +159,7 @@ impl<I: GrainInterface, S: Silo> Mail<I, S> {
     ) -> core::task::Poll<Option<Envelope<I, S>>> {
         let polled = ChannelsOf::<S>::poll_recv(&mut self.inbox, cx);
         if let core::task::Poll::Ready(Some(_)) = &polled {
-            self.taken += 1;
+            self.took();
         }
         polled
     }
@@ -108,7 +167,7 @@ impl<I: GrainInterface, S: Silo> Mail<I, S> {
     pub(crate) fn try_recv(&mut self) -> Option<Envelope<I, S>> {
         let next = ChannelsOf::<S>::try_recv(&mut self.inbox);
         if next.is_some() {
-            self.taken += 1;
+            self.took();
         }
         next
     }
@@ -117,14 +176,20 @@ impl<I: GrainInterface, S: Silo> Mail<I, S> {
 /// Whether the silo may host the grain `key`, as its placement decides.
 pub(crate) type Allows<I, S> = fn(&'static S, &<I as GrainInterface>::Key) -> bool;
 
-/// Starts an activation of the grain `key`, reading the given inbox.
-pub(crate) type Activate<I, S> = fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>);
+/// Starts an activation of the grain `key` reading `inbox`, given a sender
+/// of the same mailbox to watch its fill level. Returns whether the
+/// activation was started.
+pub(crate) type Activate<I, S> =
+    fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>, Mailbox<I, S>) -> bool;
 
 /// Work deferred until the silo is shared: starting the loops of its pinned
 /// grains, activators included.
 pub struct Boot<S: Silo> {
-    starts: Vec<Box<dyn FnOnce(&'static S)>>,
+    starts: Vec<Start<S>>,
 }
+
+/// Starts one deferred grain.
+type Start<S> = Box<dyn FnOnce(&'static S) -> Result<(), Refused>>;
 
 impl<S: Silo> fmt::Debug for Boot<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -147,15 +212,24 @@ impl<S: Silo> Boot<S> {
         Self { starts: Vec::new() }
     }
 
-    pub(crate) fn defer(&mut self, start: impl FnOnce(&'static S) + 'static) {
+    pub(crate) fn defer(
+        &mut self,
+        start: impl FnOnce(&'static S) -> Result<(), Refused> + 'static,
+    ) {
         self.starts.push(Box::new(start));
     }
 
     /// Start every grain registered while building `silo`.
-    pub fn start(self, silo: &'static S) {
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the binding could not take one of their tasks; the
+    /// grains started before it keep running.
+    pub fn start(self, silo: &'static S) -> Result<(), Refused> {
         for start in self.starts {
-            start(silo);
+            start(silo)?;
         }
+        Ok(())
     }
 }
 
@@ -274,9 +348,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
                 if matches!(ChannelsOf::<S>::room(mailbox), None | Some(0)) {
                     return Err(value);
                 }
-                if let Err(lost) = ChannelsOf::<S>::try_send(mailbox, wrap(key, value)) {
-                    lost.sink.fail(silo);
-                }
+                let _answered_on_drop = ChannelsOf::<S>::try_send(mailbox, wrap(key, value));
                 Ok(())
             }
             Hosting::Activated {
@@ -289,16 +361,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
                 let envelope = Envelope {
                     key: (),
                     request: Deliver(wrap(key, value)).into(),
-                    sink: Sink::Ignore,
+                    sink: Sink::ignore(),
                     deadline: None,
                 };
-                if let Err(lost) = ChannelsOf::<S>::try_send(activator, envelope) {
-                    let crate::activator::ActivatorRequest::Deliver(Deliver(lost)) = lost.request
-                    else {
-                        return Ok(());
-                    };
-                    lost.sink.fail(silo);
-                }
+                let _answered_on_drop = ChannelsOf::<S>::try_send(activator, envelope);
                 Ok(())
             }
         }

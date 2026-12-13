@@ -1,26 +1,39 @@
-use alloc::sync::Arc;
+use alloc::rc::{Rc, Weak};
+use core::cmp;
 use core::fmt;
-use core::marker::PhantomData;
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 
-use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::RawMutex;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::{Channel, TrySendError};
-use teatro_silo::Channels;
+use teatro_silo::{Capacity, Channels};
 
-/// [`Channels`] built on [`embassy_sync::channel::Channel`]: each channel
-/// holds at most `N` values in a buffer allocated with it, behind lock `M`.
+/// [`Channels`] built on [`embassy_sync::channel::Channel`] with
+/// [`NoopRawMutex`]: single-threaded channels whose ends are neither `Send`
+/// nor `Sync`, for silos that stay on one executor.
 ///
-/// Embassy channels never close, so each one is paired with a count of its
-/// senders and whether its receiver is alive: sending fails once the
-/// receiver is gone, whose drop also drops everything still queued, and
-/// receiving ends once every sender is gone.
+/// # Capacity
 ///
-/// The engine creates every channel through the same constructor, so `N`
-/// bounds request mailboxes and single-reply channels alike.
-pub struct EmbassyChannels<M, const N: usize>(PhantomData<fn() -> M>);
+/// Every channel allocates a buffer of `N` slots with it, whatever the
+/// capacity asked for, and queues at most:
+///
+/// - `min(n, N)` values for [`Capacity::Bounded(n)`](Capacity::Bounded),
+///   counting the queued values against that limit;
+/// - `N` values for [`Capacity::Unbounded`].
+///
+/// `N` is therefore the largest number of values any queue of the silo
+/// holds at once, including those configured as unbounded.
+///
+/// # Ends
+///
+/// Embassy channels never close, so senders reach the queue through a
+/// shared token holding a weak reference to it: the receiver owns the
+/// queue, and dropping it drops every queued value and makes sending fail.
+/// When the token's last sender is gone it posts to a second, single-slot
+/// channel, which wakes the receiver to end once the queue is empty.
+#[derive(Clone, Copy)]
+pub struct EmbassyChannels<const N: usize>;
 
-impl<M, const N: usize> fmt::Debug for EmbassyChannels<M, N> {
+impl<const N: usize> fmt::Debug for EmbassyChannels<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmbassyChannels")
             .field("capacity", &N)
@@ -28,129 +41,106 @@ impl<M, const N: usize> fmt::Debug for EmbassyChannels<M, N> {
     }
 }
 
-struct Ends {
-    senders: usize,
-    receiving: bool,
-    closed: Option<Waker>,
+struct Queue<T, const N: usize> {
+    values: Channel<NoopRawMutex, T, N>,
+    closed: Channel<NoopRawMutex, (), 1>,
+    limit: usize,
 }
 
-struct Shared<M: RawMutex, T, const N: usize> {
-    queue: Channel<M, T, N>,
-    ends: Mutex<M, Ends>,
+impl<T, const N: usize> Queue<T, N> {
+    fn room(&self) -> usize {
+        self.limit.saturating_sub(self.values.len())
+    }
+}
+
+struct Senders<T, const N: usize>(Weak<Queue<T, N>>);
+
+impl<T, const N: usize> Drop for Senders<T, N> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0.upgrade() {
+            let _already_closed = queue.closed.try_send(());
+        }
+    }
 }
 
 /// Sending half of an [`EmbassyChannels`] channel.
-pub struct EmbassySender<M: RawMutex, T, const N: usize>(Arc<Shared<M, T, N>>);
+pub struct EmbassySender<T, const N: usize>(Rc<Senders<T, N>>);
 
 /// Receiving half of an [`EmbassyChannels`] channel.
-pub struct EmbassyReceiver<M: RawMutex, T, const N: usize>(Arc<Shared<M, T, N>>);
+pub struct EmbassyReceiver<T, const N: usize> {
+    queue: Rc<Queue<T, N>>,
+    senders: Weak<Senders<T, N>>,
+}
 
-impl<M: RawMutex, T, const N: usize> fmt::Debug for EmbassySender<M, T, N> {
+impl<T, const N: usize> fmt::Debug for EmbassySender<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("EmbassySender")
     }
 }
 
-impl<M: RawMutex, T, const N: usize> fmt::Debug for EmbassyReceiver<M, T, N> {
+impl<T, const N: usize> fmt::Debug for EmbassyReceiver<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("EmbassyReceiver")
     }
 }
 
-impl<M: RawMutex, T, const N: usize> Clone for EmbassySender<M, T, N> {
+impl<T, const N: usize> Clone for EmbassySender<T, N> {
     fn clone(&self) -> Self {
-        self.0.ends.lock(|ends| ends.senders += 1);
-        Self(Arc::clone(&self.0))
+        Self(Rc::clone(&self.0))
     }
 }
 
-impl<M: RawMutex, T, const N: usize> Drop for EmbassySender<M, T, N> {
-    fn drop(&mut self) {
-        let closed = self.0.ends.lock(|ends| {
-            ends.senders -= 1;
-            if ends.senders == 0 {
-                ends.closed.take()
-            } else {
-                None
-            }
+impl<const N: usize> Channels for EmbassyChannels<N> {
+    type Sender<T: 'static> = EmbassySender<T, N>;
+    type Receiver<T: 'static> = EmbassyReceiver<T, N>;
+
+    fn channel<T: 'static>(capacity: Capacity) -> (Self::Sender<T>, Self::Receiver<T>) {
+        let limit = match capacity {
+            Capacity::Bounded(n) => cmp::min(n.get(), N),
+            Capacity::Unbounded => N,
+        };
+        let queue = Rc::new(Queue {
+            values: Channel::new(),
+            closed: Channel::new(),
+            limit,
         });
-        if let Some(waker) = closed {
-            waker.wake();
-        }
-    }
-}
-
-impl<M: RawMutex, T, const N: usize> Drop for EmbassyReceiver<M, T, N> {
-    fn drop(&mut self) {
-        self.0.ends.lock(|ends| ends.receiving = false);
-        while let Ok(value) = self.0.queue.try_receive() {
-            drop(value);
-        }
-    }
-}
-
-impl<M: RawMutex + 'static, const N: usize> Channels for EmbassyChannels<M, N> {
-    type Sender<T: 'static> = EmbassySender<M, T, N>;
-    type Receiver<T: 'static> = EmbassyReceiver<M, T, N>;
-
-    fn channel<T: 'static>() -> (Self::Sender<T>, Self::Receiver<T>) {
-        let shared = Arc::new(Shared {
-            queue: Channel::new(),
-            ends: Mutex::new(Ends {
-                senders: 1,
-                receiving: true,
-                closed: None,
-            }),
-        });
-        (EmbassySender(Arc::clone(&shared)), EmbassyReceiver(shared))
+        let senders = Rc::new(Senders(Rc::downgrade(&queue)));
+        let receiver = EmbassyReceiver {
+            queue,
+            senders: Rc::downgrade(&senders),
+        };
+        (EmbassySender(senders), receiver)
     }
 
     fn try_send<T: 'static>(sender: &Self::Sender<T>, value: T) -> Result<(), T> {
-        let shared = &sender.0;
-        shared.ends.lock(|ends| {
-            if ends.receiving {
-                shared
-                    .queue
-                    .try_send(value)
-                    .map_err(|TrySendError::Full(value)| value)
-            } else {
-                Err(value)
-            }
-        })
+        match sender.0.0.upgrade() {
+            Some(queue) if queue.room() > 0 => queue
+                .values
+                .try_send(value)
+                .map_err(|TrySendError::Full(value)| value),
+            Some(_) | None => Err(value),
+        }
     }
 
     fn room<T: 'static>(sender: &Self::Sender<T>) -> Option<usize> {
-        let shared = &sender.0;
-        shared
-            .ends
-            .lock(|ends| ends.receiving.then(|| shared.queue.free_capacity()))
+        sender.0.0.upgrade().map(|queue| queue.room())
     }
 
     fn try_recv<T: 'static>(receiver: &mut Self::Receiver<T>) -> Option<T> {
-        receiver.0.queue.try_receive().ok()
+        receiver.queue.values.try_receive().ok()
     }
 
     fn poll_recv<T: 'static>(
         receiver: &mut Self::Receiver<T>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<T>> {
-        let shared = &receiver.0;
-        if let Poll::Ready(value) = shared.queue.poll_receive(cx) {
+        let queue = &receiver.queue;
+        if let Poll::Ready(value) = queue.values.poll_receive(cx) {
             return Poll::Ready(Some(value));
         }
-        shared.ends.lock(|ends| {
-            if ends.senders == 0 {
-                Poll::Ready(shared.queue.try_receive().ok())
-            } else {
-                if !ends
-                    .closed
-                    .as_ref()
-                    .is_some_and(|waker| waker.will_wake(cx.waker()))
-                {
-                    ends.closed = Some(cx.waker().clone());
-                }
-                Poll::Pending
-            }
-        })
+        if receiver.senders.strong_count() == 0 || queue.closed.poll_receive(cx).is_ready() {
+            return Poll::Ready(queue.values.try_receive().ok());
+        }
+        Poll::Pending
     }
 }

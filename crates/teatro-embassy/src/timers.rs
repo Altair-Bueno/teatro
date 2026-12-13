@@ -1,33 +1,39 @@
 use alloc::boxed::Box;
 use core::convert::Infallible;
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::{Future, poll_fn, ready};
 use core::hash::Hash;
+use core::pin::pin;
 use core::time::Duration;
 
 use embassy_time::{Instant, Timer};
-use futures_util::future::{AbortHandle, Abortable};
+use futures_util::future::select;
 use hashbrown::HashMap;
 use teatro::runtime::{Access, LocalDispatch, Respond};
-use teatro::system::{Start, Stop, TimerApi, TimerRequest};
+use teatro::system::{Spawn as Run, SpawnApi, Start, Stop, TimerApi, TimerRequest};
 use teatro::{Activation as _, Grain, GrainId, GrainInterface, Pinned};
-use teatro_silo::{Client, Cx, Route, SpawnLocal};
+use teatro_silo::{Capacity, Channels as _, Client, Cx, LocalTask, Route};
 
+use crate::channel::{EmbassyChannels, EmbassySender};
 use crate::deadline;
 
+type Halt = EmbassyChannels<1>;
+
 /// Timers delivering requests to grains of interface `I`, each running as a
-/// task of the silo's binding and waiting on [`embassy_time::Timer`].
+/// task started by the silo's spawner grain and waiting on
+/// [`embassy_time::Timer`].
 ///
 /// As with the timers of `teatro-std`, each period is waited after the
 /// previous delivery, so a late delivery delays the next ones rather than
 /// bursting to catch up with a mailbox of bounded capacity. Requests are
 /// cloned for each delivery. A delivery finding the target's mailbox full
-/// is dropped. Restarting a timer replaces it, and stopping it drops
-/// its task.
+/// is dropped, and so is a timer whose task the spawner grain cannot take.
+/// Restarting a timer replaces it, and stopping it ends its task: each task
+/// listens on a channel whose only sender the grain drops to stop it.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
 pub struct Timers<I: GrainInterface> {
-    running: HashMap<(GrainId<I>, &'static str), AbortHandle>,
+    running: HashMap<(GrainId<I>, &'static str), EmbassySender<Infallible, 1>>,
 }
 
 impl<I: GrainInterface> fmt::Debug for Timers<I> {
@@ -76,16 +82,13 @@ async fn fire<S, I>(
 
 impl<I: GrainInterface<Key: Hash>> Timers<I> {
     fn stop(&mut self, key: &(GrainId<I>, &'static str)) {
-        if let Some(handle) = self.running.remove(key) {
-            handle.abort();
-        }
+        self.running.remove(key);
     }
 }
 
 impl<S, I, R> LocalDispatch<Cx<S, TimerApi<I>>, R> for Timers<I>
 where
-    S: Route<I>,
-    S::Binding: SpawnLocal,
+    S: Route<I> + Route<SpawnApi<LocalTask>>,
     I: GrainInterface<Key: Hash, Request: Clone>,
     R: Respond<Start<I>> + Respond<Stop>,
 {
@@ -103,16 +106,17 @@ where
             TimerRequest::Start(start) => {
                 let key = cx.id().key().clone();
                 self.stop(&key);
-                let (handle, registration) = AbortHandle::new_pair();
+                let (halt, mut halted) = Halt::channel::<Infallible>(Capacity::ONE);
                 let silo = cx.silo();
-                let fired = Abortable::new(
-                    fire::<S, I>(silo, key.0.clone(), start.due, start.period, start.request),
-                    registration,
-                );
-                silo.binding().spawn_local(Box::pin(async move {
-                    let _aborted = fired.await;
-                }));
-                self.running.insert(key, handle);
+                let fired =
+                    fire::<S, I>(silo, key.0.clone(), start.due, start.period, start.request);
+                let task: LocalTask = Box::pin(async move {
+                    let halted = poll_fn(|cx| Halt::poll_recv(&mut halted, cx));
+                    let _stopped = select(pin!(fired), pin!(halted)).await;
+                });
+                let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
+                let _refused = Client::new(silo).deliver(&spawner, Run(task));
+                self.running.insert(key, halt);
                 Respond::<Start<I>>::respond(responder, ());
             }
             TimerRequest::Stop(Stop) => {

@@ -13,7 +13,8 @@ use teatro::{
     NextTo, NoReply, OnSilo, Outcome, Remote, Undelivered,
 };
 
-use crate::binding::{Binding, Channels as _, Route, Silo};
+use crate::binding::{Binding, Capacity, Channels as _, Route, Silo};
+use crate::config::SiloSettings as _;
 use crate::host::{ChannelsOf, Envelope, Reply, ReplyReceiver, Sink};
 
 /// Collects the reply of a turn, holding it until the turn is saved.
@@ -159,7 +160,7 @@ where
     J: Accepts<M> + GrainInterface<Key: Hash>,
     M: Message,
 {
-    post(silo, deadline, to, msg, Sink::Ignore).map_err(|(msg, _)| Undelivered::new(msg))
+    post(silo, deadline, to, msg, Sink::ignore()).map_err(|(msg, _)| Undelivered::new(msg))
 }
 
 fn call<S, J, M>(
@@ -173,8 +174,8 @@ where
     J: Accepts<M> + GrainInterface<Key: Hash>,
     M: Message,
 {
-    let (sender, receiver) = ChannelsOf::<S>::channel();
-    post(silo, deadline, to, msg, Sink::Await(sender))
+    let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+    post(silo, deadline, to, msg, Sink::awaiting(sender))
         .map(|()| Awaiting::new(silo, receiver))
         .map_err(|(msg, _)| Undelivered::new(msg))
 }
@@ -199,7 +200,7 @@ where
         let outcome = outcome.and_then(downcast::<M::Reply>);
         let _undelivered = send::<S, K, R>(silo, None, &reply_to, R::from((context, outcome)));
     });
-    post(silo, deadline, to, msg, Sink::Continue(next)).map_err(|(msg, _)| Undelivered::new(msg))
+    post(silo, deadline, to, msg, Sink::then(silo, next)).map_err(|(msg, _)| Undelivered::new(msg))
 }
 
 pub(crate) fn downcast<T: 'static>(reply: Reply) -> Result<T, NoReply> {
@@ -240,7 +241,10 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     /// [`NoReply`] when the turn failed, the reply was lost or the response
     /// timeout elapsed first.
     pub async fn reply(mut self) -> Result<T, NoReply> {
-        let timeout = self.silo.binding().sleep(self.silo.response_timeout());
+        let timeout = self
+            .silo
+            .binding()
+            .sleep(self.silo.config().response_timeout());
         let receiver = &mut self.receiver;
         let recv = poll_fn(|cx| ChannelsOf::<S>::poll_recv(receiver, cx));
         match select(pin!(recv), pin!(timeout)).await {
@@ -510,7 +514,7 @@ impl<S: Silo> Client<S> {
                 Envelope {
                     key,
                     request,
-                    sink: Sink::Ignore,
+                    sink: Sink::ignore(),
                     deadline: None,
                 }
             })

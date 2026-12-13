@@ -11,11 +11,9 @@ description = "Embassy binding and no_std system grains for teatro silos."
 [dependencies]
 teatro = { workspace = true }
 teatro-silo = { workspace = true }
-lock_api = { workspace = true }
-critical-section = { workspace = true }
 embassy-time = { workspace = true }
 embassy-sync = { workspace = true }
-futures-util = { workspace = true, features = ["alloc"] }
+futures-util = { workspace = true }
 hashbrown = { workspace = true }
 
 [dev-dependencies]

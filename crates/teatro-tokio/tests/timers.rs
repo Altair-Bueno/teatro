@@ -12,9 +12,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 
 use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
-use teatro::system::{Start, Stop, TimerApi};
+use teatro::system::{SpawnApi, Start, Stop, TimerApi};
 use teatro::{Accepts, Anywhere, Grain, GrainId, GrainInterface, Message, Pinned};
-use teatro_silo::{Binding, Boot, Client, Host, Route, Silo, local, shared};
+use teatro_silo::{
+    Binding, Boot, Client, Host, HostConfig, LocalTask, Route, SendTask, Silo, SiloConfig, local,
+    shared,
+};
 use teatro_tokio::{Timers, Tokio, TokioLocal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,27 +108,40 @@ impl<C, R: Respond<Tick>> Dispatch<C, R> for Ticks {
     }
 }
 
-struct Clocks<B: Binding> {
+struct Clocks<B: Binding, F: Future<Output = ()> + 'static> {
     binding: B,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<F>, Self>,
     ticks: Host<TickApi, Self>,
     timers: Host<TimerApi<TickApi>, Self>,
 }
 
-impl<B: Binding> Silo for Clocks<B> {
+impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
     type Binding = B;
+    type Config = SiloConfig;
 
     fn binding(&self) -> &B {
         &self.binding
     }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
 }
 
-impl<B: Binding> Route<TickApi> for Clocks<B> {
+impl<B: Binding, F: Future<Output = ()> + 'static> Route<SpawnApi<F>> for Clocks<B, F> {
+    fn host(&self) -> &Host<SpawnApi<F>, Self> {
+        &self.spawner
+    }
+}
+
+impl<B: Binding, F: Future<Output = ()> + 'static> Route<TickApi> for Clocks<B, F> {
     fn host(&self) -> &Host<TickApi, Self> {
         &self.ticks
     }
 }
 
-impl<B: Binding> Route<TimerApi<TickApi>> for Clocks<B> {
+impl<B: Binding, F: Future<Output = ()> + 'static> Route<TimerApi<TickApi>> for Clocks<B, F> {
     fn host(&self) -> &Host<TimerApi<TickApi>, Self> {
         &self.timers
     }
@@ -135,33 +151,49 @@ fn local_clocks(
     binding: TokioLocal,
     count: &Arc<AtomicU32>,
     timers: bool,
-) -> &'static Clocks<TokioLocal> {
+) -> &'static Clocks<TokioLocal, LocalTask> {
     let mut boot = Boot::new();
     let silo = Box::leak(Box::new(Clocks {
         binding,
-        ticks: local::pin_all(&mut boot, Ticks(Arc::clone(count))),
+        config: SiloConfig::default(),
+        spawner: local::spawner(&mut boot, HostConfig::default()),
+        ticks: local::pin_all(&mut boot, HostConfig::default(), Ticks(Arc::clone(count))),
         timers: if timers {
-            local::pin_all(&mut boot, Timers::<TickApi>::default())
+            local::pin_all(
+                &mut boot,
+                HostConfig::default(),
+                Timers::<TickApi>::default(),
+            )
         } else {
             Host::nothing()
         },
     }));
-    boot.start(silo);
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     silo
 }
 
-fn shared_clocks(binding: Tokio, count: &Arc<AtomicU32>, timers: bool) -> &'static Clocks<Tokio> {
+fn shared_clocks(
+    binding: Tokio,
+    count: &Arc<AtomicU32>,
+    timers: bool,
+) -> &'static Clocks<Tokio, SendTask> {
     let mut boot = Boot::new();
     let silo = Box::leak(Box::new(Clocks {
         binding,
-        ticks: shared::pin_all(&mut boot, Ticks(Arc::clone(count))),
+        config: SiloConfig::default(),
+        spawner: shared::spawner(&mut boot, HostConfig::default()),
+        ticks: shared::pin_all(&mut boot, HostConfig::default(), Ticks(Arc::clone(count))),
         timers: if timers {
-            shared::pin_all(&mut boot, Timers::<TickApi>::default())
+            shared::pin_all(
+                &mut boot,
+                HostConfig::default(),
+                Timers::<TickApi>::default(),
+            )
         } else {
             Host::nothing()
         },
     }));
-    boot.start(silo);
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     silo
 }
 
@@ -177,12 +209,19 @@ fn every(due: u64, period: Option<u64>) -> Start<TickApi> {
     }
 }
 
-async fn start<B: Binding>(client: Client<Clocks<B>>, name: &'static str, start: Start<TickApi>) {
+async fn start<B: Binding, F: Future<Output = ()> + 'static>(
+    client: Client<Clocks<B, F>>,
+    name: &'static str,
+    start: Start<TickApi>,
+) {
     let awaiting = client.request(&timer(name), start).unwrap();
     assert_eq!(awaiting.reply().await, Ok(()));
 }
 
-async fn stop<B: Binding>(client: Client<Clocks<B>>, name: &'static str) {
+async fn stop<B: Binding, F: Future<Output = ()> + 'static>(
+    client: Client<Clocks<B, F>>,
+    name: &'static str,
+) {
     let awaiting = client.request(&timer(name), Stop).unwrap();
     assert_eq!(awaiting.reply().await, Ok(()));
 }

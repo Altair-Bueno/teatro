@@ -1,52 +1,40 @@
-//! What a channel capacity smaller than the burst of requests does: the
-//! capacity also bounds the mailbox of the pinned store every new
-//! activation loads from.
+//! What the binding's channel capacity `N` does to queues the silo leaves
+//! unbounded, and of its task capacity `T` to the driver: both hold that
+//! many values and hand further ones back.
 
-extern crate alloc;
-
-use alloc::vec::Vec;
 use core::pin::pin;
+use core::time::Duration;
 
 use futures_executor::block_on;
-use futures_util::future::{Either, join_all, select};
-use teatro::{GrainId, NoReply};
-use teatro_embassy::{Embassy, LocalRawMutex, drive};
-use teatro_silo::Client;
-use teatro_silo::conformance::{Add, CounterApi, Kit};
+use futures_util::future::{Either, select};
+use teatro::GrainId;
+use teatro_embassy::{Embassy, drive};
+use teatro_silo::conformance::{Add, CounterApi, Get, Kit};
+use teatro_silo::{Binding as _, Client, Silo as _, SpawnLocal as _};
 
 #[test]
-fn a_burst_of_new_activations_overflows_the_store_mailbox() {
-    let binding = Embassy::<LocalRawMutex, 2>::new();
-    let client = Client::new(Kit::start(binding, None));
-    let burst = async {
-        let pending: Vec<_> = (100..106)
-            .map(|key| {
-                client
-                    .request(&GrainId::<CounterApi>::new(key), Add(1))
-                    .ok()
-                    .map(teatro_silo::Awaiting::reply)
-            })
-            .collect();
-        join_all(pending.into_iter().map(|awaiting| async move {
-            match awaiting {
-                Some(awaiting) => awaiting.await,
-                None => Err(NoReply),
-            }
-        }))
-        .await
+fn an_unbounded_activator_mailbox_holds_n_requests() {
+    let (binding, tasks) = Embassy::<4, 16>::new();
+    let silo = Kit::start(binding, None);
+    let client = Client::new(silo);
+    let grain = GrainId::<CounterApi>::new(1);
+    let taken: u32 = (0..10)
+        .map(|_| u32::from(client.post(&grain, Add(1)).is_ok()))
+        .sum();
+    assert_eq!(taken, 4, "the activator takes N requests at a time");
+    let total = async {
+        silo.binding().sleep(Duration::from_millis(50)).await;
+        client.request(&grain, Get).unwrap().reply().await
     };
-    let replies = match block_on(select(pin!(burst), pin!(drive(binding.driver())))) {
-        Either::Left((replies, _)) => replies,
+    match block_on(select(pin!(total), pin!(drive(tasks)))) {
+        Either::Left((total, _)) => assert_eq!(total, Ok(taken)),
         Either::Right((never, _)) => match never {},
-    };
-    let answered = replies.iter().filter(|reply| **reply == Ok(1)).count();
-    let lost = replies
-        .iter()
-        .filter(|reply| **reply == Err(NoReply))
-        .count();
-    assert_eq!(
-        (answered, lost),
-        (2, 4),
-        "the store takes 2 loads at a time"
-    );
+    }
+}
+
+#[test]
+fn a_full_task_queue_hands_the_task_back() {
+    let (binding, _tasks) = Embassy::<8, 1>::new();
+    assert!(binding.spawn_local(Box::pin(async {})).is_ok());
+    assert!(binding.spawn_local(Box::pin(async {})).is_err());
 }

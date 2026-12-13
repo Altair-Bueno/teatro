@@ -13,7 +13,8 @@ conformance = []
 
 [dependencies]
 teatro = { workspace = true }
-lock_api = { workspace = true }
+bon = { workspace = true }
+sync_wrapper = { workspace = true }
 hashbrown = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
 

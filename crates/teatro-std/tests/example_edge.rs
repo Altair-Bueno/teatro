@@ -11,9 +11,9 @@ use core::time::Duration;
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use example_cloud_to_things::api::{DeviceApi, DeviceId, GetPower, HvacBusApi, Power, SetPower};
 use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER, VERIFY_AFTER};
-use teatro::system::{Load, StoreApi, TimerApi};
+use teatro::system::{Load, SpawnApi, StoreApi, TimerApi};
 use teatro::{GrainId, NoReply, Undelivered};
-use teatro_silo::{Boot, Client, Host, Route, Silo, local};
+use teatro_silo::{Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local};
 use teatro_std::{Local, LocalPool, MemoryStore, Timers};
 
 /// An I2C register file standing in for the HVAC unit.
@@ -60,6 +60,8 @@ impl I2c for Registers {
 
 struct Edge {
     binding: Local,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
     devices: Host<DeviceApi, Self>,
     store: Host<StoreApi<Device>, Self>,
     buses: Host<HvacBusApi, Self>,
@@ -68,9 +70,14 @@ struct Edge {
 
 impl Silo for Edge {
     type Binding = Local;
+    type Config = SiloConfig;
 
     fn binding(&self) -> &Local {
         &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
     }
 }
 
@@ -87,6 +94,7 @@ macro_rules! routes {
 }
 
 routes! {
+    SpawnApi<LocalTask> => spawner,
     DeviceApi => devices,
     StoreApi<Device> => store,
     HvacBusApi => buses,
@@ -99,12 +107,26 @@ fn edge(pool: &LocalPool, unit: &Registers) -> Client<Edge> {
     let mut boot = Boot::new();
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding: Local::new(pool.spawner()),
-        devices: local::host_virtual::<Device, _>(&mut boot, None),
-        store: local::pin_all(&mut boot, MemoryStore::<Device>::default()),
-        buses: local::pin(&mut boot, [(DEVICE, HvacBus::new(unit.clone(), 0x42))]),
-        timers: local::pin_all(&mut boot, Timers::<DeviceApi>::default()),
+        config: SiloConfig::default(),
+        spawner: local::spawner(&mut boot, HostConfig::default()),
+        devices: local::host_virtual::<Device, _>(&mut boot, HostConfig::default()),
+        store: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            MemoryStore::<Device>::default(),
+        ),
+        buses: local::pin(
+            &mut boot,
+            HostConfig::default(),
+            [(DEVICE, HvacBus::new(unit.clone(), 0x42))],
+        ),
+        timers: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            Timers::<DeviceApi>::default(),
+        ),
     }));
-    boot.start(silo);
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     Client::new(silo)
 }
 

@@ -21,11 +21,11 @@ use example_cloud_to_things::api::{
 use example_cloud_to_things::cloud::{Gateway, Installation};
 use futures_executor::ThreadPool;
 use teatro::runtime::{Access, Dispatch, Respond};
-use teatro::system::{Publish, StoreApi, TopicApi};
+use teatro::system::{Publish, SpawnApi, StoreApi, TopicApi};
 use teatro::{
     Accepts, Activated, Activation, Clock, Grain, GrainId, GrainInterface, Message, NoReply, Pinned,
 };
-use teatro_silo::{Boot, Client, Host, Route, Silo, shared};
+use teatro_silo::{Boot, Client, Host, HostConfig, Route, SendTask, Silo, SiloConfig, shared};
 use teatro_std::{MemoryStore, Threads, block_on};
 
 #[derive(Default)]
@@ -128,6 +128,8 @@ impl<C, R: Respond<Publish<DeadLetters>>> Dispatch<C, R> for Letters {
 
 struct Cloud {
     binding: Threads,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<SendTask>, Self>,
     gateways: Host<GatewayApi, Self>,
     installations: Host<InstallationApi, Self>,
     store: Host<StoreApi<Installation>, Self>,
@@ -137,13 +139,14 @@ struct Cloud {
 
 impl Silo for Cloud {
     type Binding = Threads;
+    type Config = SiloConfig;
 
     fn binding(&self) -> &Threads {
         &self.binding
     }
 
-    fn response_timeout(&self) -> Duration {
-        Duration::from_secs(2)
+    fn config(&self) -> &SiloConfig {
+        &self.config
     }
 }
 
@@ -172,6 +175,7 @@ macro_rules! routes {
 }
 
 routes! {
+    SpawnApi<SendTask> => spawner,
     GatewayApi => gateways,
     InstallationApi => installations,
     StoreApi<Installation> => store,
@@ -188,13 +192,29 @@ fn cloud() -> (Client<Cloud>, Arc<Wires>) {
     let mut boot = Boot::new();
     let silo: &'static Cloud = Box::leak(Box::new(Cloud {
         binding: Threads::new(ThreadPool::new().unwrap()),
-        gateways: shared::host_stateless::<Gateway, _>(&mut boot),
-        installations: shared::host_virtual::<Installation, _>(&mut boot, None),
-        store: shared::pin_all(&mut boot, MemoryStore::<Installation>::default()),
-        devices: shared::pin(&mut boot, [(ONLINE, Devices(Arc::clone(&wires)))]),
-        letters: shared::pin_all(&mut boot, Letters(Arc::clone(&wires))),
+        config: SiloConfig::builder()
+            .response_timeout(Duration::from_secs(2))
+            .build(),
+        spawner: shared::spawner(&mut boot, HostConfig::default()),
+        gateways: shared::host_stateless::<Gateway, _>(&mut boot, HostConfig::default()),
+        installations: shared::host_virtual::<Installation, _>(&mut boot, HostConfig::default()),
+        store: shared::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            MemoryStore::<Installation>::default(),
+        ),
+        devices: shared::pin(
+            &mut boot,
+            HostConfig::default(),
+            [(ONLINE, Devices(Arc::clone(&wires)))],
+        ),
+        letters: shared::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            Letters(Arc::clone(&wires)),
+        ),
     }));
-    boot.start(silo);
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     (Client::new(silo), wires)
 }
 

@@ -2,13 +2,14 @@
 
 use core::any::Any;
 use core::future::Future;
+use core::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use teatro_core::runtime::{Codec, Decode, Dispatch, Encode, LocalDispatch, Respond};
 use teatro_core::{Activation, Anywhere, Grain, GrainId, GrainInterface, Message, Virtual};
 use teatro_system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
-use teatro_turso::{StoreError, StoreGrain, TursoStore};
+use teatro_turso::{StoreError, StoreGrain, TursoConfig, TursoStore};
 
 struct Postcard;
 
@@ -193,14 +194,23 @@ where
     replies.take()
 }
 
-#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+#[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+fn memory_with(config: TursoConfig) -> TursoStore<Postcard> {
+    pollster::block_on(TursoStore::memory(Postcard, config)).expect("in-memory database")
+}
+
 fn memory() -> TursoStore<Postcard> {
-    pollster::block_on(TursoStore::memory(Postcard)).expect("in-memory database")
+    memory_with(TursoConfig::default())
+}
+
+#[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+fn grain<G: Virtual>(store: &TursoStore<Postcard>) -> StoreGrain<G, Postcard> {
+    store.grain().expect("a connection")
 }
 
 #[test]
 fn every_request_is_a_write_turn_and_query_hands_it_back() {
-    let store = memory().grain::<Counter>();
+    let store = grain::<Counter>(&memory());
     let request = StoreRequest::Load(Load::new());
     assert_eq!(
         <StoreGrain<Counter, Postcard> as LocalDispatch<Cx<Counter>, Replies>>::access(&request),
@@ -217,13 +227,13 @@ fn every_request_is_a_write_turn_and_query_hands_it_back() {
 
 #[test]
 fn a_grain_never_stored_loads_as_none() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     assert_eq!(load(&mut store, 7), None);
 }
 
 #[test]
 fn a_saved_grain_loads_back_with_its_tag() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     let saved = save(&mut store, 7, Counter(42), None);
     assert_eq!(saved.grain, Counter(42));
     let tag = saved.outcome.expect("a new grain is saved");
@@ -237,7 +247,7 @@ fn a_saved_grain_loads_back_with_its_tag() {
 
 #[test]
 fn a_stale_tag_conflicts_and_hands_the_grain_back() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     let first = save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
@@ -253,7 +263,7 @@ fn a_stale_tag_conflicts_and_hands_the_grain_back() {
 
 #[test]
 fn saving_a_new_grain_over_a_stored_one_conflicts() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     let tag = save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
@@ -266,7 +276,7 @@ fn saving_a_new_grain_over_a_stored_one_conflicts() {
 
 #[test]
 fn saving_with_a_tag_a_grain_never_stored_conflicts() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     let saved = save(&mut store, 7, Counter(1), Some(ETag(1)));
     assert_eq!(saved.outcome, Err(Conflict));
     assert_eq!(load(&mut store, 7), None);
@@ -274,7 +284,7 @@ fn saving_with_a_tag_a_grain_never_stored_conflicts() {
 
 #[test]
 fn clear_compares_the_tag() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     let tag = save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
@@ -289,13 +299,13 @@ fn clear_compares_the_tag() {
 
 #[test]
 fn clearing_a_grain_never_stored_conflicts() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     assert_eq!(clear(&mut store, 7, ETag(1)), Err(Conflict));
 }
 
 #[test]
 fn a_tag_from_before_a_clear_never_matches_again() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     let old = save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
@@ -315,14 +325,14 @@ fn a_tag_from_before_a_clear_never_matches_again() {
 #[test]
 fn an_unreadable_stored_value_fails_the_turn() {
     let handle = memory();
-    let mut store = handle.grain::<Counter>();
+    let mut store = grain::<Counter>(&handle);
     save(&mut store, 7, Counter(1), None)
         .outcome
         .expect("saved");
     pollster::block_on(async {
         handle
-            .connection()
-            .await
+            .connect()
+            .expect("a connection")
             .execute("UPDATE teatro_grains SET value = x''", ())
             .await
     })
@@ -336,8 +346,8 @@ fn an_unreadable_stored_value_fails_the_turn() {
 #[test]
 fn grain_types_and_keys_do_not_collide() {
     let handle = memory();
-    let mut counters = handle.grain::<Counter>();
-    let mut thermostats = handle.grain::<Thermostat>();
+    let mut counters = grain::<Counter>(&handle);
+    let mut thermostats = grain::<Thermostat>(&handle);
 
     save(&mut counters, 1, Counter(10), None)
         .outcome
@@ -361,7 +371,7 @@ fn grain_types_and_keys_do_not_collide() {
 
 #[test]
 fn grains_larger_than_the_first_buffer_are_stored() {
-    let mut store = memory().grain::<Blob>();
+    let mut store = grain::<Blob>(&memory());
     let big = Blob(vec![7; 10_000]);
     save(&mut store, 1, big.clone(), None)
         .outcome
@@ -371,7 +381,9 @@ fn grains_larger_than_the_first_buffer_are_stored() {
 
 #[test]
 fn grains_beyond_the_maximum_length_fail_the_turn() {
-    let mut store = memory().with_max_encoded_len(64).grain::<Blob>();
+    let mut store = grain::<Blob>(&memory_with(
+        TursoConfig::builder().max_encoded_len(64).build(),
+    ));
     let (outcome, replies) = turn(
         &mut store,
         1,
@@ -390,7 +402,7 @@ fn assert_send<F: Future + Send>(future: F) -> F {
 
 #[test]
 fn turns_run_on_work_stealing_executors() {
-    let mut store = memory().grain::<Counter>();
+    let mut store = grain::<Counter>(&memory());
     let mut cx = Cx::<Counter>::of(3);
     let mut replies = Replies::default();
     let request = StoreRequest::Save(Save {
@@ -415,8 +427,9 @@ fn a_file_backed_store_survives_reopening() {
     let path = path.to_str().expect("a UTF-8 path");
 
     let tag = {
-        let handle = pollster::block_on(TursoStore::open(path, Postcard)).expect("opened");
-        let mut store = handle.grain::<Counter>();
+        let handle = pollster::block_on(TursoStore::open(path, Postcard, TursoConfig::default()))
+            .expect("opened");
+        let mut store = grain::<Counter>(&handle);
         save(&mut store, 9, Counter(99), None)
             .outcome
             .expect("saved")
@@ -429,8 +442,9 @@ fn a_file_backed_store_survives_reopening() {
         .sum();
     assert!(written > 0, "the grain reached the file");
 
-    let handle = pollster::block_on(TursoStore::open(path, Postcard)).expect("reopened");
-    let mut store = handle.grain::<Counter>();
+    let handle = pollster::block_on(TursoStore::open(path, Postcard, TursoConfig::default()))
+        .expect("reopened");
+    let mut store = grain::<Counter>(&handle);
     assert_eq!(load(&mut store, 9), Some((Counter(99), tag)));
     drop(store);
     drop(handle);
@@ -461,11 +475,11 @@ where
 }
 
 #[test]
-fn grains_sharing_the_connection_save_in_parallel() {
+fn store_grains_of_different_types_save_in_parallel() {
     const ROUNDS: u64 = 300;
     let handle = memory();
-    let mut counters = handle.grain::<Counter>();
-    let mut thermostats = handle.grain::<Thermostat>();
+    let mut counters = grain::<Counter>(&handle);
+    let mut thermostats = grain::<Thermostat>(&handle);
 
     let (counted, set) = std::thread::scope(|scope| {
         let counting = scope.spawn(|| {
@@ -519,12 +533,41 @@ fn grains_sharing_the_connection_save_in_parallel() {
     );
 }
 
-#[test]
-fn racing_saves_of_one_new_grain_admit_exactly_one() {
+struct DatabaseFile(String);
+
+impl DatabaseFile {
+    fn new(name: &str) -> Self {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("teatro-turso-{name}-{}.db", std::process::id()));
+        let file = Self(path.to_string_lossy().into_owned());
+        file.remove();
+        file
+    }
+
+    #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+    fn open(&self) -> TursoStore<Postcard> {
+        pollster::block_on(TursoStore::open(&self.0, Postcard, TursoConfig::default()))
+            .expect("opened")
+    }
+
+    fn remove(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            drop(std::fs::remove_file(format!("{}{suffix}", self.0)));
+        }
+    }
+}
+
+impl Drop for DatabaseFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn racing_saves_of_one_new_grain_admit_exactly_one(handle: &TursoStore<Postcard>) {
     for key in 0..100 {
-        let handle = memory();
-        let mut left = handle.grain::<Counter>();
-        let mut right = handle.grain::<Counter>();
+        let mut left = grain::<Counter>(handle);
+        let mut right = grain::<Counter>(handle);
         let race = |store: &mut StoreGrain<Counter, Postcard>, n| {
             let request = StoreRequest::Save(Save {
                 grain: Counter(n),
@@ -544,4 +587,154 @@ fn racing_saves_of_one_new_grain_admit_exactly_one() {
             "{a:?} {b:?}"
         );
     }
+}
+
+#[test]
+fn racing_saves_of_one_new_grain_in_memory_admit_exactly_one() {
+    racing_saves_of_one_new_grain_admit_exactly_one(&memory());
+}
+
+#[test]
+fn racing_saves_of_one_new_grain_on_file_admit_exactly_one() {
+    let file = DatabaseFile::new("racing-creates");
+    racing_saves_of_one_new_grain_admit_exactly_one(&file.open());
+}
+
+#[test]
+fn store_grains_of_one_store_share_the_database() {
+    let handle = memory();
+    let mut writer = grain::<Counter>(&handle);
+    let mut reader = grain::<Counter>(&handle);
+    let tag = save(&mut writer, 4, Counter(8), None)
+        .outcome
+        .expect("saved");
+    assert_eq!(load(&mut reader, 4), Some((Counter(8), tag)));
+    drop(handle);
+    assert_eq!(load(&mut reader, 4), Some((Counter(8), tag)));
+}
+
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn racing_compare_and_set_loses_no_update(handle: &TursoStore<Postcard>) {
+    const WRITERS: u64 = 8;
+    const INCREMENTS: u64 = 50;
+    let mut seed = grain::<Counter>(handle);
+    let first = save(&mut seed, 1, Counter(0), None).outcome.expect("saved");
+
+    let conflicts: u64 = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let mut store = grain::<Counter>(handle);
+                scope.spawn(move || {
+                    let mut conflicts = 0;
+                    let mut done = 0;
+                    while done < INCREMENTS {
+                        let request = StoreRequest::Load(Load::new());
+                        let (outcome, mut replies) = send_turn(&mut store, 1, request);
+                        outcome.expect("the load succeeds");
+                        let (Counter(n), tag) =
+                            replies.take::<Option<(Counter, ETag)>>().expect("stored");
+                        let request = StoreRequest::Save(Save {
+                            grain: Counter(n + 1),
+                            expected: Some(tag),
+                        });
+                        let (outcome, mut replies) = send_turn(&mut store, 1, request);
+                        outcome.expect("the save succeeds");
+                        match replies.take::<Saved<Counter>>().outcome {
+                            Ok(_) => done += 1,
+                            Err(Conflict) => conflicts += 1,
+                        }
+                    }
+                    conflicts
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .map(|writer| writer.join().expect("writer thread"))
+            .sum()
+    });
+
+    let (counter, tag) = load(&mut seed, 1).expect("stored");
+    assert_eq!(
+        counter,
+        Counter(WRITERS * INCREMENTS),
+        "{conflicts} conflicts"
+    );
+    assert_eq!(tag, ETag(first.0 + WRITERS * INCREMENTS));
+}
+
+#[test]
+fn racing_compare_and_set_in_memory_loses_no_update() {
+    racing_compare_and_set_loses_no_update(&memory());
+}
+
+#[test]
+fn racing_compare_and_set_on_file_loses_no_update() {
+    let file = DatabaseFile::new("racing-updates");
+    racing_compare_and_set_loses_no_update(&file.open());
+}
+
+#[test]
+fn a_locked_database_fails_the_turn_and_keeps_the_row() {
+    let handle = memory_with(TursoConfig::builder().busy_timeout(Duration::ZERO).build());
+    let mut store = grain::<Counter>(&handle);
+    let tag = save(&mut store, 2, Counter(1), None)
+        .outcome
+        .expect("saved");
+    let holder = handle.connect().expect("a connection");
+
+    pollster::block_on(holder.execute("BEGIN IMMEDIATE", ())).expect("write lock held");
+    let (outcome, replies) = turn(
+        &mut store,
+        2,
+        Save {
+            grain: Counter(2),
+            expected: Some(tag),
+        },
+    );
+    assert!(
+        matches!(outcome, Err(StoreError::Database(turso::Error::Busy(_)))),
+        "{outcome:?}"
+    );
+    assert!(replies.0.is_empty());
+    pollster::block_on(holder.execute("ROLLBACK", ())).expect("write lock released");
+
+    assert_eq!(load(&mut store, 2), Some((Counter(1), tag)));
+    let next = save(&mut store, 2, Counter(3), Some(tag))
+        .outcome
+        .expect("the tag still matches");
+    assert_eq!(load(&mut store, 2), Some((Counter(3), next)));
+}
+
+fn count(handle: &TursoStore<Postcard>, sql: &str) -> Result<Option<i64>, turso::Error> {
+    pollster::block_on(async {
+        let connection = handle.connect()?;
+        let mut rows = connection.query(sql, ()).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(row.get_value(0)?.as_integer().copied())
+    })
+}
+
+#[test]
+fn grains_are_stored_in_the_configured_table() {
+    let handle = memory_with(
+        TursoConfig::builder()
+            .table("custom \"grains\"")
+            .initial_buffer_len(1)
+            .build(),
+    );
+    let mut store = grain::<Blob>(&handle);
+    let big = Blob(vec![3; 1_000]);
+    save(&mut store, 5, big.clone(), None)
+        .outcome
+        .expect("saved");
+    assert_eq!(load(&mut store, 5).map(|(b, _)| b), Some(big));
+
+    assert_eq!(
+        count(&handle, "SELECT count(*) FROM \"custom \"\"grains\"\"\"").ok(),
+        Some(Some(1))
+    );
+    assert!(count(&handle, "SELECT count(*) FROM teatro_grains").is_err());
 }

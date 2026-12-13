@@ -14,11 +14,13 @@ use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::runtime::{Codec, Decode, Encode};
-use teatro::system::{StoreApi, TimerApi};
+use teatro::system::{SpawnApi, StoreApi, TimerApi};
 use teatro::{GrainId, Message, NoReply};
-use teatro_silo::{Binding as _, Boot, Client, Host, Route, Silo, local};
+use teatro_silo::{
+    Binding as _, Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local,
+};
 use teatro_std::{Local, LocalPool, Timers};
-use teatro_turso::TursoStore;
+use teatro_turso::{TursoConfig, TursoStore};
 
 struct Postcard;
 
@@ -85,6 +87,8 @@ impl I2c for Registers {
 
 struct Edge {
     binding: Local,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
     devices: Host<DeviceApi, Self>,
     store: Host<StoreApi<Device>, Self>,
     buses: Host<HvacBusApi, Self>,
@@ -93,9 +97,20 @@ struct Edge {
 
 impl Silo for Edge {
     type Binding = Local;
+    type Config = SiloConfig;
 
     fn binding(&self) -> &Local {
         &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+}
+
+impl Route<SpawnApi<LocalTask>> for Edge {
+    fn host(&self) -> &Host<SpawnApi<LocalTask>, Self> {
+        &self.spawner
     }
 }
 
@@ -141,16 +156,35 @@ where
 fn a_retired_device_reloads_its_power_from_sqlite_and_reapplies_it() {
     let mut pool = LocalPool::new();
     let unit = Registers(Rc::new(RefCell::new([0; 256])));
-    let store = pool.run_until(TursoStore::memory(Postcard)).unwrap();
+    let store = pool
+        .run_until(TursoStore::memory(Postcard, TursoConfig::default()))
+        .unwrap();
     let mut boot = Boot::new();
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding: Local::new(pool.spawner()),
-        devices: local::host_virtual::<Device, _>(&mut boot, Some(IDLE)),
-        store: local::pin_all(&mut boot, store.grain::<Device>()),
-        buses: local::pin(&mut boot, [(DEVICE, HvacBus::new(unit.clone(), 0x42))]),
-        timers: local::pin_all(&mut boot, Timers::<DeviceApi>::default()),
+        config: SiloConfig::default(),
+        spawner: local::spawner(&mut boot, HostConfig::default()),
+        devices: local::host_virtual::<Device, _>(
+            &mut boot,
+            HostConfig::builder().idle(Some(IDLE)).build(),
+        ),
+        store: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            store.grain::<Device>().unwrap(),
+        ),
+        buses: local::pin(
+            &mut boot,
+            HostConfig::default(),
+            [(DEVICE, HvacBus::new(unit.clone(), 0x42))],
+        ),
+        timers: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            Timers::<DeviceApi>::default(),
+        ),
     }));
-    boot.start(silo);
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     let client = Client::new(silo);
 
     pool.run_until(async {

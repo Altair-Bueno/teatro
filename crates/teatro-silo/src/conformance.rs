@@ -17,6 +17,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::{Future, ready};
@@ -24,14 +25,17 @@ use core::time::Duration;
 
 use futures_util::future::{join, join_all};
 use teatro::runtime::{Access, LocalDispatch, Respond};
-use teatro::system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
+use teatro::system::{Clear, Conflict, ETag, Load, Save, Saved, SpawnApi, StoreApi, StoreRequest};
 use teatro::{
     Accepts, Activated, Activation as _, Anywhere, Grain, GrainId, GrainInterface, LocalCallInto,
     LocalCaller, LocalForKey, LocalMessenger, Message, NextTo, NoReply, Outcome, Pinned, SiloOnly,
     Stateless, Virtual, Worker,
 };
 
-use crate::{Binding, Boot, Client, Cx, Host, Responder, Route, Silo, SpawnLocal, local};
+use crate::{
+    Binding, Boot, Capacity, Client, Cx, Host, HostConfig, LocalTask, Responder, Route, Silo,
+    SiloConfig, SpawnLocal, local,
+};
 
 /// Runs the suite on a binding.
 pub trait Harness: 'static {
@@ -578,6 +582,8 @@ mailbox!(NobodyApi, NobodyRequest { Get });
 /// The silo the suite runs.
 pub struct Kit<B: Binding> {
     binding: B,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
     counters: Host<CounterApi, Self>,
     counter_store: Host<StoreApi<Counter>, Self>,
     workers: Host<WorkerApi, Self>,
@@ -595,13 +601,14 @@ impl<B: Binding> fmt::Debug for Kit<B> {
 
 impl<B: Binding> Silo for Kit<B> {
     type Binding = B;
+    type Config = SiloConfig;
 
     fn binding(&self) -> &B {
         &self.binding
     }
 
-    fn response_timeout(&self) -> Duration {
-        RESPONSE_TIMEOUT
+    fn config(&self) -> &SiloConfig {
+        &self.config
     }
 }
 
@@ -618,6 +625,7 @@ macro_rules! routes {
 }
 
 routes! {
+    SpawnApi<LocalTask> => spawner,
     CounterApi => counters,
     StoreApi<Counter> => counter_store,
     WorkerApi => workers,
@@ -627,22 +635,65 @@ routes! {
     NobodyApi => nobody,
 }
 
+/// Capacities of the suite silo, to run scenarios against small mailboxes.
+#[derive(Debug, Clone, Copy)]
+pub struct Tight {
+    /// Each counter activation's mailbox.
+    pub mailbox: Capacity,
+    /// The counters' activator mailbox.
+    pub activator: Capacity,
+    /// The counter store's mailbox.
+    pub store: Capacity,
+}
+
+impl Tight {
+    /// Everything unbounded.
+    pub const LOOSE: Self = Self {
+        mailbox: Capacity::Unbounded,
+        activator: Capacity::Unbounded,
+        store: Capacity::Unbounded,
+    };
+}
+
 impl<B: Binding + SpawnLocal> Kit<B> {
     /// A silo hosting every suite grain on `binding`. Counters retire after
     /// `idle` without requests, when given.
     pub fn start(binding: B, idle: Option<Duration>) -> &'static Self {
+        Self::build(binding, idle, Tight::LOOSE)
+    }
+
+    /// A silo hosting every suite grain on `binding`, with the capacities
+    /// of `tight` for counters.
+    pub fn build(binding: B, idle: Option<Duration>, tight: Tight) -> &'static Self {
+        let counters = HostConfig::builder()
+            .idle(idle)
+            .mailbox(tight.mailbox)
+            .activator(tight.activator)
+            .build();
+        let counter_store = HostConfig::builder().mailbox(tight.store).build();
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
-            counters: local::host_virtual::<Counter, _>(&mut boot, idle),
-            counter_store: local::pin_all(&mut boot, KitStore::<Counter>::default()),
-            workers: local::host_stateless::<Reader, _>(&mut boot),
-            buses: local::pin(&mut boot, [(BUS, Bus)]),
-            meters: local::host_virtual::<Meter, _>(&mut boot, None),
-            meter_store: local::pin_all(&mut boot, KitStore::<Meter>::default()),
+            config: SiloConfig::builder()
+                .response_timeout(RESPONSE_TIMEOUT)
+                .build(),
+            spawner: local::spawner(&mut boot, HostConfig::default()),
+            counters: local::host_virtual::<Counter, _>(&mut boot, counters),
+            counter_store: local::pin_all(&mut boot, counter_store, KitStore::<Counter>::default()),
+            workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
+            buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),
+            meters: local::host_virtual::<Meter, _>(&mut boot, HostConfig::default()),
+            meter_store: local::pin_all(
+                &mut boot,
+                HostConfig::default(),
+                KitStore::<Meter>::default(),
+            ),
             nobody: Host::nothing(),
         }));
-        boot.start(silo);
+        assert!(
+            boot.start(silo).is_ok(),
+            "the binding refused a suite grain"
+        );
         silo
     }
 }
@@ -862,6 +913,73 @@ pub async fn retiring_activations_lose_no_requests<B: Binding + SpawnLocal>(bind
     );
 }
 
+/// Requests beyond a full activation mailbox wait for it in the activator
+/// and are all handled, in order.
+pub async fn full_mailboxes_hold_requests_for_their_activation<B: Binding + SpawnLocal>(
+    binding: B,
+) {
+    const BURST: u32 = 20;
+    let tight = Tight {
+        mailbox: Capacity::from_const(2),
+        ..Tight::LOOSE
+    };
+    let client = Client::new(Kit::build(binding, None, tight));
+    let burst = join_all((0..BURST).map(|_| ask::<B, CounterApi, _>(client, 1, Add(1))));
+    let replies: Vec<Result<u32, NoReply>> = burst.await;
+    assert!(replies.iter().all(Result::is_ok), "{replies:?}");
+    let mut counts: Vec<u32> = replies.into_iter().flatten().collect();
+    counts.sort_unstable();
+    assert_eq!(counts, (1..=BURST).collect::<Vec<_>>());
+    assert_eq!(count(client, 1).await, Ok(BURST));
+}
+
+/// A sender whose message the full activator cannot take gets it back;
+/// every message the silo took is handled.
+pub async fn full_activators_hand_messages_back<B: Binding + SpawnLocal>(binding: B) {
+    let tight = Tight {
+        activator: Capacity::from_const(2),
+        ..Tight::LOOSE
+    };
+    let silo = Kit::build(binding, None, tight);
+    let client = Client::new(silo);
+    let counter = GrainId::<CounterApi>::new(1);
+    let taken: u32 = (0..20)
+        .map(|_| u32::from(client.post(&counter, Add(1)).is_ok()))
+        .sum();
+    assert!((1..20).contains(&taken), "taken {taken}");
+    silo.binding().sleep(Duration::from_millis(50)).await;
+    assert_eq!(count(client, 1).await, Ok(taken));
+}
+
+/// Many activations starting at once wait for a store whose mailbox is
+/// full instead of failing.
+pub async fn many_activations_start_at_once<B: Binding + SpawnLocal>(binding: B) {
+    let tight = Tight {
+        store: Capacity::from_const(1),
+        ..Tight::LOOSE
+    };
+    let client = Client::new(Kit::build(binding, None, tight));
+    let started = join_all((100..120).map(|key| ask::<B, CounterApi, _>(client, key, Add(1))));
+    for reply in started.await {
+        assert_eq!(reply, Ok(1));
+    }
+}
+
+/// An activation that cannot load ends even while its activator's mailbox
+/// is full, answering everything given to it.
+pub async fn abandoned_activations_end_under_load<B: Binding + SpawnLocal>(binding: B) {
+    let tight = Tight {
+        activator: Capacity::from_const(2),
+        ..Tight::LOOSE
+    };
+    let client = Client::new(Kit::build(binding, None, tight));
+    let flood = join_all((0..10).map(|_| ask::<B, CounterApi, _>(client, UNREADABLE, Add(1))));
+    for reply in flood.await {
+        assert_eq!(reply, Err(NoReply));
+    }
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -882,6 +1000,10 @@ macro_rules! conformance_tests {
             grains_are_only_activated_where_placement_allows,
             unhosted_interfaces_hand_messages_back,
             retiring_activations_lose_no_requests,
+            full_mailboxes_hold_requests_for_their_activation,
+            full_activators_hand_messages_back,
+            many_activations_start_at_once,
+            abandoned_activations_end_under_load,
         );
     };
     (@tests $harness:ty; $($scenario:ident),* $(,)?) => {

@@ -1,25 +1,21 @@
 //! The conformance suite on a binding that cannot spawn: every activation
-//! runs inside one `LocalDriver` future, as on embassy.
+//! runs inside one `LocalTasks` future, as on embassy.
 
-extern crate alloc;
-
-use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::pin;
 use core::time::Duration;
 use std::time::Instant;
 
 use futures_util::future::{Either, select};
-use teatro_silo::{Binding, LocalDriver, LocalTask, SpawnLocal};
-use teatro_std::{RawMutex, StdChannels, block_on};
+use teatro_silo::{Binding, Capacity, LocalDriver, LocalTask, SpawnLocal};
+use teatro_std::{StdChannels, block_on};
 
 struct Driven {
     origin: Instant,
-    driver: &'static LocalDriver<RawMutex>,
+    driver: LocalDriver<StdChannels>,
 }
 
 impl Binding for Driven {
-    type RawMutex = RawMutex;
     type Channels = StdChannels;
     type Sleep = futures_timer::Delay;
 
@@ -33,8 +29,8 @@ impl Binding for Driven {
 }
 
 impl SpawnLocal for Driven {
-    fn spawn_local(&self, task: LocalTask) {
-        self.driver.spawn(task);
+    fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        self.driver.spawn(task)
     }
 }
 
@@ -48,13 +44,13 @@ impl teatro_silo::conformance::Harness for Harness {
         F: FnOnce(Driven) -> T,
         T: Future<Output = ()> + 'static,
     {
-        let driver: &'static LocalDriver<RawMutex> = Box::leak(Box::new(LocalDriver::new()));
+        let (driver, tasks) = LocalDriver::new(Capacity::Unbounded);
         let binding = Driven {
             origin: Instant::now(),
             driver,
         };
         let test = pin!(test(binding));
-        match block_on(select(test, pin!(driver.run()))) {
+        match block_on(select(test, pin!(tasks.run()))) {
             Either::Left(((), _)) => {}
             Either::Right((never, _)) => match never {},
         }

@@ -1,82 +1,76 @@
-use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::{Future, poll_fn};
-use core::task::{Poll, Waker};
+use core::task::Poll;
 
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
-use lock_api::{Mutex, RawMutex};
 
-use crate::binding::LocalTask;
+use crate::binding::{Capacity, Channels, LocalTask};
 
-struct Incoming {
-    tasks: Vec<LocalTask>,
-    waker: Option<Waker>,
-}
-
-/// Runs every task handed to it inside the single future returned by
-/// [`run`](Self::run), for executors that cannot spawn tasks at runtime,
-/// such as embassy's statically allocated tasks.
+/// Hands tasks to a [`LocalTasks`] runner over a channel of `C`, for
+/// executors that cannot spawn tasks at runtime, such as embassy's
+/// statically allocated tasks.
 ///
 /// A binding implements [`SpawnLocal`](crate::SpawnLocal) by calling
-/// [`spawn`](Self::spawn), and one executor task drives
-/// [`run`](Self::run) forever.
-pub struct LocalDriver<R: RawMutex> {
-    incoming: Mutex<R, Incoming>,
+/// [`spawn`](Self::spawn), and one executor task drives the runner forever.
+pub struct LocalDriver<C: Channels> {
+    tasks: C::Sender<LocalTask>,
 }
 
-impl<R: RawMutex> fmt::Debug for LocalDriver<R> {
+/// Runs every task its [`LocalDriver`]s hand it, inside one future.
+pub struct LocalTasks<C: Channels> {
+    tasks: C::Receiver<LocalTask>,
+}
+
+impl<C: Channels> fmt::Debug for LocalDriver<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("LocalDriver")
     }
 }
 
-impl<R: RawMutex> Default for LocalDriver<R> {
-    fn default() -> Self {
-        Self::new()
+impl<C: Channels> fmt::Debug for LocalTasks<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LocalTasks")
     }
 }
 
-impl<R: RawMutex> LocalDriver<R> {
-    /// A driver with no tasks.
-    #[must_use]
-    pub const fn new() -> Self {
+impl<C: Channels> Clone for LocalDriver<C> {
+    fn clone(&self) -> Self {
         Self {
-            incoming: Mutex::new(Incoming {
-                tasks: Vec::new(),
-                waker: None,
-            }),
+            tasks: self.tasks.clone(),
         }
     }
+}
 
-    /// Queue `task` for [`run`](Self::run).
-    pub fn spawn(&self, task: LocalTask) {
-        let waker = {
-            let mut incoming = self.incoming.lock();
-            incoming.tasks.push(task);
-            incoming.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+impl<C: Channels> LocalDriver<C> {
+    /// A driver queueing up to `capacity` tasks not yet picked up by its
+    /// runner.
+    #[must_use]
+    pub fn new(capacity: Capacity) -> (Self, LocalTasks<C>) {
+        let (tasks, queue) = C::channel(capacity);
+        (Self { tasks }, LocalTasks { tasks: queue })
     }
 
+    /// Queue `task` for the runner.
+    ///
+    /// # Errors
+    ///
+    /// Hands `task` back when the queue is full or the runner is gone.
+    pub fn spawn(&self, task: LocalTask) -> Result<(), LocalTask> {
+        C::try_send(&self.tasks, task)
+    }
+}
+
+impl<C: Channels> LocalTasks<C> {
     /// Drive every queued task, and those queued later, forever.
-    pub fn run(&self) -> impl Future<Output = Infallible> + '_ {
+    pub fn run(mut self) -> impl Future<Output = Infallible> {
         let mut running = FuturesUnordered::new();
         poll_fn(move |cx| {
-            loop {
-                let fresh = {
-                    let mut incoming = self.incoming.lock();
-                    incoming.waker = Some(cx.waker().clone());
-                    core::mem::take(&mut incoming.tasks)
-                };
-                running.extend(fresh);
-                while let Poll::Ready(Some(())) = running.poll_next_unpin(cx) {}
-                if self.incoming.lock().tasks.is_empty() {
-                    return Poll::Pending;
-                }
+            while let Poll::Ready(Some(task)) = C::poll_recv(&mut self.tasks, cx) {
+                running.push(task);
             }
+            while let Poll::Ready(Some(())) = running.poll_next_unpin(cx) {}
+            Poll::Pending
         })
     }
 }

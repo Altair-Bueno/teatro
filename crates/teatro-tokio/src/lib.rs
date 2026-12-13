@@ -21,7 +21,9 @@
 //! [`Handle`] to the binding.
 //!
 //! [`Timers`] is a timer grain running on tokio's timer, and
-//! [`MemoryStore`] keeps grains in memory.
+//! [`MemoryStore`] keeps grains in memory. Silos on either binding host the
+//! [`Spawner`](teatro_silo::Spawner) grain, through which activations and
+//! timers reach the binding's executor.
 
 extern crate alloc;
 
@@ -37,8 +39,8 @@ use tokio::runtime::{Handle, TryCurrentError};
 use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::{Instant, Sleep};
 
-pub use channels::TokioChannels;
-pub use teatro_std::{MemoryStore, RawMutex};
+pub use channels::{TokioChannels, TokioReceiver, TokioSender};
+pub use teatro_std::MemoryStore;
 pub use timers::Timers;
 
 /// The clock of the runtime behind a handle, read in that runtime's context
@@ -113,7 +115,6 @@ impl Tokio {
 }
 
 impl Binding for Tokio {
-    type RawMutex = RawMutex;
     type Channels = TokioChannels;
     type Sleep = Sleep;
 
@@ -127,8 +128,9 @@ impl Binding for Tokio {
 }
 
 impl Spawn for Tokio {
-    fn spawn(&self, task: SendTask) {
+    fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
         let _detached = self.clock.handle.spawn(task);
+        Ok(())
     }
 }
 
@@ -199,7 +201,6 @@ impl TokioLocal {
 }
 
 impl Binding for TokioLocal {
-    type RawMutex = RawMutex;
     type Channels = TokioChannels;
     type Sleep = Sleep;
 
@@ -213,7 +214,8 @@ impl Binding for TokioLocal {
 }
 
 impl SpawnLocal for TokioLocal {
-    fn spawn_local(&self, task: LocalTask) {
+    fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
         let _detached = self.set.spawn_local(task);
+        Ok(())
     }
 }

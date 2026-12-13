@@ -1,3 +1,4 @@
+use alloc::collections::VecDeque;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::{Future, ready};
@@ -5,10 +6,11 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
+use sync_wrapper::SyncWrapper;
 use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
 use teatro::{Accepts, Grain, GrainInterface, InterfaceId, Message, Pinned, SiloOnly};
 
-use crate::binding::{Channels as _, Silo};
+use crate::binding::{Capacity, Channels as _, Silo};
 use crate::context::{Cx, Responder};
 use crate::host::{Activate, ChannelsOf, Envelope, Mailbox};
 
@@ -40,6 +42,8 @@ impl<I: GrainInterface, S: Silo> GrainInterface for ActivatorApi<I, S> {
 pub enum ActivatorRequest<I: GrainInterface, S: Silo> {
     /// See [`Deliver`].
     Deliver(Deliver<I, S>),
+    /// See [`Drained`].
+    Drained(Drained<I>),
     /// See [`Retire`].
     Retire(Retire<I>),
 }
@@ -48,10 +52,37 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for ActivatorRequest<I, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Deliver(Deliver(envelope)) => f.debug_tuple("Deliver").field(envelope).finish(),
+            Self::Drained(drained) => f.debug_tuple("Drained").field(drained).finish(),
             Self::Retire(retire) => f.debug_tuple("Retire").field(retire).finish(),
         }
     }
 }
+
+/// The activation of `key` took a request from its full mailbox: requests
+/// held for it may move in.
+pub struct Drained<I: GrainInterface> {
+    /// The grain of the activation.
+    pub key: I::Key,
+}
+
+impl<I: GrainInterface> fmt::Debug for Drained<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Drained").field("key", &self.key).finish()
+    }
+}
+
+impl<I: GrainInterface> Message for Drained<I> {
+    const NAME: &'static str = "teatro.activator.drained";
+    type Reply = ();
+}
+
+impl<I: GrainInterface, S: Silo> From<Drained<I>> for ActivatorRequest<I, S> {
+    fn from(msg: Drained<I>) -> Self {
+        Self::Drained(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Accepts<Drained<I>> for ActivatorApi<I, S> {}
 
 /// Hand a request to the activation of its grain, starting one if needed.
 pub struct Deliver<I: GrainInterface, S: Silo>(pub Envelope<I, S>);
@@ -117,6 +148,7 @@ pub(crate) enum Mode {
 struct Slot<I: GrainInterface, S: Silo> {
     mailbox: Mailbox<I, S>,
     forwarded: u64,
+    backlog: SyncWrapper<VecDeque<Envelope<I, S>>>,
 }
 
 /// The grain behind [`ActivatorApi`].
@@ -124,6 +156,8 @@ pub struct Activator<I: GrainInterface, S: Silo> {
     slots: HashMap<I::Key, Slot<I, S>>,
     activate: Activate<I, S>,
     mode: Mode,
+    mailbox: Capacity,
+    backlog: Capacity,
 }
 
 impl<I: GrainInterface, S: Silo> fmt::Debug for Activator<I, S> {
@@ -142,56 +176,94 @@ impl<I: GrainInterface, S: Silo> Grain for Activator<I, S> {
 
 impl<I: GrainInterface, S: Silo> Pinned for Activator<I, S> {}
 
+impl<I: GrainInterface, S: Silo> Slot<I, S> {
+    /// Move held requests into the mailbox while it has room.
+    fn flush(&mut self) {
+        while ChannelsOf::<S>::room(&self.mailbox).is_some_and(|room| room > 0) {
+            let Some(envelope) = self.backlog.get_mut().pop_front() else {
+                return;
+            };
+            match ChannelsOf::<S>::try_send(&self.mailbox, envelope) {
+                Ok(()) => self.forwarded += 1,
+                Err(envelope) => return self.backlog.get_mut().push_front(envelope),
+            }
+        }
+    }
+}
+
 impl<I: GrainInterface<Key: Hash>, S: Silo> Activator<I, S> {
-    pub(crate) fn new(activate: Activate<I, S>, mode: Mode) -> Self {
+    pub(crate) fn new(
+        activate: Activate<I, S>,
+        mode: Mode,
+        mailbox: Capacity,
+        backlog: Capacity,
+    ) -> Self {
         Self {
             slots: HashMap::new(),
             activate,
             mode,
+            mailbox,
+            backlog,
         }
     }
 
+    /// Start an activation for `envelope`'s grain; a request the silo
+    /// cannot start an activation for is dropped, answering no reply.
     fn start(&mut self, silo: &'static S, envelope: Envelope<I, S>) {
         let key = envelope.key.clone();
-        let (mailbox, inbox) = ChannelsOf::<S>::channel();
-        if let Err(lost) = ChannelsOf::<S>::try_send(&mailbox, envelope) {
-            lost.sink.fail(silo);
+        let (mailbox, inbox) = ChannelsOf::<S>::channel(self.mailbox);
+        if !(self.activate)(silo, key.clone(), inbox, mailbox.clone()) {
             return;
         }
+        let Ok(()) = ChannelsOf::<S>::try_send(&mailbox, envelope) else {
+            return;
+        };
         if self.mode == Mode::PerKey {
             self.slots.insert(
-                key.clone(),
+                key,
                 Slot {
                     mailbox,
                     forwarded: 1,
+                    backlog: SyncWrapper::new(VecDeque::new()),
                 },
             );
         }
-        (self.activate)(silo, key, inbox);
     }
 
     fn deliver(&mut self, silo: &'static S, envelope: Envelope<I, S>) {
         let Some(slot) = self.slots.get_mut(&envelope.key) else {
             return self.start(silo, envelope);
         };
-        match ChannelsOf::<S>::room(&slot.mailbox) {
-            None => {
-                self.slots.remove(&envelope.key);
-                self.start(silo, envelope);
+        if ChannelsOf::<S>::room(&slot.mailbox).is_none() {
+            let held = core::mem::take(slot.backlog.get_mut());
+            self.slots.remove(&envelope.key);
+            self.start(silo, envelope);
+            for envelope in held {
+                self.deliver(silo, envelope);
             }
-            Some(0) => envelope.sink.fail(silo),
-            Some(_) => match ChannelsOf::<S>::try_send(&slot.mailbox, envelope) {
-                Ok(()) => slot.forwarded += 1,
-                Err(lost) => lost.sink.fail(silo),
-            },
+            return;
+        }
+        let room = match self.backlog {
+            Capacity::Unbounded => true,
+            Capacity::Bounded(limit) => slot.backlog.get_mut().len() < limit.get(),
+        };
+        if room {
+            slot.backlog.get_mut().push_back(envelope);
+            slot.flush();
+        }
+    }
+
+    fn drained(&mut self, Drained { key }: Drained<I>) {
+        if let Some(slot) = self.slots.get_mut(&key) {
+            slot.flush();
         }
     }
 
     fn retire(&mut self, Retire { key, handled }: Retire<I>) -> bool {
         let idle = self
             .slots
-            .get(&key)
-            .is_none_or(|slot| slot.forwarded == handled);
+            .get_mut(&key)
+            .is_none_or(|slot| slot.backlog.get_mut().is_empty() && slot.forwarded == handled);
         if idle {
             self.slots.remove(&key);
         }
@@ -208,6 +280,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Activator<I, S> {
             ActivatorRequest::Deliver(Deliver(envelope)) => {
                 self.deliver(silo, envelope);
                 Respond::<Deliver<I, S>>::respond(responder, ());
+            }
+            ActivatorRequest::Drained(drained) => {
+                self.drained(drained);
+                Respond::<Drained<I>>::respond(responder, ());
             }
             ActivatorRequest::Retire(retire) => {
                 let retired = self.retire(retire);

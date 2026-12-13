@@ -1,29 +1,39 @@
 //! Durable [`StoreApi`] grains backed by SQLite through [`turso`].
 //!
-//! A [`TursoStore`] is a shared handle to one turso connection and a codec.
+//! A [`TursoStore`] is a shared handle to one turso [`Database`] and a codec.
 //! It hands out one [`StoreGrain`] per stored grain type `G`: a
 //! [`Pinned`] grain that a silo creates once and that serves every key of
 //! [`StoreApi<G>`], learning which grain a turn is about from its context's
 //! [`Activation`] id.
 //!
-//! Every grain type shares one table, `teatro_grains`, keyed by the
-//! [`Fingerprint`] of the stored grain's interface and the key encoded with
-//! the codec. The fingerprint leaves out the interface version, so stored
-//! values survive version bumps; reading values written by an earlier
-//! version of `G` is the codec's job.
+//! Every store grain owns its own [`Connection`] to the database, so the
+//! exclusive `&mut self` of a turn is the only access the connection ever
+//! sees, and store grains of different types run their statements in
+//! parallel. Connections of one database, in memory or on disk, see the
+//! same rows.
+//!
+//! Every grain type shares one table, `teatro_grains` unless configured
+//! otherwise, keyed by the [`Fingerprint`] of the stored grain's interface
+//! and the key encoded with the codec. The fingerprint leaves out the
+//! interface version, so stored values survive version bumps; reading values
+//! written by an earlier version of `G` is the codec's job.
 //!
 //! Saves and clears are single conditional statements, so the compare and
-//! set on the [`ETag`] is atomic. A turso connection fails statements that
-//! step on it from several threads at once, so every grain of a store runs
-//! its statements one at a time through an executor-agnostic async lock. A
-//! cleared grain leaves a tombstone row whose tag keeps counting, so a tag
-//! handed out before a clear never matches a grain saved after it.
+//! set on the [`ETag`] is atomic even when several connections write the
+//! same row. SQLite admits one writer at a time: a statement that finds the
+//! database locked retries until the configured busy timeout runs out and
+//! then fails its turn, leaving the stored row untouched. A cleared grain
+//! leaves a tombstone row whose tag keeps counting, so a tag handed out
+//! before a clear never matches a grain saved after it.
 //!
 //! The crate spawns nothing and owns no executor: every operation is a
 //! future the silo's runtime polls.
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -31,44 +41,134 @@ use core::error::Error;
 use core::fmt;
 use core::future::{Future, ready};
 use core::marker::PhantomData;
+use core::time::Duration;
 
-use async_lock::{Mutex, MutexGuard};
 use teatro_core::runtime::{
     Access, Codec, Decode, Dispatch, Encode, Fingerprint, LocalDispatch, Respond,
 };
 use teatro_core::{Activation, Grain, GrainInterface, Pinned, Virtual};
 use teatro_system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
-use turso::{Builder, Connection, IntoParams, Row, Value};
+use turso::{Builder, Connection, Database, IntoParams, Row, Value};
 
-/// Largest encoded grain or key a store accepts unless configured otherwise
-/// with [`TursoStore::with_max_encoded_len`]: 1 MiB.
-pub const DEFAULT_MAX_ENCODED_LEN: usize = 1 << 20;
+/// Store settings with the default compile-time defaults.
+pub type TursoConfig = TursoConfigWith;
 
-const INITIAL_BUFFER_LEN: usize = 256;
+/// Settings of a [`TursoStore`].
+///
+/// Every numeric value has a builder default given by a const parameter, so
+/// a deployment can change the defaults at compile time, as in
+/// `TursoConfigWith::<{ 64 << 10 }>::builder()`, and any value at run time
+/// through the builder. [`TursoConfig`] names it with the default defaults:
+/// encodings of up to 1 MiB, a first encoding buffer of 256 bytes, a busy
+/// timeout of 5 seconds and the table `teatro_grains`.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct TursoConfigWith<
+    const MAX_ENCODED_LEN: usize = 1_048_576,
+    const INITIAL_BUFFER_LEN: usize = 256,
+    const BUSY_TIMEOUT_MS: u64 = 5_000,
+> {
+    /// Largest encoded grain or key the store accepts; longer ones fail
+    /// their turn.
+    #[builder(default = MAX_ENCODED_LEN)]
+    max_encoded_len: usize,
+    /// Size of the first buffer a grain or key is encoded into. Encoding
+    /// doubles the buffer after each failure until it reaches
+    /// `max_encoded_len`, because a codec cannot report the size it needs.
+    #[builder(default = INITIAL_BUFFER_LEN)]
+    initial_buffer_len: usize,
+    /// How long a statement retries while another connection holds the
+    /// database's write lock before it fails its turn; zero fails at once.
+    #[builder(default = Duration::from_millis(BUSY_TIMEOUT_MS))]
+    busy_timeout: Duration,
+    /// Name of the table every grain type is stored in.
+    #[builder(into, default = Cow::Borrowed("teatro_grains"))]
+    table: Cow<'static, str>,
+}
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS teatro_grains (\
-    interface INTEGER NOT NULL, \
-    key BLOB NOT NULL, \
-    value BLOB, \
-    etag INTEGER NOT NULL, \
-    PRIMARY KEY (interface, key))";
+impl<const M: usize, const I: usize, const B: u64> Default for TursoConfigWith<M, I, B> {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
 
-const LOAD: &str = "SELECT value, etag FROM teatro_grains WHERE interface = ?1 AND key = ?2";
+/// The store settings a [`TursoStore`] reads, whatever the compile-time
+/// defaults of the [`TursoConfigWith`] they came from.
+pub trait TursoSettings {
+    /// Largest encoded grain or key the store accepts.
+    fn max_encoded_len(&self) -> usize;
+    /// Size of the first buffer a grain or key is encoded into.
+    fn initial_buffer_len(&self) -> usize;
+    /// How long a statement waits for the database's write lock.
+    fn busy_timeout(&self) -> Duration;
+    /// Name of the table every grain type is stored in.
+    fn table(&self) -> &str;
+}
 
-const INSERT: &str = "INSERT INTO teatro_grains (interface, key, value, etag) \
-    VALUES (?1, ?2, ?3, 1) \
-    ON CONFLICT (interface, key) DO UPDATE \
-    SET value = excluded.value, etag = teatro_grains.etag + 1 \
-    WHERE teatro_grains.value IS NULL \
-    RETURNING etag";
+impl<const M: usize, const I: usize, const B: u64> TursoSettings for TursoConfigWith<M, I, B> {
+    fn max_encoded_len(&self) -> usize {
+        self.max_encoded_len
+    }
 
-const UPDATE: &str = "UPDATE teatro_grains SET value = ?3, etag = etag + 1 \
-    WHERE interface = ?1 AND key = ?2 AND etag = ?4 AND value IS NOT NULL \
-    RETURNING etag";
+    fn initial_buffer_len(&self) -> usize {
+        self.initial_buffer_len
+    }
 
-const CLEAR: &str = "UPDATE teatro_grains SET value = NULL, etag = etag + 1 \
-    WHERE interface = ?1 AND key = ?2 AND etag = ?3 AND value IS NOT NULL \
-    RETURNING etag";
+    fn busy_timeout(&self) -> Duration {
+        self.busy_timeout
+    }
+
+    fn table(&self) -> &str {
+        &self.table
+    }
+}
+
+struct Statements {
+    load: String,
+    insert: String,
+    update: String,
+    clear: String,
+}
+
+impl Statements {
+    fn schema(table: &str) -> String {
+        format!(
+            "CREATE TABLE IF NOT EXISTS {table} (\
+             interface INTEGER NOT NULL, \
+             key BLOB NOT NULL, \
+             value BLOB, \
+             etag INTEGER NOT NULL, \
+             PRIMARY KEY (interface, key))"
+        )
+    }
+
+    fn new(table: &str) -> Self {
+        Self {
+            load: format!("SELECT value, etag FROM {table} WHERE interface = ?1 AND key = ?2"),
+            insert: format!(
+                "INSERT INTO {table} (interface, key, value, etag) \
+                 VALUES (?1, ?2, ?3, 1) \
+                 ON CONFLICT (interface, key) DO UPDATE \
+                 SET value = excluded.value, etag = {table}.etag + 1 \
+                 WHERE {table}.value IS NULL \
+                 RETURNING etag"
+            ),
+            update: format!(
+                "UPDATE {table} SET value = ?3, etag = etag + 1 \
+                 WHERE interface = ?1 AND key = ?2 AND etag = ?4 AND value IS NOT NULL \
+                 RETURNING etag"
+            ),
+            clear: format!(
+                "UPDATE {table} SET value = NULL, etag = etag + 1 \
+                 WHERE interface = ?1 AND key = ?2 AND etag = ?3 AND value IS NOT NULL \
+                 RETURNING etag"
+            ),
+        }
+    }
+}
+
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
 
 /// Why a store turn failed. The runtime reports it to the caller as
 /// [`NoReply`](teatro_core::NoReply).
@@ -114,122 +214,25 @@ impl<E> From<turso::Error> for StoreError<E> {
 }
 
 struct Shared<D> {
-    connection: Mutex<Connection>,
+    database: Database,
     codec: D,
-}
-
-/// Shared handle to a turso connection and the codec that encodes grains
-/// and keys. Cloning it is cheap; every clone uses the same connection.
-pub struct TursoStore<D> {
-    shared: Arc<Shared<D>>,
+    statements: Statements,
     max_encoded_len: usize,
+    initial_buffer_len: usize,
+    busy_timeout: Duration,
 }
 
-impl<D> Clone for TursoStore<D> {
-    fn clone(&self) -> Self {
-        Self {
-            shared: Arc::clone(&self.shared),
-            max_encoded_len: self.max_encoded_len,
-        }
-    }
-}
-
-impl<D> fmt::Debug for TursoStore<D> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TursoStore")
-            .field("max_encoded_len", &self.max_encoded_len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<D> TursoStore<D> {
-    /// Open a fresh in-memory database, lost when the last handle drops.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the database cannot be created.
-    pub async fn memory(codec: D) -> Result<Self, turso::Error> {
-        Self::open(":memory:", codec).await
-    }
-
-    /// Open the database file at `path`, creating it if needed;
-    /// `":memory:"` opens an in-memory database.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the database cannot be opened or its table created.
-    pub async fn open(path: &str, codec: D) -> Result<Self, turso::Error> {
-        let database = Builder::new_local(path).build().await?;
-        Self::new(database.connect()?, codec).await
-    }
-
-    /// Use an existing connection, creating the grains table if missing.
-    ///
-    /// The store must be the connection's only user: a clone of it used
-    /// elsewhere bypasses the store's lock and can fail store turns while
-    /// both step at once. Use [`connection`](Self::connection) instead.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the table cannot be created.
-    pub async fn new(connection: Connection, codec: D) -> Result<Self, turso::Error> {
-        connection.execute(SCHEMA, ()).await?;
-        Ok(Self {
-            shared: Arc::new(Shared {
-                connection: Mutex::new(connection),
-                codec,
-            }),
-            max_encoded_len: DEFAULT_MAX_ENCODED_LEN,
-        })
-    }
-
-    /// Accept encoded grains and keys of up to `len` bytes.
-    ///
-    /// Encoding starts with a small buffer and doubles it after each failure
-    /// until it reaches `len`, because a codec cannot report the size it
-    /// needs.
-    #[must_use]
-    pub const fn with_max_encoded_len(mut self, len: usize) -> Self {
-        self.max_encoded_len = len;
-        self
-    }
-
-    /// Lock the connection that grains are stored through. Store turns wait
-    /// until the returned guard is dropped.
-    pub async fn connection(&self) -> MutexGuard<'_, Connection> {
-        self.shared.connection.lock().await
-    }
-
-    async fn query_one(
-        &self,
-        sql: &str,
-        params: impl IntoParams,
-    ) -> Result<Option<Row>, turso::Error> {
-        let connection = self.connection().await;
-        let mut rows = connection.query(sql, params).await?;
-        let first = rows.next().await?;
-        if first.is_some() {
-            while rows.next().await?.is_some() {}
-        }
-        Ok(first)
-    }
-
-    /// The store grain for virtual grains of type `G`.
-    #[must_use]
-    pub fn grain<G: Virtual>(&self) -> StoreGrain<G, D> {
-        StoreGrain {
-            store: self.clone(),
-            grain: PhantomData,
-        }
-    }
-
+impl<D> Shared<D> {
     fn encode<T: ?Sized>(&self, value: &T) -> Result<Vec<u8>, StoreError<D::Error>>
     where
         D: Encode<T>,
     {
-        let mut buf = vec![0; INITIAL_BUFFER_LEN.min(self.max_encoded_len)];
+        let first = self
+            .initial_buffer_len
+            .clamp(1, self.max_encoded_len.max(1));
+        let mut buf = vec![0; first];
         loop {
-            match self.shared.codec.encode(value, &mut buf) {
+            match self.codec.encode(value, &mut buf) {
                 Ok(len) => {
                     buf.truncate(len);
                     return Ok(buf);
@@ -244,21 +247,134 @@ impl<D> TursoStore<D> {
     }
 }
 
+/// Shared handle to a turso database and the codec that encodes grains and
+/// keys. Cloning it is cheap; every clone uses the same database.
+pub struct TursoStore<D> {
+    shared: Arc<Shared<D>>,
+}
+
+impl<D> Clone for TursoStore<D> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<D> fmt::Debug for TursoStore<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TursoStore")
+            .field("max_encoded_len", &self.shared.max_encoded_len)
+            .field("initial_buffer_len", &self.shared.initial_buffer_len)
+            .field("busy_timeout", &self.shared.busy_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D> TursoStore<D> {
+    /// Open a fresh in-memory database, lost when the last handle and store
+    /// grain drop.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database or its table cannot be created.
+    pub async fn memory(codec: D, settings: impl TursoSettings) -> Result<Self, turso::Error> {
+        Self::open(":memory:", codec, settings).await
+    }
+
+    /// Open the database file at `path`, creating it if needed;
+    /// `":memory:"` opens an in-memory database.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be opened or its table created.
+    pub async fn open(
+        path: &str,
+        codec: D,
+        settings: impl TursoSettings,
+    ) -> Result<Self, turso::Error> {
+        let database = Builder::new_local(path).build().await?;
+        Self::new(database, codec, settings).await
+    }
+
+    /// Store grains in an existing database, creating the grains table if
+    /// missing.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database refuses a connection or the table cannot be
+    /// created.
+    pub async fn new(
+        database: Database,
+        codec: D,
+        settings: impl TursoSettings,
+    ) -> Result<Self, turso::Error> {
+        let table = quote_identifier(settings.table());
+        let connection = database.connect()?;
+        connection.execute(Statements::schema(&table), ()).await?;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                database,
+                codec,
+                statements: Statements::new(&table),
+                max_encoded_len: settings.max_encoded_len(),
+                initial_buffer_len: settings.initial_buffer_len(),
+                busy_timeout: settings.busy_timeout(),
+            }),
+        })
+    }
+
+    /// The database grains are stored in.
+    #[must_use]
+    pub fn database(&self) -> &Database {
+        &self.shared.database
+    }
+
+    /// Open a new connection to the database, waiting for its write lock as
+    /// long as store grains do. It runs beside the store grains' own
+    /// connections; holding a write transaction on it makes their turns
+    /// wait and, past the busy timeout, fail.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database refuses the connection.
+    pub fn connect(&self) -> Result<Connection, turso::Error> {
+        let connection = self.shared.database.connect()?;
+        connection.busy_timeout(self.shared.busy_timeout)?;
+        Ok(connection)
+    }
+
+    /// The store grain for virtual grains of type `G`, with a connection of
+    /// its own.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database refuses the connection.
+    pub fn grain<G: Virtual>(&self) -> Result<StoreGrain<G, D>, turso::Error> {
+        Ok(StoreGrain {
+            connection: self.connect()?,
+            shared: Arc::clone(&self.shared),
+            grain: PhantomData,
+        })
+    }
+}
+
 /// The [`StoreApi<G>`] grain of a [`TursoStore`]: one pinned instance per
-/// silo serves every grain of type `G`.
+/// silo serves every grain of type `G` through its own connection.
 ///
 /// Its context must implement [`Activation`] for [`StoreApi<G>`]: the key of
 /// the running activation is the id of the grain to load, save or clear.
 /// Every request runs as a write turn.
 pub struct StoreGrain<G, D> {
-    store: TursoStore<D>,
+    connection: Connection,
+    shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,
 }
 
 impl<G, D> fmt::Debug for StoreGrain<G, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreGrain")
-            .field("store", &self.store)
+            .field("connection", &self.connection)
             .finish_non_exhaustive()
     }
 }
@@ -287,6 +403,19 @@ fn etag_of<E>(value: &Value) -> Result<ETag, StoreError<E>> {
     }
 }
 
+async fn query_one(
+    connection: &mut Connection,
+    sql: &str,
+    params: impl IntoParams,
+) -> Result<Option<Row>, turso::Error> {
+    let mut rows = connection.query(sql, params).await?;
+    let first = rows.next().await?;
+    if first.is_some() {
+        while rows.next().await?.is_some() {}
+    }
+    Ok(first)
+}
+
 impl<G, D> StoreGrain<G, D>
 where
     G: Virtual,
@@ -296,14 +425,16 @@ where
         &self,
         cx: &C,
     ) -> Result<Vec<u8>, StoreError<D::Error>> {
-        self.store.encode(cx.id().key().key())
+        self.shared.encode(cx.id().key().key())
     }
 
-    async fn load(&self, key: Vec<u8>) -> Result<Option<(G, ETag)>, StoreError<D::Error>> {
-        let row = self
-            .store
-            .query_one(LOAD, (interface_of::<G>(), key))
-            .await?;
+    async fn load(&mut self, key: Vec<u8>) -> Result<Option<(G, ETag)>, StoreError<D::Error>> {
+        let row = query_one(
+            &mut self.connection,
+            &self.shared.statements.load,
+            (interface_of::<G>(), key),
+        )
+        .await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -316,7 +447,6 @@ where
         };
         let tag = etag_of(&row.get_value(1)?)?;
         let grain = self
-            .store
             .shared
             .codec
             .decode(&value)
@@ -324,14 +454,21 @@ where
         Ok(Some((grain, tag)))
     }
 
-    async fn save(&self, key: Vec<u8>, save: Save<G>) -> Result<Saved<G>, StoreError<D::Error>> {
+    async fn save(
+        &mut self,
+        key: Vec<u8>,
+        save: Save<G>,
+    ) -> Result<Saved<G>, StoreError<D::Error>> {
         let Save { grain, expected } = save;
-        let value = self.store.encode(&grain)?;
+        let value = self.shared.encode(&grain)?;
         let row = match expected {
             None => {
-                self.store
-                    .query_one(INSERT, (interface_of::<G>(), key, value))
-                    .await?
+                query_one(
+                    &mut self.connection,
+                    &self.shared.statements.insert,
+                    (interface_of::<G>(), key, value),
+                )
+                .await?
             }
             Some(ETag(tag)) => {
                 let Ok(tag) = i64::try_from(tag) else {
@@ -340,9 +477,12 @@ where
                         outcome: Err(Conflict),
                     });
                 };
-                self.store
-                    .query_one(UPDATE, (interface_of::<G>(), key, value, tag))
-                    .await?
+                query_one(
+                    &mut self.connection,
+                    &self.shared.statements.update,
+                    (interface_of::<G>(), key, value, tag),
+                )
+                .await?
             }
         };
         let outcome = match row {
@@ -353,22 +493,24 @@ where
     }
 
     async fn clear(
-        &self,
+        &mut self,
         key: Vec<u8>,
         Clear { expected, .. }: Clear<G>,
     ) -> Result<Result<(), Conflict>, StoreError<D::Error>> {
         let Ok(tag) = i64::try_from(expected.0) else {
             return Ok(Err(Conflict));
         };
-        let row = self
-            .store
-            .query_one(CLEAR, (interface_of::<G>(), key, tag))
-            .await?;
+        let row = query_one(
+            &mut self.connection,
+            &self.shared.statements.clear,
+            (interface_of::<G>(), key, tag),
+        )
+        .await?;
         Ok(row.map(|_| ()).ok_or(Conflict))
     }
 
     async fn run<R>(
-        &self,
+        &mut self,
         request: StoreRequest<G>,
         key: Result<Vec<u8>, StoreError<D::Error>>,
         responder: &mut R,
