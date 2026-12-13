@@ -793,8 +793,8 @@ impl<S: Silo> Client<S> {
     pub fn receive_local(
         &self,
         from: PeerOf<S>,
-        frame: Frame<BufferOf<S>>,
-    ) -> impl Future<Output = Result<(), Frame<BufferOf<S>>>> + use<S> {
+        frame: Frame<BufferOf<S>, PeerOf<S>>,
+    ) -> impl Future<Output = Result<(), Frame<BufferOf<S>, PeerOf<S>>>> + use<S> {
         let received = local::to_pinned(
             self.silo,
             crate::cluster::ingress::<S>,
@@ -815,8 +815,8 @@ impl<S: Silo> Client<S> {
     pub fn receive(
         &self,
         from: PeerOf<S>,
-        frame: Frame<BufferOf<S>>,
-    ) -> impl Future<Output = Result<(), Frame<BufferOf<S>>>> + Send + use<S>
+        frame: Frame<BufferOf<S>, PeerOf<S>>,
+    ) -> impl Future<Output = Result<(), Frame<BufferOf<S>, PeerOf<S>>>> + Send + use<S>
     where
         S: Sync,
         ChannelsOf<S>: SendChannels,

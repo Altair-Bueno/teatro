@@ -89,6 +89,7 @@ macro_rules! delivery {
                 activator: crate::host::Mailbox<crate::ActivatorApi<J, S>, S>,
                 key: J::Key,
                 until: Duration,
+                fresh: bool,
             ) -> Option<Resolved<J, S>>
             where
                 J: GrainInterface<Key: Hash>,
@@ -98,7 +99,7 @@ macro_rules! delivery {
                 let (reply, mut resolution) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let asked = offer(silo, activator, until, (key, reply), |(key, reply)| Envelope {
                     key: (),
-                    request: Resolve { key, reply }.into(),
+                    request: Resolve { key, reply, fresh }.into(),
                     sink: Sink::ignore(),
                     deadline: None,
                 });
@@ -143,6 +144,7 @@ macro_rules! delivery {
                 key: J::Key,
                 value: T,
                 deadline: Option<Duration>,
+                fresh: bool,
                 wrap: impl FnOnce(J::Key, T) -> Envelope<J, S>,
             ) -> Result<(), Refusal<J, S, T>>
             where
@@ -175,7 +177,7 @@ macro_rules! delivery {
                     Either::Right(activator) => activator,
                 };
                 for _attempt in 0..silo.config().resolve_attempts() {
-                    let resolved = resolve::<J, S>(silo, activator.clone(), key.clone(), until).await;
+                    let resolved = resolve::<J, S>(silo, activator.clone(), key.clone(), until, fresh).await;
                     let mailbox = match resolved {
                         None => return Err(Refusal::Refused(value)),
                         Some(Resolved::Remote(peer)) => return Err(Refusal::Remote(peer, key, value)),
@@ -219,7 +221,7 @@ macro_rules! delivery {
                 S: Route<J>,
                 $($deliver)*
             {
-                deliver_to(silo, routed::<J, S>, key, value, deadline, wrap)
+                deliver_to(silo, routed::<J, S>, key, value, deadline, false, wrap)
                     .await
                     .map_err(Refusal::into_value)
             }
@@ -265,7 +267,7 @@ macro_rules! delivery {
             async fn transmit_frame<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
-                frame: Frame<BufferOf<S>>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
             ) -> bool
             where
                 S: Silo,
@@ -350,10 +352,12 @@ macro_rules! delivery {
                         message: Fingerprint::message::<M>(),
                         kind,
                         ttl: deadline.map(|deadline| deadline.saturating_sub(now)),
+                        hops: 0,
                     },
                     key: encoded_key,
                     payload,
                     continuation: None,
+                    peer: None,
                 };
                 if transmit_frame(silo, peer, frame).await {
                     sink.release();
@@ -438,6 +442,7 @@ macro_rules! delivery {
                         key,
                         value,
                         deadline,
+                        false,
                         move |key, (msg, sink)| Envelope {
                             key,
                             request: msg.into(),

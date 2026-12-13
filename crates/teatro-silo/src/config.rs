@@ -75,14 +75,26 @@ pub type ClusterConfig = ClusterConfigWith;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct ClusterConfigWith<
     const LEASE_MS: u64 = 30_000,
+    const RENEW_MS: u64 = 10_000,
+    const MAX_FORWARDS: u8 = 2,
     const FRAME_LIMIT: usize = 65_536,
     const PENDING_CALLS: usize = 0,
     const CALLS_MAILBOX: usize = 0,
     const INGRESS_MAILBOX: usize = 0,
 > {
-    /// How long the directory keeps the silo's advertisements.
+    /// How long the directory keeps the silo's advertisements. A silo that
+    /// could not renew them for that long retires its virtual activations,
+    /// since another silo may have claimed their grains.
     #[builder(default = Duration::from_millis(LEASE_MS))]
     lease: Duration,
+    /// How often the silo renews its advertisements; shorter than the
+    /// lease, so a renewal or two may fail without losing it.
+    #[builder(default = Duration::from_millis(RENEW_MS))]
+    renew_every: Duration,
+    /// How many silos may forward a request whose grain moved on before it
+    /// is answered with no reply.
+    #[builder(default = MAX_FORWARDS)]
+    max_forwards: u8,
     /// The largest encoded key, message or reply the silo sends.
     #[builder(default = FRAME_LIMIT)]
     frame_limit: usize,
@@ -98,8 +110,15 @@ pub struct ClusterConfigWith<
     ingress_mailbox: Capacity,
 }
 
-impl<const L: u64, const F: usize, const P: usize, const C: usize, const I: usize> Default
-    for ClusterConfigWith<L, F, P, C, I>
+impl<
+    const L: u64,
+    const R: u64,
+    const H: u8,
+    const F: usize,
+    const P: usize,
+    const C: usize,
+    const I: usize,
+> Default for ClusterConfigWith<L, R, H, F, P, C, I>
 {
     fn default() -> Self {
         Self::builder().build()
@@ -111,6 +130,10 @@ impl<const L: u64, const F: usize, const P: usize, const C: usize, const I: usiz
 pub trait ClusterSettings {
     /// How long the directory keeps the silo's advertisements.
     fn lease(&self) -> Duration;
+    /// How often the silo renews its advertisements.
+    fn renew_every(&self) -> Duration;
+    /// How many silos may forward a request whose grain moved on.
+    fn max_forwards(&self) -> u8;
     /// The largest encoded key, message or reply the silo sends.
     fn frame_limit(&self) -> usize;
     /// How many calls to other silos may await their replies at once.
@@ -121,11 +144,26 @@ pub trait ClusterSettings {
     fn ingress_mailbox(&self) -> Capacity;
 }
 
-impl<const L: u64, const F: usize, const P: usize, const C: usize, const I: usize> ClusterSettings
-    for ClusterConfigWith<L, F, P, C, I>
+impl<
+    const L: u64,
+    const R: u64,
+    const H: u8,
+    const F: usize,
+    const P: usize,
+    const C: usize,
+    const I: usize,
+> ClusterSettings for ClusterConfigWith<L, R, H, F, P, C, I>
 {
     fn lease(&self) -> Duration {
         self.lease
+    }
+
+    fn renew_every(&self) -> Duration {
+        self.renew_every
+    }
+
+    fn max_forwards(&self) -> u8 {
+        self.max_forwards
     }
 
     fn frame_limit(&self) -> usize {

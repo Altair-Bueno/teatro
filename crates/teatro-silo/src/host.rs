@@ -9,6 +9,7 @@ use core::time::Duration;
 
 use futures_util::future::join_all;
 use hashbrown::HashMap;
+use teatro::runtime::Fingerprint;
 use teatro::{GrainInterface, NoReply};
 
 use crate::activator::ActivatorApi;
@@ -239,7 +240,28 @@ pub(crate) type Activate<I, S, F> =
 pub struct Boot<S: Silo> {
     starts: Vec<Start<S>>,
     drains: Vec<DrainHook<S>>,
+    hooks: Hooks<S>,
+    join: Option<Join<S>>,
 }
+
+/// Tells the activator of one interface that the grain whose encoded key
+/// is given lives on that peer; `false` when the key could not be read or
+/// the activator not reached.
+pub(crate) type Relocate<S> = fn(&'static S, &[u8], PeerOf<S>) -> bool;
+
+/// Retires every activation of one interface, because the silo may no
+/// longer hold their claims.
+pub(crate) type Fence<S> = fn(&'static S);
+
+/// What a silo's hosts registered for its network, whatever order the silo
+/// built them in.
+pub(crate) struct Hooks<S: Silo> {
+    pub(crate) relocations: Vec<(Fingerprint, Relocate<S>)>,
+    pub(crate) fences: Vec<Fence<S>>,
+}
+
+/// Starts the silo's network once every host registered its hooks.
+type Join<S> = Box<dyn FnOnce(&'static S, Hooks<S>) -> Result<(), Refused>>;
 
 /// Starts one deferred grain.
 type Start<S> = Box<dyn FnOnce(&'static S) -> Result<(), Refused>>;
@@ -252,6 +274,9 @@ impl<S: Silo> fmt::Debug for Boot<S> {
         f.debug_struct("Boot")
             .field("pending", &self.starts.len())
             .field("drains", &self.drains.len())
+            .field("relocations", &self.hooks.relocations.len())
+            .field("fences", &self.hooks.fences.len())
+            .field("networked", &self.join.is_some())
             .finish()
     }
 }
@@ -269,7 +294,30 @@ impl<S: Silo> Boot<S> {
         Self {
             starts: Vec::new(),
             drains: Vec::new(),
+            hooks: Hooks {
+                relocations: Vec::new(),
+                fences: Vec::new(),
+            },
+            join: None,
         }
+    }
+
+    /// Learn where grains of `interface` moved with `relocate`.
+    pub(crate) fn on_moved(&mut self, interface: Fingerprint, relocate: Relocate<S>) {
+        self.hooks.relocations.push((interface, relocate));
+    }
+
+    /// Retire activations with `fence` when the silo loses its lease.
+    pub(crate) fn on_fence(&mut self, fence: Fence<S>) {
+        self.hooks.fences.push(fence);
+    }
+
+    /// Start the silo's network with `join`, after every grain started.
+    pub(crate) fn join(
+        &mut self,
+        join: impl FnOnce(&'static S, Hooks<S>) -> Result<(), Refused> + 'static,
+    ) {
+        self.join = Some(Box::new(join));
     }
 
     pub(crate) fn defer(
@@ -297,6 +345,9 @@ impl<S: Silo> Boot<S> {
     pub fn start(self, silo: &'static S) -> Result<Running<S>, Refused> {
         for start in self.starts {
             start(silo)?;
+        }
+        if let Some(join) = self.join {
+            join(silo, self.hooks)?;
         }
         Ok(Running {
             silo,

@@ -66,6 +66,10 @@ pub enum ActivatorRequest<I: GrainInterface, S: Silo> {
     Settled(Settled<I, S>),
     /// See [`Evict`].
     Evict(Evict<I, S>),
+    /// See [`Relocated`].
+    Relocated(Relocated<I, S>),
+    /// See [`Fence`].
+    Fence(Fence),
 }
 
 impl<I: GrainInterface, S: Silo> fmt::Debug for ActivatorRequest<I, S> {
@@ -76,6 +80,8 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for ActivatorRequest<I, S> {
             Self::Drain(drain) => f.debug_tuple("Drain").field(drain).finish(),
             Self::Settled(settled) => f.debug_tuple("Settled").field(settled).finish(),
             Self::Evict(evict) => f.debug_tuple("Evict").field(evict).finish(),
+            Self::Relocated(moved) => f.debug_tuple("Relocated").field(moved).finish(),
+            Self::Fence(fence) => f.debug_tuple("Fence").field(fence).finish(),
         }
     }
 }
@@ -88,12 +94,17 @@ pub struct Resolve<I: GrainInterface, S: Silo> {
     pub key: I::Key,
     /// Where the answer goes.
     pub reply: Resolver<I, S>,
+    /// Whether to distrust where the activator remembers the grain lives,
+    /// as for a request another silo forwarded here because its directory
+    /// named this silo.
+    pub fresh: bool,
 }
 
 impl<I: GrainInterface, S: Silo> fmt::Debug for Resolve<I, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resolve")
             .field("key", &self.key)
+            .field("fresh", &self.fresh)
             .finish_non_exhaustive()
     }
 }
@@ -243,6 +254,56 @@ impl<I: GrainInterface, S: Silo> From<Evict<I, S>> for ActivatorRequest<I, S> {
 
 impl<I: GrainInterface, S: Silo> Accepts<Evict<I, S>> for ActivatorApi<I, S> {}
 
+/// Another silo found that `peer` holds `key`: remember it, unless the
+/// grain runs or is being placed here.
+pub struct Relocated<I: GrainInterface, S: Silo> {
+    /// The grain.
+    pub key: I::Key,
+    /// The silo holding it.
+    pub peer: PeerOf<S>,
+}
+
+impl<I: GrainInterface, S: Silo> fmt::Debug for Relocated<I, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Relocated")
+            .field("key", &self.key)
+            .field("peer", &self.peer)
+            .finish()
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Message for Relocated<I, S> {
+    const NAME: &'static str = "teatro.activator.relocated";
+    type Reply = ();
+}
+
+impl<I: GrainInterface, S: Silo> From<Relocated<I, S>> for ActivatorRequest<I, S> {
+    fn from(msg: Relocated<I, S>) -> Self {
+        Self::Relocated(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Accepts<Relocated<I, S>> for ActivatorApi<I, S> {}
+
+/// The silo could not renew its lease, so another silo may claim its
+/// grains: retire every activation, and forget where other silos hold
+/// grains. The next request claims its grain again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fence;
+
+impl Message for Fence {
+    const NAME: &'static str = "teatro.activator.fence";
+    type Reply = ();
+}
+
+impl<I: GrainInterface, S: Silo> From<Fence> for ActivatorRequest<I, S> {
+    fn from(msg: Fence) -> Self {
+        Self::Fence(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo> Accepts<Fence> for ActivatorApi<I, S> {}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// One activation per key, kept until it retires.
@@ -365,7 +426,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
     }
 
     /// Answer from what is known about `key`, or plan how to learn more.
-    fn plan(&mut self, silo: &'static S, Resolve { key, reply }: Resolve<I, S>) -> Plan<I, S> {
+    fn plan(
+        &mut self,
+        silo: &'static S,
+        Resolve { key, reply, fresh }: Resolve<I, S>,
+    ) -> Plan<I, S> {
         if self.draining {
             return Plan::Done;
         }
@@ -383,7 +448,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
                 return Plan::Done;
             }
             Some(Slot::Elsewhere { peer, since })
-                if ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
+                if !fresh && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
             {
                 let _caller_gone =
                     ChannelsOf::<S>::try_send(&reply, Resolved::Remote(peer.clone()));
@@ -627,6 +692,86 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
         }
     }
 
+    fn relocated(&mut self, silo: &'static S, Relocated { key, peer }: Relocated<I, S>) {
+        match self.slots.get(&key) {
+            Some(Slot::Active(_) | Slot::Pending { .. }) => {}
+            Some(Slot::Elsewhere { .. }) | None => {
+                if matches!(self.slots.remove(&key), Some(Slot::Elsewhere { .. })) {
+                    self.remembered = self.remembered.saturating_sub(1);
+                }
+                if !is_me(silo, &peer) {
+                    self.remember(silo, key, peer);
+                }
+            }
+        }
+    }
+
+    /// Retire every activation, and forget every remembered location.
+    fn fence(&mut self) {
+        let (done, _ended): (Done<S>, Finished<S>) = ChannelsOf::<S>::channel(Capacity::ONE);
+        self.slots.retain(|_, slot| match slot {
+            Slot::Active(active) => {
+                let _ended = ChannelsOf::<S>::try_send(&active.stopper, done.clone());
+                true
+            }
+            Slot::Pending { .. } => true,
+            Slot::Elsewhere { .. } => false,
+        });
+        self.remembered = 0;
+    }
+
+    /// Answer `request` and decide what its turn does next.
+    fn decide<R>(
+        &mut self,
+        silo: &'static S,
+        request: ActivatorRequest<I, S>,
+        responder: &mut R,
+    ) -> Plan<I, S>
+    where
+        R: Respond<Resolve<I, S>>
+            + Respond<Retired<I>>
+            + Respond<Drain<S>>
+            + Respond<Settled<I, S>>
+            + Respond<Evict<I, S>>
+            + Respond<Relocated<I, S>>
+            + Respond<Fence>,
+    {
+        match request {
+            ActivatorRequest::Resolve(resolve) => {
+                Respond::<Resolve<I, S>>::respond(responder, ());
+                self.plan(silo, resolve)
+            }
+            ActivatorRequest::Retired(retired) => {
+                Respond::<Retired<I>>::respond(responder, ());
+                self.retired(silo, retired)
+            }
+            ActivatorRequest::Drain(drain) => {
+                Respond::<Drain<S>>::respond(responder, ());
+                self.drain(drain);
+                Plan::Done
+            }
+            ActivatorRequest::Settled(settled) => {
+                Respond::<Settled<I, S>>::respond(responder, ());
+                self.settle(silo, settled)
+            }
+            ActivatorRequest::Evict(evict) => {
+                Respond::<Evict<I, S>>::respond(responder, ());
+                self.evict(evict);
+                Plan::Done
+            }
+            ActivatorRequest::Relocated(moved) => {
+                Respond::<Relocated<I, S>>::respond(responder, ());
+                self.relocated(silo, moved);
+                Plan::Done
+            }
+            ActivatorRequest::Fence(Fence) => {
+                Respond::<Fence>::respond(responder, ());
+                self.fence();
+                Plan::Done
+            }
+        }
+    }
+
     fn evict(&mut self, Evict { key, peer }: Evict<I, S>) {
         let held = matches!(
             self.slots.get(&key),
@@ -804,30 +949,7 @@ macro_rules! dispatch {
                 responder: &mut Responder<S, ActivatorApi<I, S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 let silo = cx.silo();
-                let plan = match request {
-                    ActivatorRequest::Resolve(resolve) => {
-                        Respond::<Resolve<I, S>>::respond(responder, ());
-                        self.plan(silo, resolve)
-                    }
-                    ActivatorRequest::Retired(retired) => {
-                        Respond::<Retired<I>>::respond(responder, ());
-                        self.retired(silo, retired)
-                    }
-                    ActivatorRequest::Drain(drain) => {
-                        Respond::<Drain<S>>::respond(responder, ());
-                        self.drain(drain);
-                        Plan::Done
-                    }
-                    ActivatorRequest::Settled(settled) => {
-                        Respond::<Settled<I, S>>::respond(responder, ());
-                        self.settle(silo, settled)
-                    }
-                    ActivatorRequest::Evict(evict) => {
-                        Respond::<Evict<I, S>>::respond(responder, ());
-                        self.evict(evict);
-                        Plan::Done
-                    }
-                };
+                let plan = self.decide(silo, request, responder);
                 let activate = self.activate;
                 let step: Step<I, S, _, $task> = match plan {
                     Plan::Done => Step::Done,
@@ -929,10 +1051,9 @@ enum Step<I: GrainInterface, S: Silo, W, A> {
 mod local_flavor {
     use super::{
         Access, Activator, ActivatorApi, ActivatorRequest, Box, BufferOf, Claim, CodecOf, Cx,
-        Drain, Encode, Envelope, Evict, Fingerprint, Future, GrainInterface, Hash, Infallible,
-        LocalDispatch, LocalTask, Locate, Message, NoReply, PeerOf, Plan, Release, Reply, Resolve,
-        Respond, Responder, Retired, Route, Run, Seed, Settled, Settlement, Silo, Sink, SpawnApi,
-        Step, claimed, encoded_key, located,
+        Encode, Envelope, Fingerprint, Future, GrainInterface, Hash, Infallible, LocalDispatch,
+        LocalTask, Locate, Message, NoReply, PeerOf, Plan, Release, Reply, Responder, Route, Run,
+        Seed, Settled, Settlement, Silo, Sink, SpawnApi, Step, claimed, encoded_key, located,
     };
 
     dispatch!(LocalDispatch, LocalTask, local, [], [I::Key: Send,]);
@@ -941,10 +1062,10 @@ mod local_flavor {
 mod shared_flavor {
     use super::{
         Access, Activator, ActivatorApi, ActivatorRequest, Box, BufferOf, ChannelsOf, Claim,
-        CodecOf, Cx, Dispatch, Done, Drain, Encode, Envelope, Evict, Fingerprint, Finished, Future,
+        CodecOf, Cx, Dispatch, Done, Encode, Envelope, Fingerprint, Finished, Future,
         GrainInterface, Hash, Infallible, Locate, Mailbox, Message, NoReply, PeerOf, Plan, Release,
-        Reply, Resolve, Resolver, Respond, Responder, Retired, Route, Run, Seed, SendTask, Settled,
-        Settlement, Silo, Sink, SpawnApi, Step, Stopper, claimed, encoded_key, located,
+        Reply, Resolver, Responder, Route, Run, Seed, SendTask, Settled, Settlement, Silo, Sink,
+        SpawnApi, Step, Stopper, claimed, encoded_key, located,
     };
 
     dispatch!(

@@ -16,8 +16,8 @@ use core::time::Duration;
 use std::pin::pin;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use example_cloud_to_things::api::{
@@ -644,7 +644,20 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
 }
 
 type Bytes = Vec<u8>;
-type Peer = &'static str;
+/// The silos of the contract tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum Peer {
+    #[default]
+    Unnamed,
+    Cloud,
+    CloudA,
+    CloudB,
+    Edge9,
+    V1,
+    V2,
+    Gateway,
+    Topics,
+}
 
 /// Encode `value` into an owned buffer.
 fn encoded<T: ?Sized>(value: &T) -> Option<Bytes>
@@ -680,7 +693,7 @@ impl Wire {
     }
 
     /// The next frame on the wire, decoded as its reader would.
-    fn frame(&self) -> Option<Frame<Bytes>> {
+    fn frame(&self) -> Option<Frame<Bytes, Peer>> {
         Postcard.decode(&self.pop()?).ok()
     }
 }
@@ -708,10 +721,10 @@ impl Grain for QueueLink {
 
 impl Pinned for QueueLink {}
 
-impl<C> Handle<Transmit<Bytes>, C> for QueueLink {
+impl<C> Handle<Transmit<Bytes, Peer>, C> for QueueLink {
     fn handle(
         &mut self,
-        Transmit(frame): Transmit<Bytes>,
+        Transmit(frame): Transmit<Bytes, Peer>,
         _: &mut C,
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> + Send {
         let sent = match encoded(&frame) {
@@ -859,7 +872,7 @@ impl SiloCx {
     }
 
     /// Locate the target of `frame` and hand the frame to the link there.
-    async fn route(&mut self, frame: Frame<Bytes>) -> Result<(), Refused> {
+    async fn route(&mut self, frame: Frame<Bytes, Peer>) -> Result<(), Refused> {
         let Header {
             interface, version, ..
         } = frame.header;
@@ -878,13 +891,13 @@ impl SiloCx {
     }
 }
 
-impl LocalOnSilo<LinkApi<Bytes, Peer>, Transmit<Bytes>> for SiloCx {
+impl LocalOnSilo<LinkApi<Bytes, Peer>, Transmit<Bytes, Peer>> for SiloCx {
     async fn call_local(
         &mut self,
         peer: &Peer,
-        msg: Transmit<Bytes>,
+        msg: Transmit<Bytes, Peer>,
     ) -> Result<Result<(), Refused>, NoReply> {
-        let Some(link) = self.link_mut(peer) else {
+        let Some(link) = self.link_mut(*peer) else {
             return Ok(Err(Refused));
         };
         let Ok(sent) = Handle::handle(link, msg, &mut ()).await;
@@ -910,7 +923,7 @@ fn encode_frame<I: GrainInterface, M: Message>(
     key: &I::Key,
     msg: &M,
     continuation: Option<Continuation<Bytes>>,
-) -> Option<Frame<Bytes>>
+) -> Option<Frame<Bytes, Peer>>
 where
     Postcard: Encode<I::Key> + Encode<M>,
 {
@@ -921,10 +934,12 @@ where
             message: Fingerprint::message::<M>(),
             kind,
             ttl: M::TTL,
+            hops: 0,
         },
         key: encoded(key)?,
         payload: encoded(msg)?,
         continuation,
+        peer: None,
     })
 }
 
@@ -947,7 +962,7 @@ where
 }
 
 /// Where the reply to one call goes: the caller's own reply channel.
-type ReplyTo = (u64, Sender<Frame<Bytes>>);
+type ReplyTo = (u64, Sender<Frame<Bytes, Peer>>);
 
 /// The caller's end of a silo's awaited calls: it registers each call's
 /// correlation and reply channel with the router.
@@ -978,7 +993,7 @@ fn awaiting() -> (Calls, Awaiting) {
 }
 
 impl Awaiting {
-    fn file(&mut self, frame: Frame<Bytes>) {
+    fn file(&mut self, frame: Frame<Bytes, Peer>) {
         let (Kind::Reply(correlation) | Kind::NoReply(correlation)) = frame.header.kind else {
             return;
         };
@@ -1006,7 +1021,7 @@ enum Answer {
 }
 
 impl Answer {
-    fn of(from: Peer, frame: &Frame<Bytes>) -> Self {
+    fn of(from: Peer, frame: &Frame<Bytes, Peer>) -> Self {
         match (&frame.continuation, frame.header.kind) {
             (Some(continuation), Kind::Send) => Self::Continue(continuation.clone()),
             (_, Kind::Call(correlation)) => Self::Await {
@@ -1021,7 +1036,8 @@ impl Answer {
                 | Kind::NoReply(_)
                 | Kind::Outcome
                 | Kind::NoOutcome
-                | Kind::Delivery,
+                | Kind::Delivery
+                | Kind::Moved,
             ) => Self::Nothing,
         }
     }
@@ -1031,7 +1047,7 @@ impl Answer {
 /// `None` when the turn failed or the request could not be decoded.
 async fn send_answer<C>(cx: &mut C, answer: Answer, reply: Option<Bytes>)
 where
-    C: LocalOnSilo<LinkApi<Bytes, Peer>, Transmit<Bytes>>
+    C: LocalOnSilo<LinkApi<Bytes, Peer>, Transmit<Bytes, Peer>>
         + LocalOnSilo<DirectoryApi<Bytes, Peer>, Locate<Bytes, Peer>>,
 {
     let (peer, frame) = match answer {
@@ -1050,6 +1066,7 @@ where
                 key: Vec::new(),
                 payload,
                 continuation: None,
+                peer: None,
             };
             (peer, frame)
         }
@@ -1068,12 +1085,14 @@ where
                 message: to.message,
                 kind,
                 ttl: None,
+                hops: 0,
             };
             let frame = Frame {
                 header,
                 key: to.key.clone(),
                 payload,
                 continuation: Some(to),
+                peer: None,
             };
             (peer, frame)
         }
@@ -1106,7 +1125,7 @@ impl<I: GrainInterface> Router<I> {
         }
     }
 
-    fn decode(frame: &Frame<Bytes>) -> Option<(GrainId<I>, I::Request)>
+    fn decode(frame: &Frame<Bytes, Peer>) -> Option<(GrainId<I>, I::Request)>
     where
         I: DecodeRequest<Postcard>,
         Postcard: Decode<I::Key>,
@@ -1141,7 +1160,7 @@ impl<I, C> LocalHandle<Receive<Bytes, Peer>, C> for Router<I>
 where
     I: DecodeRequest<Postcard>,
     Postcard: Decode<I::Key>,
-    C: LocalOnSilo<LinkApi<Bytes, Peer>, Transmit<Bytes>>
+    C: LocalOnSilo<LinkApi<Bytes, Peer>, Transmit<Bytes, Peer>>
         + LocalOnSilo<DirectoryApi<Bytes, Peer>, Locate<Bytes, Peer>>,
 {
     async fn handle(
@@ -1283,17 +1302,17 @@ where
 /// The cloud: devices on `edge-9`, dead letters on `topics`.
 fn cloud_silo(to_edge: &Wire, to_topics: &Wire) -> SiloCx {
     let directory = Directory::default()
-        .knows::<DeviceApi>(&DeviceId(9), "edge-9")
-        .knows::<TopicApi<DeadLetters>>(&DeviceId(9), "topics");
+        .knows::<DeviceApi>(&DeviceId(9), Peer::Edge9)
+        .knows::<TopicApi<DeadLetters>>(&DeviceId(9), Peer::Topics);
     SiloCx::new(directory)
-        .link("edge-9", to_edge)
-        .link("topics", to_topics)
+        .link(Peer::Edge9, to_edge)
+        .link(Peer::Topics, to_topics)
 }
 
 /// The edge of device 9: installations on `cloud`.
 fn edge_silo(to_cloud: &Wire) -> SiloCx {
-    let directory = Directory::default().knows::<InstallationApi>(&InstallationId(1), "cloud");
-    SiloCx::new(directory).link("cloud", to_cloud)
+    let directory = Directory::default().knows::<InstallationApi>(&InstallationId(1), Peer::Cloud);
+    SiloCx::new(directory).link(Peer::Cloud, to_cloud)
 }
 
 fn set_device_power(device: u64, power: Power) -> InstallationRequest {
@@ -1350,7 +1369,7 @@ fn a_command_is_located_crosses_the_byte_link_and_runs_on_the_edge() {
 
     let mut silo = SiloCx::new(Directory::default());
     let mut router = Router::<DeviceApi>::new(Awaiting::default());
-    deliver(&mut router, &mut silo, "cloud", &to_edge);
+    deliver(&mut router, &mut silo, Peer::Cloud, &to_edge);
     let inbound = router.inbox.pop_front().unwrap();
     let mut edge = EdgeCx::new(*inbound.target.key());
     let mut device = Device::default();
@@ -1404,7 +1423,7 @@ fn an_offline_device_yields_a_dead_letter_received_by_the_topic_silo() {
     let to_edge = Wire::default();
     let to_topics = Wire::default();
     let mut cloud = InstallationCx::new(cloud_silo(&to_edge, &to_topics));
-    if let Some(link) = cloud.silo.link_mut("edge-9") {
+    if let Some(link) = cloud.silo.link_mut(Peer::Edge9) {
         link.online = false;
     }
     let mut installation = Installation::default();
@@ -1416,7 +1435,7 @@ fn an_offline_device_yields_a_dead_letter_received_by_the_topic_silo() {
     );
     let mut topics = SiloCx::new(Directory::default());
     let mut router = Router::<TopicApi<DeadLetters>>::new(Awaiting::default());
-    deliver(&mut router, &mut topics, "cloud", &to_topics);
+    deliver(&mut router, &mut topics, Peer::Cloud, &to_topics);
 
     assert_eq!(result, Err(InstallationError::DeviceUnreachable));
     assert!(to_edge.pop().is_none());
@@ -1448,7 +1467,7 @@ fn a_continuation_delivers_the_device_power_to_the_installation_later() {
     .unwrap();
     let mut edge_silo = edge_silo(&to_cloud);
     let mut edge_router = Router::<DeviceApi>::new(Awaiting::default());
-    deliver(&mut edge_router, &mut edge_silo, "cloud", &to_edge);
+    deliver(&mut edge_router, &mut edge_silo, Peer::Cloud, &to_edge);
     let inbound = edge_router.inbox.pop_front().unwrap();
     let mut responder = WireResponder::default();
     let reply = run(local_turn(
@@ -1463,7 +1482,7 @@ fn a_continuation_delivers_the_device_power_to_the_installation_later() {
     run(send_answer(&mut edge_silo, inbound.answer, reply));
 
     let mut cloud_router = Router::<InstallationApi>::new(Awaiting::default());
-    deliver(&mut cloud_router, &mut cloud.silo, "edge-9", &to_cloud);
+    deliver(&mut cloud_router, &mut cloud.silo, Peer::Edge9, &to_cloud);
     let reported = cloud_router.inbox.pop_front().unwrap();
     installation_turn(&mut installation, &mut cloud, reported.request).unwrap();
 
@@ -1495,10 +1514,10 @@ fn a_failed_continuation_still_names_its_device() {
     to_edge.push(encoded(&call.unwrap()).unwrap());
     let mut edge_silo = edge_silo(&to_cloud);
     let mut edge_router = Router::<DeviceApi>::new(Awaiting::default());
-    deliver(&mut edge_router, &mut edge_silo, "cloud", &to_edge);
+    deliver(&mut edge_router, &mut edge_silo, Peer::Cloud, &to_edge);
 
     let mut cloud_router = Router::<InstallationApi>::new(Awaiting::default());
-    deliver(&mut cloud_router, &mut cloud.silo, "edge-9", &to_cloud);
+    deliver(&mut cloud_router, &mut cloud.silo, Peer::Edge9, &to_cloud);
     let failed = cloud_router.inbox.pop_front().unwrap();
     assert!(matches!(
         failed.request,
@@ -1518,7 +1537,7 @@ fn frame_to<I: GrainInterface>(
     message: Fingerprint,
     kind: Kind,
     continuation: Option<Continuation<Bytes>>,
-) -> Option<Frame<Bytes>>
+) -> Option<Frame<Bytes, Peer>>
 where
     Postcard: Encode<I::Key>,
 {
@@ -1529,24 +1548,26 @@ where
             message,
             kind,
             ttl: None,
+            hops: 0,
         },
         key: encoded(key)?,
         payload: encoded::<()>(&())?,
         continuation,
+        peer: None,
     })
 }
 
 #[test]
 fn the_router_answers_a_call_it_cannot_decode_with_no_reply() {
     let back = Wire::default();
-    let mut silo = SiloCx::new(Directory::default()).link("gateway", &back);
+    let mut silo = SiloCx::new(Directory::default()).link(Peer::Gateway, &back);
     let unknown = Fingerprint::message::<PostPower>();
     let call = frame_to::<DeviceApi>(&DeviceId(9), unknown, Kind::Call(7), None).unwrap();
     let to_edge = Wire::default();
     to_edge.push(encoded(&call).unwrap());
     let mut router = Router::<DeviceApi>::new(Awaiting::default());
 
-    deliver(&mut router, &mut silo, "gateway", &to_edge);
+    deliver(&mut router, &mut silo, Peer::Gateway, &to_edge);
 
     assert!(router.inbox.is_empty());
     assert_eq!(back.frame().unwrap().header.kind, Kind::NoReply(7));
@@ -1564,15 +1585,15 @@ fn the_router_drops_one_way_frames_for_other_interfaces_and_unknown_messages() {
     let mut silo = SiloCx::new(Directory::default());
     let mut router = Router::<DeviceApi>::new(Awaiting::default());
 
-    deliver(&mut router, &mut silo, "cloud", &to_edge);
-    deliver(&mut router, &mut silo, "cloud", &to_edge);
+    deliver(&mut router, &mut silo, Peer::Cloud, &to_edge);
+    deliver(&mut router, &mut silo, Peer::Cloud, &to_edge);
 
     assert!(router.inbox.is_empty());
 }
 
 /// A reply slot at the caller, filled when the router files the reply.
 struct PendingReply<T> {
-    frame: Receiver<Frame<Bytes>>,
+    frame: Receiver<Frame<Bytes, Peer>>,
     reply: PhantomData<fn() -> T>,
 }
 
@@ -1590,7 +1611,8 @@ impl<T: DeserializeOwned> Future for PendingReply<T> {
                 | Kind::NoReply(_)
                 | Kind::Outcome
                 | Kind::NoOutcome
-                | Kind::Delivery => Err(NoReply),
+                | Kind::Delivery
+                | Kind::Moved => Err(NoReply),
             }),
         }
     }
@@ -1656,9 +1678,9 @@ fn a_call_reply_travels_back_through_both_routers() {
     };
     let pending = run(gateway.call(&GrainId::new(InstallationId(1)), query)).unwrap();
 
-    let mut cloud_silo = SiloCx::new(Directory::default()).link("gateway", &to_gateway);
+    let mut cloud_silo = SiloCx::new(Directory::default()).link(Peer::Gateway, &to_gateway);
     let mut cloud_router = Router::<InstallationApi>::new(Awaiting::default());
-    deliver(&mut cloud_router, &mut cloud_silo, "gateway", &to_cloud);
+    deliver(&mut cloud_router, &mut cloud_silo, Peer::Gateway, &to_cloud);
     let inbound = cloud_router.inbox.pop_front().unwrap();
     let mut responder = WireResponder::default();
     let reply = run(send_turn(
@@ -1674,7 +1696,12 @@ fn a_call_reply_travels_back_through_both_routers() {
 
     let mut gateway_silo = SiloCx::new(Directory::default());
     let mut gateway_router = Router::<GatewayApi>::new(gateway_awaiting);
-    deliver(&mut gateway_router, &mut gateway_silo, "cloud", &to_gateway);
+    deliver(
+        &mut gateway_router,
+        &mut gateway_silo,
+        Peer::Cloud,
+        &to_gateway,
+    );
 
     assert_eq!(run(pending), Ok(Some(Power::Off)));
 }
@@ -1809,8 +1836,8 @@ fn fingerprints_tell_generic_interfaces_apart() {
 #[test]
 fn a_second_silo_cannot_claim_an_activation_until_it_is_released() {
     let mut claims = Claims::default();
-    let mut cloud_a = Directory::of("cloud-a");
-    let mut cloud_b = Directory::of("cloud-b");
+    let mut cloud_a = Directory::of(Peer::CloudA);
+    let mut cloud_b = Directory::of(Peer::CloudB);
     let interface = Fingerprint::interface::<InstallationApi>();
     let key = encoded(&InstallationId(1)).unwrap();
     let claim = |directory: &mut Directory, claims: &mut Claims| {
@@ -1823,7 +1850,7 @@ fn a_second_silo_cannot_claim_an_activation_until_it_is_released() {
     };
 
     assert_eq!(claim(&mut cloud_a, &mut claims), Ok(()));
-    assert_eq!(claim(&mut cloud_b, &mut claims), Err(Claimed("cloud-a")));
+    assert_eq!(claim(&mut cloud_b, &mut claims), Err(Claimed(Peer::CloudA)));
     let release = Release {
         interface,
         key: key.clone(),
@@ -1835,8 +1862,8 @@ fn a_second_silo_cannot_claim_an_activation_until_it_is_released() {
 #[test]
 fn locate_prefers_a_silo_at_or_above_the_callers_version() {
     let mut directory = Directory::default()
-        .knows_at::<InstallationApi>(&InstallationId(1), "v1", 1)
-        .knows_at::<InstallationApi>(&InstallationId(1), "v2", 2);
+        .knows_at::<InstallationApi>(&InstallationId(1), Peer::V1, 1)
+        .knows_at::<InstallationApi>(&InstallationId(1), Peer::V2, 2);
     let mut locate = |version| {
         let key = encoded(&InstallationId(1)).unwrap();
         let interface = Fingerprint::interface::<InstallationApi>();
@@ -1848,10 +1875,10 @@ fn locate_prefers_a_silo_at_or_above_the_callers_version() {
         peer
     };
 
-    assert_eq!(locate(2), Some("v2"));
+    assert_eq!(locate(2), Some(Peer::V2));
     assert_eq!(
         locate(3),
-        Some("v1"),
+        Some(Peer::V1),
         "with no newer silo, an older one still serves the messages it knows"
     );
 }
@@ -1940,10 +1967,12 @@ impl DeadLetterTopic {
                     message: subscriber.message,
                     kind: Kind::Delivery,
                     ttl: None,
+                    hops: 0,
                 },
                 key: subscriber.key.clone(),
                 payload: encoded(item).unwrap_or_default(),
                 continuation: Some(subscriber.clone()),
+                peer: None::<Peer>,
             };
             wire.push(encoded(&frame).unwrap_or_default());
         }
@@ -2027,7 +2056,7 @@ fn a_dead_letter_reaches_a_subscribed_operator_as_its_own_message() {
 
     let mut router = Router::<OperatorApi>::new(Awaiting::default());
     let mut silo = SiloCx::new(Directory::default());
-    deliver(&mut router, &mut silo, "topics", &to_operator);
+    deliver(&mut router, &mut silo, Peer::Topics, &to_operator);
     let inbound = router.inbox.pop_front().unwrap();
     assert_eq!(inbound.target, console);
     let expected = LetterReceived {

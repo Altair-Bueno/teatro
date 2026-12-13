@@ -90,7 +90,8 @@ mod spawner;
 
 pub use activation::{local, shared};
 pub use activator::{
-    Activator, ActivatorApi, ActivatorRequest, Drain, Evict, Resolve, Retired, Settled, Settlement,
+    Activator, ActivatorApi, ActivatorRequest, Drain, Evict, Fence, Relocated, Resolve, Retired,
+    Settled, Settlement,
 };
 pub use binding::{
     Binding, Capacity, Channels, LocalTask, Route, SendChannels, SendTask, Silo, Spawn, SpawnLocal,

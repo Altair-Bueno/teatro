@@ -27,7 +27,7 @@ macro_rules! flavor {
             use futures_util::future::{Either, select};
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
-            use teatro::runtime::{Access, Encode, $dispatch};
+            use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
             use teatro::system::{ETag, Load, Save, Saved, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
@@ -572,7 +572,7 @@ macro_rules! flavor {
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key>,
+                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
             {
                 let activator =
@@ -587,8 +587,81 @@ macro_rules! flavor {
                 });
                 if mode == Mode::PerKey {
                     boot.on_drain(drain::<I, S>);
+                    boot.on_fence(fence::<I, S>);
                 }
+                boot.on_moved(Fingerprint::interface::<I>(), relocate::<I, S>);
                 Host::activated(mailbox, allows, config.idle(), Deferral::of(config))
+            }
+
+            /// Hand `msg` to the activator of `I` from a task of the silo's
+            /// spawner, without waiting.
+            fn tell_activator<I, S, M>(silo: &'static S, msg: M) -> bool
+            where
+                I: GrainInterface<Key: Hash + Send>,
+                S: Route<I> + Route<SpawnApi<$task>>,
+                M: teatro::Message + Send,
+                crate::ActivatorRequest<I, S>: From<M>,
+                $($interface)*
+            {
+                let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
+                    return false;
+                };
+                let telling: $task = Box::pin(async move {
+                    let until = delivery::until(silo, None);
+                    let _activator_gone = delivery::offer(silo, activator, until, msg, |msg| Envelope {
+                        key: (),
+                        request: msg.into(),
+                        sink: Sink::ignore(),
+                        deadline: None,
+                    })
+                    .await;
+                });
+                Route::<SpawnApi<$task>>::host(silo)
+                    .try_deliver(silo, (), telling, |key, task| Envelope {
+                        key,
+                        request: teatro::system::Spawn(task),
+                        sink: Sink::ignore(),
+                        deadline: None,
+                    })
+                    .is_ok()
+            }
+
+            /// Tell the activator of `I` that the grain with the encoded
+            /// key `key` lives on `peer`.
+            fn relocate<I, S>(silo: &'static S, key: &[u8], peer: crate::PeerOf<S>) -> bool
+            where
+                I: GrainInterface<Key: Hash + Send>,
+                S: Route<I> + Route<SpawnApi<$task>>,
+                CodecOf<S>: Decode<I::Key>,
+                $($interface)*
+            {
+                let Some(key) = silo.network().and_then(|network| network.codec.decode(key).ok())
+                else {
+                    return false;
+                };
+                tell_activator::<I, S, _>(silo, crate::activator::Relocated::<I, S> { key, peer })
+            }
+
+            /// Retire every activation of `I`.
+            fn fence<I, S>(silo: &'static S)
+            where
+                I: GrainInterface<Key: Hash + Send>,
+                S: Route<I> + Route<SpawnApi<$task>>,
+                $($interface)*
+            {
+                let _spawner_full = tell_activator::<I, S, _>(silo, crate::activator::Fence);
+            }
+
+            /// Run `grain` as a pinned grain serving every key, reading
+            /// `inbox`.
+            pub(crate) fn pinned_task<G, S>(silo: &'static S, grain: G, inbox: Inbox<Of<G>, S>) -> $task
+            where
+                G: Pinned + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Silo,
+                Key<G>: Hash,
+                $($extra)*
+            {
+                Box::pin(run_pinned::<G, S>(silo, None, grain, inbox))
             }
 
             /// Start the activator of `G`'s interface once the silo is
@@ -606,7 +679,7 @@ macro_rules! flavor {
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash + Send,
-                CodecOf<S>: Encode<Key<G>>,
+                CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
             {
@@ -637,7 +710,7 @@ macro_rules! flavor {
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key>,
+                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
             {
                 activator_host::<I, S>(boot, never::<I, S>, nowhere::<I, S>, Mode::Remote, &config)
@@ -662,7 +735,7 @@ macro_rules! flavor {
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash + Send,
                 GrainId<Of<G>>: Hash,
-                CodecOf<S>: Encode<Key<G>>,
+                CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
                 $($stored)*
@@ -714,7 +787,7 @@ macro_rules! flavor {
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash + Send,
-                CodecOf<S>: Encode<Key<G>>,
+                CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
             {

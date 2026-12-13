@@ -26,6 +26,9 @@ pub enum Kind {
     /// An item published on a topic, delivered to the subscriber named by
     /// the frame's [`Continuation`].
     Delivery,
+    /// The grain the frame names lives on the silo in [`Frame::peer`]:
+    /// the receiver's view of it was stale.
+    Moved,
 }
 
 /// Routing information of a frame.
@@ -45,6 +48,9 @@ pub struct Header {
     /// Time left before the request expires, from
     /// [`Message::TTL`](teatro_core::Message::TTL); `None` never expires.
     pub ttl: Option<Duration>,
+    /// How many silos forwarded the frame because the grain it names had
+    /// moved on; silos stop forwarding past their own limit.
+    pub hops: u8,
 }
 
 /// Where the outcome of a call goes when nobody awaits it: message `message`
@@ -72,7 +78,8 @@ pub struct Continuation<B> {
 }
 
 /// One message, reply or outcome crossing a link. `B` is the link's owned
-/// byte buffer: a `Vec<u8>`, a fixed-capacity buffer, shared bytes.
+/// byte buffer: a `Vec<u8>`, a fixed-capacity buffer, shared bytes. `P` is
+/// the address of a peer silo.
 ///
 /// With the `serde` feature, a link writes the whole frame with its codec,
 /// so the byte layout is the codec's. Keys and contexts are encoded once by
@@ -81,7 +88,7 @@ pub struct Continuation<B> {
 /// contiguous encoding, so it can be signed later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Frame<B> {
+pub struct Frame<B, P> {
     /// Routing information.
     pub header: Header,
     /// Encoded key of the target grain.
@@ -92,6 +99,10 @@ pub struct Frame<B> {
     /// [`LocalCallInto`](teatro_core::LocalCallInto) and for the outcomes
     /// themselves.
     pub continuation: Option<Continuation<B>>,
+    /// For a request another silo forwarded, the silo that sent it first,
+    /// where its reply goes; for a [`Kind::Moved`] notice, the silo holding
+    /// the grain.
+    pub peer: Option<P>,
 }
 
 /// Links from this silo to peers of address type `P`, moving frames in
@@ -121,13 +132,13 @@ impl<B: 'static, P: Clone + Eq + fmt::Debug + 'static> GrainInterface for LinkAp
     const NAME: &'static str = "teatro.link";
     const VERSION: u16 = 1;
     type Key = P;
-    type Request = Transmit<B>;
+    type Request = Transmit<B, P>;
     type Placement = SiloOnly;
 }
 
 /// Hand a frame to the transport.
 #[derive(Debug)]
-pub struct Transmit<B>(pub Frame<B>);
+pub struct Transmit<B, P>(pub Frame<B, P>);
 
 /// The link could not take the frame: the peer is unreachable or the link
 /// is shutting down. The sender still owns the message and hands it back to
@@ -135,12 +146,12 @@ pub struct Transmit<B>(pub Frame<B>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Refused;
 
-impl<B: 'static> Message for Transmit<B> {
+impl<B: 'static, P: 'static> Message for Transmit<B, P> {
     const NAME: &'static str = "teatro.link.transmit";
     type Reply = Result<(), Refused>;
 }
 
-impl<B: 'static, P: Clone + Eq + fmt::Debug + 'static> Accepts<Transmit<B>> for LinkApi<B, P> {}
+impl<B: 'static, P: Clone + Eq + fmt::Debug + 'static> Accepts<Transmit<B, P>> for LinkApi<B, P> {}
 
 /// Where links deliver the frames they receive from peers of address type
 /// `P`: the silo's router.
@@ -172,7 +183,7 @@ pub struct Receive<B, P> {
     /// The peer the frame came from, where replies go back.
     pub from: P,
     /// The frame.
-    pub frame: Frame<B>,
+    pub frame: Frame<B, P>,
 }
 
 impl<B: 'static, P: 'static> Message for Receive<B, P> {

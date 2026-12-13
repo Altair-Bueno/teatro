@@ -250,6 +250,7 @@ pub struct Network<S: Silo> {
     pub(crate) codec: CodecOf<S>,
     pub(crate) entropy: fn() -> u64,
     pub(crate) frame_limit: usize,
+    pub(crate) max_forwards: u8,
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,

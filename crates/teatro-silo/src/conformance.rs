@@ -1539,25 +1539,69 @@ impl GrainInterface for KitClaimsApi {
     const NAME: &'static str = "kit.claims";
     const VERSION: u16 = 1;
     type Key = KitPeer;
-    type Request = DirectoryRequest<Vec<u8>, KitPeer>;
+    type Request = KitClaimsRequest;
     type Placement = SiloOnly;
 }
 
-impl Accepts<Advertise<Vec<u8>>> for KitClaimsApi {}
-impl Accepts<Claim<Vec<u8>, KitPeer>> for KitClaimsApi {}
-impl Accepts<Release<Vec<u8>>> for KitClaimsApi {}
-impl Accepts<Locate<Vec<u8>, KitPeer>> for KitClaimsApi {}
+/// Take the suite's directory down, or bring it back: while down, every
+/// directory request fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outage(pub bool);
+
+impl Message for Outage {
+    const NAME: &'static str = "kit.claims.outage";
+    type Reply = ();
+}
+
+/// Mailbox of [`KitClaimsApi`].
+#[derive(Debug)]
+pub enum KitClaimsRequest {
+    /// A request of the directory protocol.
+    Directory(DirectoryRequest<Vec<u8>, KitPeer>),
+    /// See [`Outage`].
+    Outage(Outage),
+}
+
+macro_rules! claims_request {
+    ($($message:ty),*) => {
+        $(
+            impl From<$message> for KitClaimsRequest {
+                fn from(msg: $message) -> Self {
+                    Self::Directory(msg.into())
+                }
+            }
+
+            impl Accepts<$message> for KitClaimsApi {}
+        )*
+    };
+}
+
+claims_request!(
+    Advertise<Vec<u8>>,
+    Claim<Vec<u8>, KitPeer>,
+    Release<Vec<u8>>,
+    Locate<Vec<u8>, KitPeer>
+);
+
+impl From<Outage> for KitClaimsRequest {
+    fn from(msg: Outage) -> Self {
+        Self::Outage(msg)
+    }
+}
+
+impl Accepts<Outage> for KitClaimsApi {}
 
 /// The grains each silo advertises and the activations each holds.
 #[derive(Debug, Default)]
 pub struct KitClaims {
     advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
+    down: bool,
 }
 
 impl Grain for KitClaims {
     type Interface = KitClaimsApi;
-    type Error = Infallible;
+    type Error = NoReply;
 }
 
 impl Pinned for KitClaims {}
@@ -1649,29 +1693,39 @@ macro_rules! claims_dispatch {
             R: Respond<Advertise<Vec<u8>>>
                 + Respond<Claim<Vec<u8>, KitPeer>>
                 + Respond<Release<Vec<u8>>>
-                + Respond<Locate<Vec<u8>, KitPeer>>,
+                + Respond<Locate<Vec<u8>, KitPeer>>
+                + Respond<Outage>,
         {
-            fn access(_: &DirectoryRequest<Vec<u8>, KitPeer>) -> Access {
+            fn access(_: &KitClaimsRequest) -> Access {
                 Access::Write
             }
 
             fn dispatch(
                 &mut self,
-                request: DirectoryRequest<Vec<u8>, KitPeer>,
+                request: KitClaimsRequest,
                 cx: &mut C,
                 responder: &mut R,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.handle(*cx.id().key(), request, responder);
-                ready(Ok(()))
+            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
+                ready(match request {
+                    KitClaimsRequest::Outage(Outage(down)) => {
+                        self.down = down;
+                        Respond::<Outage>::respond(responder, ());
+                        Ok(())
+                    }
+                    KitClaimsRequest::Directory(_) if self.down => Err(NoReply),
+                    KitClaimsRequest::Directory(request) => {
+                        self.handle(*cx.id().key(), request, responder);
+                        Ok(())
+                    }
+                })
             }
 
             fn query(
                 &self,
-                request: DirectoryRequest<Vec<u8>, KitPeer>,
+                request: KitClaimsRequest,
                 _: &mut C,
                 _: &mut R,
-            ) -> impl Future<Output = Result<Result<(), Infallible>, DirectoryRequest<Vec<u8>, KitPeer>>>
-                   $($send)* {
+            ) -> impl Future<Output = Result<Result<(), NoReply>, KitClaimsRequest>> $($send)* {
                 ready(Err(request))
             }
         }
@@ -1802,7 +1856,7 @@ impl<B: Binding> KitLink<B> {
         Self { me, peers }
     }
 
-    fn transmit(&self, to: KitPeer, frame: Frame<Vec<u8>>) -> Result<(), Refused> {
+    fn transmit(&self, to: KitPeer, frame: Frame<Vec<u8>, KitPeer>) -> Result<(), Refused> {
         let from = self.me;
         self.peers
             .iter()
@@ -1820,30 +1874,30 @@ macro_rules! link_dispatch {
         where
             B: Binding,
             C: teatro::Activation<Interface = LinkApi<Vec<u8>, KitPeer>>,
-            R: Respond<Transmit<Vec<u8>>>,
+            R: Respond<Transmit<Vec<u8>, KitPeer>>,
             $($bounds)*
         {
-            fn access(_: &Transmit<Vec<u8>>) -> Access {
+            fn access(_: &Transmit<Vec<u8>, KitPeer>) -> Access {
                 Access::Write
             }
 
             fn dispatch(
                 &mut self,
-                Transmit(frame): Transmit<Vec<u8>>,
+                Transmit(frame): Transmit<Vec<u8>, KitPeer>,
                 cx: &mut C,
                 responder: &mut R,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 let sent = self.transmit(*cx.id().key(), frame);
-                Respond::<Transmit<Vec<u8>>>::respond(responder, sent);
+                Respond::<Transmit<Vec<u8>, KitPeer>>::respond(responder, sent);
                 ready(Ok(()))
             }
 
             fn query(
                 &self,
-                request: Transmit<Vec<u8>>,
+                request: Transmit<Vec<u8>, KitPeer>,
                 _: &mut C,
                 _: &mut R,
-            ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Vec<u8>>>> $($send)* {
+            ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Vec<u8>, KitPeer>>> $($send)* {
                 ready(Err(request))
             }
         }
@@ -1869,6 +1923,13 @@ struct Wires<B: Binding> {
     right: KitFrames<B>,
 }
 
+/// How the suite's silos join their cluster.
+struct Joint<'a, B: Binding> {
+    wires: &'a Wires<B>,
+    entropy: fn() -> u64,
+    config: ClusterConfig,
+}
+
 /// A host of `I` reaching the pinned grains `other` holds, or `own` when
 /// there is none to share.
 fn shared_or<I: GrainInterface, B: Binding>(
@@ -1887,9 +1948,13 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         role: Role,
         idle: Option<Duration>,
         shared: Option<&'static Self>,
-        wires: &Wires<B>,
-        entropy: fn() -> u64,
+        joint: &Joint<'_, B>,
     ) -> (&'static Self, Boot<Self>) {
+        let Joint {
+            wires,
+            entropy,
+            config: cluster,
+        } = *joint;
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let counter_store = shared_or(shared.map(|other| &other.counter_store), || {
@@ -1917,7 +1982,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             me,
             codec: KitCodec,
             entropy,
-            config: ClusterConfig::default(),
+            config: cluster,
             links,
             directory,
         };
@@ -1970,7 +2035,8 @@ fn cluster<H: Harness>(
     right: Role,
     idle: Option<Duration>,
 ) -> (&'static Kit<H::Binding>, &'static Kit<H::Binding>) {
-    let (left, right, _) = draining_cluster::<H>(binding, left, right, idle);
+    let (left, right, _) =
+        draining_cluster::<H>(binding, left, right, idle, ClusterConfig::default());
     (left, right)
 }
 
@@ -1983,6 +2049,7 @@ fn draining_cluster<H: Harness>(
     left: Role,
     right: Role,
     idle: Option<Duration>,
+    config: ClusterConfig,
 ) -> Pair<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
@@ -1992,8 +2059,13 @@ fn draining_cluster<H: Harness>(
         left: to_left,
         right: to_right,
     };
-    let (l, left_boot) = Kit::member(binding.clone(), LEFT, left, idle, None, &wires, H::entropy);
-    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &wires, H::entropy);
+    let joint = Joint {
+        wires: &wires,
+        entropy: H::entropy,
+        config,
+    };
+    let (l, left_boot) = Kit::member(binding.clone(), LEFT, left, idle, None, &joint);
+    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint);
     assert!(
         left_boot.start(l).is_ok(),
         "the binding refused a suite grain"
@@ -2112,12 +2184,93 @@ pub async fn retired_grains_move_to_their_next_caller<H: Harness>(binding: H::Bi
 /// A drained silo releases the grains it held, so the next caller claims
 /// them and loads what they saved.
 pub async fn drained_silos_hand_their_grains_over<H: Harness>(binding: H::Binding) {
-    let (left, right, running) = draining_cluster::<H>(binding, Role::Host, Role::Host, None);
+    let (left, right, running) = draining_cluster::<H>(
+        binding,
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
     let (left, right) = (Client::new(left), Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 6, Add(4)).await, Ok(4));
     running.drain().await;
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Add(1)).await, Ok(5));
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Activations).await, Ok(2));
+}
+
+/// Ask the suite's directory, as [`LEFT`], with `msg`.
+async fn directory<B, M>(client: Client<Kit<B>>, msg: M) -> Result<M::Reply, NoReply>
+where
+    B: Binding,
+    M: Message<Reply: Send>,
+    KitClaimsApi: Accepts<M>,
+{
+    match client
+        .request_local(&GrainId::<KitClaimsApi>::new(LEFT), msg)
+        .await
+    {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    }
+}
+
+/// The key of counter `key`, as the directory knows it.
+fn counter_key(key: u32) -> Vec<u8> {
+    key.to_le_bytes().to_vec()
+}
+
+/// A silo that remembers a grain on a silo no longer holding it sends the
+/// request there anyway; that silo forwards it to the holder, which
+/// answers the caller directly.
+pub async fn stale_locations_are_forwarded<H: Harness>(binding: H::Binding) {
+    let idle = Duration::from_millis(20);
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle));
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(right, 11, Add(4)).await, Ok(4));
+    assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(5));
+    binding.sleep(idle * 10).await;
+    let interface = Fingerprint::interface::<CounterApi>();
+    let claimed = directory(left, Claim::new(interface, counter_key(11))).await;
+    assert_eq!(claimed, Ok(Ok(())));
+    assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(6));
+    assert_eq!(count(right, 11).await, Ok(6));
+}
+
+/// A drained silo withdraws its advertisements, so the directory places
+/// no more grains on it.
+pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H::Binding) {
+    let (left, _right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Remote,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let left = Client::new(left);
+    advertised(&binding, left).await;
+    running.drain().await;
+    let interface = Fingerprint::interface::<CounterApi>();
+    let located = directory(left, Locate::new(interface, 1, counter_key(0))).await;
+    assert_eq!(located, Ok(None));
+}
+
+/// A silo that could not renew its lease for a whole lease retires its
+/// activations, and claims their grains again once the directory is back.
+pub async fn silos_that_lose_their_lease_fence_their_grains<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_millis(60))
+        .renew_every(Duration::from_millis(10))
+        .build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    assert_eq!(directory(left, Outage(true)).await, Ok(()));
+    binding.sleep(Duration::from_millis(250)).await;
+    assert_eq!(directory(left, Outage(false)).await, Ok(()));
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Activations).await, Ok(2));
+    assert_eq!(count(right, 12).await, Ok(1));
 }
 
 /// A message to a grain no silo of the cluster hosts is handed back.
@@ -2182,6 +2335,9 @@ macro_rules! conformance_tests {
             grains_have_one_activation_across_silos,
             retired_grains_move_to_their_next_caller,
             drained_silos_hand_their_grains_over,
+            stale_locations_are_forwarded,
+            drained_silos_withdraw_their_advertisements,
+            silos_that_lose_their_lease_fence_their_grains,
             grains_no_silo_hosts_are_undelivered,
         );
     };
