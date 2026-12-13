@@ -174,7 +174,8 @@ fn a_stopped_timer_delivers_no_more() {
     let timer = GrainId::<TimerApi<TickApi>>::new((ticker.clone(), "tick"));
     let ticks = async || {
         client
-            .request(&ticker, Count)
+            .request_local(&ticker, Count)
+            .await
             .unwrap()
             .reply()
             .await
@@ -186,9 +187,25 @@ fn a_stopped_timer_delivers_no_more() {
             period: Some(Duration::from_millis(20)),
             request: TickRequest::Tick(Tick),
         };
-        assert_eq!(client.request(&timer, start).unwrap().reply().await, Ok(()));
+        assert_eq!(
+            client
+                .request_local(&timer, start)
+                .await
+                .unwrap()
+                .reply()
+                .await,
+            Ok(())
+        );
         silo.binding().sleep(Duration::from_millis(120)).await;
-        assert_eq!(client.request(&timer, Stop).unwrap().reply().await, Ok(()));
+        assert_eq!(
+            client
+                .request_local(&timer, Stop)
+                .await
+                .unwrap()
+                .reply()
+                .await,
+            Ok(())
+        );
         silo.binding().sleep(Duration::from_millis(30)).await;
         let stopped_at = ticks().await;
         assert!(stopped_at >= 3, "ticked {stopped_at} times");

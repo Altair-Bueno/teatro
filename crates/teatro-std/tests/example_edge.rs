@@ -13,7 +13,7 @@ use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER, VERIFY_AFTE
 use teatro::system::{Load, SpawnApi, StoreApi, TimerApi};
 use teatro::{GrainId, NoReply, Undelivered};
 use teatro_silo::{Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local};
-use teatro_std::{Local, LocalPool, MemoryStore, Timers};
+use teatro_std::{Local, LocalPool, MemoryStore, Timers, block_on};
 
 /// The HVAC unit behind an I2C bus: a register file owned by the bus grain.
 /// It reports every value written to the power register on `written`, and
@@ -173,14 +173,16 @@ fn edge(pool: &LocalPool, registers: Registers) -> Client<Edge> {
 
 async fn power(client: Client<Edge>, device: DeviceId) -> Result<Option<Power>, NoReply> {
     let awaiting = client
-        .request(&GrainId::<DeviceApi>::new(device), GetPower)
+        .request_local(&GrainId::<DeviceApi>::new(device), GetPower)
+        .await
         .map_err(|_| NoReply)?;
     awaiting.reply().await
 }
 
 async fn switch(client: Client<Edge>, device: DeviceId, to: Power) -> Result<(), NoReply> {
     let awaiting = client
-        .request(&GrainId::<DeviceApi>::new(device), SetPower(to))
+        .request_local(&GrainId::<DeviceApi>::new(device), SetPower(to))
+        .await
         .map_err(|_| NoReply)?;
     awaiting.reply().await
 }
@@ -203,14 +205,19 @@ fn a_device_without_a_bus_on_this_silo_is_never_activated() {
     let mut pool = LocalPool::new();
     let client = edge(&pool, hvac_unit().0);
     let elsewhere = GrainId::<DeviceApi>::new(DeviceId(4));
-    let undelivered = client.post(&elsewhere, SetPower(Power::On));
+    let undelivered = block_on(client.post_local(&elsewhere, SetPower(Power::On)));
     assert_eq!(
         undelivered.map_err(Undelivered::into_message),
         Err(SetPower(Power::On))
     );
     let stored = pool.run_until(async {
         let store = GrainId::<StoreApi<Device>>::new(elsewhere);
-        client.request(&store, Load::new()).unwrap().reply().await
+        client
+            .request_local(&store, Load::new())
+            .await
+            .unwrap()
+            .reply()
+            .await
     });
     assert!(matches!(stored, Ok(None)), "nothing was stored");
 }

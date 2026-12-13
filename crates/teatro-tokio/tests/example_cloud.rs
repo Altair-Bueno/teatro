@@ -232,7 +232,8 @@ where
     M: Message,
 {
     let awaiting = client
-        .request(&GrainId::<I>::new(key), msg)
+        .request_local(&GrainId::<I>::new(key), msg)
+        .await
         .map_err(|_| NoReply)?;
     awaiting.reply().await
 }

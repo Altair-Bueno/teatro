@@ -18,21 +18,18 @@ pub type SiloConfig = SiloConfigWith;
 ///
 /// Every value has a builder default given by a const parameter, so a
 /// deployment can change the defaults at compile time, as in
-/// `SiloConfigWith::<5_000, 1>::builder()`, and any value at run time
+/// `SiloConfigWith::<5_000>::builder()`, and any value at run time
 /// through the builder. [`SiloConfig`] names it with the default defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
-pub struct SiloConfigWith<const RESPONSE_TIMEOUT_MS: u64 = 30_000, const RETRY_MS: u64 = 1> {
+pub struct SiloConfigWith<const RESPONSE_TIMEOUT_MS: u64 = 30_000> {
     /// How long an awaited reply may take before it resolves to
-    /// [`NoReply`](teatro::NoReply).
+    /// [`NoReply`](teatro::NoReply), and how long a sender waits for room
+    /// in a full mailbox before the message is handed back undelivered.
     #[builder(default = Duration::from_millis(RESPONSE_TIMEOUT_MS))]
     response_timeout: Duration,
-    /// How long the engine waits before offering a request again to a
-    /// mailbox that was full, such as a store's or an activator's.
-    #[builder(default = Duration::from_millis(RETRY_MS))]
-    retry: Duration,
 }
 
-impl<const R: u64, const T: u64> Default for SiloConfigWith<R, T> {
+impl<const R: u64> Default for SiloConfigWith<R> {
     fn default() -> Self {
         Self::builder().build()
     }
@@ -41,19 +38,13 @@ impl<const R: u64, const T: u64> Default for SiloConfigWith<R, T> {
 /// The silo settings the engine reads, whatever the compile-time defaults
 /// of the [`SiloConfigWith`] they came from.
 pub trait SiloSettings {
-    /// How long an awaited reply may take.
+    /// How long an awaited reply, or a sender waiting for room, may take.
     fn response_timeout(&self) -> Duration;
-    /// The pause before offering a request again to a full mailbox.
-    fn retry(&self) -> Duration;
 }
 
-impl<const R: u64, const T: u64> SiloSettings for SiloConfigWith<R, T> {
+impl<const R: u64> SiloSettings for SiloConfigWith<R> {
     fn response_timeout(&self) -> Duration {
         self.response_timeout
-    }
-
-    fn retry(&self) -> Duration {
-        self.retry
     }
 }
 

@@ -27,7 +27,6 @@
 
 extern crate alloc;
 
-mod channels;
 mod timers;
 
 use alloc::rc::Rc;
@@ -39,8 +38,8 @@ use tokio::runtime::{Handle, TryCurrentError};
 use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::{Instant, Sleep};
 
-pub use channels::{MAX_BOUNDED, TokioChannels, TokioReceiver, TokioSender};
 pub use teatro_std::MemoryStore;
+pub use teatro_std::StdChannels;
 pub use timers::Timers;
 
 /// The clock of the runtime behind a handle, read in that runtime's context
@@ -115,7 +114,7 @@ impl Tokio {
 }
 
 impl Binding for Tokio {
-    type Channels = TokioChannels;
+    type Channels = StdChannels;
     type Sleep = Sleep;
 
     fn now(&self) -> Duration {
@@ -201,7 +200,7 @@ impl TokioLocal {
 }
 
 impl Binding for TokioLocal {
-    type Channels = TokioChannels;
+    type Channels = StdChannels;
     type Sleep = Sleep;
 
     fn now(&self) -> Duration {

@@ -240,7 +240,7 @@ async fn start<B: Binding, F: Future<Output = ()> + 'static>(
     name: &'static str,
     start: Start<TickApi>,
 ) {
-    let awaiting = client.request(&timer(name), start).unwrap();
+    let awaiting = client.request_local(&timer(name), start).await.unwrap();
     assert_eq!(awaiting.reply().await, Ok(()));
 }
 
@@ -248,7 +248,7 @@ async fn stop<B: Binding, F: Future<Output = ()> + 'static>(
     client: Client<Clocks<B, F>>,
     name: &'static str,
 ) {
-    let awaiting = client.request(&timer(name), Stop).unwrap();
+    let awaiting = client.request_local(&timer(name), Stop).await.unwrap();
     assert_eq!(awaiting.reply().await, Ok(()));
 }
 
@@ -338,8 +338,11 @@ fn local_silos_are_built_and_called_before_the_set_runs() {
         .unwrap();
     let (silo, _seen) = local_clocks(TokioLocal::new(runtime.handle().clone()), false);
     let client = Client::new(silo);
-    let awaiting = client.request(&GrainId::<TickApi>::new(1), Tick).unwrap();
-    let reply = runtime.block_on(silo.binding().run_until(awaiting.reply()));
+    let called = client.request_local(&GrainId::<TickApi>::new(1), Tick);
+    let reply = runtime.block_on(
+        silo.binding()
+            .run_until(async { called.await.unwrap().reply().await }),
+    );
     assert_eq!(reply, Ok(1));
 }
 
@@ -355,8 +358,10 @@ fn clients_outside_the_runtime_await_replies() {
     let replies = std::thread::spawn(move || {
         (0..3)
             .map(|_| {
-                let awaiting = client.request(&GrainId::<TickApi>::new(1), Tick).unwrap();
-                futures_executor::block_on(awaiting.reply())
+                futures_executor::block_on(async {
+                    let awaiting = client.request(&GrainId::<TickApi>::new(1), Tick);
+                    awaiting.await.unwrap().reply().await
+                })
             })
             .collect::<Vec<_>>()
     })

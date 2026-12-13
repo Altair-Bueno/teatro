@@ -27,7 +27,9 @@ type Halt = EmbassyChannels<1>;
 /// previous delivery, so a late delivery delays the next ones rather than
 /// bursting to catch up with a mailbox of bounded capacity. Requests are
 /// cloned for each delivery. A delivery finding the target's mailbox full
-/// is dropped, and so is a timer whose task the spawner grain cannot take.
+/// waits for room, delaying the next ones, and is dropped once the silo's
+/// response timeout passes; a timer whose task the spawner grain cannot
+/// take is dropped.
 /// Restarting a timer replaces it, and stopping it ends its task: each task
 /// listens on a channel whose only sender the grain drops to stop it.
 ///
@@ -71,11 +73,11 @@ async fn fire<S, I>(
 {
     let client = Client::new(silo);
     Timer::at(deadline(Instant::now(), due)).await;
-    let _gone = client.deliver(&target, request.clone());
+    let _gone = client.deliver_local(&target, request.clone()).await;
     if let Some(period) = period {
         loop {
             Timer::at(deadline(Instant::now(), period)).await;
-            let _gone = client.deliver(&target, request.clone());
+            let _gone = client.deliver_local(&target, request.clone()).await;
         }
     }
 }
@@ -102,7 +104,7 @@ where
         cx: &mut Cx<S, TimerApi<I>>,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        match request {
+        let task = match request {
             TimerRequest::Start(start) => {
                 let key = cx.id().key().clone();
                 self.stop(&key);
@@ -114,17 +116,24 @@ where
                     let halted = poll_fn(|cx| Halt::poll_recv(&mut halted, cx));
                     let _stopped = select(pin!(fired), pin!(halted)).await;
                 });
-                let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
-                let _refused = Client::new(silo).deliver(&spawner, Run(task));
                 self.running.insert(key, halt);
                 Respond::<Start<I>>::respond(responder, ());
+                Some(task)
             }
             TimerRequest::Stop(Stop) => {
                 self.stop(cx.id().key());
                 Respond::<Stop>::respond(responder, ());
+                None
             }
+        };
+        let client = Client::new(cx.silo());
+        async move {
+            if let Some(task) = task {
+                let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
+                let _refused = client.deliver_local(&spawner, Run(task)).await;
+            }
+            Ok(())
         }
-        ready(Ok(()))
     }
 
     fn query(

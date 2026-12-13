@@ -177,14 +177,16 @@ fn edge(registers: Registers) -> (&'static Edge, Client<Edge>) {
 
 async fn power(client: Client<Edge>, device: DeviceId) -> Result<Option<Power>, NoReply> {
     let awaiting = client
-        .request(&GrainId::<DeviceApi>::new(device), GetPower)
+        .request_local(&GrainId::<DeviceApi>::new(device), GetPower)
+        .await
         .map_err(|_| NoReply)?;
     awaiting.reply().await
 }
 
 async fn switch(client: Client<Edge>, device: DeviceId, to: Power) -> Result<(), NoReply> {
     let awaiting = client
-        .request(&GrainId::<DeviceApi>::new(device), SetPower(to))
+        .request_local(&GrainId::<DeviceApi>::new(device), SetPower(to))
+        .await
         .map_err(|_| NoReply)?;
     awaiting.reply().await
 }
@@ -207,7 +209,7 @@ async fn a_device_switches_its_unit_and_remembers_the_power() {
 async fn a_device_without_a_bus_on_this_silo_is_never_activated() {
     let (silo, client) = edge(hvac_unit().0);
     let elsewhere = GrainId::<DeviceApi>::new(DeviceId(4));
-    let undelivered = client.post(&elsewhere, SetPower(Power::On));
+    let undelivered = client.post_local(&elsewhere, SetPower(Power::On)).await;
     assert_eq!(
         undelivered.map_err(Undelivered::into_message),
         Err(SetPower(Power::On))
@@ -216,7 +218,12 @@ async fn a_device_without_a_bus_on_this_silo_is_never_activated() {
         .binding()
         .run_until(async {
             let store = GrainId::<StoreApi<Device>>::new(elsewhere);
-            client.request(&store, Load::new()).unwrap().reply().await
+            client
+                .request_local(&store, Load::new())
+                .await
+                .unwrap()
+                .reply()
+                .await
         })
         .await;
     assert!(matches!(stored, Ok(None)), "nothing was stored");

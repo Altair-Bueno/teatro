@@ -9,7 +9,10 @@ use futures_util::future::{AbortHandle, Abortable};
 use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
 use teatro::system::{Spawn as Run, SpawnApi, Start, Stop, TimerApi, TimerRequest};
 use teatro::{Activation as _, Grain, GrainId, GrainInterface, Pinned};
-use teatro_silo::{Binding, Client, Cx, LocalTask, Route, SendTask, Silo};
+use teatro_silo::{
+    ActivatorApi, Binding, Client, Cx, Envelope, LocalTask, Mailbox, Route, SendChannels, SendTask,
+    Silo,
+};
 
 /// Timers delivering requests to grains of interface `I`, running as tasks
 /// started by the silo's spawner grain. Requests are cloned for each
@@ -43,26 +46,44 @@ impl<I: GrainInterface> Grain for Timers<I> {
 
 impl<I: GrainInterface> Pinned for Timers<I> {}
 
-async fn fire<S, I>(
-    silo: &'static S,
-    target: GrainId<I>,
-    due: Duration,
-    period: Option<Duration>,
-    request: I::Request,
-) where
-    S: Route<I>,
-    I: GrainInterface<Key: Hash, Request: Clone>,
-{
-    let client = Client::new(silo);
-    silo.binding().sleep(due).await;
-    let _gone = client.deliver(&target, request.clone());
-    if let Some(period) = period {
-        loop {
-            silo.binding().sleep(period).await;
-            let _gone = client.deliver(&target, request.clone());
+macro_rules! fire {
+    ($name:ident, $deliver:ident, [$($bounds:tt)*]) => {
+        async fn $name<S, I>(
+            silo: &'static S,
+            target: GrainId<I>,
+            due: Duration,
+            period: Option<Duration>,
+            request: I::Request,
+        ) where
+            S: Route<I>,
+            I: GrainInterface<Key: Hash, Request: Clone>,
+            $($bounds)*
+        {
+            let client = Client::new(silo);
+            silo.binding().sleep(due).await;
+            let _gone = client.$deliver(&target, request.clone()).await;
+            if let Some(period) = period {
+                loop {
+                    silo.binding().sleep(period).await;
+                    let _gone = client.$deliver(&target, request.clone()).await;
+                }
+            }
         }
-    }
+    };
 }
+
+fire!(fire_local, deliver_local, []);
+fire!(fire_shared, deliver, [
+    S: Sync,
+    I::Key: Send,
+    I::Request: Send,
+    <S::Binding as Binding>::Channels: SendChannels,
+    <S::Binding as Binding>::Sleep: Send,
+    Envelope<I, S>: Send,
+    Envelope<ActivatorApi<I, S>, S>: Send,
+    Mailbox<I, S>: Send,
+    Mailbox<ActivatorApi<I, S>, S>: Send,
+]);
 
 impl<I: GrainInterface<Key: Hash>> Timers<I> {
     fn stop(&mut self, key: &(GrainId<I>, &'static str)) {
@@ -75,18 +96,23 @@ impl<I: GrainInterface<Key: Hash>> Timers<I> {
         &mut self,
         cx: &Cx<S, TimerApi<I>>,
         start: Start<I>,
-        spawn: impl FnOnce(&'static S, Abortable<T>),
         task: impl FnOnce(&'static S, GrainId<I>, Duration, Option<Duration>, I::Request) -> T,
-    ) where
+    ) -> Abortable<T>
+    where
         S: Silo,
     {
         let key = cx.id().key().clone();
         self.stop(&key);
         let (handle, registration) = AbortHandle::new_pair();
-        let silo = cx.silo();
-        let fired = task(silo, key.0.clone(), start.due, start.period, start.request);
-        spawn(silo, Abortable::new(fired, registration));
+        let fired = task(
+            cx.silo(),
+            key.0.clone(),
+            start.due,
+            start.period,
+            start.request,
+        );
         self.running.insert(key, handle);
+        Abortable::new(fired, registration)
     }
 }
 
@@ -106,28 +132,29 @@ where
         cx: &mut Cx<S, TimerApi<I>>,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        match request {
+        let task = match request {
             TimerRequest::Start(start) => {
-                self.start(
-                    cx,
-                    start,
-                    |silo, task| {
-                        let task: LocalTask = Box::pin(async move {
-                            let _aborted = task.await;
-                        });
-                        let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
-                        let _refused = Client::new(silo).deliver(&spawner, Run(task));
-                    },
-                    fire::<S, I>,
-                );
+                let fired = self.start(cx, start, fire_local::<S, I>);
                 Respond::<Start<I>>::respond(responder, ());
+                let task: LocalTask = Box::pin(async move {
+                    let _aborted = fired.await;
+                });
+                Some(task)
             }
             TimerRequest::Stop(Stop) => {
                 self.stop(cx.id().key());
                 Respond::<Stop>::respond(responder, ());
+                None
             }
+        };
+        let client = Client::new(cx.silo());
+        async move {
+            if let Some(task) = task {
+                let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
+                let _refused = client.deliver_local(&spawner, Run(task)).await;
+            }
+            Ok(())
         }
-        ready(Ok(()))
     }
 
     fn query(
@@ -143,9 +170,18 @@ where
 impl<S, I, R> Dispatch<Cx<S, TimerApi<I>>, R> for Timers<I>
 where
     S: Route<I> + Route<SpawnApi<SendTask>> + Sync,
+    <S::Binding as Binding>::Channels: SendChannels,
     <S::Binding as Binding>::Sleep: Send,
     I: GrainInterface<Key: Hash + Send + Sync, Request: Clone + Send + Sync>,
     R: Respond<Start<I>> + Respond<Stop>,
+    Envelope<I, S>: Send,
+    Envelope<ActivatorApi<I, S>, S>: Send,
+    Mailbox<I, S>: Send,
+    Mailbox<ActivatorApi<I, S>, S>: Send,
+    Envelope<SpawnApi<SendTask>, S>: Send,
+    Envelope<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
+    Mailbox<SpawnApi<SendTask>, S>: Send,
+    Mailbox<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
 {
     fn access(_: &TimerRequest<I>) -> Access {
         Access::Write
@@ -157,28 +193,30 @@ where
         cx: &mut Cx<S, TimerApi<I>>,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        match request {
+        let task = match request {
             TimerRequest::Start(start) => {
-                self.start(
-                    cx,
-                    start,
-                    |silo, task| {
-                        let task: SendTask = Box::pin(async move {
-                            let _aborted = task.await;
-                        });
-                        let spawner = GrainId::<SpawnApi<SendTask>>::new(());
-                        let _refused = Client::new(silo).deliver(&spawner, Run(task));
-                    },
-                    fire::<S, I>,
-                );
+                let fired = self.start(cx, start, fire_shared::<S, I>);
                 Respond::<Start<I>>::respond(responder, ());
+                let task: SendTask = Box::pin(async move {
+                    let _aborted = fired.await;
+                });
+                Some(task)
             }
             TimerRequest::Stop(Stop) => {
                 self.stop(cx.id().key());
                 Respond::<Stop>::respond(responder, ());
+                None
             }
+        };
+        let client = Client::new(cx.silo());
+        let spawner = GrainId::<SpawnApi<SendTask>>::new(());
+        let started = task.map(|task| client.deliver(&spawner, Run(task)));
+        async move {
+            if let Some(started) = started {
+                let _refused = started.await;
+            }
+            Ok(())
         }
-        ready(Ok(()))
     }
 
     fn query(

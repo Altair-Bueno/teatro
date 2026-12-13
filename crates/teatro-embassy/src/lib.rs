@@ -64,10 +64,11 @@
 //! Single-reply channels take `N` slots too, though they hold one value.
 //!
 //! Queues the silo configures as unbounded by default, such as activator
-//! and spawner mailboxes, therefore hand requests back once `N` are
-//! waiting. Choose `N` above the largest burst of requests one interface
-//! receives before the driver runs again: a burst of `N + 1` new
-//! activations finds the activator's mailbox full.
+//! and spawner mailboxes, therefore make senders wait once `N` are queued,
+//! and hand their messages back if no room comes before the response
+//! timeout. Choose `N` above the largest burst of requests one interface
+//! usually receives before the driver runs again, so that senders rarely
+//! wait.
 //!
 //! The [`Driver`]'s task queue has a capacity of its own, `T`, the second
 //! parameter of [`Embassy`]. It must hold every task handed to the binding

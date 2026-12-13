@@ -6,28 +6,31 @@ use core::pin::pin;
 use core::time::Duration;
 
 use futures_executor::block_on;
-use futures_util::future::{Either, select};
+use futures_util::future::{Either, join_all, select};
 use teatro::GrainId;
 use teatro_embassy::{Embassy, drive};
 use teatro_silo::conformance::{Add, CounterApi, Get, Kit};
 use teatro_silo::{Binding as _, Client, Silo as _, SpawnLocal as _};
 
 #[test]
-fn an_unbounded_activator_mailbox_holds_n_requests() {
+fn senders_wait_for_an_unbounded_activator_mailbox_holding_n_requests() {
     let (binding, tasks) = Embassy::<4, 16>::new();
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
     let grain = GrainId::<CounterApi>::new(1);
-    let taken: u32 = (0..10)
-        .map(|_| u32::from(client.post(&grain, Add(1)).is_ok()))
-        .sum();
-    assert_eq!(taken, 4, "the activator takes N requests at a time");
     let total = async {
+        let posts = join_all((0..10).map(|_| client.post_local(&grain, Add(1)))).await;
+        assert!(posts.iter().all(Result::is_ok), "a sender lost its message");
         silo.binding().sleep(Duration::from_millis(50)).await;
-        client.request(&grain, Get).unwrap().reply().await
+        client
+            .request_local(&grain, Get)
+            .await
+            .unwrap()
+            .reply()
+            .await
     };
     match block_on(select(pin!(total), pin!(drive(tasks)))) {
-        Either::Left((total, _)) => assert_eq!(total, Ok(taken)),
+        Either::Left((total, _)) => assert_eq!(total, Ok(10)),
         Either::Right((never, _)) => match never {},
     }
 }

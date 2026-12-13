@@ -185,7 +185,8 @@ where
     DeviceApi: teatro::Accepts<M>,
 {
     let awaiting = client
-        .request(&GrainId::<DeviceApi>::new(DEVICE), msg)
+        .request_local(&GrainId::<DeviceApi>::new(DEVICE), msg)
+        .await
         .map_err(|_| NoReply)?;
     awaiting.reply().await
 }

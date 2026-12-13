@@ -705,7 +705,7 @@ where
     I: Accepts<M> + GrainInterface<Key = u32>,
     M: Message,
 {
-    match client.request(&GrainId::<I>::new(key), msg) {
+    match client.request_local(&GrainId::<I>::new(key), msg).await {
         Ok(awaiting) => awaiting.reply().await,
         Err(_) => Err(NoReply),
     }
@@ -868,10 +868,11 @@ pub async fn colocated_capabilities_share_the_key<B: Binding + SpawnLocal>(bindi
 
 /// A grain placed next to a capability the silo does not pin for its key is
 /// never activated here: its messages are handed back.
-#[expect(clippy::unused_async, reason = "every scenario has the same shape")]
 pub async fn grains_are_only_activated_where_placement_allows<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
-    let undelivered = client.post(&GrainId::<MeterApi>::new(BUS + 1), Measure);
+    let undelivered = client
+        .post_local(&GrainId::<MeterApi>::new(BUS + 1), Measure)
+        .await;
     assert_eq!(
         undelivered.map_err(teatro::Undelivered::into_message),
         Err(Measure)
@@ -879,10 +880,9 @@ pub async fn grains_are_only_activated_where_placement_allows<B: Binding + Spawn
 }
 
 /// A message for an interface nobody hosts is handed back.
-#[expect(clippy::unused_async, reason = "every scenario has the same shape")]
 pub async fn unhosted_interfaces_hand_messages_back<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
-    let undelivered = client.post(&GrainId::<NobodyApi>::new(1), Get);
+    let undelivered = client.post_local(&GrainId::<NobodyApi>::new(1), Get).await;
     assert_eq!(
         undelivered.map_err(teatro::Undelivered::into_message),
         Err(Get)
@@ -933,9 +933,10 @@ pub async fn full_mailboxes_hold_requests_for_their_activation<B: Binding + Spaw
     assert_eq!(count(client, 1).await, Ok(BURST));
 }
 
-/// A sender whose message the full activator cannot take gets it back;
-/// every message the silo took is handled.
-pub async fn full_activators_hand_messages_back<B: Binding + SpawnLocal>(binding: B) {
+/// Senders wait while the activator's mailbox is full instead of losing
+/// their messages, and every message is handled.
+pub async fn full_activators_make_senders_wait<B: Binding + SpawnLocal>(binding: B) {
+    const POSTS: u32 = 20;
     let tight = Tight {
         activator: Capacity::from_const(2),
         ..Tight::LOOSE
@@ -943,12 +944,12 @@ pub async fn full_activators_hand_messages_back<B: Binding + SpawnLocal>(binding
     let silo = Kit::build(binding, None, tight);
     let client = Client::new(silo);
     let counter = GrainId::<CounterApi>::new(1);
-    let taken: u32 = (0..20)
-        .map(|_| u32::from(client.post(&counter, Add(1)).is_ok()))
-        .sum();
-    assert!((1..20).contains(&taken), "taken {taken}");
+    let posts = join_all((0..POSTS).map(|_| client.post_local(&counter, Add(1))));
+    for posted in posts.await {
+        assert!(posted.is_ok(), "a sender lost its message");
+    }
     silo.binding().sleep(Duration::from_millis(50)).await;
-    assert_eq!(count(client, 1).await, Ok(taken));
+    assert_eq!(count(client, 1).await, Ok(POSTS));
 }
 
 /// Many activations starting at once wait for a store whose mailbox is
@@ -1001,7 +1002,7 @@ macro_rules! conformance_tests {
             unhosted_interfaces_hand_messages_back,
             retiring_activations_lose_no_requests,
             full_mailboxes_hold_requests_for_their_activation,
-            full_activators_hand_messages_back,
+            full_activators_make_senders_wait,
             many_activations_start_at_once,
             abandoned_activations_end_under_load,
         );

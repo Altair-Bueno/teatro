@@ -64,41 +64,52 @@ struct Ticking<S: 'static, I: GrainInterface> {
     stopped: oneshot::Receiver<Infallible>,
 }
 
-impl<S, I> Ticking<S, I>
-where
-    S: Route<I>,
-    I: GrainInterface<Key: Hash, Request: Clone>,
-{
-    async fn run(self) {
-        let Self {
-            silo,
-            target,
-            first,
-            period,
-            request,
-            stopped,
-        } = self;
-        let fire = async {
-            let client = Client::new(silo);
-            let mut next = first;
-            while let Some(due) = next {
-                sleep_until(due).await;
-                let _gone = client.deliver(&target, request.clone());
-                next = period.and_then(|period| {
-                    let now = Instant::now();
-                    due.checked_add(period)
-                        .filter(|at| *at > now)
-                        .or_else(|| now.checked_add(period))
-                });
+macro_rules! run {
+    ($name:ident, $deliver:ident, [$($bounds:tt)*]) => {
+        impl<S, I> Ticking<S, I>
+        where
+            S: Route<I>,
+            I: GrainInterface<Key: Hash, Request: Clone>,
+            $($bounds)*
+        {
+            async fn $name(self) {
+                let Self {
+                    silo,
+                    target,
+                    first,
+                    period,
+                    request,
+                    stopped,
+                } = self;
+                let fire = async {
+                    let client = Client::new(silo);
+                    let mut next = first;
+                    while let Some(due) = next {
+                        sleep_until(due).await;
+                        let _gone = client.$deliver(&target, request.clone()).await;
+                        next = period.and_then(|period| {
+                            let now = Instant::now();
+                            due.checked_add(period)
+                                .filter(|at| *at > now)
+                                .or_else(|| now.checked_add(period))
+                        });
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = stopped => {}
+                    () = fire => {}
+                }
             }
-        };
-        tokio::select! {
-            biased;
-            _ = stopped => {}
-            () = fire => {}
         }
-    }
+    };
 }
+
+run!(run_local, deliver_local, []);
+run!(run_shared, deliver, [
+    S: Silo<Binding = Tokio> + Sync,
+    I: GrainInterface<Key: Send + Sync, Request: Send + Sync>,
+]);
 
 impl<I: GrainInterface<Key: Hash>> Timers<I> {
     fn stop(&mut self, key: &TimerKey<I>) {
@@ -110,10 +121,10 @@ impl<I: GrainInterface<Key: Hash>> Timers<I> {
         cx: &Cx<S, TimerApi<I>>,
         start: Start<I>,
         task: impl FnOnce(Ticking<S, I>) -> F,
-    ) where
-        S: Route<I> + Route<SpawnApi<F>>,
+    ) -> F
+    where
+        S: Route<I>,
         I: GrainInterface<Request: Clone>,
-        F: Future<Output = ()> + 'static,
     {
         let key = cx.id().key().clone();
         self.stop(&key);
@@ -127,13 +138,8 @@ impl<I: GrainInterface<Key: Hash>> Timers<I> {
             request: start.request,
             stopped,
         };
-        let spawner = GrainId::<SpawnApi<F>>::new(());
-        if Client::new(silo)
-            .deliver(&spawner, Run(task(ticking)))
-            .is_ok()
-        {
-            self.running.insert(key, stop);
-        }
+        self.running.insert(key, stop);
+        task(ticking)
     }
 }
 
@@ -153,19 +159,28 @@ where
         cx: &mut Cx<S, TimerApi<I>>,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        match request {
+        let task = match request {
             TimerRequest::Start(start) => {
-                self.start(cx, start, |ticking| -> LocalTask {
-                    Box::pin(ticking.run())
+                let task = self.start(cx, start, |ticking| -> LocalTask {
+                    Box::pin(ticking.run_local())
                 });
                 Respond::<Start<I>>::respond(responder, ());
+                Some(task)
             }
             TimerRequest::Stop(Stop) => {
                 self.stop(cx.id().key());
                 Respond::<Stop>::respond(responder, ());
+                None
             }
+        };
+        let client = Client::new(cx.silo());
+        async move {
+            if let Some(task) = task {
+                let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
+                let _refused = client.deliver_local(&spawner, Run(task)).await;
+            }
+            Ok(())
         }
-        ready(Ok(()))
     }
 
     fn query(
@@ -194,17 +209,29 @@ where
         cx: &mut Cx<S, TimerApi<I>>,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        match request {
+        let task = match request {
             TimerRequest::Start(start) => {
-                self.start(cx, start, |ticking| -> SendTask { Box::pin(ticking.run()) });
+                let task = self.start(cx, start, |ticking| -> SendTask {
+                    Box::pin(ticking.run_shared())
+                });
                 Respond::<Start<I>>::respond(responder, ());
+                Some(task)
             }
             TimerRequest::Stop(Stop) => {
                 self.stop(cx.id().key());
                 Respond::<Stop>::respond(responder, ());
+                None
             }
+        };
+        let client = Client::new(cx.silo());
+        let spawner = GrainId::<SpawnApi<SendTask>>::new(());
+        let started = task.map(|task| client.deliver(&spawner, Run(task)));
+        async move {
+            if let Some(started) = started {
+                let _refused = started.await;
+            }
+            Ok(())
         }
-        ready(Ok(()))
     }
 
     fn query(

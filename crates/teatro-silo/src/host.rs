@@ -23,8 +23,11 @@ impl fmt::Debug for Reply {
 }
 
 pub(crate) type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
-pub(crate) type ReplySender<S> = <ChannelsOf<S> as Channels>::Sender<Result<Reply, NoReply>>;
-pub(crate) type ReplyReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Result<Reply, NoReply>>;
+/// Sending end of the channel carrying a reply back to its caller.
+pub type ReplySender<S> = <ChannelsOf<S> as Channels>::Sender<Result<Reply, NoReply>>;
+
+/// Receiving end of the channel carrying a reply back to its caller.
+pub type ReplyReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Result<Reply, NoReply>>;
 
 /// Sending end of a grain's mailbox.
 pub type Mailbox<I, S> = <ChannelsOf<S> as Channels>::Sender<Envelope<I, S>>;
@@ -329,33 +332,49 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
         }
     }
 
-    /// Queue `value`, wrapped into an envelope, for the grain `key`. Hands
-    /// `value` back when the silo cannot take it: no grain serves the key,
-    /// its placement forbids it here, or the mailbox is full or closed.
-    pub(crate) fn deliver<T>(
+    /// Where a request for the grain `key` goes, as decided without
+    /// waiting.
+    pub(crate) fn target(&self, silo: &'static S, key: &I::Key) -> Target<'_, I, S> {
+        match &self.hosting {
+            Hosting::Nothing => Target::Refused,
+            Hosting::Pinned { keys, any } => keys
+                .get(key)
+                .or(any.as_ref())
+                .map_or(Target::Refused, Target::Grain),
+            Hosting::Activated {
+                activator, allows, ..
+            } => {
+                if allows(silo, key) {
+                    Target::Activator(activator)
+                } else {
+                    Target::Refused
+                }
+            }
+        }
+    }
+
+    /// Queue `value`, wrapped into an envelope, for the grain `key` without
+    /// waiting. Hands `value` back when the silo cannot take it now: no
+    /// grain serves the key, its placement forbids it here, or the mailbox
+    /// is full or closed.
+    pub(crate) fn try_deliver<T>(
         &self,
         silo: &'static S,
         key: I::Key,
         value: T,
         wrap: impl FnOnce(I::Key, T) -> Envelope<I, S>,
     ) -> Result<(), T> {
-        match &self.hosting {
-            Hosting::Nothing => Err(value),
-            Hosting::Pinned { keys, any } => {
-                let Some(mailbox) = keys.get(&key).or(any.as_ref()) else {
-                    return Err(value);
-                };
+        match self.target(silo, &key) {
+            Target::Refused => Err(value),
+            Target::Grain(mailbox) => {
                 if matches!(ChannelsOf::<S>::room(mailbox), None | Some(0)) {
                     return Err(value);
                 }
                 let _answered_on_drop = ChannelsOf::<S>::try_send(mailbox, wrap(key, value));
                 Ok(())
             }
-            Hosting::Activated {
-                activator, allows, ..
-            } => {
-                if !allows(silo, &key) || matches!(ChannelsOf::<S>::room(activator), None | Some(0))
-                {
+            Target::Activator(activator) => {
+                if matches!(ChannelsOf::<S>::room(activator), None | Some(0)) {
                     return Err(value);
                 }
                 let envelope = Envelope {
@@ -369,4 +388,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
             }
         }
     }
+}
+
+/// Where a request goes: nowhere, straight into a grain's mailbox, or
+/// through the activator of its interface.
+pub(crate) enum Target<'a, I: GrainInterface, S: Silo> {
+    Refused,
+    Grain(&'a Mailbox<I, S>),
+    Activator(&'a Mailbox<ActivatorApi<I, S>, S>),
 }

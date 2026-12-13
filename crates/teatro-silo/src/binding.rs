@@ -85,12 +85,18 @@ impl Capacity {
     }
 }
 
-/// Multi-producer, single-consumer channels with a non-blocking send.
+/// Multi-producer, single-consumer channels whose senders can wait for
+/// room.
 pub trait Channels: 'static {
     /// Sending half; cloning it adds a producer.
     type Sender<T: 'static>: Clone;
     /// Receiving half.
     type Receiver<T: 'static>;
+    /// Room for one value, reserved in a channel by
+    /// [`reserve`](Self::reserve).
+    type Permit<'a, T: 'static>
+    where
+        Self: 'a;
 
     /// A new channel queueing up to `capacity` values.
     fn channel<T: 'static>(capacity: Capacity) -> (Self::Sender<T>, Self::Receiver<T>);
@@ -101,6 +107,19 @@ pub trait Channels: 'static {
     ///
     /// Hands `value` back when the channel is full or its receiver is gone.
     fn try_send<T: 'static>(sender: &Self::Sender<T>, value: T) -> Result<(), T>;
+
+    /// Wait until the channel has room, and reserve it: `None` once the
+    /// receiver is gone or closed. Dropping the future or the permit gives
+    /// the room back.
+    fn reserve<T: 'static>(
+        sender: &Self::Sender<T>,
+    ) -> impl Future<Output = Option<Self::Permit<'_, T>>>;
+
+    /// Queue `value` in the room `permit` reserved.
+    fn send<T: 'static>(permit: Self::Permit<'_, T>, value: T);
+
+    /// Refuse further values while still handing out those already queued.
+    fn close<T: 'static>(receiver: &mut Self::Receiver<T>);
 
     /// How many more values `sender` can queue right now: `None` once the
     /// receiver is gone, `Some(0)` when the channel is full.
@@ -114,6 +133,16 @@ pub trait Channels: 'static {
         receiver: &mut Self::Receiver<T>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<T>>;
+}
+
+/// [`Channels`] whose ends move between threads, for silos hosting grains
+/// that implement [`Dispatch`](teatro::runtime::Dispatch).
+pub trait SendChannels: Channels {
+    /// [`reserve`](Channels::reserve), as a future that moves between
+    /// threads.
+    fn reserve_send<T: Send + 'static>(
+        sender: &Self::Sender<T>,
+    ) -> impl Future<Output = Option<Self::Permit<'_, T>>> + Send;
 }
 
 /// A deployment: the grains and capabilities one silo hosts, declared as a

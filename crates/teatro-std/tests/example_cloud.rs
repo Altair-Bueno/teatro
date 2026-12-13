@@ -231,10 +231,13 @@ where
     I: Accepts<M> + GrainInterface<Key: core::hash::Hash>,
     M: Message,
 {
-    let awaiting = client
-        .request(&GrainId::<I>::new(key), msg)
-        .map_err(|_| NoReply)?;
-    block_on(awaiting.reply())
+    block_on(async {
+        let awaiting = client
+            .request_local(&GrainId::<I>::new(key), msg)
+            .await
+            .map_err(|_| NoReply)?;
+        awaiting.reply().await
+    })
 }
 
 #[test]

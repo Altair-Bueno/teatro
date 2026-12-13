@@ -48,6 +48,7 @@ mod config;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 mod context;
+mod delivery;
 mod driver;
 mod host;
 mod placement;
@@ -56,14 +57,14 @@ mod spawner;
 pub use activation::{local, shared};
 pub use activator::{Activator, ActivatorApi, ActivatorRequest, Deliver, Drained, Retire};
 pub use binding::{
-    Binding, Capacity, Channels, LocalTask, Route, SendTask, Silo, Spawn, SpawnLocal,
+    Binding, Capacity, Channels, LocalTask, Route, SendChannels, SendTask, Silo, Spawn, SpawnLocal,
 };
 pub use config::{
     HostConfig, HostConfigWith, HostSettings, SiloConfig, SiloConfigWith, SiloSettings,
 };
 pub use context::{Awaiting, Client, Cx, LocalPending, Responder, SendPending};
 pub use driver::{LocalDriver, LocalTasks};
-pub use host::{Boot, Envelope, Host, Inbox, Mailbox, Reply};
+pub use host::{Boot, Envelope, Host, Inbox, Mailbox, Reply, ReplyReceiver, ReplySender};
 pub use placement::Placed;
 pub use spawner::{Refused, Spawner};
 pub use teatro::runtime::activated;

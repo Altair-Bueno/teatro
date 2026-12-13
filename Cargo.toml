@@ -24,7 +24,6 @@ hashbrown = { version = "0.17.2", default-features = false, features = ["default
 futures-util = { version = "0.3.34", default-features = false }
 futures-executor = { version = "0.3.34", default-features = false }
 futures-timer = { version = "3.0.4", default-features = false }
-async-channel = { version = "2.5.0", default-features = false }
 turso = { version = "0.8.4", default-features = false }
 pollster = { version = "1.0.3", default-features = false }
 teatro-std = { path = "crates/teatro-std" }
