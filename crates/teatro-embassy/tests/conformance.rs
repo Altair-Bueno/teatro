@@ -14,7 +14,7 @@ use futures_util::future::{Either, select};
 use teatro_embassy::{Embassy, drive};
 
 /// Channel and task queue capacity above the suite's largest burst.
-const SUITE_CAPACITY: usize = 32;
+const SUITE_CAPACITY: usize = 48;
 
 struct Harness;
 

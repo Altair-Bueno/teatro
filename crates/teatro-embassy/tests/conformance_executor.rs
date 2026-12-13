@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Sender};
 use embassy_executor::{Executor, Spawner};
 use teatro_embassy::{Embassy, Tasks, drive};
 
-const SUITE_CAPACITY: usize = 32;
+const SUITE_CAPACITY: usize = 48;
 
 #[embassy_executor::task(pool_size = 64)]
 async fn silo(tasks: Tasks<SUITE_CAPACITY>) -> ! {

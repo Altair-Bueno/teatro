@@ -33,9 +33,10 @@ use teatro::runtime::{
     LocalDispatch, Respond,
 };
 use teatro::system::{
-    Advertise, Claim, Claimed, Clear, Conflict, DirectoryApi, DirectoryRequest, ETag, Eligible,
-    Frame, Lapsed, LinkApi, Load, Locate, Receive, Refused, Release, Save, Saved, SpawnApi,
-    StoreApi, StoreRequest, Transmit,
+    Advertise, Claim, Claimed, Clear, Conflict, Continuation, Delivery, DirectoryApi,
+    DirectoryRequest, ETag, Eligible, Frame, Lapsed, LinkApi, Load, LocalSubscriptions, Locate,
+    Publish, Receive, Refused, Release, Save, Saved, SpawnApi, StoreApi, StoreRequest, Subscribe,
+    SubscriptionApi, Topic, TopicApi, Transmit, Unsubscribe,
 };
 use teatro::{
     Accepts, Activated, Activation as _, Anywhere, Grain, GrainId, GrainInterface, LocalCallInto,
@@ -46,7 +47,8 @@ use teatro::{
 use crate::{
     Awaits, Binding, Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host,
     HostConfig, HostSettings, Joining, LocalTask, Loss, Network, Responder, Route, Running, Sends,
-    Silo, SiloConfig, SpawnLocal, Undeliverable, local,
+    LocalStreamApi, Locals, Publisher, Silo, SiloConfig, SpawnLocal, Stream, StreamApi, Subscriber,
+    Undeliverable, local,
 };
 
 /// Runs the suite on a binding.
@@ -155,6 +157,39 @@ impl From<(u32, Result<u32, NoReply>)> for Reported {
     }
 }
 
+message!(Listen(u32), "kit.counter.listen", bool);
+message!(Unlisten(u32), "kit.counter.unlisten", bool);
+
+/// Numbers ticked on streams keyed by number.
+#[derive(Debug)]
+pub enum Ticks {}
+
+impl Topic for Ticks {
+    const NAMESPACE: &'static str = "kit.ticks";
+    type Key = u32;
+    type Item = u32;
+}
+
+/// An item of [`Ticks`] a counter listens to, added to its count; the
+/// context is the counter's own key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heard(pub u32, pub u32);
+
+impl Message for Heard {
+    const NAME: &'static str = "kit.counter.heard";
+    type Reply = ();
+}
+
+impl Delivery<Ticks> for Heard {
+    type Context = u32;
+}
+
+impl From<(u32, u32)> for Heard {
+    fn from((context, item): (u32, u32)) -> Self {
+        Self(context, item)
+    }
+}
+
 /// A virtual counter.
 #[derive(Debug)]
 pub enum CounterApi {}
@@ -183,6 +218,9 @@ mailbox!(
         Survey,
         Reported,
         LastReport,
+        Listen,
+        Unlisten,
+        Heard,
         Activated,
     }
 );
@@ -220,6 +258,9 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Ki
             | CounterRequest::Poke(_)
             | CounterRequest::Survey(_)
             | CounterRequest::Reported(_)
+            | CounterRequest::Listen(_)
+            | CounterRequest::Unlisten(_)
+            | CounterRequest::Heard(_)
             | CounterRequest::Activated(_) => Access::Write,
         }
     }
@@ -282,6 +323,27 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Ki
                 self.report = Some(count);
                 Respond::<Reported>::respond(responder, ());
             }
+            CounterRequest::Listen(Listen(stream)) => {
+                let me = cx.id().clone();
+                let key = *me.key();
+                let subscribed =
+                    LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(cx, &stream, &me, key)
+                        .await;
+                cx.persist(Persistence::Skip);
+                Respond::<Listen>::respond(responder, subscribed.is_ok());
+            }
+            CounterRequest::Unlisten(Unlisten(stream)) => {
+                let me = cx.id().clone();
+                let unsubscribed =
+                    LocalSubscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &stream, &me)
+                        .await;
+                cx.persist(Persistence::Skip);
+                Respond::<Unlisten>::respond(responder, unsubscribed.is_ok());
+            }
+            CounterRequest::Heard(Heard(_, item)) => {
+                self.count += item;
+                Respond::<Heard>::respond(responder, ());
+            }
             CounterRequest::Activated(_) => {
                 self.activations += 1;
                 Respond::<Activated>::respond(responder, ());
@@ -325,6 +387,9 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Ki
             | CounterRequest::Poke(_)
             | CounterRequest::Survey(_)
             | CounterRequest::Reported(_)
+            | CounterRequest::Listen(_)
+            | CounterRequest::Unlisten(_)
+            | CounterRequest::Heard(_)
             | CounterRequest::Activated(_)) => return Err(write),
         }
         Ok(Ok(()))
@@ -644,7 +709,32 @@ pub struct Kit<B: Binding> {
     meter_store: Host<StoreApi<Meter>, Self>,
     nobody: Host<NobodyApi, Self>,
     claims: Host<KitClaimsApi, Self>,
+    ticks: Host<TopicApi<Ticks>, Self>,
+    tick_subscriptions: Host<SubscriptionApi<Ticks, Vec<u8>>, Self>,
+    tick_streams: Host<StreamApi<Ticks, Vec<u8>>, Self>,
+    tick_store: Host<StoreApi<Stream<Ticks, Self>>, Self>,
+    tick_locals: Host<LocalStreamApi<Ticks, Self>, Self>,
     network: Option<Network<Self>>,
+}
+
+/// The hosts of the suite's topic grains.
+struct TickHosts<B: Binding> {
+    ticks: Host<TopicApi<Ticks>, Kit<B>>,
+    tick_subscriptions: Host<SubscriptionApi<Ticks, Vec<u8>>, Kit<B>>,
+    tick_streams: Host<StreamApi<Ticks, Vec<u8>>, Kit<B>>,
+    tick_locals: Host<LocalStreamApi<Ticks, Kit<B>>, Kit<B>>,
+}
+
+impl<B: Binding + SpawnLocal> TickHosts<B> {
+    fn new(boot: &mut Boot<Kit<B>>) -> Self {
+        let config = HostConfig::default;
+        Self {
+            ticks: local::pin_all(boot, config(), Publisher::<Ticks, Kit<B>>::default()),
+            tick_subscriptions: local::pin_all(boot, config(), Subscriber::<Ticks, Kit<B>>::default()),
+            tick_streams: local::host_virtual::<Stream<Ticks, Kit<B>>, _>(boot, config()),
+            tick_locals: local::pin_all(boot, config(), Locals::<Ticks, Kit<B>>::default()),
+        }
+    }
 }
 
 impl<B: Binding> fmt::Debug for Kit<B> {
@@ -693,6 +783,11 @@ routes! {
     StoreApi<Meter> => meter_store,
     NobodyApi => nobody,
     KitClaimsApi => claims,
+    TopicApi<Ticks> => ticks,
+    SubscriptionApi<Ticks, Vec<u8>> => tick_subscriptions,
+    StreamApi<Ticks, Vec<u8>> => tick_streams,
+    StoreApi<Stream<Ticks, Kit<B>>> => tick_store,
+    LocalStreamApi<Ticks, Kit<B>> => tick_locals,
 }
 
 /// Capacities of the suite silo, to run scenarios against small mailboxes.
@@ -751,6 +846,12 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         counter_store: impl HostSettings,
     ) -> (&'static Self, Running<Self>) {
         let mut boot = Boot::new();
+        let tick_hosts = TickHosts::new(&mut boot);
+        let tick_store = local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            KitStore::<Stream<Ticks, Self>>::default(),
+        );
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config: SiloConfig::builder()
@@ -769,6 +870,11 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             ),
             nobody: Host::nothing(),
             claims: Host::nothing(),
+            ticks: tick_hosts.ticks,
+            tick_subscriptions: tick_hosts.tick_subscriptions,
+            tick_streams: tick_hosts.tick_streams,
+            tick_store,
+            tick_locals: tick_hosts.tick_locals,
             network: None,
         }));
         let started = boot.start(silo);
@@ -962,6 +1068,57 @@ pub async fn outcomes_arrive_as_messages<B: Binding + SpawnLocal>(binding: B) {
         ask::<B, CounterApi, _>(client, 1, LastReport).await,
         Ok(Some(Err(NoReply)))
     );
+}
+
+/// Publish `item` on stream `stream` of [`Ticks`] through `client`.
+async fn tick<B: Binding>(client: Client<Kit<B>>, stream: u32, item: u32) {
+    let published = match client
+        .request_local(&GrainId::<TopicApi<Ticks>>::new(stream), Publish(item))
+        .await
+    {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    };
+    assert_eq!(published, Ok(()), "the item was refused");
+}
+
+/// Grains subscribed to a stream on a silo without a network hear every
+/// item published on it, typed, and nothing once they unsubscribe.
+pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, None);
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 41, Listen(7)).await, Ok(true));
+    assert_eq!(ask::<B, CounterApi, _>(client, 42, Listen(7)).await, Ok(true));
+    assert_eq!(ask::<B, CounterApi, _>(client, 43, Listen(8)).await, Ok(true));
+    tick(client, 7, 5).await;
+    assert!(
+        eventually(silo.binding(), || async {
+            count(client, 41).await == Ok(5) && count(client, 42).await == Ok(5)
+        })
+        .await,
+        "{:?} {:?}",
+        count(client, 41).await,
+        count(client, 42).await
+    );
+    assert_eq!(ask::<B, CounterApi, _>(client, 42, Unlisten(7)).await, Ok(true));
+    tick(client, 7, 2).await;
+    assert!(eventually(silo.binding(), || async { count(client, 41).await == Ok(7) }).await);
+    silo.binding().sleep(Duration::from_millis(20)).await;
+    assert_eq!(count(client, 42).await, Ok(5));
+    assert_eq!(count(client, 43).await, Ok(0));
+}
+
+/// Subscribing again replaces the subscription instead of adding one.
+pub async fn subscribing_twice_delivers_once<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, None);
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 44, Listen(9)).await, Ok(true));
+    assert_eq!(ask::<B, CounterApi, _>(client, 44, Listen(9)).await, Ok(true));
+    assert_eq!(ask::<B, CounterApi, _>(client, 45, Listen(9)).await, Ok(true));
+    tick(client, 9, 3).await;
+    assert!(eventually(silo.binding(), || async { count(client, 45).await == Ok(3) }).await);
+    silo.binding().sleep(Duration::from_millis(20)).await;
+    assert_eq!(count(client, 44).await, Ok(3));
 }
 
 /// A stateless worker answers reads, awaiting other grains, and refuses
@@ -1412,6 +1569,21 @@ impl KitWire for u32 {
     }
 }
 
+impl KitWire for bool {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        *out.first_mut()? = u8::from(*self);
+        Some(1)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+}
+
 impl KitWire for () {
     fn write(&self, _: &mut [u8]) -> Option<usize> {
         Some(0)
@@ -1462,9 +1634,95 @@ macro_rules! kit_wire {
 
 kit_wire!(
     units: Get, Fail, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek;
-    numbers: Add, Stash, Note, Poke, Survey;
+    numbers: Add, Stash, Note, Poke, Survey, Listen, Unlisten;
     durations: Slow, Busy,
 );
+
+/// Write `bytes` after their length, as a little-endian `u16`.
+fn write_bytes(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+    let len = u16::try_from(bytes.len()).ok()?;
+    out.get_mut(..2)?.copy_from_slice(&len.to_le_bytes());
+    out.get_mut(2..2 + bytes.len())?.copy_from_slice(bytes);
+    Some(2 + bytes.len())
+}
+
+/// Read bytes written by [`write_bytes`], and what follows them.
+fn read_bytes(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = bytes.split_at_checked(2)?;
+    let len = usize::from(u16::from_le_bytes(len.try_into().ok()?));
+    rest.split_at_checked(len)
+}
+
+/// Read a fingerprint and what follows it.
+fn read_fingerprint(bytes: &[u8]) -> Option<(Fingerprint, &[u8])> {
+    let (hash, rest) = bytes.split_at_checked(8)?;
+    Some((u64::from_le_bytes(hash.try_into().ok()?).into(), rest))
+}
+
+/// Write `fingerprint` as its little-endian hash.
+fn write_fingerprint(fingerprint: Fingerprint, out: &mut [u8]) -> Option<usize> {
+    out.get_mut(..8)?
+        .copy_from_slice(&fingerprint.get().to_le_bytes());
+    Some(8)
+}
+
+impl KitWire for Subscribe<Vec<u8>> {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let subscriber = &self.subscriber;
+        let mut at = write_fingerprint(subscriber.interface, out)?;
+        out.get_mut(at..at + 2)?
+            .copy_from_slice(&subscriber.version.to_le_bytes());
+        at += 2;
+        at += write_bytes(&subscriber.key, out.get_mut(at..)?)?;
+        at += write_fingerprint(subscriber.message, out.get_mut(at..)?)?;
+        at += write_bytes(&subscriber.context, out.get_mut(at..)?)?;
+        Some(at)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let (interface, rest) = read_fingerprint(bytes)?;
+        let (version, rest) = rest.split_at_checked(2)?;
+        let version = u16::from_le_bytes(version.try_into().ok()?);
+        let (key, rest) = read_bytes(rest)?;
+        let (message, rest) = read_fingerprint(rest)?;
+        let (context, rest) = read_bytes(rest)?;
+        rest.is_empty().then(|| Self {
+            subscriber: Continuation {
+                interface,
+                version,
+                key: key.to_vec(),
+                message,
+                context: context.to_vec(),
+            },
+        })
+    }
+}
+
+impl KitWire for Unsubscribe<Vec<u8>> {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let at = write_fingerprint(self.interface, out)?;
+        Some(at + write_bytes(&self.key, out.get_mut(at..)?)?)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let (interface, rest) = read_fingerprint(bytes)?;
+        let (key, rest) = read_bytes(rest)?;
+        rest.is_empty().then(|| Self {
+            interface,
+            key: key.to_vec(),
+        })
+    }
+}
+
+impl KitWire for Publish<Ticks> {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.0.write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        u32::read(bytes).map(Publish)
+    }
+}
 
 impl<T: KitWire> Encode<T> for KitCodec {
     fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, Unreadable> {
@@ -1508,7 +1766,24 @@ impl DecodeRequest<KitCodec> for CounterApi {
             .or_else(|| decode_as::<Poke, _>(message, payload))
             .or_else(|| decode_as::<Survey, _>(message, payload))
             .or_else(|| decode_as::<LastReport, _>(message, payload))
+            .or_else(|| decode_as::<Listen, _>(message, payload))
+            .or_else(|| decode_as::<Unlisten, _>(message, payload))
             .unwrap_or(Err(DecodeError::UnknownMessage))
+    }
+
+    fn decode_delivery(
+        _: &KitCodec,
+        message: Fingerprint,
+        context: &[u8],
+        item: &[u8],
+    ) -> Result<CounterRequest, DecodeError<Unreadable>> {
+        if message != Fingerprint::message::<Heard>() {
+            return Err(DecodeError::UnknownMessage);
+        }
+        let unreadable = DecodeError::Codec(Unreadable);
+        let context = u32::read(context).ok_or(unreadable)?;
+        let item = u32::read(item).ok_or(unreadable)?;
+        Ok(Heard(context, item).into())
     }
 
     fn decode_outcome(
@@ -2022,6 +2297,10 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let claims = shared_or(shared.map(|other| &other.claims), || {
             local::pin_all(&mut boot, config(), KitClaims::default())
         });
+        let tick_store = shared_or(shared.map(|other| &other.tick_store), || {
+            local::pin_all(&mut boot, config(), KitStore::<Stream<Ticks, Self>>::default())
+        });
+        let tick_hosts = TickHosts::new(&mut boot);
         let peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
         let links = local::pin_all(&mut boot, config(), KitLink::<B>::new(me, peers));
         let directory = local::pin_all(&mut boot, config(), KitDirectory::new(me));
@@ -2034,6 +2313,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         if role == Role::Host {
             local::expose::<CounterApi, Self>(&mut exposed);
         }
+        local::expose::<StreamApi<Ticks, Vec<u8>>, Self>(&mut exposed);
         let joining = Joining {
             me,
             codec: KitCodec,
@@ -2058,6 +2338,11 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             meter_store,
             nobody: Host::nothing(),
             claims,
+            ticks: tick_hosts.ticks,
+            tick_subscriptions: tick_hosts.tick_subscriptions,
+            tick_streams: tick_hosts.tick_streams,
+            tick_store,
+            tick_locals: tick_hosts.tick_locals,
             network: Some(network),
         }));
         (silo, boot)
@@ -2405,6 +2690,28 @@ pub async fn outcomes_reach_grains_on_other_silos<H: Harness>(binding: H::Bindin
     assert_eq!(ask::<_, CounterApi, _>(left, 26, Activations).await, Ok(1));
 }
 
+/// Grains subscribed to a stream on either silo hear what either silo
+/// publishes on it, and nothing once they unsubscribe.
+pub async fn subscribers_hear_items_from_other_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(left, 47, Listen(11)).await, Ok(true));
+    assert_eq!(ask::<_, CounterApi, _>(right, 48, Listen(11)).await, Ok(true));
+    tick(right, 11, 4).await;
+    tick(left, 11, 1).await;
+    let counts = || async { (count(left, 47).await, count(right, 48).await) };
+    assert!(
+        eventually(&binding, || async { counts().await == (Ok(5), Ok(5)) }).await,
+        "{:?}",
+        counts().await
+    );
+    assert_eq!(ask::<_, CounterApi, _>(right, 48, Unlisten(11)).await, Ok(true));
+    tick(right, 11, 2).await;
+    assert!(eventually(&binding, || async { count(left, 47).await == Ok(7) }).await);
+    assert_eq!(count(right, 48).await, Ok(5));
+}
+
 /// A drained silo withdraws its advertisements, so the directory places
 /// no more grains on it.
 pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H::Binding) {
@@ -2505,6 +2812,8 @@ macro_rules! conformance_tests {
             replies_time_out,
             one_way_messages_arrive,
             outcomes_arrive_as_messages,
+            subscribers_hear_what_is_published,
+            subscribing_twice_delivers_once,
             stateless_workers_only_read,
             colocated_capabilities_share_the_key,
             grains_are_only_activated_where_placement_allows,
@@ -2532,6 +2841,7 @@ macro_rules! conformance_tests {
             outcomes_cross_silos,
             failed_turns_on_other_silos_answer_no_outcome,
             outcomes_reach_grains_on_other_silos,
+            subscribers_hear_items_from_other_silos,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
