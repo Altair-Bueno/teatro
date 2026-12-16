@@ -1,0 +1,9 @@
+[tools]
+"github:etcd-io/etcd" = "3.7"
+protoc = "37"
+rust = { version = "1.100", components = "clippy,rustfmt", targets = "thumbv7em-none-eabi" }
+
+[tasks.check-fmt]
+description = "Check formatting with the nightly rustfmt that rustfmt.toml requires"
+tools = { rust = { version = "nightly-2026-12-16", components = "rustfmt" } }
+run = "cargo fmt --all --check"
