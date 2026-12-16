@@ -22,17 +22,18 @@ use teatro::system::Delivery;
 use teatro::system::Publish;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
-use teatro::system::SubscriptionApi;
+use teatro::system::StreamApi;
+use teatro::system::SubscribersApi;
 use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cx;
+use teatro_silo::Fanout;
+use teatro_silo::FanoutApi;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::LocalStreamApi;
-use teatro_silo::Locals;
 use teatro_silo::Publisher;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
@@ -40,8 +41,7 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
 use teatro_silo::Stream;
-use teatro_silo::StreamApi;
-use teatro_silo::Subscriber;
+use teatro_silo::Subscribers;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -209,10 +209,11 @@ struct Lone {
     listeners: Host<ListenerApi, Self>,
     listener_store: Host<StoreApi<Listener>, Self>,
     chatter: Host<TopicApi<Chatter>, Self>,
-    chatter_subscriptions: Host<SubscriptionApi<Chatter, Vec<u8>>, Self>,
-    chatter_streams: Host<StreamApi<Chatter, Vec<u8>>, Self>,
-    chatter_store: Host<StoreApi<Stream<Chatter, Self>>, Self>,
-    chatter_locals: Host<LocalStreamApi<Chatter, Self>, Self>,
+    chatter_streams: Host<StreamApi<Chatter>, Self>,
+    chatter_store: Host<StoreApi<Stream<Chatter>>, Self>,
+    chatter_fanout: Host<FanoutApi<Chatter>, Self>,
+    chatter_subscribers: Host<SubscribersApi<Chatter, ListenerApi, Heard>, Self>,
+    chatter_subscriber_store: Host<StoreApi<Subscribers<Chatter, ListenerApi, Heard>>, Self>,
 }
 
 impl Silo for Lone {
@@ -246,15 +247,54 @@ routes! {
     ListenerApi => listeners,
     StoreApi<Listener> => listener_store,
     TopicApi<Chatter> => chatter,
-    SubscriptionApi<Chatter, Vec<u8>> => chatter_subscriptions,
-    StreamApi<Chatter, Vec<u8>> => chatter_streams,
-    StoreApi<Stream<Chatter, Lone>> => chatter_store,
-    LocalStreamApi<Chatter, Lone> => chatter_locals,
+    StreamApi<Chatter> => chatter_streams,
+    StoreApi<Stream<Chatter>> => chatter_store,
+    FanoutApi<Chatter> => chatter_fanout,
+    SubscribersApi<Chatter, ListenerApi, Heard> => chatter_subscribers,
+    StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => chatter_subscriber_store,
 }
 
-fn lone() -> Client<Lone> {
+/// A host of pinned grains `before` already started, or new ones.
+fn keep<I: GrainInterface>(
+    before: Option<&Host<I, Lone>>,
+    new: impl FnOnce() -> Host<I, Lone>,
+) -> Host<I, Lone> {
+    before.and_then(Host::share).unwrap_or_else(new)
+}
+
+/// A started silo, with the stores of `before` when given, as after a
+/// restart of a silo whose stores are durable.
+fn lone(before: Option<&'static Lone>) -> &'static Lone {
+    lone_with(
+        before,
+        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+    )
+}
+
+/// [`lone`], whose fanout is `fanout`.
+fn lone_with(
+    before: Option<&'static Lone>,
+    fanout: Fanout<Chatter, Lone, SendTask>,
+) -> &'static Lone {
     let mut boot = Boot::new();
     let config = HostConfig::default;
+    let listener_store = keep(before.map(|silo| &silo.listener_store), || {
+        shared::pin_all(&mut boot, config(), MemoryStore::<Listener>::default())
+    });
+    let chatter_store = keep(before.map(|silo| &silo.chatter_store), || {
+        shared::pin_all(
+            &mut boot,
+            config(),
+            MemoryStore::<Stream<Chatter>>::default(),
+        )
+    });
+    let chatter_subscriber_store = keep(before.map(|silo| &silo.chatter_subscriber_store), || {
+        shared::pin_all(
+            &mut boot,
+            config(),
+            MemoryStore::<Subscribers<Chatter, ListenerApi, Heard>>::default(),
+        )
+    });
     let silo: &'static Lone = Box::leak(Box::new(Lone {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
@@ -262,23 +302,19 @@ fn lone() -> Client<Lone> {
             .build(),
         spawner: shared::spawner(&mut boot, config()),
         listeners: shared::host_virtual::<Listener, _>(&mut boot, config()),
-        listener_store: shared::pin_all(&mut boot, config(), MemoryStore::<Listener>::default()),
-        chatter: shared::pin_all(&mut boot, config(), Publisher::<Chatter, Lone>::default()),
-        chatter_subscriptions: shared::pin_all(
+        listener_store,
+        chatter: shared::pin_all(&mut boot, config(), Publisher::<Chatter>::default()),
+        chatter_streams: shared::host_virtual::<Stream<Chatter>, _>(&mut boot, config()),
+        chatter_store,
+        chatter_fanout: shared::pin_all(&mut boot, config(), fanout),
+        chatter_subscribers: shared::host_virtual::<Subscribers<Chatter, ListenerApi, Heard>, _>(
             &mut boot,
             config(),
-            Subscriber::<Chatter, Lone>::default(),
         ),
-        chatter_streams: shared::host_virtual::<Stream<Chatter, Lone>, _>(&mut boot, config()),
-        chatter_store: shared::pin_all(
-            &mut boot,
-            config(),
-            MemoryStore::<Stream<Chatter, Lone>>::default(),
-        ),
-        chatter_locals: shared::pin_all(&mut boot, config(), Locals::<Chatter, Lone>::default()),
+        chatter_subscriber_store,
     }));
     let _running = boot.start(silo).unwrap();
-    Client::new(silo)
+    silo
 }
 
 async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, NoReply>
@@ -313,7 +349,7 @@ async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> b
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_without_a_network_deliver_topics() {
-    let client = lone();
+    let client = Client::new(lone(None));
     assert_eq!(ask(client, 1, Listen(5)).await, Ok(true));
     assert_eq!(ask(client, 2, Listen(5)).await, Ok(true));
     say(client, 5, 42).await;
@@ -326,4 +362,20 @@ async fn silos_without_a_network_deliver_topics() {
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(ask(client, 2, Logged).await, Ok(vec![(20, 42)]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscriptions_survive_restarts_without_a_network() {
+    let first = lone(None);
+    assert_eq!(ask(Client::new(first), 1, Listen(5)).await, Ok(true));
+    let client = Client::new(lone(Some(first)));
+    say(client, 5, 42).await;
+    assert!(eventually(|| async { ask(client, 1, Logged).await == Ok(vec![(10, 42)]) }).await);
+}
+
+/// Without peers that may know a type, its items would be lost unnoticed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_without_a_network_refuse_types_of_subscriber_they_do_not_know() {
+    let client = Client::new(lone_with(None, Fanout::default()));
+    assert_eq!(ask(client, 1, Listen(5)).await, Ok(false));
 }

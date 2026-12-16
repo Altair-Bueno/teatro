@@ -10,11 +10,13 @@ description = "Executor-agnostic silo engine for teatro: activations, turns and 
 
 [features]
 conformance = []
+serde = ["dep:serde", "teatro/serde"]
 
 [dependencies]
 teatro = { workspace = true }
 bon = { workspace = true }
 hashbrown = { workspace = true }
+serde = { workspace = true, features = ["alloc", "derive"], optional = true }
 futures-util = { workspace = true, features = ["alloc"] }
 
 [lints]

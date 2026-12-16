@@ -1,44 +1,42 @@
-//! The cluster's own topic backend: publishing and subscribing through the
-//! silo's local clients, with the subscribers of each stream kept by one
-//! virtual grain of the cluster.
+//! The cluster's own topic backend, made of ordinary grains.
 //!
 //! - [`Publisher`] serves [`TopicApi`] on every silo: it hands each item to the
 //!   [`Stream`] of its key.
-//! - [`Subscriber`] serves [`SubscriptionApi`] on every silo: it hands each
-//!   subscription to the [`Stream`] of its key.
-//! - [`Stream`] is the virtual grain behind [`StreamApi`]: it keeps the
-//!   stream's subscribers, encoded, as part of its state, so they survive the
-//!   silos that made them, and hands each item, typed, to the [`Locals`] of its
+//! - [`Stream`] is the virtual grain behind [`StreamApi`]: it keeps which types
+//!   of subscriber the stream has, and hands each item to the [`Fanout`] of its
 //!   own silo.
-//! - [`Locals`] serves [`LocalStreamApi`] on every silo: it keeps the typed
-//!   subscriptions made on its silo. Given an item, it delivers it without
-//!   encoding to the subscribers it knows, and encodes it once for the others,
-//!   which get it in a [`Kind::Delivery`](teatro::system::Kind::Delivery) frame
-//!   their silo rebuilds with [`DecodeRequest::decode_delivery`].
+//! - [`Fanout`] serves [`FanoutApi`] on every silo: it passes an item on to the
+//!   [`Subscribers`] of each type. Types the silo knows get it as a typed
+//!   message; the others get it in a
+//!   [`Kind::Delivery`](teatro::system::Kind::Delivery) frame, which finds its
+//!   way to a silo that knows them.
+//! - [`Subscribers`] is the virtual grain behind [`SubscribersApi`]: it keeps
+//!   the subscribers of one type and sends each of them every item.
+//!
+//! Streams and subscribers are saved through the silo's stores like any other
+//! virtual grain, with or without a network, so subscriptions last as long as
+//! those stores keep them.
 //!
 //! Grains subscribe through [`LocalSubscriptions`] or [`Subscriptions`] on
-//! their context, which attach a typed subscription to the [`Locals`] of
-//! their silo and, when the silo has a network, hand their encoded address
-//! and context to the silo's [`SubscriptionApi`] grain. A silo without a
-//! network keeps its subscriptions typed only: they need no encoding, and
-//! last as long as the silo.
+//! their context, which message the [`Subscribers`] grain of their type.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::any::Any;
-use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
+use core::future::ready;
 use core::hash::Hash;
 use core::marker::PhantomData;
 
+use hashbrown::HashMap;
 use teatro::Accepts;
 use teatro::Activation as _;
-use teatro::Anywhere;
+use teatro::Caller;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::InterfaceId;
+use teatro::LocalCaller;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
 use teatro::Message;
@@ -51,16 +49,13 @@ use teatro::SiloOnly;
 use teatro::Undelivered;
 use teatro::Virtual;
 use teatro::runtime::Access;
-use teatro::runtime::Decode;
-use teatro::runtime::DecodeError;
-use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
-use teatro::system::Continuation;
 use teatro::system::Delivery;
+use teatro::system::Enlist;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
@@ -68,9 +63,12 @@ use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
+use teatro::system::StreamApi;
+use teatro::system::StreamRequest;
 use teatro::system::Subscribe;
-use teatro::system::SubscriptionApi;
-use teatro::system::SubscriptionRequest;
+use teatro::system::SubscriberType;
+use teatro::system::SubscribersApi;
+use teatro::system::SubscribersRequest;
 use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
@@ -83,834 +81,369 @@ use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
+use crate::cluster::Sends;
 use crate::cluster::encode;
 use crate::context::Client;
 use crate::context::Cx;
-use crate::delivery::local;
-use crate::delivery::shared;
 use crate::host::Envelope;
 use crate::host::Sink;
 
-/// The subscribers of the streams of topic `T`, kept in buffers of type
-/// `B`: one virtual grain per stream, wherever the cluster places it.
-pub struct StreamApi<T, B>(PhantomData<fn() -> (T, B)>);
-
-impl<T, B> fmt::Debug for StreamApi<T, B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("StreamApi")
-    }
-}
-
-impl<T: Topic, B: 'static> GrainInterface for StreamApi<T, B> {
-    const NAME: &'static str = "teatro.stream";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<TopicApi<T>>()];
-    type Key = T::Key;
-    type Request = StreamRequest<T, B>;
-    type Placement = Anywhere;
-}
-
-/// Mailbox of [`StreamApi`].
-pub enum StreamRequest<T: Topic, B> {
-    /// See [`Subscribe`].
-    Subscribe(Subscribe<B>),
-    /// See [`Unsubscribe`].
-    Unsubscribe(Unsubscribe<B>),
-    /// See [`Publish`].
-    Publish(Publish<T>),
-}
-
-impl<T: Topic, B: fmt::Debug> fmt::Debug for StreamRequest<T, B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Subscribe(msg) => f.debug_tuple("Subscribe").field(msg).finish(),
-            Self::Unsubscribe(msg) => f.debug_tuple("Unsubscribe").field(msg).finish(),
-            Self::Publish(_) => f.write_str("Publish"),
-        }
-    }
-}
-
-impl<T: Topic, B> From<Subscribe<B>> for StreamRequest<T, B> {
-    fn from(msg: Subscribe<B>) -> Self {
-        Self::Subscribe(msg)
-    }
-}
-
-impl<T: Topic, B> From<Unsubscribe<B>> for StreamRequest<T, B> {
-    fn from(msg: Unsubscribe<B>) -> Self {
-        Self::Unsubscribe(msg)
-    }
-}
-
-impl<T: Topic, B> From<Publish<T>> for StreamRequest<T, B> {
-    fn from(msg: Publish<T>) -> Self {
-        Self::Publish(msg)
-    }
-}
-
-impl<T: Topic, B: 'static> Accepts<Subscribe<B>> for StreamApi<T, B> {}
-impl<T: Topic, B: 'static> Accepts<Unsubscribe<B>> for StreamApi<T, B> {}
-impl<T: Topic, B: 'static> Accepts<Publish<T>> for StreamApi<T, B> {}
-
-impl<T, B, D> DecodeRequest<D> for StreamApi<T, B>
-where
-    T: Topic,
-    B: 'static,
-    D: Decode<Subscribe<B>> + Decode<Unsubscribe<B>> + Decode<Publish<T>>,
-{
-    fn decode_request(
-        codec: &D,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<StreamRequest<T, B>, DecodeError<D::Error>> {
-        if message == Fingerprint::message::<Subscribe<B>>() {
-            Decode::<Subscribe<B>>::decode(codec, payload).map(StreamRequest::from)
-        } else if message == Fingerprint::message::<Unsubscribe<B>>() {
-            Decode::<Unsubscribe<B>>::decode(codec, payload).map(StreamRequest::from)
-        } else if message == Fingerprint::message::<Publish<T>>() {
-            Decode::<Publish<T>>::decode(codec, payload).map(StreamRequest::from)
-        } else {
-            return Err(DecodeError::UnknownMessage);
-        }
-        .map_err(DecodeError::Codec)
-    }
-}
-
-/// The subscribers of one stream of topic `T` on silo `S`: the state of
-/// the virtual grain behind [`StreamApi`], saved through the silo's
-/// `StoreApi<Stream<T, S>>` whenever it changes.
-pub struct Stream<T, S: Silo> {
-    subscribers: Vec<Continuation<BufferOf<S>>>,
+/// The types of subscriber one stream of topic `T` has: the state of the
+/// virtual grain behind [`StreamApi`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound = ""))]
+pub struct Stream<T> {
+    types: Vec<SubscriberType>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     topic: PhantomData<fn() -> T>,
 }
 
-impl<T, S: Silo> Stream<T, S> {
-    /// Where the stream delivers its items.
-    #[must_use]
-    pub fn subscribers(&self) -> &[Continuation<BufferOf<S>>] {
-        &self.subscribers
-    }
-
-    fn subscribe(&mut self, subscriber: Continuation<BufferOf<S>>) {
-        self.unsubscribe(subscriber.interface, subscriber.key.as_ref());
-        self.subscribers.push(subscriber);
-    }
-
-    fn unsubscribe(&mut self, interface: Fingerprint, key: &[u8]) {
-        self.subscribers.retain(|subscriber| {
-            subscriber.interface != interface || subscriber.key.as_ref() != key
-        });
+impl<T> Stream<T> {
+    fn enlist(&mut self, subscribers: SubscriberType) {
+        let known = self
+            .types
+            .iter_mut()
+            .find(|known| known.interface == subscribers.interface);
+        match known {
+            Some(known) => known.version = known.version.max(subscribers.version),
+            None => self.types.push(subscribers),
+        }
     }
 }
 
-impl<T, S: Silo> Default for Stream<T, S> {
+impl<T> Default for Stream<T> {
+    fn default() -> Self {
+        Self {
+            types: Vec::new(),
+            topic: PhantomData,
+        }
+    }
+}
+
+impl<T> Clone for Stream<T> {
+    fn clone(&self) -> Self {
+        Self {
+            types: self.types.clone(),
+            topic: PhantomData,
+        }
+    }
+}
+
+impl<T> fmt::Debug for Stream<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stream")
+            .field("types", &self.types)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Topic> Grain for Stream<T> {
+    type Interface = StreamApi<T>;
+    type Error = NoReply;
+}
+
+impl<T: Topic> Virtual for Stream<T> {}
+
+/// The subscribers of interface `J` to one stream of topic `T` that receive
+/// items as message `R`: the state of the virtual grain behind
+/// [`SubscribersApi`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(bound(
+        serialize = "J::Key: serde::Serialize, R::Context: serde::Serialize",
+        deserialize = "J::Key: serde::Deserialize<'de>, R::Context: serde::Deserialize<'de>"
+    ))
+)]
+pub struct Subscribers<T: Topic, J: GrainInterface, R: Delivery<T>> {
+    subscribers: Vec<(J::Key, R::Context)>,
+}
+
+impl<T: Topic, J: GrainInterface, R: Delivery<T>> Subscribers<T, J, R> {
+    fn subscribe(&mut self, subscriber: J::Key, context: R::Context) {
+        let known = self
+            .subscribers
+            .iter_mut()
+            .find(|(known, _)| *known == subscriber);
+        match known {
+            Some((_, known)) => *known = context,
+            None => self.subscribers.push((subscriber, context)),
+        }
+    }
+
+    fn unsubscribe(&mut self, subscriber: &J::Key) {
+        self.subscribers.retain(|(known, _)| known != subscriber);
+    }
+}
+
+impl<T: Topic, J: GrainInterface, R: Delivery<T>> Default for Subscribers<T, J, R> {
     fn default() -> Self {
         Self {
             subscribers: Vec::new(),
-            topic: PhantomData,
         }
     }
 }
 
-impl<T, S: Silo> Clone for Stream<T, S> {
+impl<T: Topic, J: GrainInterface, R: Delivery<T>> Clone for Subscribers<T, J, R> {
     fn clone(&self) -> Self {
         Self {
             subscribers: self.subscribers.clone(),
-            topic: PhantomData,
         }
     }
 }
 
-impl<T, S: Silo> fmt::Debug for Stream<T, S> {
+impl<T: Topic, J: GrainInterface, R: Delivery<T>> fmt::Debug for Subscribers<T, J, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Stream")
-            .field("subscribers", &self.subscribers)
+        f.debug_list()
+            .entries(self.subscribers.iter().map(|(subscriber, _)| subscriber))
             .finish()
     }
 }
 
-impl<T: Topic, S: Silo> Grain for Stream<T, S> {
-    type Interface = StreamApi<T, BufferOf<S>>;
-    type Error = Infallible;
+impl<T: Topic, J: Accepts<R>, R: Delivery<T>> Grain for Subscribers<T, J, R> {
+    type Interface = SubscribersApi<T, J, R>;
+    type Error = NoReply;
 }
 
-impl<T: Topic, S: Silo> Virtual for Stream<T, S> {}
+impl<T: Topic, J: Accepts<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> {}
 
-/// The frame delivering the encoded `item` to `subscriber`.
-fn delivery_frame<S: Silo>(
-    subscriber: &Continuation<BufferOf<S>>,
-    item: &BufferOf<S>,
-) -> Frame<BufferOf<S>, PeerOf<S>> {
-    Frame {
+/// The way from this silo to the subscribers of the streams of topic `T`,
+/// whatever their type: one pinned grain per silo, serving every stream.
+pub struct FanoutApi<T>(PhantomData<fn() -> T>);
+
+impl<T> fmt::Debug for FanoutApi<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FanoutApi")
+    }
+}
+
+impl<T: Topic> GrainInterface for FanoutApi<T> {
+    const NAME: &'static str = "teatro.stream.fanout";
+    const VERSION: u16 = 1;
+    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<TopicApi<T>>()];
+    type Key = T::Key;
+    type Request = FanoutRequest<T>;
+    type Placement = SiloOnly;
+}
+
+/// Mailbox of [`FanoutApi`].
+pub enum FanoutRequest<T: Topic> {
+    /// See [`Spread`].
+    Spread(Spread<T>),
+    /// See [`Reaches`].
+    Reaches(Reaches),
+}
+
+impl<T: Topic> fmt::Debug for FanoutRequest<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spread(msg) => f.debug_tuple("Spread").field(msg).finish(),
+            Self::Reaches(msg) => f.debug_tuple("Reaches").field(msg).finish(),
+        }
+    }
+}
+
+/// Pass `item` on to the subscribers of every type in `types`.
+pub struct Spread<T: Topic> {
+    item: T::Item,
+    types: Vec<SubscriberType>,
+}
+
+impl<T: Topic> fmt::Debug for Spread<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Spread")
+            .field("types", &self.types)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Topic> Message for Spread<T> {
+    const NAME: &'static str = "teatro.stream.fanout.spread";
+    type Reply = ();
+}
+
+impl<T: Topic> From<Spread<T>> for FanoutRequest<T> {
+    fn from(msg: Spread<T>) -> Self {
+        Self::Spread(msg)
+    }
+}
+
+impl<T: Topic> Accepts<Spread<T>> for FanoutApi<T> {}
+
+/// Whether items can get from this silo to subscribers of this type: the silo
+/// knows the type, or has peers that may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reaches(SubscriberType);
+
+impl Message for Reaches {
+    const NAME: &'static str = "teatro.stream.fanout.reaches";
+    type Reply = bool;
+}
+
+impl<T: Topic> From<Reaches> for FanoutRequest<T> {
+    fn from(msg: Reaches) -> Self {
+        Self::Reaches(msg)
+    }
+}
+
+impl<T: Topic> Accepts<Reaches> for FanoutApi<T> {}
+
+/// Builds the task handing an item of a stream to the subscribers of one
+/// type.
+type Forward<T, S, F> = fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) -> F;
+
+/// The grain behind [`FanoutApi`], passing items on in tasks of type `F`.
+/// Pin one on each silo, serving every key, that knows every type of
+/// subscriber the silo hosts or reaches.
+///
+/// A silo without a network refuses subscribers of types its fanout does not
+/// know, as their items would go nowhere.
+pub struct Fanout<T: Topic, S: Silo, F> {
+    types: HashMap<Fingerprint, Forward<T, S, F>>,
+}
+
+impl<T: Topic, S: Silo, F> Default for Fanout<T, S, F> {
+    fn default() -> Self {
+        Self {
+            types: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Topic, S: Silo, F> fmt::Debug for Fanout<T, S, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fanout")
+            .field("types", &self.types.len())
+            .finish()
+    }
+}
+
+impl<T: Topic, S: Silo, F: 'static> Grain for Fanout<T, S, F> {
+    type Interface = FanoutApi<T>;
+    type Error = NoReply;
+}
+
+impl<T: Topic, S: Silo, F: 'static> Pinned for Fanout<T, S, F> {}
+
+/// The frame carrying `item` of stream `key` to the subscribers of a type
+/// this silo does not know; `None` when the silo has no network or cannot
+/// encode it.
+fn delivery_frame<S, T>(
+    silo: &'static S,
+    subscribers: SubscriberType,
+    key: &T::Key,
+    item: &Publish<T>,
+) -> Option<Frame<BufferOf<S>, PeerOf<S>>>
+where
+    S: Silo,
+    T: Topic,
+    CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+{
+    let network = silo.network()?;
+    Some(Frame {
         header: Header {
-            interface: subscriber.interface,
-            version: subscriber.version,
-            message: subscriber.message,
+            interface: subscribers.interface,
+            version: subscribers.version,
+            message: Fingerprint::message::<Publish<T>>(),
             kind: Kind::Delivery,
             ttl: None,
             hops: 0,
         },
-        key: subscriber.key.clone(),
-        payload: item.clone(),
-        continuation: Some(subscriber.clone()),
+        key: encode(&network.codec, key, network.frame_limit)?,
+        payload: encode(&network.codec, item, network.frame_limit)?,
+        continuation: None,
         peer: None,
-    }
-}
-
-/// Whether two subscriptions name the same grain, message and context.
-fn same<B: AsRef<[u8]>>(left: &Continuation<B>, right: &Continuation<B>) -> bool {
-    left.interface == right.interface
-        && left.version == right.version
-        && left.message == right.message
-        && left.key.as_ref() == right.key.as_ref()
-        && left.context.as_ref() == right.context.as_ref()
-}
-
-/// Encodes items of topic `T` for silo `S`'s frames.
-pub type EncodeItem<S, T> = fn(&CodecOf<S>, &<T as Topic>::Item, usize) -> Option<BufferOf<S>>;
-
-fn encode_item<S: Silo, T: Topic>(
-    codec: &CodecOf<S>,
-    item: &T::Item,
-    limit: usize,
-) -> Option<BufferOf<S>>
-where
-    CodecOf<S>: Encode<T::Item>,
-{
-    encode(codec, item, limit)
-}
-
-/// One typed subscription to a stream of topic `T`, made on silo `S`.
-pub trait Attachment<T: Topic, S: Silo>: Send + Sync {
-    /// Interface of the subscriber.
-    fn interface(&self) -> Fingerprint;
-
-    /// Key of the subscriber.
-    fn key(&self) -> &dyn Any;
-
-    /// Whether the subscriber is grain `key` of `interface`.
-    fn is(&self, interface: Fingerprint, key: &dyn Any) -> bool;
-
-    /// The subscription as the stream keeps it, encoded, when the silo has
-    /// a network.
-    fn continuation(&self) -> Option<&Continuation<BufferOf<S>>>;
-
-    /// Deliver `item` to the subscriber, as a task of the silo's spawner,
-    /// encoding it with `encode` when the subscriber turns out to live on
-    /// another silo.
-    fn deliver(&self, silo: &'static S, item: T::Item, encode: EncodeItem<S, T>);
-}
-
-/// Builds the task delivering an item, as `R`, to grain `to` of `J`.
-type Deliver<S, T, J, R, F> = fn(
-    &'static S,
-    <J as GrainInterface>::Key,
-    <R as Delivery<T>>::Context,
-    <T as Topic>::Item,
-    Option<Continuation<BufferOf<S>>>,
-    EncodeItem<S, T>,
-) -> F;
-
-/// A typed subscription of grain `subscriber` of `J`, receiving items as
-/// `R` built with `context`, delivered by tasks of type `F`.
-struct Typed<S: Silo, T: Topic, J: GrainInterface, R: Delivery<T>, F> {
-    subscriber: J::Key,
-    context: R::Context,
-    continuation: Option<Continuation<BufferOf<S>>>,
-    task: Deliver<S, T, J, R, F>,
-}
-
-impl<S, T, J, R, F> Attachment<T, S> for Typed<S, T, J, R, F>
-where
-    S: Route<SpawnApi<F>>,
-    T: Topic,
-    J: GrainInterface<Key: Send + Sync>,
-    R: Delivery<T, Context: Send + Sync>,
-    F: Future<Output = ()> + 'static,
-{
-    fn interface(&self) -> Fingerprint {
-        Fingerprint::interface::<J>()
-    }
-
-    fn key(&self) -> &dyn Any {
-        &self.subscriber
-    }
-
-    fn is(&self, interface: Fingerprint, key: &dyn Any) -> bool {
-        interface == Fingerprint::interface::<J>()
-            && key
-                .downcast_ref::<J::Key>()
-                .is_some_and(|key| *key == self.subscriber)
-    }
-
-    fn continuation(&self) -> Option<&Continuation<BufferOf<S>>> {
-        self.continuation.as_ref()
-    }
-
-    fn deliver(&self, silo: &'static S, item: T::Item, encode: EncodeItem<S, T>) {
-        let task = (self.task)(
-            silo,
-            self.subscriber.clone(),
-            self.context.clone(),
-            item,
-            self.continuation.clone(),
-            encode,
-        );
-        let _spawner_full =
-            Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| Envelope {
-                key,
-                request: Run(task),
-                sink: Sink::ignore(),
-                deadline: None,
-            });
-    }
-}
-
-/// The envelope carrying `item`, as `R` built with `context`, to grain
-/// `key`.
-fn delivery_of<S: Silo, T: Topic, J: Accepts<R>, R: Delivery<T>>(
-    key: J::Key,
-    (context, item): (R::Context, T::Item),
-) -> Envelope<J, S> {
-    Envelope {
-        key,
-        request: R::from((context, item)).into(),
-        sink: Sink::ignore(),
-        deadline: None,
-    }
-}
-
-/// Send `item`, encoded with `encode`, to `subscriber` on another silo, in
-/// a delivery frame routed through this silo's ingress.
-fn deliver_elsewhere<S: Silo, T: Topic>(
-    silo: &'static S,
-    subscriber: &Continuation<BufferOf<S>>,
-    item: &T::Item,
-    encode: EncodeItem<S, T>,
-) {
-    let Some(network) = silo.network() else {
-        return;
-    };
-    let Some(item) = encode(&network.codec, item, network.frame_limit) else {
-        return;
-    };
-    let _ingress_full = crate::cluster::route(silo, delivery_frame::<S>(subscriber, &item));
-}
-
-/// A task delivering `item` to `to` on this silo, on the current thread, or
-/// encoded to the silo it lives on when that is another.
-fn deliver_local<S, T, J, R>(
-    silo: &'static S,
-    to: J::Key,
-    context: R::Context,
-    item: T::Item,
-    continuation: Option<Continuation<BufferOf<S>>>,
-    encode: EncodeItem<S, T>,
-) -> LocalTask
-where
-    S: Route<J>,
-    T: Topic,
-    J: Accepts<R> + GrainInterface<Key: Hash>,
-    R: Delivery<T>,
-{
-    let sent =
-        local::forward_to::<J, S, _>(silo, to, (context, item), None, delivery_of::<S, T, J, R>);
-    Box::pin(async move {
-        if let Err(local::Refusal::Remote(_, _, (_, item))) = sent.await
-            && let Some(subscriber) = continuation
-        {
-            deliver_elsewhere::<S, T>(silo, &subscriber, &item, encode);
-        }
     })
 }
 
-/// [`deliver_local`], on any thread.
-fn deliver_shared<S, T, J, R>(
-    silo: &'static S,
-    to: J::Key,
-    context: R::Context,
-    item: T::Item,
-    continuation: Option<Continuation<BufferOf<S>>>,
-    encode: EncodeItem<S, T>,
-) -> SendTask
-where
-    S: Route<J> + Sync,
-    T: Topic<Item: Send>,
-    J: Accepts<R> + GrainInterface<Key: Hash + Send>,
-    R: Delivery<T, Context: Send + Sync>,
-    crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-    Envelope<J, S>: Send,
-    Envelope<crate::ActivatorApi<J, S>, S>: Send,
-    crate::host::Mailbox<J, S>: Send,
-    crate::host::Mailbox<crate::ActivatorApi<J, S>, S>: Send,
-    crate::host::Resolution<J, S>: Send,
-    crate::host::Resolver<J, S>: Send,
-    <S::Binding as crate::binding::Binding>::Sleep: Send,
-    crate::host::ReplySender<S>: Send,
-{
-    let sent =
-        shared::forward_to::<J, S, _>(silo, to, (context, item), None, delivery_of::<S, T, J, R>);
-    Box::pin(async move {
-        if let Err(shared::Refusal::Remote(_, _, (_, item))) = sent.await
-            && let Some(subscriber) = continuation
-        {
-            deliver_elsewhere::<S, T>(silo, &subscriber, &item, encode);
-        }
-    })
-}
-
-/// The typed subscriptions made on silo `S` to the streams of topic `T`:
-/// one pinned grain per silo, serving every stream.
-pub struct LocalStreamApi<T, S>(PhantomData<fn() -> (T, S)>);
-
-impl<T, S> fmt::Debug for LocalStreamApi<T, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("LocalStreamApi")
-    }
-}
-
-impl<T: Topic, S: Silo> GrainInterface for LocalStreamApi<T, S> {
-    const NAME: &'static str = "teatro.stream.local";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<TopicApi<T>>()];
-    type Key = T::Key;
-    type Request = LocalStreamRequest<T, S>;
-    type Placement = SiloOnly;
-}
-
-/// Mailbox of [`LocalStreamApi`].
-pub enum LocalStreamRequest<T: Topic, S: Silo> {
-    /// See [`Attach`].
-    Attach(Attach<T, S>),
-    /// See [`Detach`].
-    Detach(Detach),
-    /// See [`Fanout`].
-    Fanout(Fanout<T, S>),
-}
-
-impl<T: Topic, S: Silo> fmt::Debug for LocalStreamRequest<T, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Attach(msg) => f.debug_tuple("Attach").field(msg).finish(),
-            Self::Detach(msg) => f.debug_tuple("Detach").field(msg).finish(),
-            Self::Fanout(msg) => f.debug_tuple("Fanout").field(msg).finish(),
-        }
-    }
-}
-
-/// Add or replace a typed subscription to the stream.
-pub struct Attach<T: Topic, S: Silo>(Box<dyn Attachment<T, S>>);
-
-impl<T: Topic, S: Silo> fmt::Debug for Attach<T, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Attach")
-            .field("interface", &self.0.interface())
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T: Topic, S: Silo> Message for Attach<T, S> {
-    const NAME: &'static str = "teatro.stream.local.attach";
-    type Reply = ();
-}
-
-impl<T: Topic, S: Silo> From<Attach<T, S>> for LocalStreamRequest<T, S> {
-    fn from(msg: Attach<T, S>) -> Self {
-        Self::Attach(msg)
-    }
-}
-
-impl<T: Topic, S: Silo> Accepts<Attach<T, S>> for LocalStreamApi<T, S> {}
-
-/// Remove the typed subscription of grain `key` of `interface`, if any.
-pub struct Detach {
-    interface: Fingerprint,
-    key: Box<dyn Any + Send>,
-}
-
-impl fmt::Debug for Detach {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Detach")
-            .field("interface", &self.interface)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Message for Detach {
-    const NAME: &'static str = "teatro.stream.local.detach";
-    type Reply = ();
-}
-
-impl<T: Topic, S: Silo> From<Detach> for LocalStreamRequest<T, S> {
-    fn from(msg: Detach) -> Self {
-        Self::Detach(msg)
-    }
-}
-
-impl<T: Topic, S: Silo> Accepts<Detach> for LocalStreamApi<T, S> {}
-
-/// Deliver `item` to the stream's typed subscribers on this silo that
-/// `subscribers` still lists, or that have no encoded form, and encoded to
-/// every other subscriber `subscribers` lists.
-pub struct Fanout<T: Topic, S: Silo> {
-    item: T::Item,
-    subscribers: Vec<Continuation<BufferOf<S>>>,
-}
-
-impl<T: Topic, S: Silo> fmt::Debug for Fanout<T, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Fanout")
-            .field("subscribers", &self.subscribers)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T: Topic, S: Silo> Message for Fanout<T, S> {
-    const NAME: &'static str = "teatro.stream.local.fanout";
-    type Reply = ();
-}
-
-impl<T: Topic, S: Silo> From<Fanout<T, S>> for LocalStreamRequest<T, S> {
-    fn from(msg: Fanout<T, S>) -> Self {
-        Self::Fanout(msg)
-    }
-}
-
-impl<T: Topic, S: Silo> Accepts<Fanout<T, S>> for LocalStreamApi<T, S> {}
-
-/// The typed subscriptions to one stream.
-type Attached<T, S> = Vec<Box<dyn Attachment<T, S>>>;
-
-/// The grain behind [`LocalStreamApi`]. Pin one on each silo, serving every
-/// key.
-pub struct Locals<T: Topic, S: Silo> {
-    streams: Vec<(T::Key, Attached<T, S>)>,
-}
-
-impl<T: Topic, S: Silo> Default for Locals<T, S> {
-    fn default() -> Self {
-        Self {
-            streams: Vec::new(),
-        }
-    }
-}
-
-impl<T: Topic, S: Silo> fmt::Debug for Locals<T, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Locals")
-            .field("streams", &self.streams.len())
-            .finish()
-    }
-}
-
-impl<T: Topic, S: Silo> Grain for Locals<T, S> {
-    type Interface = LocalStreamApi<T, S>;
-    type Error = Infallible;
-}
-
-impl<T: Topic, S: Silo> Pinned for Locals<T, S> {}
-
-impl<T: Topic, S: Silo> Locals<T, S> {
-    fn attached(&self, stream: &T::Key) -> &[Box<dyn Attachment<T, S>>] {
-        self.streams
-            .iter()
-            .find(|(key, _)| key == stream)
-            .map_or(&[], |(_, attached)| attached.as_slice())
-    }
-
-    fn attach(&mut self, stream: &T::Key, attachment: Box<dyn Attachment<T, S>>) {
-        self.detach(stream, attachment.interface(), attachment.key());
-        if let Some((_, attached)) = self.streams.iter_mut().find(|(key, _)| key == stream) {
-            attached.push(attachment);
-        } else {
-            self.streams.push((stream.clone(), alloc::vec![attachment]));
-        }
-    }
-
-    fn detach(&mut self, stream: &T::Key, interface: Fingerprint, key: &dyn Any) {
-        if let Some((_, attached)) = self.streams.iter_mut().find(|(at, _)| at == stream) {
-            attached.retain(|attachment| !attachment.is(interface, key));
-        }
-        self.streams.retain(|(_, attached)| !attached.is_empty());
-    }
-
-    /// The subscribers among `subscribers` that no typed subscription here
-    /// stands for, after delivering `item` to those that do and to those
-    /// without an encoded form.
-    fn fan_out(
-        &self,
-        silo: &'static S,
-        stream: &T::Key,
-        item: &T::Item,
-        mut subscribers: Vec<Continuation<BufferOf<S>>>,
-    ) -> Vec<Continuation<BufferOf<S>>>
-    where
-        T::Item: Clone,
-        CodecOf<S>: Encode<T::Item>,
-    {
-        for attachment in self.attached(stream) {
-            let deliver = match attachment.continuation() {
-                None => true,
-                Some(own) => subscribers
-                    .iter()
-                    .position(|listed| same(listed, own))
-                    .map(|at| subscribers.swap_remove(at))
-                    .is_some(),
-            };
-            if deliver {
-                attachment.deliver(silo, item.clone(), encode_item::<S, T>);
-            }
-        }
-        subscribers
-    }
+/// Run `task` through the silo's spawner grain, so whoever it messages never
+/// holds up the turn that started it.
+fn run<S: Route<SpawnApi<F>>, F: Future<Output = ()> + 'static>(silo: &'static S, task: F) {
+    let _spawner_full =
+        Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| Envelope {
+            key,
+            request: Run(task),
+            sink: Sink::ignore(),
+            deadline: None,
+        });
 }
 
 /// The silo's client of the cluster's topic backend for publishers: hands
 /// every item published on a stream of `T` to that stream's [`Stream`].
 /// Pin one on each silo, serving every key.
-pub struct Publisher<T, S>(PhantomData<fn() -> (T, S)>);
+pub struct Publisher<T>(PhantomData<fn() -> T>);
 
-impl<T, S> Default for Publisher<T, S> {
+impl<T> Default for Publisher<T> {
     fn default() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<T, S> fmt::Debug for Publisher<T, S> {
+impl<T> fmt::Debug for Publisher<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Publisher")
     }
 }
 
-impl<T: Topic, S: Silo> Grain for Publisher<T, S> {
+impl<T: Topic> Grain for Publisher<T> {
     type Interface = TopicApi<T>;
     type Error = NoReply;
 }
 
-impl<T: Topic, S: Silo> Pinned for Publisher<T, S> {}
-
-/// The silo's client of the cluster's topic backend for subscribers: hands
-/// every subscription to a stream of `T` to that stream's [`Stream`]. Pin
-/// one on each silo, serving every key.
-pub struct Subscriber<T, S>(PhantomData<fn() -> (T, S)>);
-
-impl<T, S> Default for Subscriber<T, S> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<T, S> fmt::Debug for Subscriber<T, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Subscriber")
-    }
-}
-
-impl<T: Topic, S: Silo> Grain for Subscriber<T, S> {
-    type Interface = SubscriptionApi<T, BufferOf<S>>;
-    type Error = NoReply;
-}
-
-impl<T: Topic, S: Silo> Pinned for Subscriber<T, S> {}
-
-/// The continuation delivering items of a stream to `subscriber`, as `R`
-/// built with `context`; `None` when the silo has no network or cannot
-/// encode them.
-fn continuation<S, T, J, R>(
-    silo: &'static S,
-    subscriber: &GrainId<J>,
-    context: &R::Context,
-) -> Option<Continuation<BufferOf<S>>>
-where
-    S: Silo,
-    T: Topic,
-    J: GrainInterface,
-    R: Delivery<T>,
-    CodecOf<S>: Encode<J::Key> + Encode<R::Context>,
-{
-    let network = silo.network()?;
-    Some(Continuation {
-        interface: Fingerprint::interface::<J>(),
-        version: J::VERSION,
-        key: encode(&network.codec, subscriber.key(), network.frame_limit)?,
-        message: Fingerprint::message::<R>(),
-        context: encode(&network.codec, context, network.frame_limit)?,
-    })
-}
-
-/// The request removing `subscriber`'s subscription.
-fn unsubscription<S, J>(
-    silo: &'static S,
-    subscriber: &GrainId<J>,
-) -> Option<Unsubscribe<BufferOf<S>>>
-where
-    S: Silo,
-    J: GrainInterface,
-    CodecOf<S>: Encode<J::Key>,
-{
-    let network = silo.network()?;
-    Some(Unsubscribe {
-        interface: Fingerprint::interface::<J>(),
-        key: encode(&network.codec, subscriber.key(), network.frame_limit)?,
-    })
-}
+impl<T: Topic> Pinned for Publisher<T> {}
 
 macro_rules! flavor {
     (
         $dispatch:ident,
         $messenger:ident,
+        $caller:ident,
         $on_silo:ident,
         $subscriptions:ident,
         $receive:ident,
+        $post:ident,
         $task:ty,
-        $deliver:ident,
         [$($send:tt)*],
-        [$($stream:tt)*],
+        [$($common:tt)*],
+        [$($frames:tt)*],
+        [$($forward:tt)*],
+        [$($deliver:tt)*],
         [$($subscriber:tt)*]
     ) => {
-        impl<T, S, R> $dispatch<Cx<S, StreamApi<T, BufferOf<S>>>, R> for Stream<T, S>
-        where
-            T: Topic,
-            S: Silo,
-            R: Respond<Subscribe<BufferOf<S>>>
-                + Respond<Unsubscribe<BufferOf<S>>>
-                + Respond<Publish<T>>
-                $($send)*,
-            Cx<S, StreamApi<T, BufferOf<S>>>: $on_silo<LocalStreamApi<T, S>, Fanout<T, S>>,
-            $($stream)*
-        {
-            fn access(request: &StreamRequest<T, BufferOf<S>>) -> Access {
-                match request {
-                    StreamRequest::Publish(_) => Access::Read,
-                    StreamRequest::Subscribe(_) | StreamRequest::Unsubscribe(_) => Access::Write,
-                }
-            }
-
-            async fn dispatch(
-                &mut self,
-                request: StreamRequest<T, BufferOf<S>>,
-                cx: &mut Cx<S, StreamApi<T, BufferOf<S>>>,
-                responder: &mut R,
-            ) -> Result<(), Infallible> {
-                match request {
-                    StreamRequest::Subscribe(Subscribe { subscriber }) => {
-                        self.subscribe(subscriber);
-                        Respond::<Subscribe<BufferOf<S>>>::respond(responder, ());
-                    }
-                    StreamRequest::Unsubscribe(Unsubscribe { interface, key }) => {
-                        self.unsubscribe(interface, key.as_ref());
-                        Respond::<Unsubscribe<BufferOf<S>>>::respond(responder, ());
-                    }
-                    publish @ StreamRequest::Publish(_) => {
-                        return $dispatch::query(&*self, publish, cx, responder)
-                            .await
-                            .unwrap_or(Ok(()));
-                    }
-                }
-                Ok(())
-            }
-
-            async fn query(
-                &self,
-                request: StreamRequest<T, BufferOf<S>>,
-                cx: &mut Cx<S, StreamApi<T, BufferOf<S>>>,
-                responder: &mut R,
-            ) -> Result<Result<(), Infallible>, StreamRequest<T, BufferOf<S>>> {
-                let StreamRequest::Publish(Publish(item)) = request else {
-                    return Err(request);
-                };
-                Respond::<Publish<T>>::respond(responder, ());
-                let stream = cx.id().key().clone();
-                let fanout = Fanout {
-                    item,
-                    subscribers: self.subscribers.clone(),
-                };
-                let _locals_gone = $on_silo::<LocalStreamApi<T, S>, Fanout<T, S>>::call_local(
-                    cx, &stream, fanout,
-                )
-                .await;
-                Ok(Ok(()))
+        impl<T: Topic, S: Silo> Fanout<T, S, $task> {
+            /// Also know the subscribers of interface `J` that receive items
+            /// as message `R`.
+            #[must_use]
+            pub fn knowing<J, R>(mut self) -> Self
+            where
+                S: Route<SubscribersApi<T, J, R>>,
+                T::Key: Hash,
+                J: Accepts<R>,
+                R: Delivery<T>,
+                CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+                $($common)*
+                $($forward)*
+            {
+                self.types.insert(
+                    SubscriberType::of::<T, J, R>().interface,
+                    |silo, stream, item| {
+                        Box::pin(async move {
+                            let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream);
+                            let _undelivered =
+                                Client::new(silo).$post(&subscribers, Publish(item)).await;
+                        })
+                    },
+                );
+                self
             }
         }
 
-        impl<T, S, R> $dispatch<Cx<S, LocalStreamApi<T, S>>, R> for Locals<T, S>
-        where
-            T: Topic<Item: Clone>,
-            S: Silo,
-            R: Respond<Attach<T, S>> + Respond<Detach> + Respond<Fanout<T, S>> $($send)*,
-            CodecOf<S>: Encode<T::Item>,
-            $($stream)*
-        {
-            fn access(request: &LocalStreamRequest<T, S>) -> Access {
-                match request {
-                    LocalStreamRequest::Fanout(_) => Access::Read,
-                    LocalStreamRequest::Attach(_) | LocalStreamRequest::Detach(_) => Access::Write,
-                }
-            }
-
-            async fn dispatch(
-                &mut self,
-                request: LocalStreamRequest<T, S>,
-                cx: &mut Cx<S, LocalStreamApi<T, S>>,
-                responder: &mut R,
-            ) -> Result<(), Infallible> {
-                let stream = cx.id().key().clone();
-                match request {
-                    LocalStreamRequest::Attach(Attach(attachment)) => {
-                        self.attach(&stream, attachment);
-                        Respond::<Attach<T, S>>::respond(responder, ());
-                    }
-                    LocalStreamRequest::Detach(Detach { interface, key }) => {
-                        self.detach(&stream, interface, &*key);
-                        Respond::<Detach>::respond(responder, ());
-                    }
-                    fanout @ LocalStreamRequest::Fanout(_) => {
-                        return $dispatch::query(&*self, fanout, cx, responder)
-                            .await
-                            .unwrap_or(Ok(()));
-                    }
-                }
-                Ok(())
-            }
-
-            async fn query(
-                &self,
-                request: LocalStreamRequest<T, S>,
-                cx: &mut Cx<S, LocalStreamApi<T, S>>,
-                responder: &mut R,
-            ) -> Result<Result<(), Infallible>, LocalStreamRequest<T, S>> {
-                let LocalStreamRequest::Fanout(Fanout { item, subscribers }) = request else {
-                    return Err(request);
-                };
-                Respond::<Fanout<T, S>>::respond(responder, ());
-                let silo = cx.silo();
-                let stream = cx.id().key().clone();
-                let others = self.fan_out(silo, &stream, &item, subscribers);
-                if others.is_empty() {
-                    return Ok(Ok(()));
-                }
-                let Some((me, item)) = silo.network().and_then(|network| {
-                    let item = encode_item::<S, T>(&network.codec, &item, network.frame_limit)?;
-                    Some((network.me.clone(), item))
-                }) else {
-                    return Ok(Ok(()));
-                };
-                let client = Client::new(silo);
-                for subscriber in &others {
-                    let frame = delivery_frame::<S>(subscriber, &item);
-                    let _ingress_gone = client.$receive(me.clone(), frame).await;
-                }
-                Ok(Ok(()))
-            }
-        }
-
-        impl<T, S, R> $dispatch<Cx<S, TopicApi<T>>, R> for Publisher<T, S>
+        impl<T, S, R> $dispatch<Cx<S, TopicApi<T>>, R> for Publisher<T>
         where
             T: Topic,
             S: Silo,
             R: Respond<Publish<T>> $($send)*,
-            Cx<S, TopicApi<T>>: $messenger<StreamApi<T, BufferOf<S>>, Publish<T>>,
-            $($stream)*
+            Cx<S, TopicApi<T>>: $messenger<StreamApi<T>, Publish<T>>,
+            $($common)*
         {
             fn access(_: &Publish<T>) -> Access {
                 Access::Read
@@ -933,7 +466,7 @@ macro_rules! flavor {
                 cx: &mut Cx<S, TopicApi<T>>,
                 responder: &mut R,
             ) -> Result<Result<(), NoReply>, Publish<T>> {
-                let stream = GrainId::<StreamApi<T, BufferOf<S>>>::new(cx.id().key().clone());
+                let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
                 if $messenger::send(cx, &stream, request).await.is_err() {
                     return Ok(Err(NoReply));
                 }
@@ -942,23 +475,92 @@ macro_rules! flavor {
             }
         }
 
-        impl<T, S, R> $dispatch<Cx<S, SubscriptionApi<T, BufferOf<S>>>, R> for Subscriber<T, S>
+        impl<T, S, R> $dispatch<Cx<S, StreamApi<T>>, R> for Stream<T>
         where
             T: Topic,
             S: Silo,
-            R: Respond<Subscribe<BufferOf<S>>> + Respond<Unsubscribe<BufferOf<S>>> $($send)*,
-            Cx<S, SubscriptionApi<T, BufferOf<S>>>: $messenger<StreamApi<T, BufferOf<S>>, Subscribe<BufferOf<S>>>
-                + $messenger<StreamApi<T, BufferOf<S>>, Unsubscribe<BufferOf<S>>>,
-            $($stream)*
+            R: Respond<Publish<T>> + Respond<Enlist> $($send)*,
+            Cx<S, StreamApi<T>>: $on_silo<FanoutApi<T>, Spread<T>> + $on_silo<FanoutApi<T>, Reaches>,
+            $($common)*
         {
-            fn access(_: &SubscriptionRequest<BufferOf<S>>) -> Access {
+            fn access(request: &StreamRequest<T>) -> Access {
+                match request {
+                    StreamRequest::Publish(_) => Access::Read,
+                    StreamRequest::Enlist(_) => Access::Write,
+                }
+            }
+
+            async fn dispatch(
+                &mut self,
+                request: StreamRequest<T>,
+                cx: &mut Cx<S, StreamApi<T>>,
+                responder: &mut R,
+            ) -> Result<(), NoReply> {
+                match request {
+                    StreamRequest::Enlist(Enlist(subscribers)) => {
+                        let stream = cx.id().key().clone();
+                        let reached = $on_silo::<FanoutApi<T>, Reaches>::call_local(
+                            cx,
+                            &stream,
+                            Reaches(subscribers),
+                        )
+                        .await?;
+                        if !reached {
+                            return Err(NoReply);
+                        }
+                        self.enlist(subscribers);
+                        Respond::<Enlist>::respond(responder, ());
+                        Ok(())
+                    }
+                    publish @ StreamRequest::Publish(_) => {
+                        $dispatch::query(&*self, publish, cx, responder)
+                            .await
+                            .unwrap_or(Ok(()))
+                    }
+                }
+            }
+
+            async fn query(
+                &self,
+                request: StreamRequest<T>,
+                cx: &mut Cx<S, StreamApi<T>>,
+                responder: &mut R,
+            ) -> Result<Result<(), NoReply>, StreamRequest<T>> {
+                let StreamRequest::Publish(Publish(item)) = request else {
+                    return Err(request);
+                };
+                Respond::<Publish<T>>::respond(responder, ());
+                if self.types.is_empty() {
+                    return Ok(Ok(()));
+                }
+                let stream = cx.id().key().clone();
+                let spread = Spread {
+                    item,
+                    types: self.types.clone(),
+                };
+                let _fanout_gone =
+                    $on_silo::<FanoutApi<T>, Spread<T>>::call_local(cx, &stream, spread).await;
+                Ok(Ok(()))
+            }
+        }
+
+        impl<T, S, R> $dispatch<Cx<S, FanoutApi<T>>, R> for Fanout<T, S, $task>
+        where
+            T: Topic<Item: Clone>,
+            S: Route<SpawnApi<$task>>,
+            R: Respond<Spread<T>> + Respond<Reaches> $($send)*,
+            CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+            $($common)*
+            $($frames)*
+        {
+            fn access(_: &FanoutRequest<T>) -> Access {
                 Access::Read
             }
 
             async fn dispatch(
                 &mut self,
-                request: SubscriptionRequest<BufferOf<S>>,
-                cx: &mut Cx<S, SubscriptionApi<T, BufferOf<S>>>,
+                request: FanoutRequest<T>,
+                cx: &mut Cx<S, FanoutApi<T>>,
                 responder: &mut R,
             ) -> Result<(), NoReply> {
                 $dispatch::query(&*self, request, cx, responder)
@@ -968,39 +570,134 @@ macro_rules! flavor {
 
             async fn query(
                 &self,
-                request: SubscriptionRequest<BufferOf<S>>,
-                cx: &mut Cx<S, SubscriptionApi<T, BufferOf<S>>>,
+                request: FanoutRequest<T>,
+                cx: &mut Cx<S, FanoutApi<T>>,
                 responder: &mut R,
-            ) -> Result<Result<(), NoReply>, SubscriptionRequest<BufferOf<S>>> {
-                let stream = GrainId::<StreamApi<T, BufferOf<S>>>::new(cx.id().key().clone());
-                let sent = match request {
-                    SubscriptionRequest::Subscribe(msg) => {
-                        let sent = $messenger::send(cx, &stream, msg).await.is_ok();
-                        Respond::<Subscribe<BufferOf<S>>>::respond(responder, ());
-                        sent
-                    }
-                    SubscriptionRequest::Unsubscribe(msg) => {
-                        let sent = $messenger::send(cx, &stream, msg).await.is_ok();
-                        Respond::<Unsubscribe<BufferOf<S>>>::respond(responder, ());
-                        sent
+            ) -> Result<Result<(), NoReply>, FanoutRequest<T>> {
+                let silo = cx.silo();
+                let Spread { item, types } = match request {
+                    FanoutRequest::Spread(spread) => spread,
+                    FanoutRequest::Reaches(Reaches(subscribers)) => {
+                        let reached = silo.network().is_some()
+                            || self.types.contains_key(&subscribers.interface);
+                        Respond::<Reaches>::respond(responder, reached);
+                        return Ok(Ok(()));
                     }
                 };
-                Ok(if sent { Ok(()) } else { Err(NoReply) })
+                Respond::<Spread<T>>::respond(responder, ());
+                let stream = cx.id().key().clone();
+                let mut unknown = Vec::new();
+                for subscribers in types {
+                    match self.types.get(&subscribers.interface) {
+                        Some(forward) => run(silo, forward(silo, stream.clone(), item.clone())),
+                        None => unknown.push(subscribers),
+                    }
+                }
+                let Some(me) = silo.network().map(|network| network.me.clone()) else {
+                    return Ok(Ok(()));
+                };
+                let item = Publish(item);
+                let frames: Vec<_> = unknown
+                    .into_iter()
+                    .filter_map(|subscribers| delivery_frame(silo, subscribers, &stream, &item))
+                    .collect();
+                let client = Client::new(silo);
+                for frame in frames {
+                    let _ingress_gone = client.$receive(me.clone(), frame).await;
+                }
+                Ok(Ok(()))
+            }
+        }
+
+        impl<T, S, J, M, R> $dispatch<Cx<S, SubscribersApi<T, J, M>>, R> for Subscribers<T, J, M>
+        where
+            T: Topic<Item: Clone>,
+            S: Route<J> + Route<SpawnApi<$task>>,
+            J: Accepts<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M>>,
+            M: Delivery<T>,
+            R: Respond<Subscribe<J::Key, M::Context>>
+                + Respond<Unsubscribe<J::Key>>
+                + Respond<Publish<T>>
+                $($send)*,
+            Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
+            $($common)*
+            $($deliver)*
+        {
+            fn access(request: &SubscribersRequest<T, J::Key, M::Context>) -> Access {
+                match request {
+                    SubscribersRequest::Publish(_) => Access::Read,
+                    SubscribersRequest::Subscribe(_) | SubscribersRequest::Unsubscribe(_) => {
+                        Access::Write
+                    }
+                }
+            }
+
+            async fn dispatch(
+                &mut self,
+                request: SubscribersRequest<T, J::Key, M::Context>,
+                cx: &mut Cx<S, SubscribersApi<T, J, M>>,
+                responder: &mut R,
+            ) -> Result<(), NoReply> {
+                match request {
+                    SubscribersRequest::Subscribe(Subscribe { subscriber, context }) => {
+                        let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
+                        let enlist = Enlist(SubscriberType::of::<T, J, M>());
+                        $caller::call(cx, &stream, enlist)
+                            .await
+                            .map_err(|_| NoReply)?
+                            .await?;
+                        self.subscribe(subscriber, context);
+                        Respond::<Subscribe<J::Key, M::Context>>::respond(responder, ());
+                        Ok(())
+                    }
+                    SubscribersRequest::Unsubscribe(Unsubscribe { subscriber }) => {
+                        self.unsubscribe(&subscriber);
+                        Respond::<Unsubscribe<J::Key>>::respond(responder, ());
+                        Ok(())
+                    }
+                    publish @ SubscribersRequest::Publish(_) => {
+                        $dispatch::query(&*self, publish, cx, responder)
+                            .await
+                            .unwrap_or(Ok(()))
+                    }
+                }
+            }
+
+            fn query(
+                &self,
+                request: SubscribersRequest<T, J::Key, M::Context>,
+                cx: &mut Cx<S, SubscribersApi<T, J, M>>,
+                responder: &mut R,
+            ) -> impl Future<
+                Output = Result<Result<(), NoReply>, SubscribersRequest<T, J::Key, M::Context>>,
+            > $($send)* {
+                let SubscribersRequest::Publish(Publish(item)) = request else {
+                    return ready(Err(request));
+                };
+                let silo = cx.silo();
+                for (subscriber, context) in &self.subscribers {
+                    let subscriber = GrainId::<J>::new(subscriber.clone());
+                    let delivery = M::from((context.clone(), item.clone()));
+                    let sent = Client::new(silo).$post(&subscriber, delivery);
+                    let task: $task = Box::pin(async move {
+                        let _undelivered = sent.await;
+                    });
+                    run(silo, task);
+                }
+                Respond::<Publish<T>>::respond(responder, ());
+                ready(Ok(Ok(())))
             }
         }
 
         impl<S, I, T, J, R> $subscriptions<T, J, R> for Cx<S, I>
         where
-            S: Silo + Route<SpawnApi<$task>>,
+            S: Silo,
             I: GrainInterface,
             T: Topic,
-            J: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send + Sync>,
-            R: Delivery<T, Context: Send + Sync>,
-            CodecOf<S>: Encode<J::Key> + Encode<R::Context>,
-            Self: $on_silo<SubscriptionApi<T, BufferOf<S>>, Subscribe<BufferOf<S>>>
-                + $on_silo<SubscriptionApi<T, BufferOf<S>>, Unsubscribe<BufferOf<S>>>
-                + $on_silo<LocalStreamApi<T, S>, Attach<T, S>>
-                + $on_silo<LocalStreamApi<T, S>, Detach>,
+            J: Accepts<R> + GrainInterface<Placement: Remote>,
+            R: Delivery<T>,
+            Self: $caller<SubscribersApi<T, J, R>, Subscribe<J::Key, R::Context>>
+                + $caller<SubscribersApi<T, J, R>, Unsubscribe<J::Key>>,
             $($subscriber)*
         {
             fn subscribe(
@@ -1009,36 +706,17 @@ macro_rules! flavor {
                 subscriber: &GrainId<J>,
                 context: R::Context,
             ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> $($send)* {
-                let continuation = continuation::<S, T, J, R>(self.silo(), subscriber, &context);
-                let attachment: Box<dyn Attachment<T, S>> = Box::new(Typed::<S, T, J, R, $task> {
+                let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
+                let subscribe = Subscribe {
                     subscriber: subscriber.key().clone(),
                     context: context.clone(),
-                    continuation: continuation.clone(),
-                    task: $deliver::<S, T, J, R>,
-                });
-                let stream = stream.clone();
+                };
                 async move {
-                    let attached = $on_silo::<LocalStreamApi<T, S>, Attach<T, S>>::call_local(
-                        self,
-                        &stream,
-                        Attach(attachment),
-                    )
-                    .await;
-                    let subscribed = match continuation {
-                        Some(subscriber) => {
-                            $on_silo::<SubscriptionApi<T, BufferOf<S>>, Subscribe<BufferOf<S>>>::call_local(
-                                self,
-                                &stream,
-                                Subscribe { subscriber },
-                            )
-                            .await
-                        }
-                        None => Ok(()),
+                    let subscribed = match $caller::call(self, &subscribers, subscribe).await {
+                        Ok(pending) => pending.await,
+                        Err(_) => Err(NoReply),
                     };
-                    match (attached, subscribed) {
-                        (Ok(()), Ok(())) => Ok(()),
-                        (Err(NoReply), _) | (_, Err(NoReply)) => Err(Undelivered::new(context)),
-                    }
+                    subscribed.map_err(|NoReply| Undelivered::new(context))
                 }
             }
 
@@ -1047,30 +725,16 @@ macro_rules! flavor {
                 stream: &T::Key,
                 subscriber: &GrainId<J>,
             ) -> impl Future<Output = Result<(), Undelivered<()>>> $($send)* {
-                let unsubscribe = unsubscription(self.silo(), subscriber);
-                let detach = Detach {
-                    interface: Fingerprint::interface::<J>(),
-                    key: Box::new(subscriber.key().clone()),
+                let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
+                let unsubscribe = Unsubscribe {
+                    subscriber: subscriber.key().clone(),
                 };
-                let stream = stream.clone();
                 async move {
-                    let detached = $on_silo::<LocalStreamApi<T, S>, Detach>::call_local(
-                        self, &stream, detach,
-                    )
-                    .await;
-                    let unsubscribed = match unsubscribe {
-                        Some(msg) => {
-                            $on_silo::<SubscriptionApi<T, BufferOf<S>>, Unsubscribe<BufferOf<S>>>::call_local(
-                                self, &stream, msg,
-                            )
-                            .await
-                        }
-                        None => Ok(()),
+                    let unsubscribed = match $caller::call(self, &subscribers, unsubscribe).await {
+                        Ok(pending) => pending.await,
+                        Err(_) => Err(NoReply),
                     };
-                    match (detached, unsubscribed) {
-                        (Ok(()), Ok(())) => Ok(()),
-                        (Err(NoReply), _) | (_, Err(NoReply)) => Err(Undelivered::new(())),
-                    }
+                    unsubscribed.map_err(|NoReply| Undelivered::new(()))
                 }
             }
         }
@@ -1080,39 +744,62 @@ macro_rules! flavor {
 flavor!(
     LocalDispatch,
     LocalMessenger,
+    LocalCaller,
     LocalOnSilo,
     LocalSubscriptions,
     receive_local,
+    post_local,
     LocalTask,
-    deliver_local,
     [],
     [],
-    [S: Route<J>,]
+    [],
+    [],
+    [],
+    []
 );
 
 flavor!(
     Dispatch,
     Messenger,
+    Caller,
     OnSilo,
     Subscriptions,
     receive,
+    post,
     SendTask,
-    deliver_shared,
     [+ Send],
     [
         S: Sync,
         T::Key: Send + Sync,
         T::Item: Send,
+    ],
+    [
         crate::host::ChannelsOf<S>: crate::binding::SendChannels,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
-        S: Route<J> + Sync,
-        T::Key: Send + Sync,
-        T::Item: Send,
-        Self: Send,
+        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
+        Envelope<SubscribersApi<T, J, R>, S>: Send,
+        Envelope<crate::ActivatorApi<SubscribersApi<T, J, R>, S>, S>: Send,
+        crate::host::Mailbox<SubscribersApi<T, J, R>, S>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<SubscribersApi<T, J, R>, S>, S>: Send,
+        crate::host::Resolution<SubscribersApi<T, J, R>, S>: Send,
+        crate::host::Resolver<SubscribersApi<T, J, R>, S>: Send,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        crate::host::ReplySender<S>: Send,
+        crate::host::ReplyReceiver<S>: Send,
+        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
+        Envelope<crate::CallsApi<S>, S>: Send,
+        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    ],
+    [
+        T::Item: Sync,
+        J::Key: Send + Sync,
+        M: Send,
+        M::Context: Send + Sync,
         crate::host::ChannelsOf<S>: crate::binding::SendChannels,
         Envelope<J, S>: Send,
         Envelope<crate::ActivatorApi<J, S>, S>: Send,
@@ -1122,5 +809,17 @@ flavor!(
         crate::host::Resolver<J, S>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
+        crate::host::ReplyReceiver<S>: Send,
+        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
+        Envelope<crate::CallsApi<S>, S>: Send,
+        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    ],
+    [
+        S: Sync,
+        T::Key: Send + Sync,
+        J::Key: Send,
+        R::Context: Send,
+        Self: Send,
     ]
 );

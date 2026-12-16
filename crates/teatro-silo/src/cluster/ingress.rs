@@ -451,7 +451,7 @@ macro_rules! flavor {
                         let payload = frame.payload.as_ref();
                         let to = frame.continuation.as_ref();
                         let request = match (header.kind, to) {
-                            (Kind::Send | Kind::Call(_), _) => {
+                            (Kind::Send | Kind::Call(_) | Kind::Delivery, _) => {
                                 I::decode_request(codec, header.message, payload)
                             }
                             (Kind::Outcome, Some(to)) => {
@@ -460,13 +460,9 @@ macro_rules! flavor {
                             (Kind::NoOutcome, Some(to)) => {
                                 I::decode_outcome(codec, header.message, to.context.as_ref(), None)
                             }
-                            (Kind::Delivery, Some(to)) => {
-                                I::decode_delivery(codec, header.message, to.context.as_ref(), payload)
-                            }
                             (
                                 Kind::Outcome
                                 | Kind::NoOutcome
-                                | Kind::Delivery
                                 | Kind::Reply(_)
                                 | Kind::NoReply(_)
                                 | Kind::Moved,

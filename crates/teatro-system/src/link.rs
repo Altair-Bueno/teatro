@@ -26,8 +26,9 @@ pub enum Kind {
     /// A call whose outcome goes to the frame's [`Continuation`] produced no
     /// reply.
     NoOutcome,
-    /// An item published on a topic, delivered to the subscriber named by
-    /// the frame's [`Continuation`].
+    /// An item published on a topic, for the grain keeping one type of its
+    /// subscribers. The silo sending it may not know that type, nor where it
+    /// is hosted, so a silo that does not serve it passes it on.
     Delivery,
     /// The grain the frame names lives on the silo in [`Frame::peer`]:
     /// the receiver's view of it was stale.

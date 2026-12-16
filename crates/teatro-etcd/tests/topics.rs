@@ -43,7 +43,8 @@ use teatro::system::Receive;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
-use teatro::system::SubscriptionApi;
+use teatro::system::StreamApi;
+use teatro::system::SubscribersApi;
 use teatro::system::Subscriptions;
 use teatro::system::TopicApi;
 use teatro_etcd::EtcdConfig;
@@ -56,11 +57,11 @@ use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
 use teatro_silo::Exposed;
+use teatro_silo::Fanout;
+use teatro_silo::FanoutApi;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
-use teatro_silo::LocalStreamApi;
-use teatro_silo::Locals;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
 use teatro_silo::Route;
@@ -69,8 +70,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Stream;
-use teatro_silo::StreamApi;
-use teatro_silo::Subscriber;
+use teatro_silo::Subscribers;
 use teatro_silo::conformance::KitLink;
 use teatro_silo::conformance::KitPeer;
 use teatro_silo::shared;
@@ -122,7 +122,7 @@ impl Message for Logged {
 }
 
 /// A silo joining or leaving.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Seen(Presence<KitPeer>);
 
 impl Message for Seen {
@@ -193,22 +193,11 @@ impl DecodeRequest<Postcard> for WatcherApi {
             m if m == Fingerprint::message::<Logged>() => Decode::<Logged>::decode(codec, payload)
                 .map(Into::into)
                 .map_err(DecodeError::Codec),
+            m if m == Fingerprint::message::<Seen>() => Decode::<Seen>::decode(codec, payload)
+                .map(Into::into)
+                .map_err(DecodeError::Codec),
             _ => Err(DecodeError::UnknownMessage),
         }
-    }
-
-    fn decode_delivery(
-        codec: &Postcard,
-        message: Fingerprint,
-        _: &[u8],
-        item: &[u8],
-    ) -> Result<WatcherRequest, DecodeError<postcard::Error>> {
-        if message == Fingerprint::message::<Seen>() {
-            let presence =
-                Decode::<Presence<KitPeer>>::decode(codec, item).map_err(DecodeError::Codec)?;
-            return Ok(Seen(presence).into());
-        }
-        Err(DecodeError::UnknownMessage)
     }
 }
 
@@ -299,10 +288,11 @@ struct Pool {
     watchers: Host<WatcherApi, Self>,
     watcher_store: Host<StoreApi<Watcher>, Self>,
     peers: Host<TopicApi<Peers>, Self>,
-    peer_subscriptions: Host<SubscriptionApi<Peers, Vec<u8>>, Self>,
-    peer_streams: Host<StreamApi<Peers, Vec<u8>>, Self>,
-    peer_locals: Host<LocalStreamApi<Peers, Self>, Self>,
-    peer_store: Host<StoreApi<Stream<Peers, Self>>, Self>,
+    peer_streams: Host<StreamApi<Peers>, Self>,
+    peer_fanout: Host<FanoutApi<Peers>, Self>,
+    peer_subscribers: Host<SubscribersApi<Peers, WatcherApi, Seen>, Self>,
+    peer_subscriber_store: Host<StoreApi<Subscribers<Peers, WatcherApi, Seen>>, Self>,
+    peer_store: Host<StoreApi<Stream<Peers>>, Self>,
     directory: Host<Dir, Self>,
     network: Option<Network<Self>>,
 }
@@ -342,10 +332,11 @@ routes! {
     WatcherApi => watchers,
     StoreApi<Watcher> => watcher_store,
     TopicApi<Peers> => peers,
-    SubscriptionApi<Peers, Vec<u8>> => peer_subscriptions,
-    StreamApi<Peers, Vec<u8>> => peer_streams,
-    LocalStreamApi<Peers, Pool> => peer_locals,
-    StoreApi<Stream<Peers, Pool>> => peer_store,
+    StreamApi<Peers> => peer_streams,
+    FanoutApi<Peers> => peer_fanout,
+    SubscribersApi<Peers, WatcherApi, Seen> => peer_subscribers,
+    StoreApi<Subscribers<Peers, WatcherApi, Seen>> => peer_subscriber_store,
+    StoreApi<Stream<Peers>> => peer_store,
     Dir => directory,
 }
 
@@ -480,17 +471,21 @@ fn member(
         shared::pin_all(&mut boot, config(), MemoryStore::<Watcher>::default())
     });
     let peer_store = share(shared.map(|other| &other.peer_store), || {
+        shared::pin_all(&mut boot, config(), MemoryStore::<Stream<Peers>>::default())
+    });
+    let peer_subscriber_store = share(shared.map(|other| &other.peer_subscriber_store), || {
         shared::pin_all(
             &mut boot,
             config(),
-            MemoryStore::<Stream<Peers, Pool>>::default(),
+            MemoryStore::<Subscribers<Peers, WatcherApi, Seen>>::default(),
         )
     });
     let links = shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(me, peers));
     let directory = shared::pin_all(&mut boot, config(), etcd);
     let mut exposed = Exposed::new();
     shared::expose::<WatcherApi, Pool>(&mut exposed);
-    shared::expose::<StreamApi<Peers, Vec<u8>>, Pool>(&mut exposed);
+    shared::expose::<StreamApi<Peers>, Pool>(&mut exposed);
+    shared::expose::<SubscribersApi<Peers, WatcherApi, Seen>, Pool>(&mut exposed);
     let joining = Joining {
         me,
         codec: Postcard,
@@ -508,14 +503,18 @@ fn member(
         spawner: shared::spawner(&mut boot, config()),
         watchers: shared::host_virtual::<Watcher, _>(&mut boot, config()),
         watcher_store,
-        peers: shared::pin_all(&mut boot, config(), Publisher::<Peers, Pool>::default()),
-        peer_subscriptions: shared::pin_all(
+        peers: shared::pin_all(&mut boot, config(), Publisher::<Peers>::default()),
+        peer_streams: shared::host_virtual::<Stream<Peers>, _>(&mut boot, config()),
+        peer_fanout: shared::pin_all(
             &mut boot,
             config(),
-            Subscriber::<Peers, Pool>::default(),
+            Fanout::<Peers, Pool, SendTask>::default().knowing::<WatcherApi, Seen>(),
         ),
-        peer_streams: shared::host_virtual::<Stream<Peers, Pool>, _>(&mut boot, config()),
-        peer_locals: shared::pin_all(&mut boot, config(), Locals::<Peers, Pool>::default()),
+        peer_subscribers: shared::host_virtual::<Subscribers<Peers, WatcherApi, Seen>, _>(
+            &mut boot,
+            config(),
+        ),
+        peer_subscriber_store,
         peer_store,
         directory,
         network: Some(network),

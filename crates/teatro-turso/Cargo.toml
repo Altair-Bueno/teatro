@@ -16,7 +16,7 @@ turso = { workspace = true }
 
 [dev-dependencies]
 teatro = { workspace = true }
-teatro-silo = { workspace = true }
+teatro-silo = { workspace = true, features = ["serde"] }
 teatro-std = { path = "../teatro-std" }
 example-cloud-to-things = { path = "../example-cloud-to-things" }
 embedded-hal-async = { workspace = true }

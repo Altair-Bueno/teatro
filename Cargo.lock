@@ -2792,6 +2792,7 @@ dependencies = [
  "bon",
  "futures-util",
  "hashbrown 0.17.2",
+ "serde",
  "teatro",
 ]
 

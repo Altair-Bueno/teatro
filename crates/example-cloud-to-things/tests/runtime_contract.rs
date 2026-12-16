@@ -122,7 +122,6 @@ use teatro::system::Register;
 use teatro::system::Release;
 use teatro::system::ReminderName;
 use teatro::system::Start;
-use teatro::system::Subscribe;
 use teatro::system::TimerApi;
 use teatro::system::TopicApi;
 use teatro::system::Transmit;
@@ -1223,9 +1222,6 @@ impl<I: GrainInterface> Router<I> {
                 I::decode_outcome(&Postcard, message, &to.context, Some(&frame.payload))
             }
             (Kind::NoOutcome, Some(to)) => I::decode_outcome(&Postcard, message, &to.context, None),
-            (Kind::Delivery, Some(to)) => {
-                I::decode_delivery(&Postcard, message, &to.context, &frame.payload)
-            }
             _ => I::decode_request(&Postcard, message, &frame.payload),
         };
         Some((GrainId::new(key), request.ok()?))
@@ -1979,7 +1975,7 @@ impl GrainInterface for OperatorApi {
 }
 
 /// A dead letter, delivered with the shift the console subscribed for.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct LetterReceived {
     shift: u8,
     letter: DeviceDisconnected,
@@ -2004,74 +2000,53 @@ impl From<(u8, DeviceDisconnected)> for LetterReceived {
 
 impl DecodeRequest<Postcard> for OperatorApi {
     fn decode_request(
-        _: &Postcard,
-        _: Fingerprint,
-        _: &[u8],
-    ) -> Result<LetterReceived, DecodeError<postcard::Error>> {
-        Err(DecodeError::UnknownMessage)
-    }
-
-    fn decode_delivery(
         codec: &Postcard,
         message: Fingerprint,
-        context: &[u8],
-        item: &[u8],
+        payload: &[u8],
     ) -> Result<LetterReceived, DecodeError<postcard::Error>> {
         if message != Fingerprint::message::<LetterReceived>() {
             return Err(DecodeError::UnknownMessage);
         }
-        let shift = Decode::<u8>::decode(codec, context).map_err(DecodeError::Codec)?;
-        let letter =
-            Decode::<DeviceDisconnected>::decode(codec, item).map_err(DecodeError::Codec)?;
-        Ok(LetterReceived::from((shift, letter)))
+        codec.decode(payload).map_err(DecodeError::Codec)
     }
 }
 
+/// Builds the frame carrying an item to one subscriber.
+type Deliver = Box<dyn Fn(&DeviceDisconnected) -> Frame<Bytes, Peer>>;
+
+/// One subscriber of [`DeadLetterTopic`].
+struct Subscription {
+    stream: DeviceId,
+    interface: Fingerprint,
+    key: Bytes,
+    deliver: Deliver,
+}
+
 /// The dead-letter topic's backend, also standing in for the subscribing
-/// grain's context: it keeps one `Subscribe` per stream and subscriber, and
-/// sends a delivery frame to each when an item is published.
+/// grain's context: it keeps one subscription per stream and subscriber, and
+/// sends each its own message when an item is published.
 #[derive(Default)]
 struct DeadLetterTopic {
-    subscriptions: Vec<(DeviceId, Subscribe<Bytes>)>,
+    subscriptions: Vec<Subscription>,
 }
 
 impl DeadLetterTopic {
     fn publish(&self, stream: DeviceId, item: &DeviceDisconnected, wire: &Wire) {
-        let subscribers = self
-            .subscriptions
-            .iter()
-            .filter(|(at, _)| *at == stream)
-            .map(|(_, Subscribe { subscriber })| subscriber);
-        for subscriber in subscribers {
-            let frame = Frame {
-                header: Header {
-                    interface: subscriber.interface,
-                    version: subscriber.version,
-                    message: subscriber.message,
-                    kind: Kind::Delivery,
-                    ttl: None,
-                    hops: 0,
-                },
-                key: subscriber.key.clone(),
-                payload: encoded(item).unwrap_or_default(),
-                continuation: Some(subscriber.clone()),
-                peer: None::<Peer>,
-            };
-            wire.push(encoded(&frame).unwrap_or_default());
+        for subscription in self.subscriptions.iter().filter(|at| at.stream == stream) {
+            wire.push(encoded(&(subscription.deliver)(item)).unwrap_or_default());
         }
     }
 
     fn forget(&mut self, stream: DeviceId, interface: Fingerprint, key: &[u8]) {
-        self.subscriptions.retain(|(at, Subscribe { subscriber })| {
-            !(*at == stream && subscriber.interface == interface && subscriber.key == key)
-        });
+        self.subscriptions
+            .retain(|at| !(at.stream == stream && at.interface == interface && at.key == key));
     }
 }
 
 impl<J, R> LocalSubscriptions<DeadLetters, J, R> for DeadLetterTopic
 where
     J: Accepts<R> + GrainInterface<Placement: Remote, Key: Serialize>,
-    R: Delivery<DeadLetters, Context: Serialize>,
+    R: Delivery<DeadLetters> + Serialize,
 {
     fn subscribe(
         &mut self,
@@ -2079,19 +2054,31 @@ where
         subscriber: &GrainId<J>,
         context: R::Context,
     ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> {
-        let (Some(key), Some(encoded_context)) = (encoded(subscriber.key()), encoded(&context))
-        else {
+        let Some(key) = encoded(subscriber.key()) else {
             return ready(Err(Undelivered::new(context)));
         };
-        self.forget(*stream, Fingerprint::interface::<J>(), &key);
-        let subscriber = Continuation {
-            interface: Fingerprint::interface::<J>(),
-            version: J::VERSION,
+        let interface = Fingerprint::interface::<J>();
+        self.forget(*stream, interface, &key);
+        let to = key.clone();
+        self.subscriptions.push(Subscription {
+            stream: *stream,
+            interface,
             key,
-            message: Fingerprint::message::<R>(),
-            context: encoded_context,
-        };
-        self.subscriptions.push((*stream, Subscribe { subscriber }));
+            deliver: Box::new(move |item| Frame {
+                header: Header {
+                    interface,
+                    version: J::VERSION,
+                    message: Fingerprint::message::<R>(),
+                    kind: Kind::Send,
+                    ttl: None,
+                    hops: 0,
+                },
+                key: to.clone(),
+                payload: encoded(&R::from((context.clone(), *item))).unwrap_or_default(),
+                continuation: None,
+                peer: None,
+            }),
+        });
         ready(Ok(()))
     }
 

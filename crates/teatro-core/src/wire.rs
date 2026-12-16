@@ -92,22 +92,4 @@ pub trait DecodeRequest<D: Codec>: GrainInterface {
         let _ = (codec, message, context, reply);
         Err(DecodeError::UnknownMessage)
     }
-
-    /// Decode an item published on a topic this grain subscribed to into the
-    /// delivery message identified by `message`: the subscriber-supplied
-    /// `context` and the encoded `item`.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `message` is not a delivery this interface accepts, or the
-    /// context or item is invalid.
-    fn decode_delivery(
-        codec: &D,
-        message: Fingerprint,
-        context: &[u8],
-        item: &[u8],
-    ) -> Result<Self::Request, DecodeError<D::Error>> {
-        let _ = (codec, message, context, item);
-        Err(DecodeError::UnknownMessage)
-    }
 }

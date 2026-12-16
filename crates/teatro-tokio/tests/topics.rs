@@ -35,7 +35,8 @@ use teatro::system::Receive;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
-use teatro::system::SubscriptionApi;
+use teatro::system::StreamApi;
+use teatro::system::SubscribersApi;
 use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
@@ -47,11 +48,11 @@ use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
 use teatro_silo::Exposed;
+use teatro_silo::Fanout;
+use teatro_silo::FanoutApi;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
-use teatro_silo::LocalStreamApi;
-use teatro_silo::Locals;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
 use teatro_silo::Route;
@@ -59,8 +60,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Stream;
-use teatro_silo::StreamApi;
-use teatro_silo::Subscriber;
+use teatro_silo::Subscribers;
 use teatro_silo::conformance::KitClaims;
 use teatro_silo::conformance::KitClaimsApi;
 use teatro_silo::conformance::KitDirectory;
@@ -132,7 +132,7 @@ message!(Watch, "pool.listener.watch", bool);
 message!(Logged, "pool.listener.logged", Log);
 
 /// An item of [`Chatter`], with the context its listener subscribed with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Heard(u32, u32);
 
 impl Message for Heard {
@@ -159,7 +159,7 @@ impl From<Heard> for ListenerRequest {
 }
 
 /// A silo joining or leaving.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Seen(Presence<KitPeer>);
 
 impl Message for Seen {
@@ -225,27 +225,10 @@ impl DecodeRequest<Postcard> for ListenerApi {
             m if m == Fingerprint::message::<Unlisten>() => decode::<Unlisten>(payload),
             m if m == Fingerprint::message::<Watch>() => decode::<Watch>(payload),
             m if m == Fingerprint::message::<Logged>() => decode::<Logged>(payload),
+            m if m == Fingerprint::message::<Heard>() => decode::<Heard>(payload),
+            m if m == Fingerprint::message::<Seen>() => decode::<Seen>(payload),
             _ => Err(DecodeError::UnknownMessage),
         }
-    }
-
-    fn decode_delivery(
-        codec: &Postcard,
-        message: Fingerprint,
-        context: &[u8],
-        item: &[u8],
-    ) -> Result<ListenerRequest, DecodeError<postcard::Error>> {
-        if message == Fingerprint::message::<Heard>() {
-            let context = Decode::<u32>::decode(codec, context).map_err(DecodeError::Codec)?;
-            let item = Decode::<u32>::decode(codec, item).map_err(DecodeError::Codec)?;
-            return Ok(Heard(context, item).into());
-        }
-        if message == Fingerprint::message::<Seen>() {
-            let presence =
-                Decode::<Presence<KitPeer>>::decode(codec, item).map_err(DecodeError::Codec)?;
-            return Ok(Seen(presence).into());
-        }
-        Err(DecodeError::UnknownMessage)
     }
 }
 
@@ -365,15 +348,17 @@ struct Pool {
     listeners: Host<ListenerApi, Self>,
     listener_store: Host<StoreApi<Listener>, Self>,
     chatter: Host<TopicApi<Chatter>, Self>,
-    chatter_subscriptions: Host<SubscriptionApi<Chatter, Vec<u8>>, Self>,
-    chatter_streams: Host<StreamApi<Chatter, Vec<u8>>, Self>,
-    chatter_store: Host<StoreApi<Stream<Chatter, Self>>, Self>,
-    chatter_locals: Host<LocalStreamApi<Chatter, Self>, Self>,
+    chatter_streams: Host<StreamApi<Chatter>, Self>,
+    chatter_store: Host<StoreApi<Stream<Chatter>>, Self>,
+    chatter_fanout: Host<FanoutApi<Chatter>, Self>,
+    chatter_subscribers: Host<SubscribersApi<Chatter, ListenerApi, Heard>, Self>,
+    chatter_subscriber_store: Host<StoreApi<Subscribers<Chatter, ListenerApi, Heard>>, Self>,
     peers: Host<TopicApi<Peers>, Self>,
-    peer_subscriptions: Host<SubscriptionApi<Peers, Vec<u8>>, Self>,
-    peer_streams: Host<StreamApi<Peers, Vec<u8>>, Self>,
-    peer_store: Host<StoreApi<Stream<Peers, Self>>, Self>,
-    peer_locals: Host<LocalStreamApi<Peers, Self>, Self>,
+    peer_streams: Host<StreamApi<Peers>, Self>,
+    peer_store: Host<StoreApi<Stream<Peers>>, Self>,
+    peer_fanout: Host<FanoutApi<Peers>, Self>,
+    peer_subscribers: Host<SubscribersApi<Peers, ListenerApi, Seen>, Self>,
+    peer_subscriber_store: Host<StoreApi<Subscribers<Peers, ListenerApi, Seen>>, Self>,
     claims: Host<KitClaimsApi, Self>,
     network: Option<Network<Self>>,
 }
@@ -413,15 +398,17 @@ routes! {
     ListenerApi => listeners,
     StoreApi<Listener> => listener_store,
     TopicApi<Chatter> => chatter,
-    SubscriptionApi<Chatter, Vec<u8>> => chatter_subscriptions,
-    StreamApi<Chatter, Vec<u8>> => chatter_streams,
-    StoreApi<Stream<Chatter, Pool>> => chatter_store,
-    LocalStreamApi<Chatter, Pool> => chatter_locals,
+    StreamApi<Chatter> => chatter_streams,
+    StoreApi<Stream<Chatter>> => chatter_store,
+    FanoutApi<Chatter> => chatter_fanout,
+    SubscribersApi<Chatter, ListenerApi, Heard> => chatter_subscribers,
+    StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => chatter_subscriber_store,
     TopicApi<Peers> => peers,
-    SubscriptionApi<Peers, Vec<u8>> => peer_subscriptions,
-    StreamApi<Peers, Vec<u8>> => peer_streams,
-    StoreApi<Stream<Peers, Pool>> => peer_store,
-    LocalStreamApi<Peers, Pool> => peer_locals,
+    StreamApi<Peers> => peer_streams,
+    StoreApi<Stream<Peers>> => peer_store,
+    FanoutApi<Peers> => peer_fanout,
+    SubscribersApi<Peers, ListenerApi, Seen> => peer_subscribers,
+    StoreApi<Subscribers<Peers, ListenerApi, Seen>> => peer_subscriber_store,
     KitClaimsApi => claims,
 }
 
@@ -436,11 +423,63 @@ fn share<I: GrainInterface>(
     shared.and_then(Host::share).unwrap_or_else(own)
 }
 
+/// What a silo of the pool does for [`Chatter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// It runs streams and listeners.
+    Whole,
+    /// It runs listeners and their subscriptions, and no stream.
+    Listening,
+    /// It runs streams, and was built before anything listened to them: it
+    /// neither hosts listeners nor knows that type of subscriber.
+    Streaming,
+}
+
+/// The hosts of a silo's listeners and [`Chatter`] grains that depend on its
+/// role.
+struct ChatterHosts {
+    listeners: Host<ListenerApi, Pool>,
+    streams: Host<StreamApi<Chatter>, Pool>,
+    fanout: Host<FanoutApi<Chatter>, Pool>,
+    subscribers: Host<SubscribersApi<Chatter, ListenerApi, Heard>, Pool>,
+}
+
+impl ChatterHosts {
+    fn new(boot: &mut Boot<Pool>, role: Role) -> Self {
+        let config = HostConfig::default;
+        let (listeners, fanout, subscribers) = match role {
+            Role::Whole | Role::Listening => (
+                shared::host_virtual::<Listener, _>(boot, config()),
+                Fanout::<Chatter, Pool, SendTask>::default().knowing::<ListenerApi, Heard>(),
+                shared::host_virtual::<Subscribers<Chatter, ListenerApi, Heard>, _>(boot, config()),
+            ),
+            Role::Streaming => (
+                shared::host_remote(boot, config()),
+                Fanout::<Chatter, Pool, SendTask>::default(),
+                shared::host_remote(boot, config()),
+            ),
+        };
+        let streams = match role {
+            Role::Whole | Role::Streaming => {
+                shared::host_virtual::<Stream<Chatter>, _>(boot, config())
+            }
+            Role::Listening => shared::host_remote(boot, config()),
+        };
+        Self {
+            listeners,
+            streams,
+            fanout: shared::pin_all(boot, config(), fanout),
+            subscribers,
+        }
+    }
+}
+
 /// A silo of the pool, not yet started, sharing the stores and directory
 /// backend of `shared` when given.
 fn member(
     binding: Tokio,
     me: KitPeer,
+    role: Role,
     shared: Option<&'static Pool>,
     peers: Vec<(KitPeer, Frames)>,
 ) -> (&'static Pool, Boot<Pool>) {
@@ -453,14 +492,25 @@ fn member(
         shared::pin_all(
             &mut boot,
             config(),
-            MemoryStore::<Stream<Chatter, Pool>>::default(),
+            MemoryStore::<Stream<Chatter>>::default(),
         )
     });
+    let chatter_subscriber_store =
+        share(shared.map(|other| &other.chatter_subscriber_store), || {
+            shared::pin_all(
+                &mut boot,
+                config(),
+                MemoryStore::<Subscribers<Chatter, ListenerApi, Heard>>::default(),
+            )
+        });
     let peer_store = share(shared.map(|other| &other.peer_store), || {
+        shared::pin_all(&mut boot, config(), MemoryStore::<Stream<Peers>>::default())
+    });
+    let peer_subscriber_store = share(shared.map(|other| &other.peer_subscriber_store), || {
         shared::pin_all(
             &mut boot,
             config(),
-            MemoryStore::<Stream<Peers, Pool>>::default(),
+            MemoryStore::<Subscribers<Peers, ListenerApi, Seen>>::default(),
         )
     });
     let claims = share(shared.map(|other| &other.claims), || {
@@ -469,9 +519,15 @@ fn member(
     let links = shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(me, peers));
     let directory = shared::pin_all(&mut boot, config(), KitDirectory::new(me));
     let mut exposed = Exposed::new();
-    shared::expose::<ListenerApi, Pool>(&mut exposed);
-    shared::expose::<StreamApi<Chatter, Vec<u8>>, Pool>(&mut exposed);
-    shared::expose::<StreamApi<Peers, Vec<u8>>, Pool>(&mut exposed);
+    if role != Role::Streaming {
+        shared::expose::<ListenerApi, Pool>(&mut exposed);
+        shared::expose::<SubscribersApi<Chatter, ListenerApi, Heard>, Pool>(&mut exposed);
+    }
+    if role != Role::Listening {
+        shared::expose::<StreamApi<Chatter>, Pool>(&mut exposed);
+    }
+    shared::expose::<StreamApi<Peers>, Pool>(&mut exposed);
+    shared::expose::<SubscribersApi<Peers, ListenerApi, Seen>, Pool>(&mut exposed);
     let joining = Joining {
         me,
         codec: Postcard,
@@ -480,6 +536,7 @@ fn member(
         links,
         directory,
     };
+    let chatter = ChatterHosts::new(&mut boot, role);
     let network = shared::network(&mut boot, joining, exposed);
     let silo: &'static Pool = Box::leak(Box::new(Pool {
         binding,
@@ -487,26 +544,27 @@ fn member(
             .response_timeout(Duration::from_secs(2))
             .build(),
         spawner: shared::spawner(&mut boot, config()),
-        listeners: shared::host_virtual::<Listener, _>(&mut boot, config()),
+        listeners: chatter.listeners,
         listener_store,
-        chatter: shared::pin_all(&mut boot, config(), Publisher::<Chatter, Pool>::default()),
-        chatter_subscriptions: shared::pin_all(
-            &mut boot,
-            config(),
-            Subscriber::<Chatter, Pool>::default(),
-        ),
-        chatter_streams: shared::host_virtual::<Stream<Chatter, Pool>, _>(&mut boot, config()),
+        chatter: shared::pin_all(&mut boot, config(), Publisher::<Chatter>::default()),
+        chatter_streams: chatter.streams,
         chatter_store,
-        chatter_locals: shared::pin_all(&mut boot, config(), Locals::<Chatter, Pool>::default()),
-        peers: shared::pin_all(&mut boot, config(), Publisher::<Peers, Pool>::default()),
-        peer_subscriptions: shared::pin_all(
+        chatter_fanout: chatter.fanout,
+        chatter_subscribers: chatter.subscribers,
+        chatter_subscriber_store,
+        peers: shared::pin_all(&mut boot, config(), Publisher::<Peers>::default()),
+        peer_streams: shared::host_virtual::<Stream<Peers>, _>(&mut boot, config()),
+        peer_store,
+        peer_fanout: shared::pin_all(
             &mut boot,
             config(),
-            Subscriber::<Peers, Pool>::default(),
+            Fanout::<Peers, Pool, SendTask>::default().knowing::<ListenerApi, Seen>(),
         ),
-        peer_streams: shared::host_virtual::<Stream<Peers, Pool>, _>(&mut boot, config()),
-        peer_store,
-        peer_locals: shared::pin_all(&mut boot, config(), Locals::<Peers, Pool>::default()),
+        peer_subscribers: shared::host_virtual::<Subscribers<Peers, ListenerApi, Seen>, _>(
+            &mut boot,
+            config(),
+        ),
+        peer_subscriber_store,
         claims,
         network: Some(network),
     }));
@@ -531,8 +589,8 @@ fn pool() -> (Client<Pool>, Client<Pool>) {
     let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
     let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
-    let (left, left_boot) = member(binding.clone(), LEFT, None, peers());
-    let (right, right_boot) = member(binding, RIGHT, Some(left), peers());
+    let (left, left_boot) = member(binding.clone(), LEFT, Role::Whole, None, peers());
+    let (right, right_boot) = member(binding, RIGHT, Role::Whole, Some(left), peers());
     let _left_running = left_boot.start(left).unwrap();
     let _right_running = right_boot.start(right).unwrap();
     read(left, left_frames);
@@ -635,4 +693,33 @@ async fn grains_hear_silos_join_and_leave() {
         })
     };
     assert!(eventually(|| async { seen().await == Ok(changes.to_vec()) }).await);
+}
+
+/// Streams live on a silo that never heard of listeners, and that was already
+/// publishing when the first silo with listeners joined, as while a cluster is
+/// upgraded one silo at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_pass_items_on_to_types_of_subscriber_they_do_not_know() {
+    let binding = Tokio::new(tokio::runtime::Handle::current());
+    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
+
+    let (old, old_boot) = member(binding.clone(), RIGHT, Role::Streaming, None, peers());
+    let _old_running = old_boot.start(old).unwrap();
+    read(old, right_frames);
+    let old_silo = old;
+    let old = Client::new(old);
+    say(old, 7, 1).await;
+
+    let (new, new_boot) = member(binding, LEFT, Role::Listening, Some(old_silo), peers());
+    let _new_running = new_boot.start(new).unwrap();
+    read(new, left_frames);
+    let new = Client::new(new);
+    assert!(eventually(|| async { ask(new, 1, Listen(7)).await == Ok(true) }).await);
+
+    say(old, 7, 2).await;
+    assert!(eventually(|| async { heard(new, 1).await == [(10, 2)] }).await);
+    say(new, 7, 3).await;
+    assert!(eventually(|| async { heard(new, 1).await == [(10, 2), (10, 3)] }).await);
 }

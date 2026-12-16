@@ -69,12 +69,12 @@ use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::Clear;
 use teatro::system::Conflict;
-use teatro::system::Continuation;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::DirectoryRequest;
 use teatro::system::ETag;
 use teatro::system::Eligible;
+use teatro::system::Enlist;
 use teatro::system::Frame;
 use teatro::system::Lapsed;
 use teatro::system::LinkApi;
@@ -90,8 +90,10 @@ use teatro::system::Saved;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StoreRequest;
+use teatro::system::StreamApi;
 use teatro::system::Subscribe;
-use teatro::system::SubscriptionApi;
+use teatro::system::SubscriberType;
+use teatro::system::SubscribersApi;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Transmit;
@@ -107,13 +109,13 @@ use crate::Cluster;
 use crate::ClusterConfig;
 use crate::Cx;
 use crate::Exposed;
+use crate::Fanout;
+use crate::FanoutApi;
 use crate::Host;
 use crate::HostConfig;
 use crate::HostSettings;
 use crate::Joining;
-use crate::LocalStreamApi;
 use crate::LocalTask;
-use crate::Locals;
 use crate::Loss;
 use crate::Network;
 use crate::Publisher;
@@ -125,8 +127,7 @@ use crate::Silo;
 use crate::SiloConfig;
 use crate::SpawnLocal;
 use crate::Stream;
-use crate::StreamApi;
-use crate::Subscriber;
+use crate::Subscribers;
 use crate::Undeliverable;
 use crate::local;
 
@@ -790,33 +791,40 @@ pub struct Kit<B: Binding> {
     nobody: Host<NobodyApi, Self>,
     claims: Host<KitClaimsApi, Self>,
     ticks: Host<TopicApi<Ticks>, Self>,
-    tick_subscriptions: Host<SubscriptionApi<Ticks, Vec<u8>>, Self>,
-    tick_streams: Host<StreamApi<Ticks, Vec<u8>>, Self>,
-    tick_store: Host<StoreApi<Stream<Ticks, Self>>, Self>,
-    tick_locals: Host<LocalStreamApi<Ticks, Self>, Self>,
+    tick_streams: Host<StreamApi<Ticks>, Self>,
+    tick_store: Host<StoreApi<Stream<Ticks>>, Self>,
+    tick_fanout: Host<FanoutApi<Ticks>, Self>,
+    tick_counters: Host<TickCounters, Self>,
+    tick_counter_store: Host<StoreApi<Subscribers<Ticks, CounterApi, Heard>>, Self>,
     network: Option<Network<Self>>,
 }
+
+/// Counters listening to [`Ticks`].
+type TickCounters = SubscribersApi<Ticks, CounterApi, Heard>;
 
 /// The hosts of the suite's topic grains.
 struct TickHosts<B: Binding> {
     ticks: Host<TopicApi<Ticks>, Kit<B>>,
-    tick_subscriptions: Host<SubscriptionApi<Ticks, Vec<u8>>, Kit<B>>,
-    tick_streams: Host<StreamApi<Ticks, Vec<u8>>, Kit<B>>,
-    tick_locals: Host<LocalStreamApi<Ticks, Kit<B>>, Kit<B>>,
+    tick_streams: Host<StreamApi<Ticks>, Kit<B>>,
+    tick_fanout: Host<FanoutApi<Ticks>, Kit<B>>,
+    tick_counters: Host<TickCounters, Kit<B>>,
 }
 
 impl<B: Binding + SpawnLocal> TickHosts<B> {
     fn new(boot: &mut Boot<Kit<B>>) -> Self {
         let config = HostConfig::default;
         Self {
-            ticks: local::pin_all(boot, config(), Publisher::<Ticks, Kit<B>>::default()),
-            tick_subscriptions: local::pin_all(
+            ticks: local::pin_all(boot, config(), Publisher::<Ticks>::default()),
+            tick_streams: local::host_virtual::<Stream<Ticks>, _>(boot, config()),
+            tick_fanout: local::pin_all(
                 boot,
                 config(),
-                Subscriber::<Ticks, Kit<B>>::default(),
+                Fanout::<Ticks, Kit<B>, LocalTask>::default().knowing::<CounterApi, Heard>(),
             ),
-            tick_streams: local::host_virtual::<Stream<Ticks, Kit<B>>, _>(boot, config()),
-            tick_locals: local::pin_all(boot, config(), Locals::<Ticks, Kit<B>>::default()),
+            tick_counters: local::host_virtual::<Subscribers<Ticks, CounterApi, Heard>, _>(
+                boot,
+                config(),
+            ),
         }
     }
 }
@@ -868,10 +876,11 @@ routes! {
     NobodyApi => nobody,
     KitClaimsApi => claims,
     TopicApi<Ticks> => ticks,
-    SubscriptionApi<Ticks, Vec<u8>> => tick_subscriptions,
-    StreamApi<Ticks, Vec<u8>> => tick_streams,
-    StoreApi<Stream<Ticks, Kit<B>>> => tick_store,
-    LocalStreamApi<Ticks, Kit<B>> => tick_locals,
+    StreamApi<Ticks> => tick_streams,
+    StoreApi<Stream<Ticks>> => tick_store,
+    FanoutApi<Ticks> => tick_fanout,
+    TickCounters => tick_counters,
+    StoreApi<Subscribers<Ticks, CounterApi, Heard>> => tick_counter_store,
 }
 
 /// Capacities of the suite silo, to run scenarios against small mailboxes.
@@ -934,7 +943,12 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         let tick_store = local::pin_all(
             &mut boot,
             HostConfig::default(),
-            KitStore::<Stream<Ticks, Self>>::default(),
+            KitStore::<Stream<Ticks>>::default(),
+        );
+        let tick_counter_store = local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            KitStore::<Subscribers<Ticks, CounterApi, Heard>>::default(),
         );
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -955,10 +969,11 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             nobody: Host::nothing(),
             claims: Host::nothing(),
             ticks: tick_hosts.ticks,
-            tick_subscriptions: tick_hosts.tick_subscriptions,
             tick_streams: tick_hosts.tick_streams,
             tick_store,
-            tick_locals: tick_hosts.tick_locals,
+            tick_fanout: tick_hosts.tick_fanout,
+            tick_counters: tick_hosts.tick_counters,
+            tick_counter_store,
             network: None,
         }));
         let started = boot.start(silo);
@@ -1753,79 +1768,66 @@ kit_wire!(
     durations: Slow, Busy,
 );
 
-/// Write `bytes` after their length, as a little-endian `u16`.
-fn write_bytes(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
-    let len = u16::try_from(bytes.len()).ok()?;
-    out.get_mut(..2)?.copy_from_slice(&len.to_le_bytes());
-    out.get_mut(2..2 + bytes.len())?.copy_from_slice(bytes);
-    Some(2 + bytes.len())
-}
-
-/// Read bytes written by [`write_bytes`], and what follows them.
-fn read_bytes(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (len, rest) = bytes.split_at_checked(2)?;
-    let len = usize::from(u16::from_le_bytes(len.try_into().ok()?));
-    rest.split_at_checked(len)
-}
-
-/// Read a fingerprint and what follows it.
-fn read_fingerprint(bytes: &[u8]) -> Option<(Fingerprint, &[u8])> {
-    let (hash, rest) = bytes.split_at_checked(8)?;
-    Some((u64::from_le_bytes(hash.try_into().ok()?).into(), rest))
-}
-
-/// Write `fingerprint` as its little-endian hash.
-fn write_fingerprint(fingerprint: Fingerprint, out: &mut [u8]) -> Option<usize> {
-    out.get_mut(..8)?
-        .copy_from_slice(&fingerprint.get().to_le_bytes());
-    Some(8)
-}
-
-impl KitWire for Subscribe<Vec<u8>> {
+impl KitWire for Enlist {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
-        let subscriber = &self.subscriber;
-        let mut at = write_fingerprint(subscriber.interface, out)?;
-        out.get_mut(at..at + 2)?
-            .copy_from_slice(&subscriber.version.to_le_bytes());
-        at += 2;
-        at += write_bytes(&subscriber.key, out.get_mut(at..)?)?;
-        at += write_fingerprint(subscriber.message, out.get_mut(at..)?)?;
-        at += write_bytes(&subscriber.context, out.get_mut(at..)?)?;
-        Some(at)
+        let Self(SubscriberType { interface, version }) = self;
+        out.get_mut(..8)?
+            .copy_from_slice(&interface.get().to_le_bytes());
+        out.get_mut(8..10)?.copy_from_slice(&version.to_le_bytes());
+        Some(10)
     }
 
     fn read(bytes: &[u8]) -> Option<Self> {
-        let (interface, rest) = read_fingerprint(bytes)?;
-        let (version, rest) = rest.split_at_checked(2)?;
-        let version = u16::from_le_bytes(version.try_into().ok()?);
-        let (key, rest) = read_bytes(rest)?;
-        let (message, rest) = read_fingerprint(rest)?;
-        let (context, rest) = read_bytes(rest)?;
-        rest.is_empty().then(|| Self {
-            subscriber: Continuation {
-                interface,
-                version,
-                key: key.to_vec(),
-                message,
-                context: context.to_vec(),
-            },
+        let (interface, version) = bytes.split_at_checked(8)?;
+        Some(Self(SubscriberType {
+            interface: u64::from_le_bytes(interface.try_into().ok()?).into(),
+            version: u16::from_le_bytes(version.try_into().ok()?),
+        }))
+    }
+}
+
+/// Write `first` and `second` one after the other.
+fn write_pair(first: u32, second: u32, out: &mut [u8]) -> Option<usize> {
+    let at = first.write(out)?;
+    Some(at + second.write(out.get_mut(at..)?)?)
+}
+
+/// Read what [`write_pair`] wrote.
+fn read_pair(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (first, second) = bytes.split_at_checked(4)?;
+    Some((u32::read(first)?, u32::read(second)?))
+}
+
+impl KitWire for Subscribe<u32, u32> {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        write_pair(self.subscriber, self.context, out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        read_pair(bytes).map(|(subscriber, context)| Self {
+            subscriber,
+            context,
         })
     }
 }
 
-impl KitWire for Unsubscribe<Vec<u8>> {
+impl KitWire for Unsubscribe<u32> {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
-        let at = write_fingerprint(self.interface, out)?;
-        Some(at + write_bytes(&self.key, out.get_mut(at..)?)?)
+        self.subscriber.write(out)
     }
 
     fn read(bytes: &[u8]) -> Option<Self> {
-        let (interface, rest) = read_fingerprint(bytes)?;
-        let (key, rest) = read_bytes(rest)?;
-        rest.is_empty().then(|| Self {
-            interface,
-            key: key.to_vec(),
-        })
+        u32::read(bytes).map(|subscriber| Self { subscriber })
+    }
+}
+
+impl KitWire for Heard {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        write_pair(self.0, self.1, out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        read_pair(bytes).map(|(context, item)| Self(context, item))
     }
 }
 
@@ -1883,22 +1885,8 @@ impl DecodeRequest<KitCodec> for CounterApi {
             .or_else(|| decode_as::<LastReport, _>(message, payload))
             .or_else(|| decode_as::<Listen, _>(message, payload))
             .or_else(|| decode_as::<Unlisten, _>(message, payload))
+            .or_else(|| decode_as::<Heard, _>(message, payload))
             .unwrap_or(Err(DecodeError::UnknownMessage))
-    }
-
-    fn decode_delivery(
-        _: &KitCodec,
-        message: Fingerprint,
-        context: &[u8],
-        item: &[u8],
-    ) -> Result<CounterRequest, DecodeError<Unreadable>> {
-        if message != Fingerprint::message::<Heard>() {
-            return Err(DecodeError::UnknownMessage);
-        }
-        let unreadable = DecodeError::Codec(Unreadable);
-        let context = u32::read(context).ok_or(unreadable)?;
-        let item = u32::read(item).ok_or(unreadable)?;
-        Ok(Heard(context, item).into())
     }
 
     fn decode_outcome(
@@ -2413,10 +2401,13 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             local::pin_all(&mut boot, config(), KitClaims::default())
         });
         let tick_store = shared_or(shared.map(|other| &other.tick_store), || {
+            local::pin_all(&mut boot, config(), KitStore::<Stream<Ticks>>::default())
+        });
+        let tick_counter_store = shared_or(shared.map(|other| &other.tick_counter_store), || {
             local::pin_all(
                 &mut boot,
                 config(),
-                KitStore::<Stream<Ticks, Self>>::default(),
+                KitStore::<Subscribers<Ticks, CounterApi, Heard>>::default(),
             )
         });
         let tick_hosts = TickHosts::new(&mut boot);
@@ -2432,7 +2423,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         if role == Role::Host {
             local::expose::<CounterApi, Self>(&mut exposed);
         }
-        local::expose::<StreamApi<Ticks, Vec<u8>>, Self>(&mut exposed);
+        local::expose::<StreamApi<Ticks>, Self>(&mut exposed);
+        local::expose::<TickCounters, Self>(&mut exposed);
         let joining = Joining {
             me,
             codec: KitCodec,
@@ -2458,10 +2450,11 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             nobody: Host::nothing(),
             claims,
             ticks: tick_hosts.ticks,
-            tick_subscriptions: tick_hosts.tick_subscriptions,
             tick_streams: tick_hosts.tick_streams,
             tick_store,
-            tick_locals: tick_hosts.tick_locals,
+            tick_fanout: tick_hosts.tick_fanout,
+            tick_counters: tick_hosts.tick_counters,
+            tick_counter_store,
             network: Some(network),
         }));
         (silo, boot)
