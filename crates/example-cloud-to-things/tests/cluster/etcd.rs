@@ -1,7 +1,5 @@
-//! A private etcd for the demo and the tests of the example.
+//! A private etcd for the tests.
 
-use alloc::format;
-use alloc::string::String;
 use core::time::Duration;
 use std::env;
 use std::fs;
@@ -19,7 +17,7 @@ use tokio::time::timeout;
 /// An etcd on free ports of this computer, killed when dropped together
 /// with everything it stored.
 #[derive(Debug)]
-pub struct PrivateEtcd {
+pub(crate) struct PrivateEtcd {
     server: Child,
     endpoint: String,
     data: PathBuf,
@@ -40,7 +38,7 @@ fn free_url() -> io::Result<String> {
 impl PrivateEtcd {
     /// The etcd binary named by `TEATRO_ETCD`, or else found in `PATH`.
     #[must_use]
-    pub fn binary() -> Option<PathBuf> {
+    pub(crate) fn binary() -> Option<PathBuf> {
         env::var_os("TEATRO_ETCD").map(PathBuf::from).or_else(|| {
             env::split_paths(&env::var_os("PATH")?)
                 .map(|dir| dir.join("etcd"))
@@ -55,7 +53,7 @@ impl PrivateEtcd {
     /// # Errors
     ///
     /// When etcd cannot be run or does not answer in time.
-    pub async fn start(binary: PathBuf, patience: Duration) -> io::Result<Self> {
+    pub(crate) async fn start(binary: PathBuf, patience: Duration) -> io::Result<Self> {
         timeout(patience, async {
             loop {
                 let mut etcd = Self::spawn(&binary)?;
@@ -106,7 +104,7 @@ impl PrivateEtcd {
 
     /// Where silos reach it.
     #[must_use]
-    pub fn endpoint(&self) -> &str {
+    pub(crate) fn endpoint(&self) -> &str {
         &self.endpoint
     }
 }

@@ -3,10 +3,17 @@
 
 #![cfg(feature = "silos")]
 #![expect(
+    clippy::redundant_pub_crate,
+    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
+)]
+#![expect(
     clippy::unwrap_used,
     clippy::print_stderr,
     reason = "test fixtures fail loudly and say why they skip"
 )]
+
+mod etcd;
+mod processes;
 
 use core::future::Future;
 use core::time::Duration;
@@ -32,13 +39,11 @@ use example_cloud_to_things::sensor::GetReading;
 use example_cloud_to_things::sensor::SensorApi;
 use example_cloud_to_things::sensor::StopSampling;
 use example_cloud_to_things::silos::Deployment;
+use example_cloud_to_things::silos::Exit;
 use example_cloud_to_things::silos::ask;
 use example_cloud_to_things::silos::cloud::Cloud;
 use example_cloud_to_things::silos::cloud::CloudSilo;
-use example_cloud_to_things::silos::cloud::Storage;
-use example_cloud_to_things::silos::edge::EdgeSilo;
-use example_cloud_to_things::silos::edge::Exit;
-use example_cloud_to_things::silos::etcd::PrivateEtcd;
+use example_cloud_to_things::silos::edge::EdgeThread;
 use example_cloud_to_things::silos::fleet::FleetApi;
 use example_cloud_to_things::silos::fleet::GetSilos;
 use example_cloud_to_things::silos::fleet::Watch;
@@ -56,6 +61,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::sleep;
 use tokio::time::timeout;
+
+use crate::etcd::PrivateEtcd;
 
 const HOME: InstallationId = InstallationId(1);
 const HEATER: DeviceId = DeviceId(7);
@@ -122,12 +129,8 @@ impl Fixture {
         let deployment = deployment(etcd.endpoint(), None);
         let files = std::env::temp_dir().join(format!("hvac-{:x}", teatro_tokio::entropy()));
         std::fs::create_dir_all(&files).unwrap();
-        let left = CloudSilo::start(&deployment, Storage::Open(":memory:"))
-            .await
-            .unwrap();
-        let right = CloudSilo::start(&deployment, Storage::SharedWith(left.silo))
-            .await
-            .unwrap();
+        let left = CloudSilo::start(&deployment).await.unwrap();
+        let right = CloudSilo::start(&deployment).await.unwrap();
         Some(Self {
             deployment,
             left,
@@ -138,9 +141,9 @@ impl Fixture {
     }
 
     /// An edge silo wired to [`HEATER`], and what its unit is switched to.
-    async fn edge(&self) -> (EdgeSilo, UnboundedReceiver<Power>) {
+    async fn edge(&self) -> (EdgeThread, UnboundedReceiver<Power>) {
         let (report, switches) = unbounded_channel();
-        let edge = EdgeSilo::start(
+        let edge = EdgeThread::start(
             deployment(self.etcd.endpoint(), Some("heater")),
             self.files.join("edge.db").to_str().unwrap().to_owned(),
             vec![(HEATER, SimulatedUnit::new(10, 30, report))],
@@ -285,9 +288,7 @@ async fn a_cloud_silo_that_shuts_down_hands_its_grains_over() {
     })
     .await;
     assert_eq!(next(&mut switches).await, Some(Power::On));
-    let spare = CloudSilo::start(&fixture.deployment, Storage::SharedWith(fixture.left.silo))
-        .await
-        .unwrap();
+    let spare = CloudSilo::start(&fixture.deployment).await.unwrap();
     let survivor = spare.client();
     core::mem::replace(&mut fixture.left, spare)
         .shut_down()
@@ -343,11 +344,12 @@ async fn a_command_lost_on_its_way_to_a_crashed_silo_is_reported() {
     assert_eq!(next(&mut switches).await, Some(Power::On));
     edge.end(Exit::Crash).await;
     eventually("a link took a command", || post(client, HEATER, Power::Off)).await;
-    let (left, right) = (&mut fixture.left, &mut fixture.right);
+    let mut left = fixture.left.undelivered.take().unwrap();
+    let mut right = fixture.right.undelivered.take().unwrap();
     let lost = timeout(PATIENCE, async {
         tokio::select! {
-            lost = left.undelivered.recv() => lost,
-            lost = right.undelivered.recv() => lost,
+            lost = left.recv() => lost,
+            lost = right.recv() => lost,
         }
     })
     .await

@@ -11,8 +11,10 @@ publish = false
 silos = [
     "bon/std",
     "dep:bytes",
+    "dep:clap",
     "dep:etcd-client",
     "dep:postcard",
+    "dep:rustyline",
     "dep:teatro-etcd",
     "dep:teatro-silo",
     "dep:teatro-tokio",
@@ -29,22 +31,29 @@ embedded-hal-async = { workspace = true }
 serde = { workspace = true, features = ["derive", "alloc"] }
 bon = { workspace = true }
 bytes = { workspace = true, features = ["std"], optional = true }
+clap = { workspace = true, features = ["derive", "env", "error-context", "help", "std", "suggestions", "usage"], optional = true }
 etcd-client = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
+rustyline = { workspace = true, optional = true }
 teatro-etcd = { path = "../teatro-etcd", optional = true }
 teatro-silo = { workspace = true, features = ["serde"], optional = true }
 teatro-tokio = { path = "../teatro-tokio", optional = true }
 teatro-tonic = { path = "../teatro-tonic", optional = true }
 teatro-turso = { path = "../teatro-turso", optional = true }
-tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync", "time"], optional = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"], optional = true }
 turso = { workspace = true, optional = true }
 
 [dev-dependencies]
 postcard = { workspace = true }
 serde = { workspace = true, features = ["alloc"] }
+tokio = { workspace = true, features = ["io-util", "process"] }
 
 [[bin]]
-name = "demo"
+name = "cloud"
+required-features = ["silos"]
+
+[[bin]]
+name = "edge"
 required-features = ["silos"]
 
 [[test]]

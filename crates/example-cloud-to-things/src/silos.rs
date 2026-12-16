@@ -7,13 +7,20 @@
 //!   wired to it, which need not be `Send`.
 //!
 //! They host different grains and reach each other's the same way: frames over
-//! gRPC, and a directory in etcd that knows where every grain lives. Both
-//! store their grains in `SQLite`.
+//! gRPC, and a directory in etcd that knows where every grain lives. Cloud
+//! silos store their grains in that etcd too, so that each can take over from
+//! the others; an edge silo stores its own in a `SQLite` file.
+//!
+//! Each silo can run in a process of its own, as the `cloud` and `edge`
+//! binaries do, with a [`shell`](shell::shell) to command the cluster from.
 
+pub mod args;
 pub mod cloud;
 pub mod edge;
-pub mod etcd;
+
 pub mod fleet;
+pub mod shell;
+pub mod store;
 pub mod unit;
 pub mod wire;
 
@@ -60,6 +67,16 @@ pub struct Deployment<C = ClusterConfig> {
     /// How edge silos drive their devices.
     #[builder(default)]
     pub devices: DeviceConfig,
+}
+
+/// How a silo ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// Its grains are saved and it leaves the cluster.
+    ShutDown,
+    /// It stops at once and closes its socket, as when its process is
+    /// killed: the cluster finds out when its lease ends.
+    Crash,
 }
 
 /// Why a silo did not start.

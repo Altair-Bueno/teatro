@@ -6,6 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use teatro::Clock;
+use teatro::GrainId;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -36,9 +37,7 @@ use teatro_tokio::entropy;
 use teatro_tonic::Listener;
 use teatro_tonic::Peer;
 use teatro_tonic::TonicLink;
-use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
-use teatro_turso::DatabaseConfig;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
 use tokio::runtime::Handle;
@@ -46,13 +45,16 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinSet;
+use tokio::time::sleep;
 
 use super::Deployment;
 use super::StartError;
 use super::fleet::Fleet;
 use super::fleet::FleetApi;
 use super::fleet::SiloSeen;
+use super::fleet::Watch;
 use super::silo;
+use super::store::EtcdRows;
 use super::wire::Postcard;
 use crate::api::DeadLetters;
 use crate::api::DeviceApi;
@@ -125,16 +127,6 @@ impl Clock for Cloud {
     }
 }
 
-/// Where a cloud silo keeps its grains. Silos that hand grains over to each
-/// other need to share it.
-#[derive(Debug, Clone, Copy)]
-pub enum Storage<'a> {
-    /// The database file at this path, or `":memory:"`.
-    Open(&'a str),
-    /// The database another silo of this process opened.
-    SharedWith(&'static Cloud),
-}
-
 /// A cloud silo that started.
 #[derive(Debug)]
 pub struct CloudSilo {
@@ -142,8 +134,8 @@ pub struct CloudSilo {
     pub silo: &'static Cloud,
     /// Its address among its peers.
     pub me: Peer,
-    /// The frames that reached no grain through this silo.
-    pub undelivered: UnboundedReceiver<Undeliverable<Peer>>,
+    /// The frames that reached no grain through this silo, until taken.
+    pub undelivered: Option<UnboundedReceiver<Undeliverable<Peer>>>,
     running: Running<Cloud>,
     revoker: Revoker,
     tasks: JoinSet<()>,
@@ -151,14 +143,14 @@ pub struct CloudSilo {
 
 impl CloudSilo {
     /// Start a silo on the current runtime and join the cluster of
-    /// `deployment`.
+    /// `deployment`. Its grains are stored in the cluster's etcd, so any
+    /// other cloud silo can take them over.
     ///
     /// # Errors
     ///
-    /// When the silo cannot listen, store its grains or join.
+    /// When the silo cannot listen, reach etcd or join.
     pub async fn start(
         deployment: &Deployment<impl ClusterSettings + Copy>,
-        storage: Storage<'_>,
     ) -> Result<Self, StartError> {
         let listener = Listener::bind(&deployment.tonic, entropy)?;
         let me = listener.me().clone();
@@ -166,13 +158,10 @@ impl CloudSilo {
         boot.on_undelivered(Cloud::report);
         listener.report_drains(&mut boot);
         let config = HostConfig::default;
-        let database = match storage {
-            Storage::Open(path) => {
-                let database = Database::open(path, &DatabaseConfig::default()).await?;
-                shared::pin_all(&mut boot, config(), database)
-            }
-            Storage::SharedWith(other) => other.database.share().ok_or(StartError::Refused)?,
-        };
+        let rows = EtcdRows::connect(&deployment.etcd)
+            .await
+            .map_err(teatro_etcd::Error::Etcd)?;
+        let database = shared::pin_all(&mut boot, config(), rows);
         let etcd = EtcdDirectory::<Bytes, _, _>::connect(
             &me,
             Postcard,
@@ -206,11 +195,18 @@ impl CloudSilo {
         });
         let fencer = running.fencer();
         tasks.spawn(lease_watch.run(move || fencer.fence()));
-        tasks.spawn(publisher.publish(Client::new(silo)));
+        let retry = deployment.cluster.renew_every();
+        tasks.spawn(async move {
+            let client = Client::new(silo);
+            while !watched(client).await {
+                sleep(retry).await;
+            }
+            Box::pin(publisher.publish(client)).await;
+        });
         Ok(Self {
             silo,
             me,
-            undelivered: reports,
+            undelivered: Some(reports),
             running,
             revoker,
             tasks,
@@ -314,4 +310,13 @@ fn assemble(
         silo_subscribers: shared::host_virtual::<Subscribers<_, _, _>, _>(boot, grains()),
         silo_subscriber_store: shared::pin_all(boot, config(), store.grain()),
     }))
+}
+
+/// Whether the fleet took note to follow the silos. Presence is published
+/// only after that, or nobody would hear of the first silos of a cluster.
+async fn watched(client: Client<Cloud>) -> bool {
+    match client.request(&GrainId::<FleetApi>::new(()), Watch).await {
+        Ok(awaiting) => awaiting.reply().await.is_ok(),
+        Err(_undelivered) => false,
+    }
 }
