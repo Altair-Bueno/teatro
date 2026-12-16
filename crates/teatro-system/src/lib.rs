@@ -58,6 +58,7 @@ pub use reminder::Remind;
 pub use reminder::ReminderApi;
 pub use reminder::ReminderName;
 pub use reminder::ReminderRequest;
+pub use reminder::Schedule;
 pub use reminder::Unregister;
 pub use spawn::Spawn;
 pub use spawn::SpawnApi;

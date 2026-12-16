@@ -42,6 +42,19 @@ impl From<u64> for ReminderName {
     }
 }
 
+/// When a reminder fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Schedule {
+    /// Once, after this long.
+    Once(Duration),
+    /// Again and again, this long apart, the first time one period from now.
+    ///
+    /// A backend whose schedules are coarser than the period refuses the
+    /// reminder instead of firing it at another pace.
+    Every(Duration),
+}
+
 /// Durable reminders that deliver messages to grains of interface `I`,
 /// reactivating them if needed and surviving silo restarts. Messages are
 /// stored encoded in buffers of type `B`.
@@ -51,6 +64,10 @@ impl From<u64> for ReminderName {
 /// context encodes the message with the silo's codec. The grain behind this
 /// interface is a client of storage shared by the cluster, so a reminder
 /// still fires after the silo that registered it is gone.
+///
+/// A message is delivered at least once: it is sent again until the target
+/// answers it, so a grain may see one twice. Firings that come due while
+/// nobody can deliver them may collapse into a single late one.
 pub struct ReminderApi<I, B>(PhantomData<fn() -> (I, B)>);
 
 impl<I, B> fmt::Debug for ReminderApi<I, B> {
@@ -77,15 +94,13 @@ pub enum ReminderRequest<B> {
     Unregister(Unregister),
 }
 
-/// Register or replace the reminder: deliver the encoded message after
-/// `due`, then every `period`. When it fires, the message is decoded with
-/// the target interface's [`DecodeRequest`](teatro_core::runtime::DecodeRequest).
+/// Register or replace the reminder: deliver the encoded message on
+/// `schedule`. When it fires, whoever delivers it decodes it again, so that
+/// silo must know the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Register<B> {
-    /// Delay before the first delivery.
-    pub due: Duration,
-    /// Interval between later deliveries.
-    pub period: Duration,
+    /// When to deliver the message.
+    pub schedule: Schedule,
     /// Message delivered to the target grain.
     pub message: Fingerprint,
     /// Its encoding.
@@ -127,40 +142,42 @@ impl<I: GrainInterface, B: 'static> Accepts<Unregister> for ReminderApi<I, B> {}
 ///
 /// The context encodes `M` for [`ReminderApi`], so a silo whose codec cannot
 /// encode `M` cannot host a grain that asks for this, as with remote sends.
+/// A silo without a network has no codec to encode with and hands every
+/// message back.
 pub trait LocalRemind<M: Message>: Activation<Interface: Accepts<M>> {
-    /// Deliver `msg` to this grain after `due`, then every `period`,
-    /// replacing any reminder with the same name.
+    /// Deliver `msg` to this grain on `schedule`, replacing any reminder
+    /// with the same name.
     fn remind(
         &mut self,
         name: ReminderName,
-        due: Duration,
-        period: Duration,
+        schedule: Schedule,
         msg: M,
     ) -> impl Future<Output = Result<(), Undelivered<M>>>;
 }
 
 /// [`LocalRemind`] for work-stealing executors.
 pub trait Remind<M: Message>: Activation<Interface: Accepts<M>> {
-    /// Deliver `msg` to this grain after `due`, then every `period`,
-    /// replacing any reminder with the same name.
+    /// Deliver `msg` to this grain on `schedule`, replacing any reminder
+    /// with the same name.
     fn remind(
         &mut self,
         name: ReminderName,
-        due: Duration,
-        period: Duration,
+        schedule: Schedule,
         msg: M,
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
 }
 
 /// Capability: remove a reminder of the running grain.
 pub trait LocalForget: Activation {
-    /// Remove the reminder called `name`, if it exists.
+    /// Remove the reminder called `name`, if it exists. A delivery already
+    /// on its way may still arrive.
     fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), Undelivered<()>>>;
 }
 
 /// [`LocalForget`] for work-stealing executors.
 pub trait Forget: Activation {
-    /// Remove the reminder called `name`, if it exists.
+    /// Remove the reminder called `name`, if it exists. A delivery already
+    /// on its way may still arrive.
     fn forget(
         &mut self,
         name: ReminderName,

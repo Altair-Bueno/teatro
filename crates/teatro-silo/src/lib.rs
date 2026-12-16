@@ -86,6 +86,7 @@ mod delivery;
 mod driver;
 mod host;
 mod placement;
+mod reminder;
 mod spawner;
 mod topic;
 

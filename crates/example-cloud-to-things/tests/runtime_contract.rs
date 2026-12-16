@@ -122,6 +122,7 @@ use teatro::system::Refused;
 use teatro::system::Register;
 use teatro::system::Release;
 use teatro::system::ReminderName;
+use teatro::system::Schedule;
 use teatro::system::Start;
 use teatro::system::TimerApi;
 use teatro::system::TopicApi;
@@ -2204,8 +2205,7 @@ where
     fn remind(
         &mut self,
         name: ReminderName,
-        due: Duration,
-        period: Duration,
+        schedule: Schedule,
         msg: M,
     ) -> impl Future<Output = Result<(), Undelivered<M>>> {
         let Some(payload) = encoded(&msg) else {
@@ -2213,8 +2213,7 @@ where
         };
         self.reminders.retain(|(at, _)| *at != name);
         let register = Register {
-            due,
-            period,
+            schedule,
             message: Fingerprint::message::<M>(),
             payload,
         };
@@ -2238,8 +2237,8 @@ fn a_stored_reminder_fires_as_the_message_it_was_registered_with() {
         id: GrainId::new(DeviceId(9)),
         reminders: Vec::new(),
     };
-    let hour = Duration::from_secs(3600);
-    run(cx.remind(WAKE, hour, hour, VerifyPower)).unwrap();
+    let hourly = Schedule::Every(Duration::from_secs(3600));
+    run(cx.remind(WAKE, hourly, VerifyPower)).unwrap();
 
     // After a restart, the reminder grain fires what it stored.
     let (_, stored) = cx.reminders.first().unwrap();
