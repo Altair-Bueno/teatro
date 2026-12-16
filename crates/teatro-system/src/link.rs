@@ -113,6 +113,8 @@ pub struct Frame<B, P> {
 /// frames through [`IngressApi`]. Transports with richer models of their own,
 /// such as D-Bus, implement the messaging traits directly instead.
 ///
+/// Links need not keep frames in order, and senders cannot rely on it.
+///
 /// A link accounts for the time a frame spends in transit: it maps
 /// [`Header::ttl`] onto the transport's own expiry (the MQTT 5 message
 /// expiry interval, a Kafka record's timestamp) and subtracts the transit

@@ -24,6 +24,11 @@ pub trait Topic: 'static {
 ///
 /// Publishing is a message to the stream grain. Subscribing goes through
 /// [`SubscriptionApi`], the same backend's capability on each silo.
+///
+/// Items may reach a subscriber in another order than they were published
+/// in, even from one publisher. Subscribers that depend on the order carry
+/// what tells it in [`Topic::Item`], such as a revision, and compare it in
+/// their own state.
 pub struct TopicApi<T>(PhantomData<fn() -> T>);
 
 impl<T> fmt::Debug for TopicApi<T> {

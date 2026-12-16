@@ -232,9 +232,15 @@ impl<B: 'static, P: 'static> Accepts<Locate<B, P>> for DirectoryApi<B, P> {}
 ///
 /// Each event carries the `revision` of the cluster's presence history it
 /// came from: revisions grow with every change, and an event published
-/// again (after its publisher failed over, say) keeps its revision. A
-/// subscriber that remembers the highest revision it handled drops every
-/// event at or below it, and so sees each change once.
+/// again (after its publisher failed over, say) keeps its revision.
+///
+/// Like the items of any [`Topic`], events may arrive in another order than
+/// they were published in. A subscriber that remembers, for each silo, the
+/// highest revision it handled and drops every event of that silo at or
+/// below it ends up knowing the silo's latest state. It keeps the revision
+/// of silos that left too, or a late [`Joined`](Self::Joined) would bring
+/// them back. Comparing revisions of different silos would instead drop
+/// changes that merely arrived late.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Presence<P> {
