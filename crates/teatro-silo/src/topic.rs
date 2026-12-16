@@ -96,7 +96,6 @@ use crate::config::SiloSettings as _;
 use crate::context::Client;
 use crate::context::Cx;
 use crate::host::Envelope;
-use crate::host::Sink;
 
 /// The types of subscriber one stream of topic `T` has: the state of the
 /// virtual grain behind [`StreamApi`].
@@ -370,11 +369,8 @@ where
 /// holds up the turn that started it.
 fn run<S: Route<SpawnApi<F>>, F: Future<Output = ()> + 'static>(silo: &'static S, task: F) {
     let _spawner_full =
-        Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| Envelope {
-            key,
-            request: Run(task),
-            sink: Sink::ignore(),
-            deadline: None,
+        Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| {
+            Envelope::internal(key, Run(task))
         });
 }
 

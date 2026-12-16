@@ -201,6 +201,27 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Envelope<I, S> {
 }
 
 impl<I: GrainInterface, S: Silo> Envelope<I, S> {
+    /// A request whose outcome goes to `sink`, not worth handling past
+    /// `deadline`.
+    pub(crate) const fn new(
+        key: I::Key,
+        request: I::Request,
+        sink: Sink<S>,
+        deadline: Option<Duration>,
+    ) -> Self {
+        Self {
+            key,
+            request,
+            sink,
+            deadline,
+        }
+    }
+
+    /// A request nobody awaits that never expires.
+    pub(crate) const fn internal(key: I::Key, request: I::Request) -> Self {
+        Self::new(key, request, Sink::ignore(), None)
+    }
+
     pub(crate) fn expired(&self, silo: &S) -> bool {
         self.deadline
             .is_some_and(|deadline| silo.binding().now() >= deadline)

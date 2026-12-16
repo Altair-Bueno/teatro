@@ -881,12 +881,7 @@ macro_rules! dispatch {
                     activator,
                     until,
                     settled,
-                    |settled| Envelope {
-                        key: (),
-                        request: settled.into(),
-                        sink: Sink::ignore(),
-                        deadline: None,
-                    },
+                    |settled| Envelope::internal((), settled.into()),
                 )
                 .await;
             })
@@ -916,12 +911,7 @@ macro_rules! dispatch {
                     silo,
                     (),
                     task,
-                    |key, task| Envelope {
-                        key,
-                        request: Run(task),
-                        sink: Sink::ignore(),
-                        deadline: None,
-                    },
+                    |key, task| Envelope::internal(key, Run(task)),
                 );
             });
             let _answered_on_drop = crate::delivery::$delivery::to_pinned(
@@ -930,12 +920,7 @@ macro_rules! dispatch {
                 (),
                 (msg, Sink::then(silo, next)),
                 None,
-                |key, (msg, sink)| Envelope {
-                    key,
-                    request: msg.into(),
-                    sink,
-                    deadline: None,
-                },
+                |key, (msg, sink)| Envelope::new(key, msg.into(), sink, None),
             )
             .await;
         }
@@ -958,12 +943,7 @@ macro_rules! dispatch {
                 (),
                 msg,
                 None,
-                |key, msg| Envelope {
-                    key,
-                    request: msg.into(),
-                    sink: Sink::ignore(),
-                    deadline: None,
-                },
+                |key, msg| Envelope::internal(key, msg.into()),
             )
             .await;
         }
@@ -998,11 +978,8 @@ macro_rules! dispatch {
                             (),
                             seed,
                             None,
-                            move |key, seed: Seed<I, S>| Envelope {
-                                key,
-                                request: Run(activate(silo, seed.key, seed.inbox, seed.lineage)),
-                                sink: Sink::ignore(),
-                                deadline: None,
+                            move |key, seed: Seed<I, S>| {
+                                Envelope::internal(key, Run(activate(silo, seed.key, seed.inbox, seed.lineage)))
                             },
                         );
                         Step::Start(spawning, key, mailbox, finished, stopper, replies)

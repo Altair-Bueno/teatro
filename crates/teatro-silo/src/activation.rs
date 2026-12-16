@@ -74,11 +74,8 @@ macro_rules! flavor {
                 };
                 let until = delivery::until(silo, None);
                 let msg = Retired::<I> { key, generation };
-                let _activator_gone = delivery::offer(silo, activator, until, msg, |msg| Envelope {
-                    key: (),
-                    request: msg.into(),
-                    sink: Sink::ignore(),
-                    deadline: None,
+                let _activator_gone = delivery::offer(silo, activator, until, msg, |msg| {
+                    Envelope::internal((), msg.into())
                 })
                 .await;
             }
@@ -99,11 +96,8 @@ macro_rules! flavor {
                 loop {
                     let until = delivery::until(silo, None);
                     let offered =
-                        delivery::offer(silo, activator.clone(), until, msg, |msg| Envelope {
-                            key: (),
-                            request: msg.into(),
-                            sink: Sink::ignore(),
-                            deadline: None,
+                        delivery::offer(silo, activator.clone(), until, msg, |msg| {
+                            Envelope::internal((), msg.into())
                         })
                         .await;
                     match offered {
@@ -157,12 +151,7 @@ macro_rules! flavor {
                     id.clone(),
                     msg,
                     None,
-                    |key, msg| Envelope {
-                        key,
-                        request: msg.into(),
-                        sink: Sink::awaiting(sender),
-                        deadline: None,
-                    },
+                    |key, msg| Envelope::new(key, msg.into(), Sink::awaiting(sender), None),
                 )
                 .await;
                 match delivered {
@@ -468,12 +457,7 @@ macro_rules! flavor {
                     Ok(None) => (G::default(), None),
                     Err(_) => return end::<Of<G>, S>(silo, key, inbox, done, generation).await,
                 };
-                let mut held = G::activated().map(|request| Envelope {
-                    key: key.clone(),
-                    request,
-                    sink: Sink::ignore(),
-                    deadline: None,
-                });
+                let mut held = G::activated().map(|request| Envelope::internal(key.clone(), request));
                 let mut closed = false;
                 let mut unsaved = Unsaved::default();
                 loop {
@@ -606,20 +590,14 @@ macro_rules! flavor {
                 };
                 let telling: $task = Box::pin(async move {
                     let until = delivery::until(silo, None);
-                    let _activator_gone = delivery::offer(silo, activator, until, msg, |msg| Envelope {
-                        key: (),
-                        request: msg.into(),
-                        sink: Sink::ignore(),
-                        deadline: None,
+                    let _activator_gone = delivery::offer(silo, activator, until, msg, |msg| {
+                        Envelope::internal((), msg.into())
                     })
                     .await;
                 });
                 Route::<SpawnApi<$task>>::host(silo)
-                    .try_deliver(silo, (), telling, |key, task| Envelope {
-                        key,
-                        request: teatro::system::Spawn(task),
-                        sink: Sink::ignore(),
-                        deadline: None,
+                    .try_deliver(silo, (), telling, |key, task| {
+                        Envelope::internal(key, teatro::system::Spawn(task))
                     })
                     .is_ok()
             }
@@ -808,12 +786,7 @@ macro_rules! flavor {
             {
                 let mut inbox = inbox;
                 let mut held = key.and_then(|key| {
-                    G::activated().map(|request| Envelope {
-                        key,
-                        request,
-                        sink: Sink::ignore(),
-                        deadline: None,
-                    })
+                    G::activated().map(|request| Envelope::internal(key, request))
                 });
                 loop {
                     let envelope = match held.take() {

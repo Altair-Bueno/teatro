@@ -97,11 +97,8 @@ macro_rules! delivery {
                 $($deliver)*
             {
                 let (reply, mut resolution) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let asked = offer(silo, activator, until, (key, reply), |(key, reply)| Envelope {
-                    key: (),
-                    request: Resolve { key, reply, fresh }.into(),
-                    sink: Sink::ignore(),
-                    deadline: None,
+                let asked = offer(silo, activator, until, (key, reply), |(key, reply)| {
+                    Envelope::internal((), Resolve { key, reply, fresh }.into())
                 });
                 asked.await.ok()?;
                 let wait = until.saturating_sub(silo.binding().now());
@@ -274,11 +271,8 @@ macro_rules! delivery {
                 $($remote)*
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let handed = to_pinned(silo, links::<S>, peer, frame, None, |key, frame| Envelope {
-                    key,
-                    request: Transmit(frame),
-                    sink: Sink::awaiting(sender),
-                    deadline: None,
+                let handed = to_pinned(silo, links::<S>, peer, frame, None, |key, frame| {
+                    Envelope::new(key, Transmit(frame), Sink::awaiting(sender), None)
                 })
                 .await;
                 handed.is_ok()
@@ -373,11 +367,11 @@ macro_rules! delivery {
             }
 
             fn expected<S: Silo>(key: (), msg: Expect<S>) -> Envelope<CallsApi<S>, S> {
-                Envelope { key, request: msg.into(), sink: Sink::ignore(), deadline: None }
+                Envelope::internal(key, msg.into())
             }
 
             fn forgotten<S: Silo>(key: (), msg: Forget) -> Envelope<CallsApi<S>, S> {
-                Envelope { key, request: msg.into(), sink: Sink::ignore(), deadline: None }
+                Envelope::internal(key, msg.into())
             }
 
             /// Tell the activator of `J` that `peer` refused a message to
@@ -393,7 +387,7 @@ macro_rules! delivery {
                 };
                 let until = until(silo, None);
                 let _activator_gone = offer(silo, activator, until, Evict::<J, S> { key, peer }, |msg| {
-                    Envelope { key: (), request: msg.into(), sink: Sink::ignore(), deadline: None }
+                    Envelope::internal((), msg.into())
                 })
                 .await;
             }
@@ -464,12 +458,7 @@ macro_rules! delivery {
                         value,
                         deadline,
                         false,
-                        move |key, (msg, sink)| Envelope {
-                            key,
-                            request: msg.into(),
-                            sink,
-                            deadline,
-                        },
+                        move |key, (msg, sink)| Envelope::new(key, msg.into(), sink, deadline),
                     )
                     .await;
                     let (peer, at, (msg, sink)) = match delivered {

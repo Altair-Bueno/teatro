@@ -289,11 +289,8 @@ where
         let outcome = outcome.and_then(downcast::<M::Reply>);
         let task = task(silo, reply_to, context, outcome, reply);
         let _spawner_full =
-            Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| Envelope {
-                key,
-                request: Run(task),
-                sink: Sink::ignore(),
-                deadline: None,
+            Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| {
+                Envelope::internal(key, Run(task))
             });
     }
 
@@ -409,12 +406,7 @@ fn outcome_of<S: Silo, M: Message, K: Accepts<R>, R: Outcome<M>>(
     key: K::Key,
     (context, outcome): (R::Context, Result<M::Reply, NoReply>),
 ) -> Envelope<K, S> {
-    Envelope {
-        key,
-        request: R::from((context, outcome)).into(),
-        sink: Sink::ignore(),
-        deadline: None,
-    }
+    Envelope::internal(key, R::from((context, outcome)).into())
 }
 
 /// [`send_local`], on any thread.
@@ -1089,10 +1081,5 @@ fn ignored_into<I: GrainInterface, S: Silo, T: Into<I::Request>>(
 
 /// A request nobody awaits the outcome of.
 fn ignored<I: GrainInterface, S: Silo>(key: I::Key, request: I::Request) -> Envelope<I, S> {
-    Envelope {
-        key,
-        request,
-        sink: Sink::ignore(),
-        deadline: None,
-    }
+    Envelope::internal(key, request)
 }

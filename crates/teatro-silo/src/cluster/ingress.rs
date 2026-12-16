@@ -25,7 +25,6 @@ use super::Undeliverable;
 use crate::binding::Silo;
 use crate::host::Envelope;
 use crate::host::Relocate;
-use crate::host::Sink;
 
 /// Builds the task that delivers one incoming frame to its grain, telling
 /// the hooks given when it drops the frame.
@@ -90,11 +89,8 @@ pub(crate) fn route<S: Silo>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<
     let from = network.me.clone();
     network
         .ingress
-        .try_deliver(silo, (), Receive { from, frame }, |key, request| Envelope {
-            key,
-            request: request.into(),
-            sink: Sink::ignore(),
-            deadline: None,
+        .try_deliver(silo, (), Receive { from, frame }, |key, request| {
+            Envelope::internal(key, request.into())
         })
         .is_ok()
 }
@@ -210,12 +206,7 @@ macro_rules! flavor {
                 S: Route<SpawnApi<$task>>,
             {
                 Route::<SpawnApi<$task>>::host(silo)
-                    .try_deliver(silo, (), task, |key, task| Envelope {
-                        key,
-                        request: Run(task),
-                        sink: Sink::ignore(),
-                        deadline: None,
-                    })
+                    .try_deliver(silo, (), task, |key, task| Envelope::internal(key, Run(task)))
                     .is_ok()
             }
 
@@ -232,12 +223,7 @@ macro_rules! flavor {
                         peer,
                         frame,
                         None,
-                        |key, frame| Envelope {
-                            key,
-                            request: Transmit(frame),
-                            sink: Sink::ignore(),
-                            deadline: None,
-                        },
+                        |key, frame| Envelope::internal(key, Transmit(frame)),
                     )
                     .await;
                 })
@@ -295,12 +281,7 @@ macro_rules! flavor {
                     peer,
                     frame,
                     None,
-                    |key, frame| Envelope {
-                        key,
-                        request: Transmit(frame),
-                        sink: Sink::awaiting(sender),
-                        deadline: None,
-                    },
+                    |key, frame| Envelope::new(key, Transmit(frame), Sink::awaiting(sender), None),
                 )
                 .await;
                 handed.is_ok()
@@ -482,12 +463,7 @@ macro_rules! flavor {
                         (request, sink),
                         deadline,
                         header.hops > 0,
-                        move |key, (request, sink)| Envelope {
-                            key,
-                            request,
-                            sink,
-                            deadline,
-                        },
+                        move |key, (request, sink)| Envelope::new(key, request, sink, deadline),
                     )
                     .await;
                     match delivered {
@@ -604,7 +580,7 @@ macro_rules! flavor {
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 delivery::to_pinned(silo, crate::cluster::directory::<S>, (), msg, None, |key, msg| {
-                    Envelope { key, request: msg.into(), sink: Sink::awaiting(sender), deadline: None }
+                    Envelope::new(key, msg.into(), Sink::awaiting(sender), None)
                 })
                 .await
                 .ok()?;
@@ -784,12 +760,7 @@ macro_rules! flavor {
                         (),
                         answer,
                         None,
-                        |key, answer| Envelope {
-                            key,
-                            request: answer.into(),
-                            sink: Sink::ignore(),
-                            deadline: None,
-                        },
+                        |key, answer| Envelope::internal(key, answer.into()),
                     )
                     .await;
                 }
