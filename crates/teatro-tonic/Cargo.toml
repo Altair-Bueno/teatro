@@ -10,6 +10,7 @@ description = "gRPC links between teatro silos, on tonic."
 
 [features]
 tls = ["tonic/tls-ring"]
+tracing = ["dep:tracing"]
 
 [dependencies]
 teatro = { workspace = true }
@@ -23,6 +24,7 @@ tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true, features = ["transport", "codegen", "router"] }
 tonic-health = { workspace = true }
 tonic-prost = { workspace = true }
+tracing = { workspace = true, features = ["attributes"], optional = true }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }

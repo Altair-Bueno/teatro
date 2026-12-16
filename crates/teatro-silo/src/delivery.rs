@@ -18,6 +18,7 @@ macro_rules! delivery {
         pub(crate) mod $flavor {
             use core::future::Future;
             use core::hash::Hash;
+            use core::num::NonZeroU64;
             use core::pin::pin;
             use core::time::Duration;
 
@@ -218,9 +219,15 @@ macro_rules! delivery {
                 S: Route<J>,
                 $($deliver)*
             {
-                deliver_to(silo, routed::<J, S>, key, value, deadline, false, wrap)
-                    .await
-                    .map_err(Refusal::into_value)
+                #[cfg(feature = "tracing")]
+                let to = key.clone();
+                let delivered =
+                    deliver_to(silo, routed::<J, S>, key, value, deadline, false, wrap).await;
+                #[cfg(feature = "tracing")]
+                if delivered.is_err() {
+                    crate::trace::undelivered::<J>(&to, None);
+                }
+                delivered.map_err(Refusal::into_value)
             }
 
             /// Queue `value`, wrapped into an envelope, for the pinned grain
@@ -282,6 +289,15 @@ macro_rules! delivery {
                         == Ok(Ok(()))
             }
 
+            /// How a message travels: until when it is worth delivering, how
+            /// its reply is read back from another silo, and its identity
+            /// for whoever traces it.
+            struct Terms<S: Silo> {
+                deadline: Option<Duration>,
+                decode: Option<Decoder<S>>,
+                trace: Option<NonZeroU64>,
+            }
+
             /// What became of a message offered to another silo.
             enum Offered<M, S: Silo> {
                 /// Its link took it.
@@ -300,8 +316,7 @@ macro_rules! delivery {
                 key: J::Key,
                 msg: M,
                 sink: Sink<S>,
-                deadline: Option<Duration>,
-                decode: Option<Decoder<S>>,
+                terms: &Terms<S>,
             ) -> Offered<M, S>
             where
                 S: Silo,
@@ -327,12 +342,12 @@ macro_rules! delivery {
                     return Offered::Failed(msg, sink);
                 };
                 let now = silo.binding().now();
-                let kind = match (sink.awaited(), decode) {
+                let kind = match (sink.awaited(), terms.decode) {
                     (None, _) => Kind::Send,
                     (Some(_), None) => return Offered::Failed(msg, sink),
                     (Some(reply), Some(decode)) => {
                         let id = entropy();
-                        let expect = Expect::<S> { id, reply, decode, until: until(silo, deadline) };
+                        let expect = Expect::<S> { id, reply, decode, until: until(silo, terms.deadline) };
                         let expected =
                             to_pinned(silo, calls::<S>, (), expect, None, expected::<S>).await;
                         if expected.is_err() {
@@ -347,9 +362,9 @@ macro_rules! delivery {
                         version: J::VERSION,
                         message: Fingerprint::message::<M>(),
                         kind,
-                        ttl: deadline.map(|deadline| deadline.saturating_sub(now)),
+                        ttl: terms.deadline.map(|deadline| deadline.saturating_sub(now)),
                         hops: 0,
-                        trace: None,
+                        trace: terms.trace,
                     },
                     key: encoded_key,
                     payload,
@@ -435,11 +450,10 @@ macro_rules! delivery {
 
             async fn post<S, J, M>(
                 silo: &'static S,
-                deadline: Option<Duration>,
                 key: J::Key,
                 msg: M,
                 sink: Sink<S>,
-                decode: Option<Decoder<S>>,
+                mut terms: Terms<S>,
             ) -> Result<(), (M, Sink<S>)>
             where
                 S: Route<J>,
@@ -448,7 +462,9 @@ macro_rules! delivery {
                 $($deliver)*
                 $($remote)*
             {
-                let deadline = deadline_of::<S, M>(silo, deadline);
+                terms.deadline = deadline_of::<S, M>(silo, terms.deadline);
+                #[cfg(feature = "tracing")]
+                let to = key.clone();
                 let mut key = key;
                 let mut value = (msg, sink);
                 for _attempt in 0..silo.config().resolve_attempts().max(1) {
@@ -457,30 +473,64 @@ macro_rules! delivery {
                         routed::<J, S>,
                         key,
                         value,
-                        deadline,
+                        terms.deadline,
                         false,
-                        move |key, (msg, sink)| Envelope::new(key, msg.into(), sink, deadline),
+                        |key, (msg, sink)| {
+                            Envelope::message(key, msg, sink, terms.deadline, terms.trace)
+                        },
                     )
                     .await;
                     let (peer, at, (msg, sink)) = match delivered {
                         Ok(()) => return Ok(()),
-                        Err(Refusal::Refused(value)) => return Err(value),
+                        Err(Refusal::Refused(refused)) => {
+                            value = refused;
+                            break;
+                        }
                         Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
                     };
-                    match transmit::<S, J, M>(silo, peer.clone(), at.clone(), msg, sink, deadline, decode).await {
+                    match transmit::<S, J, M>(silo, peer.clone(), at.clone(), msg, sink, &terms).await {
                         Offered::Sent => return Ok(()),
-                        Offered::Failed(msg, sink) => return Err((msg, sink)),
+                        Offered::Failed(msg, sink) => {
+                            value = (msg, sink);
+                            break;
+                        }
                         Offered::Retry(msg, sink) => {
+                            #[cfg(feature = "tracing")]
+                            tracing::trace!(
+                                target: crate::trace::CLUSTER,
+                                grain = J::NAME,
+                                key = ?at,
+                                ?peer,
+                                "peer refused the message"
+                            );
                             evict::<J, S>(silo, at.clone(), peer).await;
                             key = at;
                             value = (msg, sink);
                         }
                     }
                 }
+                #[cfg(feature = "tracing")]
+                {
+                    tracing::Span::current().record("outcome", "undelivered");
+                    crate::trace::undelivered::<J>(&to, Some(M::NAME));
+                }
                 Err(value)
             }
 
             /// Send `msg` one way to the grain `key`.
+            #[cfg_attr(feature = "tracing", tracing::instrument(
+                target = "teatro::message",
+                level = "debug",
+                name = "send",
+                skip_all,
+                fields(
+                    to = J::NAME,
+                    key = ?key,
+                    request = M::NAME,
+                    msg = tracing::field::Empty,
+                    outcome = tracing::field::Empty,
+                ),
+            ))]
             pub(crate) async fn send<S, J, M>(
                 silo: &'static S,
                 deadline: Option<Duration>,
@@ -494,12 +544,29 @@ macro_rules! delivery {
                 $($deliver)*
                 $($remote)*
             {
-                post(silo, deadline, key, msg, Sink::ignore(), None)
+                #[cfg(feature = "tracing")]
+                let trace = crate::trace::identify(silo);
+                #[cfg(not(feature = "tracing"))]
+                let trace = None;
+                post(silo, key, msg, Sink::ignore(), Terms { deadline, decode: None, trace })
                     .await
                     .map_err(|(msg, _)| Undelivered::new(msg))
             }
 
             /// Send `msg` to the grain `key`, returning its reply to await.
+            #[cfg_attr(feature = "tracing", tracing::instrument(
+                target = "teatro::message",
+                level = "debug",
+                name = "call",
+                skip_all,
+                fields(
+                    to = J::NAME,
+                    key = ?key,
+                    request = M::NAME,
+                    msg = tracing::field::Empty,
+                    outcome = tracing::field::Empty,
+                ),
+            ))]
             pub(crate) async fn call<S, J, M>(
                 silo: &'static S,
                 deadline: Option<Duration>,
@@ -515,14 +582,33 @@ macro_rules! delivery {
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let decode = crate::cluster::decoder::<S, J, M>();
-                match post(silo, deadline, key, msg, Sink::awaiting(sender), Some(decode)).await {
-                    Ok(()) => Ok(Awaiting::new(silo, receiver)),
+                #[cfg(feature = "tracing")]
+                let trace = crate::trace::identify(silo);
+                #[cfg(not(feature = "tracing"))]
+                let trace = None;
+                let sink = Sink::awaiting(sender);
+                let terms = Terms { deadline, decode: Some(decode), trace };
+                match post(silo, key, msg, sink, terms).await {
+                    Ok(()) => Ok(Awaiting::called(silo, receiver)),
                     Err((msg, _)) => Err(Undelivered::new(msg)),
                 }
             }
 
             /// Send `msg` to the grain `key`, its outcome becoming a message
             /// built by `then`.
+            #[cfg_attr(feature = "tracing", tracing::instrument(
+                target = "teatro::message",
+                level = "debug",
+                name = "send",
+                skip_all,
+                fields(
+                    to = J::NAME,
+                    key = ?key,
+                    request = M::NAME,
+                    msg = tracing::field::Empty,
+                    outcome = tracing::field::Empty,
+                ),
+            ))]
             pub(crate) async fn call_then<S, J, M>(
                 silo: &'static S,
                 deadline: Option<Duration>,
@@ -537,7 +623,11 @@ macro_rules! delivery {
                 $($deliver)*
                 $($remote)*
             {
-                post(silo, deadline, key, msg, Sink::then(silo, then), None)
+                #[cfg(feature = "tracing")]
+                let trace = crate::trace::identify(silo);
+                #[cfg(not(feature = "tracing"))]
+                let trace = None;
+                post(silo, key, msg, Sink::then(silo, then), Terms { deadline, decode: None, trace })
                     .await
                     .map_err(|(msg, _)| Undelivered::new(msg))
             }

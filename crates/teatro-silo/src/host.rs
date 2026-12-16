@@ -5,12 +5,14 @@ use core::fmt;
 use core::future::Future;
 use core::future::poll_fn;
 use core::hash::Hash;
+use core::num::NonZeroU64;
 use core::pin::Pin;
 use core::time::Duration;
 
 use futures_util::future::join_all;
 use hashbrown::HashMap;
 use teatro::GrainInterface;
+use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
@@ -24,6 +26,8 @@ use crate::cluster::OnUndelivered;
 use crate::cluster::PeerOf;
 use crate::config::Deferral;
 use crate::spawner::Refused;
+#[cfg(feature = "tracing")]
+use crate::trace::Cause;
 
 /// A reply on its way back to its caller, before it is downcast to the
 /// reply type of its message.
@@ -146,6 +150,12 @@ impl<S: Silo> Sink<S> {
         }
     }
 
+    /// Whether a caller awaits the reply.
+    #[cfg(feature = "tracing")]
+    const fn awaits(&self) -> bool {
+        matches!(self.outcome, Some(Outcome::Await(_)))
+    }
+
     /// Whether the outcome becomes a message to another grain.
     pub(crate) const fn continues(&self) -> bool {
         matches!(self.outcome, Some(Outcome::Continue(..)))
@@ -189,6 +199,8 @@ pub struct Envelope<I: GrainInterface, S: Silo> {
     pub(crate) request: I::Request,
     pub(crate) sink: Sink<S>,
     pub(crate) deadline: Option<Duration>,
+    #[cfg(feature = "tracing")]
+    cause: Option<Cause>,
 }
 
 impl<I: GrainInterface, S: Silo> fmt::Debug for Envelope<I, S> {
@@ -201,8 +213,8 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Envelope<I, S> {
 }
 
 impl<I: GrainInterface, S: Silo> Envelope<I, S> {
-    /// A request whose outcome goes to `sink`, not worth handling past
-    /// `deadline`.
+    /// A request the engine sends for its own sake, whose turn no span
+    /// records.
     pub(crate) const fn new(
         key: I::Key,
         request: I::Request,
@@ -214,17 +226,80 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
             request,
             sink,
             deadline,
+            #[cfg(feature = "tracing")]
+            cause: None,
         }
     }
 
-    /// A request nobody awaits that never expires.
+    /// [`new`](Self::new), for a request nobody awaits that never expires.
     pub(crate) const fn internal(key: I::Key, request: I::Request) -> Self {
         Self::new(key, request, Sink::ignore(), None)
     }
 
+    /// Message `M`, whose turn descends from the span that is current now:
+    /// as its child when the sender awaits the reply, and following from it
+    /// otherwise.
+    pub(crate) fn message<M: Message>(
+        key: I::Key,
+        msg: M,
+        sink: Sink<S>,
+        deadline: Option<Duration>,
+        trace: Option<NonZeroU64>,
+    ) -> Self
+    where
+        I::Request: From<M>,
+    {
+        Self::new(key, msg.into(), sink, deadline).caused(Some(M::NAME), trace)
+    }
+
+    /// A request already built that nobody awaits, whose turn descends from
+    /// the span that is current now, like [`message`](Self::message). `name`
+    /// is its message, if known.
+    pub(crate) fn request(key: I::Key, request: I::Request, name: Option<&'static str>) -> Self {
+        Self::internal(key, request).caused(name, None)
+    }
+
+    #[cfg(not(feature = "tracing"))]
+    const fn caused(self, _: Option<&'static str>, _: Option<NonZeroU64>) -> Self {
+        self
+    }
+
+    #[cfg(feature = "tracing")]
+    fn caused(self, message: Option<&'static str>, trace: Option<NonZeroU64>) -> Self {
+        let cause = Cause::here(self.sink.awaits(), message, trace);
+        self.because(cause)
+    }
+
+    /// This request, sent for `cause`.
+    #[cfg(feature = "tracing")]
+    pub(crate) fn because(mut self, cause: Cause) -> Self {
+        self.cause = Some(cause);
+        self
+    }
+
+    /// The span of the turn handling this request.
+    #[cfg(feature = "tracing")]
+    pub(crate) fn turn(&mut self) -> tracing::Span {
+        self.cause
+            .take()
+            .map_or_else(tracing::Span::none, |cause| cause.turn::<I>(&self.key))
+    }
+
     pub(crate) fn expired(&self, silo: &S) -> bool {
-        self.deadline
-            .is_some_and(|deadline| silo.binding().now() >= deadline)
+        let expired = self
+            .deadline
+            .is_some_and(|deadline| silo.binding().now() >= deadline);
+        #[cfg(feature = "tracing")]
+        if expired {
+            tracing::warn!(
+                target: crate::trace::MESSAGE,
+                grain = I::NAME,
+                key = ?self.key,
+                cause = self.cause.as_ref().map(tracing::field::debug),
+                "message expired"
+            );
+        }
+        expired
     }
 }
 
@@ -420,6 +495,12 @@ impl<S: Silo> Boot<S> {
         if let Some(join) = self.join {
             join(silo, self.hooks)?;
         }
+        #[cfg(feature = "tracing")]
+        tracing::info!(
+            target: crate::trace::CLUSTER,
+            me = silo.network().map(|network| tracing::field::debug(network.me())),
+            "silo started"
+        );
         Ok(Running {
             silo,
             drains: self.drains,
@@ -462,7 +543,11 @@ impl<S: Silo> Running<S> {
     pub fn drain(&self) -> impl Future<Output = ()> + use<S> {
         let draining: Vec<_> = self.drains.iter().map(|drain| drain(self.silo)).collect();
         async move {
+            #[cfg(feature = "tracing")]
+            tracing::info!(target: crate::trace::CLUSTER, "silo draining");
             join_all(draining).await;
+            #[cfg(feature = "tracing")]
+            tracing::info!(target: crate::trace::CLUSTER, "silo drained");
         }
     }
 
@@ -505,6 +590,8 @@ impl<S: Silo> Fencer<S> {
     /// the silo does when its lease ended: another silo may claim them
     /// now. The next confirmed renewal lifts the fence.
     pub fn fence(&self) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease ended");
         for fence in &self.fences {
             fence(self.silo);
         }

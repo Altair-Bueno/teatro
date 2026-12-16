@@ -337,6 +337,18 @@ impl<T: Topic, S: Silo, F: 'static> Pinned for Fanout<T, S, F> {}
 /// The frame carrying `item` of stream `key` to the subscribers of a type
 /// this silo does not know; `None` when the silo has no network or cannot
 /// encode it.
+#[cfg_attr(feature = "tracing", tracing::instrument(
+    target = "teatro::message",
+    level = "debug",
+    name = "send",
+    skip_all,
+    fields(
+        to = %format_args!("{:#018x}", subscribers.interface.get()),
+        key = ?key,
+        request = <Publish<T> as Message>::NAME,
+        msg = tracing::field::Empty,
+    ),
+))]
 fn delivery_frame<S, T>(
     silo: &'static S,
     subscribers: SubscriberType,
@@ -349,6 +361,10 @@ where
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
 {
     let network = silo.network()?;
+    #[cfg(feature = "tracing")]
+    let trace = crate::trace::identify(silo);
+    #[cfg(not(feature = "tracing"))]
+    let trace = None;
     Some(Frame {
         header: Header {
             interface: subscribers.interface,
@@ -357,7 +373,7 @@ where
             kind: Kind::Delivery,
             ttl: None,
             hops: 0,
-            trace: None,
+            trace,
         },
         key: encode(&network.codec, key, network.frame_limit)?,
         payload: encode(&network.codec, item, network.frame_limit)?,
@@ -382,6 +398,12 @@ async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl
     let mut attempts: u32 = 1;
     while !offer().await {
         if limit.is_some_and(|limit| attempts >= limit.get()) {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                target: crate::trace::TOPIC,
+                attempts,
+                "topic item given up on"
+            );
             return;
         }
         attempts = attempts.saturating_add(1);
@@ -451,7 +473,13 @@ macro_rules! flavor {
                 self.types.insert(
                     SubscriberType::of::<T, J, R>().interface,
                     |silo, stream, item| {
-                        Box::pin(async move {
+                        #[cfg(feature = "tracing")]
+                        let span = crate::trace::detached::<SubscribersApi<T, J, R>>(
+                            &stream,
+                            <Publish<T> as Message>::NAME,
+                            None,
+                        );
+                        let spreading = async move {
                             let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream);
                             insist(silo, || {
                                 let asked =
@@ -464,7 +492,10 @@ macro_rules! flavor {
                                 }
                             })
                             .await;
-                        })
+                        };
+                        #[cfg(feature = "tracing")]
+                        let spreading = tracing::Instrument::instrument(spreading, span);
+                        Box::pin(spreading)
                     },
                 );
                 self
@@ -712,7 +743,9 @@ macro_rules! flavor {
                 for (subscriber, context) in &self.subscribers {
                     let subscriber = GrainId::<J>::new(subscriber.clone());
                     let (context, item) = (context.clone(), item.clone());
-                    let task: $task = Box::pin(async move {
+                    #[cfg(feature = "tracing")]
+                    let span = crate::trace::detached::<J>(subscriber.key(), M::NAME, None);
+                    let delivering = async move {
                         insist(silo, || {
                             let delivery = M::from((context.clone(), item.clone()));
                             let asked = Client::new(silo).$request(&subscriber, delivery);
@@ -724,7 +757,10 @@ macro_rules! flavor {
                             }
                         })
                         .await;
-                    });
+                    };
+                    #[cfg(feature = "tracing")]
+                    let delivering = tracing::Instrument::instrument(delivering, span);
+                    let task: $task = Box::pin(delivering);
                     run(silo, task);
                 }
                 Respond::<Publish<T>>::respond(responder, ());

@@ -8,11 +8,15 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+tracing = ["dep:tracing"]
+
 [dependencies]
 bon = { workspace = true }
 teatro-core = { workspace = true }
 teatro-system = { workspace = true }
 turso = { workspace = true }
+tracing = { workspace = true, features = ["attributes"], optional = true }
 
 [dev-dependencies]
 teatro = { workspace = true }

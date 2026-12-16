@@ -104,10 +104,15 @@ async fn within<T>(
     timeout: Duration,
     request: impl Future<Output = Result<T, etcd_client::Error>>,
 ) -> Result<T, Error> {
-    tokio::time::timeout(timeout, request)
+    let answer = tokio::time::timeout(timeout, request)
         .await
-        .map_err(|_elapsed| Error::Timeout)?
-        .map_err(Error::Etcd)
+        .map_err(|_elapsed| Error::Timeout)
+        .and_then(|answer| answer.map_err(Error::Etcd));
+    #[cfg(feature = "tracing")]
+    if let Err(error) = &answer {
+        tracing::warn!(target: "teatro::cluster", %error, "etcd request failed");
+    }
+    answer
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1075,6 +1080,12 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                     Ok(Bid::Leading { from, registered }) => {
                         self.lead(client, from).await;
                         if self.stream.is_some() {
+                            #[cfg(feature = "tracing")]
+                            tracing::info!(
+                                target: "teatro::cluster",
+                                from,
+                                "publishing silo presence"
+                            );
                             self.compacted = false;
                             self.pending.extend(registered);
                         }
@@ -1094,6 +1105,11 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                     }
                 }
                 Ok(Some(response)) if response.compact_revision() > 0 => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        target: "teatro::cluster",
+                        "etcd compacted silo presence not published yet"
+                    );
                     self.compacted = true;
                     self.step_down();
                 }

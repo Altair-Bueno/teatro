@@ -89,6 +89,8 @@ mod placement;
 mod reminder;
 mod spawner;
 mod topic;
+#[cfg(feature = "tracing")]
+mod trace;
 
 pub use activation::local;
 pub use activation::shared;

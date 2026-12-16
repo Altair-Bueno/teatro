@@ -494,6 +494,16 @@ impl Database {
         Ok(found.map(|_| ()).ok_or(Conflict))
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            target = "teatro::grain",
+            level = "debug",
+            name = "database",
+            skip_all,
+            err,
+        )
+    )]
     async fn run<R>(&mut self, request: DatabaseRequest, responder: &mut R) -> DatabaseTurn
     where
         R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow>,
@@ -651,7 +661,15 @@ impl<D: Codec> Shared<D> {
                     buf.truncate(len);
                     return Ok(buf);
                 }
-                Err(e) if buf.len() >= self.max_encoded_len => return Err(StoreError::Encode(e)),
+                Err(e) if buf.len() >= self.max_encoded_len => {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        target: "teatro::grain",
+                        max_encoded_len = self.max_encoded_len,
+                        "value could not be encoded for the store"
+                    );
+                    return Err(StoreError::Encode(e));
+                }
                 Err(_) => {
                     let len = buf.len().saturating_mul(2).clamp(1, self.max_encoded_len);
                     buf.resize(len, 0);
@@ -753,6 +771,14 @@ where
         stored
             .map(|(value, tag)| {
                 let grain = self.shared.codec.decode(&value);
+                #[cfg(feature = "tracing")]
+                if grain.is_err() {
+                    tracing::error!(
+                        target: "teatro::grain",
+                        grain = <G::Interface as GrainInterface>::NAME,
+                        "stored grain could not be decoded"
+                    );
+                }
                 grain.map(|grain| (grain, tag)).map_err(StoreError::Decode)
             })
             .transpose()

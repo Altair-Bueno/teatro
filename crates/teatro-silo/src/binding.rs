@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use core::future::Future;
+use core::num::NonZeroU64;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::Context;
@@ -174,6 +175,17 @@ pub trait Silo: Sized + 'static {
     /// whose messages to grains it does not host are handed back.
     fn network(&self) -> Option<&Network<Self>> {
         None
+    }
+
+    /// A random number identifying a message in the spans of everyone who
+    /// handles it, or `None` to leave messages unidentified. Asked for each
+    /// message while the `tracing` feature records them.
+    ///
+    /// Defaults to the entropy of the silo's network, so a silo without
+    /// peers identifies its messages only when it provides a source here.
+    fn trace_id(&self) -> Option<NonZeroU64> {
+        self.network()
+            .and_then(|network| NonZeroU64::new((network.entropy)()))
     }
 }
 

@@ -235,6 +235,19 @@ impl Departure {
     /// means for the frame's call and grain: a call learns it has no reply,
     /// and a one-way message comes back to this silo, to be delivered
     /// wherever its grain lives now.
+    #[cfg_attr(feature = "tracing", tracing::instrument(
+        target = "teatro::cluster",
+        level = "debug",
+        name = "transmit",
+        skip_all,
+        fields(
+            to = %self.to.endpoint,
+            kind = ?self.frame.header.kind,
+            msg = self.frame.header.trace.map(|id| {
+                tracing::field::display(format!("{id:016x}"))
+            }),
+        ),
+    ))]
     async fn deliver(self) -> Aftermath {
         let Self {
             mut client,
@@ -271,6 +284,13 @@ impl Departure {
         let Some(code) = code else {
             return aftermath;
         };
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            target: "teatro::cluster",
+            to = %to.endpoint,
+            ?code,
+            "peer did not take a frame"
+        );
         if code == Code::FailedPrecondition {
             aftermath.forget = Some((to.clone(), wire::forget(header, key, me.clone())));
         }

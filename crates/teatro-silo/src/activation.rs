@@ -1,6 +1,24 @@
 //! Activation loops and the functions that register grains while a silo is
 //! built, stamped out for the local and the `Send` dispatch traits.
 
+/// The message every activation handles first, when its grain asks to.
+const ACTIVATED: &str = <teatro::Activated as teatro::Message>::NAME;
+
+/// `$future`, the turn of the request in `$envelope`, within its span.
+macro_rules! turn {
+    ($envelope:ident, $future:expr) => {{
+        #[cfg(feature = "tracing")]
+        let (span, $envelope) = {
+            let mut envelope = $envelope;
+            (envelope.turn(), envelope)
+        };
+        let turn = $future;
+        #[cfg(feature = "tracing")]
+        let turn = tracing::Instrument::instrument(turn, span);
+        turn
+    }};
+}
+
 macro_rules! flavor {
     (
         $doc:literal,
@@ -31,6 +49,7 @@ macro_rules! flavor {
             use teatro::system::{ETag, Load, Save, Saved, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
+            use super::ACTIVATED;
             use crate::activator::{Activator, Drain, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::cluster::CodecOf;
@@ -131,6 +150,13 @@ macro_rules! flavor {
             }
 
             /// Ask the store of `G` with `msg` and await its reply.
+            #[cfg_attr(feature = "tracing", tracing::instrument(
+                target = "teatro::grain",
+                level = "debug",
+                name = "store",
+                skip_all,
+                fields(grain = Of::<G>::NAME, key = ?id.key(), request = M::NAME),
+            ))]
             async fn store<G, S, M>(
                 silo: &'static S,
                 id: &GrainId<Of<G>>,
@@ -151,7 +177,7 @@ macro_rules! flavor {
                     id.clone(),
                     msg,
                     None,
-                    |key, msg| Envelope::new(key, msg.into(), Sink::awaiting(sender), None),
+                    |key, msg| Envelope::message(key, msg, Sink::awaiting(sender), None, None),
                 )
                 .await;
                 match delivered {
@@ -170,7 +196,10 @@ macro_rules! flavor {
             {
                 let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
                 let mut responder = Responder::of(silo, &envelope.sink);
-                match grain.query(envelope.request, &mut cx, &mut responder).await {
+                let handled = grain.query(envelope.request, &mut cx, &mut responder).await;
+                #[cfg(feature = "tracing")]
+                crate::trace::handled::<G>(matches!(handled, Ok(Ok(()))));
+                match handled {
                     Ok(Ok(())) => envelope.sink.complete(responder.take()),
                     Ok(Err(_)) | Err(_) => envelope.sink.fail(),
                 }
@@ -190,7 +219,7 @@ macro_rules! flavor {
                 S: Silo,
             {
                 let mut running = FuturesUnordered::new();
-                running.push(query_turn(silo, grain, first));
+                running.push(turn!(first, query_turn(silo, grain, first)));
                 loop {
                     let next = {
                         let incoming = pin!(recv(inbox));
@@ -213,7 +242,7 @@ macro_rules! flavor {
                                 while running.next().await.is_some() {}
                                 return Some(envelope);
                             } else {
-                                running.push(query_turn(silo, grain, envelope));
+                                running.push(turn!(envelope, query_turn(silo, grain, envelope)));
                             }
                         }
                         Either::Right(None) => {
@@ -258,7 +287,16 @@ macro_rules! flavor {
             {
                 match store::<G, S, Save<G>>(silo, id, Save { grain, expected }).await {
                     Ok(Saved { grain, outcome: Ok(tag) }) => Some((grain, tag)),
-                    Ok(Saved { outcome: Err(_), .. }) | Err(_) => None,
+                    Ok(Saved { outcome: Err(_), .. }) | Err(_) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::error!(
+                            target: crate::trace::GRAIN,
+                            grain = Of::<G>::NAME,
+                            key = ?id.key(),
+                            "grain could not be saved"
+                        );
+                        None
+                    }
                 }
             }
 
@@ -308,6 +346,8 @@ macro_rules! flavor {
                 let mut cx = Cx::new(silo, id.clone(), deadline);
                 let mut responder = Responder::of(silo, &sink);
                 let handled = grain.dispatch(request, &mut cx, &mut responder).await;
+                #[cfg(feature = "tracing")]
+                crate::trace::handled::<G>(handled.is_ok());
                 let persistence = match handled {
                     Ok(()) => cx.persistence(),
                     Err(_) => Persistence::Save,
@@ -455,9 +495,27 @@ macro_rules! flavor {
                 let (mut grain, mut tag) = match loaded {
                     Ok(Some((grain, tag))) => (grain, Some(tag)),
                     Ok(None) => (G::default(), None),
-                    Err(_) => return end::<Of<G>, S>(silo, key, inbox, done, generation).await,
+                    Err(_) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::error!(
+                            target: crate::trace::GRAIN,
+                            grain = Of::<G>::NAME,
+                            ?key,
+                            "grain could not be loaded"
+                        );
+                        return end::<Of<G>, S>(silo, key, inbox, done, generation).await;
+                    }
                 };
-                let mut held = G::activated().map(|request| Envelope::internal(key.clone(), request));
+                #[cfg(feature = "tracing")]
+                tracing::debug!(
+                    target: crate::trace::GRAIN,
+                    grain = Of::<G>::NAME,
+                    ?key,
+                    new = tag.is_none(),
+                    "grain activated"
+                );
+                let mut held = G::activated()
+                    .map(|request| Envelope::request(key.clone(), request, Some(ACTIVATED)));
                 let mut closed = false;
                 let mut unsaved = Unsaved::default();
                 loop {
@@ -502,7 +560,11 @@ macro_rules! flavor {
                         held = read_batch(silo, &grain, envelope, &mut inbox).await;
                         continue;
                     }
-                    match write_turn(silo, &id, grain, tag, &mut unsaved, envelope).await {
+                    let turn = turn!(
+                        envelope,
+                        write_turn(silo, &id, grain, tag, &mut unsaved, envelope)
+                    );
+                    match turn.await {
                         Some((kept, new_tag)) => {
                             grain = kept;
                             tag = new_tag;
@@ -510,6 +572,13 @@ macro_rules! flavor {
                         None => break,
                     }
                 }
+                #[cfg(feature = "tracing")]
+                tracing::debug!(
+                    target: crate::trace::GRAIN,
+                    grain = Of::<G>::NAME,
+                    ?key,
+                    "grain retired"
+                );
                 end::<Of<G>, S>(silo, key, inbox, done, generation).await;
                 drop(retiring);
             }
@@ -732,7 +801,7 @@ macro_rules! flavor {
                     return;
                 }
                 let grain = G::default();
-                query_turn(silo, &grain, envelope).await;
+                turn!(envelope, query_turn(silo, &grain, envelope)).await;
             }
 
             fn activate_stateless<G, S>(
@@ -786,7 +855,8 @@ macro_rules! flavor {
             {
                 let mut inbox = inbox;
                 let mut held = key.and_then(|key| {
-                    G::activated().map(|request| Envelope::internal(key, request))
+                    G::activated()
+                        .map(|request| Envelope::request(key, request, Some(ACTIVATED)))
                 });
                 loop {
                     let envelope = match held.take() {
@@ -804,9 +874,25 @@ macro_rules! flavor {
                         held = read_batch(silo, &grain, envelope, &mut inbox).await;
                         continue;
                     }
+                    #[cfg(feature = "tracing")]
+                    let (turn, envelope) = {
+                        let mut envelope = envelope;
+                        (envelope.turn(), envelope)
+                    };
                     let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
                     let mut responder = Responder::of(silo, &envelope.sink);
-                    let handled = grain.dispatch(envelope.request, &mut cx, &mut responder).await;
+                    #[cfg(not(feature = "tracing"))]
+                    let handling = grain.dispatch(envelope.request, &mut cx, &mut responder);
+                    #[cfg(feature = "tracing")]
+                    let handling = tracing::Instrument::instrument(
+                        turn.in_scope(|| grain.dispatch(envelope.request, &mut cx, &mut responder)),
+                        turn.clone(),
+                    );
+                    let handled = handling.await;
+                    #[cfg(feature = "tracing")]
+                    let _ending = turn.enter();
+                    #[cfg(feature = "tracing")]
+                    crate::trace::handled::<G>(handled.is_ok());
                     let reply = handled.map_err(|_| NoReply).and_then(|()| responder.take());
                     envelope.sink.complete(reply);
                 }

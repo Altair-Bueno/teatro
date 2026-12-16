@@ -11,6 +11,7 @@ description = "Executor-agnostic silo engine for teatro: activations, turns and 
 [features]
 conformance = []
 serde = ["dep:serde", "teatro/serde"]
+tracing = ["dep:tracing"]
 
 [dependencies]
 teatro = { workspace = true }
@@ -18,6 +19,16 @@ bon = { workspace = true }
 hashbrown = { workspace = true }
 serde = { workspace = true, features = ["alloc", "derive"], optional = true }
 futures-util = { workspace = true, features = ["alloc"] }
+tracing = { workspace = true, features = ["attributes"], optional = true }
+
+[dev-dependencies]
+teatro-tokio = { path = "../teatro-tokio" }
+tokio = { workspace = true, features = ["rt", "time"] }
+tracing-subscriber = { workspace = true, features = ["registry", "std"] }
+
+[[test]]
+name = "traces"
+required-features = ["conformance", "tracing"]
 
 [lints]
 workspace = true

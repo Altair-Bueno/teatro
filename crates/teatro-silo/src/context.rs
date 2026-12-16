@@ -4,6 +4,7 @@ use core::future::Future;
 use core::future::poll_fn;
 use core::hash::Hash;
 use core::marker::PhantomData;
+use core::num::NonZeroU64;
 use core::pin::Pin;
 use core::pin::pin;
 use core::time::Duration;
@@ -356,6 +357,7 @@ fn outcome_elsewhere<S, M, K, R>(
     context: &R::Context,
     outcome: &Result<M::Reply, NoReply>,
     reply: EncodeReply<S, M>,
+    trace: Option<NonZeroU64>,
 ) where
     S: Silo,
     M: Message,
@@ -370,7 +372,7 @@ fn outcome_elsewhere<S, M, K, R>(
         let replied = outcome.as_ref().ok()?;
         reply(&network.codec, replied, network.frame_limit)
     });
-    let frame = crate::cluster::outcome_frame::<S>(continuation, reply, None);
+    let frame = crate::cluster::outcome_frame::<S>(continuation, reply, trace);
     let _ingress_full = crate::cluster::route(silo, frame);
 }
 
@@ -391,11 +393,21 @@ where
     R: Outcome<M>,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
+    #[cfg(feature = "tracing")]
+    let trace = crate::trace::mint(silo);
+    #[cfg(not(feature = "tracing"))]
+    let trace = None;
+    #[cfg(feature = "tracing")]
+    let span = crate::trace::detached::<K>(&to, R::NAME, trace);
     let sent =
-        local::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
+        local::forward_to::<K, S, _>(silo, to, (context, outcome), None, move |key, sent| {
+            outcome_of::<S, M, K, R>(key, sent, trace)
+        });
+    #[cfg(feature = "tracing")]
+    let sent = tracing::Instrument::instrument(sent, span);
     Box::pin(async move {
         if let Err(local::Refusal::Remote(_, to, (context, outcome))) = sent.await {
-            outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
+            outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply, trace);
         }
     })
 }
@@ -405,8 +417,10 @@ where
 fn outcome_of<S: Silo, M: Message, K: Accepts<R>, R: Outcome<M>>(
     key: K::Key,
     (context, outcome): (R::Context, Result<M::Reply, NoReply>),
+    trace: Option<NonZeroU64>,
 ) -> Envelope<K, S> {
-    Envelope::internal(key, R::from((context, outcome)).into())
+    let outcome = R::from((context, outcome));
+    Envelope::message(key, outcome, Sink::ignore(), None, trace)
 }
 
 /// [`send_local`], on any thread.
@@ -433,11 +447,21 @@ where
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
 {
+    #[cfg(feature = "tracing")]
+    let trace = crate::trace::mint(silo);
+    #[cfg(not(feature = "tracing"))]
+    let trace = None;
+    #[cfg(feature = "tracing")]
+    let span = crate::trace::detached::<K>(&to, R::NAME, trace);
     let sent =
-        shared::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
+        shared::forward_to::<K, S, _>(silo, to, (context, outcome), None, move |key, sent| {
+            outcome_of::<S, M, K, R>(key, sent, trace)
+        });
+    #[cfg(feature = "tracing")]
+    let sent = tracing::Instrument::instrument(sent, span);
     Box::pin(async move {
         if let Err(shared::Refusal::Remote(_, to, (context, outcome))) = sent.await {
-            outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
+            outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply, trace);
         }
     })
 }
@@ -456,6 +480,8 @@ pub struct Awaiting<S: Silo, T> {
     silo: &'static S,
     receiver: ReplyReceiver<S>,
     reply: PhantomData<fn() -> T>,
+    #[cfg(feature = "tracing")]
+    call: tracing::Span,
 }
 
 impl<S: Silo, T> fmt::Debug for Awaiting<S, T> {
@@ -470,6 +496,18 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
             silo,
             receiver,
             reply: PhantomData,
+            #[cfg(feature = "tracing")]
+            call: tracing::Span::none(),
+        }
+    }
+
+    /// [`new`](Self::new), for a call whose span is the current one and
+    /// lasts until the reply.
+    pub(crate) fn called(silo: &'static S, receiver: ReplyReceiver<S>) -> Self {
+        Self {
+            #[cfg(feature = "tracing")]
+            call: tracing::Span::current(),
+            ..Self::new(silo, receiver)
         }
     }
 
@@ -486,10 +524,14 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
             .sleep(self.silo.config().response_timeout());
         let receiver = &mut self.receiver;
         let recv = poll_fn(|cx| ChannelsOf::<S>::poll_recv(receiver, cx));
-        match select(pin!(recv), pin!(timeout)).await {
+        let reply = match select(pin!(recv), pin!(timeout)).await {
             Either::Left((Some(outcome), _)) => outcome.and_then(downcast::<T>),
             Either::Left((None, _)) | Either::Right(((), _)) => Err(NoReply),
-        }
+        };
+        #[cfg(feature = "tracing")]
+        self.call
+            .record("outcome", if reply.is_ok() { "ok" } else { "no reply" });
+        reply
     }
 }
 
@@ -1076,10 +1118,10 @@ fn ignored_into<I: GrainInterface, S: Silo, T: Into<I::Request>>(
     key: I::Key,
     value: T,
 ) -> Envelope<I, S> {
-    ignored(key, value.into())
+    Envelope::internal(key, value.into())
 }
 
 /// A request nobody awaits the outcome of.
 fn ignored<I: GrainInterface, S: Silo>(key: I::Key, request: I::Request) -> Envelope<I, S> {
-    Envelope::internal(key, request)
+    Envelope::request(key, request, None)
 }

@@ -889,6 +889,13 @@ macro_rules! dispatch {
 
         /// Ask the directory with `msg`, its reply becoming a [`Settled`]
         /// message to the activator of `I` through `settle`.
+        #[cfg_attr(feature = "tracing", tracing::instrument(
+            target = "teatro::cluster",
+            level = "debug",
+            name = "directory",
+            skip_all,
+            fields(grain = I::NAME, key = ?key, request = M::NAME),
+        ))]
         async fn ask_directory<I, S, M>(
             silo: &'static S,
             key: I::Key,
@@ -920,12 +927,19 @@ macro_rules! dispatch {
                 (),
                 (msg, Sink::then(silo, next)),
                 None,
-                |key, (msg, sink)| Envelope::new(key, msg.into(), sink, None),
+                |key, (msg, sink)| Envelope::message(key, msg, sink, None, None),
             )
             .await;
         }
 
         /// Tell the directory this silo no longer holds `key`.
+        #[cfg_attr(feature = "tracing", tracing::instrument(
+            target = "teatro::cluster",
+            level = "debug",
+            name = "directory",
+            skip_all,
+            fields(grain = I::NAME, key = ?key, request = <Release<BufferOf<S>> as Message>::NAME),
+        ))]
         async fn release<I, S>(silo: &'static S, key: I::Key)
         where
             I: GrainInterface<Key: Hash>,
@@ -943,7 +957,7 @@ macro_rules! dispatch {
                 (),
                 msg,
                 None,
-                |key, msg| Envelope::internal(key, msg.into()),
+                |key, msg| Envelope::message(key, msg, Sink::ignore(), None, None),
             )
             .await;
         }
@@ -979,7 +993,8 @@ macro_rules! dispatch {
                             seed,
                             None,
                             move |key, seed: Seed<I, S>| {
-                                Envelope::internal(key, Run(activate(silo, seed.key, seed.inbox, seed.lineage)))
+                                let Seed { key: of, inbox, lineage, .. } = seed;
+                                Envelope::internal(key, Run(activate(silo, of, inbox, lineage)))
                             },
                         );
                         Step::Start(spawning, key, mailbox, finished, stopper, replies)

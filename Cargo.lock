@@ -3038,6 +3038,7 @@ dependencies = [
  "teatro-tokio",
  "teatro-tonic",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3070,6 +3071,10 @@ dependencies = [
  "hashbrown 0.17.2",
  "serde",
  "teatro",
+ "teatro-tokio",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3131,6 +3136,7 @@ dependencies = [
  "tonic-health",
  "tonic-prost",
  "tonic-prost-build",
+ "tracing",
 ]
 
 [[package]]
@@ -3149,6 +3155,7 @@ dependencies = [
  "teatro-silo",
  "teatro-std",
  "teatro-system",
+ "tracing",
  "turso",
 ]
 

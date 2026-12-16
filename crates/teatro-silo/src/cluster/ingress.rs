@@ -41,6 +41,8 @@ pub(crate) fn lose<S: Silo>(
     origin: &PeerOf<S>,
     loss: Loss,
 ) {
+    #[cfg(feature = "tracing")]
+    crate::trace::lost(&header, origin, loss);
     if hooks.is_empty() {
         return;
     }
@@ -319,6 +321,13 @@ macro_rules! flavor {
                     lose(silo, hooks, header, &origin, Loss::Forwarded);
                     return false;
                 }
+                #[cfg(feature = "tracing")]
+                tracing::trace!(
+                    target: crate::trace::CLUSTER,
+                    msg = header.trace.map(|id| tracing::field::display(crate::trace::Id(id))),
+                    ?holder,
+                    "frame forwarded"
+                );
                 let notice = moved_frame::<S>(&frame, holder.clone());
                 let _spawner_full = spawn(silo, send_frame(silo, origin.clone(), notice));
                 frame.header.hops += 1;
@@ -332,6 +341,20 @@ macro_rules! flavor {
 
             /// Send on a frame for a grain of an interface this silo does
             /// not serve to the silo the directory names for it.
+            #[cfg_attr(feature = "tracing", tracing::instrument(
+                target = "teatro::cluster",
+                level = "debug",
+                name = "relay",
+                skip_all,
+                fields(
+                    kind = ?frame.header.kind,
+                    msg = frame
+                        .header
+                        .trace
+                        .map(|id| tracing::field::display(crate::trace::Id(id))),
+                    from = ?from,
+                ),
+            ))]
             async fn relay<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
@@ -464,6 +487,8 @@ macro_rules! flavor {
                         lose(silo, hooks, header, &origin, Loss::Undecodable);
                         return;
                     };
+                    #[cfg(feature = "tracing")]
+                    let cause = crate::trace::Cause::frame(&header, &origin);
                     let delivered = delivery::deliver_to::<I, S, _>(
                         silo,
                         crate::cluster::routed::<I, S>,
@@ -471,7 +496,12 @@ macro_rules! flavor {
                         (request, sink),
                         deadline,
                         header.hops > 0,
-                        move |key, (request, sink)| Envelope::new(key, request, sink, deadline),
+                        move |key, (request, sink)| {
+                            let envelope = Envelope::new(key, request, sink, deadline);
+                            #[cfg(feature = "tracing")]
+                            let envelope = envelope.because(cause);
+                            envelope
+                        },
                     )
                     .await;
                     match delivered {
@@ -578,7 +608,9 @@ macro_rules! flavor {
                 }
             }
 
-            /// Send `msg` to the silo's directory and wait for its reply.
+            /// Send `msg` to the silo's directory and wait for its reply. No
+            /// span records it: most are advertisements, renewed for as long
+            /// as the silo runs.
             async fn ask_directory<S, M>(silo: &'static S, msg: M) -> Option<M::Reply>
             where
                 S: Silo,
@@ -675,7 +707,16 @@ macro_rules! flavor {
                     loop {
                         let renewal = advertise(silo, &self.adverts, self.lease).await;
                         let now = silo.binding().now();
+                        #[cfg(feature = "tracing")]
+                        if renewal == Renewal::Unconfirmed {
+                            tracing::warn!(
+                                target: crate::trace::CLUSTER,
+                                "advertisements not confirmed by the directory"
+                            );
+                        }
                         if renewal == Renewal::Lapsed {
+                            #[cfg(feature = "tracing")]
+                            tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease lapsed");
                             for fence in &fences {
                                 fence(silo);
                             }
@@ -685,6 +726,11 @@ macro_rules! flavor {
                             confirmed = now;
                             fenced = false;
                         } else if !fenced && now.saturating_sub(confirmed) >= self.lease {
+                            #[cfg(feature = "tracing")]
+                            tracing::warn!(
+                                target: crate::trace::CLUSTER,
+                                "silo fenced: its lease was not renewed in time"
+                            );
                             for fence in &fences {
                                 fence(silo);
                             }
@@ -800,6 +846,12 @@ macro_rules! flavor {
                         }
                         IngressRequest::Undelivered(undeliverable) => {
                             Respond::<Undeliverable<PeerOf<S>>>::respond(responder, ());
+                            #[cfg(feature = "tracing")]
+                            crate::trace::lost(
+                                &undeliverable.header,
+                                &undeliverable.origin,
+                                undeliverable.loss,
+                            );
                             for hook in self.undelivered {
                                 hook(silo, &undeliverable);
                             }

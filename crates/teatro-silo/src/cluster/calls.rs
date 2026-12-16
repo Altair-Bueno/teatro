@@ -205,6 +205,13 @@ impl<S: Silo> Calls<S> {
                             until,
                         },
                     );
+                } else {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        target: crate::trace::CLUSTER,
+                        pending = self.pending.len(),
+                        "too many calls awaited from other silos: this one gets no reply"
+                    );
                 }
             }
             CallsRequest::Answer(Answer { id, reply }) => {
