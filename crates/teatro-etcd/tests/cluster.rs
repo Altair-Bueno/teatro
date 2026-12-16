@@ -256,10 +256,15 @@ where
 type Feed = TopicApi<Silos<KitPeer>>;
 type Seen = <StdChannels as Channels>::Sender<Presence<KitPeer>>;
 type Sightings = <StdChannels as Channels>::Receiver<Presence<KitPeer>>;
+type Gate = <StdChannels as Channels>::Sender<NoReply>;
+type Gated = <StdChannels as Channels>::Receiver<NoReply>;
 
-/// The silo's stream of silo presence, handing every item to the test.
+/// The silo's stream of silo presence, handing every item to the test once
+/// its gate lets it: every error sent through the gate fails one item, and
+/// the rest pass once it closes.
 struct Watcher {
     seen: Seen,
+    gated: Gated,
 }
 
 impl Grain for Watcher {
@@ -285,9 +290,16 @@ macro_rules! watcher_dispatch {
                 _: &mut C,
                 responder: &mut R,
             ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                let _gone = StdChannels::try_send(&self.seen, presence);
-                Respond::<Publish<Silos<KitPeer>>>::respond(responder, ());
-                ready(Ok(()))
+                async move {
+                    if let Some(failure) =
+                        poll_fn(|cx| StdChannels::poll_recv(&mut self.gated, cx)).await
+                    {
+                        return Err(failure);
+                    }
+                    let _gone = StdChannels::try_send(&self.seen, presence);
+                    Respond::<Publish<Silos<KitPeer>>>::respond(responder, ());
+                    Ok(())
+                }
             }
 
             fn query(
@@ -324,6 +336,9 @@ impl From<Presence<KitPeer>> for Change {
 const LEFT: KitPeer = 1;
 const RIGHT: KitPeer = 2;
 const THIRD: KitPeer = 3;
+
+/// How long the silos wait for room in a full mailbox.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum PoolCluster {}
 
@@ -538,7 +553,8 @@ async fn connect_as(
 }
 
 /// A silo of the pool, not yet started, sharing the store of `shared`,
-/// with what its [`Silos`] stream receives.
+/// with what its [`Silos`] stream receives and the gate holding that stream
+/// until dropped.
 fn member(
     binding: Tokio,
     me: KitPeer,
@@ -547,10 +563,15 @@ fn member(
     peers: Vec<(KitPeer, Frames)>,
     etcd: Etcd,
     config: ClusterConfig,
-) -> (&'static Pool, Boot<Pool>, Sightings) {
+) -> (&'static Pool, Boot<Pool>, Sightings, Gate) {
     let mut boot = Boot::new();
     let (seen, sightings) = StdChannels::channel(Capacity::Unbounded);
-    let feed = shared::pin_all(&mut boot, HostConfig::default(), Watcher { seen });
+    let (gate, gated) = StdChannels::channel(Capacity::Unbounded);
+    let feed = shared::pin_all(
+        &mut boot,
+        HostConfig::builder().mailbox(Capacity::ONE).build(),
+        Watcher { seen, gated },
+    );
     let host = HostConfig::default;
     let store = shared
         .and_then(|other| other.store.share())
@@ -578,7 +599,7 @@ fn member(
     let silo: &'static Pool = Box::leak(Box::new(Pool {
         binding,
         config: SiloConfig::builder()
-            .response_timeout(Duration::from_secs(2))
+            .response_timeout(RESPONSE_TIMEOUT)
             .build(),
         spawner: shared::spawner(&mut boot, host()),
         tallies,
@@ -587,7 +608,7 @@ fn member(
         feed,
         network: Some(network),
     }));
-    (silo, boot, sightings)
+    (silo, boot, sightings, gate)
 }
 
 fn read(silo: &'static Pool, mut frames: Inbox) {
@@ -608,6 +629,7 @@ struct Side {
     publishing: Option<JoinHandle<()>>,
     fencing: Option<JoinHandle<()>>,
     sightings: Sightings,
+    gate: Option<Gate>,
     revoker: Revoker,
 }
 
@@ -628,6 +650,7 @@ struct Setup {
     proxied: bool,
     left_name: Option<&'static str>,
     publishing: [bool; 2],
+    gated: bool,
     fencing: bool,
 }
 
@@ -639,6 +662,7 @@ impl Setup {
             proxied: false,
             left_name: None,
             publishing: [false; 2],
+            gated: false,
             fencing: false,
         }
     }
@@ -672,7 +696,8 @@ async fn pair_with(setup: Setup) -> Option<(Pair, Option<JoinHandle<()>>)> {
 /// Two started silos of `cluster` on `server`. With `proxied`, the left
 /// silo reaches etcd through a proxy whose task the caller aborts to cut it
 /// off; with `publishing`, either silo takes its turn at publishing presence
-/// on [`Silos`]; with `fencing`, the left silo fences as soon as its lease
+/// on [`Silos`]; with `gated`, the left silo's [`Silos`] stream waits for its
+/// gate; with `fencing`, the left silo fences as soon as its lease
 /// goes.
 async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option<JoinHandle<()>>) {
     let config = setup.config;
@@ -694,7 +719,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
     let left_publisher = setup.publishing[0].then(|| left_etcd.publisher());
     let right_publisher = setup.publishing[1].then(|| right_etcd.publisher());
     let left_watch = left_etcd.lease_watch();
-    let (left, left_boot, left_sightings) = member(
+    let (left, left_boot, left_sightings, left_gate) = member(
         binding.clone(),
         LEFT,
         setup.hosts[0],
@@ -703,7 +728,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
         left_etcd,
         config,
     );
-    let (right, right_boot, right_sightings) = member(
+    let (right, right_boot, right_sightings, _) = member(
         binding,
         RIGHT,
         setup.hosts[1],
@@ -733,6 +758,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
                 publishing: publishing(left_publisher, left),
                 fencing,
                 sightings: left_sightings,
+                gate: setup.gated.then_some(left_gate),
             },
             right: Side {
                 client: Client::new(right),
@@ -742,6 +768,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
                 publishing: publishing(right_publisher, right),
                 fencing: None,
                 sightings: right_sightings,
+                gate: None,
             },
             endpoint: server.endpoint.clone(),
             cluster,
@@ -1240,7 +1267,7 @@ async fn earlier_incarnation() {
     let _keepalive = tokio::spawn(etcd.keepalive());
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_me, frames) = StdChannels::channel(Capacity::Unbounded);
-    let (silo, boot, _sightings) = member(
+    let (silo, boot, _sightings, _) = member(
         binding,
         THIRD,
         true,
@@ -1364,6 +1391,76 @@ async fn the_silos_topic_hears_silos_join_and_leave() {
     );
     third.revoke().await.unwrap();
     assert_eq!(Change::from(sighting(sightings).await), Change::Left(THIRD));
+}
+
+/// The changes the left silo's [`Silos`] stream receives until it heard
+/// `count` of them or stays silent for longer than a refused publish takes.
+async fn heard_by_left(pair: &mut Pair, count: usize) -> Vec<Change> {
+    let mut heard = Vec::new();
+    while heard.len() < count {
+        let next = poll_fn(|cx| StdChannels::poll_recv(&mut pair.left.sightings, cx));
+        let Ok(Some(presence)) = tokio::time::timeout(RESPONSE_TIMEOUT * 2, next).await else {
+            break;
+        };
+        let change = Change::from(presence);
+        if !heard.contains(&change) {
+            heard.push(change);
+        }
+    }
+    heard
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presence_refused_by_a_full_topic_is_published_later() {
+    let setup = Setup {
+        publishing: [true, false],
+        gated: true,
+        ..Setup::new(false, false, ClusterConfig::default())
+    };
+    let Some((mut pair, _)) = pair_with(setup).await else {
+        return;
+    };
+    let config = ClusterConfig::default();
+    let third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
+    tokio::time::sleep(RESPONSE_TIMEOUT * 2).await;
+    drop(pair.left.gate.take());
+    third.revoke().await.unwrap();
+    let expected = [
+        Change::Joined(LEFT),
+        Change::Joined(RIGHT),
+        Change::Joined(THIRD),
+        Change::Left(THIRD),
+    ];
+    let heard = heard_by_left(&mut pair, expected.len()).await;
+    for change in expected {
+        assert!(
+            heard.contains(&change),
+            "{change:?} was lost, only heard {heard:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presence_its_topic_fails_to_take_is_published_again() {
+    let setup = Setup {
+        publishing: [true, false],
+        gated: true,
+        ..Setup::new(false, false, ClusterConfig::default())
+    };
+    let Some((mut pair, _)) = pair_with(setup).await else {
+        return;
+    };
+    let gate = pair.left.gate.take().unwrap();
+    assert!(StdChannels::try_send(&gate, NoReply).is_ok());
+    drop(gate);
+    let expected = [Change::Joined(LEFT), Change::Joined(RIGHT)];
+    let heard = heard_by_left(&mut pair, expected.len()).await;
+    for change in expected {
+        assert!(
+            heard.contains(&change),
+            "{change:?} was lost, only heard {heard:?}"
+        );
+    }
 }
 
 /// The silo publishing presence in `cluster`, once one does.

@@ -52,6 +52,7 @@ use teatro::system::Release;
 use teatro::system::Silos;
 use teatro::system::TopicApi;
 use teatro_silo::ActivatorApi;
+use teatro_silo::Awaits;
 use teatro_silo::Binding;
 use teatro_silo::BufferOf;
 use teatro_silo::CallsApi;
@@ -872,9 +873,15 @@ impl LeaseWatch {
 /// the revision of the last event it published in etcd, and its successor
 /// resumes from there, so no event is lost on the way. The first silo to
 /// publish in a cluster starts by announcing every silo already
-/// registered. An event is published twice only when its publisher died
-/// between publishing it and recording it; both copies carry the same
-/// [`Presence::revision`], so subscribers drop the second.
+/// registered.
+///
+/// An event counts as published once the topic replied to it. Until then
+/// the publishing silo tries again every
+/// [`retry_every`](crate::EtcdConfigWith::retry_every), holding back the
+/// events after it. An event is published again when the topic took it but
+/// its reply did not arrive in time, or when its publisher could not record
+/// it; every copy carries the same [`Presence::revision`], so subscribers
+/// drop the repeats.
 ///
 /// When etcd compacted its history past the last published event, the
 /// events in between are gone: the publishing silo announces every silo
@@ -1118,10 +1125,11 @@ impl<P, C: Decode<P>> Publisher<P, C> {
     /// it next to the silo once it started; it runs until dropped.
     pub async fn publish<S>(mut self, client: SiloClient<S>)
     where
-        P: Send + 'static,
+        P: Clone + Send + 'static,
         S: Route<TopicApi<Silos<P>>> + Sync,
         C: Send,
-        Anywhere: Sends<S, TopicApi<Silos<P>>, Publish<Silos<P>>>,
+        Anywhere: Sends<S, TopicApi<Silos<P>>, Publish<Silos<P>>>
+            + Awaits<S, TopicApi<Silos<P>>, Publish<Silos<P>>>,
         <S::Binding as Binding>::Channels: SendChannels,
         Envelope<TopicApi<Silos<P>>, S>: Send,
         Envelope<ActivatorApi<TopicApi<Silos<P>>, S>, S>: Send,
@@ -1141,8 +1149,16 @@ impl<P, C: Decode<P>> Publisher<P, C> {
         let mut etcd = self.lease.client.clone();
         loop {
             let (presence, revision) = self.next(&mut etcd).await;
-            let _undelivered = client.post(&feed, Publish(presence)).await;
-            self.published(&mut etcd, revision).await;
+            let taken = match client.request(&feed, Publish(presence.clone())).await {
+                Ok(awaiting) => awaiting.reply().await.is_ok(),
+                Err(_undelivered) => false,
+            };
+            if taken {
+                self.published(&mut etcd, revision).await;
+            } else {
+                self.pending.push_front((presence, revision));
+                tokio::time::sleep(self.retry_every).await;
+            }
         }
     }
 }

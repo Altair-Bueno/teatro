@@ -62,9 +62,10 @@ pub struct EtcdConfigWith<
     #[builder(default = Duration::from_millis(KEEPALIVE_MS))]
     keepalive_every: Duration,
     /// How long the watches of the silo's lease and of silo presence wait
-    /// before trying again when etcd failed them, and how often a silo
-    /// standing by to publish presence checks for the publishing silo's
-    /// place.
+    /// before trying again when etcd failed them, how long the publishing
+    /// silo waits before publishing a presence event again that its topic
+    /// did not take, and how often a silo standing by to publish presence
+    /// checks for the publishing silo's place.
     #[builder(default = Duration::from_millis(RETRY_MS))]
     retry_every: Duration,
 }
@@ -189,7 +190,7 @@ pub trait EtcdSettings {
     fn ttl_margin(&self) -> Duration;
     /// How often the lease is kept alive.
     fn keepalive_every(&self) -> Duration;
-    /// How long watches wait before trying again.
+    /// How long watches and presence publishing wait before trying again.
     fn retry_every(&self) -> Duration;
 }
 
