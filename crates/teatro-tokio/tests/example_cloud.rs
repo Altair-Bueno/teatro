@@ -287,7 +287,11 @@ async fn the_gateway_switches_a_device_through_its_installation() {
     };
     assert_eq!(ask::<GatewayApi, _>(client, HOME, post).await, Ok(()));
     assert_eq!(
-        wires.commands.try_iter().collect::<Vec<_>>(),
+        wires
+            .commands
+            .recv_timeout(Duration::from_secs(2))
+            .into_iter()
+            .collect::<Vec<_>>(),
         [(ONLINE, Power::On)]
     );
     let get = GetDevicePower { device: ONLINE };
@@ -305,7 +309,11 @@ async fn an_unreachable_device_gets_a_dead_letter_and_no_state() {
         power: Power::On,
     };
     assert_eq!(ask::<GatewayApi, _>(client, HOME, post).await, Err(NoReply));
-    let letters: Vec<_> = wires.letters.try_iter().collect();
+    let letters: Vec<_> = wires
+        .letters
+        .recv_timeout(Duration::from_secs(2))
+        .into_iter()
+        .collect();
     assert_eq!(letters.len(), 1);
     assert_eq!(
         (letters[0].installation, letters[0].device),
