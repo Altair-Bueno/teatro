@@ -526,10 +526,14 @@ async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> b
     false
 }
 
+/// What listener `key` heard, sorted: topics do not keep the order of their
+/// items.
 async fn heard(client: Client<Pool>, key: u32) -> Vec<(u32, u32)> {
-    ask(client, key, Logged)
+    let mut heard = ask(client, key, Logged)
         .await
-        .map_or_default(|(heard, _)| heard)
+        .map_or_default(|(heard, _)| heard);
+    heard.sort_unstable();
+    heard
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -579,6 +583,11 @@ async fn grains_hear_silos_join_and_leave() {
             .unwrap();
         assert_eq!(published.reply().await, Ok(()));
     }
-    let seen = || async { ask(left, 3, Logged).await.map(|(_, seen)| seen) };
+    let seen = || async {
+        ask(left, 3, Logged).await.map(|(_, mut seen)| {
+            seen.sort_by_key(Presence::revision);
+            seen
+        })
+    };
     assert!(eventually(|| async { seen().await == Ok(changes.to_vec()) }).await);
 }

@@ -531,7 +531,8 @@ impl From<&Presence<KitPeer>> for Change {
 }
 
 /// What the watcher heard once it heard `count` changes, or after five
-/// seconds, plus anything arriving shortly after.
+/// seconds, plus anything arriving shortly after, by revision: topics do
+/// not keep the order of their items.
 async fn heard(client: Client<Pool>, count: usize) -> Vec<Presence<KitPeer>> {
     for _ in 0..1000 {
         if ask(client, 3, Logged).await.unwrap().len() >= count {
@@ -540,7 +541,9 @@ async fn heard(client: Client<Pool>, count: usize) -> Vec<Presence<KitPeer>> {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    ask(client, 3, Logged).await.unwrap()
+    let mut seen = ask(client, 3, Logged).await.unwrap();
+    seen.sort_by_key(Presence::revision);
+    seen
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -603,6 +606,6 @@ async fn subscribers_hear_every_silo_join_and_leave_once() {
     assert!(
         all.windows(2)
             .all(|pair| pair[0].revision() < pair[1].revision()),
-        "revisions out of order: {all:?}"
+        "changes sharing a revision: {all:?}"
     );
 }
