@@ -1,0 +1,293 @@
+use core::time::Duration;
+use std::time::Instant;
+
+use async_nats::jetstream;
+use async_nats::jetstream::consumer::PullConsumer;
+use futures_util::StreamExt as _;
+use teatro::runtime::Fingerprint;
+use teatro::system::Schedule;
+use teatro_nats::ReminderConfig;
+
+use crate::server::Server;
+use crate::server::server;
+use crate::silo::Plan;
+use crate::silo::Started;
+use crate::silo::ask;
+use crate::silo::eventually;
+use crate::silo::start;
+use crate::tally::Arm;
+use crate::tally::ArmNap;
+use crate::tally::ArmUnknown;
+use crate::tally::Bump;
+use crate::tally::Disarm;
+use crate::tally::Nap;
+use crate::tally::Read;
+use crate::tally::TallyApi;
+
+const KEY: u32 = 300;
+
+/// Settings that notice failures soon.
+fn hasty() -> ReminderConfig {
+    ReminderConfig::builder()
+        .ack_wait(Duration::from_secs(1))
+        .retry_every(Duration::from_millis(100))
+        .build()
+}
+
+async fn alone(server: &Server) -> Started {
+    start(
+        server,
+        Plan {
+            hosts: true,
+            reminders: hasty(),
+            ..Plan::default()
+        },
+    )
+    .await
+}
+
+async fn arm(silo: &Started, schedule: Schedule, by: u32, failures: u32) {
+    let bump = Bump { by, failures };
+    assert_eq!(
+        ask(silo.client, KEY, Arm { schedule, bump }).await,
+        Ok(true),
+        "the reminder was refused"
+    );
+}
+
+async fn count(silo: &Started) -> u32 {
+    ask(silo.client, KEY, Read {}).await.unwrap().0
+}
+
+async fn counts(silo: &Started, wanted: u32) -> bool {
+    eventually(|| async { count(silo).await == wanted }).await
+}
+
+async fn stream(server: &Server) -> jetstream::stream::Stream {
+    jetstream::new(server.connect().await)
+        .get_stream("teatro-reminders")
+        .await
+        .unwrap()
+}
+
+async fn stored(server: &Server) -> u64 {
+    stream(server)
+        .await
+        .get_info()
+        .await
+        .unwrap()
+        .state
+        .messages
+}
+
+const fn millis(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_shots_fire_once() {
+    let Some(server) = server().await else { return };
+    let mut silo = alone(&server).await;
+    let _reminding = silo.remind();
+    let armed = Instant::now();
+    arm(&silo, Schedule::Once(millis(700)), 1, 0).await;
+    assert!(counts(&silo, 1).await);
+    assert!(armed.elapsed() >= millis(700), "{:?}", armed.elapsed());
+    tokio::time::sleep(millis(1_500)).await;
+    assert_eq!(count(&silo).await, 1);
+    assert_eq!(stored(&server).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_reminders_fire_until_forgotten() {
+    let Some(server) = server().await else { return };
+    let mut silo = alone(&server).await;
+    let _reminding = silo.remind();
+    arm(&silo, Schedule::Every(Duration::from_secs(1)), 1, 0).await;
+    assert!(counts(&silo, 3).await);
+    assert_eq!(ask(silo.client, KEY, Disarm {}).await, Ok(true));
+    tokio::time::sleep(millis(100)).await;
+    let forgotten = count(&silo).await;
+    tokio::time::sleep(millis(2_500)).await;
+    assert_eq!(count(&silo).await, forgotten);
+    assert_eq!(stored(&server).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registering_again_replaces_the_reminder() {
+    let Some(server) = server().await else { return };
+    let mut silo = alone(&server).await;
+    arm(&silo, Schedule::Once(Duration::ZERO), 100, 0).await;
+    assert!(eventually(|| async { stored(&server).await == 1 }).await);
+    tokio::time::sleep(millis(300)).await;
+    arm(&silo, Schedule::Once(millis(300)), 1, 0).await;
+    let _reminding = silo.remind();
+    assert!(counts(&silo, 1).await, "{}", count(&silo).await);
+    assert_eq!(stored(&server).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_schedules_cannot_express_are_refused() {
+    let Some(server) = server().await else { return };
+    let silo = alone(&server).await;
+    for schedule in [
+        Schedule::Every(millis(1_500)),
+        Schedule::Every(Duration::ZERO),
+        Schedule::Once(Duration::MAX),
+    ] {
+        let bump = Bump { by: 1, failures: 0 };
+        assert_eq!(
+            ask(silo.client, KEY, Arm { schedule, bump }).await,
+            Ok(false)
+        );
+    }
+    assert_eq!(ask(silo.client, KEY, ArmUnknown {}).await, Ok(false));
+    assert_eq!(stored(&server).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_are_delivered_again_until_the_grain_answers() {
+    let Some(server) = server().await else { return };
+    let mut silo = alone(&server).await;
+    let _reminding = silo.remind();
+    arm(&silo, Schedule::Once(Duration::ZERO), 1, 3).await;
+    assert!(counts(&silo, 1).await);
+    assert_eq!(ask(silo.client, KEY, Read {}).await, Ok((1, 3)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_are_given_up_after_the_last_attempt() {
+    let Some(server) = server().await else { return };
+    let mut silo = start(
+        &server,
+        Plan {
+            hosts: true,
+            reminders: ReminderConfig::builder()
+                .retry_every(millis(50))
+                .delivery_attempts(2)
+                .build(),
+            ..Plan::default()
+        },
+    )
+    .await;
+    let _reminding = silo.remind();
+    arm(&silo, Schedule::Once(Duration::ZERO), 1, u32::MAX).await;
+    let failed = || async { ask(silo.client, KEY, Read {}).await == Ok((0, 2)) };
+    assert!(eventually(failed).await);
+    assert!(eventually(|| async { stored(&server).await == 0 }).await);
+    tokio::time::sleep(millis(300)).await;
+    assert!(failed().await, "delivered after it was given up");
+}
+
+/// Another silo, and the grain reactivated there, take over what a silo
+/// that went away had registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_outlive_the_silo_that_registered_them() {
+    let Some(server) = server().await else { return };
+    let mut survivor = alone(&server).await;
+    let registrar = start(
+        &server,
+        Plan {
+            hosts: true,
+            shared: Some(survivor.silo),
+            reminders: hasty(),
+            ..Plan::default()
+        },
+    )
+    .await;
+    arm(&registrar, Schedule::Once(Duration::from_secs(1)), 1, 0).await;
+    let gone = registrar.me;
+    registrar.vanish().await;
+    crate::silo::forget(survivor.client, gone, KEY).await;
+    let _reminding = survivor.remind();
+    assert!(counts(&survivor, 1).await);
+}
+
+/// The test takes the firing as a silo would, and never settles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn firings_held_by_a_silo_that_died_go_to_another() {
+    let Some(server) = server().await else { return };
+    let mut silo = alone(&server).await;
+    arm(&silo, Schedule::Once(Duration::ZERO), 1, 0).await;
+    let consumer: PullConsumer = stream(&server)
+        .await
+        .get_consumer(&format!(
+            "{:016x}",
+            Fingerprint::interface::<TallyApi>().get()
+        ))
+        .await
+        .unwrap();
+    let held = consumer.messages().await.unwrap().next().await;
+    assert!(held.unwrap().is_ok());
+    let _reminding = silo.remind();
+    tokio::time::sleep(millis(300)).await;
+    assert_eq!(
+        count(&silo).await,
+        0,
+        "delivered while another silo held it"
+    );
+    assert!(counts(&silo, 1).await);
+}
+
+/// The turn takes longer than a silo may keep a firing without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_turns_are_not_delivered_again() {
+    let Some(server) = server().await else { return };
+    let mut silo = alone(&server).await;
+    let _reminding = silo.remind();
+    let nap = Nap { millis: 2_500 };
+    assert_eq!(ask(silo.client, KEY, ArmNap { nap }).await, Ok(true));
+    assert!(eventually(|| async { stored(&server).await == 0 }).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(count(&silo).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn firings_nobody_delivers_collapse_into_one() {
+    let Some(server) = server().await else { return };
+    let silo = alone(&server).await;
+    arm(&silo, Schedule::Every(Duration::from_secs(1)), 1, 0).await;
+    tokio::time::sleep(millis(3_500)).await;
+    assert_eq!(stored(&server).await, 2, "the schedule and one firing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_shots_survive_nats_crashing() {
+    let Some(mut server) = server().await else {
+        return;
+    };
+    let mut silo = alone(&server).await;
+    let _reminding = silo.remind();
+    arm(&silo, Schedule::Once(Duration::from_secs(1)), 1, 0).await;
+    server.crash().await;
+    tokio::time::sleep(millis(1_500)).await;
+    assert_eq!(count(&silo).await, 0);
+    server.restart().await;
+    assert!(counts(&silo, 1).await, "the overdue reminder never came");
+}
+
+/// What a missed period turns into: one late delivery, and then the pace
+/// again. NATS must have stopped cleanly: a lone server that crashed may
+/// skip the missed period instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_reminders_catch_up_once_after_nats_was_down() {
+    let Some(mut server) = server().await else {
+        return;
+    };
+    let mut silo = alone(&server).await;
+    let _reminding = silo.remind();
+    arm(&silo, Schedule::Every(Duration::from_secs(4)), 1, 0).await;
+    server.stop().await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    server.restart().await;
+    let back = Instant::now();
+    assert!(counts(&silo, 1).await);
+    assert!(
+        back.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        back.elapsed()
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(count(&silo).await, 1, "missed periods did not collapse");
+    assert!(counts(&silo, 2).await, "the reminder lost its pace");
+}

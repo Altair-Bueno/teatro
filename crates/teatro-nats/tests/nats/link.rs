@@ -1,0 +1,228 @@
+use core::time::Duration;
+use std::time::Instant;
+
+use bytes::Bytes;
+use teatro::GrainId;
+use teatro::GrainInterface as _;
+use teatro::NoReply;
+use teatro::runtime::Fingerprint;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
+use teatro::system::LinkApi;
+use teatro::system::Loss;
+use teatro::system::Transmit;
+use teatro_nats::LinkConfig;
+use teatro_nats::Peer;
+use tokio::sync::mpsc::unbounded_channel;
+
+use crate::server::Server;
+use crate::server::server;
+use crate::silo::Plan;
+use crate::silo::RESPONSE_TIMEOUT;
+use crate::silo::Started;
+use crate::silo::ask;
+use crate::silo::eventually;
+use crate::silo::forget;
+use crate::silo::start;
+use crate::tally::Ballast;
+use crate::tally::Bump;
+use crate::tally::Read;
+use crate::tally::TallyApi;
+
+const fn bump(by: u32) -> Bump {
+    Bump { by, failures: 0 }
+}
+
+/// Two silos of one cluster; the right one hosts tallies, and the left one
+/// if `left_hosts`.
+async fn pair(server: &Server, left_hosts: bool) -> (Started, Started) {
+    let left = start(
+        server,
+        Plan {
+            hosts: left_hosts,
+            ..Plan::default()
+        },
+    )
+    .await;
+    let right = start(
+        server,
+        Plan {
+            hosts: true,
+            shared: Some(left.silo),
+            ..Plan::default()
+        },
+    )
+    .await;
+    (left, right)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_reach_grains_on_other_silos() {
+    let Some(server) = server().await else { return };
+    let (left, right) = pair(&server, false).await;
+    assert_eq!(ask(left.client, 7, bump(2)).await, Ok(2));
+    assert_eq!(ask(left.client, 7, bump(3)).await, Ok(5));
+    assert_eq!(ask(right.client, 7, Read {}).await, Ok((5, 0)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_messages_reach_other_silos() {
+    let Some(server) = server().await else { return };
+    let (left, right) = pair(&server, false).await;
+    let sent = left
+        .client
+        .post(&GrainId::<TallyApi>::new(8), bump(3))
+        .await;
+    assert!(sent.is_ok(), "the message was not delivered");
+    assert!(eventually(|| async { ask(right.client, 8, Read {}).await == Ok((3, 0)) }).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grains_have_one_activation_across_silos() {
+    let Some(server) = server().await else { return };
+    let (left, right) = pair(&server, true).await;
+    for key in 0..16 {
+        let (from_left, from_right) = tokio::join!(
+            ask(left.client, key, bump(1)),
+            ask(right.client, key, bump(1))
+        );
+        assert!(
+            from_left.is_ok() && from_right.is_ok(),
+            "{from_left:?} {from_right:?}"
+        );
+        assert_eq!(ask(left.client, key, Read {}).await, Ok((2, 0)));
+        assert_eq!(ask(right.client, key, Read {}).await, Ok((2, 0)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_messages_follow_grains_whose_silo_went_away() {
+    let Some(server) = server().await else { return };
+    let (left, right) = pair(&server, true).await;
+    assert_eq!(ask(right.client, 4, bump(1)).await, Ok(1));
+    assert_eq!(ask(left.client, 4, Read {}).await, Ok((1, 0)));
+    let gone = right.me;
+    right.vanish().await;
+    forget(left.client, gone, 4).await;
+    let sent = left
+        .client
+        .post(&GrainId::<TallyApi>::new(4), bump(3))
+        .await;
+    assert!(sent.is_ok(), "the message was refused");
+    assert!(eventually(|| async { ask(left.client, 4, Read {}).await == Ok((4, 0)) }).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_to_silos_that_went_away_answer_no_reply_early() {
+    let Some(server) = server().await else { return };
+    let (left, right) = pair(&server, false).await;
+    right.vanish().await;
+    let asked = Instant::now();
+    assert_eq!(ask(left.client, 3, bump(1)).await, Err(NoReply));
+    assert!(
+        asked.elapsed() < RESPONSE_TIMEOUT / 2,
+        "{:?}",
+        asked.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_links_could_not_carry_are_reported() {
+    let Some(server) = server().await else { return };
+    let (tx, mut rx) = unbounded_channel();
+    let only = start(
+        &server,
+        Plan {
+            lost: Some(tx),
+            ..Plan::default()
+        },
+    )
+    .await;
+    let header = Header {
+        interface: Fingerprint::interface::<TallyApi>(),
+        version: TallyApi::VERSION,
+        message: Fingerprint::message::<Bump>(),
+        kind: Kind::Delivery,
+        ttl: None,
+        hops: 0,
+    };
+    let frame = Frame {
+        header,
+        key: Bytes::new(),
+        payload: Bytes::new(),
+        continuation: None,
+        peer: None,
+    };
+    let nobody = Peer {
+        incarnation: only.me.incarnation.wrapping_add(1),
+    };
+    let taken = only
+        .client
+        .request(
+            &GrainId::<LinkApi<Bytes, Peer>>::new(nobody),
+            Transmit(frame),
+        )
+        .await
+        .unwrap()
+        .reply()
+        .await;
+    assert_eq!(taken, Ok(Ok(())));
+    let lost = tokio::time::timeout(RESPONSE_TIMEOUT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lost.header, header);
+    assert_eq!(lost.loss, Loss::Lost);
+    assert_eq!(lost.origin, only.me);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_too_large_for_the_link_are_handed_back() {
+    let Some(server) = server().await else { return };
+    let left = start(
+        &server,
+        Plan {
+            link: LinkConfig::builder().max_message(1_024).build(),
+            ..Plan::default()
+        },
+    )
+    .await;
+    let _right = start(
+        &server,
+        Plan {
+            hosts: true,
+            shared: Some(left.silo),
+            ..Plan::default()
+        },
+    )
+    .await;
+    let to = GrainId::<TallyApi>::new(1);
+    let ballast = |len| Ballast {
+        bytes: vec![0; len],
+    };
+    assert!(left.client.post(&to, ballast(512)).await.is_ok());
+    assert!(left.client.post(&to, ballast(2_048)).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_recover_from_losing_nats() {
+    let Some(mut server) = server().await else {
+        return;
+    };
+    let (left, right) = pair(&server, false).await;
+    assert_eq!(ask(left.client, 5, bump(1)).await, Ok(1));
+    server.crash().await;
+    let to = GrainId::<TallyApi>::new(5);
+    assert!(
+        eventually(|| async { left.client.post(&to, bump(0)).await.is_err() }).await,
+        "messages are taken without a connection"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    server.restart().await;
+    assert!(
+        eventually(|| async { ask(left.client, 5, bump(0)).await == Ok(1) }).await,
+        "{:?}",
+        ask(right.client, 5, Read {}).await
+    );
+}

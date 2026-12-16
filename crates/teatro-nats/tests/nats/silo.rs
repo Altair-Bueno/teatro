@@ -1,0 +1,325 @@
+use core::future::Future;
+use core::time::Duration;
+
+use bytes::Bytes;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use teatro::Accepts;
+use teatro::GrainId;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::runtime::Encode as _;
+use teatro::runtime::Fingerprint;
+use teatro::system::Advertise;
+use teatro::system::Eligible;
+use teatro::system::LinkApi;
+use teatro::system::Locate;
+use teatro::system::Release;
+use teatro::system::ReminderApi;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::Undeliverable;
+use teatro_nats::Firings;
+use teatro_nats::Known;
+use teatro_nats::LinkConfig;
+use teatro_nats::NatsLink;
+use teatro_nats::NatsListener;
+use teatro_nats::Peer;
+use teatro_nats::ReminderConfig;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Cluster;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Exposed;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::Network;
+use teatro_silo::Route;
+use teatro_silo::Running;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::shared;
+use teatro_tokio::MemoryStore;
+use teatro_tokio::Tokio;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::directory::Registry;
+use crate::directory::RegistryApi;
+use crate::directory::View;
+use crate::server::Server;
+use crate::tally::Bump;
+use crate::tally::Nap;
+use crate::tally::Postcard;
+use crate::tally::Tally;
+use crate::tally::TallyApi;
+
+pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the silos carry across their links.
+pub(crate) enum OverNats {}
+
+impl Cluster for OverNats {
+    type Codec = Postcard;
+    type Buffer = Bytes;
+    type Peer = Peer;
+}
+
+/// A silo reached and reminded over NATS.
+pub(crate) struct Node {
+    binding: Tokio,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<SendTask>, Self>,
+    tallies: Host<TallyApi, Self>,
+    store: Host<StoreApi<Tally>, Self>,
+    registry: Host<RegistryApi, Self>,
+    reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
+    links: Host<LinkApi<Bytes, Peer>, Self>,
+    lost: Option<UnboundedSender<Undeliverable<Peer>>>,
+    network: Option<Network<Self>>,
+}
+
+impl Silo for Node {
+    type Binding = Tokio;
+    type Config = SiloConfig;
+    type Cluster = OverNats;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+}
+
+macro_rules! routes {
+    ($($interface:ty => $host:ident,)*) => {
+        $(
+            impl Route<$interface> for Node {
+                fn host(&self) -> &Host<$interface, Self> {
+                    &self.$host
+                }
+            }
+        )*
+    };
+}
+
+routes! {
+    SpawnApi<SendTask> => spawner,
+    TallyApi => tallies,
+    StoreApi<Tally> => store,
+    RegistryApi => registry,
+    ReminderApi<TallyApi, Bytes> => reminders,
+    LinkApi<Bytes, Peer> => links,
+}
+
+/// Tell the test of a frame the silo reports undelivered.
+fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
+    if let Some(lost) = &silo.lost {
+        let _test_gone = lost.send(undeliverable.clone());
+    }
+}
+
+/// How to start a [`Started`] silo.
+#[derive(Default)]
+pub(crate) struct Plan {
+    /// Whether it hosts tallies or only calls them.
+    pub(crate) hosts: bool,
+    /// The silo whose store and directory it shares.
+    pub(crate) shared: Option<&'static Node>,
+    pub(crate) link: LinkConfig,
+    pub(crate) reminders: ReminderConfig,
+    pub(crate) lost: Option<UnboundedSender<Undeliverable<Peer>>>,
+}
+
+/// A running silo, serving its links but not yet delivering reminders.
+pub(crate) struct Started {
+    pub(crate) silo: &'static Node,
+    pub(crate) client: Client<Node>,
+    pub(crate) me: Peer,
+    running: Running<Node>,
+    firings: Option<Firings<TallyApi, Node>>,
+    hang_up: oneshot::Sender<()>,
+    serving: JoinHandle<()>,
+}
+
+impl Started {
+    /// Start delivering reminders; they stop with the sender.
+    pub(crate) fn remind(&mut self) -> oneshot::Sender<()> {
+        let (stop, stopped) = oneshot::channel();
+        let firings = self.firings.take().unwrap();
+        tokio::spawn(firings.run(self.silo, async {
+            let _dropped = stopped.await;
+        }));
+        stop
+    }
+
+    /// Stop answering peers, as a silo that went away.
+    pub(crate) async fn vanish(self) {
+        self.running.drain().await;
+        self.hang_up.send(()).unwrap();
+        self.serving.await.unwrap();
+    }
+}
+
+pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
+    let nats = server.connect().await;
+    let Plan {
+        hosts,
+        shared,
+        link,
+        reminders,
+        lost,
+    } = plan;
+    let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
+        .await
+        .unwrap();
+    let me = *listener.me();
+    let (reminders, firings) = teatro_nats::reminders(
+        async_nats::jetstream::new(nats.clone()),
+        Postcard,
+        Known::default().knowing::<Bump>().knowing::<Nap>(),
+        &reminders,
+    )
+    .await
+    .unwrap();
+    let mut boot = Boot::new();
+    boot.on_undelivered(report);
+    let config = HostConfig::default;
+    let store = shared
+        .and_then(|other| other.store.share())
+        .unwrap_or_else(|| shared::pin_all(&mut boot, config(), MemoryStore::<Tally>::default()));
+    let registry = shared
+        .and_then(|other| other.registry.share())
+        .unwrap_or_else(|| shared::pin_all(&mut boot, config(), Registry::default()));
+    let reminders = shared::pin_all(&mut boot, config(), reminders);
+    let links = shared::pin_all(
+        &mut boot,
+        config(),
+        NatsLink::new(nats, me, Postcard, &link),
+    );
+    let link_host = links.share().unwrap();
+    let directory = shared::pin_all(&mut boot, config(), View { me });
+    let mut exposed = Exposed::new();
+    let tallies = if hosts {
+        shared::expose::<TallyApi, Node>(&mut exposed);
+        shared::host_virtual::<Tally, _>(&mut boot, config())
+    } else {
+        shared::host_remote::<TallyApi, _>(&mut boot, config())
+    };
+    let joining = Joining {
+        me,
+        codec: Postcard,
+        entropy: teatro_tokio::entropy,
+        config: ClusterConfig::builder().frame_limit(4 << 20).build(),
+        links,
+        directory,
+    };
+    let network = shared::network(&mut boot, joining, exposed);
+    let silo: &'static Node = Box::leak(Box::new(Node {
+        binding: Tokio::new(tokio::runtime::Handle::current()),
+        config: SiloConfig::builder()
+            .response_timeout(RESPONSE_TIMEOUT)
+            .build(),
+        spawner: shared::spawner(&mut boot, config()),
+        tallies,
+        store,
+        registry,
+        reminders,
+        links: link_host,
+        lost,
+        network: Some(network),
+    }));
+    let running = boot.start(silo).unwrap();
+    let (hang_up, gone) = oneshot::channel();
+    let serving = tokio::spawn(listener.serve(silo, async {
+        if gone.await.is_err() {
+            core::future::pending::<()>().await;
+        }
+    }));
+    let client = Client::new(silo);
+    if hosts {
+        assert!(advertised(client, me).await, "{me:?} advertised no tallies");
+    }
+    Started {
+        silo,
+        client,
+        me,
+        running,
+        firings: Some(firings),
+        hang_up,
+        serving,
+    }
+}
+
+pub(crate) async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+where
+    M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
+    TallyApi: Accepts<M>,
+{
+    let awaiting = client
+        .request(&GrainId::<TallyApi>::new(key), msg)
+        .await
+        .map_err(|_| NoReply)?;
+    awaiting.reply().await
+}
+
+pub(crate) async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
+    for _ in 0..500 {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+fn encoded(key: u32) -> Bytes {
+    let mut buf = [0; 8];
+    let written = Postcard.encode(&key, &mut buf).unwrap();
+    Bytes::copy_from_slice(&buf[..written])
+}
+
+/// Whether the registry learnt in time of a silo hosting tallies.
+async fn advertised(client: Client<Node>, me: Peer) -> bool {
+    eventually(|| async {
+        let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, encoded(0));
+        let asked = client
+            .request(&GrainId::<RegistryApi>::new(me), locate)
+            .await;
+        match asked {
+            Ok(awaiting) => matches!(awaiting.reply().await, Ok(Some(_))),
+            Err(_) => false,
+        }
+    })
+    .await
+}
+
+/// Make the registry forget that `silo` advertises or holds tally `key`, as
+/// when its lease ends.
+pub(crate) async fn forget(client: Client<Node>, silo: Peer, key: u32) {
+    let interface = Fingerprint::interface::<TallyApi>();
+    let registry = GrainId::<RegistryApi>::new(silo);
+    let release = Release {
+        interface,
+        key: encoded(key),
+    };
+    let released = client.request(&registry, release).await.unwrap();
+    released.reply().await.unwrap();
+    let withdraw = Advertise {
+        interface,
+        version: 1,
+        eligible: Eligible::AnyKey,
+        lease: Duration::ZERO,
+    };
+    let withdrawn = client.request(&registry, withdraw).await.unwrap();
+    withdrawn.reply().await.unwrap().unwrap();
+}

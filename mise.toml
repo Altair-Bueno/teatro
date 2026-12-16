@@ -1,5 +1,6 @@
 [tools]
 "github:etcd-io/etcd" = "3.7"
+"github:nats-io/nats-server" = "2.14"
 protoc = "37"
 rust = { version = "1.100", components = "clippy,rustfmt", targets = "thumbv7em-none-eabi" }
 

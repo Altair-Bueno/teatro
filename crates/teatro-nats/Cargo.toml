@@ -1,0 +1,29 @@
+[package]
+name = "teatro-nats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Durable reminders and silo links for teatro, on NATS."
+
+[dependencies]
+teatro = { workspace = true, features = ["serde"] }
+teatro-silo = { workspace = true }
+async-nats = { workspace = true, features = ["jetstream", "ring", "server_2_10", "server_2_11", "server_2_12", "server_2_14"] }
+bon = { workspace = true }
+bytes = { workspace = true, features = ["std", "serde"] }
+futures-util = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive", "std"] }
+time = { workspace = true, features = ["formatting", "std"] }
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+
+[dev-dependencies]
+teatro-tokio = { path = "../teatro-tokio" }
+postcard = { workspace = true, features = ["alloc"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread"] }
+
+[lints]
+workspace = true

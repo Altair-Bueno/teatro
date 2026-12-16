@@ -1,0 +1,20 @@
+//! Silos on a multi-thread runtime, linked and reminded over a private
+//! nats-server.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stderr,
+    reason = "test fixtures fail loudly and say why they skip"
+)]
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
+)]
+
+mod directory;
+mod link;
+mod reminders;
+mod server;
+mod silo;
+mod tally;
