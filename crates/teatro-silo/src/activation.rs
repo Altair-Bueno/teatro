@@ -174,13 +174,12 @@ macro_rules! flavor {
             async fn query_turn<G, S>(
                 silo: &'static S,
                 grain: &G,
-                id: &GrainId<Of<G>>,
                 envelope: Envelope<Of<G>, S>,
             ) where
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
             {
-                let mut cx = Cx::new(silo, id.clone(), envelope.deadline);
+                let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
                 let mut responder = Responder::of(silo, &envelope.sink);
                 match grain.query(envelope.request, &mut cx, &mut responder).await {
                     Ok(Ok(())) => envelope.sink.complete(responder.take()),
@@ -194,7 +193,6 @@ macro_rules! flavor {
             async fn read_batch<G, S>(
                 silo: &'static S,
                 grain: &G,
-                id: &GrainId<Of<G>>,
                 first: Envelope<Of<G>, S>,
                 inbox: &mut Inbox<Of<G>, S>,
             ) -> Option<Envelope<Of<G>, S>>
@@ -203,7 +201,7 @@ macro_rules! flavor {
                 S: Silo,
             {
                 let mut running = FuturesUnordered::new();
-                running.push(query_turn(silo, grain, id, first));
+                running.push(query_turn(silo, grain, first));
                 loop {
                     let next = {
                         let incoming = pin!(recv(inbox));
@@ -226,7 +224,7 @@ macro_rules! flavor {
                                 while running.next().await.is_some() {}
                                 return Some(envelope);
                             } else {
-                                running.push(query_turn(silo, grain, id, envelope));
+                                running.push(query_turn(silo, grain, envelope));
                             }
                         }
                         Either::Right(None) => {
@@ -517,7 +515,7 @@ macro_rules! flavor {
                         continue;
                     }
                     if G::access(&envelope.request) == Access::Read {
-                        held = read_batch(silo, &grain, &id, envelope, &mut inbox).await;
+                        held = read_batch(silo, &grain, envelope, &mut inbox).await;
                         continue;
                     }
                     match write_turn(silo, &id, grain, tag, &mut unsaved, envelope).await {
@@ -743,7 +741,7 @@ macro_rules! flavor {
                 activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config)
             }
 
-            async fn run_stateless<G, S>(silo: &'static S, key: Key<G>, mut inbox: Inbox<Of<G>, S>)
+            async fn run_stateless<G, S>(silo: &'static S, mut inbox: Inbox<Of<G>, S>)
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
@@ -756,12 +754,12 @@ macro_rules! flavor {
                     return;
                 }
                 let grain = G::default();
-                query_turn(silo, &grain, &GrainId::new(key), envelope).await;
+                query_turn(silo, &grain, envelope).await;
             }
 
             fn activate_stateless<G, S>(
                 silo: &'static S,
-                key: Key<G>,
+                _key: Key<G>,
                 inbox: Inbox<Of<G>, S>,
                 _first: Lineage<S>,
             ) -> $task
@@ -771,7 +769,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
             {
-                Box::pin(run_stateless::<G, S>(silo, key, inbox))
+                Box::pin(run_stateless::<G, S>(silo, inbox))
             }
 
             /// Host stateless grains of type `G`: a fresh activation for
@@ -829,12 +827,11 @@ macro_rules! flavor {
                         envelope.sink.fail();
                         continue;
                     }
-                    let id = GrainId::new(envelope.key.clone());
                     if G::access(&envelope.request) == Access::Read {
-                        held = read_batch(silo, &grain, &id, envelope, &mut inbox).await;
+                        held = read_batch(silo, &grain, envelope, &mut inbox).await;
                         continue;
                     }
-                    let mut cx = Cx::new(silo, id, envelope.deadline);
+                    let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
                     let mut responder = Responder::of(silo, &envelope.sink);
                     let handled = grain.dispatch(envelope.request, &mut cx, &mut responder).await;
                     let reply = handled.map_err(|_| NoReply).and_then(|()| responder.take());

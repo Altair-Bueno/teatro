@@ -697,6 +697,61 @@ impl<C: teatro::Activation<Interface = BusApi>, R: Respond<Sense>> LocalDispatch
     }
 }
 
+message!(Name(Duration), "kit.echo.name", u32);
+
+/// A capability one pinned grain serves for every key.
+#[derive(Debug)]
+pub enum EchoApi {}
+
+impl GrainInterface for EchoApi {
+    const NAME: &'static str = "kit.echo";
+    const VERSION: u16 = 1;
+    type Key = u32;
+    type Request = EchoRequest;
+    type Placement = SiloOnly;
+}
+
+mailbox!(EchoApi, EchoRequest { Name });
+
+/// Answers [`Name`] with its key, after a while, in read turns.
+#[derive(Debug)]
+pub struct Echo;
+
+impl Grain for Echo {
+    type Interface = EchoApi;
+    type Error = Infallible;
+}
+
+impl Pinned for Echo {}
+
+impl<B: Binding> LocalDispatch<Cx<Kit<B>, EchoApi>, Responder<Kit<B>, EchoApi>> for Echo {
+    fn access(_: &EchoRequest) -> Access {
+        Access::Read
+    }
+
+    async fn dispatch(
+        &mut self,
+        request: EchoRequest,
+        cx: &mut Cx<Kit<B>, EchoApi>,
+        responder: &mut Responder<Kit<B>, EchoApi>,
+    ) -> Result<(), Infallible> {
+        LocalDispatch::query(&*self, request, cx, responder)
+            .await
+            .unwrap_or(Ok(()))
+    }
+
+    async fn query(
+        &self,
+        EchoRequest::Name(Name(after)): EchoRequest,
+        cx: &mut Cx<Kit<B>, EchoApi>,
+        responder: &mut Responder<Kit<B>, EchoApi>,
+    ) -> Result<Result<(), Infallible>, EchoRequest> {
+        cx.silo().binding().sleep(after).await;
+        Respond::<Name>::respond(responder, *cx.id().key());
+        Ok(Ok(()))
+    }
+}
+
 message!(Measure, "kit.meter.measure", u32);
 message!(Peek, "kit.meter.peek", u32);
 
@@ -786,6 +841,7 @@ pub struct Kit<B: Binding> {
     counter_store: Host<StoreApi<Counter>, Self>,
     workers: Host<WorkerApi, Self>,
     buses: Host<BusApi, Self>,
+    echoes: Host<EchoApi, Self>,
     meters: Host<MeterApi, Self>,
     meter_store: Host<StoreApi<Meter>, Self>,
     nobody: Host<NobodyApi, Self>,
@@ -871,6 +927,7 @@ routes! {
     StoreApi<Counter> => counter_store,
     WorkerApi => workers,
     BusApi => buses,
+    EchoApi => echoes,
     MeterApi => meters,
     StoreApi<Meter> => meter_store,
     NobodyApi => nobody,
@@ -960,6 +1017,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             counter_store: local::pin_all(&mut boot, counter_store, KitStore::<Counter>::default()),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),
+            echoes: local::pin_all(&mut boot, HostConfig::default(), Echo),
             meters: local::host_virtual::<Meter, _>(&mut boot, HostConfig::default()),
             meter_store: local::pin_all(
                 &mut boot,
@@ -1111,6 +1169,15 @@ pub async fn reads_interleave<B: Binding + SpawnLocal>(binding: B) {
     );
 }
 
+/// A grain pinned for every key knows in each read turn which grain it is
+/// asked as, whatever the turns running alongside.
+pub async fn overlapping_reads_know_their_grain<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    let name = |key, after| ask::<B, EchoApi, _>(client, key, Name(Duration::from_millis(after)));
+    let (slow, fast) = join(name(1, 60), name(2, 20)).await;
+    assert_eq!((slow, fast), (Ok(1), Ok(2)));
+}
+
 /// A request that expires while queued is answered with no reply and never
 /// handled.
 pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding: B) {
@@ -1222,6 +1289,28 @@ pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding
     silo.binding().sleep(Duration::from_millis(20)).await;
     assert_eq!(count(client, 42).await, Ok(5));
     assert_eq!(count(client, 43).await, Ok(0));
+}
+
+/// Items published on several streams at once each stay on their own.
+pub async fn items_published_at_once_keep_to_their_stream<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, None);
+    let client = Client::new(silo);
+    for (counter, stream) in [(46, 10), (47, 11)] {
+        assert_eq!(
+            ask::<B, CounterApi, _>(client, counter, Listen(stream)).await,
+            Ok(true)
+        );
+    }
+    join(tick(client, 10, 1), tick(client, 11, 100)).await;
+    let heard = || async { (count(client, 46).await, count(client, 47).await) };
+    assert!(
+        eventually(silo.binding(), || async {
+            heard().await == (Ok(1), Ok(100))
+        })
+        .await,
+        "{:?}",
+        heard().await
+    );
 }
 
 /// Subscribing again replaces the subscription instead of adding one.
@@ -2445,6 +2534,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             counter_store,
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
+            echoes: local::pin_all(&mut boot, config(), Echo),
             meters: local::host_virtual::<Meter, _>(&mut boot, config()),
             meter_store,
             nobody: Host::nothing(),
@@ -2932,11 +3022,13 @@ macro_rules! conformance_tests {
             unreadable_grains_are_never_activated,
             conflicting_saves_discard_the_turn,
             reads_interleave,
+            overlapping_reads_know_their_grain,
             expired_requests_are_never_handled,
             replies_time_out,
             one_way_messages_arrive,
             outcomes_arrive_as_messages,
             subscribers_hear_what_is_published,
+            items_published_at_once_keep_to_their_stream,
             subscribing_twice_delivers_once,
             stateless_workers_only_read,
             colocated_capabilities_share_the_key,
