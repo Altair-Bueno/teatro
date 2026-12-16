@@ -36,6 +36,11 @@ pub trait Topic: 'static {
 /// in, even from one publisher. Subscribers that depend on the order carry
 /// what tells it in [`Topic::Item`], such as a revision, and compare it in
 /// their own state.
+///
+/// Items may also reach a subscriber more than once: a backend may deliver
+/// an item again when the subscriber failed it or did not reply in time.
+/// Subscribers that must not handle an item twice tell repeats apart the
+/// same way.
 pub struct TopicApi<T>(PhantomData<fn() -> T>);
 
 impl<T> fmt::Debug for TopicApi<T> {

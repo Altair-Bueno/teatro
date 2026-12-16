@@ -21,9 +21,16 @@ pub type SiloConfig = SiloConfigWith;
 /// deployment can change the defaults at compile time, as in
 /// `SiloConfigWith::<5_000, 2>::builder()`, and any value at run time
 /// through the builder. [`SiloConfig`] names it with the default defaults.
+///
+/// `DELIVERY_ATTEMPTS` uses `0` for topic items delivered again until their
+/// subscriber takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
-pub struct SiloConfigWith<const RESPONSE_TIMEOUT_MS: u64 = 30_000, const RESOLVE_ATTEMPTS: u32 = 2>
-{
+pub struct SiloConfigWith<
+    const RESPONSE_TIMEOUT_MS: u64 = 30_000,
+    const RESOLVE_ATTEMPTS: u32 = 2,
+    const DELIVERY_ATTEMPTS: u32 = 10,
+    const DELIVERY_RETRY_MS: u64 = 1_000,
+> {
     /// How long an awaited reply may take before it resolves to
     /// [`NoReply`](teatro::NoReply), and how long a sender waits for room
     /// in a full mailbox before the message is handed back undelivered.
@@ -36,9 +43,22 @@ pub struct SiloConfigWith<const RESPONSE_TIMEOUT_MS: u64 = 30_000, const RESOLVE
     /// is handed back undelivered.
     #[builder(default = RESOLVE_ATTEMPTS)]
     resolve_attempts: u32,
+    /// How many times the cluster's topic backend tries to hand an item to
+    /// a subscriber, or to the grain keeping the subscribers of a type,
+    /// before it drops the item for them; `None` tries until they take it.
+    ///
+    /// More than one attempt may deliver an item twice, when its subscriber
+    /// took it but the reply did not arrive in time.
+    #[builder(required, default = NonZeroU32::new(DELIVERY_ATTEMPTS))]
+    delivery_attempts: Option<NonZeroU32>,
+    /// How long the topic backend waits between those attempts.
+    #[builder(default = Duration::from_millis(DELIVERY_RETRY_MS))]
+    delivery_retry_every: Duration,
 }
 
-impl<const R: u64, const A: u32> Default for SiloConfigWith<R, A> {
+impl<const R: u64, const A: u32, const D: u32, const W: u64> Default
+    for SiloConfigWith<R, A, D, W>
+{
     fn default() -> Self {
         Self::builder().build()
     }
@@ -51,15 +71,30 @@ pub trait SiloSettings {
     fn response_timeout(&self) -> Duration;
     /// How many activations of a virtual grain a request may be offered to.
     fn resolve_attempts(&self) -> u32;
+    /// How many times a topic item is offered to each subscriber; `None`
+    /// until it takes it.
+    fn delivery_attempts(&self) -> Option<NonZeroU32>;
+    /// How long to wait before offering a topic item again.
+    fn delivery_retry_every(&self) -> Duration;
 }
 
-impl<const R: u64, const A: u32> SiloSettings for SiloConfigWith<R, A> {
+impl<const R: u64, const A: u32, const D: u32, const W: u64> SiloSettings
+    for SiloConfigWith<R, A, D, W>
+{
     fn response_timeout(&self) -> Duration {
         self.response_timeout
     }
 
     fn resolve_attempts(&self) -> u32 {
         self.resolve_attempts
+    }
+
+    fn delivery_attempts(&self) -> Option<NonZeroU32> {
+        self.delivery_attempts
+    }
+
+    fn delivery_retry_every(&self) -> Duration {
+        self.delivery_retry_every
     }
 }
 

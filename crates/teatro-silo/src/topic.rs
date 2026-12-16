@@ -13,6 +13,12 @@
 //! - [`Subscribers`] is the virtual grain behind [`SubscribersApi`]: it keeps
 //!   the subscribers of one type and sends each of them every item.
 //!
+//! A [`Subscribers`] grain or a subscriber that does not take an item is
+//! offered it again, as often as
+//! [`delivery_attempts`](crate::SiloSettings::delivery_attempts) says. The
+//! attempts live in the memory of the silo making them. Delivery frames are
+//! sent once.
+//!
 //! Streams and subscribers are saved through the silo's stores like any other
 //! virtual grain, with or without a network, so subscriptions last as long as
 //! those stores keep them.
@@ -31,6 +37,7 @@ use core::marker::PhantomData;
 use hashbrown::HashMap;
 use teatro::Accepts;
 use teatro::Activation as _;
+use teatro::Anywhere;
 use teatro::Caller;
 use teatro::Grain;
 use teatro::GrainId;
@@ -74,15 +81,18 @@ use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Unsubscribe;
 
+use crate::binding::Binding as _;
 use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendTask;
 use crate::binding::Silo;
+use crate::cluster::Awaits;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::cluster::encode;
+use crate::config::SiloSettings as _;
 use crate::context::Client;
 use crate::context::Cx;
 use crate::host::Envelope;
@@ -368,6 +378,22 @@ fn run<S: Route<SpawnApi<F>>, F: Future<Output = ()> + 'static>(silo: &'static S
         });
 }
 
+/// Offer an item with `offer` until it is taken or the silo's delivery
+/// attempts run out.
+async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl Fn() -> F) {
+    let limit = silo.config().delivery_attempts();
+    let mut attempts: u32 = 1;
+    while !offer().await {
+        if limit.is_some_and(|limit| attempts >= limit.get()) {
+            return;
+        }
+        attempts = attempts.saturating_add(1);
+        silo.binding()
+            .sleep(silo.config().delivery_retry_every())
+            .await;
+    }
+}
+
 /// The silo's client of the cluster's topic backend for publishers: hands
 /// every item published on a stream of `T` to that stream's [`Stream`].
 /// Pin one on each silo, serving every key.
@@ -400,7 +426,7 @@ macro_rules! flavor {
         $on_silo:ident,
         $subscriptions:ident,
         $receive:ident,
-        $post:ident,
+        $request:ident,
         $task:ty,
         [$($send:tt)*],
         [$($common:tt)*],
@@ -417,8 +443,10 @@ macro_rules! flavor {
             where
                 S: Route<SubscribersApi<T, J, R>>,
                 T::Key: Hash,
+                T::Item: Clone,
                 J: Accepts<R>,
                 R: Delivery<T>,
+                Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
                 CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
                 $($common)*
                 $($forward)*
@@ -428,8 +456,17 @@ macro_rules! flavor {
                     |silo, stream, item| {
                         Box::pin(async move {
                             let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream);
-                            let _undelivered =
-                                Client::new(silo).$post(&subscribers, Publish(item)).await;
+                            insist(silo, || {
+                                let asked =
+                                    Client::new(silo).$request(&subscribers, Publish(item.clone()));
+                                async move {
+                                    match asked.await {
+                                        Ok(awaiting) => awaiting.reply().await.is_ok(),
+                                        Err(_undelivered) => false,
+                                    }
+                                }
+                            })
+                            .await;
                         })
                     },
                 );
@@ -613,8 +650,8 @@ macro_rules! flavor {
         where
             T: Topic<Item: Clone>,
             S: Route<J> + Route<SpawnApi<$task>>,
-            J: Accepts<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M>>,
-            M: Delivery<T>,
+            J: Accepts<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
+            M: Delivery<T> + Message<Reply: Send>,
             R: Respond<Subscribe<J::Key, M::Context>>
                 + Respond<Unsubscribe<J::Key>>
                 + Respond<Publish<T>>
@@ -677,10 +714,19 @@ macro_rules! flavor {
                 let silo = cx.silo();
                 for (subscriber, context) in &self.subscribers {
                     let subscriber = GrainId::<J>::new(subscriber.clone());
-                    let delivery = M::from((context.clone(), item.clone()));
-                    let sent = Client::new(silo).$post(&subscriber, delivery);
+                    let (context, item) = (context.clone(), item.clone());
                     let task: $task = Box::pin(async move {
-                        let _undelivered = sent.await;
+                        insist(silo, || {
+                            let delivery = M::from((context.clone(), item.clone()));
+                            let asked = Client::new(silo).$request(&subscriber, delivery);
+                            async move {
+                                match asked.await {
+                                    Ok(awaiting) => awaiting.reply().await.is_ok(),
+                                    Err(_undelivered) => false,
+                                }
+                            }
+                        })
+                        .await;
                     });
                     run(silo, task);
                 }
@@ -748,7 +794,7 @@ flavor!(
     LocalOnSilo,
     LocalSubscriptions,
     receive_local,
-    post_local,
+    request_local,
     LocalTask,
     [],
     [],
@@ -765,7 +811,7 @@ flavor!(
     OnSilo,
     Subscriptions,
     receive,
-    post,
+    request,
     SendTask,
     [+ Send],
     [
@@ -780,6 +826,7 @@ flavor!(
         crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
+        T::Item: Sync,
         crate::host::ChannelsOf<S>: crate::binding::SendChannels,
         Envelope<SubscribersApi<T, J, R>, S>: Send,
         Envelope<crate::ActivatorApi<SubscribersApi<T, J, R>, S>, S>: Send,

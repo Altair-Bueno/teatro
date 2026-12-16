@@ -6,6 +6,7 @@
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
+use core::num::NonZeroU32;
 use core::time::Duration;
 
 use serde::Deserialize;
@@ -70,6 +71,7 @@ use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use tokio::task::JoinHandle;
 
 /// Encodes with postcard whatever serde can.
 #[derive(Debug, Clone, Copy, Default)]
@@ -130,6 +132,8 @@ message!(Listen(u32), "pool.listener.listen", bool);
 message!(Unlisten(u32), "pool.listener.unlisten", bool);
 message!(Watch, "pool.listener.watch", bool);
 message!(Logged, "pool.listener.logged", Log);
+message!(Deafen(bool), "pool.listener.deafen", ());
+message!(Missed, "pool.listener.missed", u32);
 
 /// An item of [`Chatter`], with the context its listener subscribed with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +206,8 @@ enum ListenerRequest {
     Unlisten(Unlisten),
     Watch(Watch),
     Logged(Logged),
+    Deafen(Deafen),
+    Missed(Missed),
     Heard(Heard),
     Seen(Seen),
 }
@@ -225,6 +231,8 @@ impl DecodeRequest<Postcard> for ListenerApi {
             m if m == Fingerprint::message::<Unlisten>() => decode::<Unlisten>(payload),
             m if m == Fingerprint::message::<Watch>() => decode::<Watch>(payload),
             m if m == Fingerprint::message::<Logged>() => decode::<Logged>(payload),
+            m if m == Fingerprint::message::<Deafen>() => decode::<Deafen>(payload),
+            m if m == Fingerprint::message::<Missed>() => decode::<Missed>(payload),
             m if m == Fingerprint::message::<Heard>() => decode::<Heard>(payload),
             m if m == Fingerprint::message::<Seen>() => decode::<Seen>(payload),
             _ => Err(DecodeError::UnknownMessage),
@@ -236,6 +244,10 @@ impl DecodeRequest<Postcard> for ListenerApi {
 struct Listener {
     heard: Vec<(u32, u32)>,
     seen: Vec<Presence<KitPeer>>,
+    /// Whether it fails every item of [`Chatter`].
+    deaf: bool,
+    /// How many items it failed.
+    missed: u32,
 }
 
 impl Grain for Listener {
@@ -251,16 +263,19 @@ where
         + Respond<Unlisten>
         + Respond<Watch>
         + Respond<Logged>
+        + Respond<Deafen>
+        + Respond<Missed>
         + Respond<Heard>
         + Respond<Seen>
         + Send,
 {
     fn access(request: &ListenerRequest) -> Access {
         match request {
-            ListenerRequest::Logged(_) => Access::Read,
+            ListenerRequest::Logged(_) | ListenerRequest::Missed(_) => Access::Read,
             ListenerRequest::Listen(_)
             | ListenerRequest::Unlisten(_)
             | ListenerRequest::Watch(_)
+            | ListenerRequest::Deafen(_)
             | ListenerRequest::Heard(_)
             | ListenerRequest::Seen(_) => Access::Write,
         }
@@ -293,6 +308,17 @@ where
                     Subscriptions::<Peers, ListenerApi, Seen>::subscribe(cx, &(), &me, ()).await;
                 Respond::<Watch>::respond(responder, subscribed.is_ok());
             }
+            ListenerRequest::Deafen(Deafen(deaf)) => {
+                self.deaf = deaf;
+                Respond::<Deafen>::respond(responder, ());
+            }
+            ListenerRequest::Missed(_) => {
+                Respond::<Missed>::respond(responder, self.missed);
+            }
+            ListenerRequest::Heard(_) if self.deaf => {
+                self.missed += 1;
+                return Err(NoReply);
+            }
             ListenerRequest::Heard(heard) => {
                 self.heard.push((heard.0, heard.1));
                 Respond::<Heard>::respond(responder, ());
@@ -319,9 +345,14 @@ where
                 Respond::<Logged>::respond(responder, (self.heard.clone(), self.seen.clone()));
                 Ok(Ok(()))
             }
+            ListenerRequest::Missed(_) => {
+                Respond::<Missed>::respond(responder, self.missed);
+                Ok(Ok(()))
+            }
             write @ (ListenerRequest::Listen(_)
             | ListenerRequest::Unlisten(_)
             | ListenerRequest::Watch(_)
+            | ListenerRequest::Deafen(_)
             | ListenerRequest::Heard(_)
             | ListenerRequest::Seen(_)) => Err(write),
         })
@@ -330,6 +361,10 @@ where
 
 const LEFT: KitPeer = 1;
 const RIGHT: KitPeer = 2;
+const THIRD: KitPeer = 3;
+
+/// How many times the silos offer an item to each listener.
+const DELIVERY_ATTEMPTS: u32 = 5;
 
 /// What the pool's silos carry across links.
 enum PoolCluster {}
@@ -430,6 +465,9 @@ enum Role {
     Whole,
     /// It runs listeners and their subscriptions, and no stream.
     Listening,
+    /// It runs streams and knows listeners, but leaves them and their
+    /// subscriptions to other silos.
+    Relaying,
     /// It runs streams, and was built before anything listened to them: it
     /// neither hosts listeners nor knows that type of subscriber.
     Streaming,
@@ -453,6 +491,11 @@ impl ChatterHosts {
                 Fanout::<Chatter, Pool, SendTask>::default().knowing::<ListenerApi, Heard>(),
                 shared::host_virtual::<Subscribers<Chatter, ListenerApi, Heard>, _>(boot, config()),
             ),
+            Role::Relaying => (
+                shared::host_remote(boot, config()),
+                Fanout::<Chatter, Pool, SendTask>::default().knowing::<ListenerApi, Heard>(),
+                shared::host_remote(boot, config()),
+            ),
             Role::Streaming => (
                 shared::host_remote(boot, config()),
                 Fanout::<Chatter, Pool, SendTask>::default(),
@@ -460,7 +503,7 @@ impl ChatterHosts {
             ),
         };
         let streams = match role {
-            Role::Whole | Role::Streaming => {
+            Role::Whole | Role::Relaying | Role::Streaming => {
                 shared::host_virtual::<Stream<Chatter>, _>(boot, config())
             }
             Role::Listening => shared::host_remote(boot, config()),
@@ -519,7 +562,7 @@ fn member(
     let links = shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(me, peers));
     let directory = shared::pin_all(&mut boot, config(), KitDirectory::new(me));
     let mut exposed = Exposed::new();
-    if role != Role::Streaming {
+    if matches!(role, Role::Whole | Role::Listening) {
         shared::expose::<ListenerApi, Pool>(&mut exposed);
         shared::expose::<SubscribersApi<Chatter, ListenerApi, Heard>, Pool>(&mut exposed);
     }
@@ -542,6 +585,8 @@ fn member(
         binding,
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
+            .delivery_attempts(NonZeroU32::new(DELIVERY_ATTEMPTS))
+            .delivery_retry_every(Duration::from_millis(100))
             .build(),
         spawner: shared::spawner(&mut boot, config()),
         listeners: chatter.listeners,
@@ -571,8 +616,9 @@ fn member(
     (silo, boot)
 }
 
-/// Deliver every frame arriving on `frames` to `silo`.
-fn read(silo: &'static Pool, mut frames: Inbox) {
+/// Deliver every frame arriving on `frames` to `silo`. Aborting the task cuts
+/// the silo off, as when its process exits: links to it refuse frames.
+fn read(silo: &'static Pool, mut frames: Inbox) -> JoinHandle<()> {
     tokio::spawn(async move {
         let client = Client::new(silo);
         while let Some(Receive { from, frame }) =
@@ -580,7 +626,7 @@ fn read(silo: &'static Pool, mut frames: Inbox) {
         {
             let _refused = client.receive(from, frame).await;
         }
-    });
+    })
 }
 
 /// Two started silos.
@@ -722,4 +768,82 @@ async fn silos_pass_items_on_to_types_of_subscriber_they_do_not_know() {
     assert!(eventually(|| async { heard(new, 1).await == [(10, 2)] }).await);
     say(new, 7, 3).await;
     assert!(eventually(|| async { heard(new, 1).await == [(10, 2), (10, 3)] }).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn items_their_subscriber_fails_are_delivered_again() {
+    let (left, right) = pool();
+    assert_eq!(ask(left, 1, Listen(8)).await, Ok(true));
+    assert_eq!(ask(right, 2, Listen(8)).await, Ok(true));
+    assert_eq!(ask(left, 1, Deafen(true)).await, Ok(()));
+    say(right, 8, 42).await;
+    assert!(
+        eventually(|| async { ask(left, 1, Missed).await.is_ok_and(|missed| missed > 0) }).await
+    );
+    assert_eq!(ask(left, 1, Deafen(false)).await, Ok(()));
+    assert!(
+        eventually(|| async { heard(left, 1).await == [(10, 42)] }).await,
+        "the item the listener failed was lost"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(heard(left, 1).await, [(10, 42)]);
+    assert_eq!(heard(right, 2).await, [(20, 42)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn items_their_subscriber_always_fails_are_dropped_in_the_end() {
+    let (left, _right) = pool();
+    assert_eq!(ask(left, 1, Listen(10)).await, Ok(true));
+    assert_eq!(ask(left, 1, Deafen(true)).await, Ok(()));
+    say(left, 10, 42).await;
+    let missed = || async { ask(left, 1, Missed).await };
+    assert!(eventually(|| async { missed().await == Ok(DELIVERY_ATTEMPTS) }).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(missed().await, Ok(DELIVERY_ATTEMPTS));
+}
+
+/// The only silo with listeners drains and exits, an item is published, and
+/// another silo takes the listeners over, as when silos restart one at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn items_published_while_no_silo_runs_their_subscribers_arrive_later() {
+    let binding = Tokio::new(tokio::runtime::Handle::current());
+    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_third, third_frames) = StdChannels::channel(Capacity::Unbounded);
+    let peers = || {
+        vec![
+            (LEFT, to_left.clone()),
+            (RIGHT, to_right.clone()),
+            (THIRD, to_third.clone()),
+        ]
+    };
+    let (left, left_boot) = member(binding.clone(), LEFT, Role::Relaying, None, peers());
+    let (right, right_boot) = member(binding.clone(), RIGHT, Role::Listening, Some(left), peers());
+    let _left_running = left_boot.start(left).unwrap();
+    let right_running = right_boot.start(right).unwrap();
+    read(left, left_frames);
+    let right_reading = read(right, right_frames);
+    let shared = left;
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert!(eventually(|| async { ask(right, 1, Listen(9)).await == Ok(true) }).await);
+    say(left, 9, 1).await;
+    assert!(eventually(|| async { heard(right, 1).await == [(10, 1)] }).await);
+
+    right_running.drain().await;
+    right_reading.abort();
+    assert!(right_reading.await.is_err());
+    say(left, 9, 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (third, third_boot) = member(binding, THIRD, Role::Listening, Some(shared), peers());
+    let _third_running = third_boot.start(third).unwrap();
+    read(third, third_frames);
+    let third = Client::new(third);
+    assert!(eventually(|| async { heard(third, 1).await.contains(&(10, 1)) }).await);
+    let mut arrived = false;
+    for _ in 0..4 {
+        arrived =
+            arrived || eventually(|| async { heard(third, 1).await.contains(&(10, 2)) }).await;
+    }
+    assert!(arrived, "the item published meanwhile was lost");
 }
