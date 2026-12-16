@@ -26,6 +26,7 @@ use teatro_nats::NatsLink;
 use teatro_nats::NatsListener;
 use teatro_nats::Peer;
 use teatro_nats::ReminderConfig;
+use teatro_nats::SendDelivery;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -146,7 +147,7 @@ pub(crate) struct Started {
     pub(crate) client: Client<Node>,
     pub(crate) me: Peer,
     running: Running<Node>,
-    firings: Option<Firings<TallyApi, Node>>,
+    firings: Option<Firings<TallyApi, Node, SendDelivery>>,
     hang_up: oneshot::Sender<()>,
     serving: JoinHandle<()>,
 }
@@ -186,7 +187,9 @@ pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
     let (reminders, firings) = teatro_nats::reminders(
         async_nats::jetstream::new(nats.clone()),
         Postcard,
-        Known::default().knowing::<Bump>().knowing::<Nap>(),
+        Known::<_, _, SendDelivery>::default()
+            .knowing::<Bump>()
+            .knowing::<Nap>(),
         &reminders,
     )
     .await

@@ -14,6 +14,7 @@
 
 mod directory;
 mod link;
+mod local;
 mod reminders;
 mod server;
 mod silo;

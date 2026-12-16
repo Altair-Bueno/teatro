@@ -4,6 +4,9 @@
 //! [`async_nats::Client`] a deployment connects, with whatever credentials
 //! and TLS its servers ask for.
 //!
+//! Both work on any binding whose silo runs inside a Tokio runtime, which
+//! [`async_nats`] needs.
+//!
 //! # Reminders
 //!
 //! [`reminders`] opens the reminders of one grain interface: a
@@ -16,7 +19,8 @@
 //!
 //! A silo binds a [`NatsListener`] first, which tells its own address as a
 //! [`Peer`], pins a [`NatsLink`] as its links, and once started serves
-//! frames with [`NatsListener::serve`]. Silos need no address of their own:
+//! frames with [`NatsListener::serve`], or [`NatsListener::serve_local`] when
+//! its grains stay on one thread. Silos need no address of their own:
 //! each only dials the NATS server. Frames travel over core NATS, without
 //! `JetStream`.
 
@@ -45,8 +49,10 @@ pub use link::NatsLink;
 pub use listener::ListenError;
 pub use listener::NatsListener;
 pub use reminders::Known;
+pub use reminders::LocalDelivery;
 pub use reminders::NatsReminders;
 pub use reminders::OpenError;
+pub use reminders::SendDelivery;
 pub use reminders::reminders;
 pub use wire::Parcel;
 pub use wire::Peer;

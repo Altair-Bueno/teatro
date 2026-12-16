@@ -19,8 +19,11 @@ use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
 use teatro::system::Forget;
+use teatro::system::LocalForget;
+use teatro::system::LocalRemind;
 use teatro::system::Remind;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
@@ -135,78 +138,85 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C, R> Dispatch<C, R> for Tally
-where
-    C: Remind<Bump> + Remind<Nap> + Remind<Ballast> + Forget + Send,
-    R: Respond<Bump>
-        + Respond<Read>
-        + Respond<Arm>
-        + Respond<Disarm>
-        + Respond<ArmUnknown>
-        + Respond<Nap>
-        + Respond<ArmNap>
-        + Respond<Ballast>
-        + Send,
-{
-    fn access(_: &TallyRequest) -> Access {
-        Access::Write
-    }
+macro_rules! dispatch {
+    ($dispatch:ident, $remind:ident, $forget:ident, [$($send:tt)*]) => {
+        impl<C, R> $dispatch<C, R> for Tally
+        where
+            C: $remind<Bump> + $remind<Nap> + $remind<Ballast> + $forget $($send)*,
+            R: Respond<Bump>
+                + Respond<Read>
+                + Respond<Arm>
+                + Respond<Disarm>
+                + Respond<ArmUnknown>
+                + Respond<Nap>
+                + Respond<ArmNap>
+                + Respond<Ballast>
+                $($send)*,
+        {
+            fn access(_: &TallyRequest) -> Access {
+                Access::Write
+            }
 
-    async fn dispatch(
-        &mut self,
-        request: TallyRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), NoReply> {
-        match request {
-            TallyRequest::Bump(Bump { failures, .. }) if self.failures < failures => {
-                self.failures += 1;
-                return Err(NoReply);
+            async fn dispatch(
+                &mut self,
+                request: TallyRequest,
+                cx: &mut C,
+                responder: &mut R,
+            ) -> Result<(), NoReply> {
+                match request {
+                    TallyRequest::Bump(Bump { failures, .. }) if self.failures < failures => {
+                        self.failures += 1;
+                        return Err(NoReply);
+                    }
+                    TallyRequest::Bump(Bump { by, .. }) => {
+                        self.count += by;
+                        Respond::<Bump>::respond(responder, self.count);
+                    }
+                    TallyRequest::Read(Read {}) => {
+                        Respond::<Read>::respond(responder, (self.count, self.failures));
+                    }
+                    TallyRequest::Arm(Arm { schedule, bump }) => {
+                        let armed = cx.remind(WAKE, schedule, bump).await.is_ok();
+                        Respond::<Arm>::respond(responder, armed);
+                    }
+                    TallyRequest::Disarm(Disarm {}) => {
+                        let disarmed = cx.forget(WAKE).await.is_ok();
+                        Respond::<Disarm>::respond(responder, disarmed);
+                    }
+                    TallyRequest::Nap(Nap { millis }) => {
+                        tokio::time::sleep(core::time::Duration::from_millis(millis)).await;
+                        self.count += 1;
+                        Respond::<Nap>::respond(responder, ());
+                    }
+                    TallyRequest::ArmNap(ArmNap { nap }) => {
+                        let soon = Schedule::Once(core::time::Duration::ZERO);
+                        let armed = cx.remind(WAKE, soon, nap).await.is_ok();
+                        Respond::<ArmNap>::respond(responder, armed);
+                    }
+                    TallyRequest::ArmUnknown(ArmUnknown {}) => {
+                        let soon = Schedule::Once(core::time::Duration::ZERO);
+                        let unknown = Ballast { bytes: Vec::new() };
+                        let armed = cx.remind(WAKE, soon, unknown).await.is_ok();
+                        Respond::<ArmUnknown>::respond(responder, armed);
+                    }
+                    TallyRequest::Ballast(Ballast { .. }) => {
+                        Respond::<Ballast>::respond(responder, ());
+                    }
+                }
+                Ok(())
             }
-            TallyRequest::Bump(Bump { by, .. }) => {
-                self.count += by;
-                Respond::<Bump>::respond(responder, self.count);
-            }
-            TallyRequest::Read(Read {}) => {
-                Respond::<Read>::respond(responder, (self.count, self.failures));
-            }
-            TallyRequest::Arm(Arm { schedule, bump }) => {
-                let armed = cx.remind(WAKE, schedule, bump).await.is_ok();
-                Respond::<Arm>::respond(responder, armed);
-            }
-            TallyRequest::Disarm(Disarm {}) => {
-                let disarmed = cx.forget(WAKE).await.is_ok();
-                Respond::<Disarm>::respond(responder, disarmed);
-            }
-            TallyRequest::Nap(Nap { millis }) => {
-                tokio::time::sleep(core::time::Duration::from_millis(millis)).await;
-                self.count += 1;
-                Respond::<Nap>::respond(responder, ());
-            }
-            TallyRequest::ArmNap(ArmNap { nap }) => {
-                let soon = Schedule::Once(core::time::Duration::ZERO);
-                let armed = cx.remind(WAKE, soon, nap).await.is_ok();
-                Respond::<ArmNap>::respond(responder, armed);
-            }
-            TallyRequest::ArmUnknown(ArmUnknown {}) => {
-                let soon = Schedule::Once(core::time::Duration::ZERO);
-                let unknown = Ballast { bytes: Vec::new() };
-                let armed = cx.remind(WAKE, soon, unknown).await.is_ok();
-                Respond::<ArmUnknown>::respond(responder, armed);
-            }
-            TallyRequest::Ballast(Ballast { .. }) => {
-                Respond::<Ballast>::respond(responder, ());
+
+            fn query(
+                &self,
+                request: TallyRequest,
+                _: &mut C,
+                _: &mut R,
+            ) -> impl Future<Output = Result<Result<(), NoReply>, TallyRequest>> $($send)* {
+                ready(Err(request))
             }
         }
-        Ok(())
-    }
-
-    fn query(
-        &self,
-        request: TallyRequest,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyRequest>> + Send {
-        ready(Err(request))
-    }
+    };
 }
+
+dispatch!(LocalDispatch, LocalRemind, LocalForget, []);
+dispatch!(Dispatch, Remind, Forget, [+ Send]);

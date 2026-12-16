@@ -1,15 +1,14 @@
 use core::fmt;
 use core::future::Future;
 use core::num::NonZeroUsize;
-use core::pin::pin;
 
 use async_nats::Client as Nats;
 use async_nats::Message;
 use async_nats::Subscriber;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
-use futures_util::stream::FuturesUnordered;
 use teatro::runtime::Decode;
+use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro_silo::Binding;
 use teatro_silo::Client;
@@ -124,6 +123,32 @@ impl<D: Decode<Parcel>> NatsListener<D> {
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
     {
+        self.run(shutdown, |from, frame| {
+            Client::new(silo).receive(from, frame)
+        })
+        .await;
+    }
+
+    /// [`serve`](Self::serve), for a silo keeping its grains on the current
+    /// thread.
+    pub async fn serve_local<S>(self, silo: &'static S, shutdown: impl Future<Output = ()>)
+    where
+        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    {
+        self.run(shutdown, |from, frame| {
+            Client::new(silo).receive_local(from, frame)
+        })
+        .await;
+    }
+
+    /// Hand every frame to `receive`, as [`serve`](Self::serve) says.
+    async fn run<F>(
+        self,
+        shutdown: impl Future<Output = ()>,
+        receive: impl Fn(Peer, Frame<Bytes, Peer>) -> F,
+    ) where
+        F: Future<Output = Result<(), Frame<Bytes, Peer>>>,
+    {
         let Self {
             nats,
             mut frames,
@@ -131,44 +156,30 @@ impl<D: Decode<Parcel>> NatsListener<D> {
             serving,
             ..
         } = self;
-        let mut shutdown = pin!(shutdown);
-        let mut open = true;
-        let mut taking = FuturesUnordered::new();
-        loop {
-            let room = serving.is_none_or(|max| taking.len() < max.get());
-            tokio::select! {
-                () = &mut shutdown, if open => {
-                    open = false;
-                    let _client_closed = frames.drain().await;
-                }
-                Some(()) = taking.next() => {}
-                message = frames.next(), if room => match message {
-                    Some(message) => taking.push(take(silo, &nats, &codec, message)),
-                    None => break,
-                },
-            }
-        }
-        taking.collect::<()>().await;
+        let serving = serving.map(NonZeroUsize::get);
+        let take = |message| take(&nats, &codec, &receive, message);
+        frames
+            .by_ref()
+            .take_until(shutdown)
+            .for_each_concurrent(serving, take)
+            .await;
+        let _client_closed = frames.drain().await;
+        frames.for_each_concurrent(serving, take).await;
     }
 }
 
-/// Hand the frame of `message` to the ingress of `silo`, and answer how that
-/// went.
-async fn take<S>(silo: &'static S, nats: &Nats, codec: &impl Decode<Parcel>, message: Message)
-where
-    S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
-    <S::Binding as Binding>::Channels: SendChannels,
-    <S::Binding as Binding>::Sleep: Send,
-    Envelope<IngressApi<Bytes, Peer>, S>: Send,
-    Mailbox<IngressApi<Bytes, Peer>, S>: Send,
+/// Hand the frame of `message` to `receive`, and answer how that went.
+async fn take<F>(
+    nats: &Nats,
+    codec: &impl Decode<Parcel>,
+    receive: &impl Fn(Peer, Frame<Bytes, Peer>) -> F,
+    message: Message,
+) where
+    F: Future<Output = Result<(), Frame<Bytes, Peer>>>,
 {
-    let received = codec
-        .decode(&message.payload)
-        .ok()
-        .map(|Parcel { from, frame }| Client::new(silo).receive(from, frame));
-    let receipt = match received {
-        None => Receipt::Unreadable,
-        Some(received) => match received.await {
+    let receipt = match codec.decode(&message.payload) {
+        Err(_unreadable) => Receipt::Unreadable,
+        Ok(Parcel { from, frame }) => match receive(from, frame).await {
             Ok(()) => Receipt::Accepted,
             Err(_frame) => Receipt::Busy,
         },

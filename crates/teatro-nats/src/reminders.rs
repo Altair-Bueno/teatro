@@ -2,8 +2,11 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
+use core::marker::PhantomData;
+use core::pin::Pin;
 use core::time::Duration;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use async_nats::HeaderMap;
@@ -28,6 +31,7 @@ use teatro::runtime::Decode;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
 use teatro::system::LinkApi;
 use teatro::system::Register;
@@ -66,19 +70,26 @@ pub(crate) const MESSAGE: &str = "Teatro-Message";
 
 /// Delivers an encoded message to a grain, telling whether the grain
 /// answered it; `None` when the message cannot be read.
-pub(crate) type Deliver<I, S> =
-    fn(&'static S, <I as GrainInterface>::Key, &CodecOf<S>, &[u8]) -> Option<Delivered>;
+pub(crate) type Deliver<I, S, F> =
+    fn(&'static S, <I as GrainInterface>::Key, &CodecOf<S>, &[u8]) -> Option<F>;
 
-/// A delivery under way.
-pub(crate) type Delivered = core::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+/// A delivery under way on the current thread, telling whether the grain
+/// answered.
+pub type LocalDelivery = Pin<Box<dyn Future<Output = bool>>>;
+
+/// A delivery under way on any thread, telling whether the grain answered.
+pub type SendDelivery = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 /// The messages that reminders of grains of interface `I` may deliver from
 /// silo `S`. Reminders with other messages are refused.
-pub struct Known<I: GrainInterface, S: Silo> {
-    messages: HashMap<Fingerprint, Deliver<I, S>>,
+///
+/// `F` is [`SendDelivery`] for silos hosting grains on any thread, and
+/// [`LocalDelivery`] for silos keeping them on one.
+pub struct Known<I: GrainInterface, S: Silo, F> {
+    messages: HashMap<Fingerprint, Deliver<I, S, F>>,
 }
 
-impl<I: GrainInterface, S: Silo> Default for Known<I, S> {
+impl<I: GrainInterface, S: Silo, F> Default for Known<I, S, F> {
     fn default() -> Self {
         Self {
             messages: HashMap::new(),
@@ -86,21 +97,13 @@ impl<I: GrainInterface, S: Silo> Default for Known<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> Clone for Known<I, S> {
-    fn clone(&self) -> Self {
-        Self {
-            messages: self.messages.clone(),
-        }
-    }
-}
-
-impl<I: GrainInterface, S: Silo> fmt::Debug for Known<I, S> {
+impl<I: GrainInterface, S: Silo, F> fmt::Debug for Known<I, S, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_set().entries(self.messages.keys()).finish()
     }
 }
 
-impl<I: GrainInterface, S: Silo> Known<I, S> {
+impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
     /// Also deliver message `M`.
     #[must_use]
     pub fn knowing<M>(mut self) -> Self
@@ -138,9 +141,36 @@ impl<I: GrainInterface, S: Silo> Known<I, S> {
             });
         self
     }
+}
 
+impl<I: GrainInterface, S: Silo> Known<I, S, LocalDelivery> {
+    /// Also deliver message `M`.
+    #[must_use]
+    pub fn knowing<M>(mut self) -> Self
+    where
+        I: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, I, M> + Awaits<S, I, M>>,
+        M: Message<Reply: Send>,
+        CodecOf<S>: Decode<M>,
+        S: Route<I>,
+    {
+        self.messages
+            .insert(Fingerprint::message::<M>(), |silo, key, codec, payload| {
+                let msg: M = codec.decode(payload).ok()?;
+                let asked = Client::new(silo).request_local(&GrainId::<I>::new(key), msg);
+                Some(Box::pin(async move {
+                    match asked.await {
+                        Ok(awaiting) => awaiting.reply().await.is_ok(),
+                        Err(_undelivered) => false,
+                    }
+                }))
+            });
+        self
+    }
+}
+
+impl<I: GrainInterface, S: Silo, F> Known<I, S, F> {
     /// How to deliver the message with this fingerprint.
-    pub(crate) fn deliver(&self, message: Fingerprint) -> Option<Deliver<I, S>> {
+    pub(crate) fn deliver(&self, message: Fingerprint) -> Option<Deliver<I, S, F>> {
         self.messages.get(&message).copied()
     }
 }
@@ -191,12 +221,12 @@ impl core::error::Error for OpenError {
 ///
 /// When `JetStream` cannot be reached, or has no suitable stream and refuses
 /// to create it.
-pub async fn reminders<I, S>(
+pub async fn reminders<I, S, F>(
     jetstream: JetStream,
     codec: CodecOf<S>,
-    known: Known<I, S>,
+    known: Known<I, S, F>,
     settings: &impl ReminderSettings,
-) -> Result<(NatsReminders<I, S>, Firings<I, S>), OpenError>
+) -> Result<(NatsReminders<I, S>, Firings<I, S, F>), OpenError>
 where
     I: GrainInterface,
     S: Silo,
@@ -232,12 +262,13 @@ where
         .await
         .map_err(OpenError::Consumer)?;
     let codec = Arc::new(codec);
+    let messages = known.messages.keys().copied().collect();
     let firings = Firings::new(
         stream.clone(),
         consumer,
         subjects.due.clone(),
         Arc::clone(&codec),
-        known.clone(),
+        known,
         settings,
     );
     let grain = NatsReminders {
@@ -245,9 +276,10 @@ where
         stream,
         subjects,
         codec,
-        known,
+        messages,
         initial_buffer_len: settings.initial_buffer_len(),
         max_key_len: settings.max_key_len(),
+        interface: PhantomData,
     };
     Ok((grain, firings))
 }
@@ -322,16 +354,17 @@ pub struct NatsReminders<I: GrainInterface, S: Silo> {
     stream: Stream,
     subjects: Subjects,
     codec: Arc<CodecOf<S>>,
-    known: Known<I, S>,
+    messages: HashSet<Fingerprint>,
     initial_buffer_len: usize,
     max_key_len: usize,
+    interface: PhantomData<fn() -> I>,
 }
 
 impl<I: GrainInterface, S: Silo> fmt::Debug for NatsReminders<I, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NatsReminders")
             .field("subjects", &self.subjects)
-            .field("known", &self.known)
+            .field("messages", &self.messages)
             .finish_non_exhaustive()
     }
 }
@@ -354,7 +387,7 @@ where
     }
 
     async fn register(&self, suffix: String, register: Register<Bytes>) -> Result<(), NoReply> {
-        if self.known.deliver(register.message).is_none() {
+        if !self.messages.contains(&register.message) {
             return Err(NoReply);
         }
         let schedule = expression(register.schedule, SystemTime::now()).ok_or(NoReply)?;
@@ -396,52 +429,60 @@ where
     }
 }
 
-impl<I, S, C, R> Dispatch<C, R> for NatsReminders<I, S>
-where
-    I: GrainInterface<Key: Send + Sync>,
-    S: Silo,
-    CodecOf<S>: Encode<I::Key>,
-    C: Activation<Interface = ReminderApi<I, Bytes>> + Send,
-    R: Respond<Register<Bytes>> + Respond<Unregister> + Send,
-{
-    fn access(_: &ReminderRequest<Bytes>) -> Access {
-        Access::Read
-    }
+macro_rules! dispatch {
+    ($dispatch:ident, [$($bounds:tt)*]) => {
+        impl<I, S, C, R> $dispatch<C, R> for NatsReminders<I, S>
+        where
+            I: GrainInterface,
+            S: Silo,
+            CodecOf<S>: Encode<I::Key>,
+            C: Activation<Interface = ReminderApi<I, Bytes>>,
+            R: Respond<Register<Bytes>> + Respond<Unregister>,
+            $($bounds)*
+        {
+            fn access(_: &ReminderRequest<Bytes>) -> Access {
+                Access::Read
+            }
 
-    async fn dispatch(
-        &mut self,
-        request: ReminderRequest<Bytes>,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), NoReply> {
-        Dispatch::query(&*self, request, cx, responder)
-            .await
-            .unwrap_or(Ok(()))
-    }
+            async fn dispatch(
+                &mut self,
+                request: ReminderRequest<Bytes>,
+                cx: &mut C,
+                responder: &mut R,
+            ) -> Result<(), NoReply> {
+                $dispatch::query(&*self, request, cx, responder)
+                    .await
+                    .unwrap_or(Ok(()))
+            }
 
-    async fn query(
-        &self,
-        request: ReminderRequest<Bytes>,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<Result<(), NoReply>, ReminderRequest<Bytes>> {
-        let (target, name) = cx.id().key();
-        let suffix = match self.suffix(target.key(), *name) {
-            Ok(suffix) => suffix,
-            Err(refused) => return Ok(Err(refused)),
-        };
-        Ok(match request {
-            ReminderRequest::Register(register) => self
-                .register(suffix, register)
-                .await
-                .map(|()| Respond::<Register<Bytes>>::respond(responder, ())),
-            ReminderRequest::Unregister(Unregister) => self
-                .unregister(suffix)
-                .await
-                .map(|()| Respond::<Unregister>::respond(responder, ())),
-        })
-    }
+            async fn query(
+                &self,
+                request: ReminderRequest<Bytes>,
+                cx: &mut C,
+                responder: &mut R,
+            ) -> Result<Result<(), NoReply>, ReminderRequest<Bytes>> {
+                let (target, name) = cx.id().key();
+                let suffix = match self.suffix(target.key(), *name) {
+                    Ok(suffix) => suffix,
+                    Err(refused) => return Ok(Err(refused)),
+                };
+                Ok(match request {
+                    ReminderRequest::Register(register) => self
+                        .register(suffix, register)
+                        .await
+                        .map(|()| Respond::<Register<Bytes>>::respond(responder, ())),
+                    ReminderRequest::Unregister(Unregister) => self
+                        .unregister(suffix)
+                        .await
+                        .map(|()| Respond::<Unregister>::respond(responder, ())),
+                })
+            }
+        }
+    };
 }
+
+dispatch!(LocalDispatch, []);
+dispatch!(Dispatch, [I::Key: Send + Sync, C: Send, R: Send,]);
 
 #[cfg(test)]
 mod tests {

@@ -18,12 +18,11 @@ futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "std"] }
 time = { workspace = true, features = ["formatting", "std"] }
-tokio = { workspace = true, features = ["macros", "sync", "time"] }
 
 [dev-dependencies]
 teatro-tokio = { path = "../teatro-tokio" }
 postcard = { workspace = true, features = ["alloc"] }
-tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

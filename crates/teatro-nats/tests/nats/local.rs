@@ -1,0 +1,368 @@
+//! Silos keeping their grains on one thread.
+
+use core::future::Future;
+use core::future::ready;
+use core::time::Duration;
+use std::time::Instant;
+
+use bytes::Bytes;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use teatro::Accepts;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Advertise;
+use teatro::system::Claim;
+use teatro::system::DirectoryApi;
+use teatro::system::DirectoryRequest;
+use teatro::system::Locate;
+use teatro::system::Release;
+use teatro::system::ReminderApi;
+use teatro::system::Schedule;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro_nats::Known;
+use teatro_nats::LinkConfig;
+use teatro_nats::LocalDelivery;
+use teatro_nats::NatsLink;
+use teatro_nats::NatsListener;
+use teatro_nats::Peer;
+use teatro_nats::ReminderConfig;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Exposed;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::LocalTask;
+use teatro_silo::Network;
+use teatro_silo::Route;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::local;
+use teatro_tokio::MemoryStore;
+use teatro_tokio::TokioLocal;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::server::Server;
+use crate::server::server;
+use crate::silo::OverNats;
+use crate::silo::Plan;
+use crate::silo::RESPONSE_TIMEOUT;
+use crate::silo::eventually;
+use crate::silo::start;
+use crate::tally::Arm;
+use crate::tally::ArmNap;
+use crate::tally::Bump;
+use crate::tally::Disarm;
+use crate::tally::Nap;
+use crate::tally::Postcard;
+use crate::tally::Read;
+use crate::tally::Tally;
+use crate::tally::TallyApi;
+
+/// A directory that finds every grain on one silo, and grants every claim.
+#[derive(Debug)]
+struct Everywhere {
+    holder: Peer,
+}
+
+impl Grain for Everywhere {
+    type Interface = DirectoryApi<Bytes, Peer>;
+    type Error = NoReply;
+}
+
+impl Pinned for Everywhere {}
+
+impl<C, R> LocalDispatch<C, R> for Everywhere
+where
+    R: Respond<Advertise<Bytes>>
+        + Respond<Claim<Bytes, Peer>>
+        + Respond<Release<Bytes>>
+        + Respond<Locate<Bytes, Peer>>,
+{
+    fn access(_: &DirectoryRequest<Bytes, Peer>) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        request: DirectoryRequest<Bytes, Peer>,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        match request {
+            DirectoryRequest::Advertise(_) => {
+                Respond::<Advertise<Bytes>>::respond(responder, Ok(()));
+            }
+            DirectoryRequest::Claim(_) => {
+                Respond::<Claim<Bytes, Peer>>::respond(responder, Ok(()));
+            }
+            DirectoryRequest::Release(_) => {
+                Respond::<Release<Bytes>>::respond(responder, ());
+            }
+            DirectoryRequest::Locate(_) => {
+                Respond::<Locate<Bytes, Peer>>::respond(responder, Some(self.holder));
+            }
+        }
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        request: DirectoryRequest<Bytes, Peer>,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<Bytes, Peer>>> {
+        ready(Err(request))
+    }
+}
+
+/// A silo on one thread, reached and reminded over NATS.
+struct Edge {
+    binding: TokioLocal,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
+    tallies: Host<TallyApi, Self>,
+    store: Host<StoreApi<Tally>, Self>,
+    reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
+    network: Option<Network<Self>>,
+}
+
+impl Silo for Edge {
+    type Binding = TokioLocal;
+    type Config = SiloConfig;
+    type Cluster = OverNats;
+
+    fn binding(&self) -> &TokioLocal {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+}
+
+macro_rules! routes {
+    ($($interface:ty => $host:ident,)*) => {
+        $(
+            impl Route<$interface> for Edge {
+                fn host(&self) -> &Host<$interface, Self> {
+                    &self.$host
+                }
+            }
+        )*
+    };
+}
+
+routes! {
+    SpawnApi<LocalTask> => spawner,
+    TallyApi => tallies,
+    StoreApi<Tally> => store,
+    ReminderApi<TallyApi, Bytes> => reminders,
+}
+
+struct Started {
+    client: Client<Edge>,
+    me: Peer,
+    hang_up: oneshot::Sender<()>,
+    serving: JoinHandle<()>,
+}
+
+/// Start a silo on `binding`, delivering reminders, which hosts tallies or
+/// finds them all on `holder`.
+async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> Started {
+    let nats = server.connect().await;
+    let link = LinkConfig::default();
+    let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
+        .await
+        .unwrap();
+    let me = *listener.me();
+    let (reminders, firings) = teatro_nats::reminders(
+        async_nats::jetstream::new(nats.clone()),
+        Postcard,
+        Known::<_, _, LocalDelivery>::default()
+            .knowing::<Bump>()
+            .knowing::<Nap>(),
+        &ReminderConfig::builder()
+            .ack_wait(Duration::from_secs(1))
+            .retry_every(Duration::from_millis(100))
+            .build(),
+    )
+    .await
+    .unwrap();
+    let mut boot = Boot::new();
+    let config = HostConfig::default;
+    let mut exposed = Exposed::new();
+    let tallies = if holder.is_none() {
+        local::expose::<TallyApi, Edge>(&mut exposed);
+        local::host_virtual::<Tally, _>(&mut boot, config())
+    } else {
+        local::host_remote::<TallyApi, _>(&mut boot, config())
+    };
+    let directory = Everywhere {
+        holder: holder.unwrap_or(me),
+    };
+    let joining = Joining {
+        me,
+        codec: Postcard,
+        entropy: teatro_tokio::entropy,
+        config: ClusterConfig::default(),
+        links: local::pin_all(
+            &mut boot,
+            config(),
+            NatsLink::new(nats, me, Postcard, &link),
+        ),
+        directory: local::pin_all(&mut boot, config(), directory),
+    };
+    let network = local::network(&mut boot, joining, exposed);
+    let silo: &'static Edge = Box::leak(Box::new(Edge {
+        binding: binding.clone(),
+        config: SiloConfig::builder()
+            .response_timeout(RESPONSE_TIMEOUT)
+            .build(),
+        spawner: local::spawner(&mut boot, config()),
+        tallies,
+        store: local::pin_all(&mut boot, config(), MemoryStore::<Tally>::default()),
+        reminders: local::pin_all(&mut boot, config(), reminders),
+        network: Some(network),
+    }));
+    let _running = boot.start(silo).unwrap();
+    let (hang_up, gone) = oneshot::channel();
+    let serving = binding.spawn_local(listener.serve_local(silo, async {
+        if gone.await.is_err() {
+            core::future::pending::<()>().await;
+        }
+    }));
+    binding.spawn_local(firings.run(silo, core::future::pending()));
+    Started {
+        client: Client::new(silo),
+        me,
+        hang_up,
+        serving,
+    }
+}
+
+async fn ask<M>(client: Client<Edge>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+where
+    M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize,
+    TallyApi: Accepts<M>,
+{
+    let awaiting = client
+        .request_local(&GrainId::<TallyApi>::new(key), msg)
+        .await
+        .map_err(|_| NoReply)?;
+    awaiting.reply().await
+}
+
+const fn bump(by: u32) -> Bump {
+    Bump { by, failures: 0 }
+}
+
+#[tokio::test]
+async fn silos_on_one_thread_reach_each_other() {
+    let Some(server) = server().await else { return };
+    let binding = TokioLocal::current().unwrap();
+    binding
+        .run_until(async {
+            let host = Box::pin(edge(&server, &binding, None)).await;
+            let caller = Box::pin(edge(&server, &binding, Some(host.me))).await;
+            assert_eq!(ask(caller.client, 7, bump(2)).await, Ok(2));
+            let to = GrainId::<TallyApi>::new(7);
+            assert!(caller.client.post_local(&to, bump(3)).await.is_ok());
+            assert!(
+                eventually(|| async { ask(host.client, 7, Read {}).await == Ok((5, 0)) }).await
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn silos_on_one_thread_reach_those_on_many() {
+    let Some(server) = server().await else { return };
+    let many = start(
+        &server,
+        Plan {
+            hosts: true,
+            ..Plan::default()
+        },
+    )
+    .await;
+    let binding = TokioLocal::current().unwrap();
+    binding
+        .run_until(async {
+            let one = Box::pin(edge(&server, &binding, Some(many.me))).await;
+            assert_eq!(ask(one.client, 7, bump(2)).await, Ok(2));
+            assert_eq!(crate::silo::ask(many.client, 7, Read {}).await, Ok((2, 0)));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn silos_on_one_thread_notice_peers_that_went_away() {
+    let Some(server) = server().await else { return };
+    let binding = TokioLocal::current().unwrap();
+    binding
+        .run_until(async {
+            let host = Box::pin(edge(&server, &binding, None)).await;
+            let caller = Box::pin(edge(&server, &binding, Some(host.me))).await;
+            assert_eq!(ask(caller.client, 7, bump(1)).await, Ok(1));
+            host.hang_up.send(()).unwrap();
+            host.serving.await.unwrap();
+            let asked = Instant::now();
+            assert_eq!(ask(caller.client, 7, bump(1)).await, Err(NoReply));
+            assert!(
+                asked.elapsed() < RESPONSE_TIMEOUT / 2,
+                "{:?}",
+                asked.elapsed()
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn silos_on_one_thread_are_reminded_until_they_forget() {
+    let Some(server) = server().await else { return };
+    let binding = TokioLocal::current().unwrap();
+    binding
+        .run_until(async {
+            let silo = Box::pin(edge(&server, &binding, None)).await.client;
+            let arm = Arm {
+                schedule: Schedule::Every(Duration::from_secs(1)),
+                bump: Bump { by: 1, failures: 1 },
+            };
+            assert_eq!(ask(silo, 1, arm).await, Ok(true));
+            assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((2, 1)) }).await);
+            assert_eq!(ask(silo, 1, Disarm {}).await, Ok(true));
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert_eq!(ask(silo, 1, Read {}).await, Ok((2, 1)));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn slow_turns_on_one_thread_are_not_delivered_again() {
+    let Some(server) = server().await else { return };
+    let binding = TokioLocal::current().unwrap();
+    binding
+        .run_until(async {
+            let silo = Box::pin(edge(&server, &binding, None)).await.client;
+            let nap = Nap { millis: 2_500 };
+            assert_eq!(ask(silo, 1, ArmNap { nap }).await, Ok(true));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(ask(silo, 1, Read {}).await, Ok((1, 0)));
+        })
+        .await;
+}

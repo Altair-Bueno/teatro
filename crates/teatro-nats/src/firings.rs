@@ -12,15 +12,16 @@ use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::stream::Stream;
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
+use futures_util::future::Either;
+use futures_util::future::select;
 use teatro::GrainInterface;
 use teatro::runtime::Decode;
 use teatro::runtime::Fingerprint;
+use teatro_silo::Binding as _;
 use teatro_silo::CodecOf;
 use teatro_silo::Silo;
-use tokio::time::sleep;
 
 use crate::config::ReminderSettings;
-use crate::reminders::Delivered;
 use crate::reminders::Known;
 use crate::reminders::MESSAGE;
 use crate::reminders::key_of;
@@ -33,19 +34,19 @@ use crate::reminders::key_of;
 /// pause when the grain fails or cannot be reached, and by another silo when
 /// this one stops working on it. Grains may therefore see a firing twice.
 /// Firings of one reminder that wait for delivery collapse into the latest.
-pub struct Firings<I: GrainInterface, S: Silo> {
+pub struct Firings<I: GrainInterface, S: Silo, F> {
     stream: Stream,
     consumer: pull::Config,
     due: String,
     codec: Arc<CodecOf<S>>,
-    known: Known<I, S>,
+    known: Known<I, S, F>,
     in_flight: Option<NonZeroUsize>,
     ack_wait: Duration,
     retry_every: Duration,
     attempts: u32,
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for Firings<I, S> {
+impl<I: GrainInterface, S: Silo, F> fmt::Debug for Firings<I, S, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Firings")
             .field("due", &self.due)
@@ -55,13 +56,13 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Firings<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> Firings<I, S> {
+impl<I: GrainInterface, S: Silo, F> Firings<I, S, F> {
     pub(crate) fn new(
         stream: Stream,
         consumer: pull::Config,
         due: String,
         codec: Arc<CodecOf<S>>,
-        known: Known<I, S>,
+        known: Known<I, S, F>,
         settings: &impl ReminderSettings,
     ) -> Self {
         Self {
@@ -78,10 +79,11 @@ impl<I: GrainInterface, S: Silo> Firings<I, S> {
     }
 }
 
-impl<I, S> Firings<I, S>
+impl<I, S, F> Firings<I, S, F>
 where
-    I: GrainInterface<Key: Send>,
-    S: Silo + Sync,
+    I: GrainInterface,
+    S: Silo,
+    F: Future<Output = bool>,
     CodecOf<S>: Decode<I::Key>,
 {
     /// Deliver fired reminders to their grains through `silo`, which must
@@ -94,7 +96,10 @@ where
     ///
     /// Firings are taken from `JetStream` one by one, so that none waits in
     /// this silo for room while the time to settle it runs out.
-    pub async fn run(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send) {
+    ///
+    /// The returned future moves between threads when the silo and its
+    /// deliveries do, and otherwise stays on the thread of the silo.
+    pub async fn run(self, silo: &'static S, shutdown: impl Future<Output = ()>) {
         let shutdown = shutdown.shared();
         loop {
             if let Ok(consumer) = self.stream.create_consumer(self.consumer.clone()).await {
@@ -110,10 +115,9 @@ where
                         .await;
                 }
             }
-            tokio::select! {
-                biased;
-                () = shutdown.clone() => return,
-                () = sleep(self.retry_every) => {}
+            let pause = pin!(silo.binding().sleep(self.retry_every));
+            if let Either::Left(_) = select(shutdown.clone(), pause).await {
+                return;
             }
         }
     }
@@ -125,10 +129,10 @@ where
             Some(delivery) => {
                 let mut delivery = pin!(delivery);
                 loop {
-                    tokio::select! {
-                        biased;
-                        delivered = &mut delivery => break delivered,
-                        () = sleep(self.ack_wait / 2) => {
+                    let waited = pin!(silo.binding().sleep(self.ack_wait / 2));
+                    match select(&mut delivery, waited).await {
+                        Either::Left((delivered, _)) => break delivered,
+                        Either::Right(_) => {
                             let _unsent = firing.ack_with(AckKind::Progress).await;
                         }
                     }
@@ -146,7 +150,7 @@ where
         let _redelivered_if_unsent = firing.ack_with(verdict).await;
     }
 
-    fn deliver(&self, silo: &'static S, firing: &Message) -> Option<Delivered> {
+    fn deliver(&self, silo: &'static S, firing: &Message) -> Option<F> {
         let message = firing.headers.as_ref()?.get(MESSAGE)?.as_str();
         let message = Fingerprint::from(u64::from_str_radix(message, 16).ok()?);
         let deliver = self.known.deliver(message)?;
