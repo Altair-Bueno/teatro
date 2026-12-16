@@ -349,6 +349,7 @@ macro_rules! delivery {
                         kind,
                         ttl: deadline.map(|deadline| deadline.saturating_sub(now)),
                         hops: 0,
+                        trace: None,
                     },
                     key: encoded_key,
                     payload,

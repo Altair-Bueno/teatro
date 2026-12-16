@@ -6,6 +6,7 @@
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
+use core::num::NonZeroU64;
 use core::time::Duration;
 
 use serde::Deserialize;
@@ -29,6 +30,9 @@ use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
 use teatro::system::Locate;
 use teatro::system::Receive;
 use teatro::system::SpawnApi;
@@ -411,6 +415,43 @@ async fn calls_reach_send_grains_on_other_silos() {
     assert_eq!(ask(left, 7, Bump(3)).await, Ok(5));
     assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
     assert_eq!(ask(left, 7, Read).await, Ok((5, 1)));
+}
+
+/// Silos hand back the identity of a message whether or not they trace it,
+/// so clusters may mix both kinds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replies_carry_the_identity_of_their_call() {
+    let binding = Tokio::new(tokio::runtime::Handle::current());
+    let (to_left, mut left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)]);
+    let _running = boot.start(silo).unwrap();
+    let mut buf = [0; 16];
+    let written = Encode::<u32>::encode(&Postcard, &7, &mut buf).unwrap();
+    let key = buf[..written].to_vec();
+    let written = Encode::<Bump>::encode(&Postcard, &Bump(2), &mut buf).unwrap();
+    let call = Frame {
+        header: Header {
+            interface: Fingerprint::interface::<TallyApi>(),
+            version: 1,
+            message: Fingerprint::message::<Bump>(),
+            kind: Kind::Call(9),
+            ttl: None,
+            hops: 0,
+            trace: NonZeroU64::new(5),
+        },
+        key,
+        payload: buf[..written].to_vec(),
+        continuation: None,
+        peer: None,
+    };
+    assert!(Client::new(silo).receive(LEFT, call).await.is_ok());
+    let answered = poll_fn(|cx| StdChannels::poll_recv(&mut left_frames, cx));
+    let Receive { frame, .. } = tokio::time::timeout(Duration::from_secs(2), answered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.header.kind, Kind::Reply(9));
+    assert_eq!(frame.header.trace, NonZeroU64::new(5));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

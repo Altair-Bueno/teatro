@@ -370,7 +370,7 @@ fn outcome_elsewhere<S, M, K, R>(
         let replied = outcome.as_ref().ok()?;
         reply(&network.codec, replied, network.frame_limit)
     });
-    let frame = crate::cluster::outcome_frame::<S>(continuation, reply);
+    let frame = crate::cluster::outcome_frame::<S>(continuation, reply, None);
     let _ingress_full = crate::cluster::route(silo, frame);
 }
 

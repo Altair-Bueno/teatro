@@ -1032,6 +1032,7 @@ where
             kind,
             ttl: M::TTL,
             hops: 0,
+            trace: None,
         },
         key: encoded(key)?,
         payload: encoded(msg)?,
@@ -1183,6 +1184,7 @@ where
                 kind,
                 ttl: None,
                 hops: 0,
+                trace: None,
             };
             let frame = Frame {
                 header,
@@ -1643,6 +1645,7 @@ where
             kind,
             ttl: None,
             hops: 0,
+            trace: None,
         },
         key: encoded(key)?,
         payload: encoded::<()>(&())?,
@@ -2087,6 +2090,7 @@ where
                     kind: Kind::Send,
                     ttl: None,
                     hops: 0,
+                    trace: None,
                 },
                 key: to.clone(),
                 payload: encoded(&R::from((context.clone(), *item))).unwrap_or_default(),

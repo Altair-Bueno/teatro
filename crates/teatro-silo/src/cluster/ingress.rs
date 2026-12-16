@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::num::NonZeroU64;
 
 use hashbrown::HashMap;
 use teatro::Grain;
@@ -54,10 +55,12 @@ pub(crate) fn lose<S: Silo>(
 }
 
 /// The frame carrying the outcome of a call to the grain its
-/// `continuation` names: the encoded `reply`, or no outcome.
+/// `continuation` names: the encoded `reply`, or no outcome. It is traced as
+/// the message `trace`.
 pub(crate) fn outcome_frame<S: Silo>(
     continuation: Continuation<BufferOf<S>>,
     reply: Option<BufferOf<S>>,
+    trace: Option<NonZeroU64>,
 ) -> Frame<BufferOf<S>, PeerOf<S>> {
     let (kind, payload) = match reply {
         Some(reply) => (Kind::Outcome, reply),
@@ -71,6 +74,7 @@ pub(crate) fn outcome_frame<S: Silo>(
             kind,
             ttl: None,
             hops: 0,
+            trace,
         },
         key: continuation.key.clone(),
         payload,
@@ -174,6 +178,7 @@ macro_rules! flavor {
             use core::convert::Infallible;
             use core::future::{Future, poll_fn};
             use core::hash::Hash;
+            use core::num::NonZeroU64;
             use core::pin::pin;
             use core::time::Duration;
 
@@ -364,13 +369,16 @@ macro_rules! flavor {
             /// Where the outcome of a request carrying `continuation` goes:
             /// as an outcome frame, encoded or empty, to the grain the
             /// continuation names.
-            fn outcome<S: Silo>(continuation: Continuation<BufferOf<S>>) -> Continue<S> {
+            fn outcome<S: Silo>(
+                continuation: Continuation<BufferOf<S>>,
+                trace: Option<NonZeroU64>,
+            ) -> Continue<S> {
                 Box::new(move |silo: &'static S, outcome: Result<crate::host::Reply, teatro::NoReply>| {
                     let reply = outcome
                         .ok()
                         .and_then(|reply| reply.0.downcast::<Encoded<BufferOf<S>>>().ok())
                         .map(|encoded| encoded.0);
-                    let _ingress_full = route(silo, outcome_frame::<S>(continuation, reply));
+                    let _ingress_full = route(silo, outcome_frame::<S>(continuation, reply, trace));
                 })
             }
 
@@ -414,7 +422,7 @@ macro_rules! flavor {
                         .map(|ttl| silo.binding().now().saturating_add(ttl));
                     let sink = match (header.kind, frame.continuation.clone()) {
                         (Kind::Call(id), _) => Sink::wire(silo, answer::<S>(origin.clone(), id, header)),
-                        (Kind::Send, Some(continuation)) => Sink::wire(silo, outcome::<S>(continuation)),
+                        (Kind::Send, Some(continuation)) => Sink::wire(silo, outcome::<S>(continuation, header.trace)),
                         (
                             Kind::Send
                             | Kind::Reply(_)
@@ -731,7 +739,7 @@ macro_rules! flavor {
                                     let _spawner_full = spawn(silo, send_frame(silo, origin, refusal));
                                 }
                                 (Kind::Send, Some(continuation)) => {
-                                    let _ingress_full = route(silo, outcome_frame::<S>(continuation, None));
+                                    let _ingress_full = route(silo, outcome_frame::<S>(continuation, None, header.trace));
                                 }
                                 (
                                     Kind::Send

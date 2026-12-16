@@ -42,6 +42,7 @@ message Frame {
   bytes payload = 9;
   Continuation continuation = 10;
   Peer peer = 11;
+  fixed64 trace = 12;
 }
 
 message Delivery {

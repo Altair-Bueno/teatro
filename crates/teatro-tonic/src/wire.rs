@@ -1,3 +1,4 @@
+use core::num::NonZeroU64;
 use core::time::Duration;
 
 use bytes::Bytes;
@@ -110,6 +111,7 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
             context: continuation.context,
         }),
         peer: peer.map(proto::Peer::from),
+        trace: header.trace.map_or(0, NonZeroU64::get),
     }
 }
 
@@ -136,6 +138,7 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
             ttl: frame.ttl_nanos.map(Duration::from_nanos),
             hops: u8::try_from(frame.hops)
                 .map_err(|_| Status::invalid_argument("hops out of range"))?,
+            trace: NonZeroU64::new(frame.trace),
         },
         key: frame.key,
         payload: frame.payload,
@@ -189,5 +192,41 @@ pub(crate) fn no_reply(header: Header, id: u64) -> Frame<Bytes, Peer> {
         payload: Bytes::new(),
         continuation: None,
         peer: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU64;
+
+    use bytes::Bytes;
+    use teatro::runtime::Fingerprint;
+    use teatro::system::Frame;
+    use teatro::system::Header;
+    use teatro::system::Kind;
+
+    use super::frame;
+    use super::unframe;
+
+    #[test]
+    fn frames_keep_the_identity_of_their_message() {
+        for trace in [None, NonZeroU64::new(7), Some(NonZeroU64::MAX)] {
+            let sent = Frame {
+                header: Header {
+                    interface: Fingerprint::from(1),
+                    version: 1,
+                    message: Fingerprint::from(2),
+                    kind: Kind::Send,
+                    ttl: None,
+                    hops: 0,
+                    trace,
+                },
+                key: Bytes::new(),
+                payload: Bytes::new(),
+                continuation: None,
+                peer: None,
+            };
+            assert_eq!(unframe(frame(sent.clone())).unwrap(), sent);
+        }
     }
 }

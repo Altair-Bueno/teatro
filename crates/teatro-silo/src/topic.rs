@@ -357,6 +357,7 @@ where
             kind: Kind::Delivery,
             ttl: None,
             hops: 0,
+            trace: None,
         },
         key: encode(&network.codec, key, network.frame_limit)?,
         payload: encode(&network.codec, item, network.frame_limit)?,

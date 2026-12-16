@@ -146,6 +146,7 @@ async fn frames_links_could_not_carry_are_reported() {
         kind: Kind::Delivery,
         ttl: None,
         hops: 0,
+        trace: None,
     };
     let frame = Frame {
         header,

@@ -1,5 +1,6 @@
 use core::fmt;
 use core::marker::PhantomData;
+use core::num::NonZeroU64;
 use core::time::Duration;
 
 use teatro_core::Accepts;
@@ -55,6 +56,11 @@ pub struct Header {
     /// How many silos forwarded the frame because the grain it names had
     /// moved on; silos stop forwarding past their own limit.
     pub hops: u8,
+    /// Identity of the message for whoever traces it, shared by every frame
+    /// it causes: forwarded, answered or redelivered. Silos carry it along
+    /// whether or not they trace messages themselves, so that all of them
+    /// read each other's frames.
+    pub trace: Option<NonZeroU64>,
 }
 
 /// Where the outcome of a call goes when nobody awaits it: message `message`
