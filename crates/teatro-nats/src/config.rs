@@ -328,3 +328,207 @@ impl<const R: usize, const K: usize, const M: usize, const B: usize> StoreSettin
         self.initial_buffer_len
     }
 }
+
+/// Settings of a directory, with the default compile-time defaults.
+pub type DirectoryConfig = DirectoryConfigWith;
+
+/// Settings of a [`NatsDirectory`](crate::NatsDirectory).
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct DirectoryConfigWith<
+    const REPLICAS: usize = 1,
+    const REQUEST_TIMEOUT_MS: u64 = 5_000,
+    const TTL_MARGIN_MS: u64 = 15_000,
+    const COALESCE_MS: u64 = 1_000,
+    const KEEPALIVE_MS: u64 = 5_000,
+    const MARKER_TTL_MS: u64 = 60_000,
+    const SWEEP_MS: u64 = 300_000,
+    const CLAIM_ATTEMPTS: u32 = 8,
+    const MAX_KEY_LEN: usize = 256,
+    const INITIAL_BUFFER_LEN: usize = 64,
+> {
+    /// Name of the stream holding the directory, `teatro-directory` by
+    /// default. It is created if missing. Clusters sharing NATS servers need
+    /// one each.
+    #[builder(into, default = Cow::Borrowed("teatro-directory"))]
+    stream: Cow<'static, str>,
+    /// What the subjects of the stream start with, `teatro.directory` by
+    /// default.
+    #[builder(into, default = Cow::Borrowed("teatro.directory"))]
+    prefix: Cow<'static, str>,
+    /// The subject prefix of the `JetStream` API, `$JS.API` by default and
+    /// `$JS.{domain}.API` for a domain. It must be that of the context the
+    /// directory is opened with.
+    #[builder(into, default = Cow::Borrowed("$JS.API"))]
+    api_prefix: Cow<'static, str>,
+    /// Stable name of the silo across restarts, such as the pod name of a
+    /// `StatefulSet`; none by default.
+    ///
+    /// A silo starting under a name ends the session of the silo that
+    /// started under it before, so that one's grains are free at once
+    /// instead of when its session expires.
+    #[builder(into)]
+    name: Option<String>,
+    /// How many NATS servers keep a copy of the stream, when it is created.
+    #[builder(default = REPLICAS)]
+    replicas: usize,
+    /// How long a lookup may take. Claims and advertisements follow the
+    /// timeout of the `JetStream` context.
+    #[builder(default = Duration::from_millis(REQUEST_TIMEOUT_MS))]
+    request_timeout: Duration,
+    /// How much longer than the silo's lease and renewal period its session
+    /// lasts. A silo out of reach of NATS fences when its lease ends; the
+    /// margin must leave its grains time to finish the turns they are in,
+    /// and exceed how far apart the clocks of the NATS servers are.
+    #[builder(default = Duration::from_millis(TTL_MARGIN_MS))]
+    ttl_margin: Duration,
+    /// How long after a renewal advertisements count on it instead of
+    /// renewing the session again. The session lasts this much longer.
+    #[builder(default = Duration::from_millis(COALESCE_MS))]
+    coalesce: Duration,
+    /// How often [`Upkeep`](crate::Upkeep) renews the session between
+    /// advertisements.
+    #[builder(default = Duration::from_millis(KEEPALIVE_MS))]
+    keepalive_every: Duration,
+    /// How long the traces of ended sessions and released claims stay in the
+    /// stream, at least a second.
+    #[builder(default = Duration::from_millis(MARKER_TTL_MS))]
+    marker_ttl: Duration,
+    /// How often one silo of the cluster removes what ended sessions left,
+    /// at least a second.
+    #[builder(default = Duration::from_millis(SWEEP_MS))]
+    sweep_every: Duration,
+    /// How often a claim, or a silo taking its name, starts over when other
+    /// silos interfere, before it fails.
+    #[builder(default = CLAIM_ATTEMPTS)]
+    claim_attempts: u32,
+    /// Longest encoded grain key the directory takes. Keys are part of NATS
+    /// subjects, at two characters a byte, and servers bound those.
+    #[builder(default = MAX_KEY_LEN)]
+    max_key_len: usize,
+    /// Size of the first buffer the silo's address is encoded into, doubled
+    /// until it fits or reaches the cluster's frame limit.
+    #[builder(default = INITIAL_BUFFER_LEN)]
+    initial_buffer_len: usize,
+}
+
+impl<
+    const R: usize,
+    const Q: u64,
+    const T: u64,
+    const C: u64,
+    const K: u64,
+    const M: u64,
+    const S: u64,
+    const A: u32,
+    const L: usize,
+    const B: usize,
+> Default for DirectoryConfigWith<R, Q, T, C, K, M, S, A, L, B>
+{
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+/// The settings of a directory, whatever the compile-time defaults of the
+/// [`DirectoryConfigWith`] they came from.
+pub trait DirectorySettings {
+    /// Name of the stream holding the directory.
+    fn stream(&self) -> &str;
+    /// What the subjects of the stream start with.
+    fn prefix(&self) -> &str;
+    /// The subject prefix of the `JetStream` API.
+    fn api_prefix(&self) -> &str;
+    /// Stable name of the silo across restarts.
+    fn name(&self) -> Option<&str>;
+    /// How many NATS servers keep a copy of the stream.
+    fn replicas(&self) -> usize;
+    /// How long a lookup may take.
+    fn request_timeout(&self) -> Duration;
+    /// How much longer than the silo's lease and renewal period its session
+    /// lasts.
+    fn ttl_margin(&self) -> Duration;
+    /// How long after a renewal advertisements count on it.
+    fn coalesce(&self) -> Duration;
+    /// How often the session is renewed between advertisements.
+    fn keepalive_every(&self) -> Duration;
+    /// How long traces of ended sessions and released claims stay.
+    fn marker_ttl(&self) -> Duration;
+    /// How often what ended sessions left is removed.
+    fn sweep_every(&self) -> Duration;
+    /// How often a claim starts over before it fails.
+    fn claim_attempts(&self) -> u32;
+    /// Longest encoded grain key the directory takes.
+    fn max_key_len(&self) -> usize;
+    /// Size of the first buffer the silo's address is encoded into.
+    fn initial_buffer_len(&self) -> usize;
+}
+
+impl<
+    const R: usize,
+    const Q: u64,
+    const T: u64,
+    const C: u64,
+    const K: u64,
+    const M: u64,
+    const S: u64,
+    const A: u32,
+    const L: usize,
+    const B: usize,
+> DirectorySettings for DirectoryConfigWith<R, Q, T, C, K, M, S, A, L, B>
+{
+    fn stream(&self) -> &str {
+        &self.stream
+    }
+
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn api_prefix(&self) -> &str {
+        &self.api_prefix
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn replicas(&self) -> usize {
+        self.replicas
+    }
+
+    fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
+    fn ttl_margin(&self) -> Duration {
+        self.ttl_margin
+    }
+
+    fn coalesce(&self) -> Duration {
+        self.coalesce
+    }
+
+    fn keepalive_every(&self) -> Duration {
+        self.keepalive_every
+    }
+
+    fn marker_ttl(&self) -> Duration {
+        self.marker_ttl
+    }
+
+    fn sweep_every(&self) -> Duration {
+        self.sweep_every
+    }
+
+    fn claim_attempts(&self) -> u32 {
+        self.claim_attempts
+    }
+
+    fn max_key_len(&self) -> usize {
+        self.max_key_len
+    }
+
+    fn initial_buffer_len(&self) -> usize {
+        self.initial_buffer_len
+    }
+}

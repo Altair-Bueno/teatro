@@ -30,6 +30,7 @@ use teatro::system::StoreApi;
 use teatro_nats::Known;
 use teatro_nats::LinkConfig;
 use teatro_nats::LocalDelivery;
+use teatro_nats::NatsDirectory;
 use teatro_nats::NatsLink;
 use teatro_nats::NatsListener;
 use teatro_nats::NatsStore;
@@ -55,10 +56,12 @@ use tokio::task::JoinHandle;
 
 use crate::server::Server;
 use crate::server::server;
+use crate::silo::LEASE;
 use crate::silo::OverNats;
 use crate::silo::Plan;
 use crate::silo::RESPONSE_TIMEOUT;
 use crate::silo::eventually;
+use crate::silo::nats_directory;
 use crate::silo::start;
 use crate::tally::Arm;
 use crate::tally::ArmNap;
@@ -135,6 +138,7 @@ struct Edge {
     tallies: Host<TallyApi, Self>,
     store: Host<StoreApi<Tally>, Self>,
     reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
+    directory: Host<DirectoryApi<Bytes, Peer>, Self>,
     network: Option<Network<Self>>,
 }
 
@@ -173,6 +177,7 @@ routes! {
     TallyApi => tallies,
     StoreApi<Tally> => store,
     ReminderApi<TallyApi, Bytes> => reminders,
+    DirectoryApi<Bytes, Peer> => directory,
 }
 
 struct Started {
@@ -182,8 +187,26 @@ struct Started {
     serving: JoinHandle<()>,
 }
 
+async fn open_directory(
+    jetstream: async_nats::jetstream::Context,
+    me: Peer,
+    cluster: &ClusterConfig,
+) -> NatsDirectory<Peer, Postcard> {
+    NatsDirectory::open(
+        jetstream,
+        &me,
+        Postcard,
+        teatro_tokio::entropy,
+        cluster,
+        &nats_directory(1),
+    )
+    .await
+    .unwrap()
+}
+
 /// Start a silo on `binding`, delivering reminders, which hosts tallies or
-/// finds them all on `holder`.
+/// finds them all on `holder`. A silo hosting them keeps its directory in
+/// NATS.
 async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> Started {
     let nats = server.connect().await;
     let link = LinkConfig::default();
@@ -217,20 +240,30 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     } else {
         local::host_remote::<TallyApi, _>(&mut boot, config())
     };
-    let directory = Everywhere {
-        holder: holder.unwrap_or(me),
+    let cluster = ClusterConfig::builder()
+        .lease(LEASE)
+        .renew_every(LEASE / 4)
+        .build();
+    let (directory, upkeep) = if let Some(holder) = holder {
+        let directory = Everywhere { holder };
+        (local::pin_all(&mut boot, config(), directory), None)
+    } else {
+        let directory = open_directory(jetstream, me, &cluster).await;
+        let upkeep = directory.upkeep();
+        (local::pin_all(&mut boot, config(), directory), Some(upkeep))
     };
+    let directory_host = directory.share().unwrap();
     let joining = Joining {
         me,
         codec: Postcard,
         entropy: teatro_tokio::entropy,
-        config: ClusterConfig::default(),
+        config: cluster,
         links: local::pin_all(
             &mut boot,
             config(),
             NatsLink::new(nats, me, Postcard, &link),
         ),
-        directory: local::pin_all(&mut boot, config(), directory),
+        directory,
     };
     let network = local::network(&mut boot, joining, exposed);
     let silo: &'static Edge = Box::leak(Box::new(Edge {
@@ -242,9 +275,13 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         tallies,
         store: local::pin_all(&mut boot, config(), store.grain::<Tally>()),
         reminders: local::pin_all(&mut boot, config(), reminders),
+        directory: directory_host,
         network: Some(network),
     }));
-    let _running = boot.start(silo).unwrap();
+    let running = boot.start(silo).unwrap();
+    if let Some(upkeep) = upkeep {
+        binding.spawn_local(upkeep.run_local(silo, running.fencer(), LEASE));
+    }
     let (hang_up, gone) = oneshot::channel();
     let serving = binding.spawn_local(listener.serve_local(silo, async {
         if gone.await.is_err() {
@@ -252,8 +289,12 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         }
     }));
     binding.spawn_local(firings.run(silo, core::future::pending()));
+    let client = Client::new(silo);
+    if holder.is_none() {
+        assert!(eventually(|| async { ask(client, 0, Read {}).await.is_ok() }).await);
+    }
     Started {
-        client: Client::new(silo),
+        client,
         me,
         hang_up,
         serving,

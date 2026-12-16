@@ -21,6 +21,13 @@
 //! silos share. It hands out one store grain per stored type, which the silo
 //! pins for all keys.
 //!
+//! # Directory
+//!
+//! A [`NatsDirectory`] tells which silo holds each grain, so a cluster may
+//! run on NATS alone. Its silo pins it, hands it to
+//! [`Joining::directory`](teatro_silo::Joining) and runs its [`Upkeep`] once
+//! started.
+//!
 //! # Links
 //!
 //! A silo binds a [`NatsListener`] first, which tells its own address as a
@@ -38,13 +45,19 @@
 extern crate alloc;
 
 mod config;
+mod directory;
 mod firings;
+mod ledger;
 mod link;
 mod listener;
 mod reminders;
 mod store;
+mod upkeep;
 mod wire;
 
+pub use config::DirectoryConfig;
+pub use config::DirectoryConfigWith;
+pub use config::DirectorySettings;
 pub use config::LinkConfig;
 pub use config::LinkConfigWith;
 pub use config::LinkSettings;
@@ -54,7 +67,9 @@ pub use config::ReminderSettings;
 pub use config::StoreConfig;
 pub use config::StoreConfigWith;
 pub use config::StoreSettings;
+pub use directory::NatsDirectory;
 pub use firings::Firings;
+pub use ledger::DirectoryError;
 pub use link::NatsLink;
 pub use listener::ListenError;
 pub use listener::NatsListener;
@@ -68,5 +83,6 @@ pub use store::BucketError;
 pub use store::NatsStore;
 pub use store::StoreError;
 pub use store::StoreGrain;
+pub use upkeep::Upkeep;
 pub use wire::Parcel;
 pub use wire::Peer;

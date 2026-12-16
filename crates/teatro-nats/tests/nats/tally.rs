@@ -153,8 +153,12 @@ macro_rules! dispatch {
                 + Respond<Ballast>
                 $($send)*,
         {
-            fn access(_: &TallyRequest) -> Access {
-                Access::Write
+            fn access(request: &TallyRequest) -> Access {
+                if matches!(request, TallyRequest::Read(_)) {
+                    Access::Read
+                } else {
+                    Access::Write
+                }
             }
 
             async fn dispatch(
@@ -210,9 +214,14 @@ macro_rules! dispatch {
                 &self,
                 request: TallyRequest,
                 _: &mut C,
-                _: &mut R,
+                responder: &mut R,
             ) -> impl Future<Output = Result<Result<(), NoReply>, TallyRequest>> $($send)* {
-                ready(Err(request))
+                ready(if matches!(request, TallyRequest::Read(_)) {
+                    Respond::<Read>::respond(responder, (self.count, self.failures));
+                    Ok(Ok(()))
+                } else {
+                    Err(request)
+                })
             }
         }
     };

@@ -220,7 +220,8 @@ impl core::error::Error for OpenError {
 /// # Errors
 ///
 /// When `JetStream` cannot be reached, or has no suitable stream and refuses
-/// to create it.
+/// to create it. A cluster electing the stream's leader may fail for a
+/// moment: try again.
 pub async fn reminders<I, S, F>(
     jetstream: JetStream,
     codec: CodecOf<S>,

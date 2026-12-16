@@ -1,0 +1,371 @@
+use core::fmt;
+use core::pin::pin;
+use core::time::Duration;
+
+use async_nats::HeaderMap;
+use async_nats::jetstream::Context as JetStream;
+use async_nats::jetstream::consumer::DeliverPolicy;
+use async_nats::jetstream::consumer::pull::OrderedConfig;
+use async_nats::jetstream::context::CreateStreamError;
+use async_nats::jetstream::context::PublishErrorKind;
+use async_nats::jetstream::stream;
+use async_nats::jetstream::stream::LastRawMessageErrorKind;
+use async_nats::jetstream::stream::RetentionPolicy;
+use async_nats::jetstream::stream::Stream;
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use futures_util::future::Either;
+use futures_util::future::select;
+
+use crate::config::DirectorySettings;
+
+/// The header of a record that stands for nothing: a session this crate
+/// ended, or a claim it released.
+const GONE: &str = "Teatro-Gone";
+
+/// The header of what the server leaves where a record expired.
+const EXPIRED: &str = "Nats-Marker-Reason";
+
+/// Why the stream of a directory could not be opened.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DirectoryError {
+    /// The stream could not be reached or created.
+    Stream(CreateStreamError),
+    /// A stream of that name exists that would lose claims or cannot expire
+    /// sessions: it must keep the last message of each subject, and only
+    /// that, for as long as it stands, allow message TTLs and direct gets,
+    /// and leave markers where messages expired.
+    Unsuitable,
+    /// The silo's address cannot be encoded within the cluster's frame
+    /// limit.
+    Encode,
+    /// The silo's session could not be started.
+    Session(async_nats::Error),
+}
+
+impl fmt::Display for DirectoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stream(_) => "opening the directory's stream failed",
+            Self::Unsuitable => "the stream cannot hold a directory",
+            Self::Encode => "cannot encode the silo's address",
+            Self::Session(_) => "starting the silo's session failed",
+        })
+    }
+}
+
+impl core::error::Error for DirectoryError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Stream(error) => Some(error),
+            Self::Session(error) => Some(&**error),
+            Self::Unsuitable | Self::Encode => None,
+        }
+    }
+}
+
+/// Somebody else wrote the record meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Outdated;
+
+/// What a subject holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Record {
+    /// The sequence of its last message; zero when it holds none.
+    pub(crate) sequence: u64,
+    /// Its value, unless it was never written, expired or is gone.
+    pub(crate) value: Option<Bytes>,
+}
+
+/// Identifies one session of a silo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SessionId(pub(crate) u64);
+
+/// What a claim or advertisement says: the session that made it and the
+/// address of its silo, after a version for advertisements.
+pub(crate) fn signed(session: SessionId, peer: &[u8]) -> Bytes {
+    let mut value = session.0.to_be_bytes().to_vec();
+    value.extend_from_slice(peer);
+    value.into()
+}
+
+/// The session and address a [`signed`] value carries.
+pub(crate) fn signature(value: &[u8]) -> Option<(SessionId, &[u8])> {
+    let (session, peer) = value.split_first_chunk::<8>()?;
+    Some((SessionId(u64::from_be_bytes(*session)), peer))
+}
+
+/// The directory's stream, one record per subject, each written only if it
+/// is still what its writer believes.
+#[derive(Debug, Clone)]
+pub(crate) struct Ledger {
+    jetstream: JetStream,
+    stream: Stream,
+    prefix: String,
+    direct_get: String,
+    timeout: Duration,
+    marker_ttl: Duration,
+}
+
+fn within(limit: Duration) -> futures_timer::Delay {
+    futures_timer::Delay::new(limit)
+}
+
+impl Ledger {
+    pub(crate) async fn open(
+        jetstream: JetStream,
+        settings: &impl DirectorySettings,
+    ) -> Result<Self, DirectoryError> {
+        let marker_ttl = settings.marker_ttl();
+        let stream = jetstream
+            .get_or_create_stream(stream::Config {
+                name: settings.stream().to_owned(),
+                subjects: vec![format!("{}.>", settings.prefix())],
+                max_messages_per_subject: 1,
+                num_replicas: settings.replicas(),
+                allow_direct: true,
+                allow_message_ttl: true,
+                allow_rollup: true,
+                subject_delete_marker_ttl: Some(marker_ttl),
+                ..Default::default()
+            })
+            .await
+            .map_err(DirectoryError::Stream)?;
+        let found = &stream.cached_info().config;
+        let keeps = found.retention == RetentionPolicy::Limits
+            && found.max_age.is_zero()
+            && found.max_messages <= 0
+            && found.max_bytes <= 0
+            && found.max_messages_per_subject == 1;
+        let expires = found.allow_message_ttl
+            && found
+                .subject_delete_marker_ttl
+                .is_some_and(|ttl| !ttl.is_zero());
+        if !(keeps && expires && found.allow_direct) {
+            return Err(DirectoryError::Unsuitable);
+        }
+        Ok(Self {
+            direct_get: format!("{}.DIRECT.GET.{}", settings.api_prefix(), settings.stream()),
+            jetstream,
+            stream,
+            prefix: settings.prefix().to_owned(),
+            timeout: settings.request_timeout(),
+            marker_ttl,
+        })
+    }
+
+    pub(crate) fn session(&self, SessionId(id): SessionId) -> String {
+        format!("{}.session.{id:016x}", self.prefix)
+    }
+
+    /// The subject telling which session runs under `name`.
+    pub(crate) fn name(&self, name: &str) -> String {
+        format!("{}.name.n{}", self.prefix, hex::encode(name))
+    }
+
+    /// The subject holding the turn at sweeping.
+    pub(crate) fn turn(&self) -> String {
+        format!("{}.sweep", self.prefix)
+    }
+
+    /// The subjects of `kind`, claims or advertisements, under `rest`.
+    pub(crate) fn under(&self, kind: &str, rest: &str) -> String {
+        format!("{}.{kind}.{rest}", self.prefix)
+    }
+
+    /// What `subject` holds, as the stream's leader knows it.
+    pub(crate) async fn read(&self, subject: &str) -> Result<Record, async_nats::Error> {
+        match self.stream.get_last_raw_message_by_subject(subject).await {
+            Ok(found) => Ok(record(found.sequence, &found.headers, found.payload)),
+            Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => Ok(Record {
+                sequence: 0,
+                value: None,
+            }),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Write `value` to `subject`, for `ttl` if given, if its last message is
+    /// still `expected`. Answers the new one.
+    pub(crate) async fn write(
+        &self,
+        subject: &str,
+        expected: u64,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> Result<Result<u64, Outdated>, async_nats::Error> {
+        let mut headers = HeaderMap::new();
+        if let Some(ttl) = ttl {
+            headers.insert("Nats-TTL", seconds(ttl));
+        }
+        self.append(subject, Some(expected), headers, value).await
+    }
+
+    /// Mark `subject` as gone, if its last message is still `expected` when
+    /// given. The mark expires.
+    pub(crate) async fn erase(
+        &self,
+        subject: &str,
+        expected: Option<u64>,
+    ) -> Result<Result<u64, Outdated>, async_nats::Error> {
+        let mut headers = HeaderMap::new();
+        headers.insert(GONE, "1");
+        headers.insert("Nats-TTL", seconds(self.marker_ttl));
+        self.append(subject, expected, headers, Bytes::new()).await
+    }
+
+    async fn append(
+        &self,
+        subject: &str,
+        expected: Option<u64>,
+        mut headers: HeaderMap,
+        value: Bytes,
+    ) -> Result<Result<u64, Outdated>, async_nats::Error> {
+        if let Some(expected) = expected {
+            headers.insert("Nats-Expected-Last-Subject-Sequence", expected.to_string());
+        }
+        let stored = self
+            .jetstream
+            .publish_with_headers(subject.to_owned(), headers, value)
+            .await?
+            .await;
+        match stored {
+            Ok(stored) => Ok(Ok(stored.sequence)),
+            Err(error) if error.kind() == PublishErrorKind::WrongLastSequence => Ok(Err(Outdated)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Whether `session` ended for good.
+    ///
+    /// A trace of its end proves it, as no session starts twice. No trace at
+    /// all proves nothing, since a server that is no longer the leader may
+    /// miss a session: then this ends the session itself, which only
+    /// succeeds if it left no trace anywhere, and keeps its silo from
+    /// renewing it.
+    pub(crate) async fn ended(&self, session: SessionId) -> Result<bool, async_nats::Error> {
+        let subject = self.session(session);
+        let found = self.read(&subject).await?;
+        if found.value.is_some() {
+            return Ok(false);
+        }
+        if found.sequence > 0 {
+            return Ok(true);
+        }
+        Ok(self.erase(&subject, Some(0)).await?.is_ok())
+    }
+
+    /// End `session`, whatever its silo thinks.
+    pub(crate) async fn end(&self, session: SessionId) -> Result<(), async_nats::Error> {
+        self.erase(&self.session(session), None).await?.ok();
+        Ok(())
+    }
+
+    /// What every subject matching one of `filters` holds, as some server
+    /// knows it, which may not be the latest. Subjects holding nothing are
+    /// left out.
+    pub(crate) async fn glance(
+        &self,
+        filters: &[String],
+    ) -> Result<Vec<(String, Bytes)>, async_nats::Error> {
+        let client = self.jetstream.client();
+        let inbox = client.new_inbox();
+        let mut answers = client.subscribe(inbox.clone()).await?;
+        let filters = filters
+            .iter()
+            .map(|filter| format!("\"{filter}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let request = format!("{{\"multi_last\":[{filters}]}}");
+        client
+            .publish_with_reply(self.direct_get.clone(), inbox, request.into())
+            .await?;
+        let gather = async {
+            let mut found = Vec::new();
+            while let Some(answer) = answers.next().await {
+                let status = answer.status.map(|status| status.as_u16());
+                match status {
+                    None | Some(200) => {}
+                    Some(404) => return Ok(found),
+                    Some(204) => {
+                        let pending = answer
+                            .headers
+                            .as_ref()
+                            .and_then(|headers| headers.get("Nats-Num-Pending"));
+                        return if pending.is_none_or(|left| left.as_str() == "0") {
+                            Ok(found)
+                        } else {
+                            Err("the lookup found too many records".into())
+                        };
+                    }
+                    Some(status) => {
+                        return Err(format!("the lookup failed with status {status}").into());
+                    }
+                }
+                let Some(headers) = answer.headers else {
+                    continue;
+                };
+                let Some(subject) = headers.get("Nats-Subject") else {
+                    continue;
+                };
+                if let Some(value) = record(0, &headers, answer.payload).value {
+                    found.push((subject.to_string(), value));
+                }
+            }
+            Err("the client closed".into())
+        };
+        match select(pin!(gather), within(self.timeout)).await {
+            Either::Left((found, _)) => found,
+            Either::Right(_) => Err("the lookup timed out".into()),
+        }
+    }
+
+    /// Every record under `kind`, in one list.
+    pub(crate) async fn walk(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<(String, Record)>, async_nats::Error> {
+        let consumer = self
+            .stream
+            .create_consumer(OrderedConfig {
+                filter_subject: format!("{}.{kind}.>", self.prefix),
+                deliver_policy: DeliverPolicy::LastPerSubject,
+                ..Default::default()
+            })
+            .await?;
+        let mut left = consumer.cached_info().num_pending;
+        let mut found = Vec::new();
+        if left == 0 {
+            return Ok(found);
+        }
+        let mut messages = consumer.messages().await?;
+        while left > 0
+            && let Some(message) = messages.next().await
+        {
+            let message = message?;
+            let info = message.info()?;
+            let sequence = info.stream_sequence;
+            left = info.pending;
+            let headers = message.headers.clone().unwrap_or_default();
+            found.push((
+                message.subject.to_string(),
+                record(sequence, &headers, message.payload.clone()),
+            ));
+        }
+        Ok(found)
+    }
+}
+
+fn seconds(ttl: Duration) -> String {
+    let whole = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
+    whole.max(1).to_string()
+}
+
+fn record(sequence: u64, headers: &HeaderMap, payload: Bytes) -> Record {
+    let gone = headers.get(GONE).is_some() || headers.get(EXPIRED).is_some();
+    Record {
+        sequence,
+        value: (!gone).then_some(payload),
+    }
+}

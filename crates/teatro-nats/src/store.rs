@@ -159,7 +159,8 @@ impl<D> NatsStore<D> {
     /// # Errors
     ///
     /// When `JetStream` cannot be reached or refuses to create the bucket,
-    /// or the bucket exists and its entries expire.
+    /// or the bucket exists and its entries expire. A cluster electing the
+    /// bucket's leader may fail for a moment: try again.
     pub async fn open(
         jetstream: &JetStream,
         codec: D,

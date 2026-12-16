@@ -15,6 +15,7 @@ async-nats = { workspace = true, features = ["jetstream", "kv", "ring", "server_
 bon = { workspace = true }
 bytes = { workspace = true, features = ["std", "serde"] }
 futures-util = { workspace = true, features = ["std"] }
+futures-timer = { workspace = true }
 hex = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "std"] }
 time = { workspace = true, features = ["formatting", "std"] }
@@ -24,7 +25,7 @@ teatro-etcd = { path = "../teatro-etcd" }
 teatro-tokio = { path = "../teatro-tokio" }
 etcd-client = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
-tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

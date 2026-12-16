@@ -17,6 +17,7 @@ mod etcd;
 mod failover;
 mod link;
 mod local;
+mod members;
 mod reminders;
 mod server;
 mod silo;

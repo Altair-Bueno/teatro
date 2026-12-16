@@ -3048,6 +3048,7 @@ dependencies = [
  "bon",
  "bytes",
  "etcd-client",
+ "futures-timer",
  "futures-util",
  "hex",
  "postcard",
