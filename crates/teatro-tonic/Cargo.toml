@@ -18,7 +18,7 @@ bon = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
 prost = { workspace = true, features = ["std", "derive"] }
 serde = { workspace = true, features = ["derive", "std"] }
-tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true, features = ["transport", "codegen", "router"] }
 tonic-health = { workspace = true }

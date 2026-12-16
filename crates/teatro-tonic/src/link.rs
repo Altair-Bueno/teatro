@@ -11,6 +11,7 @@ use teatro::Grain;
 use teatro::Pinned;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
@@ -30,9 +31,11 @@ use teatro_silo::Responder;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 use teatro_silo::Spawn;
+use teatro_silo::SpawnLocal;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::time::Instant;
 use tonic::Code;
 use tonic::Request;
 use tonic::Status;
@@ -82,6 +85,10 @@ struct Reach {
 /// arrive, the silo learns the call has no reply; when the peer restarted
 /// since the frame was addressed, the silo also forgets that the grain
 /// lived there.
+///
+/// It serves silos hosting grains on any thread, pinned with
+/// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
+/// with [`local`](teatro_silo::local); both kinds reach each other.
 pub struct TonicLink {
     me: Peer,
     reach: Reach,
@@ -166,20 +173,15 @@ impl TonicLink {
         })
     }
 
-    fn transmit<S>(
+    /// Send `frame` to `to` through a task `start` runs; `start` answers
+    /// whether the executor took it.
+    fn transmit(
         &mut self,
-        silo: &'static S,
+        now: Duration,
         to: Peer,
         frame: Frame<Bytes, Peer>,
-    ) -> Result<(), Refused>
-    where
-        S: Silo<Binding: Spawn, Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
-        <S::Binding as Binding>::Channels: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<IngressApi<Bytes, Peer>, S>: Send,
-        Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-    {
-        let now = silo.binding().now();
+        start: impl FnOnce(Departure) -> bool,
+    ) -> Result<(), Refused> {
         self.settle(now);
         if !self.routes.contains_key(&to.endpoint) {
             let route = self.connect(&to.endpoint).ok_or(Refused)?;
@@ -195,127 +197,177 @@ impl TonicLink {
         if self.reach.in_flight != 0 && route.in_flight >= self.reach.in_flight {
             return Err(Refused);
         }
-        let task = deliver(
-            silo,
-            route.client.clone(),
-            self.me.clone(),
+        let departure = Departure {
+            client: route.client.clone(),
+            me: self.me.clone(),
             to,
             frame,
-            self.reporter.clone(),
-        );
-        silo.binding()
-            .spawn(Box::pin(task))
-            .map_err(|_task| Refused)?;
+            reporter: self.reporter.clone(),
+        };
+        if !start(departure) {
+            return Err(Refused);
+        }
         route.in_flight += 1;
         Ok(())
     }
 }
 
-/// Deliver `frame` to `to`, report how it fared, and tell this silo what
-/// the failure means for the frame's call and grain: a call learns it has
-/// no reply, and a one-way message comes back to this silo, to be delivered
-/// wherever its grain lives now.
-async fn deliver<S>(
-    silo: &'static S,
-    mut client: LinkClient<Channel>,
+/// A frame about to leave for `to`.
+struct Departure {
+    client: LinkClient<Channel>,
     me: Peer,
     to: Peer,
     frame: Frame<Bytes, Peer>,
     reporter: UnboundedSender<Report>,
-) where
-    S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
-    <S::Binding as Binding>::Channels: SendChannels,
-    <S::Binding as Binding>::Sleep: Send,
-    Envelope<IngressApi<Bytes, Peer>, S>: Send,
-    Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-{
-    let header = frame.header;
-    let key = frame.key.clone();
-    let origin = frame.peer.clone();
-    let started = silo.binding().now();
-    let resend = matches!(header.kind, Kind::Send).then(|| frame.clone());
-    let mut request = Request::new(Delivery {
-        frame: Some(wire::frame(frame)),
-        from: Some(me.clone().into()),
-        to: to.incarnation,
-    });
-    let delivered = match header.ttl {
-        Some(ttl) => {
-            request.set_timeout(ttl);
-            tokio::time::timeout(ttl, client.deliver(request))
-                .await
-                .unwrap_or_else(|_elapsed| Err(Status::deadline_exceeded("frame expired")))
+}
+
+/// What this silo must hear of a frame that did not arrive: frames to
+/// receive, each with its sender, then the loss to report.
+#[derive(Default)]
+struct Aftermath {
+    forget: Option<(Peer, Frame<Bytes, Peer>)>,
+    redeliver: Option<(Peer, Frame<Bytes, Peer>)>,
+    lost: Option<Undeliverable<Peer>>,
+}
+
+impl Departure {
+    /// Deliver the frame, report how it fared, and tell what the failure
+    /// means for the frame's call and grain: a call learns it has no reply,
+    /// and a one-way message comes back to this silo, to be delivered
+    /// wherever its grain lives now.
+    async fn deliver(self) -> Aftermath {
+        let Self {
+            mut client,
+            me,
+            to,
+            frame,
+            reporter,
+        } = self;
+        let header = frame.header;
+        let key = frame.key.clone();
+        let origin = frame.peer.clone();
+        let started = Instant::now();
+        let resend = matches!(header.kind, Kind::Send).then(|| frame.clone());
+        let mut request = Request::new(Delivery {
+            frame: Some(wire::frame(frame)),
+            from: Some(me.clone().into()),
+            to: to.incarnation,
+        });
+        let delivered = match header.ttl {
+            Some(ttl) => {
+                request.set_timeout(ttl);
+                tokio::time::timeout(ttl, client.deliver(request))
+                    .await
+                    .unwrap_or_else(|_elapsed| Err(Status::deadline_exceeded("frame expired")))
+            }
+            None => client.deliver(request).await,
+        };
+        let code = delivered.err().map(|status| status.code());
+        let _link_gone = reporter.send(Report {
+            endpoint: to.endpoint.clone(),
+            unreachable: code == Some(Code::Unavailable),
+        });
+        let mut aftermath = Aftermath::default();
+        let Some(code) = code else {
+            return aftermath;
+        };
+        if code == Code::FailedPrecondition {
+            aftermath.forget = Some((to.clone(), wire::forget(header, key, me.clone())));
         }
-        None => client.deliver(request).await,
-    };
-    let code = delivered.err().map(|status| status.code());
-    let _link_gone = reporter.send(Report {
-        endpoint: to.endpoint.clone(),
-        unreachable: code == Some(Code::Unavailable),
-    });
-    let Some(code) = code else {
-        return;
-    };
-    let here = Client::new(silo);
-    if code == Code::FailedPrecondition {
-        let _ingress_full = here
-            .receive(to.clone(), wire::forget(header, key, me.clone()))
-            .await;
-    }
-    if let Kind::Call(id) = header.kind {
-        let _ingress_full = here.receive(to, wire::no_reply(header, id)).await;
-        return;
-    }
-    let undelivered = matches!(
-        code,
-        Code::Unavailable | Code::FailedPrecondition | Code::ResourceExhausted
-    );
-    let elapsed = silo.binding().now().saturating_sub(started);
-    if let Some(frame) = resend.filter(|_| undelivered)
-        && let Some(frame) = wire::resend(frame, elapsed)
-    {
-        let _ingress_full = here.receive(me, frame).await;
-        return;
-    }
-    let lost = Undeliverable {
-        header,
-        origin: origin.unwrap_or(me),
-        loss: Loss::Lost,
-    };
-    let _ingress_full = here.undelivered(lost).await;
-}
-
-impl<S> Dispatch<Cx<S, LinkApi<Bytes, Peer>>, Responder<S, LinkApi<Bytes, Peer>>> for TonicLink
-where
-    S: Silo<Binding: Spawn, Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
-    <S::Binding as Binding>::Channels: SendChannels,
-    <S::Binding as Binding>::Sleep: Send,
-    Envelope<IngressApi<Bytes, Peer>, S>: Send,
-    Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-    Responder<S, LinkApi<Bytes, Peer>>: Respond<Transmit<Bytes, Peer>> + Send,
-{
-    fn access(_: &Transmit<Bytes, Peer>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        Transmit(frame): Transmit<Bytes, Peer>,
-        cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
-        responder: &mut Responder<S, LinkApi<Bytes, Peer>>,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        let to = cx.id().key().clone();
-        let sent = self.transmit(cx.silo(), to, frame);
-        Respond::<Transmit<Bytes, Peer>>::respond(responder, sent);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: Transmit<Bytes, Peer>,
-        _: &mut Cx<S, LinkApi<Bytes, Peer>>,
-        _: &mut Responder<S, LinkApi<Bytes, Peer>>,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Bytes, Peer>>> + Send {
-        ready(Err(request))
+        if let Kind::Call(id) = header.kind {
+            aftermath.redeliver = Some((to, wire::no_reply(header, id)));
+            return aftermath;
+        }
+        let undelivered = matches!(
+            code,
+            Code::Unavailable | Code::FailedPrecondition | Code::ResourceExhausted
+        );
+        if let Some(frame) = resend.filter(|_| undelivered)
+            && let Some(frame) = wire::resend(frame, started.elapsed())
+        {
+            aftermath.redeliver = Some((me, frame));
+            return aftermath;
+        }
+        aftermath.lost = Some(Undeliverable {
+            header,
+            origin: origin.unwrap_or(me),
+            loss: Loss::Lost,
+        });
+        aftermath
     }
 }
+
+macro_rules! dispatch {
+    (
+        $dispatch:ident, $spawn:ident :: $method:ident, $receive:ident, $undelivered:ident,
+        [$($send:tt)*], [$($bounds:tt)*]
+    ) => {
+        impl<S> $dispatch<Cx<S, LinkApi<Bytes, Peer>>, Responder<S, LinkApi<Bytes, Peer>>> for TonicLink
+        where
+            S: Silo<Binding: $spawn, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+            $($bounds)*
+        {
+            fn access(_: &Transmit<Bytes, Peer>) -> Access {
+                Access::Write
+            }
+
+            fn dispatch(
+                &mut self,
+                Transmit(frame): Transmit<Bytes, Peer>,
+                cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
+                responder: &mut Responder<S, LinkApi<Bytes, Peer>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                let silo = cx.silo();
+                let to = cx.id().key().clone();
+                let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
+                    let task = Box::pin(async move {
+                        let here = Client::new(silo);
+                        let Aftermath { forget, redeliver, lost } = departure.deliver().await;
+                        for (from, frame) in forget.into_iter().chain(redeliver) {
+                            let _ingress_full = here.$receive(from, frame).await;
+                        }
+                        if let Some(lost) = lost {
+                            let _ingress_full = here.$undelivered(lost).await;
+                        }
+                    });
+                    silo.binding().$method(task).is_ok()
+                });
+                Respond::<Transmit<Bytes, Peer>>::respond(responder, sent);
+                ready(Ok(()))
+            }
+
+            fn query(
+                &self,
+                request: Transmit<Bytes, Peer>,
+                _: &mut Cx<S, LinkApi<Bytes, Peer>>,
+                _: &mut Responder<S, LinkApi<Bytes, Peer>>,
+            ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Bytes, Peer>>> $($send)* {
+                ready(Err(request))
+            }
+        }
+    };
+}
+
+dispatch!(
+    LocalDispatch,
+    SpawnLocal::spawn_local,
+    receive_local,
+    undelivered_local,
+    [],
+    []
+);
+dispatch!(
+    Dispatch,
+    Spawn::spawn,
+    receive,
+    undelivered,
+    [+ Send],
+    [
+        S: Sync,
+        <S::Binding as Binding>::Channels: SendChannels,
+        <S::Binding as Binding>::Sleep: Send,
+        Envelope<IngressApi<Bytes, Peer>, S>: Send,
+        Mailbox<IngressApi<Bytes, Peer>, S>: Send,
+        Responder<S, LinkApi<Bytes, Peer>>: Send,
+    ]
+);

@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::io;
 
 use bytes::Bytes;
+use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
@@ -14,6 +15,10 @@ use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
+use teatro_silo::SpawnLocal;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
@@ -148,14 +153,7 @@ impl Listener {
     /// Report the server as not serving, for the whole server and for its
     /// link service, as soon as the silo booted by `boot` drains, so that
     /// Kubernetes stops sending it traffic while its grains move away.
-    pub fn report_drains<S>(&self, boot: &mut Boot<S>)
-    where
-        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
-        <S::Binding as Binding>::Channels: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<IngressApi<Bytes, Peer>, S>: Send,
-        Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-    {
+    pub fn report_drains<S: Silo>(&self, boot: &mut Boot<S>) {
         let reporter = self.reporter.clone();
         boot.on_drain(move |_silo: &'static S| {
             let reporter = reporter.clone();
@@ -163,7 +161,7 @@ impl Listener {
                 reporter
                     .set_service_status("", ServingStatus::NotServing)
                     .await;
-                reporter.set_not_serving::<LinkServer<Ingress<S>>>().await;
+                reporter.set_not_serving::<LinkServer<Forwarder>>().await;
             }
         });
     }
@@ -189,15 +187,56 @@ impl Listener {
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
     {
+        let incarnation = self.me.incarnation;
+        self.run(Ingress { silo, incarnation }, shutdown).await
+    }
+
+    /// [`serve`](Self::serve), for a silo keeping its grains on the current
+    /// thread. The server itself may share its runtime or not: frames reach
+    /// the silo over a channel, read by the returned future, which stays on
+    /// the thread of the silo.
+    ///
+    /// # Errors
+    ///
+    /// When the socket or the server fails.
+    pub async fn serve_local<S>(
+        self,
+        silo: &'static S,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> Result<(), ServeError>
+    where
+        S: Silo<Binding: SpawnLocal, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    {
+        let (arrivals, mut arrived) = unbounded_channel();
+        let incarnation = self.me.incarnation;
+        let hand_over = async {
+            while let Some(Arrival { from, frame, taken }) = arrived.recv().await {
+                let _refused_answers_busy = silo.binding().spawn_local(Box::pin(async move {
+                    if Client::new(silo).receive_local(from, frame).await.is_ok() {
+                        let _peer_gone = taken.send(());
+                    }
+                }));
+            }
+        };
+        let forwarder = Forwarder {
+            arrivals,
+            incarnation,
+        };
+        let (served, ()) = tokio::join!(self.run(forwarder, shutdown), hand_over);
+        served
+    }
+
+    async fn run(
+        self,
+        link: impl Link,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> Result<(), ServeError> {
         let listener = tokio::net::TcpListener::from_std(self.socket).map_err(ServeError::Io)?;
         let health = HealthServer::new(HealthService::from_health_reporter(self.reporter.clone()));
-        let link = LinkServer::new(Ingress {
-            silo,
-            incarnation: self.me.incarnation,
-        })
-        .max_decoding_message_size(self.max_message)
-        .max_encoding_message_size(self.max_message);
-        self.reporter.set_serving::<LinkServer<Ingress<S>>>().await;
+        let link = LinkServer::new(link)
+            .max_decoding_message_size(self.max_message)
+            .max_encoding_message_size(self.max_message);
+        self.reporter.set_serving::<LinkServer<Forwarder>>().await;
         let mut server = Server::builder();
         if !self.keepalive.is_zero() {
             server = server.http2_keepalive_interval(Some(self.keepalive));
@@ -212,6 +251,50 @@ impl Listener {
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
             .await
             .map_err(ServeError::Transport)
+    }
+}
+
+/// The sender and the frame of `delivery`, when it is addressed to this
+/// `incarnation` of the silo.
+fn open(delivery: Delivery, incarnation: u64) -> Result<(Peer, Frame<Bytes, Peer>), Status> {
+    let Delivery { frame, from, to } = delivery;
+    if to != incarnation {
+        return Err(Status::failed_precondition("the silo restarted"));
+    }
+    let from = from.ok_or_else(|| Status::invalid_argument("no sender"))?;
+    let frame = frame.ok_or_else(|| Status::invalid_argument("no frame"))?;
+    Ok((from.into(), wire::unframe(frame)?))
+}
+
+fn busy() -> Status {
+    Status::resource_exhausted("the silo is busy")
+}
+
+/// A frame for a silo on another task, which answers on `taken` once its
+/// ingress took it.
+struct Arrival {
+    from: Peer,
+    frame: Frame<Bytes, Peer>,
+    taken: oneshot::Sender<()>,
+}
+
+/// The link service of a silo kept on one thread, handing frames to the
+/// task that serves it.
+struct Forwarder {
+    arrivals: UnboundedSender<Arrival>,
+    incarnation: u64,
+}
+
+#[tonic::async_trait]
+impl Link for Forwarder {
+    async fn deliver(&self, request: Request<Delivery>) -> Result<Response<Accepted>, Status> {
+        let (from, frame) = open(request.into_inner(), self.incarnation)?;
+        let (taken, accepted) = oneshot::channel();
+        self.arrivals
+            .send(Arrival { from, frame, taken })
+            .map_err(|_arrival| busy())?;
+        accepted.await.map_err(|_refused| busy())?;
+        Ok(Response::new(Accepted {}))
     }
 }
 
@@ -231,17 +314,11 @@ where
     Mailbox<IngressApi<Bytes, Peer>, S>: Send,
 {
     async fn deliver(&self, request: Request<Delivery>) -> Result<Response<Accepted>, Status> {
-        let Delivery { frame, from, to } = request.into_inner();
-        if to != self.incarnation {
-            return Err(Status::failed_precondition("the silo restarted"));
-        }
-        let from = from.ok_or_else(|| Status::invalid_argument("no sender"))?;
-        let frame = frame.ok_or_else(|| Status::invalid_argument("no frame"))?;
-        let frame = wire::unframe(frame)?;
+        let (from, frame) = open(request.into_inner(), self.incarnation)?;
         Client::new(self.silo)
-            .receive(Peer::from(from), frame)
+            .receive(from, frame)
             .await
-            .map_err(|_frame| Status::resource_exhausted("the silo is busy"))?;
+            .map_err(|_frame| busy())?;
         Ok(Response::new(Accepted {}))
     }
 }

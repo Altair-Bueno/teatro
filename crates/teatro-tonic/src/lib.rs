@@ -5,7 +5,8 @@
 //! still addressing an earlier run of the silo are refused. The silo pins a
 //! [`TonicLink`] as its links, names itself with that peer when it joins
 //! its cluster, and once started serves frames with
-//! [`Listener::serve`].
+//! [`Listener::serve`], or [`Listener::serve_local`] when its grains stay on
+//! one thread.
 //!
 //! Clusters using these links carry [`Bytes`](bytes::Bytes) buffers between
 //! [`Peer`]s; their codec encodes keys and messages as usual.
