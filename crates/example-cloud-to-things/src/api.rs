@@ -327,6 +327,8 @@ pub enum HvacBusRequest {
     WritePower(WritePower),
     /// See [`ReadPower`].
     ReadPower(ReadPower),
+    /// See [`ReadTemperature`].
+    ReadTemperature(ReadTemperature),
 }
 
 /// Apply a power state to the unit.
@@ -362,6 +364,48 @@ impl From<ReadPower> for HvacBusRequest {
 }
 
 impl Accepts<ReadPower> for HvacBusApi {}
+
+/// Read the temperature the unit measures, in degrees Celsius.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadTemperature;
+
+impl Message for ReadTemperature {
+    const NAME: &'static str = "hvac.bus.read_temperature";
+    type Reply = Result<i8, UnitFault>;
+}
+
+impl From<ReadTemperature> for HvacBusRequest {
+    fn from(msg: ReadTemperature) -> Self {
+        Self::ReadTemperature(msg)
+    }
+}
+
+impl Accepts<ReadTemperature> for HvacBusApi {}
+
+/// The settings of the devices on a silo: a capability of every silo hosting
+/// [`DeviceApi`] grains, which are created by the framework and so cannot
+/// be given settings directly.
+#[derive(Debug)]
+pub enum DeviceSettingsApi {}
+
+impl GrainInterface for DeviceSettingsApi {
+    const NAME: &'static str = "hvac.device.settings";
+    const VERSION: u16 = 1;
+    type Key = ();
+    type Request = GetVerifyAfter;
+    type Placement = SiloOnly;
+}
+
+/// How long after switching its unit a device reads it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetVerifyAfter;
+
+impl Message for GetVerifyAfter {
+    const NAME: &'static str = "hvac.device.settings.get_verify_after";
+    type Reply = Duration;
+}
+
+impl Accepts<GetVerifyAfter> for DeviceSettingsApi {}
 
 /// Commands that never reached their device, keyed by device.
 #[derive(Debug)]

@@ -17,11 +17,14 @@ use embedded_hal_async::i2c::I2c;
 use embedded_hal_async::i2c::Operation;
 use example_cloud_to_things::api::DeviceApi;
 use example_cloud_to_things::api::DeviceId;
+use example_cloud_to_things::api::DeviceSettingsApi;
 use example_cloud_to_things::api::GetPower;
 use example_cloud_to_things::api::HvacBusApi;
 use example_cloud_to_things::api::Power;
 use example_cloud_to_things::api::SetPower;
+use example_cloud_to_things::edge::ConfiguredDevices;
 use example_cloud_to_things::edge::Device;
+use example_cloud_to_things::edge::DeviceConfig;
 use example_cloud_to_things::edge::HvacBus;
 use example_cloud_to_things::edge::POWER_REGISTER;
 use futures_executor::ThreadPool;
@@ -180,6 +183,7 @@ struct Edge {
     databases: Host<DatabaseApi, Self>,
     buses: Host<HvacBusApi, Self>,
     timers: Host<TimerApi<DeviceApi>, Self>,
+    settings: Host<DeviceSettingsApi, Self>,
 }
 
 impl Silo for Edge {
@@ -223,6 +227,12 @@ impl Route<DatabaseApi> for Edge {
 impl Route<HvacBusApi> for Edge {
     fn host(&self) -> &Host<HvacBusApi, Self> {
         &self.buses
+    }
+}
+
+impl Route<DeviceSettingsApi> for Edge {
+    fn host(&self) -> &Host<DeviceSettingsApi, Self> {
+        &self.settings
     }
 }
 
@@ -275,6 +285,11 @@ fn a_retired_device_reloads_its_power_from_sqlite_and_reapplies_it() {
             &mut boot,
             HostConfig::default(),
             Timers::<DeviceApi>::default(),
+        ),
+        settings: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            ConfiguredDevices(DeviceConfig::default()),
         ),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");

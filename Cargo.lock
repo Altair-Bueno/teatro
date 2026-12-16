@@ -882,10 +882,20 @@ dependencies = [
 name = "example-cloud-to-things"
 version = "0.1.0"
 dependencies = [
+ "bon",
+ "bytes",
  "embedded-hal-async",
+ "etcd-client",
  "postcard",
  "serde",
  "teatro",
+ "teatro-etcd",
+ "teatro-silo",
+ "teatro-tokio",
+ "teatro-tonic",
+ "teatro-turso",
+ "tokio",
+ "turso",
 ]
 
 [[package]]

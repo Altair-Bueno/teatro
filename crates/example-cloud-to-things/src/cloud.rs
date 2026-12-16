@@ -92,7 +92,8 @@ pub struct Installation {
     devices: BTreeMap<DeviceId, Power>,
 }
 
-/// Why an installation turn failed. Its state changes are discarded.
+/// Why an installation turn failed. Like any write turn it is saved, so a
+/// handler that fails leaves the state as it should be kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallationError {
     /// The device did not receive the command; a dead letter was published.

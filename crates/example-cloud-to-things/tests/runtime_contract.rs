@@ -33,9 +33,11 @@ use example_cloud_to_things::api::DeviceApi;
 use example_cloud_to_things::api::DeviceDisconnected;
 use example_cloud_to_things::api::DeviceId;
 use example_cloud_to_things::api::DeviceRequest;
+use example_cloud_to_things::api::DeviceSettingsApi;
 use example_cloud_to_things::api::GatewayApi;
 use example_cloud_to_things::api::GetDevicePower;
 use example_cloud_to_things::api::GetPower;
+use example_cloud_to_things::api::GetVerifyAfter;
 use example_cloud_to_things::api::HvacBusApi;
 use example_cloud_to_things::api::InstallationApi;
 use example_cloud_to_things::api::InstallationId;
@@ -57,7 +59,6 @@ use example_cloud_to_things::cloud::InstallationError;
 use example_cloud_to_things::edge::Device;
 use example_cloud_to_things::edge::DeviceError;
 use example_cloud_to_things::edge::HvacBus;
-use example_cloud_to_things::edge::VERIFY_AFTER;
 use example_cloud_to_things::edge::VERIFY_TIMER;
 use serde::Deserialize;
 use serde::Serialize;
@@ -398,6 +399,19 @@ where
     }
 }
 
+/// The read-back delay the edge silo is configured with.
+const READ_BACK: Duration = Duration::from_secs(3);
+
+impl LocalOnSilo<DeviceSettingsApi, GetVerifyAfter> for EdgeCx {
+    fn call_local(
+        &mut self,
+        (): &(),
+        _: GetVerifyAfter,
+    ) -> impl Future<Output = Result<Duration, NoReply>> {
+        ready(Ok(READ_BACK))
+    }
+}
+
 impl LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>> for EdgeCx {
     fn call_local(
         &mut self,
@@ -585,7 +599,7 @@ fn device_writes_the_unit_and_starts_a_read_back_timer() {
     .unwrap();
 
     assert_eq!(cx.unit(), Ok(Power::On));
-    assert_eq!(cx.timers, [(VERIFY_TIMER, VERIFY_AFTER)]);
+    assert_eq!(cx.timers, [(VERIFY_TIMER, READ_BACK)]);
     assert_eq!(saves, 1);
 }
 

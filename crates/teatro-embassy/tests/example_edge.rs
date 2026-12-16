@@ -21,14 +21,17 @@ use embedded_hal_async::i2c::I2c;
 use embedded_hal_async::i2c::Operation;
 use example_cloud_to_things::api::DeviceApi;
 use example_cloud_to_things::api::DeviceId;
+use example_cloud_to_things::api::DeviceSettingsApi;
 use example_cloud_to_things::api::GetPower;
 use example_cloud_to_things::api::HvacBusApi;
 use example_cloud_to_things::api::Power;
 use example_cloud_to_things::api::SetPower;
+use example_cloud_to_things::edge::ConfiguredDevices;
 use example_cloud_to_things::edge::Device;
+use example_cloud_to_things::edge::DeviceConfig;
+use example_cloud_to_things::edge::DeviceSettings as _;
 use example_cloud_to_things::edge::HvacBus;
 use example_cloud_to_things::edge::POWER_REGISTER;
-use example_cloud_to_things::edge::VERIFY_AFTER;
 use futures_executor::block_on;
 use futures_util::future::Either;
 use futures_util::future::select;
@@ -147,6 +150,7 @@ struct Edge {
     store: Host<StoreApi<Device>, Self>,
     buses: Host<HvacBusApi, Self>,
     timers: Host<TimerApi<DeviceApi>, Self>,
+    settings: Host<DeviceSettingsApi, Self>,
 }
 
 impl Silo for Edge {
@@ -181,6 +185,7 @@ routes! {
     StoreApi<Device> => store,
     HvacBusApi => buses,
     TimerApi<DeviceApi> => timers,
+    DeviceSettingsApi => settings,
 }
 
 const DEVICE: DeviceId = DeviceId(3);
@@ -207,6 +212,11 @@ fn edge(unit: Unit) -> (&'static Edge, Tasks) {
             &mut boot,
             HostConfig::default(),
             Timers::<DeviceApi>::default(),
+        ),
+        settings: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            ConfiguredDevices(DeviceConfig::default()),
         ),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -278,7 +288,7 @@ async fn drift_and_wait(silo: &'static Edge, drift: Sender<(u8, u8)>) {
     assert_eq!(switch(Client::new(silo), DEVICE, Power::On).await, Ok(()));
     assert!(drift.send((POWER_REGISTER, 0)).is_ok(), "the unit is gone");
     silo.binding()
-        .sleep(VERIFY_AFTER + Duration::from_millis(300))
+        .sleep(DeviceConfig::default().verify_after() + Duration::from_millis(300))
         .await;
 }
 

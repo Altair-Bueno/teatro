@@ -7,14 +7,49 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+silos = [
+    "bon/std",
+    "dep:bytes",
+    "dep:etcd-client",
+    "dep:postcard",
+    "dep:teatro-etcd",
+    "dep:teatro-silo",
+    "dep:teatro-tokio",
+    "dep:teatro-tonic",
+    "dep:teatro-turso",
+    "dep:tokio",
+    "dep:turso",
+    "serde/std",
+]
+
 [dependencies]
 teatro = { workspace = true, features = ["serde"] }
 embedded-hal-async = { workspace = true }
 serde = { workspace = true, features = ["derive", "alloc"] }
+bon = { workspace = true }
+bytes = { workspace = true, features = ["std"], optional = true }
+etcd-client = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }
+teatro-etcd = { path = "../teatro-etcd", optional = true }
+teatro-silo = { workspace = true, features = ["serde"], optional = true }
+teatro-tokio = { path = "../teatro-tokio", optional = true }
+teatro-tonic = { path = "../teatro-tonic", optional = true }
+teatro-turso = { path = "../teatro-turso", optional = true }
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync", "time"], optional = true }
+turso = { workspace = true, optional = true }
 
 [dev-dependencies]
 postcard = { workspace = true }
 serde = { workspace = true, features = ["alloc"] }
+
+[[bin]]
+name = "demo"
+required-features = ["silos"]
+
+[[test]]
+name = "cluster"
+required-features = ["silos"]
 
 [lints]
 workspace = true

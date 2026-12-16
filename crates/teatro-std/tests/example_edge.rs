@@ -14,14 +14,17 @@ use embedded_hal_async::i2c::I2c;
 use embedded_hal_async::i2c::Operation;
 use example_cloud_to_things::api::DeviceApi;
 use example_cloud_to_things::api::DeviceId;
+use example_cloud_to_things::api::DeviceSettingsApi;
 use example_cloud_to_things::api::GetPower;
 use example_cloud_to_things::api::HvacBusApi;
 use example_cloud_to_things::api::Power;
 use example_cloud_to_things::api::SetPower;
+use example_cloud_to_things::edge::ConfiguredDevices;
 use example_cloud_to_things::edge::Device;
+use example_cloud_to_things::edge::DeviceConfig;
+use example_cloud_to_things::edge::DeviceSettings as _;
 use example_cloud_to_things::edge::HvacBus;
 use example_cloud_to_things::edge::POWER_REGISTER;
-use example_cloud_to_things::edge::VERIFY_AFTER;
 use teatro::GrainId;
 use teatro::NoReply;
 use teatro::Undelivered;
@@ -136,6 +139,7 @@ struct Edge {
     store: Host<StoreApi<Device>, Self>,
     buses: Host<HvacBusApi, Self>,
     timers: Host<TimerApi<DeviceApi>, Self>,
+    settings: Host<DeviceSettingsApi, Self>,
 }
 
 impl Silo for Edge {
@@ -170,6 +174,7 @@ routes! {
     StoreApi<Device> => store,
     HvacBusApi => buses,
     TimerApi<DeviceApi> => timers,
+    DeviceSettingsApi => settings,
 }
 
 const DEVICE: DeviceId = DeviceId(3);
@@ -195,6 +200,11 @@ fn edge(pool: &LocalPool, registers: Registers) -> Client<Edge> {
             &mut boot,
             HostConfig::default(),
             Timers::<DeviceApi>::default(),
+        ),
+        settings: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            ConfiguredDevices(DeviceConfig::default()),
         ),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -262,7 +272,11 @@ fn the_read_back_timer_restores_a_unit_that_drifted() {
         assert_eq!(switch(client, DEVICE, Power::On).await, Ok(()));
         assert_eq!(unit.writes(), [1]);
         unit.drift(0);
-        teatro_silo::Binding::sleep(&silo_binding, VERIFY_AFTER + Duration::from_millis(300)).await;
+        teatro_silo::Binding::sleep(
+            &silo_binding,
+            DeviceConfig::default().verify_after() + Duration::from_millis(300),
+        )
+        .await;
     });
     assert_eq!(
         unit.writes(),

@@ -13,10 +13,33 @@
 //! 4. [`HvacBus`](edge::HvacBus) (pinned) drives the unit over any
 //!    `embedded-hal-async` I2C bus. Hosting it is what gives the edge silo the
 //!    bus capability for that device.
+//!
+//! Around that path, other grains show the rest of the model:
+//!
+//! - [`Sensor`](sensor::Sensor) (virtual, local) samples the temperature on a
+//!   periodic timer and publishes changes on the
+//!   [`Telemetry`](telemetry::Telemetry) topic, skipping the save of turns that
+//!   changed nothing.
+//! - [`Climate`](climate::Climate) (virtual, `Send`) subscribes to that topic
+//!   and defers its saves.
+//! - [`Support`](support::Support) (virtual, `Send`) subscribes to the dead
+//!   letters.
+//!
+//! With the `silos` feature, the [`silos`] module runs all of them as one
+//! cluster of cloud and edge silos on a normal computer.
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "silos")]
+extern crate std;
 
 pub mod api;
+pub mod climate;
 pub mod cloud;
 pub mod edge;
+mod mailbox;
+pub mod sensor;
+#[cfg(feature = "silos")]
+pub mod silos;
+pub mod support;
+pub mod telemetry;

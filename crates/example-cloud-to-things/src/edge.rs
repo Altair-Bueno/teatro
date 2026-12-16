@@ -30,24 +30,110 @@ use teatro::system::TimerApi;
 
 use crate::api::DeviceApi;
 use crate::api::DeviceRequest;
+use crate::api::DeviceSettingsApi;
 use crate::api::GetPower;
+use crate::api::GetVerifyAfter;
 use crate::api::HvacBusApi;
 use crate::api::HvacBusRequest;
 use crate::api::Power;
 use crate::api::ReadPower;
+use crate::api::ReadTemperature;
 use crate::api::SetPower;
 use crate::api::UnitFault;
 use crate::api::VerifyPower;
 use crate::api::WritePower;
 
-/// How long after switching the device reads the unit back.
-pub const VERIFY_AFTER: Duration = Duration::from_secs(5);
+/// Settings of the devices on a silo, with the default compile-time
+/// defaults.
+pub type DeviceConfig = DeviceConfigWith;
+
+/// Settings of the devices on a silo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct DeviceConfigWith<const VERIFY_AFTER_MS: u64 = 5_000, const SAMPLE_EVERY_MS: u64 = 1_000>
+{
+    /// How long after switching its unit a device reads it back.
+    #[builder(default = Duration::from_millis(VERIFY_AFTER_MS))]
+    verify_after: Duration,
+    /// How often the temperature of a unit is sampled.
+    #[builder(default = Duration::from_millis(SAMPLE_EVERY_MS))]
+    sample_every: Duration,
+}
+
+impl<const V: u64, const E: u64> Default for DeviceConfigWith<V, E> {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+/// The settings of devices, whatever the compile-time defaults of the
+/// [`DeviceConfigWith`] they came from.
+pub trait DeviceSettings {
+    /// How long after switching its unit a device reads it back.
+    fn verify_after(&self) -> Duration;
+    /// How often the temperature of a unit is sampled.
+    fn sample_every(&self) -> Duration;
+}
+
+impl<const V: u64, const E: u64> DeviceSettings for DeviceConfigWith<V, E> {
+    fn verify_after(&self) -> Duration {
+        self.verify_after
+    }
+
+    fn sample_every(&self) -> Duration {
+        self.sample_every
+    }
+}
+
+/// The pinned grain telling the devices of its silo their settings.
+#[derive(Debug)]
+pub struct ConfiguredDevices<T>(pub T);
+
+impl<T: DeviceSettings + 'static> Grain for ConfiguredDevices<T> {
+    type Interface = DeviceSettingsApi;
+    type Error = Infallible;
+}
+
+impl<T: DeviceSettings + 'static> Pinned for ConfiguredDevices<T> {}
+
+impl<T, C, R> LocalDispatch<C, R> for ConfiguredDevices<T>
+where
+    T: DeviceSettings + 'static,
+    R: Respond<GetVerifyAfter>,
+{
+    fn access(_: &GetVerifyAfter) -> Access {
+        Access::Read
+    }
+
+    fn dispatch(
+        &mut self,
+        _: GetVerifyAfter,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        responder.respond(self.0.verify_after());
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        _: GetVerifyAfter,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Infallible>, GetVerifyAfter>> {
+        responder.respond(self.0.verify_after());
+        ready(Ok(Ok(())))
+    }
+}
 
 /// Name of the read-back timer.
 pub const VERIFY_TIMER: &str = "verify-power";
 
 /// Register holding the unit's power state.
 pub const POWER_REGISTER: u8 = 0x10;
+
+/// Register holding the temperature the unit measures, as a signed number
+/// of degrees Celsius.
+pub const TEMPERATURE_REGISTER: u8 = 0x11;
 
 /// Power last applied to the unit. This is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -72,7 +158,7 @@ impl Grain for Device {
 impl Virtual for Device {}
 
 /// Ask the bus grain wired to this device.
-async fn on_bus<C, M, T>(cx: &mut C, msg: M) -> Result<T, DeviceError>
+pub(crate) async fn on_bus<C, M, T>(cx: &mut C, msg: M) -> Result<T, DeviceError>
 where
     C: LocalForKey<HvacBusApi, M>,
     M: Message<Reply = Result<T, UnitFault>>,
@@ -88,18 +174,22 @@ impl<C> LocalHandle<SetPower, C> for Device
 where
     C: Activation<Interface = DeviceApi>
         + LocalForKey<HvacBusApi, WritePower>
+        + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
         + LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>>,
 {
     async fn handle(&mut self, SetPower(power): SetPower, cx: &mut C) -> Result<(), DeviceError> {
         on_bus(cx, WritePower(power)).await?;
         self.power = Some(power);
+        let due = LocalOnSilo::<DeviceSettingsApi, _>::call_local(cx, &(), GetVerifyAfter)
+            .await
+            .map_err(|NoReply| DeviceError::Unavailable)?;
         let timer = (cx.id().clone(), VERIFY_TIMER);
         let verify = Start {
-            due: VERIFY_AFTER,
+            due,
             period: None,
             request: VerifyPower.into(),
         };
-        cx.call_local(&timer, verify)
+        LocalOnSilo::<TimerApi<DeviceApi>, _>::call_local(cx, &timer, verify)
             .await
             .map_err(|NoReply| DeviceError::Unavailable)
     }
@@ -149,6 +239,7 @@ where
     C: Activation<Interface = DeviceApi>
         + LocalForKey<HvacBusApi, ReadPower>
         + LocalForKey<HvacBusApi, WritePower>
+        + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
         + LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>>,
     R: Respond<SetPower> + Respond<GetPower> + Respond<VerifyPower> + Respond<Activated>,
 {
@@ -272,31 +363,47 @@ impl<B: I2c + 'static, C> LocalHandle<WritePower, C> for HvacBus<B> {
     }
 }
 
+impl<B: I2c> HvacBus<B> {
+    async fn read(&mut self, register: u8) -> Result<u8, UnitFault> {
+        let mut value = [0];
+        self.bus
+            .write_read(self.address, &[register], &mut value)
+            .await
+            .map_err(|e| embedded_hal_async::i2c::Error::kind(&e))?;
+        let [value] = value;
+        Ok(value)
+    }
+}
+
 impl<B: I2c + 'static, C> LocalHandle<ReadPower, C> for HvacBus<B> {
     async fn handle(
         &mut self,
         _: ReadPower,
         _cx: &mut C,
     ) -> Result<Result<Power, UnitFault>, Infallible> {
-        let mut value = [0];
-        let read = self
-            .bus
-            .write_read(self.address, &[POWER_REGISTER], &mut value)
-            .await;
-        let [value] = value;
-        Ok(read
-            .map_err(|e| embedded_hal_async::i2c::Error::kind(&e).into())
-            .and_then(|()| Power::try_from(value)))
+        Ok(self.read(POWER_REGISTER).await.and_then(Power::try_from))
+    }
+}
+
+impl<B: I2c + 'static, C> LocalHandle<ReadTemperature, C> for HvacBus<B> {
+    async fn handle(
+        &mut self,
+        _: ReadTemperature,
+        _cx: &mut C,
+    ) -> Result<Result<i8, UnitFault>, Infallible> {
+        Ok(self.read(TEMPERATURE_REGISTER).await.map(u8::cast_signed))
     }
 }
 
 impl<B: I2c + 'static, C, R> LocalDispatch<C, R> for HvacBus<B>
 where
-    R: Respond<WritePower> + Respond<ReadPower>,
+    R: Respond<WritePower> + Respond<ReadPower> + Respond<ReadTemperature>,
 {
     fn access(request: &HvacBusRequest) -> Access {
         match request {
-            HvacBusRequest::WritePower(_) | HvacBusRequest::ReadPower(_) => Access::Write,
+            HvacBusRequest::WritePower(_)
+            | HvacBusRequest::ReadPower(_)
+            | HvacBusRequest::ReadTemperature(_) => Access::Write,
         }
     }
 
@@ -315,6 +422,12 @@ where
             }
             HvacBusRequest::ReadPower(msg) => {
                 Respond::<ReadPower>::respond(responder, LocalHandle::handle(self, msg, cx).await?);
+            }
+            HvacBusRequest::ReadTemperature(msg) => {
+                Respond::<ReadTemperature>::respond(
+                    responder,
+                    LocalHandle::handle(self, msg, cx).await?,
+                );
             }
         }
         Ok(())
