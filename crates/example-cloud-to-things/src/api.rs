@@ -5,14 +5,23 @@
 
 use core::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
-use teatro::runtime::{Decode, DecodeError, DecodeRequest, Fingerprint};
+use serde::Deserialize;
+use serde::Serialize;
+use teatro::Accepts;
+use teatro::Activated;
+use teatro::Anywhere;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NextTo;
+use teatro::NoReply;
+use teatro::Outcome;
+use teatro::SiloOnly;
+use teatro::Worker;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeRequest;
+use teatro::runtime::Fingerprint;
 use teatro::system::Topic;
-use teatro::{
-    Accepts, Activated, Anywhere, GrainInterface, Message, NextTo, NoReply, Outcome, SiloOnly,
-    Worker,
-};
 
 /// How long a power command stays worth applying: a command stuck in a
 /// queue for longer is dropped rather than switching a unit unexpectedly.

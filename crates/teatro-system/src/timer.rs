@@ -2,7 +2,12 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::time::Duration;
 
-use teatro_core::{Accepts, GrainId, GrainInterface, InterfaceId, Message, SiloOnly};
+use teatro_core::Accepts;
+use teatro_core::GrainId;
+use teatro_core::GrainInterface;
+use teatro_core::InterfaceId;
+use teatro_core::Message;
+use teatro_core::SiloOnly;
 
 /// Timers that deliver requests to grains of interface `I`.
 ///

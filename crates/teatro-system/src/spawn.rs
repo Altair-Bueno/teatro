@@ -2,7 +2,10 @@ use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
 
-use teatro_core::{Accepts, GrainInterface, Message, SiloOnly};
+use teatro_core::Accepts;
+use teatro_core::GrainInterface;
+use teatro_core::Message;
+use teatro_core::SiloOnly;
 
 /// Runs detached tasks of type `F` on the silo's executor: a work-stealing
 /// pool when `F: Send`, the current thread otherwise.

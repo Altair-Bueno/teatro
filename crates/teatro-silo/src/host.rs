@@ -2,20 +2,26 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
-use core::future::{Future, poll_fn};
+use core::future::Future;
+use core::future::poll_fn;
 use core::hash::Hash;
 use core::pin::Pin;
 use core::time::Duration;
 
 use futures_util::future::join_all;
 use hashbrown::HashMap;
+use teatro::GrainInterface;
+use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
-use teatro::{GrainInterface, NoReply};
 
 use crate::activator::ActivatorApi;
-use crate::binding::{Binding, Channels, Silo};
-use crate::cluster::{BufferOf, OnUndelivered, PeerOf};
+use crate::binding::Binding;
+use crate::binding::Channels;
+use crate::binding::Silo;
+use crate::cluster::BufferOf;
+use crate::cluster::OnUndelivered;
+use crate::cluster::PeerOf;
 use crate::config::Deferral;
 use crate::spawner::Refused;
 

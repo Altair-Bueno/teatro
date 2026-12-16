@@ -1,20 +1,40 @@
 use alloc::boxed::Box;
 use core::convert::Infallible;
 use core::fmt;
-use core::future::{Future, poll_fn, ready};
+use core::future::Future;
+use core::future::poll_fn;
+use core::future::ready;
 use core::hash::Hash;
 use core::pin::pin;
 use core::time::Duration;
 
-use embassy_time::{Instant, Timer};
+use embassy_time::Instant;
+use embassy_time::Timer;
 use futures_util::future::select;
 use hashbrown::HashMap;
-use teatro::runtime::{Access, LocalDispatch, Respond};
-use teatro::system::{Spawn as Run, SpawnApi, Start, Stop, TimerApi, TimerRequest};
-use teatro::{Activation as _, Grain, GrainId, GrainInterface, Pinned};
-use teatro_silo::{Capacity, Channels as _, Client, Cx, LocalTask, Route};
+use teatro::Activation as _;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Spawn as Run;
+use teatro::system::SpawnApi;
+use teatro::system::Start;
+use teatro::system::Stop;
+use teatro::system::TimerApi;
+use teatro::system::TimerRequest;
+use teatro_silo::Capacity;
+use teatro_silo::Channels as _;
+use teatro_silo::Client;
+use teatro_silo::Cx;
+use teatro_silo::LocalTask;
+use teatro_silo::Route;
 
-use crate::channel::{EmbassyChannels, EmbassySender};
+use crate::channel::EmbassyChannels;
+use crate::channel::EmbassySender;
 use crate::deadline;
 
 type Halt = EmbassyChannels<1>;

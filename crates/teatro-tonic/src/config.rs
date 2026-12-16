@@ -2,7 +2,9 @@ use core::net::SocketAddr;
 use core::time::Duration;
 
 #[cfg(feature = "tls")]
-use tonic::transport::{ClientTlsConfig, ServerTlsConfig};
+use tonic::transport::ClientTlsConfig;
+#[cfg(feature = "tls")]
+use tonic::transport::ServerTlsConfig;
 
 /// Settings of a silo's gRPC links, with the default compile-time defaults.
 pub type TonicConfig = TonicConfigWith;

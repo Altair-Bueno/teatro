@@ -39,7 +39,10 @@ mod proto {
 
 #[cfg(feature = "tls")]
 pub use config::Tls;
-pub use config::{TonicConfig, TonicConfigWith, TonicSettings};
+pub use config::TonicConfig;
+pub use config::TonicConfigWith;
+pub use config::TonicSettings;
 pub use link::TonicLink;
-pub use server::{Listener, ServeError};
+pub use server::Listener;
+pub use server::ServeError;
 pub use wire::Peer;

@@ -2,7 +2,8 @@
 
 use core::future::Future;
 
-use teatro_std::{Local, LocalPool};
+use teatro_std::Local;
+use teatro_std::LocalPool;
 
 struct Harness;
 

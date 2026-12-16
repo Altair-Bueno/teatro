@@ -1,12 +1,17 @@
-use alloc::rc::{Rc, Weak};
+use alloc::rc::Rc;
+use alloc::rc::Weak;
 use core::cmp;
 use core::fmt;
-use core::future::{Future, poll_fn};
-use core::task::{Context, Poll};
+use core::future::Future;
+use core::future::poll_fn;
+use core::task::Context;
+use core::task::Poll;
 
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::channel::{Channel, TrySendError};
-use teatro_silo::{Capacity, Channels};
+use embassy_sync::channel::Channel;
+use embassy_sync::channel::TrySendError;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
 
 /// [`Channels`] built on [`embassy_sync::channel::Channel`] with
 /// [`NoopRawMutex`]: single-threaded channels whose ends are neither `Send`

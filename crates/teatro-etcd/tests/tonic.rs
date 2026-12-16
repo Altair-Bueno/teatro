@@ -8,30 +8,64 @@
     reason = "test fixtures fail loudly and say why they skip"
 )]
 
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::path::PathBuf;
 use std::process::Stdio;
 
 use bytes::Bytes;
+use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use teatro::runtime::{
-    Access, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint, Respond,
-};
-use teatro::system::{DirectoryApi, Locate, SpawnApi, StoreApi};
-use teatro::{
-    Accepts, Activated, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply, Virtual,
-};
-use teatro_etcd::{EtcdConfig, EtcdDirectory};
-use teatro_silo::{
-    Boot, Client, Cluster, ClusterConfig, Exposed, Host, HostConfig, Joining, Network, Route,
-    Running, SendTask, Silo, SiloConfig, shared,
-};
-use teatro_tokio::{MemoryStore, Tokio};
-use teatro_tonic::{Listener, Peer, TonicConfig, TonicLink};
-use tokio::process::{Child, Command};
+use teatro::Accepts;
+use teatro::Activated;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeRequest;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Respond;
+use teatro::system::DirectoryApi;
+use teatro::system::Locate;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro_etcd::EtcdConfig;
+use teatro_etcd::EtcdDirectory;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Cluster;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Exposed;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::Network;
+use teatro_silo::Route;
+use teatro_silo::Running;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::shared;
+use teatro_tokio::MemoryStore;
+use teatro_tokio::Tokio;
+use teatro_tonic::Listener;
+use teatro_tonic::Peer;
+use teatro_tonic::TonicConfig;
+use teatro_tonic::TonicLink;
+use tokio::process::Child;
+use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, Copy, Default)]

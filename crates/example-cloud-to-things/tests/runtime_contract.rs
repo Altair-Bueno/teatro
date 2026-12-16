@@ -8,41 +8,124 @@ use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use core::any::Any;
 use core::convert::Infallible;
-use core::future::{Future, Ready, ready};
+use core::future::Future;
+use core::future::Ready;
+use core::future::ready;
 use core::marker::PhantomData;
 use core::pin::Pin;
-use core::task::{Context, Poll, Waker};
+use core::task::Context;
+use core::task::Poll;
+use core::task::Waker;
 use core::time::Duration;
 use std::pin::pin;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::channel;
 
+use embedded_hal_async::i2c::ErrorKind;
+use embedded_hal_async::i2c::ErrorType;
+use embedded_hal_async::i2c::I2c;
+use embedded_hal_async::i2c::Operation;
+use example_cloud_to_things::api::COMMAND_TTL;
+use example_cloud_to_things::api::DeadLetters;
+use example_cloud_to_things::api::DeviceApi;
+use example_cloud_to_things::api::DeviceDisconnected;
+use example_cloud_to_things::api::DeviceId;
+use example_cloud_to_things::api::DeviceRequest;
+use example_cloud_to_things::api::GatewayApi;
+use example_cloud_to_things::api::GetDevicePower;
+use example_cloud_to_things::api::GetPower;
+use example_cloud_to_things::api::HvacBusApi;
+use example_cloud_to_things::api::InstallationApi;
+use example_cloud_to_things::api::InstallationId;
+use example_cloud_to_things::api::InstallationRequest;
+use example_cloud_to_things::api::PostPower;
+use example_cloud_to_things::api::Power;
+use example_cloud_to_things::api::PowerReported;
+use example_cloud_to_things::api::ReadPower;
+use example_cloud_to_things::api::RefreshPower;
+use example_cloud_to_things::api::SetDevicePower;
+use example_cloud_to_things::api::SetPower;
+use example_cloud_to_things::api::Timestamp;
+use example_cloud_to_things::api::UnitFault;
+use example_cloud_to_things::api::VerifyPower;
+use example_cloud_to_things::api::WritePower;
+use example_cloud_to_things::cloud::Gateway;
+use example_cloud_to_things::cloud::Installation;
+use example_cloud_to_things::cloud::InstallationError;
+use example_cloud_to_things::edge::Device;
+use example_cloud_to_things::edge::DeviceError;
+use example_cloud_to_things::edge::HvacBus;
+use example_cloud_to_things::edge::VERIFY_AFTER;
+use example_cloud_to_things::edge::VERIFY_TIMER;
+use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-
-use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
-use example_cloud_to_things::api::{
-    COMMAND_TTL, DeadLetters, DeviceApi, DeviceDisconnected, DeviceId, DeviceRequest, GatewayApi,
-    GetDevicePower, GetPower, HvacBusApi, InstallationApi, InstallationId, InstallationRequest,
-    PostPower, Power, PowerReported, ReadPower, RefreshPower, SetDevicePower, SetPower, Timestamp,
-    UnitFault, VerifyPower, WritePower,
-};
-use example_cloud_to_things::cloud::{Gateway, Installation, InstallationError};
-use example_cloud_to_things::edge::{Device, DeviceError, HvacBus, VERIFY_AFTER, VERIFY_TIMER};
-use teatro::runtime::{
-    Access, Capabilities, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint,
-    LocalDispatch, Respond,
-};
-use teatro::system::{
-    Claim, Claimed, Continuation, Delivery, DirectoryApi, Frame, Header, IngressApi, Kind, LinkApi,
-    LocalForget, LocalRemind, LocalSubscriptions, Locate, Publish, Receive, Refused, Register,
-    Release, ReminderName, Start, Subscribe, TimerApi, TopicApi, Transmit,
-};
-use teatro::{
-    Accepts, Activation, Anywhere, CallInto, Caller, Capability, Clock, Grain, GrainId,
-    GrainInterface, Handle, InterfaceId, LocalCallInto, LocalForKey, LocalHandle, LocalMessenger,
-    LocalOnSilo, LocalQuery, Message, Messenger, NoReply, Outcome, Pinned, Placement as _, Remote,
-    Stateless, Undelivered, Virtual,
-};
+use teatro::Accepts;
+use teatro::Activation;
+use teatro::Anywhere;
+use teatro::CallInto;
+use teatro::Caller;
+use teatro::Capability;
+use teatro::Clock;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::InterfaceId;
+use teatro::LocalCallInto;
+use teatro::LocalForKey;
+use teatro::LocalHandle;
+use teatro::LocalMessenger;
+use teatro::LocalOnSilo;
+use teatro::LocalQuery;
+use teatro::Message;
+use teatro::Messenger;
+use teatro::NoReply;
+use teatro::Outcome;
+use teatro::Pinned;
+use teatro::Placement as _;
+use teatro::Remote;
+use teatro::Stateless;
+use teatro::Undelivered;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::Capabilities;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeRequest;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Claim;
+use teatro::system::Claimed;
+use teatro::system::Continuation;
+use teatro::system::Delivery;
+use teatro::system::DirectoryApi;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::IngressApi;
+use teatro::system::Kind;
+use teatro::system::LinkApi;
+use teatro::system::LocalForget;
+use teatro::system::LocalRemind;
+use teatro::system::LocalSubscriptions;
+use teatro::system::Locate;
+use teatro::system::Publish;
+use teatro::system::Receive;
+use teatro::system::Refused;
+use teatro::system::Register;
+use teatro::system::Release;
+use teatro::system::ReminderName;
+use teatro::system::Start;
+use teatro::system::Subscribe;
+use teatro::system::TimerApi;
+use teatro::system::TopicApi;
+use teatro::system::Transmit;
 
 /// Every stub resolves immediately, so one poll finishes a turn.
 #[expect(clippy::panic, reason = "a stub that waits is a bug in this test")]

@@ -5,26 +5,69 @@
 extern crate alloc;
 
 use core::convert::Infallible;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::marker::PhantomData;
 use core::time::Duration;
 use std::sync::mpsc;
 
-use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
-use example_cloud_to_things::api::{DeviceApi, DeviceId, GetPower, HvacBusApi, Power, SetPower};
-use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER};
+use embedded_hal_async::i2c::ErrorKind;
+use embedded_hal_async::i2c::ErrorType;
+use embedded_hal_async::i2c::I2c;
+use embedded_hal_async::i2c::Operation;
+use example_cloud_to_things::api::DeviceApi;
+use example_cloud_to_things::api::DeviceId;
+use example_cloud_to_things::api::GetPower;
+use example_cloud_to_things::api::HvacBusApi;
+use example_cloud_to_things::api::Power;
+use example_cloud_to_things::api::SetPower;
+use example_cloud_to_things::edge::Device;
+use example_cloud_to_things::edge::HvacBus;
+use example_cloud_to_things::edge::POWER_REGISTER;
 use futures_executor::ThreadPool;
+use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use teatro::runtime::{Access, Codec, Decode, Dispatch, Encode, Respond};
-use teatro::system::{SpawnApi, StoreApi, TimerApi};
-use teatro::{Accepts, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply, Virtual};
-use teatro_silo::{
-    Awaiting, Binding as _, Boot, Client, Host, HostConfig, LocalTask, Route, SendTask, Silo,
-    SiloConfig, local, shared,
-};
-use teatro_std::{Local, LocalPool, Threads, Timers, block_on};
-use teatro_turso::{Database, DatabaseApi, DatabaseConfig, TursoConfig, TursoStore};
+use teatro::Accepts;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Respond;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::TimerApi;
+use teatro_silo::Awaiting;
+use teatro_silo::Binding as _;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::LocalTask;
+use teatro_silo::Route;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::local;
+use teatro_silo::shared;
+use teatro_std::Local;
+use teatro_std::LocalPool;
+use teatro_std::Threads;
+use teatro_std::Timers;
+use teatro_std::block_on;
+use teatro_turso::Database;
+use teatro_turso::DatabaseApi;
+use teatro_turso::DatabaseConfig;
+use teatro_turso::TursoConfig;
+use teatro_turso::TursoStore;
 
 struct Postcard;
 

@@ -2,16 +2,16 @@
 //!
 //! Two kinds of grain cooperate:
 //!
-//! - [`Database`] is a [`Pinned`] grain owning the silo's one [`Connection`]
-//!   to the database. It implements the [`DatabaseApi`] capability, whose
-//!   messages are byte operations on rows: [`LoadRow`], [`SaveRow`] and
-//!   [`ClearRow`]. It knows nothing about grains or codecs.
-//! - [`StoreGrain`] is the [`StoreApi<G>`] grain of one stored grain type
-//!   `G`, handed out by a [`TursoStore`]. It encodes and decodes `G` and its
-//!   key with the store's codec and asks the database grain of its silo to
-//!   read and write the bytes, through [`LocalOnSilo`] or [`OnSilo`]. One
-//!   pinned instance per silo serves every key of `G`, learning which grain
-//!   a turn is about from its context's [`Activation`] id.
+//! - [`Database`] is a [`Pinned`] grain owning the silo's one [`Connection`] to
+//!   the database. It implements the [`DatabaseApi`] capability, whose messages
+//!   are byte operations on rows: [`LoadRow`], [`SaveRow`] and [`ClearRow`]. It
+//!   knows nothing about grains or codecs.
+//! - [`StoreGrain`] is the [`StoreApi<G>`] grain of one stored grain type `G`,
+//!   handed out by a [`TursoStore`]. It encodes and decodes `G` and its key
+//!   with the store's codec and asks the database grain of its silo to read and
+//!   write the bytes, through [`LocalOnSilo`] or [`OnSilo`]. One pinned
+//!   instance per silo serves every key of `G`, learning which grain a turn is
+//!   about from its context's [`Activation`] id.
 //!
 //! A silo hosts the database grain once, serving the [`DatabaseApi`] key
 //! `()`, next to one store grain per stored type:
@@ -60,18 +60,42 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::error::Error;
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::marker::PhantomData;
 
-use teatro_core::runtime::{
-    Access, Codec, Decode, Dispatch, Encode, Fingerprint, LocalDispatch, Respond,
-};
-use teatro_core::{
-    Accepts, Activation, Grain, GrainInterface, LocalOnSilo, Message, NoReply, OnSilo, Pinned,
-    SiloOnly, Virtual,
-};
-use teatro_system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
-use turso::{Builder, Connection, IntoParams, Row, Value};
+use teatro_core::Accepts;
+use teatro_core::Activation;
+use teatro_core::Grain;
+use teatro_core::GrainInterface;
+use teatro_core::LocalOnSilo;
+use teatro_core::Message;
+use teatro_core::NoReply;
+use teatro_core::OnSilo;
+use teatro_core::Pinned;
+use teatro_core::SiloOnly;
+use teatro_core::Virtual;
+use teatro_core::runtime::Access;
+use teatro_core::runtime::Codec;
+use teatro_core::runtime::Decode;
+use teatro_core::runtime::Dispatch;
+use teatro_core::runtime::Encode;
+use teatro_core::runtime::Fingerprint;
+use teatro_core::runtime::LocalDispatch;
+use teatro_core::runtime::Respond;
+use teatro_system::Clear;
+use teatro_system::Conflict;
+use teatro_system::ETag;
+use teatro_system::Load;
+use teatro_system::Save;
+use teatro_system::Saved;
+use teatro_system::StoreApi;
+use teatro_system::StoreRequest;
+use turso::Builder;
+use turso::Connection;
+use turso::IntoParams;
+use turso::Row;
+use turso::Value;
 
 /// Store settings with the default compile-time defaults.
 pub type TursoConfig = TursoConfigWith;

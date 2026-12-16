@@ -2,20 +2,19 @@
 //! silo's local clients, with the subscribers of each stream kept by one
 //! virtual grain of the cluster.
 //!
-//! - [`Publisher`] serves [`TopicApi`] on every silo: it hands each item to
-//!   the [`Stream`] of its key.
+//! - [`Publisher`] serves [`TopicApi`] on every silo: it hands each item to the
+//!   [`Stream`] of its key.
 //! - [`Subscriber`] serves [`SubscriptionApi`] on every silo: it hands each
 //!   subscription to the [`Stream`] of its key.
 //! - [`Stream`] is the virtual grain behind [`StreamApi`]: it keeps the
-//!   stream's subscribers, encoded, as part of its state, so they survive
-//!   the silos that made them, and hands each item, typed, to the
-//!   [`Locals`] of its own silo.
+//!   stream's subscribers, encoded, as part of its state, so they survive the
+//!   silos that made them, and hands each item, typed, to the [`Locals`] of its
+//!   own silo.
 //! - [`Locals`] serves [`LocalStreamApi`] on every silo: it keeps the typed
 //!   subscriptions made on its silo. Given an item, it delivers it without
-//!   encoding to the subscribers it knows, and encodes it once for the
-//!   others, which get it in a
-//!   [`Kind::Delivery`](teatro::system::Kind::Delivery) frame their silo
-//!   rebuilds with [`DecodeRequest::decode_delivery`].
+//!   encoding to the subscribers it knows, and encodes it once for the others,
+//!   which get it in a [`Kind::Delivery`](teatro::system::Kind::Delivery) frame
+//!   their silo rebuilds with [`DecodeRequest::decode_delivery`].
 //!
 //! Grains subscribe through [`LocalSubscriptions`] or [`Subscriptions`] on
 //! their context, which attach a typed subscription to the [`Locals`] of
@@ -33,26 +32,64 @@ use core::future::Future;
 use core::hash::Hash;
 use core::marker::PhantomData;
 
-use teatro::runtime::{
-    Access, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint, LocalDispatch,
-    Respond,
-};
-use teatro::system::{
-    Continuation, Delivery, Frame, Header, Kind, LocalSubscriptions, Publish, Spawn as Run,
-    SpawnApi, Subscribe, SubscriptionApi, SubscriptionRequest, Subscriptions, Topic, TopicApi,
-    Unsubscribe,
-};
-use teatro::{
-    Accepts, Activation as _, Anywhere, Grain, GrainId, GrainInterface, InterfaceId,
-    LocalMessenger, LocalOnSilo, Message, Messenger, NoReply, OnSilo, Pinned, Remote, SiloOnly,
-    Undelivered, Virtual,
-};
+use teatro::Accepts;
+use teatro::Activation as _;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::InterfaceId;
+use teatro::LocalMessenger;
+use teatro::LocalOnSilo;
+use teatro::Message;
+use teatro::Messenger;
+use teatro::NoReply;
+use teatro::OnSilo;
+use teatro::Pinned;
+use teatro::Remote;
+use teatro::SiloOnly;
+use teatro::Undelivered;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeRequest;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Continuation;
+use teatro::system::Delivery;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
+use teatro::system::LocalSubscriptions;
+use teatro::system::Publish;
+use teatro::system::Spawn as Run;
+use teatro::system::SpawnApi;
+use teatro::system::Subscribe;
+use teatro::system::SubscriptionApi;
+use teatro::system::SubscriptionRequest;
+use teatro::system::Subscriptions;
+use teatro::system::Topic;
+use teatro::system::TopicApi;
+use teatro::system::Unsubscribe;
 
-use crate::binding::{LocalTask, Route, SendTask, Silo};
-use crate::cluster::{BufferOf, CodecOf, PeerOf, encode};
-use crate::context::{Client, Cx};
-use crate::delivery::{local, shared};
-use crate::host::{Envelope, Sink};
+use crate::binding::LocalTask;
+use crate::binding::Route;
+use crate::binding::SendTask;
+use crate::binding::Silo;
+use crate::cluster::BufferOf;
+use crate::cluster::CodecOf;
+use crate::cluster::PeerOf;
+use crate::cluster::encode;
+use crate::context::Client;
+use crate::context::Cx;
+use crate::delivery::local;
+use crate::delivery::shared;
+use crate::host::Envelope;
+use crate::host::Sink;
 
 /// The subscribers of the streams of topic `T`, kept in buffers of type
 /// `B`: one virtual grain per stream, wherever the cluster places it.

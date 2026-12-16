@@ -3,10 +3,15 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::time::Duration;
 
+use teatro_core::Accepts;
+use teatro_core::Activation;
+use teatro_core::GrainId;
+use teatro_core::GrainInterface;
+use teatro_core::InterfaceId;
+use teatro_core::Message;
+use teatro_core::SiloOnly;
+use teatro_core::Undelivered;
 use teatro_core::runtime::Fingerprint;
-use teatro_core::{
-    Accepts, Activation, GrainId, GrainInterface, InterfaceId, Message, SiloOnly, Undelivered,
-};
 use xxhash_rust::const_xxh64::xxh64;
 
 /// The name of a reminder, unique per grain: a 64-bit hash of its text,

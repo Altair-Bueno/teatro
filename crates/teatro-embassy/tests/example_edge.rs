@@ -4,23 +4,56 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use core::future::{Future, ready};
-use core::pin::{Pin, pin};
+use core::future::Future;
+use core::future::ready;
+use core::pin::Pin;
+use core::pin::pin;
 use core::time::Duration;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self};
 
-use embassy_executor::{Executor, Spawner};
-use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
-use example_cloud_to_things::api::{DeviceApi, DeviceId, GetPower, HvacBusApi, Power, SetPower};
-use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER, VERIFY_AFTER};
+use embassy_executor::Executor;
+use embassy_executor::Spawner;
+use embedded_hal_async::i2c::ErrorKind;
+use embedded_hal_async::i2c::ErrorType;
+use embedded_hal_async::i2c::I2c;
+use embedded_hal_async::i2c::Operation;
+use example_cloud_to_things::api::DeviceApi;
+use example_cloud_to_things::api::DeviceId;
+use example_cloud_to_things::api::GetPower;
+use example_cloud_to_things::api::HvacBusApi;
+use example_cloud_to_things::api::Power;
+use example_cloud_to_things::api::SetPower;
+use example_cloud_to_things::edge::Device;
+use example_cloud_to_things::edge::HvacBus;
+use example_cloud_to_things::edge::POWER_REGISTER;
+use example_cloud_to_things::edge::VERIFY_AFTER;
 use futures_executor::block_on;
-use futures_util::future::{Either, select};
-use teatro::system::{Load, SpawnApi, StoreApi, TimerApi};
-use teatro::{GrainId, NoReply, Undelivered};
-use teatro_embassy::{Embassy, MemoryStore, Tasks, Timers, drive};
-use teatro_silo::{
-    Binding as _, Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local,
-};
+use futures_util::future::Either;
+use futures_util::future::select;
+use teatro::GrainId;
+use teatro::NoReply;
+use teatro::Undelivered;
+use teatro::system::Load;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::TimerApi;
+use teatro_embassy::Embassy;
+use teatro_embassy::MemoryStore;
+use teatro_embassy::Tasks;
+use teatro_embassy::Timers;
+use teatro_embassy::drive;
+use teatro_silo::Binding as _;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::LocalTask;
+use teatro_silo::Route;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::local;
 
 /// What the unit saw happen to its power register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

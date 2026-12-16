@@ -6,18 +6,41 @@
 extern crate alloc;
 
 use core::convert::Infallible;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 use std::sync::mpsc;
 
-use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
-use teatro::system::{SpawnApi, Start, Stop, TimerApi};
-use teatro::{Accepts, Anywhere, Grain, GrainId, GrainInterface, Message, Pinned};
-use teatro_silo::{
-    Binding, Boot, Client, Host, HostConfig, LocalTask, Route, SendTask, Silo, SiloConfig, local,
-    shared,
-};
-use teatro_tokio::{Timers, Tokio, TokioLocal};
+use teatro::Accepts;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::SpawnApi;
+use teatro::system::Start;
+use teatro::system::Stop;
+use teatro::system::TimerApi;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::LocalTask;
+use teatro_silo::Route;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::local;
+use teatro_silo::shared;
+use teatro_tokio::Timers;
+use teatro_tokio::Tokio;
+use teatro_tokio::TokioLocal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tick;

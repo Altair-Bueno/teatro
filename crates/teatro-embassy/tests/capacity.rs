@@ -6,11 +6,20 @@ use core::pin::pin;
 use core::time::Duration;
 
 use futures_executor::block_on;
-use futures_util::future::{Either, join_all, select};
+use futures_util::future::Either;
+use futures_util::future::join_all;
+use futures_util::future::select;
 use teatro::GrainId;
-use teatro_embassy::{Embassy, drive};
-use teatro_silo::conformance::{Add, CounterApi, Get, Kit};
-use teatro_silo::{Binding as _, Client, Silo as _, SpawnLocal as _};
+use teatro_embassy::Embassy;
+use teatro_embassy::drive;
+use teatro_silo::Binding as _;
+use teatro_silo::Client;
+use teatro_silo::Silo as _;
+use teatro_silo::SpawnLocal as _;
+use teatro_silo::conformance::Add;
+use teatro_silo::conformance::CounterApi;
+use teatro_silo::conformance::Get;
+use teatro_silo::conformance::Kit;
 
 #[test]
 fn senders_wait_for_an_unbounded_activator_mailbox_holding_n_requests() {

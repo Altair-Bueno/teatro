@@ -3,13 +3,13 @@
 //! Two bindings share tokio's channels and timers and differ in how they
 //! spawn activations:
 //!
-//! - [`Tokio`] spawns on a runtime through its [`Handle`], from any thread,
-//!   for grains implementing [`Dispatch`](teatro::runtime::Dispatch),
-//!   hosted with [`shared`](teatro_silo::shared).
-//! - [`TokioLocal`] spawns on a [`LocalSet`] it owns, for grains
-//!   implementing [`LocalDispatch`](teatro::runtime::LocalDispatch), hosted
-//!   with [`local`](teatro_silo::local). Activations run while the set is
-//!   driven with [`TokioLocal::run_until`].
+//! - [`Tokio`] spawns on a runtime through its [`Handle`], from any thread, for
+//!   grains implementing [`Dispatch`](teatro::runtime::Dispatch), hosted with
+//!   [`shared`](teatro_silo::shared).
+//! - [`TokioLocal`] spawns on a [`LocalSet`] it owns, for grains implementing
+//!   [`LocalDispatch`](teatro::runtime::LocalDispatch), hosted with
+//!   [`local`](teatro_silo::local). Activations run while the set is driven
+//!   with [`TokioLocal::run_until`].
 //!
 //! [`TokioLocal`] does not use [`tokio::task::spawn_local`], which panics
 //! outside a [`LocalSet`]: spawning on the owned set works from any context,
@@ -33,14 +33,21 @@ use alloc::rc::Rc;
 use core::future::Future;
 use core::time::Duration;
 
-use teatro_silo::{Binding, LocalTask, SendTask, Spawn, SpawnLocal};
-use tokio::runtime::{Handle, TryCurrentError};
-use tokio::task::{JoinHandle, LocalSet};
-use tokio::time::{Instant, Sleep};
-
+use teatro_silo::Binding;
+use teatro_silo::LocalTask;
+use teatro_silo::SendTask;
+use teatro_silo::Spawn;
+use teatro_silo::SpawnLocal;
+pub use teatro_std::MemoryStore;
 pub use teatro_std::StdChannels;
-pub use teatro_std::{MemoryStore, entropy};
+pub use teatro_std::entropy;
 pub use timers::Timers;
+use tokio::runtime::Handle;
+use tokio::runtime::TryCurrentError;
+use tokio::task::JoinHandle;
+use tokio::task::LocalSet;
+use tokio::time::Instant;
+use tokio::time::Sleep;
 
 /// The clock of the runtime behind a handle, read in that runtime's context
 /// so that paused time applies on every thread.

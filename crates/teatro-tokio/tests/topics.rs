@@ -3,28 +3,73 @@
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
-use core::future::{Future, poll_fn, ready};
+use core::future::Future;
+use core::future::poll_fn;
+use core::future::ready;
 use core::time::Duration;
 
+use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use teatro::runtime::{
-    Access, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint, Respond,
-};
-use teatro::system::{
-    Delivery, Presence, Publish, Receive, Silos, SpawnApi, StoreApi, SubscriptionApi,
-    Subscriptions, Topic, TopicApi,
-};
-use teatro::{
-    Accepts, Activation as _, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply,
-};
-use teatro_silo::conformance::{KitClaims, KitClaimsApi, KitDirectory, KitLink, KitPeer};
-use teatro_silo::{
-    Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Cx, Exposed, Host, HostConfig,
-    Joining, LocalStreamApi, Locals, Network, Publisher, Route, SendTask, Silo, SiloConfig, Stream,
-    StreamApi, Subscriber, shared,
-};
-use teatro_tokio::{MemoryStore, StdChannels, Tokio};
+use teatro::Accepts;
+use teatro::Activation as _;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::runtime::Access;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeRequest;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Respond;
+use teatro::system::Delivery;
+use teatro::system::Presence;
+use teatro::system::Publish;
+use teatro::system::Receive;
+use teatro::system::Silos;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::SubscriptionApi;
+use teatro::system::Subscriptions;
+use teatro::system::Topic;
+use teatro::system::TopicApi;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::Cluster;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Cx;
+use teatro_silo::Exposed;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::LocalStreamApi;
+use teatro_silo::Locals;
+use teatro_silo::Network;
+use teatro_silo::Publisher;
+use teatro_silo::Route;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::Stream;
+use teatro_silo::StreamApi;
+use teatro_silo::Subscriber;
+use teatro_silo::conformance::KitClaims;
+use teatro_silo::conformance::KitClaimsApi;
+use teatro_silo::conformance::KitDirectory;
+use teatro_silo::conformance::KitLink;
+use teatro_silo::conformance::KitPeer;
+use teatro_silo::shared;
+use teatro_tokio::MemoryStore;
+use teatro_tokio::StdChannels;
+use teatro_tokio::Tokio;
 
 /// Encodes with postcard whatever serde can.
 #[derive(Debug, Clone, Copy, Default)]

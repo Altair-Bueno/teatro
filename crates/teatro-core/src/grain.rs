@@ -1,9 +1,13 @@
 use core::fmt;
 use core::future::Future;
-use core::hash::{Hash, Hasher};
+use core::hash::Hash;
+use core::hash::Hasher;
 use core::time::Duration;
 
-use crate::{InterfaceId, Placement, SingleActivation, Worker};
+use crate::InterfaceId;
+use crate::Placement;
+use crate::SingleActivation;
+use crate::Worker;
 
 /// A typed message.
 ///
@@ -318,8 +322,8 @@ pub trait Dispatch<C, R>: Grain + Send + Sync {
 /// any other: a device grain can re-apply its stored state to the hardware.
 /// Only runtimes send it: it has no wire encoding, and runtimes build it
 /// with [`runtime::activated`](crate::runtime::activated) and find out
-/// whether a grain wants it through `LocalDispatch::activated`. A grain that must
-/// wake up after its silo restarts registers a reminder: the reminder's
+/// whether a grain wants it through `LocalDispatch::activated`. A grain that
+/// must wake up after its silo restarts registers a reminder: the reminder's
 /// delivery activates it, and `Activated` runs first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Activated(());

@@ -9,18 +9,56 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use hashbrown::HashMap;
-use teatro::runtime::{Access, Dispatch, Encode, Fingerprint, LocalDispatch, Respond};
-use teatro::system::{Claim, Claimed, Locate, Release, Spawn as Run, SpawnApi};
-use teatro::{Accepts, Grain, GrainInterface, InterfaceId, Message, NoReply, Pinned, SiloOnly};
+use teatro::Accepts;
+use teatro::Grain;
+use teatro::GrainInterface;
+use teatro::InterfaceId;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::SiloOnly;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Claim;
+use teatro::system::Claimed;
+use teatro::system::Locate;
+use teatro::system::Release;
+use teatro::system::Spawn as Run;
+use teatro::system::SpawnApi;
 
-use crate::binding::{Binding as _, Capacity, Channels as _, LocalTask, Route, SendTask, Silo};
-use crate::cluster::{BufferOf, CodecOf, PeerOf, encode};
-use crate::config::{Locating, SiloSettings as _};
-use crate::context::{Cx, Responder, downcast};
-use crate::host::{
-    Activate, Allows, ChannelsOf, Done, Envelope, Finished, Lineage, Mailbox, Reply, Resolved,
-    Resolver, Sink, Stopper,
-};
+use crate::binding::Binding as _;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
+use crate::binding::LocalTask;
+use crate::binding::Route;
+use crate::binding::SendTask;
+use crate::binding::Silo;
+use crate::cluster::BufferOf;
+use crate::cluster::CodecOf;
+use crate::cluster::PeerOf;
+use crate::cluster::encode;
+use crate::config::Locating;
+use crate::config::SiloSettings as _;
+use crate::context::Cx;
+use crate::context::Responder;
+use crate::context::downcast;
+use crate::host::Activate;
+use crate::host::Allows;
+use crate::host::ChannelsOf;
+use crate::host::Done;
+use crate::host::Envelope;
+use crate::host::Finished;
+use crate::host::Lineage;
+use crate::host::Mailbox;
+use crate::host::Reply;
+use crate::host::Resolved;
+use crate::host::Resolver;
+use crate::host::Sink;
+use crate::host::Stopper;
 
 /// The activator of interface `I` on silo `S`: the pinned grain that owns
 /// the silo's activations of `I`, starting them on demand and telling
@@ -1049,24 +1087,93 @@ enum Step<I: GrainInterface, S: Silo, W, A> {
 }
 
 mod local_flavor {
-    use super::{
-        Access, Activator, ActivatorApi, ActivatorRequest, Box, BufferOf, Claim, CodecOf, Cx,
-        Encode, Envelope, Fingerprint, Future, GrainInterface, Hash, Infallible, LocalDispatch,
-        LocalTask, Locate, Message, NoReply, PeerOf, Plan, Release, Reply, Responder, Route, Run,
-        Seed, Settled, Settlement, Silo, Sink, SpawnApi, Step, claimed, encoded_key, located,
-    };
+    use super::Access;
+    use super::Activator;
+    use super::ActivatorApi;
+    use super::ActivatorRequest;
+    use super::Box;
+    use super::BufferOf;
+    use super::Claim;
+    use super::CodecOf;
+    use super::Cx;
+    use super::Encode;
+    use super::Envelope;
+    use super::Fingerprint;
+    use super::Future;
+    use super::GrainInterface;
+    use super::Hash;
+    use super::Infallible;
+    use super::LocalDispatch;
+    use super::LocalTask;
+    use super::Locate;
+    use super::Message;
+    use super::NoReply;
+    use super::PeerOf;
+    use super::Plan;
+    use super::Release;
+    use super::Reply;
+    use super::Responder;
+    use super::Route;
+    use super::Run;
+    use super::Seed;
+    use super::Settled;
+    use super::Settlement;
+    use super::Silo;
+    use super::Sink;
+    use super::SpawnApi;
+    use super::Step;
+    use super::claimed;
+    use super::encoded_key;
+    use super::located;
 
     dispatch!(LocalDispatch, LocalTask, local, [], [I::Key: Send,]);
 }
 
 mod shared_flavor {
-    use super::{
-        Access, Activator, ActivatorApi, ActivatorRequest, Box, BufferOf, ChannelsOf, Claim,
-        CodecOf, Cx, Dispatch, Done, Encode, Envelope, Fingerprint, Finished, Future,
-        GrainInterface, Hash, Infallible, Locate, Mailbox, Message, NoReply, PeerOf, Plan, Release,
-        Reply, Resolver, Responder, Route, Run, Seed, SendTask, Settled, Settlement, Silo, Sink,
-        SpawnApi, Step, Stopper, claimed, encoded_key, located,
-    };
+    use super::Access;
+    use super::Activator;
+    use super::ActivatorApi;
+    use super::ActivatorRequest;
+    use super::Box;
+    use super::BufferOf;
+    use super::ChannelsOf;
+    use super::Claim;
+    use super::CodecOf;
+    use super::Cx;
+    use super::Dispatch;
+    use super::Done;
+    use super::Encode;
+    use super::Envelope;
+    use super::Fingerprint;
+    use super::Finished;
+    use super::Future;
+    use super::GrainInterface;
+    use super::Hash;
+    use super::Infallible;
+    use super::Locate;
+    use super::Mailbox;
+    use super::Message;
+    use super::NoReply;
+    use super::PeerOf;
+    use super::Plan;
+    use super::Release;
+    use super::Reply;
+    use super::Resolver;
+    use super::Responder;
+    use super::Route;
+    use super::Run;
+    use super::Seed;
+    use super::SendTask;
+    use super::Settled;
+    use super::Settlement;
+    use super::Silo;
+    use super::Sink;
+    use super::SpawnApi;
+    use super::Step;
+    use super::Stopper;
+    use super::claimed;
+    use super::encoded_key;
+    use super::located;
 
     dispatch!(
         Dispatch,

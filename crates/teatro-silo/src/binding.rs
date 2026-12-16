@@ -2,12 +2,14 @@ use alloc::boxed::Box;
 use core::future::Future;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::Context;
+use core::task::Poll;
 use core::time::Duration;
 
 use teatro::GrainInterface;
 
-use crate::cluster::{Cluster, Network};
+use crate::cluster::Cluster;
+use crate::cluster::Network;
 use crate::config::SiloSettings;
 use crate::host::Host;
 

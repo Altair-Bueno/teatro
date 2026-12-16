@@ -20,23 +20,23 @@
 //! # Turns
 //!
 //! - A virtual grain is loaded from its store when first addressed. It is
-//!   activated from [`Default`] only when the store answers that it was
-//!   never stored; when the load produces no reply, everything queued for
-//!   it is answered with [`NoReply`](teatro::NoReply).
-//! - Read requests run alongside each other; a write request runs alone,
-//!   and the grain is saved after it, whatever its outcome. Its reply leaves
-//!   only once the save succeeded. A turn that succeeds may choose another
-//!   [`Persistence`](teatro::Persistence) through
-//!   [`Persist`](teatro::Persist): a skipped turn replies at once and keeps
-//!   its entity tag; a deferred one replies at once and is saved later,
-//!   within the bounds its host sets, by the next turn that saves, or
-//!   before the activation ends. A failed or conflicting save ends the
-//!   activation, so the next request reloads the stored value.
-//! - A long run of overlapping read turns delays a due save of deferred
-//!   turns until it ends.
-//! - Expired requests are answered with [`NoReply`](teatro::NoReply)
-//!   without running, and awaited replies resolve to it after the silo's
-//!   response timeout.
+//!   activated from [`Default`] only when the store answers that it was never
+//!   stored; when the load produces no reply, everything queued for it is
+//!   answered with [`NoReply`](teatro::NoReply).
+//! - Read requests run alongside each other; a write request runs alone, and
+//!   the grain is saved after it, whatever its outcome. Its reply leaves only
+//!   once the save succeeded. A turn that succeeds may choose another
+//!   [`Persistence`](teatro::Persistence) through [`Persist`](teatro::Persist):
+//!   a skipped turn replies at once and keeps its entity tag; a deferred one
+//!   replies at once and is saved later, within the bounds its host sets, by
+//!   the next turn that saves, or before the activation ends. A failed or
+//!   conflicting save ends the activation, so the next request reloads the
+//!   stored value.
+//! - A long run of overlapping read turns delays a due save of deferred turns
+//!   until it ends.
+//! - Expired requests are answered with [`NoReply`](teatro::NoReply) without
+//!   running, and awaited replies resolve to it after the silo's response
+//!   timeout.
 //!
 //! # Delivery
 //!
@@ -89,33 +89,103 @@ mod placement;
 mod spawner;
 mod topic;
 
-pub use activation::{local, shared};
-pub use activator::{
-    Activator, ActivatorApi, ActivatorRequest, Drain, Evict, Fence, Relocated, Resolve, Retired,
-    Settled, Settlement,
-};
-pub use binding::{
-    Binding, Capacity, Channels, LocalTask, Route, SendChannels, SendTask, Silo, Spawn, SpawnLocal,
-};
-pub use cluster::{
-    Answer, Awaits, BufferOf, Calls, CallsApi, CallsRequest, Cluster, CodecOf, Decoder, Directory,
-    Expect, Exposed, Forget, Ingress, Ingresses, Joining, Links, Loss, Network, OnUndelivered,
-    PeerOf, Replies, Sends, Standalone, Undeliverable, Unencodable,
-};
-pub use config::{
-    ClusterConfig, ClusterConfigWith, ClusterSettings, HostConfig, HostConfigWith, HostSettings,
-    SiloConfig, SiloConfigWith, SiloSettings,
-};
-pub use context::{Awaiting, Client, Cx, LocalPending, Responder, SendPending};
-pub use driver::{LocalDriver, LocalTasks};
-pub use host::{
-    Boot, Done, Envelope, Fencer, Finished, Host, Inbox, Mailbox, Reply, ReplyReceiver,
-    ReplySender, Resolution, Resolved, Resolver, Running, Stop, Stopper,
-};
+pub use activation::local;
+pub use activation::shared;
+pub use activator::Activator;
+pub use activator::ActivatorApi;
+pub use activator::ActivatorRequest;
+pub use activator::Drain;
+pub use activator::Evict;
+pub use activator::Fence;
+pub use activator::Relocated;
+pub use activator::Resolve;
+pub use activator::Retired;
+pub use activator::Settled;
+pub use activator::Settlement;
+pub use binding::Binding;
+pub use binding::Capacity;
+pub use binding::Channels;
+pub use binding::LocalTask;
+pub use binding::Route;
+pub use binding::SendChannels;
+pub use binding::SendTask;
+pub use binding::Silo;
+pub use binding::Spawn;
+pub use binding::SpawnLocal;
+pub use cluster::Answer;
+pub use cluster::Awaits;
+pub use cluster::BufferOf;
+pub use cluster::Calls;
+pub use cluster::CallsApi;
+pub use cluster::CallsRequest;
+pub use cluster::Cluster;
+pub use cluster::CodecOf;
+pub use cluster::Decoder;
+pub use cluster::Directory;
+pub use cluster::Expect;
+pub use cluster::Exposed;
+pub use cluster::Forget;
+pub use cluster::Ingress;
+pub use cluster::Ingresses;
+pub use cluster::Joining;
+pub use cluster::Links;
+pub use cluster::Loss;
+pub use cluster::Network;
+pub use cluster::OnUndelivered;
+pub use cluster::PeerOf;
+pub use cluster::Replies;
+pub use cluster::Sends;
+pub use cluster::Standalone;
+pub use cluster::Undeliverable;
+pub use cluster::Unencodable;
+pub use config::ClusterConfig;
+pub use config::ClusterConfigWith;
+pub use config::ClusterSettings;
+pub use config::HostConfig;
+pub use config::HostConfigWith;
+pub use config::HostSettings;
+pub use config::SiloConfig;
+pub use config::SiloConfigWith;
+pub use config::SiloSettings;
+pub use context::Awaiting;
+pub use context::Client;
+pub use context::Cx;
+pub use context::LocalPending;
+pub use context::Responder;
+pub use context::SendPending;
+pub use driver::LocalDriver;
+pub use driver::LocalTasks;
+pub use host::Boot;
+pub use host::Done;
+pub use host::Envelope;
+pub use host::Fencer;
+pub use host::Finished;
+pub use host::Host;
+pub use host::Inbox;
+pub use host::Mailbox;
+pub use host::Reply;
+pub use host::ReplyReceiver;
+pub use host::ReplySender;
+pub use host::Resolution;
+pub use host::Resolved;
+pub use host::Resolver;
+pub use host::Running;
+pub use host::Stop;
+pub use host::Stopper;
 pub use placement::Placed;
-pub use spawner::{Refused, Spawner};
+pub use spawner::Refused;
+pub use spawner::Spawner;
 pub use teatro::runtime::activated;
-pub use topic::{
-    Attach, Attachment, Detach, EncodeItem, Fanout, LocalStreamApi, LocalStreamRequest, Locals,
-    Publisher, Stream, StreamApi, StreamRequest, Subscriber,
-};
+pub use topic::Attach;
+pub use topic::Attachment;
+pub use topic::Detach;
+pub use topic::EncodeItem;
+pub use topic::Fanout;
+pub use topic::LocalStreamApi;
+pub use topic::LocalStreamRequest;
+pub use topic::Locals;
+pub use topic::Publisher;
+pub use topic::Stream;
+pub use topic::StreamApi;
+pub use topic::StreamRequest;
+pub use topic::Subscriber;

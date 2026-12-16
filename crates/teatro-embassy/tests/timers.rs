@@ -1,19 +1,43 @@
 //! Timers deliver periodically until stopped.
 
 use core::convert::Infallible;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::pin::pin;
 use core::time::Duration;
 
 use futures_executor::block_on;
-use futures_util::future::{Either, select};
-use teatro::runtime::{Access, LocalDispatch, Respond};
-use teatro::system::{SpawnApi, Start, Stop, TimerApi};
-use teatro::{Accepts, Activation, Grain, GrainId, GrainInterface, Message, Pinned, SiloOnly};
-use teatro_embassy::{Embassy, Tasks, Timers, drive};
-use teatro_silo::{
-    Binding as _, Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local,
-};
+use futures_util::future::Either;
+use futures_util::future::select;
+use teatro::Accepts;
+use teatro::Activation;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::Pinned;
+use teatro::SiloOnly;
+use teatro::runtime::Access;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::SpawnApi;
+use teatro::system::Start;
+use teatro::system::Stop;
+use teatro::system::TimerApi;
+use teatro_embassy::Embassy;
+use teatro_embassy::Tasks;
+use teatro_embassy::Timers;
+use teatro_embassy::drive;
+use teatro_silo::Binding as _;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::LocalTask;
+use teatro_silo::Route;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::local;
 
 #[derive(Debug, Clone, Copy)]
 struct Tick;

@@ -4,7 +4,10 @@
     reason = "rustc's unreachable_pub asks for the opposite"
 )]
 
-use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+use serde::Deserialize as _;
+use serde::Deserializer;
+use serde::Serialize as _;
+use serde::Serializer;
 use teatro_core::runtime::Fingerprint;
 
 #[expect(

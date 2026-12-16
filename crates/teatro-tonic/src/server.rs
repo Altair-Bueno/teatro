@@ -6,18 +6,31 @@ use std::io;
 
 use bytes::Bytes;
 use teatro::system::IngressApi;
-use teatro_silo::{Binding, Boot, Client, Cluster, Envelope, Mailbox, SendChannels, Silo};
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Cluster;
+use teatro_silo::Envelope;
+use teatro_silo::Mailbox;
+use teatro_silo::SendChannels;
+use teatro_silo::Silo;
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
 use tonic::transport::Server;
-use tonic::{Request, Response, Status};
 use tonic_health::ServingStatus;
 use tonic_health::pb::health_server::HealthServer;
-use tonic_health::server::{HealthReporter, HealthService};
+use tonic_health::server::HealthReporter;
+use tonic_health::server::HealthService;
 
 use crate::config::TonicSettings;
-use crate::proto::link_server::{Link, LinkServer};
-use crate::proto::{Accepted, Delivery};
-use crate::wire::{self, Peer};
+use crate::proto::Accepted;
+use crate::proto::Delivery;
+use crate::proto::link_server::Link;
+use crate::proto::link_server::LinkServer;
+use crate::wire::Peer;
+use crate::wire::{self};
 
 /// Why a silo's server stopped.
 #[derive(Debug)]

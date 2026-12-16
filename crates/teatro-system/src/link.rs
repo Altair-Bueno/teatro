@@ -2,8 +2,11 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::time::Duration;
 
+use teatro_core::Accepts;
+use teatro_core::GrainInterface;
+use teatro_core::Message;
+use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
-use teatro_core::{Accepts, GrainInterface, Message, SiloOnly};
 
 /// What a frame carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

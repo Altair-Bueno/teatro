@@ -3,11 +3,11 @@
 //!
 //! - [`Threads`] runs activations on a thread pool, for grains implementing
 //!   [`Dispatch`](teatro::runtime::Dispatch).
-//! - [`Local`] runs them on a [`LocalPool`](futures_executor::LocalPool)
-//!   driven by the caller, for grains implementing
+//! - [`Local`] runs them on a [`LocalPool`](futures_executor::LocalPool) driven
+//!   by the caller, for grains implementing
 //!   [`LocalDispatch`](teatro::runtime::LocalDispatch).
-//! - [`StdChannels`] carries their messages over tokio's runtime-free
-//!   `mpsc` channels.
+//! - [`StdChannels`] carries their messages over tokio's runtime-free `mpsc`
+//!   channels.
 //! - [`block_on`] lets synchronous code wait for a silo, such as a client
 //!   awaiting a reply.
 //! - [`MemoryStore`] and [`Timers`] are system grains kept in memory.
@@ -22,13 +22,20 @@ mod timers;
 use core::time::Duration;
 use std::time::Instant;
 
-use futures_executor::{LocalSpawner, ThreadPool};
-use futures_util::task::{LocalSpawn as _, LocalSpawnExt as _};
-use teatro_silo::{Binding, LocalTask, SendTask, Spawn, SpawnLocal};
-
-pub use channels::{MAX_BOUNDED, StdChannels};
-pub use futures_executor::{LocalPool, block_on};
+pub use channels::MAX_BOUNDED;
+pub use channels::StdChannels;
+pub use futures_executor::LocalPool;
+use futures_executor::LocalSpawner;
+use futures_executor::ThreadPool;
+pub use futures_executor::block_on;
+use futures_util::task::LocalSpawn as _;
+use futures_util::task::LocalSpawnExt as _;
 pub use store::MemoryStore;
+use teatro_silo::Binding;
+use teatro_silo::LocalTask;
+use teatro_silo::SendTask;
+use teatro_silo::Spawn;
+use teatro_silo::SpawnLocal;
 pub use timers::Timers;
 
 /// A random correlation id from the operating system, for

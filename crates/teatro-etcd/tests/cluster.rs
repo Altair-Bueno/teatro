@@ -8,37 +8,89 @@
     reason = "test fixtures fail loudly and say why they skip"
 )]
 
-use core::future::{Future, poll_fn, ready};
+use core::future::Future;
+use core::future::poll_fn;
+use core::future::ready;
 use core::task::Poll;
 use core::time::Duration;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Instant;
 
+use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use teatro::runtime::{
-    Access, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint,
-    LocalDispatch, Respond,
-};
-use teatro::system::{
-    Advertise, Claim, Claimed, DirectoryApi, Eligible, Lapsed, Locate, Presence, Publish, Receive,
-    Release, Silos, SpawnApi, StoreApi, TopicApi,
-};
-use teatro::{
-    Accepts, Activated, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply, Pinned, Virtual,
-};
-use teatro_etcd::{EtcdConfig, EtcdDirectory, Presences, Publisher, Revoker};
-use teatro_silo::conformance::{KitLink, KitPeer};
-use teatro_silo::{
-    Boot, Capacity, Channels, Client, Cluster, ClusterConfig, ClusterSettings as _, Exposed, Host,
-    HostConfig, Joining, Network, Route, Running, SendTask, Silo, SiloConfig, shared,
-};
-use teatro_tokio::{MemoryStore, StdChannels, Tokio};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, Command};
-use tokio::task::{JoinHandle, JoinSet};
+use teatro::Accepts;
+use teatro::Activated;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeRequest;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Advertise;
+use teatro::system::Claim;
+use teatro::system::Claimed;
+use teatro::system::DirectoryApi;
+use teatro::system::Eligible;
+use teatro::system::Lapsed;
+use teatro::system::Locate;
+use teatro::system::Presence;
+use teatro::system::Publish;
+use teatro::system::Receive;
+use teatro::system::Release;
+use teatro::system::Silos;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::TopicApi;
+use teatro_etcd::EtcdConfig;
+use teatro_etcd::EtcdDirectory;
+use teatro_etcd::Presences;
+use teatro_etcd::Publisher;
+use teatro_etcd::Revoker;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::Cluster;
+use teatro_silo::ClusterConfig;
+use teatro_silo::ClusterSettings as _;
+use teatro_silo::Exposed;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::Network;
+use teatro_silo::Route;
+use teatro_silo::Running;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::conformance::KitLink;
+use teatro_silo::conformance::KitPeer;
+use teatro_silo::shared;
+use teatro_tokio::MemoryStore;
+use teatro_tokio::StdChannels;
+use teatro_tokio::Tokio;
+use tokio::io::AsyncBufReadExt as _;
+use tokio::io::BufReader;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::process::Child;
+use tokio::process::Command;
+use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Postcard;

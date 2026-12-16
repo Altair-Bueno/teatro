@@ -2,7 +2,11 @@ use core::error::Error;
 use core::fmt;
 use core::future::Future;
 
-use crate::{Accepts, GrainId, GrainInterface, Message, Remote};
+use crate::Accepts;
+use crate::GrainId;
+use crate::GrainInterface;
+use crate::Message;
+use crate::Remote;
 
 /// A message the framework could not take responsibility for, handed back to
 /// its sender so it can be retried or published elsewhere without cloning.

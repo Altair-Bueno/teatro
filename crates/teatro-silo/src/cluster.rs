@@ -12,18 +12,38 @@ use core::convert::Infallible;
 use core::fmt;
 use core::hash::Hash;
 
-use teatro::runtime::{Codec, Decode, Encode};
-use teatro::system::{DirectoryApi, IngressApi, LinkApi};
-pub use teatro::system::{Loss, Undeliverable};
-use teatro::{Anywhere, GrainInterface, Message, NextTo, SiloOnly, Worker};
+pub use calls::Answer;
+pub use calls::Calls;
+pub use calls::CallsApi;
+pub use calls::CallsRequest;
+pub use calls::Expect;
+pub use calls::Forget;
+pub use ingress::Exposed;
+pub use ingress::Ingress;
+pub(crate) use ingress::local;
+pub(crate) use ingress::outcome_frame;
+pub(crate) use ingress::route;
+pub(crate) use ingress::shared;
+use teatro::Anywhere;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NextTo;
+use teatro::SiloOnly;
+use teatro::Worker;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::Encode;
+use teatro::system::DirectoryApi;
+use teatro::system::IngressApi;
+use teatro::system::LinkApi;
+pub use teatro::system::Loss;
+pub use teatro::system::Undeliverable;
 
-pub use calls::{Answer, Calls, CallsApi, CallsRequest, Expect, Forget};
-pub use ingress::{Exposed, Ingress};
-pub(crate) use ingress::{local, outcome_frame, route, shared};
-
-use crate::binding::{Capacity, Silo};
+use crate::binding::Capacity;
+use crate::binding::Silo;
 use crate::config::ClusterSettings;
-use crate::host::{Host, Reply};
+use crate::host::Host;
+use crate::host::Reply;
 
 /// The types a silo's frames carry across its links.
 ///

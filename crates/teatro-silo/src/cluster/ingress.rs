@@ -6,13 +6,26 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use hashbrown::HashMap;
+use teatro::Grain;
+use teatro::Pinned;
 use teatro::runtime::Fingerprint;
-use teatro::system::{Continuation, Frame, Header, IngressApi, Kind, Receive};
-use teatro::{Grain, Pinned};
+use teatro::system::Continuation;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::IngressApi;
+use teatro::system::Kind;
+use teatro::system::Receive;
 
-use super::{BufferOf, Eligibility, Loss, OnUndelivered, PeerOf, Undeliverable};
+use super::BufferOf;
+use super::Eligibility;
+use super::Loss;
+use super::OnUndelivered;
+use super::PeerOf;
+use super::Undeliverable;
 use crate::binding::Silo;
-use crate::host::{Envelope, Relocate, Sink};
+use crate::host::Envelope;
+use crate::host::Relocate;
+use crate::host::Sink;
 
 /// Builds the task that delivers one incoming frame to its grain, telling
 /// the hooks given when it drops the frame.

@@ -1,22 +1,46 @@
 //! Grains hosted by cloud silos on a work-stealing executor.
 
 use alloc::collections::BTreeMap;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
+use teatro::Activation;
+use teatro::CallInto;
+use teatro::Caller;
+use teatro::Clock;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::Handle;
+use teatro::Messenger;
+use teatro::NoReply;
+use teatro::Query;
+use teatro::Stateless;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Respond;
+use teatro::system::Publish;
+use teatro::system::TopicApi;
 
-use teatro::runtime::{Access, Dispatch, Respond};
-use teatro::system::{Publish, TopicApi};
-use teatro::{
-    Activation, CallInto, Caller, Clock, Grain, GrainId, Handle, Messenger, NoReply, Query,
-    Stateless, Virtual,
-};
-
-use crate::api::{
-    DeadLetters, DeviceApi, DeviceDisconnected, DeviceId, GatewayApi, GatewayRequest,
-    GetDevicePower, GetPower, InstallationApi, InstallationRequest, PostPower, Power,
-    PowerReported, RefreshPower, SetDevicePower, SetPower, Timestamp,
-};
+use crate::api::DeadLetters;
+use crate::api::DeviceApi;
+use crate::api::DeviceDisconnected;
+use crate::api::DeviceId;
+use crate::api::GatewayApi;
+use crate::api::GatewayRequest;
+use crate::api::GetDevicePower;
+use crate::api::GetPower;
+use crate::api::InstallationApi;
+use crate::api::InstallationRequest;
+use crate::api::PostPower;
+use crate::api::Power;
+use crate::api::PowerReported;
+use crate::api::RefreshPower;
+use crate::api::SetDevicePower;
+use crate::api::SetPower;
+use crate::api::Timestamp;
 
 /// Stateless entry point for API requests about one installation.
 #[derive(Debug, Default)]

@@ -1,22 +1,44 @@
 //! Grains hosted by the edge silo of one device.
 
 use core::convert::Infallible;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 
-use embedded_hal_async::i2c::{ErrorKind, I2c};
-use serde::{Deserialize, Serialize};
-use teatro::runtime::{self, Access, LocalDispatch, Respond};
-use teatro::system::{Start, TimerApi};
-use teatro::{
-    Accepts, Activated, Activation, Grain, LocalForKey, LocalHandle, LocalOnSilo, LocalQuery,
-    Message, NoReply, Pinned, Virtual,
-};
+use embedded_hal_async::i2c::ErrorKind;
+use embedded_hal_async::i2c::I2c;
+use serde::Deserialize;
+use serde::Serialize;
+use teatro::Accepts;
+use teatro::Activated;
+use teatro::Activation;
+use teatro::Grain;
+use teatro::LocalForKey;
+use teatro::LocalHandle;
+use teatro::LocalOnSilo;
+use teatro::LocalQuery;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::runtime::{self};
+use teatro::system::Start;
+use teatro::system::TimerApi;
 
-use crate::api::{
-    DeviceApi, DeviceRequest, GetPower, HvacBusApi, HvacBusRequest, Power, ReadPower, SetPower,
-    UnitFault, VerifyPower, WritePower,
-};
+use crate::api::DeviceApi;
+use crate::api::DeviceRequest;
+use crate::api::GetPower;
+use crate::api::HvacBusApi;
+use crate::api::HvacBusRequest;
+use crate::api::Power;
+use crate::api::ReadPower;
+use crate::api::SetPower;
+use crate::api::UnitFault;
+use crate::api::VerifyPower;
+use crate::api::WritePower;
 
 /// How long after switching the device reads the unit back.
 pub const VERIFY_AFTER: Duration = Duration::from_secs(5);

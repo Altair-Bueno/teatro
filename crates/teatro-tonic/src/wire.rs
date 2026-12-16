@@ -2,7 +2,10 @@ use core::time::Duration;
 
 use bytes::Bytes;
 use teatro::runtime::Fingerprint;
-use teatro::system::{Continuation, Frame, Header, Kind};
+use teatro::system::Continuation;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
 use tonic::Status;
 
 use crate::proto;

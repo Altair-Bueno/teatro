@@ -27,22 +27,59 @@ mod store;
 mod timer;
 mod topic;
 
-pub use directory::{
-    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Lapsed, Locate, Presence,
-    Release, Silos,
-};
-pub use link::{
-    Continuation, Frame, Header, IngressApi, IngressRequest, Kind, LinkApi, Loss, Receive, Refused,
-    Transmit, Undeliverable,
-};
-pub use reminder::{
-    Forget, LocalForget, LocalRemind, Register, Remind, ReminderApi, ReminderName, ReminderRequest,
-    Unregister,
-};
-pub use spawn::{Spawn, SpawnApi};
-pub use store::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
-pub use timer::{Start, Stop, TimerApi, TimerRequest};
-pub use topic::{
-    Delivery, LocalSubscriptions, Publish, Subscribe, SubscriptionApi, SubscriptionRequest,
-    Subscriptions, Topic, TopicApi, Unsubscribe,
-};
+pub use directory::Advertise;
+pub use directory::Claim;
+pub use directory::Claimed;
+pub use directory::DirectoryApi;
+pub use directory::DirectoryRequest;
+pub use directory::Eligible;
+pub use directory::Lapsed;
+pub use directory::Locate;
+pub use directory::Presence;
+pub use directory::Release;
+pub use directory::Silos;
+pub use link::Continuation;
+pub use link::Frame;
+pub use link::Header;
+pub use link::IngressApi;
+pub use link::IngressRequest;
+pub use link::Kind;
+pub use link::LinkApi;
+pub use link::Loss;
+pub use link::Receive;
+pub use link::Refused;
+pub use link::Transmit;
+pub use link::Undeliverable;
+pub use reminder::Forget;
+pub use reminder::LocalForget;
+pub use reminder::LocalRemind;
+pub use reminder::Register;
+pub use reminder::Remind;
+pub use reminder::ReminderApi;
+pub use reminder::ReminderName;
+pub use reminder::ReminderRequest;
+pub use reminder::Unregister;
+pub use spawn::Spawn;
+pub use spawn::SpawnApi;
+pub use store::Clear;
+pub use store::Conflict;
+pub use store::ETag;
+pub use store::Load;
+pub use store::Save;
+pub use store::Saved;
+pub use store::StoreApi;
+pub use store::StoreRequest;
+pub use timer::Start;
+pub use timer::Stop;
+pub use timer::TimerApi;
+pub use timer::TimerRequest;
+pub use topic::Delivery;
+pub use topic::LocalSubscriptions;
+pub use topic::Publish;
+pub use topic::Subscribe;
+pub use topic::SubscriptionApi;
+pub use topic::SubscriptionRequest;
+pub use topic::Subscriptions;
+pub use topic::Topic;
+pub use topic::TopicApi;
+pub use topic::Unsubscribe;

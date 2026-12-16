@@ -1,4 +1,6 @@
-use crate::{Activation, GrainInterface, SingleActivation};
+use crate::Activation;
+use crate::GrainInterface;
+use crate::SingleActivation;
 
 /// What the runtime does with a [`Virtual`](crate::Virtual) grain once a
 /// write turn ends.

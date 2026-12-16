@@ -9,10 +9,14 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self};
 
-use embassy_executor::{Executor, Spawner};
-use teatro_embassy::{Embassy, Tasks, drive};
+use embassy_executor::Executor;
+use embassy_executor::Spawner;
+use teatro_embassy::Embassy;
+use teatro_embassy::Tasks;
+use teatro_embassy::drive;
 
 const SUITE_CAPACITY: usize = 48;
 

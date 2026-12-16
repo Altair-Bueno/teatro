@@ -1,18 +1,38 @@
 use core::convert::Infallible;
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::hash::Hash;
 use core::time::Duration;
 use std::collections::HashMap;
 
-use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
-use teatro::system::{Spawn as Run, SpawnApi, Start, Stop, TimerApi, TimerRequest};
-use teatro::{Activation as _, Grain, GrainId, GrainInterface, Pinned};
-use teatro_silo::{Client, Cx, LocalTask, Route, SendTask, Silo};
+use teatro::Activation as _;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Spawn as Run;
+use teatro::system::SpawnApi;
+use teatro::system::Start;
+use teatro::system::Stop;
+use teatro::system::TimerApi;
+use teatro::system::TimerRequest;
+use teatro_silo::Client;
+use teatro_silo::Cx;
+use teatro_silo::LocalTask;
+use teatro_silo::Route;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
+use tokio::time::sleep_until;
 
-use crate::{Tokio, TokioLocal};
+use crate::Tokio;
+use crate::TokioLocal;
 
 type TimerKey<I> = (GrainId<I>, &'static str);
 
@@ -23,8 +43,8 @@ type TimerKey<I> = (GrainId<I>, &'static str);
 ///
 /// Periodic deliveries keep a fixed rate from the first one while on time.
 /// Ticks missed while the task could not run collapse into the late
-/// delivery, and the next one comes a full period after it. A `due` too far away to represent never
-/// fires.
+/// delivery, and the next one comes a full period after it. A `due` too far
+/// away to represent never fires.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
 pub struct Timers<I: GrainInterface> {

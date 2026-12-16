@@ -14,7 +14,15 @@ extern crate alloc;
 mod config;
 mod directory;
 
+pub use config::Credentials;
+pub use config::EtcdConfig;
+pub use config::EtcdConfigWith;
+pub use config::EtcdSettings;
 #[cfg(feature = "tls")]
 pub use config::EtcdTls;
-pub use config::{Credentials, EtcdConfig, EtcdConfigWith, EtcdSettings};
-pub use directory::{Error, EtcdDirectory, LeaseWatch, Presences, Publisher, Revoker};
+pub use directory::Error;
+pub use directory::EtcdDirectory;
+pub use directory::LeaseWatch;
+pub use directory::Presences;
+pub use directory::Publisher;
+pub use directory::Revoker;

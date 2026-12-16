@@ -7,25 +7,61 @@
 extern crate alloc;
 
 use core::convert::Infallible;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
-use example_cloud_to_things::api::{
-    DeadLetters, DeviceApi, DeviceDisconnected, DeviceId, DeviceRequest, GatewayApi,
-    GetDevicePower, GetPower, InstallationApi, InstallationId, PostPower, Power, RefreshPower,
-    SetPower, Timestamp, VerifyPower,
-};
-use example_cloud_to_things::cloud::{Gateway, Installation};
+use example_cloud_to_things::api::DeadLetters;
+use example_cloud_to_things::api::DeviceApi;
+use example_cloud_to_things::api::DeviceDisconnected;
+use example_cloud_to_things::api::DeviceId;
+use example_cloud_to_things::api::DeviceRequest;
+use example_cloud_to_things::api::GatewayApi;
+use example_cloud_to_things::api::GetDevicePower;
+use example_cloud_to_things::api::GetPower;
+use example_cloud_to_things::api::InstallationApi;
+use example_cloud_to_things::api::InstallationId;
+use example_cloud_to_things::api::PostPower;
+use example_cloud_to_things::api::Power;
+use example_cloud_to_things::api::RefreshPower;
+use example_cloud_to_things::api::SetPower;
+use example_cloud_to_things::api::Timestamp;
+use example_cloud_to_things::api::VerifyPower;
+use example_cloud_to_things::cloud::Gateway;
+use example_cloud_to_things::cloud::Installation;
 use futures_executor::ThreadPool;
-use teatro::runtime::{Access, Dispatch, Respond};
-use teatro::system::{Publish, SpawnApi, StoreApi, TopicApi};
-use teatro::{
-    Accepts, Activated, Activation, Clock, Grain, GrainId, GrainInterface, Message, NoReply, Pinned,
-};
-use teatro_silo::{Boot, Client, Host, HostConfig, Route, SendTask, Silo, SiloConfig, shared};
-use teatro_std::{MemoryStore, Threads, block_on};
+use teatro::Accepts;
+use teatro::Activated;
+use teatro::Activation;
+use teatro::Clock;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Respond;
+use teatro::system::Publish;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::TopicApi;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Route;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::shared;
+use teatro_std::MemoryStore;
+use teatro_std::Threads;
+use teatro_std::block_on;
 
 /// What the test observes of the stub grains.
 struct Wires {

@@ -2,7 +2,12 @@ use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
 
-use crate::{Accepts, Activation, GrainId, GrainInterface, Message, NoReply};
+use crate::Accepts;
+use crate::Activation;
+use crate::GrainId;
+use crate::GrainInterface;
+use crate::Message;
+use crate::NoReply;
 
 /// Where grains of an interface may run, declared by the interface so that
 /// any silo can place them knowing only the interface.

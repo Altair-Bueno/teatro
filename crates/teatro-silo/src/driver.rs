@@ -1,11 +1,15 @@
 use core::convert::Infallible;
 use core::fmt;
-use core::future::{Future, poll_fn};
+use core::future::Future;
+use core::future::poll_fn;
 use core::task::Poll;
 
-use futures_util::stream::{FuturesUnordered, StreamExt as _};
+use futures_util::stream::FuturesUnordered;
+use futures_util::stream::StreamExt as _;
 
-use crate::binding::{Capacity, Channels, LocalTask};
+use crate::binding::Capacity;
+use crate::binding::Channels;
+use crate::binding::LocalTask;
 
 /// Hands tasks to a [`LocalTasks`] runner over a channel of `C`, for
 /// executors that cannot spawn tasks at runtime, such as embassy's

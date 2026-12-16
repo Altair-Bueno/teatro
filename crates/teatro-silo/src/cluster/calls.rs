@@ -1,17 +1,32 @@
 use core::convert::Infallible;
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::marker::PhantomData;
 use core::time::Duration;
 
 use hashbrown::HashMap;
-use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
-use teatro::{Accepts, Grain, GrainInterface, Message, NoReply, Pinned, SiloOnly};
+use teatro::Accepts;
+use teatro::Grain;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::SiloOnly;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
 
-use super::{BufferOf, Decoder};
-use crate::binding::{Binding as _, Channels as _, Silo};
-use crate::context::{Cx, Responder};
-use crate::host::{ChannelsOf, ReplySender};
+use super::BufferOf;
+use super::Decoder;
+use crate::binding::Binding as _;
+use crate::binding::Channels as _;
+use crate::binding::Silo;
+use crate::context::Cx;
+use crate::context::Responder;
+use crate::host::ChannelsOf;
+use crate::host::ReplySender;
 
 /// The calls a silo awaits from other silos: callers register each before
 /// its frame leaves, and the silo's ingress files each reply here.

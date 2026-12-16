@@ -2,12 +2,19 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::hash::Hash;
 
+use teatro::Anywhere;
+use teatro::Capability;
+use teatro::GrainInterface;
+use teatro::NextTo;
+use teatro::Worker;
 use teatro::runtime::Encode;
 use teatro::system::Eligible;
-use teatro::{Anywhere, Capability, GrainInterface, NextTo, Worker};
 
-use crate::binding::{Route, Silo};
-use crate::cluster::{BufferOf, CodecOf, encode};
+use crate::binding::Route;
+use crate::binding::Silo;
+use crate::cluster::BufferOf;
+use crate::cluster::CodecOf;
+use crate::cluster::encode;
 
 /// A [`Placement`](teatro::Placement) the engine can evaluate on silo `S`
 /// for grains of interface `I`, before it activates one.

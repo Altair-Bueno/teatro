@@ -1,13 +1,24 @@
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::marker::PhantomData;
 
-use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
-use teatro::system::{Spawn as Run, SpawnApi};
-use teatro::{Grain, Pinned};
+use teatro::Grain;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Spawn as Run;
+use teatro::system::SpawnApi;
 
-use crate::binding::{LocalTask, SendTask, Silo, Spawn, SpawnLocal};
-use crate::context::{Cx, Responder};
+use crate::binding::LocalTask;
+use crate::binding::SendTask;
+use crate::binding::Silo;
+use crate::binding::Spawn;
+use crate::binding::SpawnLocal;
+use crate::context::Cx;
+use crate::context::Responder;
 
 /// The executor refused a task, so it never runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

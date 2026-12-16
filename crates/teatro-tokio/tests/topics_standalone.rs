@@ -3,21 +3,48 @@
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 
-use teatro::runtime::{Access, Dispatch, Respond};
-use teatro::system::{
-    Delivery, Publish, SpawnApi, StoreApi, SubscriptionApi, Subscriptions, Topic, TopicApi,
-};
-use teatro::{
-    Accepts, Activation as _, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply,
-};
-use teatro_silo::{
-    Boot, Client, Cx, Host, HostConfig, LocalStreamApi, Locals, Publisher, Route, SendTask, Silo,
-    SiloConfig, Standalone, Stream, StreamApi, Subscriber, shared,
-};
-use teatro_tokio::{MemoryStore, Tokio};
+use teatro::Accepts;
+use teatro::Activation as _;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Respond;
+use teatro::system::Delivery;
+use teatro::system::Publish;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::SubscriptionApi;
+use teatro::system::Subscriptions;
+use teatro::system::Topic;
+use teatro::system::TopicApi;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Cx;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::LocalStreamApi;
+use teatro_silo::Locals;
+use teatro_silo::Publisher;
+use teatro_silo::Route;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::Standalone;
+use teatro_silo::Stream;
+use teatro_silo::StreamApi;
+use teatro_silo::Subscriber;
+use teatro_silo::shared;
+use teatro_tokio::MemoryStore;
+use teatro_tokio::Tokio;
 
 /// Numbers said on channels keyed by number.
 enum Chatter {}

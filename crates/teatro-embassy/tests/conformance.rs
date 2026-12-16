@@ -10,8 +10,10 @@ use core::future::Future;
 use core::pin::pin;
 
 use futures_executor::block_on;
-use futures_util::future::{Either, select};
-use teatro_embassy::{Embassy, drive};
+use futures_util::future::Either;
+use futures_util::future::select;
+use teatro_embassy::Embassy;
+use teatro_embassy::drive;
 
 /// Channel and task queue capacity above the suite's largest burst.
 const SUITE_CAPACITY: usize = 48;

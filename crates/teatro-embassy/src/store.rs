@@ -1,12 +1,27 @@
 use core::convert::Infallible;
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::hash::Hash;
 
 use hashbrown::HashMap;
-use teatro::runtime::{Access, LocalDispatch, Respond};
-use teatro::system::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi, StoreRequest};
-use teatro::{Activation, Grain, GrainId, GrainInterface, Pinned, Virtual};
+use teatro::Activation;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Pinned;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Clear;
+use teatro::system::Conflict;
+use teatro::system::ETag;
+use teatro::system::Load;
+use teatro::system::Save;
+use teatro::system::Saved;
+use teatro::system::StoreApi;
+use teatro::system::StoreRequest;
 
 type Key<G> = GrainId<<G as Grain>::Interface>;
 

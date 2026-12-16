@@ -1,9 +1,15 @@
 use core::fmt;
 use core::future::Future;
-use core::task::{Context, Poll};
+use core::task::Context;
+use core::task::Poll;
 
-use teatro_silo::{Capacity, Channels, SendChannels};
-use tokio::sync::mpsc::{self, Permit, Receiver, Sender};
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::SendChannels;
+use tokio::sync::mpsc::Permit;
+use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::{self};
 
 /// [`Channels`] over tokio's bounded multi-producer, single-consumer
 /// channels.

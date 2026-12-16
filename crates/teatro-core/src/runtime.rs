@@ -8,32 +8,37 @@
 //! # Rules every runtime follows
 //!
 //! - **Activation.** A virtual grain is activated from [`Default`] only when
-//!   its store answers that it was never stored. A store that cannot read
-//!   what it holds fails its turn, and the runtime never activates a grain
-//!   whose load produced [`NoReply`](crate::NoReply): saving a default over
+//!   its store answers that it was never stored. A store that cannot read what
+//!   it holds fails its turn, and the runtime never activates a grain whose
+//!   load produced [`NoReply`](crate::NoReply): saving a default over
 //!   unreadable state would erase it.
 //! - **Response timeout.** Every awaited reply resolves to
-//!   [`NoReply`](crate::NoReply) after a configured timeout, including calls
-//!   to capabilities. This also ends call cycles between grains in write
-//!   turns, which can never be let in.
-//! - **Time to live.** The remaining [`Message::TTL`](crate::Message::TTL)
-//!   is decremented on the silo's monotonic clock while a request waits, and
-//!   by links while it is in transit. Expired requests are answered with
+//!   [`NoReply`](crate::NoReply) after a configured timeout, including calls to
+//!   capabilities. This also ends call cycles between grains in write turns,
+//!   which can never be let in.
+//! - **Time to live.** The remaining [`Message::TTL`](crate::Message::TTL) is
+//!   decremented on the silo's monotonic clock while a request waits, and by
+//!   links while it is in transit. Expired requests are answered with
 //!   [`NoReply`](crate::NoReply) or a failed outcome, never handled.
-//! - **Versions.** A silo serves every message its interfaces know,
-//!   whatever the version in the frame, and answers the rest with
+//! - **Versions.** A silo serves every message its interfaces know, whatever
+//!   the version in the frame, and answers the rest with
 //!   [`NoReply`](crate::NoReply). Given a choice of silos, the directory
 //!   prefers one advertising a version at or above the caller's.
 
 use core::error::Error;
 use core::fmt;
 
-pub use crate::capability::Capabilities;
-pub use crate::grain::{Access, Dispatch, LocalDispatch, Respond};
-pub use crate::identity::Fingerprint;
-pub use crate::wire::{Codec, Decode, DecodeRequest, Encode};
-
 use crate::Activated;
+pub use crate::capability::Capabilities;
+pub use crate::grain::Access;
+pub use crate::grain::Dispatch;
+pub use crate::grain::LocalDispatch;
+pub use crate::grain::Respond;
+pub use crate::identity::Fingerprint;
+pub use crate::wire::Codec;
+pub use crate::wire::Decode;
+pub use crate::wire::DecodeRequest;
+pub use crate::wire::Encode;
 
 /// The [`Activated`] message, delivered as the first turn of an activation
 /// of a grain whose interface accepts it.

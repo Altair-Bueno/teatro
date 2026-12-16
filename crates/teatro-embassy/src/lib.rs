@@ -2,12 +2,12 @@
 //! `std` nor dynamic task spawning.
 //!
 //! - [`Embassy`] is the [`Binding`]: channels from [`EmbassyChannels`], on
-//!   embassy-sync's [`Channel`](embassy_sync::channel::Channel), and time
-//!   from [`embassy_time`]. It hosts grains implementing
+//!   embassy-sync's [`Channel`](embassy_sync::channel::Channel), and time from
+//!   [`embassy_time`]. It hosts grains implementing
 //!   [`LocalDispatch`](teatro::runtime::LocalDispatch).
 //! - Embassy tasks are allocated statically, so a silo cannot spawn one per
-//!   activation. The binding queues every activation to a [`Driver`]
-//!   instead, and a single embassy task runs them all with [`drive`].
+//!   activation. The binding queues every activation to a [`Driver`] instead,
+//!   and a single embassy task runs them all with [`drive`].
 //! - [`MemoryStore`] and [`Timers`] are system grains kept in memory.
 //!
 //! The binding shares nothing across threads: its channels and driver are
@@ -88,11 +88,18 @@ mod timers;
 use core::fmt;
 use core::time::Duration;
 
-use embassy_time::{Instant, Timer};
-use teatro_silo::{Binding, Capacity, LocalDriver, LocalTask, LocalTasks, SpawnLocal};
-
-pub use channel::{EmbassyChannels, EmbassyReceiver, EmbassySender};
+pub use channel::EmbassyChannels;
+pub use channel::EmbassyReceiver;
+pub use channel::EmbassySender;
+use embassy_time::Instant;
+use embassy_time::Timer;
 pub use store::MemoryStore;
+use teatro_silo::Binding;
+use teatro_silo::Capacity;
+use teatro_silo::LocalDriver;
+use teatro_silo::LocalTask;
+use teatro_silo::LocalTasks;
+use teatro_silo::SpawnLocal;
 pub use timers::Timers;
 
 /// Default capacity of every channel of an [`Embassy`] binding; see
@@ -116,8 +123,8 @@ pub type Tasks<const T: usize = TASK_CAPACITY> = LocalTasks<EmbassyChannels<T>>;
 /// - `N` is the capacity of every channel of the silo: no mailbox or reply
 ///   channel holds more than `N` values, whatever its configured capacity.
 /// - `T` is the capacity of the [`Driver`]'s task queue: it must hold every
-///   task the silo starts before the driver runs, such as the pinned grains
-///   and activators [`Boot::start`](teatro_silo::Boot::start) hands it.
+///   task the silo starts before the driver runs, such as the pinned grains and
+///   activators [`Boot::start`](teatro_silo::Boot::start) hands it.
 ///
 /// See [Capacity](crate#capacity).
 ///

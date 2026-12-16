@@ -1,18 +1,41 @@
 use alloc::fmt;
 use core::convert::Infallible;
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::hash::Hash;
 use core::time::Duration;
 use std::collections::HashMap;
 
-use futures_util::future::{AbortHandle, Abortable};
-use teatro::runtime::{Access, Dispatch, LocalDispatch, Respond};
-use teatro::system::{Spawn as Run, SpawnApi, Start, Stop, TimerApi, TimerRequest};
-use teatro::{Activation as _, Grain, GrainId, GrainInterface, Pinned};
-use teatro_silo::{
-    ActivatorApi, Binding, Client, Cx, Envelope, LocalTask, Mailbox, Resolution, Resolver, Route,
-    SendChannels, SendTask, Silo,
-};
+use futures_util::future::AbortHandle;
+use futures_util::future::Abortable;
+use teatro::Activation as _;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Spawn as Run;
+use teatro::system::SpawnApi;
+use teatro::system::Start;
+use teatro::system::Stop;
+use teatro::system::TimerApi;
+use teatro::system::TimerRequest;
+use teatro_silo::ActivatorApi;
+use teatro_silo::Binding;
+use teatro_silo::Client;
+use teatro_silo::Cx;
+use teatro_silo::Envelope;
+use teatro_silo::LocalTask;
+use teatro_silo::Mailbox;
+use teatro_silo::Resolution;
+use teatro_silo::Resolver;
+use teatro_silo::Route;
+use teatro_silo::SendChannels;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
 
 /// Timers delivering requests to grains of interface `I`, running as tasks
 /// started by the silo's spawner grain. Requests are cloned for each

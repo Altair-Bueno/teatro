@@ -6,9 +6,15 @@ use core::pin::pin;
 use core::time::Duration;
 use std::time::Instant;
 
-use futures_util::future::{Either, select};
-use teatro_silo::{Binding, Capacity, LocalDriver, LocalTask, SpawnLocal};
-use teatro_std::{StdChannels, block_on};
+use futures_util::future::Either;
+use futures_util::future::select;
+use teatro_silo::Binding;
+use teatro_silo::Capacity;
+use teatro_silo::LocalDriver;
+use teatro_silo::LocalTask;
+use teatro_silo::SpawnLocal;
+use teatro_std::StdChannels;
+use teatro_std::block_on;
 
 #[derive(Clone)]
 struct Driven {

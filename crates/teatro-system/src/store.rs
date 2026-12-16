@@ -1,7 +1,13 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use teatro_core::{Accepts, GrainId, GrainInterface, InterfaceId, Message, SiloOnly, Virtual};
+use teatro_core::Accepts;
+use teatro_core::GrainId;
+use teatro_core::GrainInterface;
+use teatro_core::InterfaceId;
+use teatro_core::Message;
+use teatro_core::SiloOnly;
+use teatro_core::Virtual;
 
 /// Durable state of virtual grains of type `G`, used by the runtime to load
 /// and save them. One store grain is keyed by the grain it stores.

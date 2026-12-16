@@ -9,15 +9,21 @@
 )]
 
 use core::time::Duration;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use teatro::runtime::{Codec, Decode, Encode};
-use teatro_etcd::{Credentials, EtcdConfig, EtcdDirectory};
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::Encode;
+use teatro_etcd::Credentials;
+use teatro_etcd::EtcdConfig;
+use teatro_etcd::EtcdDirectory;
 use teatro_silo::ClusterConfig;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+use tokio::process::Command;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Postcard;
@@ -197,14 +203,19 @@ async fn directories_authenticate_with_credentials() {
 
 #[cfg(feature = "tls")]
 mod tls {
+    use core::time::Duration;
     use std::path::PathBuf;
 
-    use core::time::Duration;
+    use rcgen::BasicConstraints;
+    use rcgen::CertificateParams;
+    use rcgen::CertifiedIssuer;
+    use rcgen::IsCa;
+    use rcgen::KeyPair;
+    use teatro_etcd::EtcdConfig;
+    use teatro_etcd::EtcdTls;
 
-    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-    use teatro_etcd::{EtcdConfig, EtcdTls};
-
-    use super::{connect, server};
+    use super::connect;
+    use super::server;
 
     fn config(endpoint: &str, tls: Option<EtcdTls>) -> EtcdConfig {
         EtcdConfig::builder()

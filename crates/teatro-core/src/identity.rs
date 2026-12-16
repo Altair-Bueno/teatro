@@ -1,6 +1,7 @@
 use xxhash_rust::const_xxh64::xxh64;
 
-use crate::{GrainInterface, Message};
+use crate::GrainInterface;
+use crate::Message;
 
 /// Stable identity of a grain interface, including the interfaces it is
 /// generic over, built at compile time.
@@ -94,8 +95,10 @@ impl From<u64> for Fingerprint {
 mod tests {
     use core::marker::PhantomData;
 
-    use super::{Fingerprint, InterfaceId};
-    use crate::{Anywhere, GrainInterface};
+    use super::Fingerprint;
+    use super::InterfaceId;
+    use crate::Anywhere;
+    use crate::GrainInterface;
 
     macro_rules! leaf {
         ($name:ident, $wire:literal, $version:literal) => {

@@ -3,24 +3,60 @@
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
-use core::future::{Future, poll_fn, ready};
+use core::future::Future;
+use core::future::poll_fn;
+use core::future::ready;
 use core::time::Duration;
 
+use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use teatro::runtime::{
-    Access, Codec, Decode, DecodeError, DecodeRequest, Dispatch, Encode, Fingerprint, Respond,
-};
-use teatro::system::{Locate, Receive, SpawnApi, StoreApi};
-use teatro::{
-    Accepts, Activated, Anywhere, Grain, GrainId, GrainInterface, Message, NoReply, Virtual,
-};
-use teatro_silo::conformance::{KitClaims, KitClaimsApi, KitDirectory, KitLink, KitPeer};
-use teatro_silo::{
-    Boot, Capacity, Channels, Client, Cluster, ClusterConfig, Exposed, Host, HostConfig, Joining,
-    Network, Route, SendTask, Silo, SiloConfig, shared,
-};
-use teatro_tokio::{MemoryStore, StdChannels, Tokio};
+use teatro::Accepts;
+use teatro::Activated;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Virtual;
+use teatro::runtime::Access;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeRequest;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Respond;
+use teatro::system::Locate;
+use teatro::system::Receive;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::Cluster;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Exposed;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::Network;
+use teatro_silo::Route;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::conformance::KitClaims;
+use teatro_silo::conformance::KitClaimsApi;
+use teatro_silo::conformance::KitDirectory;
+use teatro_silo::conformance::KitLink;
+use teatro_silo::conformance::KitPeer;
+use teatro_silo::shared;
+use teatro_tokio::MemoryStore;
+use teatro_tokio::StdChannels;
+use teatro_tokio::Tokio;
 
 /// Encodes with postcard whatever serde can.
 #[derive(Debug, Clone, Copy, Default)]

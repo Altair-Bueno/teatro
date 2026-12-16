@@ -6,25 +6,67 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
-
 use core::marker::PhantomData;
 use core::time::Duration;
 
-use etcd_client::{
-    Client, Compare, CompareOp, ConnectOptions, Event, EventType, GetOptions, KeyValue,
-    LeaseGrantOptions, PutOptions, ResponseHeader, Txn, TxnOp, TxnOpResponse, WatchOptions,
-    WatchStream,
-};
-use teatro::runtime::{Access, Decode, Dispatch, Encode, Fingerprint, LocalDispatch, Respond};
-use teatro::system::{
-    Advertise, Claim, Claimed, DirectoryApi, DirectoryRequest, Eligible, Lapsed, LinkApi, Locate,
-    Presence, Publish, Release, Silos, TopicApi,
-};
-use teatro::{Anywhere, Grain, GrainId, NoReply, Pinned};
-use teatro_silo::{
-    ActivatorApi, Binding, BufferOf, CallsApi, Client as SiloClient, ClusterSettings, Envelope,
-    Mailbox, PeerOf, ReplyReceiver, ReplySender, Resolution, Resolver, Route, SendChannels, Sends,
-};
+use etcd_client::Client;
+use etcd_client::Compare;
+use etcd_client::CompareOp;
+use etcd_client::ConnectOptions;
+use etcd_client::Event;
+use etcd_client::EventType;
+use etcd_client::GetOptions;
+use etcd_client::KeyValue;
+use etcd_client::LeaseGrantOptions;
+use etcd_client::PutOptions;
+use etcd_client::ResponseHeader;
+use etcd_client::Txn;
+use etcd_client::TxnOp;
+use etcd_client::TxnOpResponse;
+use etcd_client::WatchOptions;
+use etcd_client::WatchStream;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::Decode;
+use teatro::runtime::Dispatch;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Advertise;
+use teatro::system::Claim;
+use teatro::system::Claimed;
+use teatro::system::DirectoryApi;
+use teatro::system::DirectoryRequest;
+use teatro::system::Eligible;
+use teatro::system::Lapsed;
+use teatro::system::LinkApi;
+use teatro::system::Locate;
+use teatro::system::Presence;
+use teatro::system::Publish;
+use teatro::system::Release;
+use teatro::system::Silos;
+use teatro::system::TopicApi;
+use teatro_silo::ActivatorApi;
+use teatro_silo::Binding;
+use teatro_silo::BufferOf;
+use teatro_silo::CallsApi;
+use teatro_silo::Client as SiloClient;
+use teatro_silo::ClusterSettings;
+use teatro_silo::Envelope;
+use teatro_silo::Mailbox;
+use teatro_silo::PeerOf;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
+use teatro_silo::Resolution;
+use teatro_silo::Resolver;
+use teatro_silo::Route;
+use teatro_silo::SendChannels;
+use teatro_silo::Sends;
 
 use crate::EtcdSettings;
 
@@ -151,7 +193,9 @@ fn connect_options(config: &impl EtcdSettings) -> ConnectOptions {
     }
     #[cfg(feature = "tls")]
     if let Some(tls) = config.tls() {
-        use etcd_client::{Certificate, Identity, TlsOptions};
+        use etcd_client::Certificate;
+        use etcd_client::Identity;
+        use etcd_client::TlsOptions;
         let mut client = TlsOptions::new();
         if let Some(ca) = tls.ca() {
             client = client.ca_certificate(Certificate::from_pem(ca));

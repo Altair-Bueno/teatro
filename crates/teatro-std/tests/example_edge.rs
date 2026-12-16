@@ -3,17 +3,46 @@
 
 extern crate alloc;
 
-use core::future::{Future, ready};
+use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 use std::sync::mpsc;
 
-use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
-use example_cloud_to_things::api::{DeviceApi, DeviceId, GetPower, HvacBusApi, Power, SetPower};
-use example_cloud_to_things::edge::{Device, HvacBus, POWER_REGISTER, VERIFY_AFTER};
-use teatro::system::{Load, SpawnApi, StoreApi, TimerApi};
-use teatro::{GrainId, NoReply, Undelivered};
-use teatro_silo::{Boot, Client, Host, HostConfig, LocalTask, Route, Silo, SiloConfig, local};
-use teatro_std::{Local, LocalPool, MemoryStore, Timers, block_on};
+use embedded_hal_async::i2c::ErrorKind;
+use embedded_hal_async::i2c::ErrorType;
+use embedded_hal_async::i2c::I2c;
+use embedded_hal_async::i2c::Operation;
+use example_cloud_to_things::api::DeviceApi;
+use example_cloud_to_things::api::DeviceId;
+use example_cloud_to_things::api::GetPower;
+use example_cloud_to_things::api::HvacBusApi;
+use example_cloud_to_things::api::Power;
+use example_cloud_to_things::api::SetPower;
+use example_cloud_to_things::edge::Device;
+use example_cloud_to_things::edge::HvacBus;
+use example_cloud_to_things::edge::POWER_REGISTER;
+use example_cloud_to_things::edge::VERIFY_AFTER;
+use teatro::GrainId;
+use teatro::NoReply;
+use teatro::Undelivered;
+use teatro::system::Load;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::TimerApi;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::LocalTask;
+use teatro_silo::Route;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::local;
+use teatro_std::Local;
+use teatro_std::LocalPool;
+use teatro_std::MemoryStore;
+use teatro_std::Timers;
+use teatro_std::block_on;
 
 /// The HVAC unit behind an I2C bus: a register file owned by the bus grain.
 /// It reports every value written to the power register on `written`, and

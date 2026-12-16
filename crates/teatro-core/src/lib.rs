@@ -9,8 +9,8 @@
 //! # Virtual, stateless and pinned grains
 //!
 //! - **Virtual grains** ([`Virtual`]) are addressed by interface and key
-//!   ([`GrainId`]), activated on demand, and resumable on another silo
-//!   because the grain value *is* its persisted state.
+//!   ([`GrainId`]), activated on demand, and resumable on another silo because
+//!   the grain value *is* its persisted state.
 //! - **Stateless grains** ([`Stateless`]) are never stored and run as many
 //!   activations as needed on the caller's silo; their interfaces are placed
 //!   [`Worker`].
@@ -49,8 +49,9 @@
 //!
 //! Callers place grains knowing only their interface, so the interface
 //! declares its [`Placement`]: [`Anywhere`], [`Worker`], or [`NextTo`] a
-//! capability, as a device grain next to its own bus driver. `LocalForKey<C, _>` is only
-//! available to grains placed `NextTo<C>`, so the two cannot drift apart.
+//! capability, as a device grain next to its own bus driver. `LocalForKey<C,
+//! _>` is only available to grains placed `NextTo<C>`, so the two cannot drift
+//! apart.
 //!
 //! # Send and local variants
 //!
@@ -84,18 +85,42 @@ pub mod runtime;
 mod time;
 mod wire;
 
-pub use capability::{
-    Anywhere, Capability, ForKey, LocalForKey, LocalOnSilo, NextTo, OnSilo, Placement, Remote,
-    SiloOnly, SingleActivation, Worker,
-};
-pub use grain::{
-    Accepts, Activated, Activation, Grain, GrainId, GrainInterface, Handle, LocalHandle,
-    LocalQuery, Message, Pinned, Query, Stateless, Virtual,
-};
+pub use capability::Anywhere;
+pub use capability::Capability;
+pub use capability::ForKey;
+pub use capability::LocalForKey;
+pub use capability::LocalOnSilo;
+pub use capability::NextTo;
+pub use capability::OnSilo;
+pub use capability::Placement;
+pub use capability::Remote;
+pub use capability::SiloOnly;
+pub use capability::SingleActivation;
+pub use capability::Worker;
+pub use grain::Accepts;
+pub use grain::Activated;
+pub use grain::Activation;
+pub use grain::Grain;
+pub use grain::GrainId;
+pub use grain::GrainInterface;
+pub use grain::Handle;
+pub use grain::LocalHandle;
+pub use grain::LocalQuery;
+pub use grain::Message;
+pub use grain::Pinned;
+pub use grain::Query;
+pub use grain::Stateless;
+pub use grain::Virtual;
 pub use identity::InterfaceId;
-pub use messaging::{
-    CallInto, Caller, LocalCallInto, LocalCaller, LocalMessenger, Messenger, NoReply, Outcome,
-    Undelivered,
-};
-pub use persistence::{Persist, Persistence};
+pub use messaging::CallInto;
+pub use messaging::Caller;
+pub use messaging::LocalCallInto;
+pub use messaging::LocalCaller;
+pub use messaging::LocalMessenger;
+pub use messaging::Messenger;
+pub use messaging::NoReply;
+pub use messaging::Outcome;
+pub use messaging::Undelivered;
+pub use persistence::Persist;
+pub use persistence::Persistence;
 pub use time::Clock;
