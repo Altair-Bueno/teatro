@@ -13,9 +13,12 @@
 )]
 
 mod directory;
+mod etcd;
+mod failover;
 mod link;
 mod local;
 mod reminders;
 mod server;
 mod silo;
+mod store;
 mod tally;

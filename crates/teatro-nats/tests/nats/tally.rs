@@ -125,7 +125,7 @@ messages! {
 
 pub(crate) const WAKE: ReminderName = ReminderName::new("wake");
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct Tally {
     count: u32,
     failures: u32,

@@ -32,8 +32,10 @@ use teatro_nats::LinkConfig;
 use teatro_nats::LocalDelivery;
 use teatro_nats::NatsLink;
 use teatro_nats::NatsListener;
+use teatro_nats::NatsStore;
 use teatro_nats::Peer;
 use teatro_nats::ReminderConfig;
+use teatro_nats::StoreConfig;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
@@ -47,7 +49,6 @@ use teatro_silo::Route;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::local;
-use teatro_tokio::MemoryStore;
 use teatro_tokio::TokioLocal;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -203,6 +204,10 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     )
     .await
     .unwrap();
+    let jetstream = async_nats::jetstream::new(nats.clone());
+    let store = NatsStore::open(&jetstream, Postcard, &StoreConfig::default())
+        .await
+        .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let mut exposed = Exposed::new();
@@ -235,7 +240,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
             .build(),
         spawner: local::spawner(&mut boot, config()),
         tallies,
-        store: local::pin_all(&mut boot, config(), MemoryStore::<Tally>::default()),
+        store: local::pin_all(&mut boot, config(), store.grain::<Tally>()),
         reminders: local::pin_all(&mut boot, config(), reminders),
         network: Some(network),
     }));

@@ -248,3 +248,83 @@ impl<const F: usize, const S: usize, const M: usize, const T: u64, const B: usiz
         self.initial_buffer_len
     }
 }
+
+/// Settings of a store of grains, with the default compile-time defaults.
+pub type StoreConfig = StoreConfigWith;
+
+/// Settings of a [`NatsStore`](crate::NatsStore).
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct StoreConfigWith<
+    const REPLICAS: usize = 1,
+    const MAX_KEY_LEN: usize = 256,
+    const MAX_ENCODED_LEN: usize = 1_048_576,
+    const INITIAL_BUFFER_LEN: usize = 256,
+> {
+    /// Name of the bucket holding the grains, `teatro-grains` by default. It
+    /// is created if missing.
+    #[builder(into, default = Cow::Borrowed("teatro-grains"))]
+    bucket: Cow<'static, str>,
+    /// How many NATS servers keep a copy of the bucket, when it is created.
+    #[builder(default = REPLICAS)]
+    replicas: usize,
+    /// Longest encoded key of a stored grain. Keys are part of NATS
+    /// subjects, at two characters a byte, and servers bound those.
+    #[builder(default = MAX_KEY_LEN)]
+    max_key_len: usize,
+    /// Largest encoded grain; larger ones fail to save. A grain is one NATS
+    /// message, so the `max_payload` of the servers, 1 MiB unless
+    /// configured, bounds it too.
+    #[builder(default = MAX_ENCODED_LEN)]
+    max_encoded_len: usize,
+    /// Size of the first buffer a grain or key is encoded into, doubled
+    /// until it fits or reaches its bound.
+    #[builder(default = INITIAL_BUFFER_LEN)]
+    initial_buffer_len: usize,
+}
+
+impl<const R: usize, const K: usize, const M: usize, const B: usize> Default
+    for StoreConfigWith<R, K, M, B>
+{
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+/// The settings of a store of grains, whatever the compile-time defaults of
+/// the [`StoreConfigWith`] they came from.
+pub trait StoreSettings {
+    /// Name of the bucket holding the grains.
+    fn bucket(&self) -> &str;
+    /// How many NATS servers keep a copy of the bucket.
+    fn replicas(&self) -> usize;
+    /// Longest encoded key of a stored grain.
+    fn max_key_len(&self) -> usize;
+    /// Largest encoded grain.
+    fn max_encoded_len(&self) -> usize;
+    /// Size of the first buffer a grain or key is encoded into.
+    fn initial_buffer_len(&self) -> usize;
+}
+
+impl<const R: usize, const K: usize, const M: usize, const B: usize> StoreSettings
+    for StoreConfigWith<R, K, M, B>
+{
+    fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    fn replicas(&self) -> usize {
+        self.replicas
+    }
+
+    fn max_key_len(&self) -> usize {
+        self.max_key_len
+    }
+
+    fn max_encoded_len(&self) -> usize {
+        self.max_encoded_len
+    }
+
+    fn initial_buffer_len(&self) -> usize {
+        self.initial_buffer_len
+    }
+}

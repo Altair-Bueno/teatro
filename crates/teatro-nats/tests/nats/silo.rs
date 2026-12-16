@@ -11,6 +11,7 @@ use teatro::NoReply;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
+use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
@@ -19,14 +20,18 @@ use teatro::system::ReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::Undeliverable;
+use teatro_etcd::EtcdConfig;
+use teatro_etcd::EtcdDirectory;
 use teatro_nats::Firings;
 use teatro_nats::Known;
 use teatro_nats::LinkConfig;
 use teatro_nats::NatsLink;
 use teatro_nats::NatsListener;
+use teatro_nats::NatsStore;
 use teatro_nats::Peer;
 use teatro_nats::ReminderConfig;
 use teatro_nats::SendDelivery;
+use teatro_nats::StoreConfig;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -57,6 +62,10 @@ use crate::tally::Nap;
 use crate::tally::Postcard;
 use crate::tally::Tally;
 use crate::tally::TallyApi;
+
+/// How long a silo that died keeps its place in the cluster, at most
+/// twice over.
+const LEASE: Duration = Duration::from_secs(2);
 
 pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -139,6 +148,9 @@ pub(crate) struct Plan {
     pub(crate) link: LinkConfig,
     pub(crate) reminders: ReminderConfig,
     pub(crate) lost: Option<UnboundedSender<Undeliverable<Peer>>>,
+    /// Endpoint of the etcd keeping the silo's directory. With one, its
+    /// store is kept in NATS.
+    pub(crate) etcd: Option<String>,
 }
 
 /// A running silo, serving its links but not yet delivering reminders.
@@ -171,14 +183,65 @@ impl Started {
     }
 }
 
+/// The silo's view of the directory kept in the etcd at `etcd`, or of the
+/// registry.
+async fn directory(
+    boot: &mut Boot<Node>,
+    me: Peer,
+    etcd: Option<String>,
+    cluster: &ClusterConfig,
+) -> Host<DirectoryApi<Bytes, Peer>, Node> {
+    let Some(endpoint) = etcd else {
+        return shared::pin_all(boot, HostConfig::default(), View { me });
+    };
+    let settings = EtcdConfig::builder()
+        .endpoints(vec![endpoint])
+        .ttl_margin(LEASE)
+        .keepalive_every(LEASE / 4)
+        .build();
+    let directory =
+        EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, cluster, &settings)
+            .await
+            .unwrap();
+    tokio::spawn(directory.keepalive());
+    shared::pin_all(boot, HostConfig::default(), directory)
+}
+
+/// The host of the tallies' store: kept in NATS, or in the memory of
+/// `shared`.
+async fn store(
+    boot: &mut Boot<Node>,
+    nats: &async_nats::Client,
+    durable: bool,
+    shared: Option<&'static Node>,
+) -> Host<StoreApi<Tally>, Node> {
+    if durable {
+        let jetstream = async_nats::jetstream::new(nats.clone());
+        let store = NatsStore::open(&jetstream, Postcard, &StoreConfig::default())
+            .await
+            .unwrap();
+        return shared::pin_all(boot, HostConfig::default(), store.grain::<Tally>());
+    }
+    shared
+        .and_then(|other| other.store.share())
+        .unwrap_or_else(|| {
+            shared::pin_all(boot, HostConfig::default(), MemoryStore::<Tally>::default())
+        })
+}
+
 pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
-    let nats = server.connect().await;
+    start_on(server.connect().await, plan).await
+}
+
+/// [`start`], reaching NATS through `nats`.
+pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let Plan {
         hosts,
         shared,
         link,
         reminders,
         lost,
+        etcd,
     } = plan;
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
         .await
@@ -197,9 +260,7 @@ pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
     let mut boot = Boot::new();
     boot.on_undelivered(report);
     let config = HostConfig::default;
-    let store = shared
-        .and_then(|other| other.store.share())
-        .unwrap_or_else(|| shared::pin_all(&mut boot, config(), MemoryStore::<Tally>::default()));
+    let store = store(&mut boot, &nats, etcd.is_some(), shared).await;
     let registry = shared
         .and_then(|other| other.registry.share())
         .unwrap_or_else(|| shared::pin_all(&mut boot, config(), Registry::default()));
@@ -210,7 +271,13 @@ pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
         NatsLink::new(nats, me, Postcard, &link),
     );
     let link_host = links.share().unwrap();
-    let directory = shared::pin_all(&mut boot, config(), View { me });
+    let in_etcd = etcd.is_some();
+    let cluster = ClusterConfig::builder()
+        .frame_limit(4 << 20)
+        .lease(LEASE)
+        .renew_every(LEASE / 4)
+        .build();
+    let directory = directory(&mut boot, me, etcd, &cluster).await;
     let mut exposed = Exposed::new();
     let tallies = if hosts {
         shared::expose::<TallyApi, Node>(&mut exposed);
@@ -222,7 +289,7 @@ pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
         me,
         codec: Postcard,
         entropy: teatro_tokio::entropy,
-        config: ClusterConfig::builder().frame_limit(4 << 20).build(),
+        config: cluster,
         links,
         directory,
     };
@@ -249,7 +316,7 @@ pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
         }
     }));
     let client = Client::new(silo);
-    if hosts {
+    if hosts && !in_etcd {
         assert!(advertised(client, me).await, "{me:?} advertised no tallies");
     }
     Started {

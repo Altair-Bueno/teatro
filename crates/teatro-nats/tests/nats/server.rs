@@ -23,11 +23,11 @@ impl Drop for Server {
 
 impl Server {
     pub(crate) async fn connect(&self) -> async_nats::Client {
-        async_nats::ConnectOptions::new()
-            .reconnect_delay_callback(|_attempts| Duration::from_millis(50))
-            .connect(address(self.port))
-            .await
-            .unwrap()
+        connect(self.address()).await
+    }
+
+    pub(crate) fn address(&self) -> String {
+        address(self.port)
     }
 
     /// Kill the server without letting it write anything more.
@@ -48,6 +48,14 @@ impl Server {
         self.child = launch(&self.binary, self.port, &self.data);
         assert!(answers(&mut self.child, self.port).await, "did not restart");
     }
+}
+
+pub(crate) async fn connect(address: String) -> async_nats::Client {
+    async_nats::ConnectOptions::new()
+        .reconnect_delay_callback(|_attempts| Duration::from_millis(50))
+        .connect(address)
+        .await
+        .unwrap()
 }
 
 fn address(port: u16) -> String {
@@ -94,7 +102,7 @@ async fn answers(child: &mut Child, port: u16) -> bool {
     false
 }
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.local_addr().unwrap().port()
 }
