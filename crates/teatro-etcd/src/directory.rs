@@ -826,8 +826,9 @@ impl LeaseWatch {
     /// superseded by a newer incarnation of the same name. Hand it the
     /// silo's [`Fencer::fence`](teatro_silo::Fencer::fence), so the silo
     /// fences as soon as etcd drops its presence key instead of at its next
-    /// renewal. Runs until dropped; spawn it once the silo started.
-    pub async fn run(self, lost: impl Fn() + Send + 'static) {
+    /// renewal. Runs until dropped; spawn it once the silo started. The future
+    /// moves between threads when `lost` does.
+    pub async fn run(self, lost: impl Fn() + 'static) {
         let mut client = self.lease.client.clone();
         let mine = record(self.lease.id, &self.lease.me);
         let key = self.lease.presence.clone();
