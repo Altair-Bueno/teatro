@@ -2,6 +2,8 @@
 //! their shells.
 
 use core::time::Duration;
+use std::collections::HashSet;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -13,6 +15,7 @@ use tokio::process::Child;
 use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
 use tokio::process::Command;
+use tokio::time::sleep;
 use tokio::time::timeout;
 
 use crate::PATIENCE;
@@ -101,6 +104,72 @@ impl Drop for Files {
     fn drop(&mut self) {
         let _already_gone = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The values of the `msg` fields of the lines of `trace` containing every
+/// one of `texts`.
+fn messages(trace: &Path, texts: &[&str]) -> HashSet<String> {
+    std::fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .filter(|line| texts.iter().all(|text| line.contains(text)))
+        .flat_map(|line| line.split("msg=").skip(1))
+        .filter_map(|rest| rest.get(..16).map(ToOwned::to_owned))
+        .collect()
+}
+
+/// A command the cloud sends to a device shows the same identity where it
+/// was sent, on its way over gRPC and where the device handled it.
+#[tokio::test]
+async fn traces_of_two_processes_show_a_command_crossing_between_them() {
+    let Some(binary) = PrivateEtcd::binary() else {
+        eprintln!("skipped: no etcd binary; install etcd or set TEATRO_ETCD");
+        return;
+    };
+    let etcd = PrivateEtcd::start(binary, PATIENCE).await.unwrap();
+    let files = Files::new();
+    let (sent, handled) = (files.0.join("cloud.trace"), files.0.join("edge.trace"));
+    let args = ["--trace", sent.to_str().unwrap()];
+    let mut cloud = Process::start(env!("CARGO_BIN_EXE_cloud"), &args, &etcd);
+    let data = files.0.to_str().unwrap();
+    let args = [
+        "--device",
+        "1",
+        "--data",
+        data,
+        "--trace",
+        handled.to_str().unwrap(),
+    ];
+    let mut edge = Process::start(env!("CARGO_BIN_EXE_edge"), &args, &etcd);
+    cloud.answers("switch 1 on", "done").await;
+    timeout(PATIENCE, edge.prints("device 1 is now On"))
+        .await
+        .unwrap();
+
+    let crossed = timeout(PATIENCE, async {
+        loop {
+            let left = messages(&sent, &["teatro::cluster: close", "transmit{", "kind=Send"]);
+            let sent = messages(
+                &sent,
+                &[
+                    "teatro::message: close",
+                    "request=\"hvac.device.set_power\"",
+                ],
+            );
+            let handled = messages(
+                &handled,
+                &["teatro::message: close", "turn{grain=\"hvac.device\""],
+            );
+            if sent
+                .iter()
+                .any(|msg| left.contains(msg) && handled.contains(msg))
+            {
+                return;
+            }
+            sleep(PAUSE).await;
+        }
+    });
+    assert!(crossed.await.is_ok(), "no command shows in both traces");
 }
 
 /// The last command is sent until support keeps it: while the grains of the

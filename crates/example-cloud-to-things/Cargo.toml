@@ -21,8 +21,13 @@ silos = [
     "dep:teatro-tonic",
     "dep:teatro-turso",
     "dep:tokio",
+    "dep:tracing-subscriber",
     "dep:turso",
     "serde/std",
+    "teatro-etcd/tracing",
+    "teatro-silo/tracing",
+    "teatro-tonic/tracing",
+    "teatro-turso/tracing",
 ]
 
 [dependencies]
@@ -41,6 +46,7 @@ teatro-tokio = { path = "../teatro-tokio", optional = true }
 teatro-tonic = { path = "../teatro-tonic", optional = true }
 teatro-turso = { path = "../teatro-turso", optional = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+tracing-subscriber = { workspace = true, features = ["fmt", "registry", "std"], optional = true }
 turso = { workspace = true, optional = true }
 
 [dev-dependencies]

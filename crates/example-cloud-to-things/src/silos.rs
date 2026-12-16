@@ -12,7 +12,8 @@
 //! the others; an edge silo stores its own in a `SQLite` file.
 //!
 //! Each silo can run in a process of its own, as the `cloud` and `edge`
-//! binaries do, with a [`shell`](shell::shell) to command the cluster from.
+//! binaries do, with a [`shell`](shell::shell) to command the cluster from,
+//! and [write what it does](trace) to a file.
 
 pub mod args;
 pub mod cloud;
@@ -21,6 +22,7 @@ pub mod edge;
 pub mod fleet;
 pub mod shell;
 pub mod store;
+pub mod trace;
 pub mod unit;
 pub mod wire;
 

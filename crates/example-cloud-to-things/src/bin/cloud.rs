@@ -4,6 +4,8 @@
 //! etcd --data-dir /tmp/hvac-etcd
 //! cargo run -p example-cloud-to-things --features silos --bin cloud
 //! ```
+//!
+//! Add `--trace /tmp/cloud.trace` to follow its messages.
 
 use core::error::Error;
 use std::io::Write as _;
@@ -15,6 +17,7 @@ use example_cloud_to_things::silos::Exit;
 use example_cloud_to_things::silos::args::ClusterArgs;
 use example_cloud_to_things::silos::cloud::CloudSilo;
 use example_cloud_to_things::silos::shell::shell;
+use example_cloud_to_things::silos::trace::TraceArgs;
 use tokio::sync::mpsc::unbounded_channel;
 
 /// Run a cloud silo: it hosts the API, the installations and everything that
@@ -27,11 +30,18 @@ struct Cloud {
     name: Option<String>,
     #[command(flatten)]
     cluster: ClusterArgs,
+    #[command(flatten)]
+    trace: TraceArgs,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let Cloud { name, cluster } = Cloud::parse();
+    let Cloud {
+        name,
+        cluster,
+        trace,
+    } = Cloud::parse();
+    trace.start()?;
     let deployment = cluster.deployment(name.as_deref(), DeviceConfig::default());
     let mut silo = CloudSilo::start(&deployment).await?;
     writeln!(

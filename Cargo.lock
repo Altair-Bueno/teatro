@@ -1006,6 +1006,7 @@ dependencies = [
  "teatro-tonic",
  "teatro-turso",
  "tokio",
+ "tracing-subscriber",
  "turso",
 ]
 

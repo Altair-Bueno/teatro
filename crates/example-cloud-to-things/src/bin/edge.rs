@@ -5,6 +5,8 @@
 //! cargo run -p example-cloud-to-things --features silos --bin edge -- --device 1
 //! cargo run -p example-cloud-to-things --features silos --bin edge -- --device 2 --device 3
 //! ```
+//!
+//! Add `--trace /tmp/edge.trace` to follow its messages.
 
 use core::error::Error;
 use core::time::Duration;
@@ -25,6 +27,7 @@ use example_cloud_to_things::silos::args::ClusterArgs;
 use example_cloud_to_things::silos::ask;
 use example_cloud_to_things::silos::edge::EdgeSilo;
 use example_cloud_to_things::silos::shell::shell;
+use example_cloud_to_things::silos::trace::TraceArgs;
 use example_cloud_to_things::silos::unit::SimulatedUnit;
 use example_cloud_to_things::support::Attend;
 use example_cloud_to_things::support::SupportApi;
@@ -70,6 +73,8 @@ struct Edge {
     retry_ms: u64,
     #[command(flatten)]
     cluster: ClusterArgs,
+    #[command(flatten)]
+    trace: TraceArgs,
 }
 
 /// A simulated unit that tells `events` of every switch.
@@ -100,6 +105,7 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
     if edge.coldest > edge.warmest {
         return Err("--coldest must not exceed --warmest".into());
     }
+    edge.trace.start()?;
     let first = edge.devices.first().ok_or("no device")?;
     let name = edge.name.unwrap_or_else(|| format!("edge-{first}"));
     let data = edge.data.unwrap_or_else(|| {
