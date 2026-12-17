@@ -37,7 +37,7 @@ use crate::ledger::signed;
 use crate::upkeep::Upkeep;
 use crate::wire::encode;
 
-/// The silo's current session.
+/// The silo's current session, or its last one if it left.
 #[derive(Debug)]
 struct Session {
     id: SessionId,
@@ -47,6 +47,8 @@ struct Session {
     renewed: Instant,
     /// The advertisements made in this session.
     adverts: BTreeSet<String>,
+    /// Whether the silo ended it to leave the cluster.
+    left: bool,
 }
 
 /// A silo's view of a cluster directory kept in a `JetStream` stream: the
@@ -64,6 +66,9 @@ struct Session {
 /// for the silo that made them. A session outlives the silo's own lease by a
 /// margin, so a silo cut off from NATS fences its activations before another
 /// silo may claim them.
+///
+/// A silo that drained ends its session with [`leave`](crate::leave), instead
+/// of letting it expire.
 ///
 /// # Guarantees
 ///
@@ -119,7 +124,7 @@ impl<P: 'static, C: 'static> Grain for NatsDirectory<P, C> {
 impl<P: 'static, C: 'static> Pinned for NatsDirectory<P, C> {}
 
 /// The interface [`Upkeep`] advertises to have the session renewed and
-/// nothing else: the directory's own, which no silo offers to others.
+/// nothing else, and [`leave`](crate::leave) withdraws to have it ended: the directory's own, which no silo offers to others.
 pub(crate) fn keepalive<P: 'static>() -> Fingerprint {
     Fingerprint::interface::<DirectoryApi<Bytes, P>>()
 }
@@ -150,6 +155,7 @@ async fn start(
         sequence,
         renewed,
         adverts: BTreeSet::new(),
+        left: false,
     })
 }
 
@@ -248,8 +254,12 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         self.codec.decode(peer).map_err(|_undecodable| NoReply)
     }
 
-    /// Renew the session, or start another one if it ended.
+    /// Renew the session, or start another one if it ended. Fails for a silo
+    /// that left.
     async fn renew(&mut self) -> Result<Result<(), Lapsed>, async_nats::Error> {
+        if self.session.left {
+            return Err("the silo left the cluster".into());
+        }
         if self.session.renewed.elapsed() < self.coalesce {
             return Ok(Ok(()));
         }
@@ -305,6 +315,11 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             let interface = advert.interface.get();
             format!("{interface:016x}.{:016x}.{eligible}", id.0)
         };
+        if advert.lease.is_zero() && advert.interface == keepalive::<P>() {
+            self.session.left = true;
+            self.ledger.end(self.session.id).await?;
+            return Ok(Ok(()));
+        }
         if advert.lease.is_zero() {
             let subject = self.ledger.under("advert", &session(self.session.id));
             self.session.adverts.remove(&subject);

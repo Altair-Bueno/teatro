@@ -200,6 +200,12 @@ impl Started {
         stop
     }
 
+    /// Drain and leave the cluster, but keep running.
+    pub(crate) async fn leave(&self) {
+        self.running.drain().await;
+        teatro_nats::leave(self.client).await.unwrap();
+    }
+
     /// Stop answering peers, as a silo that went away.
     pub(crate) async fn vanish(self) {
         self.running.drain().await;

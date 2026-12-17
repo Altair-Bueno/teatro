@@ -26,7 +26,8 @@
 //! A [`NatsDirectory`] tells which silo holds each grain, so a cluster may
 //! run on NATS alone. Its silo pins it, hands it to
 //! [`Joining::directory`](teatro_silo::Joining) and runs its [`Upkeep`] once
-//! started.
+//! started. A silo shutting down drains first and then calls [`leave`], or
+//! [`leave_local`].
 //!
 //! # Links
 //!
@@ -76,5 +77,7 @@ pub use store::NatsStore;
 pub use store::StoreError;
 pub use store::StoreGrain;
 pub use upkeep::Upkeep;
+pub use upkeep::leave;
+pub use upkeep::leave_local;
 pub use wire::Parcel;
 pub use wire::Peer;

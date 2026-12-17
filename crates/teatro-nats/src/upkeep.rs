@@ -24,6 +24,7 @@ use teatro_silo::Cluster;
 use teatro_silo::Envelope;
 use teatro_silo::Fencer;
 use teatro_silo::Mailbox;
+use teatro_silo::PeerOf;
 use teatro_silo::ReplyReceiver;
 use teatro_silo::ReplySender;
 use teatro_silo::Resolution;
@@ -238,4 +239,58 @@ fn renewal<P: 'static>(lease: Duration) -> Advertise<Bytes> {
         eligible: Eligible::AnyKey,
         lease,
     }
+}
+
+/// Take the silo behind `client` out of the cluster: end its session in its
+/// [`NatsDirectory`](crate::NatsDirectory) at once and for good. What it
+/// still holds is free for other silos. Without this, that takes until the
+/// session expires.
+///
+/// Call it once [`Running::drain`](teatro_silo::Running::drain) returned,
+/// when the silo holds no activation any more. From then on its directory
+/// refuses claims and advertisements. Its [`Upkeep`] has nothing left to do,
+/// and may be dropped.
+///
+/// # Errors
+///
+/// When NATS does not confirm in time. The session is not renewed any more
+/// even then, so it ends by itself; calling this again is fine.
+pub async fn leave<S>(client: Client<S>) -> Result<(), NoReply>
+where
+    S: Route<Api<PeerOf<S>>> + Silo<Cluster: Cluster<Buffer = Bytes>> + Sync,
+    PeerOf<S>: Send,
+    <S::Binding as Binding>::Channels: SendChannels,
+    <S::Binding as Binding>::Sleep: Send,
+    Envelope<Api<PeerOf<S>>, S>: Send,
+    Envelope<ActivatorApi<Api<PeerOf<S>>, S>, S>: Send,
+    Mailbox<Api<PeerOf<S>>, S>: Send,
+    Mailbox<ActivatorApi<Api<PeerOf<S>>, S>, S>: Send,
+    Resolution<Api<PeerOf<S>>, S>: Send,
+    Resolver<Api<PeerOf<S>>, S>: Send,
+    ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Mailbox<CallsApi<S>, S>: Send,
+    Envelope<CallsApi<S>, S>: Send,
+    Mailbox<LinkApi<Bytes, PeerOf<S>>, S>: Send,
+    Envelope<LinkApi<Bytes, PeerOf<S>>, S>: Send,
+{
+    let directory = GrainId::<Api<PeerOf<S>>>::new(());
+    let asked = client.request(&directory, renewal::<PeerOf<S>>(Duration::ZERO));
+    let awaiting = asked.await.map_err(|_undelivered| NoReply)?;
+    awaiting.reply().await.map(|_ended| ())
+}
+
+/// [`leave`], for a silo keeping its grains on the current thread.
+///
+/// # Errors
+///
+/// As [`leave`].
+pub async fn leave_local<S>(client: Client<S>) -> Result<(), NoReply>
+where
+    S: Route<Api<PeerOf<S>>> + Silo<Cluster: Cluster<Buffer = Bytes>>,
+{
+    let directory = GrainId::<Api<PeerOf<S>>>::new(());
+    let asked = client.request_local(&directory, renewal::<PeerOf<S>>(Duration::ZERO));
+    let awaiting = asked.await.map_err(|_undelivered| NoReply)?;
+    awaiting.reply().await.map(|_ended| ())
 }

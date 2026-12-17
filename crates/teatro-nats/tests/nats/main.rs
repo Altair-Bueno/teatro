@@ -18,6 +18,7 @@ mod failover;
 mod link;
 mod local;
 mod members;
+mod presence;
 mod reminders;
 mod server;
 mod silo;
