@@ -1,11 +1,17 @@
-//! Timers deliver periodically until stopped.
+//! Timers deliver periodically until stopped, also on a real embassy
+//! executor.
+
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
 use core::pin::pin;
 use core::time::Duration;
+use std::sync::mpsc;
 
+use embassy_executor::Executor;
+use embassy_executor::Spawner;
 use futures_executor::block_on;
 use futures_util::future::Either;
 use futures_util::future::select;
@@ -191,9 +197,7 @@ fn clock() -> (&'static Clock, Tasks) {
     (silo, tasks)
 }
 
-#[test]
-fn a_stopped_timer_delivers_no_more() {
-    let (silo, tasks) = clock();
+async fn tick_until_stopped(silo: &'static Clock) {
     let client = Client::new(silo);
     let ticker = GrainId::<TickApi>::new(1);
     let timer = GrainId::<TimerApi<TickApi>>::new((ticker.clone(), "tick"));
@@ -206,39 +210,67 @@ fn a_stopped_timer_delivers_no_more() {
             .await
             .unwrap()
     };
-    let test = async {
-        let start = Start {
-            due: Duration::from_millis(10),
-            period: Some(Duration::from_millis(20)),
-            request: TickRequest::Tick(Tick),
-        };
-        assert_eq!(
-            client
-                .request_local(&timer, start)
-                .await
-                .unwrap()
-                .reply()
-                .await,
-            Ok(())
-        );
-        silo.binding().sleep(Duration::from_millis(120)).await;
-        assert_eq!(
-            client
-                .request_local(&timer, Stop)
-                .await
-                .unwrap()
-                .reply()
-                .await,
-            Ok(())
-        );
-        silo.binding().sleep(Duration::from_millis(30)).await;
-        let stopped_at = ticks().await;
-        assert!(stopped_at >= 3, "ticked {stopped_at} times");
-        silo.binding().sleep(Duration::from_millis(100)).await;
-        assert_eq!(ticks().await, stopped_at, "the stopped timer kept ticking");
+    let start = Start {
+        due: Duration::from_millis(10),
+        period: Some(Duration::from_millis(20)),
+        request: TickRequest::Tick(Tick),
     };
-    match block_on(select(pin!(test), pin!(drive(tasks)))) {
+    assert_eq!(
+        client
+            .request_local(&timer, start)
+            .await
+            .unwrap()
+            .reply()
+            .await,
+        Ok(())
+    );
+    silo.binding().sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        client
+            .request_local(&timer, Stop)
+            .await
+            .unwrap()
+            .reply()
+            .await,
+        Ok(())
+    );
+    silo.binding().sleep(Duration::from_millis(30)).await;
+    let stopped_at = ticks().await;
+    assert!(stopped_at >= 3, "ticked {stopped_at} times");
+    silo.binding().sleep(Duration::from_millis(100)).await;
+    assert_eq!(ticks().await, stopped_at, "the stopped timer kept ticking");
+}
+
+#[test]
+fn a_stopped_timer_delivers_no_more() {
+    let (silo, tasks) = clock();
+    match block_on(select(pin!(tick_until_stopped(silo)), pin!(drive(tasks)))) {
         Either::Left(((), _)) => {}
         Either::Right((never, _)) => match never {},
     }
+}
+
+#[embassy_executor::task]
+async fn driver(tasks: Tasks) -> ! {
+    drive(tasks).await
+}
+
+#[embassy_executor::task]
+async fn scenario(silo: &'static Clock, done: mpsc::Sender<()>) {
+    tick_until_stopped(silo).await;
+    assert!(done.send(()).is_ok(), "the executor stopped waiting");
+}
+
+#[test]
+fn a_stopped_timer_delivers_no_more_on_an_embassy_executor() {
+    let (silo, tasks) = clock();
+    let (done, finished) = mpsc::channel();
+    let executor: &'static mut Executor = Box::leak(Box::new(Executor::new()));
+    executor.run_until(
+        |spawner: Spawner| {
+            spawner.spawn(driver(tasks).unwrap());
+            spawner.spawn(scenario(silo, done).unwrap());
+        },
+        || finished.try_recv().is_ok(),
+    );
 }

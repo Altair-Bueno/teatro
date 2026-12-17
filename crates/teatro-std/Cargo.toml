@@ -19,8 +19,6 @@ tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 teatro-silo = { workspace = true, features = ["conformance"] }
-example-cloud-to-things = { path = "../example-cloud-to-things" }
-embedded-hal-async = { workspace = true }
 
 [lints]
 workspace = true

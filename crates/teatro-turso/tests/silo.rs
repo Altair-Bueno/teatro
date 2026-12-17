@@ -1,6 +1,5 @@
-//! A turso store hosted by silos: devices of the example retire, reload
-//! their power from SQLite and re-apply it to their unit, and grains of
-//! different types save at once through one database grain.
+//! A turso store hosted by silos: grains retire and reload from SQLite, and
+//! grains of different types save at once through one database grain.
 
 extern crate alloc;
 
@@ -9,24 +8,7 @@ use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
 use core::time::Duration;
-use std::sync::mpsc;
 
-use embedded_hal_async::i2c::ErrorKind;
-use embedded_hal_async::i2c::ErrorType;
-use embedded_hal_async::i2c::I2c;
-use embedded_hal_async::i2c::Operation;
-use example_cloud_to_things::api::DeviceApi;
-use example_cloud_to_things::api::DeviceId;
-use example_cloud_to_things::api::DeviceSettingsApi;
-use example_cloud_to_things::api::GetPower;
-use example_cloud_to_things::api::HvacBusApi;
-use example_cloud_to_things::api::Power;
-use example_cloud_to_things::api::SetPower;
-use example_cloud_to_things::edge::ConfiguredDevices;
-use example_cloud_to_things::edge::Device;
-use example_cloud_to_things::edge::DeviceConfig;
-use example_cloud_to_things::edge::HvacBus;
-use example_cloud_to_things::edge::POWER_REGISTER;
 use futures_executor::ThreadPool;
 use serde::Deserialize;
 use serde::Serialize;
@@ -44,10 +26,10 @@ use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
+use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
-use teatro::system::TimerApi;
 use teatro_silo::Awaiting;
 use teatro_silo::Binding as _;
 use teatro_silo::Boot;
@@ -64,7 +46,6 @@ use teatro_silo::shared;
 use teatro_std::Local;
 use teatro_std::LocalPool;
 use teatro_std::Threads;
-use teatro_std::Timers;
 use teatro_std::block_on;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
@@ -88,221 +69,6 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
         postcard::from_bytes(bytes)
     }
-}
-
-/// The HVAC unit behind an I2C bus: a register file owned by the bus grain.
-/// It reports every value written to the power register on `written`, and
-/// applies values sent on `drift` before its next transaction, as a unit
-/// changed by hand would.
-struct Registers {
-    values: [u8; 256],
-    written: mpsc::Sender<u8>,
-    drift: mpsc::Receiver<u8>,
-}
-
-/// The test's side of a [`Registers`].
-struct Unit {
-    written: mpsc::Receiver<u8>,
-    drift: mpsc::Sender<u8>,
-}
-
-impl Unit {
-    /// Values written to the power register since the last call.
-    fn writes(&self) -> Vec<u8> {
-        self.written.try_iter().collect()
-    }
-
-    /// Set the power register behind the bus grain's back.
-    fn drift(&self, value: u8) {
-        assert!(self.drift.send(value).is_ok(), "the unit is gone");
-    }
-}
-
-/// A unit and the register file its bus grain owns.
-fn hvac_unit() -> (Registers, Unit) {
-    let (written, observed) = mpsc::channel();
-    let (drift, drifted) = mpsc::channel();
-    let registers = Registers {
-        values: [0; 256],
-        written,
-        drift: drifted,
-    };
-    (
-        registers,
-        Unit {
-            written: observed,
-            drift,
-        },
-    )
-}
-
-impl ErrorType for Registers {
-    type Error = ErrorKind;
-}
-
-impl I2c for Registers {
-    fn transaction(
-        &mut self,
-        _: u8,
-        operations: &mut [Operation<'_>],
-    ) -> impl Future<Output = Result<(), ErrorKind>> {
-        let power = usize::from(POWER_REGISTER);
-        for value in self.drift.try_iter() {
-            self.values[power] = value;
-        }
-        let mut cursor = 0;
-        for operation in operations {
-            match operation {
-                Operation::Write([register, values @ ..]) => {
-                    cursor = usize::from(*register);
-                    for value in values {
-                        self.values[cursor] = *value;
-                        if cursor == power {
-                            let _test_gone = self.written.send(*value);
-                        }
-                        cursor += 1;
-                    }
-                }
-                Operation::Write([]) => {}
-                Operation::Read(buffer) => {
-                    let len = buffer.len();
-                    buffer.copy_from_slice(&self.values[cursor..cursor + len]);
-                }
-            }
-        }
-        ready(Ok(()))
-    }
-}
-
-struct Edge {
-    binding: Local,
-    config: SiloConfig,
-    spawner: Host<SpawnApi<LocalTask>, Self>,
-    devices: Host<DeviceApi, Self>,
-    store: Host<StoreApi<Device>, Self>,
-    databases: Host<DatabaseApi, Self>,
-    buses: Host<HvacBusApi, Self>,
-    timers: Host<TimerApi<DeviceApi>, Self>,
-    settings: Host<DeviceSettingsApi, Self>,
-}
-
-impl Silo for Edge {
-    type Binding = Local;
-    type Config = SiloConfig;
-    type Cluster = teatro_silo::Standalone;
-
-    fn binding(&self) -> &Local {
-        &self.binding
-    }
-
-    fn config(&self) -> &SiloConfig {
-        &self.config
-    }
-}
-
-impl Route<SpawnApi<LocalTask>> for Edge {
-    fn host(&self) -> &Host<SpawnApi<LocalTask>, Self> {
-        &self.spawner
-    }
-}
-
-impl Route<DeviceApi> for Edge {
-    fn host(&self) -> &Host<DeviceApi, Self> {
-        &self.devices
-    }
-}
-
-impl Route<StoreApi<Device>> for Edge {
-    fn host(&self) -> &Host<StoreApi<Device>, Self> {
-        &self.store
-    }
-}
-
-impl Route<DatabaseApi> for Edge {
-    fn host(&self) -> &Host<DatabaseApi, Self> {
-        &self.databases
-    }
-}
-
-impl Route<HvacBusApi> for Edge {
-    fn host(&self) -> &Host<HvacBusApi, Self> {
-        &self.buses
-    }
-}
-
-impl Route<DeviceSettingsApi> for Edge {
-    fn host(&self) -> &Host<DeviceSettingsApi, Self> {
-        &self.settings
-    }
-}
-
-impl Route<TimerApi<DeviceApi>> for Edge {
-    fn host(&self) -> &Host<TimerApi<DeviceApi>, Self> {
-        &self.timers
-    }
-}
-
-const DEVICE: DeviceId = DeviceId(3);
-const IDLE: Duration = Duration::from_millis(100);
-
-async fn ask<M>(client: Client<Edge>, msg: M) -> Result<M::Reply, NoReply>
-where
-    M: Message<Reply: Send>,
-    DeviceApi: Accepts<M>,
-{
-    let awaiting = client
-        .request_local(&GrainId::<DeviceApi>::new(DEVICE), msg)
-        .await
-        .map_err(|_| NoReply)?;
-    awaiting.reply().await
-}
-
-#[test]
-fn a_retired_device_reloads_its_power_from_sqlite_and_reapplies_it() {
-    let mut pool = LocalPool::new();
-    let (registers, unit) = hvac_unit();
-    let database = pool
-        .run_until(Database::memory(&DatabaseConfig::default()))
-        .unwrap();
-    let store = TursoStore::new(Postcard, &TursoConfig::default());
-    let mut boot = Boot::new();
-    let silo: &'static Edge = Box::leak(Box::new(Edge {
-        binding: Local::new(pool.spawner()),
-        config: SiloConfig::default(),
-        spawner: local::spawner(&mut boot, HostConfig::default()),
-        devices: local::host_virtual::<Device, _>(
-            &mut boot,
-            HostConfig::builder().idle(Some(IDLE)).build(),
-        ),
-        store: local::pin_all(&mut boot, HostConfig::default(), store.grain::<Device>()),
-        databases: local::pin_all(&mut boot, HostConfig::default(), database),
-        buses: local::pin(
-            &mut boot,
-            HostConfig::default(),
-            [(DEVICE, HvacBus::new(registers, 0x42))],
-        ),
-        timers: local::pin_all(
-            &mut boot,
-            HostConfig::default(),
-            Timers::<DeviceApi>::default(),
-        ),
-        settings: local::pin_all(
-            &mut boot,
-            HostConfig::default(),
-            ConfiguredDevices(DeviceConfig::default()),
-        ),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    let client = Client::new(silo);
-
-    pool.run_until(async {
-        assert_eq!(ask(client, SetPower(Power::On)).await, Ok(()));
-        assert_eq!(unit.writes(), [1]);
-        silo.binding().sleep(IDLE * 3).await;
-        unit.drift(0);
-        assert_eq!(ask(client, GetPower).await, Ok(Some(Power::On)));
-    });
-    assert_eq!(unit.writes(), [1], "Activated re-applied the stored power");
 }
 
 /// Which fruit a [`Tally`] counts: each kind is its own grain type.
@@ -334,6 +100,7 @@ impl<F: Fruit> GrainInterface for TallyApi<F> {
 
 enum TallyRequest {
     Add(Add),
+    Turns(Turns),
 }
 
 /// Count `n` more; the reply is the new total.
@@ -352,10 +119,28 @@ impl From<Add> for TallyRequest {
 
 impl<F: Fruit> Accepts<Add> for TallyApi<F> {}
 
+/// Ask how many requests this activation has handled, this one included.
+struct Turns;
+
+impl Message for Turns {
+    const NAME: &'static str = "test.tally.turns";
+    type Reply = u64;
+}
+
+impl From<Turns> for TallyRequest {
+    fn from(msg: Turns) -> Self {
+        Self::Turns(msg)
+    }
+}
+
+impl<F: Fruit> Accepts<Turns> for TallyApi<F> {}
+
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
 struct Tally<F> {
     total: u64,
+    #[serde(skip)]
+    turns: u64,
     #[serde(skip)]
     fruit: PhantomData<fn() -> F>,
 }
@@ -364,6 +149,7 @@ impl<F> Default for Tally<F> {
     fn default() -> Self {
         Self {
             total: 0,
+            turns: 0,
             fruit: PhantomData,
         }
     }
@@ -376,19 +162,35 @@ impl<F: Fruit> Grain for Tally<F> {
 
 impl<F: Fruit> Virtual for Tally<F> {}
 
-impl<F: Fruit, C, R: Respond<Add> + Send> Dispatch<C, R> for Tally<F> {
+impl<F> Tally<F> {
+    fn answer<R: Respond<Add> + Respond<Turns>>(
+        &mut self,
+        request: &TallyRequest,
+        responder: &mut R,
+    ) {
+        self.turns += 1;
+        match *request {
+            TallyRequest::Add(Add(n)) => {
+                self.total += n;
+                Respond::<Add>::respond(responder, self.total);
+            }
+            TallyRequest::Turns(Turns) => Respond::<Turns>::respond(responder, self.turns),
+        }
+    }
+}
+
+impl<F: Fruit, C, R: Respond<Add> + Respond<Turns>> Dispatch<C, R> for Tally<F> {
     fn access(_: &TallyRequest) -> Access {
         Access::Write
     }
 
     fn dispatch(
         &mut self,
-        TallyRequest::Add(Add(n)): TallyRequest,
+        request: TallyRequest,
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.total += n;
-        Respond::<Add>::respond(responder, self.total);
+        self.answer(&request, responder);
         ready(Ok(()))
     }
 
@@ -398,6 +200,31 @@ impl<F: Fruit, C, R: Respond<Add> + Send> Dispatch<C, R> for Tally<F> {
         _: &mut C,
         _: &mut R,
     ) -> impl Future<Output = Result<Result<(), Infallible>, TallyRequest>> + Send {
+        ready(Err(request))
+    }
+}
+
+impl<F: Fruit, C, R: Respond<Add> + Respond<Turns>> LocalDispatch<C, R> for Tally<F> {
+    fn access(_: &TallyRequest) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        request: TallyRequest,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        self.answer(&request, responder);
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        request: TallyRequest,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Infallible>, TallyRequest>> {
         ready(Err(request))
     }
 }
@@ -515,4 +342,77 @@ fn grains_of_two_types_save_at_once_through_one_database_grain() {
 #[test]
 fn activations_retiring_on_many_threads_lose_no_saves() {
     tally_concurrently(orchard(Some(Duration::from_millis(1))));
+}
+
+struct Grove {
+    binding: Local,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
+    apples: Host<TallyApi<Apples>, Self>,
+    stored_apples: Host<StoreApi<Tally<Apples>>, Self>,
+    databases: Host<DatabaseApi, Self>,
+}
+
+impl Silo for Grove {
+    type Binding = Local;
+    type Config = SiloConfig;
+    type Cluster = teatro_silo::Standalone;
+
+    fn binding(&self) -> &Local {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+}
+
+routes!(Grove {
+    SpawnApi<LocalTask> => spawner,
+    TallyApi<Apples> => apples,
+    StoreApi<Tally<Apples>> => stored_apples,
+    DatabaseApi => databases,
+});
+
+async fn ask<M>(client: Client<Grove>, msg: M) -> Result<M::Reply, NoReply>
+where
+    M: Message<Reply: Send>,
+    TallyApi<Apples>: Accepts<M>,
+{
+    let awaiting = client
+        .request_local(&GrainId::<TallyApi<Apples>>::new(1), msg)
+        .await
+        .map_err(|_| NoReply)?;
+    awaiting.reply().await
+}
+
+#[test]
+fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
+    const IDLE: Duration = Duration::from_millis(100);
+    let mut pool = LocalPool::new();
+    let database = pool
+        .run_until(Database::memory(&DatabaseConfig::default()))
+        .unwrap();
+    let store = TursoStore::new(Postcard, &TursoConfig::default());
+    let mut boot = Boot::new();
+    let silo: &'static Grove = Box::leak(Box::new(Grove {
+        binding: Local::new(pool.spawner()),
+        config: SiloConfig::default(),
+        spawner: local::spawner(&mut boot, HostConfig::default()),
+        apples: local::host_virtual::<Tally<Apples>, _>(
+            &mut boot,
+            HostConfig::builder().idle(Some(IDLE)).build(),
+        ),
+        stored_apples: local::pin_all(&mut boot, HostConfig::default(), store.grain()),
+        databases: local::pin_all(&mut boot, HostConfig::default(), database),
+    }));
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    let client = Client::new(silo);
+
+    pool.run_until(async {
+        assert_eq!(ask(client, Add(2)).await, Ok(2));
+        silo.binding().sleep(IDLE * 3).await;
+        assert_eq!(ask(client, Turns).await, Ok(1), "a new activation");
+        assert_eq!(ask(client, Add(3)).await, Ok(5));
+    });
 }

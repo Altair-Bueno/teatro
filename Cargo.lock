@@ -3014,8 +3014,6 @@ dependencies = [
  "embassy-executor",
  "embassy-sync",
  "embassy-time",
- "embedded-hal-async",
- "example-cloud-to-things",
  "futures-executor",
  "futures-util",
  "getrandom 0.4.4",
@@ -3082,8 +3080,6 @@ dependencies = [
 name = "teatro-std"
 version = "0.1.0"
 dependencies = [
- "embedded-hal-async",
- "example-cloud-to-things",
  "futures-executor",
  "futures-timer",
  "futures-util",
@@ -3106,8 +3102,6 @@ dependencies = [
 name = "teatro-tokio"
 version = "0.1.0"
 dependencies = [
- "embedded-hal-async",
- "example-cloud-to-things",
  "futures-executor",
  "postcard",
  "serde",
@@ -3145,8 +3139,6 @@ name = "teatro-turso"
 version = "0.1.0"
 dependencies = [
  "bon",
- "embedded-hal-async",
- "example-cloud-to-things",
  "futures-executor",
  "pollster",
  "postcard",

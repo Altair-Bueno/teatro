@@ -17,8 +17,6 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 [dev-dependencies]
 teatro = { workspace = true, features = ["serde"] }
 teatro-silo = { workspace = true, features = ["conformance"] }
-example-cloud-to-things = { path = "../example-cloud-to-things" }
-embedded-hal-async = { workspace = true }
 futures-executor = { workspace = true, features = ["std"] }
 postcard = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

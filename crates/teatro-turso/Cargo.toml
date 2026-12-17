@@ -22,8 +22,6 @@ turso = { workspace = true }
 teatro = { workspace = true }
 teatro-silo = { workspace = true, features = ["serde"] }
 teatro-std = { workspace = true }
-example-cloud-to-things = { path = "../example-cloud-to-things" }
-embedded-hal-async = { workspace = true }
 futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 pollster = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
