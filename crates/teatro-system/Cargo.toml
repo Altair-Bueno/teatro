@@ -11,8 +11,8 @@ publish = false
 serde = ["dep:serde"]
 
 [dependencies]
-serde = { workspace = true, features = ["derive"], optional = true }
 teatro-core = { workspace = true }
+serde = { workspace = true, features = ["derive"], optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
 [lints]

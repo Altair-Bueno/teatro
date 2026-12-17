@@ -32,19 +32,19 @@ silos = [
 
 [dependencies]
 teatro = { workspace = true, features = ["serde"] }
-embedded-hal-async = { workspace = true }
-serde = { workspace = true, features = ["derive", "alloc"] }
+teatro-etcd = { workspace = true, optional = true }
+teatro-silo = { workspace = true, features = ["serde"], optional = true }
+teatro-tokio = { workspace = true, optional = true }
+teatro-tonic = { workspace = true, optional = true }
+teatro-turso = { workspace = true, optional = true }
 bon = { workspace = true }
 bytes = { workspace = true, features = ["std"], optional = true }
 clap = { workspace = true, features = ["derive", "env", "error-context", "help", "std", "suggestions", "usage"], optional = true }
+embedded-hal-async = { workspace = true }
 etcd-client = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
 rustyline = { workspace = true, optional = true }
-teatro-etcd = { path = "../teatro-etcd", optional = true }
-teatro-silo = { workspace = true, features = ["serde"], optional = true }
-teatro-tokio = { path = "../teatro-tokio", optional = true }
-teatro-tonic = { path = "../teatro-tonic", optional = true }
-teatro-turso = { path = "../teatro-turso", optional = true }
+serde = { workspace = true, features = ["derive", "alloc"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"], optional = true }
 tracing-subscriber = { workspace = true, features = ["fmt", "registry", "std"], optional = true }
 turso = { workspace = true, optional = true }

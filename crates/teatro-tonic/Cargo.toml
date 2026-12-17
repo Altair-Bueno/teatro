@@ -31,10 +31,10 @@ protoc-bin-vendored = { workspace = true }
 tonic-prost-build = { workspace = true, features = ["transport"] }
 
 [dev-dependencies]
-teatro-tokio = { path = "../teatro-tokio" }
+teatro-tokio = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 rcgen = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

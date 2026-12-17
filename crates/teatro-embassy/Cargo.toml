@@ -11,21 +11,21 @@ description = "Embassy binding and no_std system grains for teatro silos."
 [dependencies]
 teatro = { workspace = true }
 teatro-silo = { workspace = true }
-embassy-time = { workspace = true }
 embassy-sync = { workspace = true }
+embassy-time = { workspace = true }
 futures-util = { workspace = true }
 hashbrown = { workspace = true }
 
 [dev-dependencies]
 teatro-silo = { workspace = true, features = ["conformance"] }
-getrandom = { workspace = true }
 example-cloud-to-things = { path = "../example-cloud-to-things" }
 embedded-hal-async = { workspace = true }
-embassy-time = { workspace = true, features = ["std", "generic-queue-64"] }
-embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }
 critical-section = { workspace = true, features = ["std"] }
+embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }
+embassy-time = { workspace = true, features = ["std", "generic-queue-64"] }
 futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true }
+getrandom = { workspace = true }
 
 [lints]
 workspace = true

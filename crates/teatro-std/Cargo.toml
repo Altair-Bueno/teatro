@@ -14,8 +14,8 @@ teatro-silo = { workspace = true }
 futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 futures-timer = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
-tokio = { workspace = true, features = ["sync"] }
 getrandom = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 teatro-silo = { workspace = true, features = ["conformance"] }

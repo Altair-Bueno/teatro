@@ -16,13 +16,13 @@ tracing = ["dep:tracing"]
 [dependencies]
 teatro = { workspace = true }
 bon = { workspace = true }
+futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 serde = { workspace = true, features = ["alloc", "derive"], optional = true }
-futures-util = { workspace = true, features = ["alloc"] }
 tracing = { workspace = true, features = ["attributes"], optional = true }
 
 [dev-dependencies]
-teatro-tokio = { path = "../teatro-tokio" }
+teatro-tokio = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 

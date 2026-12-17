@@ -15,21 +15,21 @@ tracing = ["dep:tracing"]
 [dependencies]
 teatro = { workspace = true }
 teatro-silo = { workspace = true }
-etcd-client = { workspace = true }
 bon = { workspace = true }
+etcd-client = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-teatro-silo = { workspace = true, features = ["conformance"] }
-teatro-tokio = { path = "../teatro-tokio" }
-teatro-tonic = { path = "../teatro-tonic" }
 teatro = { workspace = true, features = ["serde"] }
-rcgen = { workspace = true }
+teatro-silo = { workspace = true, features = ["conformance"] }
+teatro-tokio = { workspace = true }
+teatro-tonic = { workspace = true }
 bytes = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "net", "io-util", "process"] }
-serde = { workspace = true, features = ["derive"] }
 postcard = { workspace = true, features = ["alloc"] }
+rcgen = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "net", "io-util", "process"] }
 
 [lints]
 workspace = true
