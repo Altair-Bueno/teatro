@@ -65,7 +65,6 @@ use crate::cluster::PeerOf;
 use crate::cluster::Replies;
 use crate::cluster::Sends;
 use crate::cluster::encode;
-use crate::config::SiloSettings as _;
 use crate::delivery::local;
 use crate::delivery::shared;
 use crate::host::ChannelsOf;
@@ -521,7 +520,7 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
         let timeout = self
             .silo
             .binding()
-            .sleep(self.silo.config().response_timeout());
+            .sleep(self.silo.config().response_timeout);
         let receiver = &mut self.receiver;
         let recv = poll_fn(|cx| ChannelsOf::<S>::poll_recv(receiver, cx));
         let reply = match select(pin!(recv), pin!(timeout)).await {

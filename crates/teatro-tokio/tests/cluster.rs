@@ -251,7 +251,6 @@ struct Pool {
 
 impl Silo for Pool {
     type Binding = Tokio;
-    type Config = SiloConfig;
     type Cluster = PoolCluster;
 
     fn binding(&self) -> &Tokio {

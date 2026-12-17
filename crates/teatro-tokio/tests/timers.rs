@@ -170,7 +170,6 @@ struct Clocks<B: Binding, F: Future<Output = ()> + 'static> {
 
 impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
     type Binding = B;
-    type Config = SiloConfig;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &B {

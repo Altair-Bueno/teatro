@@ -53,7 +53,7 @@ macro_rules! flavor {
             use crate::activator::{Activator, Drain, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::cluster::CodecOf;
-            use crate::config::{Deferral, HostSettings, Locating};
+            use crate::config::{Deferral, HostConfig, Locating};
             use crate::context::{Awaiting, Cx, Responder};
             use crate::delivery::$flavor as delivery;
             use crate::host::{
@@ -257,7 +257,7 @@ macro_rules! flavor {
             /// saved.
             #[derive(Default)]
             struct Unsaved {
-                turns: u32,
+                turns: usize,
                 until: Option<Duration>,
             }
 
@@ -366,7 +366,7 @@ macro_rules! flavor {
                                 .within
                                 .map(|within| silo.binding().now().saturating_add(within));
                         }
-                        if deferral.turns.is_some_and(|turns| unsaved.turns >= turns.get()) {
+                        if deferral.turns.limit().is_some_and(|turns| unsaved.turns >= turns) {
                             return flush::<G, S>(silo, id, grain, expected, unsaved).await;
                         }
                         return Some((grain, expected));
@@ -617,7 +617,7 @@ macro_rules! flavor {
                 activate: Activate<I, S, $task>,
                 allows: crate::host::Allows<I, S>,
                 mode: Mode,
-                config: &impl HostSettings,
+                config: &HostConfig,
             ) -> Host<I, S>
             where
                 I: GrainInterface<Key: Hash + Send>,
@@ -627,8 +627,8 @@ macro_rules! flavor {
                 $($interface)*
             {
                 let activator =
-                    Activator::new(activate, allows, mode, config.mailbox(), Locating::of(config));
-                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator());
+                    Activator::new(activate, allows, mode, config.mailbox, Locating::of(config));
+                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
                 boot.defer(move |silo| {
                     silo.binding()
                         .$method(Box::pin(run_pinned::<Activator<I, S, $task>, S>(
@@ -641,7 +641,7 @@ macro_rules! flavor {
                     boot.on_fence(fence::<I, S>);
                 }
                 boot.on_moved(Fingerprint::interface::<I>(), relocate::<I, S>);
-                Host::activated(mailbox, allows, config.idle(), Deferral::of(config))
+                Host::activated(mailbox, allows, config.idle, Deferral::of(config))
             }
 
             /// Hand `msg` to the activator of `I` from a task of the silo's
@@ -715,7 +715,7 @@ macro_rules! flavor {
                 boot: &mut Boot<S>,
                 activate: Activate<Of<G>, S, $task>,
                 mode: Mode,
-                config: &impl HostSettings,
+                config: &HostConfig,
             ) -> Host<Of<G>, S>
             where
                 G: teatro::Grain,
@@ -750,7 +750,7 @@ macro_rules! flavor {
             /// none of them, and sends every message to the silo the
             /// directory names. Without a network, messages to them are
             /// handed back undelivered.
-            pub fn host_remote<I, S>(boot: &mut Boot<S>, config: impl HostSettings) -> Host<I, S>
+            pub fn host_remote<I, S>(boot: &mut Boot<S>, config: HostConfig) -> Host<I, S>
             where
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
@@ -771,7 +771,7 @@ macro_rules! flavor {
             /// messages to other keys are handed back undelivered.
             pub fn host_virtual<G, S>(
                 boot: &mut Boot<S>,
-                config: impl HostSettings,
+                config: HostConfig,
             ) -> Host<Of<G>, S>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
@@ -824,7 +824,7 @@ macro_rules! flavor {
             /// never stored.
             pub fn host_stateless<G, S>(
                 boot: &mut Boot<S>,
-                config: impl HostSettings,
+                config: HostConfig,
             ) -> Host<Of<G>, S>
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
@@ -902,7 +902,7 @@ macro_rules! flavor {
             /// started once the silo is shared.
             pub fn pin<G, S>(
                 boot: &mut Boot<S>,
-                config: impl HostSettings,
+                config: HostConfig,
                 grains: impl IntoIterator<Item = (Key<G>, G)>,
             ) -> Host<Of<G>, S>
             where
@@ -914,7 +914,7 @@ macro_rules! flavor {
             {
                 let mut keys = HashMap::new();
                 for (key, grain) in grains {
-                    let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox());
+                    let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                     keys.insert(key.clone(), mailbox);
                     boot.defer(move |silo| {
                         silo.binding()
@@ -929,7 +929,7 @@ macro_rules! flavor {
             /// started once the silo is shared.
             pub fn pin_all<G, S>(
                 boot: &mut Boot<S>,
-                config: impl HostSettings,
+                config: HostConfig,
                 grain: G,
             ) -> Host<Of<G>, S>
             where
@@ -939,7 +939,7 @@ macro_rules! flavor {
                 Key<G>: Hash,
                 $($extra)*
             {
-                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox());
+                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                 boot.defer(move |silo| {
                     silo.binding()
                         .$method(Box::pin(run_pinned::<G, S>(silo, None, grain, inbox)))
@@ -952,7 +952,7 @@ macro_rules! flavor {
             /// of grains hosted with this flavor.
             pub fn spawner<S>(
                 boot: &mut Boot<S>,
-                config: impl HostSettings,
+                config: HostConfig,
             ) -> Host<SpawnApi<$task>, S>
             where
                 S: Silo,
@@ -960,7 +960,7 @@ macro_rules! flavor {
                 Spawner<$task>: $dispatch<Cx<S, SpawnApi<$task>>, Responder<S, SpawnApi<$task>>>,
                 $($spawner)*
             {
-                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox());
+                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                 boot.defer(move |silo| {
                     silo.binding()
                         .$method(Box::pin(run_pinned::<Spawner<$task>, S>(

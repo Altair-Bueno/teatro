@@ -144,7 +144,6 @@ struct Edge {
 
 impl Silo for Edge {
     type Binding = TokioLocal;
-    type Config = SiloConfig;
     type Cluster = OverNats;
 
     fn binding(&self) -> &TokioLocal {

@@ -49,14 +49,13 @@ use teatro_tonic::TonicConfig;
 
 use crate::edge::DeviceConfig;
 
-/// How one silo runs, and the settings `C` its cluster agrees on, such as a
-/// [`ClusterConfig`] with any compile-time defaults.
+/// How one silo runs, and the settings its cluster agrees on.
 #[derive(Debug, Clone, bon::Builder)]
-pub struct Deployment<C = ClusterConfig> {
+pub struct Deployment {
     /// The etcd holding the cluster's directory.
     pub etcd: EtcdConfig,
     /// Leases and limits of the cluster.
-    pub cluster: C,
+    pub cluster: ClusterConfig,
     /// How long replies may take.
     #[builder(default)]
     pub silo: SiloConfig,
@@ -190,7 +189,6 @@ macro_rules! silo {
 
         impl teatro_silo::Silo for $name {
             type Binding = $binding;
-            type Config = teatro_silo::SiloConfig;
             type Cluster = crate::silos::wire::Hvac;
 
             fn binding(&self) -> &$binding {

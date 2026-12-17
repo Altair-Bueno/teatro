@@ -218,7 +218,6 @@ struct Lone {
 
 impl Silo for Lone {
     type Binding = Tokio;
-    type Config = SiloConfig;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Tokio {

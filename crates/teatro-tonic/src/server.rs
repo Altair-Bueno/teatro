@@ -29,7 +29,7 @@ use tonic_health::pb::health_server::HealthServer;
 use tonic_health::server::HealthReporter;
 use tonic_health::server::HealthService;
 
-use crate::config::TonicSettings;
+use crate::config::TonicConfig;
 use crate::proto::Accepted;
 use crate::proto::Delivery;
 use crate::proto::link_server::Link;
@@ -76,7 +76,7 @@ pub struct Listener {
     me: Peer,
     reporter: HealthReporter,
     max_message: usize,
-    keepalive: Duration,
+    keepalive: Option<Duration>,
     #[cfg(feature = "tls")]
     tls: Option<tonic::transport::ServerTlsConfig>,
 }
@@ -99,12 +99,12 @@ impl Listener {
     /// # Errors
     ///
     /// When the address cannot be bound.
-    pub fn bind(settings: &impl TonicSettings, entropy: fn() -> u64) -> io::Result<Self> {
-        let listener = std::net::TcpListener::bind(settings.bind())?;
+    pub fn bind(settings: &TonicConfig, entropy: fn() -> u64) -> io::Result<Self> {
+        let listener = std::net::TcpListener::bind(settings.bind)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         #[cfg(feature = "tls")]
-        let scheme = if settings.tls().is_some() {
+        let scheme = if settings.tls.is_some() {
             "https"
         } else {
             "http"
@@ -112,8 +112,9 @@ impl Listener {
         #[cfg(not(feature = "tls"))]
         let scheme = "http";
         let endpoint = settings
-            .advertise()
-            .map_or_else(|| format!("{scheme}://{address}"), ToOwned::to_owned);
+            .advertise
+            .clone()
+            .unwrap_or_else(|| format!("{scheme}://{address}"));
         let reporter = HealthReporter::new();
         Ok(Self {
             socket: listener,
@@ -122,10 +123,10 @@ impl Listener {
                 incarnation: entropy(),
             },
             reporter,
-            max_message: settings.max_message(),
-            keepalive: settings.keepalive(),
+            max_message: settings.max_message,
+            keepalive: settings.keepalive,
             #[cfg(feature = "tls")]
-            tls: settings.tls().map(|tls| tls.server.clone()),
+            tls: settings.tls.as_ref().map(|tls| tls.server.clone()),
         })
     }
 
@@ -238,9 +239,7 @@ impl Listener {
             .max_encoding_message_size(self.max_message);
         self.reporter.set_serving::<LinkServer<Forwarder>>().await;
         let mut server = Server::builder();
-        if !self.keepalive.is_zero() {
-            server = server.http2_keepalive_interval(Some(self.keepalive));
-        }
+        server = server.http2_keepalive_interval(self.keepalive);
         #[cfg(feature = "tls")]
         if let Some(tls) = self.tls {
             server = server.tls_config(tls).map_err(ServeError::Transport)?;

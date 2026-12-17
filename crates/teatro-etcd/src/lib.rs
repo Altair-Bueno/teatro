@@ -16,8 +16,6 @@ mod directory;
 
 pub use config::Credentials;
 pub use config::EtcdConfig;
-pub use config::EtcdConfigWith;
-pub use config::EtcdSettings;
 #[cfg(feature = "tls")]
 pub use config::EtcdTls;
 pub use directory::Error;

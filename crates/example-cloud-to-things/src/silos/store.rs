@@ -25,7 +25,7 @@ use teatro::runtime::Dispatch;
 use teatro::runtime::Respond;
 use teatro::system::Conflict;
 use teatro::system::ETag;
-use teatro_etcd::EtcdSettings;
+use teatro_etcd::EtcdConfig;
 use teatro_turso::ClearRow;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseRequest;
@@ -57,15 +57,15 @@ impl EtcdRows {
     /// # Errors
     ///
     /// When etcd cannot be reached.
-    pub async fn connect(settings: &impl EtcdSettings) -> Result<Self, etcd_client::Error> {
-        let mut options = ConnectOptions::new().with_connect_timeout(settings.connect_timeout());
-        if let Some(credentials) = settings.credentials() {
+    pub async fn connect(settings: &EtcdConfig) -> Result<Self, etcd_client::Error> {
+        let mut options = ConnectOptions::new().with_connect_timeout(settings.connect_timeout);
+        if let Some(credentials) = &settings.credentials {
             options = options.with_user(credentials.user(), credentials.password());
         }
         Ok(Self {
-            client: Client::connect(settings.endpoints(), Some(options)).await?,
-            base: format!("/{}/{}/grains", settings.prefix(), settings.cluster()),
-            patience: settings.request_timeout(),
+            client: Client::connect(&settings.endpoints, Some(options)).await?,
+            base: format!("/{}/{}/grains", settings.prefix, settings.cluster),
+            patience: settings.request_timeout,
         })
     }
 

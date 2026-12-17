@@ -252,7 +252,6 @@ struct Node {
 
 impl Silo for Node {
     type Binding = Tokio;
-    type Config = SiloConfig;
     type Cluster = Grpc;
 
     fn binding(&self) -> &Tokio {

@@ -17,7 +17,6 @@ use teatro_etcd::EtcdDirectory;
 use teatro_etcd::Revoker;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::ClusterSettings;
 use teatro_silo::Exposed;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
@@ -149,9 +148,7 @@ impl CloudSilo {
     /// # Errors
     ///
     /// When the silo cannot listen, reach etcd or join.
-    pub async fn start(
-        deployment: &Deployment<impl ClusterSettings + Copy>,
-    ) -> Result<Self, StartError> {
+    pub async fn start(deployment: &Deployment) -> Result<Self, StartError> {
         let listener = Listener::bind(&deployment.tonic, entropy)?;
         let me = listener.me().clone();
         let mut boot = Boot::new();
@@ -195,7 +192,7 @@ impl CloudSilo {
         });
         let fencer = running.fencer();
         tasks.spawn(lease_watch.run(move || fencer.fence()));
-        let retry = deployment.cluster.renew_every();
+        let retry = deployment.cluster.renew_every;
         tasks.spawn(async move {
             let client = Client::new(silo);
             while !watched(client).await {
@@ -252,7 +249,7 @@ fn exposed() -> Exposed<Cloud, SendTask> {
 /// Host every grain of the silo.
 fn assemble(
     boot: &mut Boot<Cloud>,
-    deployment: &Deployment<impl ClusterSettings>,
+    deployment: &Deployment,
     network: Network<Cloud>,
     database: Host<DatabaseApi, Cloud>,
     undelivered: UnboundedSender<Undeliverable<Peer>>,

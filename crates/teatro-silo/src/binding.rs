@@ -11,7 +11,7 @@ use teatro::GrainInterface;
 
 use crate::cluster::Cluster;
 use crate::cluster::Network;
-use crate::config::SiloSettings;
+use crate::config::SiloConfig;
 use crate::host::Host;
 
 /// A future the silo hands to its binding to run on the current thread.
@@ -65,12 +65,13 @@ pub trait Spawn: Binding {
     fn spawn(&self, task: SendTask) -> Result<(), SendTask>;
 }
 
-/// How many values a channel queues before refusing more.
+/// How many of something are allowed: values a channel queues before
+/// refusing more, frames in flight, attempts at a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capacity {
     /// At most this many.
     Bounded(NonZeroUsize),
-    /// As many as memory allows.
+    /// No limit but the memory of the silo.
     Unbounded,
 }
 
@@ -78,13 +79,21 @@ impl Capacity {
     /// Room for a single value, as a reply needs.
     pub const ONE: Self = Self::Bounded(NonZeroUsize::MIN);
 
-    /// `Bounded(n)`, or `Unbounded` for zero: the encoding used by
-    /// const-generic defaults.
+    /// `Bounded(n)`, or `Unbounded` for zero.
     #[must_use]
     pub const fn from_const(n: usize) -> Self {
         match NonZeroUsize::new(n) {
             Some(n) => Self::Bounded(n),
             None => Self::Unbounded,
+        }
+    }
+
+    /// The bound, or `None` when there is none.
+    #[must_use]
+    pub const fn limit(self) -> Option<usize> {
+        match self {
+            Self::Bounded(n) => Some(n.get()),
+            Self::Unbounded => None,
         }
     }
 }
@@ -159,8 +168,6 @@ pub trait SendChannels: Channels {
 pub trait Silo: Sized + 'static {
     /// Primitives the silo runs on.
     type Binding: Binding;
-    /// Settings of the silo, usually a [`SiloConfig`](crate::SiloConfig).
-    type Config: SiloSettings;
     /// What its frames carry across links: [`Standalone`](crate::Standalone)
     /// for a silo without peers.
     type Cluster: Cluster;
@@ -169,7 +176,7 @@ pub trait Silo: Sized + 'static {
     fn binding(&self) -> &Self::Binding;
 
     /// The silo's settings.
-    fn config(&self) -> &Self::Config;
+    fn config(&self) -> &SiloConfig;
 
     /// The silo's part in its cluster, or `None` for a silo without peers,
     /// whose messages to grains it does not host are handed back.

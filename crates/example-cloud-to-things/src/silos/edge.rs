@@ -17,7 +17,6 @@ use teatro_etcd::EtcdDirectory;
 use teatro_etcd::Revoker;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::ClusterSettings;
 use teatro_silo::Exposed;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -62,7 +61,6 @@ use crate::api::InstallationApi;
 use crate::climate::ClimateApi;
 use crate::edge::ConfiguredDevices;
 use crate::edge::Device;
-use crate::edge::DeviceSettings as _;
 use crate::edge::HvacBus;
 use crate::sensor::Sensor;
 use crate::sensor::SensorApi;
@@ -118,7 +116,7 @@ impl EdgeSilo {
     /// When the silo cannot listen, store its grains or join.
     pub async fn start(
         binding: &TokioLocal,
-        deployment: &Deployment<impl ClusterSettings + Copy>,
+        deployment: &Deployment,
         database: &str,
         units: Vec<(DeviceId, SimulatedUnit)>,
     ) -> Result<Self, StartError> {
@@ -174,7 +172,7 @@ impl EdgeSilo {
             }),
             binding.spawn_local(lease_watch.run(move || fencer.fence())),
         ];
-        let every = deployment.devices.sample_every();
+        let every = deployment.devices.sample_every;
         for device in devices {
             let sensor = GrainId::<SensorApi>::new(device);
             let start = StartSampling { every };
@@ -213,7 +211,7 @@ impl EdgeSilo {
 fn assemble(
     boot: &mut Boot<Edge>,
     binding: TokioLocal,
-    deployment: &Deployment<impl ClusterSettings>,
+    deployment: &Deployment,
     network: Network<Edge>,
     database: Database,
     units: Vec<(DeviceId, SimulatedUnit)>,
@@ -267,7 +265,7 @@ impl EdgeThread {
     ///
     /// When the thread or the silo does not start.
     pub async fn start(
-        deployment: Deployment<impl ClusterSettings + Copy + Send + 'static>,
+        deployment: Deployment,
         database: String,
         units: Vec<(DeviceId, SimulatedUnit)>,
     ) -> Result<Self, StartError> {

@@ -198,9 +198,9 @@ macro_rules! flavor {
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::{
                 Answer, BufferOf, Calls, CodecOf, Encoded, Joining, Loss, Network, OnUndelivered,
-                PeerOf, bound,
+                PeerOf,
             };
-            use crate::config::{ClusterSettings, HostConfig};
+            use crate::config::HostConfig;
             use crate::context::{Cx, Responder};
             use crate::delivery::$flavor as delivery;
             use crate::host::{Boot, ChannelsOf, Continue, Envelope, Hooks, Host, Sink};
@@ -551,15 +551,14 @@ macro_rules! flavor {
             /// interfaces in `exposed`: starts the silo's calls and ingress
             /// grains, and advertises the exposed interfaces once the silo
             /// starts.
-            pub fn network<S, C>(
+            pub fn network<S>(
                 boot: &mut Boot<S>,
-                joining: Joining<S, C>,
+                joining: Joining<S>,
                 exposed: Exposed<S, $task>,
             ) -> Network<S>
             where
                 S: Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                C: ClusterSettings,
                 $($bounds)*
                 $($network)*
             {
@@ -567,16 +566,16 @@ macro_rules! flavor {
                 let Exposed { inbound, adverts } = exposed;
                 let calls = crate::$flavor::pin_all(
                     boot,
-                    HostConfig::builder().mailbox(config.calls_mailbox()).build(),
-                    Calls::<S>::new(bound(config.pending_calls())),
+                    HostConfig::builder().mailbox(config.calls_mailbox).build(),
+                    Calls::<S>::new(config.pending_calls.limit()),
                 );
-                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox());
+                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox);
                 let ingress = Host::pinned(HashMap::new(), Some(mailbox));
                 let (stop, stopped) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let membership = Membership {
                     adverts: adverts.clone(),
-                    lease: config.lease(),
-                    renew_every: config.renew_every(),
+                    lease: config.lease,
+                    renew_every: config.renew_every,
                 };
                 boot.join(move |silo, hooks| {
                     let Hooks { relocations, fences, undelivered } = hooks;
@@ -599,8 +598,8 @@ macro_rules! flavor {
                     me,
                     codec,
                     entropy,
-                    frame_limit: config.frame_limit(),
-                    max_forwards: config.max_forwards(),
+                    frame_limit: config.frame_limit,
+                    max_forwards: config.max_forwards,
                     links,
                     directory,
                     calls,

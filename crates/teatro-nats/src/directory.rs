@@ -25,9 +25,9 @@ use teatro::system::Eligible;
 use teatro::system::Lapsed;
 use teatro::system::Locate;
 use teatro::system::Release;
-use teatro_silo::ClusterSettings;
+use teatro_silo::ClusterConfig;
 
-use crate::config::DirectorySettings;
+use crate::config::DirectoryConfig;
 use crate::ledger::DirectoryError;
 use crate::ledger::Ledger;
 use crate::ledger::Outdated;
@@ -194,25 +194,19 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         me: &P,
         codec: C,
         entropy: fn() -> u64,
-        cluster: &impl ClusterSettings,
-        settings: &impl DirectorySettings,
+        cluster: &ClusterConfig,
+        settings: &DirectoryConfig,
     ) -> Result<Self, DirectoryError>
     where
         C: Encode<P>,
     {
-        let me = encode(
-            &codec,
-            me,
-            settings.initial_buffer_len(),
-            cluster.frame_limit(),
-        )
-        .ok_or(DirectoryError::Encode)?
-        .into();
+        let me = encode(&codec, me, settings.initial_buffer_len, cluster.frame_limit)
+            .ok_or(DirectoryError::Encode)?
+            .into();
         let ledger = Ledger::open(jetstream, settings).await?;
-        let ttl =
-            cluster.lease() + cluster.renew_every() + settings.ttl_margin() + settings.coalesce();
-        let name = settings.name().map(ToOwned::to_owned);
-        let attempts = settings.claim_attempts();
+        let ttl = cluster.lease + cluster.renew_every + settings.ttl_margin + settings.coalesce;
+        let name = settings.name.clone();
+        let attempts = settings.claim_attempts;
         let session = start(&ledger, entropy, &me, name.as_deref(), ttl, attempts)
             .await
             .map_err(DirectoryError::Session)?;
@@ -224,11 +218,11 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             codec,
             entropy,
             ttl,
-            coalesce: settings.coalesce(),
-            keepalive_every: settings.keepalive_every(),
-            sweep_every: settings.sweep_every(),
+            coalesce: settings.coalesce,
+            keepalive_every: settings.keepalive_every,
+            sweep_every: settings.sweep_every,
             attempts,
-            max_key_len: settings.max_key_len(),
+            max_key_len: settings.max_key_len,
             peer: PhantomData,
         })
     }

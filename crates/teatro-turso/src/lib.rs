@@ -97,55 +97,27 @@ use turso::IntoParams;
 use turso::Row;
 use turso::Value;
 
-/// Store settings with the default compile-time defaults.
-pub type TursoConfig = TursoConfigWith;
-
 /// Settings of a [`TursoStore`]: how its store grains encode grains and
 /// keys.
 ///
-/// Every numeric value has a builder default given by a const parameter, so
-/// a deployment can change the defaults at compile time, as in
-/// `TursoConfigWith::<{ 64 << 10 }>::builder()`, and any value at run time
-/// through the builder. [`TursoConfig`] names it with the default defaults:
-/// encodings of up to 1 MiB and a first encoding buffer of 256 bytes.
+/// By default, encodings take up to 1 MiB and the first encoding buffer
+/// 256 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-pub struct TursoConfigWith<
-    const MAX_ENCODED_LEN: usize = 1_048_576,
-    const INITIAL_BUFFER_LEN: usize = 256,
-> {
+pub struct TursoConfig {
     /// Largest encoded grain or key the store accepts; longer ones fail
     /// their turn.
-    #[builder(default = MAX_ENCODED_LEN)]
-    max_encoded_len: usize,
+    #[builder(default = 1_048_576)]
+    pub max_encoded_len: usize,
     /// Size of the first buffer a grain or key is encoded into. Encoding
     /// doubles the buffer after each failure until it reaches
     /// `max_encoded_len`, because a codec cannot report the size it needs.
-    #[builder(default = INITIAL_BUFFER_LEN)]
-    initial_buffer_len: usize,
+    #[builder(default = 256)]
+    pub initial_buffer_len: usize,
 }
 
-impl<const M: usize, const I: usize> Default for TursoConfigWith<M, I> {
+impl Default for TursoConfig {
     fn default() -> Self {
         Self::builder().build()
-    }
-}
-
-/// The store settings a [`TursoStore`] reads, whatever the compile-time
-/// defaults of the [`TursoConfigWith`] they came from.
-pub trait TursoSettings {
-    /// Largest encoded grain or key the store accepts.
-    fn max_encoded_len(&self) -> usize;
-    /// Size of the first buffer a grain or key is encoded into.
-    fn initial_buffer_len(&self) -> usize;
-}
-
-impl<const M: usize, const I: usize> TursoSettings for TursoConfigWith<M, I> {
-    fn max_encoded_len(&self) -> usize {
-        self.max_encoded_len
-    }
-
-    fn initial_buffer_len(&self) -> usize {
-        self.initial_buffer_len
     }
 }
 
@@ -706,12 +678,12 @@ impl<D> fmt::Debug for TursoStore<D> {
 impl<D> TursoStore<D> {
     /// Encode grains and keys with `codec`.
     #[must_use]
-    pub fn new(codec: D, settings: &impl TursoSettings) -> Self {
+    pub fn new(codec: D, settings: &TursoConfig) -> Self {
         Self {
             shared: Arc::new(Shared {
                 codec,
-                max_encoded_len: settings.max_encoded_len(),
-                initial_buffer_len: settings.initial_buffer_len(),
+                max_encoded_len: settings.max_encoded_len,
+                initial_buffer_len: settings.initial_buffer_len,
             }),
         }
     }

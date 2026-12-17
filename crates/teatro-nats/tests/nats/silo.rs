@@ -98,7 +98,6 @@ pub(crate) struct Node {
 
 impl Silo for Node {
     type Binding = Tokio;
-    type Config = SiloConfig;
     type Cluster = OverNats;
 
     fn binding(&self) -> &Tokio {

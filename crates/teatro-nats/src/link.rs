@@ -2,7 +2,6 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
-use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -43,7 +42,7 @@ use teatro_silo::Silo;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 
-use crate::config::LinkSettings;
+use crate::config::LinkConfig;
 use crate::wire::Parcel;
 use crate::wire::Peer;
 use crate::wire::Receipt;
@@ -76,7 +75,7 @@ pub struct NatsLink<D, C: Channels> {
     me: Peer,
     codec: D,
     prefix: String,
-    max_in_flight: Option<NonZeroUsize>,
+    max_in_flight: Capacity,
     initial_buffer_len: usize,
     max_message: usize,
     timeout: Duration,
@@ -157,17 +156,17 @@ impl<D, C: Channels> NatsLink<D, C> {
     /// The links of the silo `me`, reaching peers through `nats` as
     /// `settings` say, and writing frames with `codec`.
     #[must_use]
-    pub fn new(nats: Nats, me: Peer, codec: D, settings: &impl LinkSettings) -> Self {
+    pub fn new(nats: Nats, me: Peer, codec: D, settings: &LinkConfig) -> Self {
         let (settle, settled) = C::channel(Capacity::Unbounded);
         Self {
             nats,
             me,
             codec,
-            prefix: settings.prefix().to_owned(),
-            max_in_flight: settings.in_flight(),
-            initial_buffer_len: settings.initial_buffer_len(),
-            max_message: settings.max_message(),
-            timeout: settings.timeout(),
+            prefix: settings.prefix.clone().into_owned(),
+            max_in_flight: settings.in_flight,
+            initial_buffer_len: settings.initial_buffer_len,
+            max_message: settings.max_message,
+            timeout: settings.timeout,
             in_flight: HashMap::new(),
             settled,
             settle,
@@ -202,7 +201,7 @@ impl<D, C: Channels> NatsLink<D, C> {
             return Err(Refused);
         }
         let frames = self.in_flight.get(&to).copied().unwrap_or(0);
-        if self.max_in_flight.is_some_and(|max| frames >= max.get()) {
+        if self.max_in_flight.limit().is_some_and(|max| frames >= max) {
             return Err(Refused);
         }
         let parcel = Parcel {

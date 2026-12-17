@@ -30,7 +30,7 @@ use teatro::system::Saved;
 use teatro::system::StoreApi;
 use teatro::system::StoreRequest;
 
-use crate::config::StoreSettings;
+use crate::config::StoreConfig;
 use crate::wire::encode;
 
 /// The header telling a deleted entry's marker from a value.
@@ -164,15 +164,15 @@ impl<D> NatsStore<D> {
     pub async fn open(
         jetstream: &JetStream,
         codec: D,
-        settings: &impl StoreSettings,
+        settings: &StoreConfig,
     ) -> Result<Self, BucketError> {
-        let bucket = match jetstream.get_key_value(settings.bucket()).await {
+        let bucket = match jetstream.get_key_value(settings.bucket.as_ref()).await {
             Ok(bucket) => bucket,
             Err(_missing) => jetstream
                 .create_key_value(kv::Config {
-                    bucket: settings.bucket().to_owned(),
+                    bucket: settings.bucket.clone().into_owned(),
                     history: 1,
-                    num_replicas: settings.replicas(),
+                    num_replicas: settings.replicas,
                     ..Default::default()
                 })
                 .await
@@ -185,9 +185,9 @@ impl<D> NatsStore<D> {
             shared: Arc::new(Shared {
                 bucket,
                 codec,
-                max_key_len: settings.max_key_len(),
-                max_encoded_len: settings.max_encoded_len(),
-                initial_buffer_len: settings.initial_buffer_len(),
+                max_key_len: settings.max_key_len,
+                max_encoded_len: settings.max_encoded_len,
+                initial_buffer_len: settings.initial_buffer_len,
             }),
         })
     }

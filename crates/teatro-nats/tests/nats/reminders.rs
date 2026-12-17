@@ -7,6 +7,7 @@ use futures_util::StreamExt as _;
 use teatro::runtime::Fingerprint;
 use teatro::system::Schedule;
 use teatro_nats::ReminderConfig;
+use teatro_silo::Capacity;
 
 use crate::server::Server;
 use crate::server::server;
@@ -164,7 +165,7 @@ async fn reminders_are_given_up_after_the_last_attempt() {
             hosts: true,
             reminders: ReminderConfig::builder()
                 .retry_every(millis(50))
-                .delivery_attempts(2)
+                .delivery_attempts(Capacity::from_const(2))
                 .build(),
             ..Plan::default()
         },

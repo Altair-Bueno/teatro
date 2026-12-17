@@ -43,61 +43,36 @@ use crate::api::UnitFault;
 use crate::api::VerifyPower;
 use crate::api::WritePower;
 
-/// Settings of the devices on a silo, with the default compile-time
-/// defaults.
-pub type DeviceConfig = DeviceConfigWith;
-
 /// Settings of the devices on a silo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
-pub struct DeviceConfigWith<const VERIFY_AFTER_MS: u64 = 5_000, const SAMPLE_EVERY_MS: u64 = 1_000>
-{
+pub struct DeviceConfig {
     /// How long after switching its unit a device reads it back.
-    #[builder(default = Duration::from_millis(VERIFY_AFTER_MS))]
-    verify_after: Duration,
+    #[builder(default = Duration::from_secs(5))]
+    pub verify_after: Duration,
     /// How often the temperature of a unit is sampled.
-    #[builder(default = Duration::from_millis(SAMPLE_EVERY_MS))]
-    sample_every: Duration,
+    #[builder(default = Duration::from_secs(1))]
+    pub sample_every: Duration,
 }
 
-impl<const V: u64, const E: u64> Default for DeviceConfigWith<V, E> {
+impl Default for DeviceConfig {
     fn default() -> Self {
         Self::builder().build()
     }
 }
 
-/// The settings of devices, whatever the compile-time defaults of the
-/// [`DeviceConfigWith`] they came from.
-pub trait DeviceSettings {
-    /// How long after switching its unit a device reads it back.
-    fn verify_after(&self) -> Duration;
-    /// How often the temperature of a unit is sampled.
-    fn sample_every(&self) -> Duration;
-}
-
-impl<const V: u64, const E: u64> DeviceSettings for DeviceConfigWith<V, E> {
-    fn verify_after(&self) -> Duration {
-        self.verify_after
-    }
-
-    fn sample_every(&self) -> Duration {
-        self.sample_every
-    }
-}
-
 /// The pinned grain telling the devices of its silo their settings.
 #[derive(Debug)]
-pub struct ConfiguredDevices<T>(pub T);
+pub struct ConfiguredDevices(pub DeviceConfig);
 
-impl<T: DeviceSettings + 'static> Grain for ConfiguredDevices<T> {
+impl Grain for ConfiguredDevices {
     type Interface = DeviceSettingsApi;
     type Error = Infallible;
 }
 
-impl<T: DeviceSettings + 'static> Pinned for ConfiguredDevices<T> {}
+impl Pinned for ConfiguredDevices {}
 
-impl<T, C, R> LocalDispatch<C, R> for ConfiguredDevices<T>
+impl<C, R> LocalDispatch<C, R> for ConfiguredDevices
 where
-    T: DeviceSettings + 'static,
     R: Respond<GetVerifyAfter>,
 {
     fn access(_: &GetVerifyAfter) -> Access {
@@ -110,7 +85,7 @@ where
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        responder.respond(self.0.verify_after());
+        responder.respond(self.0.verify_after);
         ready(Ok(()))
     }
 
@@ -120,7 +95,7 @@ where
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<Result<(), Infallible>, GetVerifyAfter>> {
-        responder.respond(self.0.verify_after());
+        responder.respond(self.0.verify_after);
         ready(Ok(Ok(())))
     }
 }

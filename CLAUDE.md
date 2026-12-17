@@ -34,20 +34,16 @@ steer talks to the test over channels, and a stub that keeps state is a grain.
 Every tunable value is configurable: capacities, timeouts, retry or attempt
 counts, buffer sizes, table names, limits.
 
-- **Run time, through a `bon` builder.** Settings live in a config struct
-  deriving `bon::Builder`, read by the code through a settings trait
-  (`SiloSettings`, `HostSettings`, `TursoSettings`, …), never as a bare
-  `const` or literal in the logic.
-- **Compile time, through const generics.** Each default comes from a const
-  parameter of the struct (`SiloConfigWith<const RESPONSE_TIMEOUT_MS: u64 =
-  30_000, …>`), applied with `#[builder(default = …)]`, plus an alias with
-  the default defaults (`SiloConfig = SiloConfigWith`) so `::default()` and
-  `::builder()` infer. Use `0` for "unbounded"/"never" where a const cannot
-  express `None`.
-- **Values const generics cannot hold** (strings, durations as `Option`)
-  still get a builder default, documented on the field.
-- Functions taking settings accept `impl …Settings`, so any compile-time
-  variant of the config struct works.
-- When adding a new tunable, add it to the relevant config struct, its
-  settings trait and its const parameters in the same change; when removing
-  the behaviour it tuned, remove the setting too.
+- **Settings go through a `bon` builder.** They live in a config struct
+  deriving `bon::Builder` with public fields (`SiloConfig`, `HostConfig`,
+  `TursoConfig`, …), never as a bare `const` or literal in the logic.
+- **Defaults are literals on the builder**, as in `#[builder(default =
+  Duration::from_secs(30))]`. Do not parameterise config structs with const
+  generics to change their defaults.
+- **Counts that may be unbounded are a `Capacity`**: never `0` for "no
+  limit", nor an `Option` of a number. Durations that may be absent are an
+  `Option<Duration>`.
+- Functions taking settings accept the config struct itself; do not put a
+  trait in front of it.
+- When adding a new tunable, add it to the relevant config struct in the same
+  change; when removing the behaviour it tuned, remove the setting too.

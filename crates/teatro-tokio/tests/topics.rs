@@ -6,7 +6,6 @@
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
-use core::num::NonZeroU32;
 use core::time::Duration;
 
 use serde::Deserialize;
@@ -400,7 +399,6 @@ struct Pool {
 
 impl Silo for Pool {
     type Binding = Tokio;
-    type Config = SiloConfig;
     type Cluster = PoolCluster;
 
     fn binding(&self) -> &Tokio {
@@ -585,7 +583,9 @@ fn member(
         binding,
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
-            .delivery_attempts(NonZeroU32::new(DELIVERY_ATTEMPTS))
+            .delivery_attempts(Capacity::from_const(
+                usize::try_from(DELIVERY_ATTEMPTS).unwrap(),
+            ))
             .delivery_retry_every(Duration::from_millis(100))
             .build(),
         spawner: shared::spawner(&mut boot, config()),

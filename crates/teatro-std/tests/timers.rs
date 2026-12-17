@@ -143,7 +143,6 @@ struct Clocks {
 
 impl Silo for Clocks {
     type Binding = Threads;
-    type Config = SiloConfig;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Threads {

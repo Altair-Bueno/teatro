@@ -23,7 +23,6 @@ use core::fmt;
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
-use core::num::NonZeroU32;
 use core::pin::pin;
 use core::time::Duration;
 
@@ -113,7 +112,6 @@ use crate::Fanout;
 use crate::FanoutApi;
 use crate::Host;
 use crate::HostConfig;
-use crate::HostSettings;
 use crate::Joining;
 use crate::LocalTask;
 use crate::Loss;
@@ -895,7 +893,6 @@ impl<B: Binding> fmt::Debug for Kit<B> {
 
 impl<B: Binding> Silo for Kit<B> {
     type Binding = B;
-    type Config = SiloConfig;
     type Cluster = KitCluster;
 
     fn binding(&self) -> &B {
@@ -983,19 +980,15 @@ impl<B: Binding + SpawnLocal> Kit<B> {
 
     /// A silo hosting every suite grain on `binding`, with `counters` for
     /// counters and `counter_store` for their store.
-    pub fn with(
-        binding: B,
-        counters: impl HostSettings,
-        counter_store: impl HostSettings,
-    ) -> &'static Self {
+    pub fn with(binding: B, counters: HostConfig, counter_store: HostConfig) -> &'static Self {
         Self::running(binding, counters, counter_store).0
     }
 
     /// [`with`](Self::with), keeping the handle that drains the silo.
     pub fn running(
         binding: B,
-        counters: impl HostSettings,
-        counter_store: impl HostSettings,
+        counters: HostConfig,
+        counter_store: HostConfig,
     ) -> (&'static Self, Running<Self>) {
         let mut boot = Boot::new();
         let tick_hosts = TickHosts::new(&mut boot);
@@ -1526,7 +1519,7 @@ async fn stored<B: Binding>(client: Client<Kit<B>>, key: u32) -> Option<u32> {
 fn deferring<B: Binding + SpawnLocal>(
     binding: B,
     idle: Option<Duration>,
-    turns: u32,
+    turns: usize,
     within: Option<Duration>,
 ) -> &'static Kit<B> {
     Kit::with(
@@ -1614,10 +1607,10 @@ pub async fn unbounded_hosts_save_deferred_turns_at_once<B: Binding + SpawnLocal
 
 /// Counter settings retiring after `idle` and deferring up to `turns`
 /// turns for up to `within`.
-fn counters(idle: Option<Duration>, turns: u32, within: Option<Duration>) -> HostConfig {
+fn counters(idle: Option<Duration>, turns: usize, within: Option<Duration>) -> HostConfig {
     HostConfig::builder()
         .idle(idle)
-        .defer_turns(NonZeroU32::new(turns))
+        .defer_turns(Capacity::from_const(turns))
         .defer_for(within)
         .build()
 }

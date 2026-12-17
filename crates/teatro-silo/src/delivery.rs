@@ -33,7 +33,6 @@ macro_rules! delivery {
                 Awaits, BufferOf, CallsApi, Decoder, Expect, Forget, PeerOf, Reach, Sends, calls, links,
                 routed,
             };
-            use crate::config::SiloSettings as _;
             use crate::context::{Awaiting, deadline_of};
             use crate::host::{ChannelsOf, Envelope, Resolved, Sink, Target};
 
@@ -46,7 +45,7 @@ macro_rules! delivery {
                 let timeout = silo
                     .binding()
                     .now()
-                    .saturating_add(silo.config().response_timeout());
+                    .saturating_add(silo.config().response_timeout);
                 deadline.map_or(timeout, |deadline| deadline.min(timeout))
             }
 
@@ -174,7 +173,7 @@ macro_rules! delivery {
                     }
                     Either::Right(activator) => activator,
                 };
-                for _attempt in 0..silo.config().resolve_attempts() {
+                for _attempt in 0..silo.config().resolve_attempts {
                     let resolved = resolve::<J, S>(silo, activator.clone(), key.clone(), until, fresh).await;
                     let mailbox = match resolved {
                         None => return Err(Refusal::Refused(value)),
@@ -467,7 +466,7 @@ macro_rules! delivery {
                 let to = key.clone();
                 let mut key = key;
                 let mut value = (msg, sink);
-                for _attempt in 0..silo.config().resolve_attempts().max(1) {
+                for _attempt in 0..silo.config().resolve_attempts.max(1) {
                     let delivered = deliver_to::<J, S, _>(
                         silo,
                         routed::<J, S>,

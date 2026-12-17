@@ -42,7 +42,6 @@ use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
 use crate::cluster::encode;
 use crate::config::Locating;
-use crate::config::SiloSettings as _;
 use crate::context::Cx;
 use crate::context::Responder;
 use crate::context::downcast;
@@ -473,7 +472,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
             return Plan::Done;
         }
         let now = silo.binding().now();
-        let patience = silo.config().response_timeout();
+        let patience = silo.config().response_timeout;
         let ttl = self.locating.ttl;
         match self.slots.get_mut(&key) {
             Some(Slot::Active(active)) if ChannelsOf::<S>::room(&active.mailbox).is_some() => {

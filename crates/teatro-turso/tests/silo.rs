@@ -242,7 +242,6 @@ struct Orchard {
 
 impl Silo for Orchard {
     type Binding = Threads;
-    type Config = SiloConfig;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Threads {
@@ -355,7 +354,6 @@ struct Grove {
 
 impl Silo for Grove {
     type Binding = Local;
-    type Config = SiloConfig;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Local {

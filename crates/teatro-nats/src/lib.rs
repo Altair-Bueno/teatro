@@ -56,17 +56,9 @@ mod upkeep;
 mod wire;
 
 pub use config::DirectoryConfig;
-pub use config::DirectoryConfigWith;
-pub use config::DirectorySettings;
 pub use config::LinkConfig;
-pub use config::LinkConfigWith;
-pub use config::LinkSettings;
 pub use config::ReminderConfig;
-pub use config::ReminderConfigWith;
-pub use config::ReminderSettings;
 pub use config::StoreConfig;
-pub use config::StoreConfigWith;
-pub use config::StoreSettings;
 pub use directory::NatsDirectory;
 pub use firings::Firings;
 pub use ledger::DirectoryError;

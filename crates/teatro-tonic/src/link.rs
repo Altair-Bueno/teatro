@@ -22,6 +22,7 @@ use teatro::system::Refused;
 use teatro::system::Transmit;
 use teatro::system::Undeliverable;
 use teatro_silo::Binding;
+use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
@@ -42,7 +43,7 @@ use tonic::Status;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
-use crate::config::TonicSettings;
+use crate::config::TonicConfig;
 use crate::proto::Delivery;
 use crate::proto::link_client::LinkClient;
 use crate::wire::Peer;
@@ -66,10 +67,10 @@ struct Route {
 /// How links reach their peers.
 #[derive(Debug, Clone)]
 struct Reach {
-    in_flight: usize,
+    in_flight: Capacity,
     max_message: usize,
-    connect_timeout: Duration,
-    keepalive: Duration,
+    connect_timeout: Option<Duration>,
+    keepalive: Option<Duration>,
     retry_after: Duration,
     #[cfg(feature = "tls")]
     tls: Option<tonic::transport::ClientTlsConfig>,
@@ -117,18 +118,18 @@ impl Pinned for TonicLink {}
 impl TonicLink {
     /// The links of the silo `me`, reaching peers as `settings` say.
     #[must_use]
-    pub fn new(me: Peer, settings: &impl TonicSettings) -> Self {
+    pub fn new(me: Peer, settings: &TonicConfig) -> Self {
         let (reporter, reports) = unbounded_channel();
         Self {
             me,
             reach: Reach {
-                in_flight: settings.in_flight(),
-                max_message: settings.max_message(),
-                connect_timeout: settings.connect_timeout(),
-                keepalive: settings.keepalive(),
-                retry_after: settings.retry_after(),
+                in_flight: settings.in_flight,
+                max_message: settings.max_message,
+                connect_timeout: settings.connect_timeout,
+                keepalive: settings.keepalive,
+                retry_after: settings.retry_after,
                 #[cfg(feature = "tls")]
-                tls: settings.tls().map(|tls| tls.client.clone()),
+                tls: settings.tls.as_ref().map(|tls| tls.client.clone()),
             },
             routes: HashMap::new(),
             reports,
@@ -151,12 +152,12 @@ impl TonicLink {
 
     fn connect(&self, endpoint: &str) -> Option<Route> {
         let mut target = Endpoint::from_shared(endpoint.to_owned()).ok()?;
-        if !self.reach.connect_timeout.is_zero() {
-            target = target.connect_timeout(self.reach.connect_timeout);
+        if let Some(connect_timeout) = self.reach.connect_timeout {
+            target = target.connect_timeout(connect_timeout);
         }
-        if !self.reach.keepalive.is_zero() {
+        if let Some(keepalive) = self.reach.keepalive {
             target = target
-                .http2_keep_alive_interval(self.reach.keepalive)
+                .http2_keep_alive_interval(keepalive)
                 .keep_alive_while_idle(true);
         }
         #[cfg(feature = "tls")]
@@ -194,7 +195,12 @@ impl TonicLink {
         {
             return Err(Refused);
         }
-        if self.reach.in_flight != 0 && route.in_flight >= self.reach.in_flight {
+        if self
+            .reach
+            .in_flight
+            .limit()
+            .is_some_and(|most| route.in_flight >= most)
+        {
             return Err(Refused);
         }
         let departure = Departure {

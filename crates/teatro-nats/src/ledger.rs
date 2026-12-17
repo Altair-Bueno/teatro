@@ -17,7 +17,7 @@ use futures_util::StreamExt as _;
 use futures_util::future::Either;
 use futures_util::future::select;
 
-use crate::config::DirectorySettings;
+use crate::config::DirectoryConfig;
 
 /// The header of a record that stands for nothing: a session this crate
 /// ended, or a claim it released.
@@ -115,15 +115,15 @@ fn within(limit: Duration) -> futures_timer::Delay {
 impl Ledger {
     pub(crate) async fn open(
         jetstream: JetStream,
-        settings: &impl DirectorySettings,
+        settings: &DirectoryConfig,
     ) -> Result<Self, DirectoryError> {
-        let marker_ttl = settings.marker_ttl();
+        let marker_ttl = settings.marker_ttl;
         let stream = jetstream
             .get_or_create_stream(stream::Config {
-                name: settings.stream().to_owned(),
-                subjects: vec![format!("{}.>", settings.prefix())],
+                name: settings.stream.clone().into_owned(),
+                subjects: vec![format!("{}.>", settings.prefix)],
                 max_messages_per_subject: 1,
-                num_replicas: settings.replicas(),
+                num_replicas: settings.replicas,
                 allow_direct: true,
                 allow_message_ttl: true,
                 allow_rollup: true,
@@ -146,11 +146,11 @@ impl Ledger {
             return Err(DirectoryError::Unsuitable);
         }
         Ok(Self {
-            direct_get: format!("{}.DIRECT.GET.{}", settings.api_prefix(), settings.stream()),
+            direct_get: format!("{}.DIRECT.GET.{}", settings.api_prefix, settings.stream),
             jetstream,
             stream,
-            prefix: settings.prefix().to_owned(),
-            timeout: settings.request_timeout(),
+            prefix: settings.prefix.clone().into_owned(),
+            timeout: settings.request_timeout,
             marker_ttl,
         })
     }

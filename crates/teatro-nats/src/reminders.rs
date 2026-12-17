@@ -61,7 +61,7 @@ use teatro_silo::Silo;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::config::ReminderSettings;
+use crate::config::ReminderConfig;
 use crate::firings::Firings;
 use crate::wire;
 
@@ -226,7 +226,7 @@ pub async fn reminders<I, S, F>(
     jetstream: JetStream,
     codec: CodecOf<S>,
     known: Known<I, S, F>,
-    settings: &impl ReminderSettings,
+    settings: &ReminderConfig,
 ) -> Result<(NatsReminders<I, S>, Firings<I, S, F>), OpenError>
 where
     I: GrainInterface,
@@ -234,10 +234,10 @@ where
 {
     let stream = jetstream
         .get_or_create_stream(stream::Config {
-            name: settings.stream().to_owned(),
-            subjects: vec![format!("{}.>", settings.prefix())],
+            name: settings.stream.clone().into_owned(),
+            subjects: vec![format!("{}.>", settings.prefix)],
             retention: RetentionPolicy::WorkQueue,
-            num_replicas: settings.replicas(),
+            num_replicas: settings.replicas,
             allow_message_schedules: true,
             ..Default::default()
         })
@@ -247,15 +247,15 @@ where
     if !found.allow_message_schedules || found.retention != RetentionPolicy::WorkQueue {
         return Err(OpenError::Unsuitable);
     }
-    let subjects = Subjects::of::<I>(settings.prefix());
+    let subjects = Subjects::of::<I>(&settings.prefix);
     let consumer = pull::Config {
         durable_name: Some(subjects.interface.clone()),
         filter_subject: format!("{}.>", subjects.due),
-        ack_wait: settings.ack_wait(),
-        max_ack_pending: match settings.max_pending() {
-            0 => -1,
-            bounded => i64::from(bounded),
-        },
+        ack_wait: settings.ack_wait,
+        max_ack_pending: settings
+            .max_pending
+            .limit()
+            .map_or(-1, |most| i64::try_from(most).unwrap_or(i64::MAX)),
         ..Default::default()
     };
     stream
@@ -278,8 +278,8 @@ where
         subjects,
         codec,
         messages,
-        initial_buffer_len: settings.initial_buffer_len(),
-        max_key_len: settings.max_key_len(),
+        initial_buffer_len: settings.initial_buffer_len,
+        max_key_len: settings.max_key_len,
         interface: PhantomData,
     };
     Ok((grain, firings))

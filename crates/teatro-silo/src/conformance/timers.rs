@@ -205,7 +205,6 @@ impl<B: Binding> fmt::Debug for Tower<B> {
 
 impl<B: Binding> Silo for Tower<B> {
     type Binding = B;
-    type Config = SiloConfig;
     type Cluster = Standalone;
 
     fn binding(&self) -> &B {

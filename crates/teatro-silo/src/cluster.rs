@@ -39,9 +39,8 @@ use teatro::system::LinkApi;
 pub use teatro::system::Loss;
 pub use teatro::system::Undeliverable;
 
-use crate::binding::Capacity;
 use crate::binding::Silo;
-use crate::config::ClusterSettings;
+use crate::config::ClusterConfig;
 use crate::host::Host;
 use crate::host::Reply;
 
@@ -342,7 +341,7 @@ pub(crate) fn calls<S: Silo>(silo: &'static S) -> Option<&'static Host<CallsApi<
 /// What a silo needs to join a cluster, given to
 /// [`local::network`](crate::local::network) or
 /// [`shared::network`](crate::shared::network).
-pub struct Joining<S: Silo, C: ClusterSettings> {
+pub struct Joining<S: Silo> {
     /// The address of this silo among its peers.
     pub me: PeerOf<S>,
     /// The codec of its frames.
@@ -351,14 +350,14 @@ pub struct Joining<S: Silo, C: ClusterSettings> {
     /// the operating system's or a hardware random number generator.
     pub entropy: fn() -> u64,
     /// Settings of the silo's part in the cluster.
-    pub config: C,
+    pub config: ClusterConfig,
     /// Links to its peers, keyed by peer.
     pub links: Links<S>,
     /// The silo's view of the cluster's directory.
     pub directory: Directory<S>,
 }
 
-impl<S: Silo, C: ClusterSettings> fmt::Debug for Joining<S, C> {
+impl<S: Silo> fmt::Debug for Joining<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Joining")
             .field("me", &self.me)
@@ -370,11 +369,3 @@ impl<S: Silo, C: ClusterSettings> fmt::Debug for Joining<S, C> {
 /// capabilities it hosts.
 pub(crate) type Eligibility<S> =
     fn(&'static S, &CodecOf<S>, usize) -> Vec<teatro::system::Eligible<BufferOf<S>>>;
-
-/// The capacity of the table of awaited calls, as a bound on its length.
-pub(crate) const fn bound(capacity: Capacity) -> Option<usize> {
-    match capacity {
-        Capacity::Bounded(n) => Some(n.get()),
-        Capacity::Unbounded => None,
-    }
-}

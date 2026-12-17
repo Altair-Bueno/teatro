@@ -2,7 +2,6 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
-use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::time::Duration;
 
@@ -18,10 +17,11 @@ use teatro::GrainInterface;
 use teatro::runtime::Decode;
 use teatro::runtime::Fingerprint;
 use teatro_silo::Binding as _;
+use teatro_silo::Capacity;
 use teatro_silo::CodecOf;
 use teatro_silo::Silo;
 
-use crate::config::ReminderSettings;
+use crate::config::ReminderConfig;
 use crate::reminders::Known;
 use crate::reminders::MESSAGE;
 use crate::reminders::key_of;
@@ -40,10 +40,10 @@ pub struct Firings<I: GrainInterface, S: Silo, F> {
     due: String,
     codec: Arc<CodecOf<S>>,
     known: Known<I, S, F>,
-    in_flight: Option<NonZeroUsize>,
+    in_flight: Capacity,
     ack_wait: Duration,
     retry_every: Duration,
-    attempts: u32,
+    attempts: Capacity,
 }
 
 impl<I: GrainInterface, S: Silo, F> fmt::Debug for Firings<I, S, F> {
@@ -63,7 +63,7 @@ impl<I: GrainInterface, S: Silo, F> Firings<I, S, F> {
         due: String,
         codec: Arc<CodecOf<S>>,
         known: Known<I, S, F>,
-        settings: &impl ReminderSettings,
+        settings: &ReminderConfig,
     ) -> Self {
         Self {
             stream,
@@ -71,10 +71,10 @@ impl<I: GrainInterface, S: Silo, F> Firings<I, S, F> {
             due,
             codec,
             known,
-            in_flight: settings.in_flight(),
-            ack_wait: settings.ack_wait(),
-            retry_every: settings.retry_every(),
-            attempts: settings.delivery_attempts(),
+            in_flight: settings.in_flight,
+            ack_wait: settings.ack_wait,
+            retry_every: settings.retry_every,
+            attempts: settings.delivery_attempts,
         }
     }
 }
@@ -109,7 +109,7 @@ where
                         .take_while(|firing| ready(firing.is_ok()))
                         .filter_map(|firing| ready(firing.ok()))
                         .take_until(shutdown.clone())
-                        .for_each_concurrent(self.in_flight.map(NonZeroUsize::get), |firing| {
+                        .for_each_concurrent(self.in_flight.limit(), |firing| {
                             self.settle(silo, firing)
                         })
                         .await;
@@ -160,9 +160,10 @@ where
     }
 
     fn is_last_attempt(&self, firing: &Message) -> bool {
-        self.attempts != 0
-            && firing
-                .info()
-                .is_ok_and(|info| info.delivered >= i64::from(self.attempts))
+        self.attempts.limit().is_some_and(|most| {
+            firing.info().is_ok_and(|info| {
+                usize::try_from(info.delivered).is_ok_and(|delivered| delivered >= most)
+            })
+        })
     }
 }

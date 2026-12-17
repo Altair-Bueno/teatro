@@ -1,6 +1,5 @@
 use core::fmt;
 use core::future::Future;
-use core::num::NonZeroUsize;
 
 use async_nats::Client as Nats;
 use async_nats::Message;
@@ -11,6 +10,7 @@ use teatro::runtime::Decode;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro_silo::Binding;
+use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Envelope;
@@ -18,7 +18,7 @@ use teatro_silo::Mailbox;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 
-use crate::config::LinkSettings;
+use crate::config::LinkConfig;
 use crate::wire::Parcel;
 use crate::wire::Peer;
 use crate::wire::Receipt;
@@ -60,7 +60,7 @@ pub struct NatsListener<D> {
     frames: Subscriber,
     me: Peer,
     codec: D,
-    serving: Option<NonZeroUsize>,
+    serving: Capacity,
 }
 
 impl<D> fmt::Debug for NatsListener<D> {
@@ -82,15 +82,15 @@ impl<D: Decode<Parcel>> NatsListener<D> {
     pub async fn bind(
         nats: Nats,
         codec: D,
-        settings: &impl LinkSettings,
+        settings: &LinkConfig,
         entropy: fn() -> u64,
     ) -> Result<Self, ListenError> {
         let me = Peer {
             incarnation: entropy(),
         };
-        let serving = settings.serving();
+        let serving = settings.serving;
         let frames = nats
-            .subscribe(me.subject(settings.prefix()))
+            .subscribe(me.subject(&settings.prefix))
             .await
             .map_err(ListenError::Subscribe)?;
         nats.flush().await.map_err(ListenError::Flush)?;
@@ -156,7 +156,7 @@ impl<D: Decode<Parcel>> NatsListener<D> {
             serving,
             ..
         } = self;
-        let serving = serving.map(NonZeroUsize::get);
+        let serving = serving.limit();
         let take = |message| take(&nats, &codec, &receive, message);
         frames
             .by_ref()

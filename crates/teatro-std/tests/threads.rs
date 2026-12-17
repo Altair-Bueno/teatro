@@ -197,7 +197,6 @@ struct Counting {
 
 impl Silo for Counting {
     type Binding = Threads;
-    type Config = SiloConfig;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Threads {

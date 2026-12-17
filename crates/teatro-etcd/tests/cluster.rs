@@ -66,7 +66,6 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
-use teatro_silo::ClusterSettings as _;
 use teatro_silo::Exposed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
@@ -370,7 +369,6 @@ impl Route<Feed> for Pool {
 
 impl Silo for Pool {
     type Binding = Tokio;
-    type Config = SiloConfig;
     type Cluster = PoolCluster;
 
     fn binding(&self) -> &Tokio {
@@ -1123,7 +1121,7 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let (fenced, lapsed) = (fenced.unwrap(), lapsed.unwrap());
-    assert!(fenced >= config.lease(), "fenced after {fenced:?}");
+    assert!(fenced >= config.lease, "fenced after {fenced:?}");
     assert!(
         fenced < lapsed,
         "fenced after {fenced:?}, claims lapsed after {lapsed:?}"
@@ -1239,7 +1237,7 @@ async fn silos_that_advertise_nothing_get_a_lapsed_lease_back() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        revoked.elapsed() >= config.lease() + config.renew_every(),
+        revoked.elapsed() >= config.lease + config.renew_every,
         "{:?}",
         revoked.elapsed()
     );

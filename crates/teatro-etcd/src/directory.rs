@@ -57,7 +57,7 @@ use teatro_silo::Binding;
 use teatro_silo::BufferOf;
 use teatro_silo::CallsApi;
 use teatro_silo::Client as SiloClient;
-use teatro_silo::ClusterSettings;
+use teatro_silo::ClusterConfig;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
 use teatro_silo::PeerOf;
@@ -69,7 +69,7 @@ use teatro_silo::Route;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
 
-use crate::EtcdSettings;
+use crate::EtcdConfig;
 
 /// Why the directory could not reach etcd or set up its lease there.
 #[derive(Debug)]
@@ -190,15 +190,15 @@ fn split_record(record: &[u8]) -> Option<(i64, &[u8])> {
     Some((i64::from_be_bytes(*id), peer))
 }
 
-fn connect_options(config: &impl EtcdSettings) -> ConnectOptions {
+fn connect_options(config: &EtcdConfig) -> ConnectOptions {
     let mut options = ConnectOptions::new()
-        .with_connect_timeout(config.connect_timeout())
-        .with_timeout(config.request_timeout());
-    if let Some(credentials) = config.credentials() {
+        .with_connect_timeout(config.connect_timeout)
+        .with_timeout(config.request_timeout);
+    if let Some(credentials) = &config.credentials {
         options = options.with_user(credentials.user(), credentials.password());
     }
     #[cfg(feature = "tls")]
-    if let Some(tls) = config.tls() {
+    if let Some(tls) = &config.tls {
         use etcd_client::Certificate;
         use etcd_client::Identity;
         use etcd_client::TlsOptions;
@@ -342,7 +342,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// its presence. `entropy` picks the lease id and spreads lookups
     /// among the silos advertising a grain.
     ///
-    /// With a [`name`](crate::EtcdConfigWith::name) that an earlier
+    /// With a [`name`](crate::EtcdConfig::name) that an earlier
     /// incarnation of the silo still holds, that incarnation's lease is
     /// revoked first, dropping its claims and advertisements.
     ///
@@ -354,36 +354,37 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         me: &P,
         codec: C,
         entropy: fn() -> u64,
-        cluster: &impl ClusterSettings,
-        config: &impl EtcdSettings,
+        cluster: &ClusterConfig,
+        config: &EtcdConfig,
     ) -> Result<Self, Error>
     where
         C: Encode<P>,
     {
-        let mut me_bytes = vec![0; cluster.frame_limit()];
+        let mut me_bytes = vec![0; cluster.frame_limit];
         let written = codec
             .encode(me, &mut me_bytes)
             .map_err(|_unencodable| Error::Encode)?;
         me_bytes.truncate(written);
-        let timeout = config.connect_timeout() + config.request_timeout();
+        let timeout = config.connect_timeout + config.request_timeout;
         let mut client = Box::pin(within(
             timeout,
-            Client::connect(config.endpoints(), Some(connect_options(config))),
+            Client::connect(&config.endpoints, Some(connect_options(config))),
         ))
         .await?;
-        let keys = Keys::new(config.prefix(), config.cluster());
+        let keys = Keys::new(&config.prefix, &config.cluster);
         let silo = hex(&me_bytes);
         let known_as = config
-            .name()
+            .name
+            .as_deref()
             .map_or_else(|| silo.clone(), |name| hex(name.as_bytes()));
         let lease = Lease {
             client: client.clone(),
             id: i64::try_from(entropy() >> 1).map_or(1, |id| id.max(1)),
-            ttl: ttl_seconds(cluster.lease() + cluster.renew_every() + config.ttl_margin()),
-            timeout: config.request_timeout(),
+            ttl: ttl_seconds(cluster.lease + cluster.renew_every + config.ttl_margin),
+            timeout: config.request_timeout,
             presence: format!("{}{known_as}", keys.silos()),
             me: me_bytes,
-            quarantine: cluster.lease() + cluster.renew_every(),
+            quarantine: cluster.lease + cluster.renew_every,
         };
         Box::pin(lease.supersede(&mut client)).await?;
         Box::pin(lease.grant(&mut client)).await?;
@@ -392,8 +393,8 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             keys,
             codec,
             silo,
-            keepalive_every: config.keepalive_every(),
-            retry_every: config.retry_every(),
+            keepalive_every: config.keepalive_every,
+            retry_every: config.retry_every,
             entropy,
             types: PhantomData,
         })
@@ -883,7 +884,7 @@ impl LeaseWatch {
 ///
 /// An event counts as published once the topic replied to it. Until then
 /// the publishing silo tries again every
-/// [`retry_every`](crate::EtcdConfigWith::retry_every), holding back the
+/// [`retry_every`](crate::EtcdConfig::retry_every), holding back the
 /// events after it. An event is published again when the topic took it but
 /// its reply did not arrive in time, or when its publisher could not record
 /// it; every copy carries the same [`Presence::revision`], so subscribers

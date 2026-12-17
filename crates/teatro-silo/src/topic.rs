@@ -15,7 +15,7 @@
 //!
 //! A [`Subscribers`] grain or a subscriber that does not take an item is
 //! offered it again, as often as
-//! [`delivery_attempts`](crate::SiloSettings::delivery_attempts) says. The
+//! [`delivery_attempts`](crate::SiloConfig::delivery_attempts) says. The
 //! attempts live in the memory of the silo making them. Delivery frames are
 //! sent once.
 //!
@@ -92,7 +92,6 @@ use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::cluster::encode;
-use crate::config::SiloSettings as _;
 use crate::context::Client;
 use crate::context::Cx;
 use crate::host::Envelope;
@@ -394,10 +393,10 @@ fn run<S: Route<SpawnApi<F>>, F: Future<Output = ()> + 'static>(silo: &'static S
 /// Offer an item with `offer` until it is taken or the silo's delivery
 /// attempts run out.
 async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl Fn() -> F) {
-    let limit = silo.config().delivery_attempts();
-    let mut attempts: u32 = 1;
+    let limit = silo.config().delivery_attempts.limit();
+    let mut attempts: usize = 1;
     while !offer().await {
-        if limit.is_some_and(|limit| attempts >= limit.get()) {
+        if limit.is_some_and(|limit| attempts >= limit) {
             #[cfg(feature = "tracing")]
             tracing::warn!(
                 target: crate::trace::TOPIC,
@@ -408,7 +407,7 @@ async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl
         }
         attempts = attempts.saturating_add(1);
         silo.binding()
-            .sleep(silo.config().delivery_retry_every())
+            .sleep(silo.config().delivery_retry_every)
             .await;
     }
 }
