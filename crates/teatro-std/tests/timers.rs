@@ -1,5 +1,5 @@
-//! Timers on both bindings: periodic and single deliveries, replacement and
-//! stopping.
+//! Timers on the thread-pool binding, which the conformance suite does not
+//! run: periodic and single deliveries, replacement and stopping.
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
@@ -21,26 +21,21 @@ use teatro::Message;
 use teatro::Pinned;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
-use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
 use teatro::system::TimerApi;
-use teatro_silo::Binding;
+use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::LocalTask;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
-use teatro_silo::local;
 use teatro_silo::shared;
-use teatro_std::Local;
-use teatro_std::LocalPool;
 use teatro_std::Threads;
 use teatro_std::Timers;
 use teatro_std::block_on;
@@ -113,31 +108,6 @@ impl Ticks {
     }
 }
 
-impl<C, R: Respond<Tick>> LocalDispatch<C, R> for Ticks {
-    fn access(_: &Tick) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        _: Tick,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        self.tick(responder);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: Tick,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, Tick>> {
-        ready(Err(request))
-    }
-}
-
 impl<C, R: Respond<Tick>> Dispatch<C, R> for Ticks {
     fn access(_: &Tick) -> Access {
         Access::Write
@@ -163,20 +133,20 @@ impl<C, R: Respond<Tick>> Dispatch<C, R> for Ticks {
     }
 }
 
-struct Clocks<B: Binding, F: Future<Output = ()> + 'static> {
-    binding: B,
+struct Clocks {
+    binding: Threads,
     config: SiloConfig,
-    spawner: Host<SpawnApi<F>, Self>,
+    spawner: Host<SpawnApi<SendTask>, Self>,
     ticks: Host<TickApi, Self>,
     timers: Host<TimerApi<TickApi>, Self>,
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
-    type Binding = B;
+impl Silo for Clocks {
+    type Binding = Threads;
     type Config = SiloConfig;
     type Cluster = teatro_silo::Standalone;
 
-    fn binding(&self) -> &B {
+    fn binding(&self) -> &Threads {
         &self.binding
     }
 
@@ -185,43 +155,25 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
     }
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Route<SpawnApi<F>> for Clocks<B, F> {
-    fn host(&self) -> &Host<SpawnApi<F>, Self> {
+impl Route<SpawnApi<SendTask>> for Clocks {
+    fn host(&self) -> &Host<SpawnApi<SendTask>, Self> {
         &self.spawner
     }
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Route<TickApi> for Clocks<B, F> {
+impl Route<TickApi> for Clocks {
     fn host(&self) -> &Host<TickApi, Self> {
         &self.ticks
     }
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Route<TimerApi<TickApi>> for Clocks<B, F> {
+impl Route<TimerApi<TickApi>> for Clocks {
     fn host(&self) -> &Host<TimerApi<TickApi>, Self> {
         &self.timers
     }
 }
 
-fn local_clocks(binding: Local) -> (&'static Clocks<Local, LocalTask>, Seen) {
-    let (ticks, seen) = ticks();
-    let mut boot = Boot::new();
-    let silo = Box::leak(Box::new(Clocks {
-        binding,
-        config: SiloConfig::default(),
-        spawner: local::spawner(&mut boot, HostConfig::default()),
-        ticks: local::pin_all(&mut boot, HostConfig::default(), ticks),
-        timers: local::pin_all(
-            &mut boot,
-            HostConfig::default(),
-            Timers::<TickApi>::default(),
-        ),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    (silo, seen)
-}
-
-fn shared_clocks(binding: Threads) -> (&'static Clocks<Threads, SendTask>, Seen) {
+fn clocks(binding: Threads) -> (&'static Clocks, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
     let silo = Box::leak(Box::new(Clocks {
@@ -253,10 +205,8 @@ fn start(due: Duration, period: Option<Duration>) -> Start<TickApi> {
     }
 }
 
-async fn ask<B, F, M>(silo: &'static Clocks<B, F>, msg: M)
+async fn ask<M>(silo: &'static Clocks, msg: M)
 where
-    B: Binding,
-    F: Future<Output = ()> + 'static,
     M: Message<Reply = ()>,
     TimerApi<TickApi>: Accepts<M>,
 {
@@ -265,7 +215,7 @@ where
     assert_eq!(awaiting.map_err(drop).unwrap().reply().await, Ok(()));
 }
 
-async fn wait_for<B: Binding>(binding: &B, seen: &mut Seen, count: u32) {
+async fn wait_for(binding: &Threads, seen: &mut Seen, count: u32) {
     for _ in 0..500 {
         if seen.now() >= count {
             return;
@@ -275,18 +225,14 @@ async fn wait_for<B: Binding>(binding: &B, seen: &mut Seen, count: u32) {
     assert!(seen.now() >= count, "fired {} times", seen.now());
 }
 
-async fn assert_silent<B: Binding>(binding: &B, seen: &mut Seen) {
+async fn assert_silent(binding: &Threads, seen: &mut Seen) {
     binding.sleep(SETTLED).await;
     let settled = seen.now();
     binding.sleep(SETTLED).await;
     assert_eq!(seen.now(), settled, "a timer that is gone fired");
 }
 
-async fn fire_until_replaced_or_stopped<B, F>(silo: &'static Clocks<B, F>, mut seen: Seen)
-where
-    B: Binding,
-    F: Future<Output = ()> + 'static,
-{
+async fn scenario(silo: &'static Clocks, mut seen: Seen) {
     let binding = &silo.binding;
     ask(silo, start(PERIOD, Some(PERIOD))).await;
     wait_for(binding, &mut seen, 3).await;
@@ -307,14 +253,7 @@ where
 }
 
 #[test]
-fn local_timers_fire_until_replaced_or_stopped() {
-    let mut pool = LocalPool::new();
-    let (silo, seen) = local_clocks(Local::new(pool.spawner()));
-    pool.run_until(fire_until_replaced_or_stopped(silo, seen));
-}
-
-#[test]
-fn shared_timers_fire_until_replaced_or_stopped() {
-    let (silo, seen) = shared_clocks(Threads::new(ThreadPool::new().unwrap()));
-    block_on(fire_until_replaced_or_stopped(silo, seen));
+fn timers_fire_until_replaced_or_stopped() {
+    let (silo, seen) = clocks(Threads::new(ThreadPool::new().unwrap()));
+    block_on(scenario(silo, seen));
 }

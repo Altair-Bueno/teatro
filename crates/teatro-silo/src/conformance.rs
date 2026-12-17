@@ -9,7 +9,7 @@
 //! ```
 //!
 //! The suite runs on the [`local`](crate::local) flavor, which every binding
-//! supports.
+//! supports. Bindings with a timer grain run the scenarios of [`timers`] too.
 #![expect(
     clippy::missing_panics_doc,
     reason = "scenarios are tests: they panic when a binding breaks a rule"
@@ -172,6 +172,8 @@ macro_rules! message {
         }
     };
 }
+
+pub mod timers;
 
 macro_rules! mailbox {
     ($interface:ident, $request:ident { $($message:ident),* $(,)? }) => {

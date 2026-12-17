@@ -25,4 +25,10 @@ impl teatro_silo::conformance::Harness for Harness {
     }
 }
 
+impl teatro_silo::conformance::timers::TimerHarness for Harness {
+    type Timers = teatro_std::Timers<teatro_silo::conformance::timers::BellApi>;
+}
+
 teatro_silo::conformance_tests!(Harness);
+
+teatro_silo::timer_tests!(Harness);
