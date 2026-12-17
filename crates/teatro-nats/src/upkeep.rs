@@ -37,6 +37,7 @@ use crate::directory::keepalive;
 use crate::ledger::Ledger;
 use crate::ledger::SessionId;
 use crate::ledger::signature;
+use crate::presence::forget;
 
 /// The background work of a [`NatsDirectory`](crate::NatsDirectory). Every
 /// silo must run it once started. It is what makes a silo cut off from NATS
@@ -210,7 +211,7 @@ impl<P: 'static> Upkeep<P> {
                 }
             }
         }
-        Ok(())
+        forget(&self.ledger).await
     }
 
     /// The records under `kind` and the sessions that signed them, after
@@ -243,8 +244,9 @@ fn renewal<P: 'static>(lease: Duration) -> Advertise<Bytes> {
 
 /// Take the silo behind `client` out of the cluster: end its session in its
 /// [`NatsDirectory`](crate::NatsDirectory) at once and for good. What it
-/// still holds is free for other silos. Without this, that takes until the
-/// session expires.
+/// still holds is free for other silos, and a [`Publisher`](crate::Publisher)
+/// announces that it left. Without this, that takes until the session
+/// expires.
 ///
 /// Call it once [`Running::drain`](teatro_silo::Running::drain) returned,
 /// when the silo holds no activation any more. From then on its directory

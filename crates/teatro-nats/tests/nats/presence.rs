@@ -1,24 +1,190 @@
-//! Silos leaving a directory kept in NATS.
+//! Silos leaving a directory kept in NATS, and telling each other who joins
+//! and leaves.
 
+use core::future::Future;
+use core::future::ready;
+use core::time::Duration;
 use std::time::Instant;
 
 use async_nats::jetstream;
 use futures_util::StreamExt as _;
+use teatro::Grain;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
+use teatro::runtime::Respond;
+use teatro::system::Presence;
+use teatro::system::Publish;
+use teatro::system::Silos;
+use teatro::system::TopicApi;
+use teatro_nats::Peer;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot;
 
 use crate::server::Server;
+use crate::server::connect;
 use crate::server::server;
+use crate::server::trio;
 use crate::silo::LEASE;
 use crate::silo::Plan;
 use crate::silo::Shares;
+use crate::silo::Started;
 use crate::silo::ask;
 use crate::silo::eventually;
 use crate::silo::start;
+use crate::silo::start_on;
 use crate::tally::Bump;
 
-fn plan() -> Plan {
+/// A silo's stream of silo presence: hands every item to the test, and
+/// refuses the first few.
+#[derive(Default)]
+pub(crate) struct Watcher {
+    pub(crate) seen: Option<UnboundedSender<Presence<Peer>>>,
+    pub(crate) refusals: usize,
+}
+
+impl Watcher {
+    pub(crate) const fn telling(seen: UnboundedSender<Presence<Peer>>) -> Self {
+        Self {
+            seen: Some(seen),
+            refusals: 0,
+        }
+    }
+}
+
+impl Grain for Watcher {
+    type Interface = TopicApi<Silos<Peer>>;
+    type Error = NoReply;
+}
+
+impl Pinned for Watcher {}
+
+macro_rules! dispatch {
+    ($dispatch:ident, [$($send:tt)*]) => {
+        impl<C, R> $dispatch<C, R> for Watcher
+        where
+            R: Respond<Publish<Silos<Peer>>>,
+        {
+            fn access(_: &Publish<Silos<Peer>>) -> Access {
+                Access::Write
+            }
+
+            fn dispatch(
+                &mut self,
+                Publish(presence): Publish<Silos<Peer>>,
+                _: &mut C,
+                responder: &mut R,
+            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
+                if let Some(seen) = &self.seen {
+                    let _test_gone = seen.send(presence);
+                }
+                ready(if let Some(left) = self.refusals.checked_sub(1) {
+                    self.refusals = left;
+                    Err(NoReply)
+                } else {
+                    responder.respond(());
+                    Ok(())
+                })
+            }
+
+            fn query(
+                &self,
+                request: Publish<Silos<Peer>>,
+                _: &mut C,
+                _: &mut R,
+            ) -> impl Future<Output = Result<Result<(), NoReply>, Publish<Silos<Peer>>>> $($send)*
+            {
+                ready(Err(request))
+            }
+        }
+    };
+}
+
+dispatch!(LocalDispatch, []);
+dispatch!(Dispatch, [+ Send]);
+
+/// What the silos of a cluster published, in the order it arrived.
+pub(crate) struct Feed {
+    told: UnboundedReceiver<Presence<Peer>>,
+    heard: Vec<Presence<Peer>>,
+}
+
+impl Feed {
+    pub(crate) fn new() -> (UnboundedSender<Presence<Peer>>, Self) {
+        let (seen, told) = unbounded_channel();
+        let heard = Vec::new();
+        (seen, Self { told, heard })
+    }
+
+    /// The first event `wanted`, heard already or within `limit`.
+    async fn within(
+        &mut self,
+        limit: Duration,
+        wanted: impl Fn(&Presence<Peer>) -> bool,
+    ) -> Option<Presence<Peer>> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if let Some(found) = self.heard.iter().find(|event| wanted(event)) {
+                return Some(*found);
+            }
+            let event = tokio::time::timeout_at(deadline, self.told.recv()).await;
+            self.heard.push(event.ok()??);
+        }
+    }
+
+    /// The revision `silo` joined at.
+    pub(crate) async fn joined(&mut self, silo: Peer) -> u64 {
+        let found = self
+            .within(PATIENCE, |event| joins(event) && *event.silo() == silo)
+            .await;
+        assert!(
+            found.is_some(),
+            "{silo:?} never joined, heard {:?}",
+            self.heard
+        );
+        found.unwrap().revision()
+    }
+
+    /// The revision `silo` left at.
+    pub(crate) async fn left(&mut self, silo: Peer) -> u64 {
+        let found = self
+            .within(PATIENCE, |event| !joins(event) && *event.silo() == silo)
+            .await;
+        assert!(
+            found.is_some(),
+            "{silo:?} never left, heard {:?}",
+            self.heard
+        );
+        found.unwrap().revision()
+    }
+
+    /// Everything heard of `silo`, also what arrives within `limit`.
+    async fn all(&mut self, limit: Duration, silo: Peer) -> Vec<Presence<Peer>> {
+        let _never = self.within(limit, |_| false).await;
+        self.heard
+            .iter()
+            .filter(|event| *event.silo() == silo)
+            .copied()
+            .collect()
+    }
+}
+
+const PATIENCE: Duration = Duration::from_secs(15);
+
+const fn joins(event: &Presence<Peer>) -> bool {
+    matches!(event, Presence::Joined { .. })
+}
+
+/// A silo of a cluster on `replicas` servers, publishing to `seen` if given.
+fn plan(replicas: usize, seen: Option<&UnboundedSender<Presence<Peer>>>) -> Plan {
     Plan {
         hosts: true,
-        shares: Shares::Nats(1),
+        shares: Shares::Nats(replicas),
+        watcher: seen.map(|seen| Watcher::telling(seen.clone())),
         ..Plan::default()
     }
 }
@@ -50,8 +216,8 @@ async fn standing(server: &Server, kind: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_that_leave_end_their_session_at_once() {
     let Some(server) = server().await else { return };
-    let leaving = Box::pin(start(&server, plan())).await;
-    let _staying = Box::pin(start(&server, plan())).await;
+    let leaving = Box::pin(start(&server, plan(1, None))).await;
+    let _staying = Box::pin(start(&server, plan(1, None))).await;
     let bump = || Bump { by: 1, failures: 0 };
     assert!(eventually(|| async { ask(leaving.client, 3, bump()).await.is_ok() }).await);
     assert_eq!(standing(&server, "session").await, 2);
@@ -69,4 +235,197 @@ async fn silos_that_leave_end_their_session_at_once() {
     }
     leaving.leave().await;
     assert_eq!(standing(&server, "session").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_are_announced_once_as_they_join_and_leave() {
+    let Some(server) = server().await else { return };
+    let (seen, mut feed) = Feed::new();
+    let first = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    feed.joined(first.me).await;
+    let second = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    let joined = feed.joined(second.me).await;
+    second.leave().await;
+    let leaving = Instant::now();
+    let left = feed.left(second.me).await;
+    assert!(
+        leaving.elapsed() < LEASE,
+        "told after {:?}",
+        leaving.elapsed()
+    );
+    assert!(left > joined, "left at {left}, joined at {joined}");
+    let quiet = LEASE * 3;
+    assert_eq!(feed.all(quiet, second.me).await.len(), 2);
+    assert_eq!(feed.all(Duration::ZERO, first.me).await.len(), 1);
+}
+
+/// The silo publishing presence leaves, so another one has to tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_publishing_silo_leaving_is_announced_by_another() {
+    let Some(server) = server().await else { return };
+    let (seen, mut feed) = Feed::new();
+    let first = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    let joined = feed.joined(first.me).await;
+    let second = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    feed.joined(second.me).await;
+    first.leave().await;
+    let leaving = Instant::now();
+    assert!(feed.left(first.me).await > joined);
+    assert!(
+        leaving.elapsed() < LEASE,
+        "told after {:?}",
+        leaving.elapsed()
+    );
+}
+
+/// Run a publishing silo in a runtime of its own, and kill that on `die`.
+fn doomed(nats: String, plan: Plan, ready: oneshot::Sender<Peer>, die: oneshot::Receiver<()>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let silo = Box::pin(start_on(connect(nats).await, plan)).await;
+        ready.send(silo.me).unwrap();
+        die.await.unwrap();
+    });
+    runtime.shutdown_background();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_that_died_are_announced_even_if_they_were_publishing() {
+    let Some(server) = server().await else { return };
+    let (seen, mut feed) = Feed::new();
+    let (ready, set_up) = oneshot::channel();
+    let (kill, die) = oneshot::channel();
+    let (address, theirs) = (server.address(), plan(1, Some(&seen)));
+    let dying = std::thread::spawn(move || doomed(address, theirs, ready, die));
+    let dead = set_up.await.unwrap();
+    let joined = feed.joined(dead).await;
+    let survivor = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    feed.joined(survivor.me).await;
+    kill.send(()).unwrap();
+    tokio::task::spawn_blocking(|| dying.join().unwrap())
+        .await
+        .unwrap();
+    assert!(feed.left(dead).await > joined);
+}
+
+/// Nobody publishes while silos come and go, for longer than the traces of
+/// their sessions last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_nobody_was_publishing_are_made_up_for() {
+    let Some(server) = server().await else { return };
+    let (seen, mut feed) = Feed::new();
+    let first = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    let leaving = Box::pin(start(&server, plan(1, None))).await;
+    feed.joined(first.me).await;
+    let joined = feed.joined(leaving.me).await;
+    first.hush();
+    first.leave().await;
+    leaving.leave().await;
+    let coming = Box::pin(start(&server, plan(1, None))).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let _second = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    feed.joined(coming.me).await;
+    assert!(feed.left(leaving.me).await > joined);
+    feed.left(first.me).await;
+}
+
+/// Its session lapses, so it leaves and joins again, in that order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_whose_session_lapsed_leave_before_they_join_again() {
+    let Some(server) = server().await else { return };
+    let (seen, mut feed) = Feed::new();
+    let silo = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    let joined = feed.joined(silo.me).await;
+    jetstream::new(server.connect().await)
+        .get_stream("teatro-directory")
+        .await
+        .unwrap()
+        .purge()
+        .filter("teatro.directory.session.>")
+        .await
+        .unwrap();
+    let left = feed.left(silo.me).await;
+    assert!(left > joined, "left at {left}, joined at {joined}");
+    let again = feed
+        .within(PATIENCE, |event| joins(event) && event.revision() > left)
+        .await;
+    assert_eq!(again.map(|event| *event.silo()), Some(silo.me));
+    let mut heard = feed.all(LEASE, silo.me).await;
+    heard.sort_by_key(Presence::revision);
+    assert!(joins(heard.last().unwrap()), "{heard:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_the_topic_refused_come_again_under_their_revision() {
+    let Some(server) = server().await else { return };
+    let (seen, mut feed) = Feed::new();
+    let refusing = Plan {
+        watcher: Some(Watcher {
+            seen: Some(seen),
+            refusals: 2,
+        }),
+        ..plan(1, None)
+    };
+    let silo = Box::pin(start(&server, refusing)).await;
+    feed.joined(silo.me).await;
+    let heard = feed.all(LEASE * 2, silo.me).await;
+    assert_eq!(heard.len(), 3, "{heard:?}");
+    assert!(heard.iter().all(|event| *event == heard[0]), "{heard:?}");
+}
+
+/// The directory remembers no silo for good when nobody publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_nobody_announced_are_forgotten() {
+    let Some(server) = server().await else { return };
+    let _staying = Box::pin(start(&server, plan(1, None))).await;
+    let leaving = Box::pin(start(&server, plan(1, None))).await;
+    assert_eq!(standing(&server, "member").await, 2);
+    leaving.leave().await;
+    assert!(
+        eventually(|| async { standing(&server, "member").await == 1 }).await,
+        "{} members remembered",
+        standing(&server, "member").await
+    );
+}
+
+/// Every silo publishes, and the server leading the stream dies over and
+/// over: whoever hears it all must end up knowing who is there. A session may
+/// lapse on the way, so the silo staying may leave and join again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presence_survives_nats_losing_its_leaders() {
+    let Some(mut trio) = trio().await else { return };
+    let (seen, mut feed) = Feed::new();
+    let mut silos: Vec<Started> = Vec::new();
+    for _ in 0..3 {
+        silos.push(Box::pin(start_on(trio.connect().await, plan(3, Some(&seen)))).await);
+    }
+    for silo in &silos {
+        feed.joined(silo.me).await;
+    }
+    for _ in 0..2 {
+        trio.crash_leader("teatro-directory", Duration::from_millis(700))
+            .await;
+        let leaving = silos.remove(0);
+        assert!(
+            eventually(|| async { teatro_nats::leave(leaving.client).await.is_ok() }).await,
+            "{:?} could not leave",
+            leaving.me
+        );
+        let joined = feed.joined(leaving.me).await;
+        assert!(feed.left(leaving.me).await > joined);
+    }
+    let staying = silos[0].me;
+    let latest = |feed: &Feed| {
+        let events = feed.heard.iter().filter(|event| *event.silo() == staying);
+        events.max_by_key(|event| event.revision()).copied()
+    };
+    let deadline = Instant::now() + PATIENCE;
+    while !latest(&feed).is_some_and(|event| joins(&event)) {
+        assert!(Instant::now() < deadline, "gone: {:?}", feed.heard);
+        feed.all(LEASE / 10, staying).await;
+    }
 }

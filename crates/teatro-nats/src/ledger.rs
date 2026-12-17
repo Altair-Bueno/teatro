@@ -5,6 +5,7 @@ use core::time::Duration;
 use async_nats::HeaderMap;
 use async_nats::jetstream::Context as JetStream;
 use async_nats::jetstream::consumer::DeliverPolicy;
+use async_nats::jetstream::consumer::pull::Ordered;
 use async_nats::jetstream::consumer::pull::OrderedConfig;
 use async_nats::jetstream::context::CreateStreamError;
 use async_nats::jetstream::context::PublishErrorKind;
@@ -108,7 +109,7 @@ pub(crate) struct Ledger {
     marker_ttl: Duration,
 }
 
-fn within(limit: Duration) -> futures_timer::Delay {
+pub(crate) fn within(limit: Duration) -> futures_timer::Delay {
     futures_timer::Delay::new(limit)
 }
 
@@ -162,6 +163,16 @@ impl Ledger {
     /// The subject telling which session runs under `name`.
     pub(crate) fn name(&self, name: &str) -> String {
         format!("{}.name.n{}", self.prefix, hex::encode(name))
+    }
+
+    /// The subject telling how the silo at `peer` stands in the cluster.
+    pub(crate) fn member(&self, peer: &[u8]) -> String {
+        format!("{}.member.m{}", self.prefix, hex::encode(peer))
+    }
+
+    /// The subject holding the turn at publishing presence.
+    pub(crate) fn publisher(&self) -> String {
+        format!("{}.publisher", self.prefix)
     }
 
     /// The subject holding the turn at sweeping.
@@ -262,6 +273,22 @@ impl Ledger {
         Ok(())
     }
 
+    /// Every message written from now on to a subject under one of `kinds`.
+    pub(crate) async fn watch(&self, kinds: &[&str]) -> Result<Ordered, async_nats::Error> {
+        let consumer = self
+            .stream
+            .create_consumer(OrderedConfig {
+                filter_subjects: kinds
+                    .iter()
+                    .map(|kind| format!("{}.{kind}", self.prefix))
+                    .collect(),
+                deliver_policy: DeliverPolicy::New,
+                ..Default::default()
+            })
+            .await?;
+        Ok(consumer.messages().await?)
+    }
+
     /// What every subject matching one of `filters` holds, as some server
     /// knows it, which may not be the latest. Subjects holding nothing are
     /// left out.
@@ -340,10 +367,12 @@ impl Ledger {
             return Ok(found);
         }
         let mut messages = consumer.messages().await?;
-        while left > 0
-            && let Some(message) = messages.next().await
-        {
-            let message = message?;
+        while left > 0 {
+            let message = match select(messages.next(), within(self.timeout)).await {
+                Either::Left((Some(message), _)) => message?,
+                Either::Left((None, _)) => return Err("the list ended early".into()),
+                Either::Right(_) => return Err("the list timed out".into()),
+            };
             let info = message.info()?;
             let sequence = info.stream_sequence;
             left = info.pending;
@@ -362,7 +391,7 @@ fn seconds(ttl: Duration) -> String {
     whole.max(1).to_string()
 }
 
-fn record(sequence: u64, headers: &HeaderMap, payload: Bytes) -> Record {
+pub(crate) fn record(sequence: u64, headers: &HeaderMap, payload: Bytes) -> Record {
     let gone = headers.get(GONE).is_some() || headers.get(EXPIRED).is_some();
     Record {
         sequence,

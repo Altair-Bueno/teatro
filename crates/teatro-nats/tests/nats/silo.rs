@@ -17,8 +17,10 @@ use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::ReminderApi;
+use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro::system::TopicApi;
 use teatro::system::Undeliverable;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
@@ -31,6 +33,7 @@ use teatro_nats::NatsLink;
 use teatro_nats::NatsListener;
 use teatro_nats::NatsStore;
 use teatro_nats::Peer;
+use teatro_nats::Publisher;
 use teatro_nats::ReminderConfig;
 use teatro_nats::SendDelivery;
 use teatro_nats::StoreConfig;
@@ -59,6 +62,7 @@ use tokio::task::JoinHandle;
 use crate::directory::Registry;
 use crate::directory::RegistryApi;
 use crate::directory::View;
+use crate::presence::Watcher;
 use crate::server::Server;
 use crate::tally::Bump;
 use crate::tally::Nap;
@@ -92,6 +96,7 @@ pub(crate) struct Node {
     reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
     links: Host<LinkApi<Bytes, Peer>, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
+    feed: Host<TopicApi<Silos<Peer>>, Self>,
     lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     network: Option<Network<Self>>,
 }
@@ -133,6 +138,7 @@ routes! {
     ReminderApi<TallyApi, Bytes> => reminders,
     LinkApi<Bytes, Peer> => links,
     DirectoryApi<Bytes, Peer> => directory,
+    TopicApi<Silos<Peer>> => feed,
 }
 
 /// Tell the test of a frame the silo reports undelivered.
@@ -153,6 +159,8 @@ pub(crate) struct Plan {
     pub(crate) reminders: ReminderConfig,
     pub(crate) lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     pub(crate) shares: Shares,
+    /// Takes its turn at publishing the presence of silos to this.
+    pub(crate) watcher: Option<Watcher>,
 }
 
 /// What the silos of a cluster share besides NATS links and reminders.
@@ -187,6 +195,7 @@ pub(crate) struct Started {
     firings: Option<Firings<TallyApi, Node, SendDelivery>>,
     hang_up: oneshot::Sender<()>,
     serving: JoinHandle<()>,
+    publishing: Option<JoinHandle<()>>,
 }
 
 impl Started {
@@ -206,6 +215,11 @@ impl Started {
         teatro_nats::leave(self.client).await.unwrap();
     }
 
+    /// Stop publishing presence, for good.
+    pub(crate) fn hush(&self) {
+        self.publishing.as_ref().unwrap().abort();
+    }
+
     /// Stop answering peers, as a silo that went away.
     pub(crate) async fn vanish(self) {
         self.running.drain().await;
@@ -214,15 +228,17 @@ impl Started {
     }
 }
 
-/// The silo's view of the directory its cluster shares, and the upkeep of
-/// one kept in NATS.
+/// What a silo runs besides its directory, when that is kept in NATS.
+type Chores = (Upkeep<Peer>, Publisher<Peer, Postcard>);
+
+/// The silo's view of the directory its cluster shares, and its chores.
 async fn directory(
     boot: &mut Boot<Node>,
     me: Peer,
     nats: &async_nats::Client,
     shares: Shares,
     cluster: &ClusterConfig,
-) -> (Host<DirectoryApi<Bytes, Peer>, Node>, Option<Upkeep<Peer>>) {
+) -> (Host<DirectoryApi<Bytes, Peer>, Node>, Option<Chores>) {
     let host = HostConfig::default();
     match shares {
         Shares::Memory => (shared::pin_all(boot, host, View { me }), None),
@@ -240,20 +256,40 @@ async fn directory(
             (shared::pin_all(boot, host, directory), None)
         }
         Shares::Nats(replicas) => {
-            let directory = NatsDirectory::open(
-                async_nats::jetstream::new(nats.clone()),
-                &me,
-                Postcard,
-                teatro_tokio::entropy,
-                cluster,
-                &nats_directory(replicas),
-            )
-            .await
-            .unwrap();
-            let upkeep = directory.upkeep();
-            (shared::pin_all(boot, host, directory), Some(upkeep))
+            let directory = open_directory(nats, me, cluster, replicas).await;
+            let chores = (directory.upkeep(), directory.publisher());
+            (shared::pin_all(boot, host, directory), Some(chores))
         }
     }
+}
+
+/// Open the directory in NATS, again while a cluster has no leader yet. It
+/// gives up on servers that died well before its session expires.
+async fn open_directory(
+    nats: &async_nats::Client,
+    me: Peer,
+    cluster: &ClusterConfig,
+    replicas: usize,
+) -> NatsDirectory<Peer, Postcard> {
+    let mut jetstream = async_nats::jetstream::new(nats.clone());
+    jetstream.set_timeout(LEASE / 2);
+    for _ in 0..100 {
+        let opened = NatsDirectory::open(
+            jetstream.clone(),
+            &me,
+            Postcard,
+            teatro_tokio::entropy,
+            cluster,
+            &nats_directory(replicas),
+        )
+        .await;
+        match opened {
+            Ok(directory) => return directory,
+            Err(error) => eprintln!("{me:?} tries again: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{me:?} never opened the directory");
 }
 
 /// Settings of a directory in NATS that notices dead silos soon.
@@ -265,6 +301,7 @@ pub(crate) fn nats_directory(replicas: usize) -> DirectoryConfig {
         .coalesce(LEASE / 20)
         .marker_ttl(Duration::from_secs(1))
         .sweep_every(Duration::from_secs(1))
+        .recheck_every(LEASE * 2)
         .build()
 }
 
@@ -294,6 +331,25 @@ async fn store(
         })
 }
 
+fn cluster() -> ClusterConfig {
+    ClusterConfig::builder()
+        .frame_limit(4 << 20)
+        .lease(LEASE)
+        .renew_every(LEASE / 4)
+        .build()
+}
+
+/// Run the chores of `silo`, publishing presence only if it `announces`.
+fn work(
+    silo: &'static Node,
+    running: &Running<Node>,
+    (upkeep, publisher): Chores,
+    announces: bool,
+) -> Option<JoinHandle<()>> {
+    tokio::spawn(upkeep.run(silo, running.fencer(), LEASE));
+    announces.then(|| tokio::spawn(publisher.publish(Client::new(silo))))
+}
+
 pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
     start_on(server.connect().await, plan).await
 }
@@ -307,6 +363,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         reminders,
         lost,
         shares,
+        watcher,
     } = plan;
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
         .await
@@ -337,13 +394,11 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     );
     let link_host = links.share().unwrap();
     let in_memory = matches!(shares, Shares::Memory);
-    let cluster = ClusterConfig::builder()
-        .frame_limit(4 << 20)
-        .lease(LEASE)
-        .renew_every(LEASE / 4)
-        .build();
-    let (directory, upkeep) = directory(&mut boot, me, &nats, shares, &cluster).await;
+    let cluster = cluster();
+    let (directory, chores) = directory(&mut boot, me, &nats, shares, &cluster).await;
     let directory_host = directory.share().unwrap();
+    let publishes = watcher.is_some();
+    let feed = shared::pin_all(&mut boot, config(), watcher.unwrap_or_default());
     let mut exposed = Exposed::new();
     let tallies = if hosts {
         shared::expose::<TallyApi, Node>(&mut exposed);
@@ -372,13 +427,12 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         reminders,
         links: link_host,
         directory: directory_host,
+        feed,
         lost,
         network: Some(network),
     }));
     let running = boot.start(silo).unwrap();
-    if let Some(upkeep) = upkeep {
-        tokio::spawn(upkeep.run(silo, running.fencer(), LEASE));
-    }
+    let publishing = chores.and_then(|chores| work(silo, &running, chores, publishes));
     let (hang_up, gone) = oneshot::channel();
     let serving = tokio::spawn(listener.serve(silo, async {
         if gone.await.is_err() {
@@ -397,6 +451,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         firings: Some(firings),
         hang_up,
         serving,
+        publishing,
     }
 }
 

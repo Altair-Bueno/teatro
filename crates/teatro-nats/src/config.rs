@@ -145,7 +145,8 @@ pub struct DirectoryConfig {
     /// How many NATS servers keep a copy of the stream, when it is created.
     #[builder(default = 1)]
     pub replicas: usize,
-    /// How long a lookup may take. Claims and advertisements follow the
+    /// How long a lookup may take, and NATS may pause while it lists what the
+    /// directory holds. Claims and advertisements follow the
     /// timeout of the `JetStream` context.
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
@@ -171,6 +172,16 @@ pub struct DirectoryConfig {
     /// at least a second.
     #[builder(default = Duration::from_secs(300))]
     pub sweep_every: Duration,
+    /// How long a silo publishing presence waits before publishing an event
+    /// again that its topic did not take, or before reaching for NATS again,
+    /// and how often a silo standing by checks for the publishing one.
+    #[builder(default = Duration::from_secs(1))]
+    pub retry_every: Duration,
+    /// How often the silo publishing presence compares all silos it
+    /// announced with those in the cluster. It is told of changes as they
+    /// happen, except for a while after losing the NATS server telling it.
+    #[builder(default = Duration::from_secs(10))]
+    pub recheck_every: Duration,
     /// How often a claim, or a silo taking its name, starts over when other
     /// silos interfere, before it fails.
     #[builder(default = 8)]

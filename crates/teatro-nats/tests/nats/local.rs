@@ -25,8 +25,10 @@ use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::ReminderApi;
 use teatro::system::Schedule;
+use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro::system::TopicApi;
 use teatro_nats::Known;
 use teatro_nats::LinkConfig;
 use teatro_nats::LocalDelivery;
@@ -54,6 +56,8 @@ use teatro_tokio::TokioLocal;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::presence::Feed;
+use crate::presence::Watcher;
 use crate::server::Server;
 use crate::server::server;
 use crate::silo::LEASE;
@@ -139,6 +143,7 @@ struct Edge {
     store: Host<StoreApi<Tally>, Self>,
     reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
+    feed: Host<TopicApi<Silos<Peer>>, Self>,
     network: Option<Network<Self>>,
 }
 
@@ -177,11 +182,13 @@ routes! {
     StoreApi<Tally> => store,
     ReminderApi<TallyApi, Bytes> => reminders,
     DirectoryApi<Bytes, Peer> => directory,
+    TopicApi<Silos<Peer>> => feed,
 }
 
 struct Started {
     client: Client<Edge>,
     me: Peer,
+    feed: Feed,
     hang_up: oneshot::Sender<()>,
     serving: JoinHandle<()>,
 }
@@ -205,7 +212,7 @@ async fn open_directory(
 
 /// Start a silo on `binding`, delivering reminders, which hosts tallies or
 /// finds them all on `holder`. A silo hosting them keeps its directory in
-/// NATS.
+/// NATS, and publishes presence.
 async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> Started {
     let nats = server.connect().await;
     let link = LinkConfig::default();
@@ -243,13 +250,13 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         .lease(LEASE)
         .renew_every(LEASE / 4)
         .build();
-    let (directory, upkeep) = if let Some(holder) = holder {
+    let (directory, chores) = if let Some(holder) = holder {
         let directory = Everywhere { holder };
         (local::pin_all(&mut boot, config(), directory), None)
     } else {
         let directory = open_directory(jetstream, me, &cluster).await;
-        let upkeep = directory.upkeep();
-        (local::pin_all(&mut boot, config(), directory), Some(upkeep))
+        let chores = (directory.upkeep(), directory.publisher());
+        (local::pin_all(&mut boot, config(), directory), Some(chores))
     };
     let directory_host = directory.share().unwrap();
     let joining = Joining {
@@ -264,6 +271,8 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         ),
         directory,
     };
+    let (seen, feed) = Feed::new();
+    let watcher = Watcher::telling(seen);
     let network = local::network(&mut boot, joining, exposed);
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding: binding.clone(),
@@ -275,11 +284,13 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         store: local::pin_all(&mut boot, config(), store.grain::<Tally>()),
         reminders: local::pin_all(&mut boot, config(), reminders),
         directory: directory_host,
+        feed: local::pin_all(&mut boot, config(), watcher),
         network: Some(network),
     }));
     let running = boot.start(silo).unwrap();
-    if let Some(upkeep) = upkeep {
+    if let Some((upkeep, publisher)) = chores {
         binding.spawn_local(upkeep.run_local(silo, running.fencer(), LEASE));
+        binding.spawn_local(publisher.publish_local(Client::new(silo)));
     }
     let (hang_up, gone) = oneshot::channel();
     let serving = binding.spawn_local(listener.serve_local(silo, async {
@@ -295,6 +306,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     Started {
         client,
         me,
+        feed,
         hang_up,
         serving,
     }
@@ -330,6 +342,21 @@ async fn silos_on_one_thread_reach_each_other() {
             assert!(
                 eventually(|| async { ask(host.client, 7, Read {}).await == Ok((5, 0)) }).await
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn silos_on_one_thread_announce_who_joins_and_leaves() {
+    let Some(server) = server().await else { return };
+    let binding = TokioLocal::current().unwrap();
+    binding
+        .run_until(async {
+            let mut first = Box::pin(edge(&server, &binding, None)).await;
+            let second = Box::pin(edge(&server, &binding, None)).await;
+            let joined = first.feed.joined(second.me).await;
+            teatro_nats::leave_local(second.client).await.unwrap();
+            assert!(first.feed.left(second.me).await > joined);
         })
         .await;
 }

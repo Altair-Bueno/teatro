@@ -26,8 +26,9 @@
 //! A [`NatsDirectory`] tells which silo holds each grain, so a cluster may
 //! run on NATS alone. Its silo pins it, hands it to
 //! [`Joining::directory`](teatro_silo::Joining) and runs its [`Upkeep`] once
-//! started. A silo shutting down drains first and then calls [`leave`], or
-//! [`leave_local`].
+//! started. A silo that also runs its [`Publisher`] takes its turn at telling
+//! grains which silos join and leave. A silo shutting down drains first and
+//! then calls [`leave`], or [`leave_local`].
 //!
 //! # Links
 //!
@@ -51,6 +52,7 @@ mod firings;
 mod ledger;
 mod link;
 mod listener;
+mod presence;
 mod reminders;
 mod store;
 mod upkeep;
@@ -66,6 +68,7 @@ pub use ledger::DirectoryError;
 pub use link::NatsLink;
 pub use listener::ListenError;
 pub use listener::NatsListener;
+pub use presence::Publisher;
 pub use reminders::Known;
 pub use reminders::LocalDelivery;
 pub use reminders::NatsReminders;

@@ -34,6 +34,8 @@ use crate::ledger::Outdated;
 use crate::ledger::SessionId;
 use crate::ledger::signature;
 use crate::ledger::signed;
+use crate::presence::Publisher;
+use crate::presence::enroll;
 use crate::upkeep::Upkeep;
 use crate::wire::encode;
 
@@ -68,7 +70,8 @@ struct Session {
 /// silo may claim them.
 ///
 /// A silo that drained ends its session with [`leave`](crate::leave), instead
-/// of letting it expire.
+/// of letting it expire. One that runs a [`Publisher`] tells the cluster's
+/// grains which silos join and leave.
 ///
 /// # Guarantees
 ///
@@ -102,6 +105,8 @@ pub struct NatsDirectory<P, C> {
     coalesce: Duration,
     keepalive_every: Duration,
     sweep_every: Duration,
+    retry_every: Duration,
+    recheck_every: Duration,
     attempts: u32,
     max_key_len: usize,
     peer: PhantomData<fn() -> P>,
@@ -150,6 +155,7 @@ async fn start(
     if let Some(name) = name {
         take_name(ledger, name, id, attempts).await?;
     }
+    enroll(ledger, id, me, attempts).await?;
     Ok(Session {
         id,
         sequence,
@@ -227,6 +233,8 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             coalesce: settings.coalesce,
             keepalive_every: settings.keepalive_every,
             sweep_every: settings.sweep_every,
+            retry_every: settings.retry_every,
+            recheck_every: settings.recheck_every,
             attempts,
             max_key_len: settings.max_key_len,
             peer: PhantomData,
@@ -238,6 +246,23 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     #[must_use]
     pub fn upkeep(&self) -> Upkeep<P> {
         Upkeep::new(self.ledger.clone(), self.keepalive_every, self.sweep_every)
+    }
+
+    /// The silo's turn at publishing silo presence on the
+    /// [`Silos`](teatro::system::Silos) topic, shared with every other silo
+    /// of the cluster running one.
+    #[must_use]
+    pub fn publisher(&self) -> Publisher<P, C>
+    where
+        C: Clone,
+    {
+        Publisher::new(
+            self.ledger.clone(),
+            self.me.clone(),
+            self.codec.clone(),
+            self.retry_every,
+            self.recheck_every,
+        )
     }
 
     fn suffix(&self, interface: Fingerprint, key: &Bytes) -> Result<String, NoReply> {

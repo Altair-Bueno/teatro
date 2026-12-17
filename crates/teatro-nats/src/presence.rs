@@ -1,0 +1,485 @@
+use core::fmt;
+use core::future::Future;
+use core::marker::PhantomData;
+use core::pin::pin;
+use core::time::Duration;
+use std::collections::HashSet;
+
+use async_nats::jetstream::consumer::pull::Ordered;
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use futures_util::future::Either;
+use futures_util::future::select;
+use teatro::Anywhere;
+use teatro::GrainId;
+use teatro::runtime::Decode;
+use teatro::system::LinkApi;
+use teatro::system::Presence;
+use teatro::system::Publish;
+use teatro::system::Silos;
+use teatro::system::TopicApi;
+use teatro_silo::ActivatorApi;
+use teatro_silo::Awaits;
+use teatro_silo::Binding;
+use teatro_silo::BufferOf;
+use teatro_silo::CallsApi;
+use teatro_silo::Client;
+use teatro_silo::Envelope;
+use teatro_silo::Mailbox;
+use teatro_silo::PeerOf;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
+use teatro_silo::Resolution;
+use teatro_silo::Resolver;
+use teatro_silo::Route;
+use teatro_silo::SendChannels;
+use teatro_silo::Sends;
+
+use crate::ledger::Ledger;
+use crate::ledger::Outdated;
+use crate::ledger::SessionId;
+use crate::ledger::record;
+use crate::ledger::signature;
+use crate::ledger::signed;
+use crate::ledger::within;
+
+/// How far the cluster was told about a silo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// It joined, which is to be announced.
+    Joining,
+    /// It was announced.
+    Joined,
+    /// It left, which is to be announced.
+    Leaving,
+}
+
+/// What the directory remembers of a silo, for longer than its session.
+///
+/// An event is announced under the sequence of the record that says it is
+/// due, so it keeps its revision however often and by whomever it is
+/// announced, and those of one silo grow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Member<'a> {
+    standing: Standing,
+    /// The revision at which the silo left before it joined again, if that
+    /// is to be announced as well; zero otherwise.
+    left: u64,
+    session: SessionId,
+    peer: &'a [u8],
+}
+
+impl<'a> Member<'a> {
+    fn encode(&self) -> Bytes {
+        let standing = match self.standing {
+            Standing::Joining => 0,
+            Standing::Joined => 1,
+            Standing::Leaving => 2,
+        };
+        let mut value = vec![standing];
+        value.extend_from_slice(&self.left.to_be_bytes());
+        value.extend_from_slice(&signed(self.session, self.peer));
+        value.into()
+    }
+
+    fn decode(value: &'a [u8]) -> Option<Self> {
+        let (standing, value) = value.split_first()?;
+        let standing = match standing {
+            0 => Standing::Joining,
+            1 => Standing::Joined,
+            2 => Standing::Leaving,
+            _ => return None,
+        };
+        let (left, value) = value.split_first_chunk::<8>()?;
+        let (session, peer) = signature(value)?;
+        Some(Self {
+            standing,
+            left: u64::from_be_bytes(*left),
+            session,
+            peer,
+        })
+    }
+}
+
+/// Remember that silo `me` joined with `session`. If it was announced under
+/// an earlier one, it left in between.
+pub(crate) async fn enroll(
+    ledger: &Ledger,
+    session: SessionId,
+    me: &[u8],
+    attempts: u32,
+) -> Result<(), async_nats::Error> {
+    let subject = ledger.member(me);
+    for _ in 0..attempts {
+        let found = ledger.read(&subject).await?;
+        let mut sequence = found.sequence;
+        let before = found.value.as_deref().and_then(Member::decode);
+        let left = match before {
+            Some(before) if before.session == session => return Ok(()),
+            Some(before) => match before.standing {
+                Standing::Joining => before.left,
+                Standing::Leaving => sequence,
+                Standing::Joined => {
+                    let leaving = Member {
+                        standing: Standing::Leaving,
+                        ..before
+                    };
+                    let written = ledger.write(&subject, sequence, leaving.encode(), None);
+                    let Ok(written) = written.await? else {
+                        continue;
+                    };
+                    sequence = written;
+                    sequence
+                }
+            },
+            None => 0,
+        };
+        let joining = Member {
+            standing: Standing::Joining,
+            left,
+            session,
+            peer: me,
+        };
+        let written = ledger.write(&subject, sequence, joining.encode(), None);
+        if written.await?.is_ok() {
+            return Ok(());
+        }
+    }
+    Err("the silo's membership keeps changing".into())
+}
+
+/// Forget the silos that left without anybody having heard of them, unless a
+/// silo publishes presence and is about to announce them.
+pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
+    let turn = ledger.read(&ledger.publisher()).await?;
+    if let Some((publishing, _)) = turn.value.as_deref().and_then(signature)
+        && !ledger.ended(publishing).await?
+    {
+        return Ok(());
+    }
+    for (subject, found) in ledger.walk("member").await? {
+        let Some(member) = found.value.as_deref().and_then(Member::decode) else {
+            continue;
+        };
+        if member.standing == Standing::Joining
+            && member.left == 0
+            && ledger.ended(member.session).await?
+        {
+            let _joined_meanwhile = ledger.erase(&subject, Some(found.sequence)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// One silo's turn at publishing silo presence on the [`Silos`] topic, from
+/// [`NatsDirectory::publisher`](crate::NatsDirectory::publisher).
+///
+/// Every silo of the cluster may run one, but only one publishes at a time;
+/// the others stand by and take over once its session ends. The directory
+/// remembers of every silo what was announced, so changes that happen while
+/// no silo publishes are announced by the next one that does. A silo that
+/// joined and left meanwhile is announced as both.
+///
+/// An event counts as published once the topic replied to it. Until then the
+/// publishing silo tries again every
+/// [`retry_every`](crate::DirectoryConfig::retry_every), holding back the
+/// events after it. An event may be published more than once, but always
+/// under the same [`Presence::revision`], so subscribers drop the repeats.
+///
+/// A silo left when its session ended, not when it stopped answering: at
+/// once if it [left](crate::leave) or another one took its name, otherwise
+/// when the session expires. One whose session lapsed while it kept running
+/// leaves and joins again.
+pub struct Publisher<P, C> {
+    ledger: Ledger,
+    me: Bytes,
+    codec: C,
+    retry_every: Duration,
+    recheck_every: Duration,
+    peer: PhantomData<fn() -> P>,
+}
+
+impl<P, C> fmt::Debug for Publisher<P, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Publisher")
+            .field("retry_every", &self.retry_every)
+            .field("recheck_every", &self.recheck_every)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whose turn at publishing it is.
+enum Turn {
+    Mine,
+    /// That of the silo with this session, or nobody's as this silo has none.
+    Other(Option<SessionId>),
+}
+
+/// Whether a message watched tells of a silo joining, or a session ending.
+fn matters(message: &async_nats::jetstream::Message, members: &str) -> bool {
+    let headers = message.headers.clone().unwrap_or_default();
+    let value = record(0, &headers, message.payload.clone()).value;
+    if message.subject.starts_with(members) {
+        value
+            .as_deref()
+            .and_then(Member::decode)
+            .is_some_and(|member| member.standing == Standing::Joining)
+    } else {
+        value.is_none()
+    }
+}
+
+impl<P, C> Publisher<P, C> {
+    pub(crate) const fn new(
+        ledger: Ledger,
+        me: Bytes,
+        codec: C,
+        retry_every: Duration,
+        recheck_every: Duration,
+    ) -> Self {
+        Self {
+            ledger,
+            me,
+            codec,
+            retry_every,
+            recheck_every,
+            peer: PhantomData,
+        }
+    }
+}
+
+impl<P: Clone, C: Decode<P>> Publisher<P, C> {
+    /// Publish every silo joining or leaving on the silo's [`Silos`] topic
+    /// while it is this silo's turn, standing by while it is another's. Spawn
+    /// it next to the silo once it started; it runs until dropped.
+    pub async fn publish<S>(self, client: Client<S>)
+    where
+        P: Clone + Send + 'static,
+        S: Route<TopicApi<Silos<P>>> + Sync,
+        C: Send,
+        Anywhere: Sends<S, TopicApi<Silos<P>>, Publish<Silos<P>>>
+            + Awaits<S, TopicApi<Silos<P>>, Publish<Silos<P>>>,
+        <S::Binding as Binding>::Channels: SendChannels,
+        Envelope<TopicApi<Silos<P>>, S>: Send,
+        Envelope<ActivatorApi<TopicApi<Silos<P>>, S>, S>: Send,
+        Mailbox<TopicApi<Silos<P>>, S>: Send,
+        Mailbox<ActivatorApi<TopicApi<Silos<P>>, S>, S>: Send,
+        Resolution<TopicApi<Silos<P>>, S>: Send,
+        Resolver<TopicApi<Silos<P>>, S>: Send,
+        <S::Binding as Binding>::Sleep: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    {
+        let feed = GrainId::<TopicApi<Silos<P>>>::new(());
+        self.run(|presence| async {
+            match client.request(&feed, Publish(presence)).await {
+                Ok(awaiting) => awaiting.reply().await.is_ok(),
+                Err(_undelivered) => false,
+            }
+        })
+        .await;
+    }
+
+    /// [`publish`](Self::publish), for a silo keeping its grains on the
+    /// current thread.
+    pub async fn publish_local<S>(self, client: Client<S>)
+    where
+        P: Clone + 'static,
+        S: Route<TopicApi<Silos<P>>>,
+        Anywhere: Sends<S, TopicApi<Silos<P>>, Publish<Silos<P>>>
+            + Awaits<S, TopicApi<Silos<P>>, Publish<Silos<P>>>,
+    {
+        let feed = GrainId::<TopicApi<Silos<P>>>::new(());
+        self.run(|presence| async {
+            match client.request_local(&feed, Publish(presence)).await {
+                Ok(awaiting) => awaiting.reply().await.is_ok(),
+                Err(_undelivered) => false,
+            }
+        })
+        .await;
+    }
+
+    async fn run<F: Future<Output = bool>>(&self, tell: impl Fn(Presence<P>) -> F) {
+        loop {
+            match self.bid().await {
+                Ok(Turn::Mine) => {
+                    let _tried_again = self.lead(&tell).await;
+                }
+                Ok(Turn::Other(Some(publishing))) => {
+                    if self.stand_by(publishing).await.is_ok() {
+                        continue;
+                    }
+                }
+                Ok(Turn::Other(None)) | Err(_) => {}
+            }
+            within(self.retry_every).await;
+        }
+    }
+
+    /// Take the turn if it is nobody's. Only a silo in the cluster may.
+    async fn bid(&self) -> Result<Turn, async_nats::Error> {
+        let me = self.ledger.read(&self.ledger.member(&self.me)).await?;
+        let Some(Member { session, .. }) = me.value.as_deref().and_then(Member::decode) else {
+            return Ok(Turn::Other(None));
+        };
+        if self.ledger.ended(session).await? {
+            return Ok(Turn::Other(None));
+        }
+        let turn = self.ledger.publisher();
+        let found = self.ledger.read(&turn).await?;
+        if let Some((publishing, _)) = found.value.as_deref().and_then(signature) {
+            if publishing == session {
+                return Ok(Turn::Mine);
+            }
+            if !self.ledger.ended(publishing).await? {
+                return Ok(Turn::Other(Some(publishing)));
+            }
+        }
+        let taken = self
+            .ledger
+            .write(&turn, found.sequence, signed(session, &self.me), None)
+            .await?;
+        Ok(match taken {
+            Ok(_) => Turn::Mine,
+            Err(Outdated) => Turn::Other(None),
+        })
+    }
+
+    /// Wait until the session `publishing` ends.
+    async fn stand_by(&self, publishing: SessionId) -> Result<(), async_nats::Error> {
+        let session = format!("session.{:016x}", publishing.0);
+        let mut changes = self.ledger.watch(&[&session]).await?;
+        while !self.ledger.ended(publishing).await? {
+            self.wake(&mut changes, self.retry_every).await?;
+        }
+        Ok(())
+    }
+
+    /// Announce changes for as long as it is this silo's turn.
+    async fn lead<F: Future<Output = bool>>(
+        &self,
+        tell: &impl Fn(Presence<P>) -> F,
+    ) -> Result<(), async_nats::Error> {
+        let mut changes = self.ledger.watch(&["session.>", "member.>"]).await?;
+        while matches!(self.bid().await?, Turn::Mine) {
+            if self.announce(tell).await? {
+                self.wake(&mut changes, self.recheck_every).await?;
+            } else {
+                within(self.retry_every).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for a change that matters, for `limit` at most.
+    async fn wake(&self, changes: &mut Ordered, limit: Duration) -> Result<(), async_nats::Error> {
+        let members = self.ledger.under("member", "");
+        let mut limit = pin!(within(limit));
+        loop {
+            match select(changes.next(), &mut limit).await {
+                Either::Left((Some(change), _)) => {
+                    if matters(&change?, &members) {
+                        return Ok(());
+                    }
+                }
+                Either::Left((None, _)) => return Err("the watch ended".into()),
+                Either::Right(_) => return Ok(()),
+            }
+        }
+    }
+
+    /// Tell of every silo whose announcements are behind, and whether the
+    /// topic took them all.
+    async fn announce<F: Future<Output = bool>>(
+        &self,
+        tell: &impl Fn(Presence<P>) -> F,
+    ) -> Result<bool, async_nats::Error> {
+        let members = self.ledger.walk("member").await?;
+        let running: HashSet<String> = self
+            .ledger
+            .walk("session")
+            .await?
+            .into_iter()
+            .filter(|(_, session)| session.value.is_some())
+            .map(|(subject, _)| subject)
+            .collect();
+        for (subject, found) in members {
+            let Some(member) = found.value.as_deref().and_then(Member::decode) else {
+                continue;
+            };
+            let runs = running.contains(&self.ledger.session(member.session));
+            if !self
+                .settle(&subject, found.sequence, member, runs, tell)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Tell what is due of one silo. A record changed meanwhile is left to
+    /// the next look, which the change causes.
+    async fn settle<F: Future<Output = bool>>(
+        &self,
+        subject: &str,
+        mut revision: u64,
+        mut member: Member<'_>,
+        runs: bool,
+        tell: &impl Fn(Presence<P>) -> F,
+    ) -> Result<bool, async_nats::Error> {
+        let Ok(silo) = self.codec.decode(member.peer) else {
+            return Ok(true);
+        };
+        if member.standing == Standing::Joining {
+            let before = Presence::Left {
+                silo: silo.clone(),
+                revision: member.left,
+            };
+            if member.left > 0 && !tell(before).await {
+                return Ok(false);
+            }
+            let joined = Presence::Joined {
+                silo: silo.clone(),
+                revision,
+            };
+            if !tell(joined).await {
+                return Ok(false);
+            }
+            member.standing = Standing::Joined;
+            member.left = 0;
+            let Ok(written) = self
+                .ledger
+                .write(subject, revision, member.encode(), None)
+                .await?
+            else {
+                return Ok(true);
+            };
+            revision = written;
+        }
+        if runs || !self.ledger.ended(member.session).await? {
+            return Ok(true);
+        }
+        if member.standing == Standing::Joined {
+            member.standing = Standing::Leaving;
+            let Ok(written) = self
+                .ledger
+                .write(subject, revision, member.encode(), None)
+                .await?
+            else {
+                return Ok(true);
+            };
+            revision = written;
+        }
+        let left = Presence::Left { silo, revision };
+        if !tell(left).await {
+            return Ok(false);
+        }
+        let _joined_meanwhile = self.ledger.erase(subject, Some(revision)).await?;
+        Ok(true)
+    }
+}
