@@ -38,6 +38,7 @@ use teatro::system::DirectoryApi;
 use teatro::system::DirectoryRequest;
 use teatro::system::Locate;
 use teatro::system::Release;
+use teatro::system::Renew;
 use teatro::system::SpawnApi;
 use teatro::system::Undeliverable;
 use teatro_silo::Boot;
@@ -166,7 +167,8 @@ impl Pinned for Always {}
 
 impl<C, R> LocalDispatch<C, R> for Always
 where
-    R: Respond<Advertise<Bytes>>
+    R: Respond<Renew>
+        + Respond<Advertise<Bytes>>
         + Respond<Claim<Bytes, Peer>>
         + Respond<Release<Bytes>>
         + Respond<Locate<Bytes, Peer>>,
@@ -182,6 +184,9 @@ where
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
         match request {
+            DirectoryRequest::Renew(_) => {
+                Respond::<Renew>::respond(responder, Ok(()));
+            }
             DirectoryRequest::Advertise(_) => {
                 Respond::<Advertise<Bytes>>::respond(responder, Ok(()));
             }

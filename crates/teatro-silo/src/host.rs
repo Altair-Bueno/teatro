@@ -370,6 +370,7 @@ pub(crate) type Activate<I, S, F> =
 pub struct Boot<S: Silo> {
     starts: Vec<Start<S>>,
     drains: Vec<DrainHook<S>>,
+    drained: Vec<DrainHook<S>>,
     hooks: Hooks<S>,
     join: Option<Join<S>>,
 }
@@ -405,6 +406,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
         f.debug_struct("Boot")
             .field("pending", &self.starts.len())
             .field("drains", &self.drains.len())
+            .field("drained", &self.drained.len())
             .field("relocations", &self.hooks.relocations.len())
             .field("fences", &self.hooks.fences.len())
             .field("undelivered", &self.hooks.undelivered.len())
@@ -426,6 +428,7 @@ impl<S: Silo> Boot<S> {
         Self {
             starts: Vec::new(),
             drains: Vec::new(),
+            drained: Vec::new(),
             hooks: Hooks {
                 relocations: Vec::new(),
                 fences: Vec::new(),
@@ -478,6 +481,16 @@ impl<S: Silo> Boot<S> {
             .push(Box::new(move |silo| Box::pin(drain(silo))));
     }
 
+    /// Run `drained` once a drain retired every activation, as the silo
+    /// then holds nothing the cluster must know about.
+    pub(crate) fn on_drained<F>(&mut self, drained: impl Fn(&'static S) -> F + 'static)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        self.drained
+            .push(Box::new(move |silo| Box::pin(drained(silo))));
+    }
+
     /// Start every grain registered while building `silo`, and hand back
     /// the handle that drains it.
     ///
@@ -502,6 +515,7 @@ impl<S: Silo> Boot<S> {
         Ok(Running {
             silo,
             drains: self.drains,
+            drained: self.drained,
             fences,
         })
     }
@@ -511,6 +525,7 @@ impl<S: Silo> Boot<S> {
 pub struct Running<S: Silo> {
     silo: &'static S,
     drains: Vec<DrainHook<S>>,
+    drained: Vec<DrainHook<S>>,
     fences: Vec<Fence<S>>,
 }
 
@@ -518,6 +533,7 @@ impl<S: Silo> fmt::Debug for Running<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Running")
             .field("drains", &self.drains.len())
+            .field("drained", &self.drained.len())
             .field("fences", &self.fences.len())
             .finish_non_exhaustive()
     }
@@ -532,6 +548,9 @@ impl<S: Silo> Running<S> {
     ///
     /// Resolves once every such activation ended. Pinned and stateless
     /// grains keep running, so that the last saves reach their stores.
+    /// A silo in a cluster withdraws its advertisements as the drain
+    /// starts, keeps renewing its lease while activations retire, and ends
+    /// the lease once they did, so other silos may take its grains at once.
     /// Draining again waits for the same activations. Bound the wait by
     /// racing it against a timer: dropping the future leaves the
     /// activations retiring.
@@ -540,10 +559,16 @@ impl<S: Silo> Running<S> {
     /// the program's main task.
     pub fn drain(&self) -> impl Future<Output = ()> + use<S> {
         let draining: Vec<_> = self.drains.iter().map(|drain| drain(self.silo)).collect();
+        let drained: Vec<_> = self
+            .drained
+            .iter()
+            .map(|drained| drained(self.silo))
+            .collect();
         async move {
             #[cfg(feature = "tracing")]
             tracing::info!(target: crate::trace::CLUSTER, "silo draining");
             join_all(draining).await;
+            join_all(drained).await;
             #[cfg(feature = "tracing")]
             tracing::info!(target: crate::trace::CLUSTER, "silo drained");
         }

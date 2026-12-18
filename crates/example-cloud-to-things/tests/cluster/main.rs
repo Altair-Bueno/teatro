@@ -293,8 +293,7 @@ async fn a_cloud_silo_that_shuts_down_hands_its_grains_over() {
     let survivor = spare.client();
     core::mem::replace(&mut fixture.left, spare)
         .shut_down()
-        .await
-        .unwrap();
+        .await;
     eventually("a peer took the installation over", || async move {
         commanded(survivor, HEATER).await == Some(Power::On)
     })

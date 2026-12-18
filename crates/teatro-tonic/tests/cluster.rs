@@ -47,6 +47,7 @@ use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Loss;
 use teatro::system::Release;
+use teatro::system::Renew;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::Transmit;
@@ -253,6 +254,7 @@ impl GrainInterface for RegistryApi {
     type Placement = SiloOnly;
 }
 
+impl Accepts<Renew> for RegistryApi {}
 impl Accepts<Advertise<Bytes>> for RegistryApi {}
 impl Accepts<Claim<Bytes, Peer>> for RegistryApi {}
 impl Accepts<Release<Bytes>> for RegistryApi {}
@@ -299,7 +301,8 @@ impl Registry {
 impl<C, R> Dispatch<C, R> for Registry
 where
     C: teatro::Activation<Interface = RegistryApi> + Send,
-    R: Respond<Advertise<Bytes>>
+    R: Respond<Renew>
+        + Respond<Advertise<Bytes>>
         + Respond<Claim<Bytes, Peer>>
         + Respond<Release<Bytes>>
         + Respond<Locate<Bytes, Peer>>
@@ -317,6 +320,13 @@ where
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         let asking = cx.id().key().clone();
         match request {
+            DirectoryRequest::Renew(renew) => {
+                if renew.lease.is_zero() {
+                    self.claims.retain(|(_, _, holder)| *holder != asking);
+                    self.advertised.retain(|(_, _, peer, _)| *peer != asking);
+                }
+                Respond::<Renew>::respond(responder, Ok(()));
+            }
             DirectoryRequest::Advertise(advert) => {
                 self.advertised
                     .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
@@ -381,12 +391,14 @@ impl Pinned for View {}
 
 impl<C, R> Dispatch<C, R> for View
 where
-    C: OnSilo<RegistryApi, Advertise<Bytes>>
+    C: OnSilo<RegistryApi, Renew>
+        + OnSilo<RegistryApi, Advertise<Bytes>>
         + OnSilo<RegistryApi, Claim<Bytes, Peer>>
         + OnSilo<RegistryApi, Release<Bytes>>
         + OnSilo<RegistryApi, Locate<Bytes, Peer>>
         + Send,
-    R: Respond<Advertise<Bytes>>
+    R: Respond<Renew>
+        + Respond<Advertise<Bytes>>
         + Respond<Claim<Bytes, Peer>>
         + Respond<Release<Bytes>>
         + Respond<Locate<Bytes, Peer>>
@@ -405,6 +417,10 @@ where
         let me = self.me.clone();
         async move {
             match request {
+                DirectoryRequest::Renew(msg) => {
+                    let renewal = OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
+                    Respond::<Renew>::respond(responder, renewal);
+                }
                 DirectoryRequest::Advertise(msg) => {
                     let renewal = OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
                     Respond::<Advertise<Bytes>>::respond(responder, renewal);

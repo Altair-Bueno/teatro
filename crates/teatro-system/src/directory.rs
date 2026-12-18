@@ -37,6 +37,8 @@ impl<B: 'static, P: 'static> GrainInterface for DirectoryApi<B, P> {
 
 /// Mailbox of [`DirectoryApi`].
 pub enum DirectoryRequest<B, P> {
+    /// See [`Renew`].
+    Renew(Renew),
     /// See [`Advertise`].
     Advertise(Advertise<B>),
     /// See [`Claim`].
@@ -50,6 +52,7 @@ pub enum DirectoryRequest<B, P> {
 impl<B, P> fmt::Debug for DirectoryRequest<B, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Renew(_) => "Renew",
             Self::Advertise(_) => "Advertise",
             Self::Claim(_) => "Claim",
             Self::Release(_) => "Release",
@@ -71,13 +74,41 @@ pub enum Eligible<B> {
     Key(B),
 }
 
-/// Announce that this silo may host `eligible` grains of `interface` at
-/// `version`, for `lease`. Advertise again before the lease ends to renew
-/// it; a zero lease withdraws the advertisement.
+/// Renew this silo's lease for `lease`: what it claimed and advertised
+/// stays its own for that long. The silo renews before its lease ends,
+/// whether it advertises anything or not, and fences its activations once
+/// it could not for a whole lease. A zero lease ends the lease for good, as
+/// a silo that finished draining does, when the directory supports it.
 ///
-/// The directory answers [`Lapsed`] when it finds that the silo's lease
-/// ended since the last renewal, so the silo fences its activations at
-/// once.
+/// The directory answers [`Lapsed`] when it finds that the lease ended
+/// since the last renewal, and grants another one, so the silo fences its
+/// activations at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Renew {
+    /// How long the lease holds without renewal.
+    pub lease: Duration,
+}
+
+impl Message for Renew {
+    const NAME: &'static str = "teatro.directory.renew";
+    type Reply = Result<(), Lapsed>;
+}
+
+impl<B, P> From<Renew> for DirectoryRequest<B, P> {
+    fn from(msg: Renew) -> Self {
+        Self::Renew(msg)
+    }
+}
+
+impl<B: 'static, P: 'static> Accepts<Renew> for DirectoryApi<B, P> {}
+
+/// Announce that this silo may host `eligible` grains of `interface` at
+/// `version`, for `lease`. The silo advertises again with every [`Renew`];
+/// a zero lease withdraws the advertisement.
+///
+/// The directory may answer [`Lapsed`] too, when it finds that the silo's
+/// lease ended since the last renewal, so the silo fences its activations
+/// at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advertise<B> {
     /// Interface the silo registered.
@@ -97,7 +128,7 @@ impl<B: 'static> Message for Advertise<B> {
 
 /// The silo's lease ended before it was renewed: everything the silo
 /// claimed is gone, and other silos may already hold its grains. The
-/// directory took the advertisement under a new lease.
+/// directory granted the silo another lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Lapsed;

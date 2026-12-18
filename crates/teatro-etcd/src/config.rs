@@ -47,14 +47,12 @@ pub struct EtcdConfig {
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
     /// How much longer than the silo's lease and renewal period the etcd
-    /// lease lasts. It must exceed the time a round of advertisements may
-    /// take twice, so the silo fences before its claims expire.
+    /// lease lasts. The silo fences once its lease went unconfirmed for
+    /// that lease, even while a renewal hangs, and etcd counts the lease
+    /// from when it kept it alive, later still; the margin covers the
+    /// silo's and etcd's clocks running apart.
     #[builder(default = Duration::from_secs(10))]
     pub ttl_margin: Duration,
-    /// How often the lease is kept alive between advertisements, for silos
-    /// that claim grains without advertising any.
-    #[builder(default = Duration::from_secs(5))]
-    pub keepalive_every: Duration,
     /// How long the watches of the silo's lease and of silo presence wait
     /// before trying again when etcd failed them, how long the publishing
     /// silo waits before publishing a presence event again that its topic

@@ -188,9 +188,9 @@ pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
 /// under the same [`Presence::revision`], so subscribers drop the repeats.
 ///
 /// A silo left when its session ended, not when it stopped answering: at
-/// once if it [left](crate::leave) or another one took its name, otherwise
-/// when the session expires. One whose session lapsed while it kept running
-/// leaves and joins again.
+/// once if it finished [draining](teatro_silo::Running::drain) or another
+/// one took its name, otherwise when the session expires. One whose session
+/// lapsed while it kept running leaves and joins again.
 pub struct Publisher<P, C> {
     ledger: Ledger,
     me: Bytes,

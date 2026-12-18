@@ -156,14 +156,10 @@ pub struct DirectoryConfig {
     /// and exceed how far apart the clocks of the NATS servers are.
     #[builder(default = Duration::from_secs(15))]
     pub ttl_margin: Duration,
-    /// How long after a renewal advertisements count on it instead of
-    /// renewing the session again. The session lasts this much longer.
+    /// How long after a renewal of the session the next ones count on it
+    /// instead of renewing it again. The session lasts this much longer.
     #[builder(default = Duration::from_secs(1))]
     pub coalesce: Duration,
-    /// How often [`Upkeep`](crate::Upkeep) renews the session between
-    /// advertisements.
-    #[builder(default = Duration::from_secs(5))]
-    pub keepalive_every: Duration,
     /// How long the traces of ended sessions and released claims stay in the
     /// stream, at least a second.
     #[builder(default = Duration::from_secs(60))]

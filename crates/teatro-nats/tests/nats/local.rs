@@ -24,6 +24,7 @@ use teatro::system::DirectoryRequest;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::ReminderApi;
+use teatro::system::Renew;
 use teatro::system::Schedule;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
@@ -49,6 +50,7 @@ use teatro_silo::Joining;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
 use teatro_silo::Route;
+use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::local;
@@ -92,7 +94,8 @@ impl Pinned for Everywhere {}
 
 impl<C, R> LocalDispatch<C, R> for Everywhere
 where
-    R: Respond<Advertise<Bytes>>
+    R: Respond<Renew>
+        + Respond<Advertise<Bytes>>
         + Respond<Claim<Bytes, Peer>>
         + Respond<Release<Bytes>>
         + Respond<Locate<Bytes, Peer>>,
@@ -108,6 +111,9 @@ where
         responder: &mut R,
     ) -> impl Future<Output = Result<(), NoReply>> {
         match request {
+            DirectoryRequest::Renew(_) => {
+                Respond::<Renew>::respond(responder, Ok(()));
+            }
             DirectoryRequest::Advertise(_) => {
                 Respond::<Advertise<Bytes>>::respond(responder, Ok(()));
             }
@@ -187,6 +193,7 @@ routes! {
 
 struct Started {
     client: Client<Edge>,
+    running: Running<Edge>,
     me: Peer,
     feed: Feed,
     hang_up: oneshot::Sender<()>,
@@ -289,7 +296,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     }));
     let running = boot.start(silo).unwrap();
     if let Some((upkeep, publisher)) = chores {
-        binding.spawn_local(upkeep.run_local(silo, running.fencer(), LEASE));
+        binding.spawn_local(upkeep.run(silo));
         binding.spawn_local(publisher.publish_local(Client::new(silo)));
     }
     let (hang_up, gone) = oneshot::channel();
@@ -305,6 +312,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     }
     Started {
         client,
+        running,
         me,
         feed,
         hang_up,
@@ -355,7 +363,7 @@ async fn silos_on_one_thread_announce_who_joins_and_leaves() {
             let mut first = Box::pin(edge(&server, &binding, None)).await;
             let second = Box::pin(edge(&server, &binding, None)).await;
             let joined = first.feed.joined(second.me).await;
-            teatro_nats::leave_local(second.client).await.unwrap();
+            second.running.drain().await;
             assert!(first.feed.left(second.me).await > joined);
         })
         .await;

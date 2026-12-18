@@ -209,10 +209,9 @@ impl Started {
         stop
     }
 
-    /// Drain and leave the cluster, but keep running.
+    /// Drain, which leaves the cluster, but keep running.
     pub(crate) async fn leave(&self) {
         self.running.drain().await;
-        teatro_nats::leave(self.client).await.unwrap();
     }
 
     /// Stop publishing presence, for good.
@@ -229,7 +228,7 @@ impl Started {
 }
 
 /// What a silo runs besides its directory, when that is kept in NATS.
-type Chores = (Upkeep<Peer>, Publisher<Peer, Postcard>);
+type Chores = (Upkeep, Publisher<Peer, Postcard>);
 
 /// The silo's view of the directory its cluster shares, and its chores.
 async fn directory(
@@ -246,13 +245,11 @@ async fn directory(
             let settings = EtcdConfig::builder()
                 .endpoints(vec![endpoint])
                 .ttl_margin(LEASE)
-                .keepalive_every(LEASE / 4)
                 .build();
             let directory =
                 EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, cluster, &settings)
                     .await
                     .unwrap();
-            tokio::spawn(directory.keepalive());
             (shared::pin_all(boot, host, directory), None)
         }
         Shares::Nats(replicas) => {
@@ -297,7 +294,6 @@ pub(crate) fn nats_directory(replicas: usize) -> DirectoryConfig {
     DirectoryConfig::builder()
         .replicas(replicas)
         .ttl_margin(LEASE)
-        .keepalive_every(LEASE / 4)
         .coalesce(LEASE / 20)
         .marker_ttl(Duration::from_secs(1))
         .sweep_every(Duration::from_secs(1))
@@ -342,11 +338,10 @@ fn cluster() -> ClusterConfig {
 /// Run the chores of `silo`, publishing presence only if it `announces`.
 fn work(
     silo: &'static Node,
-    running: &Running<Node>,
     (upkeep, publisher): Chores,
     announces: bool,
 ) -> Option<JoinHandle<()>> {
-    tokio::spawn(upkeep.run(silo, running.fencer(), LEASE));
+    tokio::spawn(upkeep.run(silo));
     announces.then(|| tokio::spawn(publisher.publish(Client::new(silo))))
 }
 
@@ -432,7 +427,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         network: Some(network),
     }));
     let running = boot.start(silo).unwrap();
-    let publishing = chores.and_then(|chores| work(silo, &running, chores, publishes));
+    let publishing = chores.and_then(|chores| work(silo, chores, publishes));
     let (hang_up, gone) = oneshot::channel();
     let serving = tokio::spawn(listener.serve(silo, async {
         if gone.await.is_err() {

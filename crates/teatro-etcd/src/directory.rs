@@ -49,6 +49,7 @@ use teatro::system::Locate;
 use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Release;
+use teatro::system::Renew;
 use teatro::system::Silos;
 use teatro::system::TopicApi;
 use teatro_silo::ActivatorApi;
@@ -68,6 +69,7 @@ use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
+use tokio::sync::mpsc;
 
 use crate::EtcdConfig;
 
@@ -220,6 +222,9 @@ fn connect_options(config: &EtcdConfig) -> ConnectOptions {
 /// What etcd-client reports when keeping alive a lease etcd does not know.
 const LEASE_NOT_FOUND: &str = "lease not found";
 
+/// What etcd answers when revoking a lease it does not know.
+const LEASE_GONE: &str = "requested lease not found";
+
 /// The silo's etcd lease, which its claims, advertisements and presence
 /// key hang from.
 #[derive(Clone)]
@@ -230,7 +235,6 @@ struct Lease {
     timeout: Duration,
     presence: String,
     me: Vec<u8>,
-    quarantine: Duration,
 }
 
 impl Lease {
@@ -281,10 +285,10 @@ impl fmt::Debug for Revoker {
 
 impl Revoker {
     /// Revoke the silo's lease, dropping its claims, advertisements and
-    /// presence at once. Call it once
-    /// [`Running::drain`](teatro_silo::Running::drain) returned, when the
-    /// silo holds no activation any more. Stop the silo's [`LeaseWatch`]
-    /// first, or it fences the silo for leaving.
+    /// presence at once, as an operator would. A silo whose
+    /// [`Running::drain`](teatro_silo::Running::drain) returned revoked it
+    /// already; a silo still running is told at its next renewal, and
+    /// fences.
     ///
     /// # Errors
     ///
@@ -300,17 +304,17 @@ impl Revoker {
 /// behind [`DirectoryApi`].
 ///
 /// The silo holds one etcd lease, granted on [`connect`](Self::connect)
-/// and kept alive by [`keepalive`](Self::keepalive) and by every
-/// advertisement. Claims, advertisements and the silo's presence key hang
-/// from it, so etcd drops them once the silo is gone. Advertisements are
-/// confirmed only after the lease was kept alive, and the lease outlives
-/// the silo's own by a margin, so a silo cut off from etcd fences its
-/// activations before another silo may claim them.
+/// and kept alive by every [`Renew`] of the silo, and revoked by the last
+/// one, as the silo finished draining. Claims, advertisements and the
+/// silo's presence key hang from it, so etcd drops them once the silo is
+/// gone. A renewal is confirmed only after etcd kept the lease alive, and
+/// the lease outlives the silo's own by a margin, so a silo cut off from
+/// etcd fences its activations before another silo may claim them.
 ///
 /// A lease that ended while etcd stayed reachable, revoked by an operator
-/// or lost with etcd's data, is granted again by the next advertisement,
-/// which answers [`Lapsed`] so the silo fences at once. Until then claims
-/// fail, as etcd refuses keys under a lease it does not know.
+/// or lost with etcd's data, is granted again by the next renewal, which
+/// answers [`Lapsed`] so the silo fences at once. Until then claims fail,
+/// as etcd refuses keys under a lease it does not know.
 ///
 /// Peers of type `P` are written with the codec `C`; keys of type `B`
 /// are the cluster's encoded grain keys.
@@ -319,9 +323,9 @@ pub struct EtcdDirectory<B, P, C> {
     keys: Keys,
     codec: C,
     silo: String,
-    keepalive_every: Duration,
     retry_every: Duration,
     entropy: fn() -> u64,
+    leaving: Vec<mpsc::UnboundedSender<()>>,
     types: PhantomData<fn() -> (B, P)>,
 }
 
@@ -332,7 +336,6 @@ impl<B, P, C> fmt::Debug for EtcdDirectory<B, P, C> {
             .field("ttl", &self.lease.ttl)
             .field("base", &self.keys.base)
             .field("silo", &self.silo)
-            .field("keepalive_every", &self.keepalive_every)
             .field("retry_every", &self.retry_every)
             .finish_non_exhaustive()
     }
@@ -385,7 +388,6 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             timeout: config.request_timeout,
             presence: format!("{}{known_as}", keys.silos()),
             me: me_bytes,
-            quarantine: cluster.lease + cluster.renew_every,
         };
         Box::pin(lease.supersede(&mut client)).await?;
         Box::pin(lease.grant(&mut client)).await?;
@@ -394,39 +396,11 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             keys,
             codec,
             silo,
-            keepalive_every: config.keepalive_every,
             retry_every: config.retry_every,
             entropy,
+            leaving: Vec::new(),
             types: PhantomData,
         })
-    }
-
-    /// Keep the silo's lease alive until dropped. A lease that ended is
-    /// left to the next advertisement to grant again, which tells the silo
-    /// to fence; only after a whole lease and renewal period without one,
-    /// as for a silo that advertises nothing, is it granted here.
-    pub fn keepalive(&self) -> impl Future<Output = ()> + Send + 'static {
-        let lease = self.lease.clone();
-        let every = self.keepalive_every;
-        async move {
-            let mut client = lease.client.clone();
-            let mut lost: Option<tokio::time::Instant> = None;
-            loop {
-                tokio::time::sleep(every).await;
-                match lease.alive(&mut client).await {
-                    Ok(true) => lost = None,
-                    Ok(false) => {
-                        let since = *lost.get_or_insert_with(tokio::time::Instant::now);
-                        if since.elapsed() >= lease.quarantine
-                            && lease.grant(&mut client).await.is_ok()
-                        {
-                            lost = None;
-                        }
-                    }
-                    Err(_unreachable) => {}
-                }
-            }
-        }
     }
 
     /// A handle that revokes the silo's lease, kept after the directory
@@ -442,12 +416,17 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
 
     /// A watch of the silo's own lease, kept after the directory moved into
     /// its silo: run it with the silo's [`Fencer`](teatro_silo::Fencer) so
-    /// the silo fences as soon as etcd drops the lease.
+    /// the silo fences as soon as etcd drops the lease. It ends without
+    /// fencing once the silo ended the lease itself, as it does when it
+    /// finished draining.
     #[must_use]
-    pub fn lease_watch(&self) -> LeaseWatch {
+    pub fn lease_watch(&mut self) -> LeaseWatch {
+        let (leave, leaving) = mpsc::unbounded_channel();
+        self.leaving.push(leave);
         LeaseWatch {
             lease: self.lease.clone(),
             retry_every: self.retry_every,
+            leaving,
         }
     }
 
@@ -529,15 +508,36 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             within(self.lease.timeout, client.delete(key, None)).await?;
             return Ok(Ok(()));
         }
-        let alive = self.lease.alive(&mut client).await?;
-        if !alive {
-            self.lease.grant(&mut client).await?;
-        }
         let mut value = advert.version.to_be_bytes().to_vec();
         value.extend_from_slice(&self.lease.me);
         let put = PutOptions::new().with_lease(self.lease.id);
         within(self.lease.timeout, client.put(key, value, Some(put))).await?;
-        Ok(if alive { Ok(()) } else { Err(Lapsed) })
+        Ok(Ok(()))
+    }
+
+    /// Keep the silo's lease alive, or grant it again if it ended, which
+    /// the silo learns as [`Lapsed`]. A zero lease revokes it.
+    async fn renew(&self, renew: Renew) -> Result<Result<(), Lapsed>, Error> {
+        let mut client = self.lease.client.clone();
+        if renew.lease.is_zero() {
+            for leave in &self.leaving {
+                let _watch_gone = leave.send(());
+            }
+            return match within(self.lease.timeout, client.lease_revoke(self.lease.id)).await {
+                Ok(_revoked) => Ok(Ok(())),
+                Err(Error::Etcd(etcd_client::Error::GRpcStatus(status)))
+                    if status.message().ends_with(LEASE_GONE) =>
+                {
+                    Ok(Ok(()))
+                }
+                Err(error) => Err(error),
+            };
+        }
+        if self.lease.alive(&mut client).await? {
+            return Ok(Ok(()));
+        }
+        self.lease.grant(&mut client).await?;
+        Ok(Err(Lapsed))
     }
 
     async fn claim(&self, claim: Claim<B, P>) -> Result<Result<(), Claimed<P>>, NoReply>
@@ -637,12 +637,17 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     where
         B: AsRef<[u8]>,
         C: Decode<P>,
-        R: Respond<Advertise<B>>
+        R: Respond<Renew>
+            + Respond<Advertise<B>>
             + Respond<Claim<B, P>>
             + Respond<Release<B>>
             + Respond<Locate<B, P>>,
     {
         match request {
+            DirectoryRequest::Renew(renew) => {
+                let renewal = self.renew(renew).await.map_err(|_unconfirmed| NoReply)?;
+                Respond::<Renew>::respond(responder, renewal);
+            }
             DirectoryRequest::Advertise(advert) => {
                 let renewal = self
                     .advertise(advert)
@@ -715,7 +720,8 @@ macro_rules! dispatch {
             B: AsRef<[u8]> + Send + Sync + 'static,
             P: Send + Sync + 'static,
             C: Decode<P> + Send + Sync + 'static,
-            R: Respond<Advertise<B>>
+            R: Respond<Renew>
+                + Respond<Advertise<B>>
                 + Respond<Claim<B, P>>
                 + Respond<Release<B>>
                 + Respond<Locate<B, P>>
@@ -812,10 +818,10 @@ impl<P, C: Decode<P>> Presences<P, C> {
 }
 
 /// Watches the silo's own lease, from [`EtcdDirectory::lease_watch`].
-#[derive(Clone)]
 pub struct LeaseWatch {
     lease: Lease,
     retry_every: Duration,
+    leaving: mpsc::UnboundedReceiver<()>,
 }
 
 impl fmt::Debug for LeaseWatch {
@@ -833,22 +839,30 @@ impl LeaseWatch {
     /// superseded by a newer incarnation of the same name. Hand it the
     /// silo's [`Fencer::fence`](teatro_silo::Fencer::fence), so the silo
     /// fences as soon as etcd drops its presence key instead of at its next
-    /// renewal. Runs until dropped; spawn it once the silo started. The future
-    /// moves between threads when `lost` does.
+    /// renewal. Runs until dropped, or until the silo ended its lease itself;
+    /// spawn it once the silo started. The future moves between threads when
+    /// `lost` does.
     pub async fn run(self, lost: impl Fn() + 'static) {
         let mut client = self.lease.client.clone();
         let mine = record(self.lease.id, &self.lease.me);
         let key = self.lease.presence.clone();
         let mut held = true;
+        let mut leaving = self.leaving;
         let mut track = move |present: bool| {
             if held && !present {
+                if leaving.try_recv().is_ok() {
+                    return false;
+                }
                 lost();
             }
             held = present;
+            true
         };
         loop {
             if let Ok(found) = within(self.lease.timeout, client.get(key.clone(), None)).await {
-                track(found.kvs().first().is_some_and(|kv| kv.value() == mine));
+                if !track(found.kvs().first().is_some_and(|kv| kv.value() == mine)) {
+                    return;
+                }
                 let from = found.header().map_or(0, ResponseHeader::revision) + 1;
                 let options = WatchOptions::new().with_start_revision(from);
                 if let Ok(mut stream) =
@@ -859,10 +873,11 @@ impl LeaseWatch {
                             break;
                         }
                         for event in response.events() {
-                            track(
-                                event.event_type() == EventType::Put
-                                    && event.kv().is_some_and(|kv| kv.value() == mine),
-                            );
+                            let present = event.event_type() == EventType::Put
+                                && event.kv().is_some_and(|kv| kv.value() == mine);
+                            if !track(present) {
+                                return;
+                            }
                         }
                     }
                 }

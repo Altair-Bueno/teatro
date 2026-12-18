@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         shell(silo.client(), &silo.me, format!("{name}> "), events).await?
     };
     if exit == Exit::ShutDown {
-        silo.shut_down().await?;
+        silo.shut_down().await;
     }
     tracing.finish().await
 }

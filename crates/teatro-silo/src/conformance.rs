@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
+use core::future::pending;
 use core::future::poll_fn;
 use core::future::ready;
 #[cfg(feature = "tracing")]
@@ -86,6 +87,7 @@ use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Refused;
 use teatro::system::Release;
+use teatro::system::Renew;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::SpawnApi;
@@ -2075,14 +2077,35 @@ impl Message for Outage {
 }
 
 /// End the lease of the silo `0`, as an operator revoking it would: its
-/// claims and advertisements are dropped, and its next advertisement is
-/// answered with [`Lapsed`].
+/// claims and advertisements are dropped, and its next renewal is answered
+/// with [`Lapsed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lapse(pub KitPeer);
 
 impl Message for Lapse {
     const NAME: &'static str = "kit.claims.lapse";
     type Reply = ();
+}
+
+/// Leave every renewal of the silo `0` unanswered from now on, as a
+/// directory that stopped responding without refusing would: the silo's
+/// [`KitDirectory`] hangs on it, and on whatever the silo asks after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hang(pub KitPeer);
+
+impl Message for Hang {
+    const NAME: &'static str = "kit.claims.hang";
+    type Reply = ();
+}
+
+/// Whether the renewals of the silo `0` are to be left unanswered, as
+/// [`Hang`] made them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hung(pub KitPeer);
+
+impl Message for Hung {
+    const NAME: &'static str = "kit.claims.hung";
+    type Reply = bool;
 }
 
 /// Mailbox of [`KitClaimsApi`].
@@ -2094,6 +2117,10 @@ pub enum KitClaimsRequest {
     Outage(Outage),
     /// See [`Lapse`].
     Lapse(Lapse),
+    /// See [`Hang`].
+    Hang(Hang),
+    /// See [`Hung`].
+    Hung(Hung),
 }
 
 macro_rules! claims_request {
@@ -2111,6 +2138,7 @@ macro_rules! claims_request {
 }
 
 claims_request!(
+    Renew,
     Advertise<Vec<u8>>,
     Claim<Vec<u8>, KitPeer>,
     Release<Vec<u8>>,
@@ -2133,12 +2161,29 @@ impl From<Lapse> for KitClaimsRequest {
 
 impl Accepts<Lapse> for KitClaimsApi {}
 
+impl From<Hang> for KitClaimsRequest {
+    fn from(msg: Hang) -> Self {
+        Self::Hang(msg)
+    }
+}
+
+impl Accepts<Hang> for KitClaimsApi {}
+
+impl From<Hung> for KitClaimsRequest {
+    fn from(msg: Hung) -> Self {
+        Self::Hung(msg)
+    }
+}
+
+impl Accepts<Hung> for KitClaimsApi {}
+
 /// The grains each silo advertises and the activations each holds.
 #[derive(Debug, Default)]
 pub struct KitClaims {
     advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
     lapsed: Vec<KitPeer>,
+    hung: Vec<KitPeer>,
     down: bool,
 }
 
@@ -2184,12 +2229,25 @@ impl KitClaims {
         request: DirectoryRequest<Vec<u8>, KitPeer>,
         responder: &mut R,
     ) where
-        R: Respond<Advertise<Vec<u8>>>
+        R: Respond<Renew>
+            + Respond<Advertise<Vec<u8>>>
             + Respond<Claim<Vec<u8>, KitPeer>>
             + Respond<Release<Vec<u8>>>
             + Respond<Locate<Vec<u8>, KitPeer>>,
     {
         match request {
+            DirectoryRequest::Renew(renew) => {
+                if renew.lease.is_zero() {
+                    self.claims.retain(|&(_, _, holder)| holder != asking);
+                    self.advertised.retain(|&(_, _, peer, _)| peer != asking);
+                }
+                let lapsed = self.lapsed.contains(&asking) && !renew.lease.is_zero();
+                if lapsed {
+                    self.lapsed.retain(|&peer| peer != asking);
+                }
+                let renewal = if lapsed { Err(Lapsed) } else { Ok(()) };
+                Respond::<Renew>::respond(responder, renewal);
+            }
             DirectoryRequest::Advertise(advert) => {
                 self.advertised
                     .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
@@ -2201,12 +2259,7 @@ impl KitClaims {
                         advert.version,
                     ));
                 }
-                let lapsed = self.lapsed.contains(&asking) && !advert.lease.is_zero();
-                if lapsed {
-                    self.lapsed.retain(|&peer| peer != asking);
-                }
-                let renewal = if lapsed { Err(Lapsed) } else { Ok(()) };
-                Respond::<Advertise<Vec<u8>>>::respond(responder, renewal);
+                Respond::<Advertise<Vec<u8>>>::respond(responder, Ok(()));
             }
             DirectoryRequest::Claim(claim) => {
                 let outcome = match self.holder(claim.interface, &claim.key) {
@@ -2238,12 +2291,15 @@ macro_rules! claims_dispatch {
         impl<C, R> $dispatch<C, R> for KitClaims
         where
             C: teatro::Activation<Interface = KitClaimsApi>,
-            R: Respond<Advertise<Vec<u8>>>
+            R: Respond<Renew>
+                + Respond<Advertise<Vec<u8>>>
                 + Respond<Claim<Vec<u8>, KitPeer>>
                 + Respond<Release<Vec<u8>>>
                 + Respond<Locate<Vec<u8>, KitPeer>>
                 + Respond<Outage>
-                + Respond<Lapse>,
+                + Respond<Lapse>
+                + Respond<Hang>
+                + Respond<Hung>,
         {
             fn access(_: &KitClaimsRequest) -> Access {
                 Access::Write
@@ -2266,6 +2322,15 @@ macro_rules! claims_dispatch {
                         self.advertised.retain(|&(_, _, peer, _)| peer != asking);
                         self.lapsed.push(asking);
                         Respond::<Lapse>::respond(responder, ());
+                        Ok(())
+                    }
+                    KitClaimsRequest::Hang(Hang(asking)) => {
+                        self.hung.push(asking);
+                        Respond::<Hang>::respond(responder, ());
+                        Ok(())
+                    }
+                    KitClaimsRequest::Hung(Hung(asking)) => {
+                        Respond::<Hung>::respond(responder, self.hung.contains(&asking));
                         Ok(())
                     }
                     KitClaimsRequest::Directory(_) if self.down => Err(NoReply),
@@ -2317,12 +2382,15 @@ macro_rules! directory_dispatch {
     ($dispatch:ident, $on_silo:ident, [$($send:tt)*], [$($bounds:tt)*]) => {
         impl<C, R> $dispatch<C, R> for KitDirectory
         where
-            C: $on_silo<KitClaimsApi, Advertise<Vec<u8>>>
+            C: $on_silo<KitClaimsApi, Renew>
+                + $on_silo<KitClaimsApi, Hung>
+                + $on_silo<KitClaimsApi, Advertise<Vec<u8>>>
                 + $on_silo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>
                 + $on_silo<KitClaimsApi, Release<Vec<u8>>>
                 + $on_silo<KitClaimsApi, Locate<Vec<u8>, KitPeer>>
                 $($bounds)*,
-            R: Respond<Advertise<Vec<u8>>>
+            R: Respond<Renew>
+                + Respond<Advertise<Vec<u8>>>
                 + Respond<Claim<Vec<u8>, KitPeer>>
                 + Respond<Release<Vec<u8>>>
                 + Respond<Locate<Vec<u8>, KitPeer>>
@@ -2341,6 +2409,14 @@ macro_rules! directory_dispatch {
                 let me = self.me;
                 async move {
                     match request {
+                        DirectoryRequest::Renew(msg) => {
+                            if $on_silo::<KitClaimsApi, _>::call_local(cx, &me, Hung(me)).await? {
+                                pending::<()>().await;
+                            }
+                            let renewal =
+                                $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                            Respond::<Renew>::respond(responder, renewal);
+                        }
                         DirectoryRequest::Advertise(msg) => {
                             let renewal =
                                 $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
@@ -2997,6 +3073,28 @@ pub async fn silos_that_lose_their_lease_fence_their_grains<H: Harness>(binding:
     assert_eq!(count(right, 12).await, Ok(1));
 }
 
+/// A silo whose renewal hangs fences its grains once its lease ends, not
+/// once the renewal gives up: another silo may claim them by then.
+pub async fn silos_whose_renewals_hang_fence_in_time<H: Harness>(binding: H::Binding) {
+    let lease = Duration::from_millis(100);
+    let config = ClusterConfig::builder()
+        .lease(lease)
+        .renew_every(Duration::from_millis(10))
+        .build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    binding.sleep(lease * 2).await;
+    assert!(lease * 3 < RESPONSE_TIMEOUT);
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, 12, Add(1)).await,
+        Err(NoReply)
+    );
+}
+
 /// A silo told that its lease lapsed fences its grains on that renewal,
 /// without waiting out the lease, and keeps serving under the new one.
 pub async fn silos_whose_lease_lapsed_fence_at_once<H: Harness>(binding: H::Binding) {
@@ -3086,6 +3184,7 @@ macro_rules! conformance_tests {
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
+            silos_whose_renewals_hang_fence_in_time,
             grains_no_silo_hosts_are_undelivered,
             frames_forwarded_too_often_are_reported,
             outcomes_cross_silos,

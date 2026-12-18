@@ -14,7 +14,6 @@ use teatro::system::StreamApi;
 use teatro::system::TimerApi;
 use teatro::system::TopicApi;
 use teatro_etcd::EtcdDirectory;
-use teatro_etcd::Revoker;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Exposed;
@@ -102,8 +101,6 @@ pub struct EdgeSilo {
     /// The frames that reached no grain through this silo, until taken.
     pub undelivered: Option<UnboundedReceiver<Undeliverable<Peer>>>,
     running: Running<Edge>,
-    revoker: Revoker,
-    lease_watch: JoinHandle<()>,
     beside: Vec<JoinHandle<()>>,
 }
 
@@ -127,7 +124,7 @@ impl EdgeSilo {
         boot.on_undelivered(Edge::report);
         listener.report_drains(&mut boot);
         let database = Database::open(database, &DatabaseConfig::default()).await?;
-        let etcd = EtcdDirectory::<Bytes, _, _>::connect(
+        let mut etcd = EtcdDirectory::<Bytes, _, _>::connect(
             &me,
             Postcard,
             entropy,
@@ -135,9 +132,7 @@ impl EdgeSilo {
             &deployment.etcd,
         )
         .await?;
-        let revoker = etcd.revoker();
         let lease_watch = etcd.lease_watch();
-        let keepalive = etcd.keepalive();
         let devices: Vec<_> = units.iter().map(|(device, _)| *device).collect();
         let (undelivered, reports) = unbounded_channel();
 
@@ -167,12 +162,11 @@ impl EdgeSilo {
 
         let fencer = running.fencer();
         let beside = vec![
-            binding.spawn_local(keepalive),
             binding.spawn_local(async move {
                 let _stopped = listener.serve_local(silo, core::future::pending()).await;
             }),
+            binding.spawn_local(lease_watch.run(move || fencer.fence())),
         ];
-        let lease_watch = binding.spawn_local(lease_watch.run(move || fencer.fence()));
         let every = deployment.devices.sample_every;
         for device in devices {
             let sensor = GrainId::<SensorApi>::new(device);
@@ -184,8 +178,6 @@ impl EdgeSilo {
             me,
             undelivered: Some(reports),
             running,
-            revoker,
-            lease_watch,
             beside,
         })
     }
@@ -200,10 +192,8 @@ impl EdgeSilo {
     pub async fn end(self, exit: Exit) {
         if exit == Exit::ShutDown {
             self.running.drain().await;
-            self.lease_watch.abort();
-            let _left_to_the_lease = self.revoker.revoke().await;
         }
-        for task in self.beside.into_iter().chain([self.lease_watch]) {
+        for task in self.beside {
             task.abort();
             let _aborted = task.await;
         }

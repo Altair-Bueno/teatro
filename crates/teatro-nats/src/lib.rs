@@ -27,8 +27,8 @@
 //! run on NATS alone. Its silo pins it, hands it to
 //! [`Joining::directory`](teatro_silo::Joining) and runs its [`Upkeep`] once
 //! started. A silo that also runs its [`Publisher`] takes its turn at telling
-//! grains which silos join and leave. A silo shutting down drains first and
-//! then calls [`leave`], or [`leave_local`].
+//! grains which silos join and leave. A silo shutting down drains, which
+//! ends its session once its grains are gone.
 //!
 //! # Links
 //!
@@ -81,7 +81,5 @@ pub use store::NatsStore;
 pub use store::StoreError;
 pub use store::StoreGrain;
 pub use upkeep::Upkeep;
-pub use upkeep::leave;
-pub use upkeep::leave_local;
 pub use wire::Parcel;
 pub use wire::Peer;

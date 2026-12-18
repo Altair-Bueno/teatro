@@ -454,7 +454,7 @@ struct Side {
     me: Peer,
     client: Client<Node>,
     running: Running<Node>,
-    tasks: [JoinHandle<()>; 2],
+    tasks: [JoinHandle<()>; 1],
 }
 
 impl Drop for Side {
@@ -480,7 +480,6 @@ async fn side(
     let listener = Listener::bind(&tonic_config(), teatro_tokio::entropy).unwrap();
     let me = listener.me().clone();
     let etcd = connect(&me, endpoint, cluster).await;
-    let keepalive = tokio::spawn(etcd.keepalive());
     let (silo, boot) = node(me.clone(), hosts, shared, etcd);
     let running = boot.start(silo).unwrap();
     let serving = tokio::spawn(async move {
@@ -492,7 +491,7 @@ async fn side(
             me,
             client: Client::new(silo),
             running,
-            tasks: [keepalive, serving],
+            tasks: [serving],
         },
     )
 }

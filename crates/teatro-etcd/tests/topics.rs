@@ -435,7 +435,6 @@ async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
         .cluster(cluster.to_owned())
         .request_timeout(Duration::from_millis(250))
         .connect_timeout(Duration::from_millis(500))
-        .keepalive_every(Duration::from_millis(200))
         .build();
     EtcdDirectory::connect(
         &me,
@@ -600,10 +599,7 @@ async fn subscribers_hear_every_silo_join_and_leave_once() {
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
     let left_etcd = connect(LEFT, &server.endpoint, &cluster).await;
     let right_etcd = connect(RIGHT, &server.endpoint, &cluster).await;
-    let mut tasks = Tasks(vec![
-        tokio::spawn(left_etcd.keepalive()),
-        tokio::spawn(right_etcd.keepalive()),
-    ]);
+    let mut tasks = Tasks(Vec::new());
     let publishers = [left_etcd.publisher(), right_etcd.publisher()];
     let (left, left_boot) = member(binding.clone(), LEFT, None, peers(), left_etcd);
     let (right, right_boot) = member(binding, RIGHT, Some(left), peers(), right_etcd);

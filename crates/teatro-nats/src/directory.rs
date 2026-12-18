@@ -25,6 +25,7 @@ use teatro::system::Eligible;
 use teatro::system::Lapsed;
 use teatro::system::Locate;
 use teatro::system::Release;
+use teatro::system::Renew;
 use teatro_silo::ClusterConfig;
 
 use crate::config::DirectoryConfig;
@@ -58,21 +59,22 @@ struct Session {
 /// pinned grain behind [`DirectoryApi`].
 ///
 /// The silo runs a *session*, a record that expires unless renewed, which
-/// advertisements and [`Upkeep`] do. Each claim is a record naming the
+/// every [`Renew`] of the silo does. Each claim is a record naming the
 /// session that holds the grain, and counts for as long as that session
 /// lasts. All records are written only if they are still what the writer
 /// believes, so of several silos claiming a grain one wins.
 ///
 /// A session that expired cannot be renewed. Its silo starts another one
-/// with the next advertisement, which answers [`Lapsed`] so the silo fences
+/// with the next renewal, which answers [`Lapsed`] so the silo fences
 /// at once; until then claims fail. Claims of the old session are void, even
 /// for the silo that made them. A session outlives the silo's own lease by a
 /// margin, so a silo cut off from NATS fences its activations before another
 /// silo may claim them.
 ///
-/// A silo that drained ends its session with [`leave`](crate::leave), instead
-/// of letting it expire. One that runs a [`Publisher`] tells the cluster's
-/// grains which silos join and leave.
+/// A silo that finished draining ends its session, instead of letting it
+/// expire, and its directory refuses claims and advertisements from then
+/// on. A silo that runs a [`Publisher`] tells the cluster's grains which
+/// silos join and leave.
 ///
 /// # Guarantees
 ///
@@ -104,7 +106,6 @@ pub struct NatsDirectory<P, C> {
     entropy: fn() -> u64,
     ttl: Duration,
     coalesce: Duration,
-    keepalive_every: Duration,
     sweep_every: Duration,
     retry_every: Duration,
     recheck_every: Duration,
@@ -128,12 +129,6 @@ impl<P: 'static, C: 'static> Grain for NatsDirectory<P, C> {
 }
 
 impl<P: 'static, C: 'static> Pinned for NatsDirectory<P, C> {}
-
-/// The interface [`Upkeep`] advertises to have the session renewed and
-/// nothing else, and [`leave`](crate::leave) withdraws to have it ended: the directory's own, which no silo offers to others.
-pub(crate) fn keepalive<P: 'static>() -> Fingerprint {
-    Fingerprint::interface::<DirectoryApi<Bytes, P>>()
-}
 
 fn unconfirmed(error: async_nats::Error) -> NoReply {
     trace::cluster("answering a directory request", error);
@@ -233,7 +228,6 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             entropy,
             ttl,
             coalesce: settings.coalesce,
-            keepalive_every: settings.keepalive_every,
             sweep_every: settings.sweep_every,
             retry_every: settings.retry_every,
             recheck_every: settings.recheck_every,
@@ -246,8 +240,8 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     /// The work this directory needs done besides answering its silo, for
     /// the silo to run once started.
     #[must_use]
-    pub fn upkeep(&self) -> Upkeep<P> {
-        Upkeep::new(self.ledger.clone(), self.keepalive_every, self.sweep_every)
+    pub fn upkeep(&self) -> Upkeep {
+        Upkeep::new(self.ledger.clone(), self.sweep_every)
     }
 
     /// The silo's turn at publishing silo presence on the
@@ -279,6 +273,13 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         C: Decode<P>,
     {
         self.codec.decode(peer).map_err(|_undecodable| NoReply)
+    }
+
+    /// End the session for good, as a silo that finished draining does.
+    async fn leave(&mut self) -> Result<Result<(), Lapsed>, async_nats::Error> {
+        self.session.left = true;
+        self.ledger.end(self.session.id).await?;
+        Ok(Ok(()))
     }
 
     /// Renew the session, or start another one if it ended. Fails for a silo
@@ -342,11 +343,6 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             let interface = advert.interface.get();
             format!("{interface:016x}.{:016x}.{eligible}", id.0)
         };
-        if advert.lease.is_zero() && advert.interface == keepalive::<P>() {
-            self.session.left = true;
-            self.ledger.end(self.session.id).await?;
-            return Ok(Ok(()));
-        }
         if advert.lease.is_zero() {
             let subject = self.ledger.under("advert", &session(self.session.id));
             self.session.adverts.remove(&subject);
@@ -354,9 +350,6 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             return Ok(Ok(()));
         }
         let renewal = self.renew().await?;
-        if advert.interface == keepalive::<P>() {
-            return Ok(renewal);
-        }
         let subject = self.ledger.under("advert", &session(self.session.id));
         if !self.session.adverts.contains(&subject) {
             let mut value = advert.version.to_be_bytes().to_vec();
@@ -512,14 +505,14 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         &self,
         request: DirectoryRequest<Bytes, P>,
         responder: &mut R,
-    ) -> Result<Result<(), NoReply>, Advertise<Bytes>>
+    ) -> Result<Result<(), NoReply>, DirectoryRequest<Bytes, P>>
     where
         P: 'static,
         C: Decode<P>,
         R: Respond<Claim<Bytes, P>> + Respond<Release<Bytes>> + Respond<Locate<Bytes, P>>,
     {
         Ok(match request {
-            DirectoryRequest::Advertise(advert) => return Err(advert),
+            DirectoryRequest::Renew(_) | DirectoryRequest::Advertise(_) => return Err(request),
             DirectoryRequest::Claim(claim) => self
                 .claim(claim)
                 .await
@@ -542,7 +535,8 @@ macro_rules! dispatch {
         where
             P: 'static,
             C: Decode<P> + 'static,
-            R: Respond<Advertise<Bytes>>
+            R: Respond<Renew>
+                + Respond<Advertise<Bytes>>
                 + Respond<Claim<Bytes, P>>
                 + Respond<Release<Bytes>>
                 + Respond<Locate<Bytes, P>>,
@@ -550,7 +544,7 @@ macro_rules! dispatch {
         {
             fn access(request: &DirectoryRequest<Bytes, P>) -> Access {
                 match request {
-                    DirectoryRequest::Advertise(_) => Access::Write,
+                    DirectoryRequest::Renew(_) | DirectoryRequest::Advertise(_) => Access::Write,
                     DirectoryRequest::Claim(_)
                     | DirectoryRequest::Release(_)
                     | DirectoryRequest::Locate(_) => Access::Read,
@@ -565,12 +559,27 @@ macro_rules! dispatch {
             ) -> Result<(), NoReply> {
                 match self.look(request, responder).await {
                     Ok(answered) => answered,
-                    Err(advert) if self.session.left && !advert.lease.is_zero() => Err(NoReply),
-                    Err(advert) => {
+                    Err(DirectoryRequest::Renew(renew)) if self.session.left && !renew.lease.is_zero() => {
+                        Err(NoReply)
+                    }
+                    Err(DirectoryRequest::Advertise(advert)) if self.session.left && !advert.lease.is_zero() => {
+                        Err(NoReply)
+                    }
+                    Err(DirectoryRequest::Renew(renew)) => {
+                        let renewal = if renew.lease.is_zero() {
+                            self.leave().await
+                        } else {
+                            self.renew().await
+                        };
+                        Respond::<Renew>::respond(responder, renewal.map_err(unconfirmed)?);
+                        Ok(())
+                    }
+                    Err(DirectoryRequest::Advertise(advert)) => {
                         let renewal = self.advertise(advert).await.map_err(unconfirmed)?;
                         Respond::<Advertise<Bytes>>::respond(responder, renewal);
                         Ok(())
                     }
+                    Err(_) => Err(NoReply),
                 }
             }
 
@@ -580,9 +589,7 @@ macro_rules! dispatch {
                 _: &mut X,
                 responder: &mut R,
             ) -> Result<Result<(), NoReply>, DirectoryRequest<Bytes, P>> {
-                self.look(request, responder)
-                    .await
-                    .map_err(DirectoryRequest::Advertise)
+                self.look(request, responder).await
             }
         }
     };

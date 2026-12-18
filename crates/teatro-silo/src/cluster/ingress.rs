@@ -191,6 +191,7 @@ macro_rules! flavor {
             use alloc::vec::Vec;
             use core::convert::Infallible;
             use core::future::{Future, poll_fn};
+            use core::task::Poll;
             use core::hash::Hash;
             use core::pin::pin;
             use core::time::Duration;
@@ -201,7 +202,7 @@ macro_rules! flavor {
             use teatro::runtime::{Access, Decode, DecodeRequest, Fingerprint, Respond, $dispatch};
             use teatro::system::{
                 Advertise, Continuation, Frame, Header, IngressApi, IngressRequest, Kind, Lapsed,
-                Locate, Receive, Spawn as Run, SpawnApi, Transmit, Undeliverable,
+                Locate, Receive, Renew, Spawn as Run, SpawnApi, Transmit, Undeliverable,
             };
             use teatro::GrainInterface;
 
@@ -581,9 +582,10 @@ macro_rules! flavor {
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox);
                 let ingress = Host::pinned(HashMap::new(), Some(mailbox));
-                let (stop, stopped) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let (withdraw, withdrawn) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let (leave, left) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let membership = Membership {
-                    adverts: adverts.clone(),
+                    adverts,
                     lease: config.lease,
                     renew_every: config.renew_every,
                 };
@@ -597,13 +599,11 @@ macro_rules! flavor {
                     silo.binding()
                         .$method(crate::$flavor::pinned_task(silo, grain, inbox))
                         .map_err(|_task| Refused)?;
-                    let renewing: $task = Box::pin(membership.run(silo, fences, stopped));
+                    let renewing: $task = Box::pin(membership.run(silo, fences, withdrawn, left));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
-                boot.on_drain(move |silo| {
-                    let _already_stopped = ChannelsOf::<S>::try_send(&stop, ());
-                    withdraw(silo, adverts.clone())
-                });
+                boot.on_drain(move |_| steer::<S>(withdraw.clone()));
+                boot.on_drained(move |_| steer::<S>(leave.clone()));
                 Network {
                     me,
                     codec,
@@ -636,6 +636,22 @@ macro_rules! flavor {
                 crate::context::Awaiting::<S, M::Reply>::new(silo, receiver).reply().await.ok()
             }
 
+            /// Renew the silo's lease, then every exposed interface in
+            /// `adverts`, for `lease`, and report how the directory
+            /// answered.
+            async fn renew<S>(
+                silo: &'static S,
+                adverts: &[(Fingerprint, u16, crate::cluster::Eligibility<S>)],
+                lease: Duration,
+            ) -> Renewal
+            where
+                S: Silo,
+                $($bounds)*
+            {
+                let renewal = Renewal::from(ask_directory(silo, Renew { lease }).await);
+                renewal.and(advertise(silo, adverts, lease).await)
+            }
+
             /// Advertise every exposed interface for `lease`, and report
             /// how the directory answered.
             async fn advertise<S>(
@@ -655,100 +671,186 @@ macro_rules! flavor {
                         .unwrap_or_default();
                     for eligible in eligible {
                         let msg = Advertise { interface, version, eligible, lease };
-                        renewal = match (ask_directory(silo, msg).await, renewal) {
-                            (Some(Err(Lapsed)), _) | (_, Renewal::Lapsed) => Renewal::Lapsed,
-                            (None, _) | (_, Renewal::Unconfirmed) => Renewal::Unconfirmed,
-                            (Some(Ok(())), Renewal::Confirmed) => Renewal::Confirmed,
-                        };
+                        renewal = renewal.and(Renewal::from(ask_directory(silo, msg).await));
                     }
                 }
                 renewal
             }
 
-            /// Withdraw every advertisement, as a draining silo does.
-            async fn withdraw<S>(
-                silo: &'static S,
-                adverts: Vec<(Fingerprint, u16, crate::cluster::Eligibility<S>)>,
-            ) where
-                S: Silo,
-                $($bounds)*
-            {
-                let _unconfirmed = advertise(silo, &adverts, Duration::ZERO).await;
+            /// Tell the silo's [`Membership`] to move on through `steer`,
+            /// and wait until it did.
+            async fn steer<S: Silo>(steer: crate::host::Stopper<S>) {
+                let (done, finished) = ChannelsOf::<S>::channel(Capacity::ONE);
+                if ChannelsOf::<S>::try_send(&steer, done).is_ok() {
+                    crate::host::finished::<S>(finished).await;
+                }
             }
 
-            /// How the directory answered a round of advertisements.
+            /// How the directory answered a round of renewals.
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             enum Renewal {
-                /// Every advertisement was confirmed.
+                /// Every renewal was confirmed.
                 Confirmed,
-                /// Some advertisement went unanswered.
+                /// Some renewal went unanswered.
                 Unconfirmed,
                 /// The silo's lease had lapsed.
                 Lapsed,
             }
 
-            /// Keeps a silo's advertisements alive in the directory.
+            impl Renewal {
+                /// The answer to a round made of this renewal and `next`.
+                const fn and(self, next: Self) -> Self {
+                    match (self, next) {
+                        (Self::Lapsed, _) | (_, Self::Lapsed) => Self::Lapsed,
+                        (Self::Unconfirmed, _) | (_, Self::Unconfirmed) => Self::Unconfirmed,
+                        (Self::Confirmed, Self::Confirmed) => Self::Confirmed,
+                    }
+                }
+            }
+
+            impl From<Option<Result<(), Lapsed>>> for Renewal {
+                fn from(answer: Option<Result<(), Lapsed>>) -> Self {
+                    match answer {
+                        Some(Ok(())) => Self::Confirmed,
+                        Some(Err(Lapsed)) => Self::Lapsed,
+                        None => Self::Unconfirmed,
+                    }
+                }
+            }
+
+            /// Keeps a silo's lease and advertisements alive in the
+            /// directory.
             struct Membership<S: Silo> {
                 adverts: Vec<(Fingerprint, u16, crate::cluster::Eligibility<S>)>,
                 lease: Duration,
                 renew_every: Duration,
             }
 
+            /// How far a draining silo got, as its [`Membership`] learns it.
+            enum Phase<S: Silo> {
+                /// The drain started: no grain may be placed on the silo any
+                /// more.
+                Draining(crate::host::Done<S>),
+                /// Every activation retired: the silo holds nothing any more.
+                Drained(crate::host::Done<S>),
+            }
+
+            /// Fence every activation of the silo's virtual grains.
+            fn fence<S: Silo>(silo: &'static S, fences: &[crate::host::Fence<S>]) {
+                for fence in fences {
+                    fence(silo);
+                }
+            }
+
             impl<S: Silo> Membership<S> {
-                /// Renew the advertisements every `renew_every` until a
-                /// drain stops it. Once renewals failed for a whole lease,
-                /// or the directory reports the lease lapsed, another silo
-                /// may claim this silo's grains, so it fences its
-                /// activations; renewing again lifts the fence.
+                /// End the lease, as a drained silo does, asking again
+                /// while the directory does not answer, for one lease at
+                /// most.
+                async fn end(&self, silo: &'static S)
+                where
+                    $($bounds)*
+                {
+                    let started = silo.binding().now();
+                    while ask_directory(silo, Renew { lease: Duration::ZERO }).await.is_none()
+                        && silo.binding().now().saturating_sub(started) < self.lease
+                    {
+                        silo.binding().sleep(self.renew_every).await;
+                    }
+                }
+
+                /// Renew the lease and the advertisements every
+                /// `renew_every`. Once the lease was not confirmed for a
+                /// whole lease, even while a renewal hangs, or the
+                /// directory reports it lapsed, another silo may claim this
+                /// silo's grains, so it fences its activations; renewing
+                /// again lifts the fence.
+                ///
+                /// As the silo drains, it withdraws the advertisements and
+                /// renews only the lease; once drained, it ends the lease.
                 async fn run(
                     self,
                     silo: &'static S,
                     fences: Vec<crate::host::Fence<S>>,
-                    mut stopped: crate::host::Finished<S>,
+                    mut withdrawn: crate::host::Stop<S>,
+                    mut left: crate::host::Stop<S>,
                 ) where
                     $($bounds)*
                 {
-                    if self.adverts.is_empty() {
-                        return;
-                    }
+                    let mut adverts = self.adverts.as_slice();
                     let mut confirmed = silo.binding().now();
                     let mut fenced = false;
                     loop {
-                        let renewal = advertise(silo, &self.adverts, self.lease).await;
-                        let now = silo.binding().now();
-                        #[cfg(feature = "tracing")]
-                        if renewal == Renewal::Unconfirmed {
-                            tracing::warn!(
-                                target: crate::trace::CLUSTER,
-                                "advertisements not confirmed by the directory"
-                            );
-                        }
-                        if renewal == Renewal::Lapsed {
-                            #[cfg(feature = "tracing")]
-                            tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease lapsed");
-                            for fence in &fences {
-                                fence(silo);
+                        let asked = silo.binding().now();
+                        let mut round = pin!(renew(silo, adverts, self.lease));
+                        let renewal = if fenced {
+                            round.await
+                        } else {
+                            let silence = asked.saturating_sub(confirmed);
+                            let deadline = pin!(silo.binding().sleep(self.lease.saturating_sub(silence)));
+                            match select(&mut round, deadline).await {
+                                Either::Left((renewal, _)) => renewal,
+                                Either::Right(_) => {
+                                    #[cfg(feature = "tracing")]
+                                    tracing::warn!(
+                                        target: crate::trace::CLUSTER,
+                                        "silo fenced: its lease was not renewed in time"
+                                    );
+                                    fence(silo, &fences);
+                                    fenced = true;
+                                    round.await
+                                }
                             }
-                            confirmed = now;
-                            fenced = false;
-                        } else if renewal == Renewal::Confirmed {
-                            confirmed = now;
-                            fenced = false;
-                        } else if !fenced && now.saturating_sub(confirmed) >= self.lease {
-                            #[cfg(feature = "tracing")]
-                            tracing::warn!(
-                                target: crate::trace::CLUSTER,
-                                "silo fenced: its lease was not renewed in time"
-                            );
-                            for fence in &fences {
-                                fence(silo);
+                        };
+                        match renewal {
+                            Renewal::Lapsed => {
+                                #[cfg(feature = "tracing")]
+                                tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease lapsed");
+                                fence(silo, &fences);
+                                confirmed = asked;
+                                fenced = false;
                             }
-                            fenced = true;
+                            Renewal::Confirmed => {
+                                confirmed = asked;
+                                fenced = false;
+                            }
+                            Renewal::Unconfirmed => {
+                                #[cfg(feature = "tracing")]
+                                tracing::warn!(
+                                    target: crate::trace::CLUSTER,
+                                    "lease not confirmed by the directory"
+                                );
+                                let now = silo.binding().now();
+                                if !fenced && now.saturating_sub(confirmed) >= self.lease {
+                                    #[cfg(feature = "tracing")]
+                                    tracing::warn!(
+                                        target: crate::trace::CLUSTER,
+                                        "silo fenced: its lease was not renewed in time"
+                                    );
+                                    fence(silo, &fences);
+                                    fenced = true;
+                                }
+                            }
                         }
                         let wait = pin!(silo.binding().sleep(self.renew_every));
-                        let stop = pin!(poll_fn(|cx| ChannelsOf::<S>::poll_recv(&mut stopped, cx)));
-                        if let Either::Right(_) = select(wait, stop).await {
-                            return;
+                        let next = pin!(poll_fn(|cx| {
+                            if let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(&mut left, cx) {
+                                return Poll::Ready(Phase::<S>::Drained(done));
+                            }
+                            match ChannelsOf::<S>::poll_recv(&mut withdrawn, cx) {
+                                Poll::Ready(Some(done)) => Poll::Ready(Phase::Draining(done)),
+                                Poll::Ready(None) | Poll::Pending => Poll::Pending,
+                            }
+                        }));
+                        match select(wait, next).await {
+                            Either::Left(_) => {}
+                            Either::Right((Phase::Draining(_done), _)) => {
+                                let _unconfirmed = advertise(silo, adverts, Duration::ZERO).await;
+                                adverts = &[];
+                            }
+                            Either::Right((Phase::Drained(_done), _)) => {
+                                self.end(silo).await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -912,6 +1014,8 @@ flavor!(
         crate::host::ReplySender<S>: Send,
         crate::host::ReplyReceiver<S>: Send,
         crate::host::Finished<S>: Send,
+        crate::host::Done<S>: Send,
+        crate::host::Stop<S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,

@@ -32,8 +32,8 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use crate::etcd::PrivateEtcd;
 
 const PATIENCE: Duration = Duration::from_secs(15);
-/// The lease watch races the shutdown on another thread and loses now and
-/// then, so silos shut down several times.
+/// The lease watch sees the lease go on another thread, so silos shut down
+/// several times to catch it fencing.
 const ROUNDS: usize = 32;
 
 /// Sends the message of every warning it sees to the test.
@@ -59,8 +59,8 @@ impl<S: Subscriber> Layer<S> for Warnings {
     }
 }
 
-/// Silos that shut down keep running here and are told at their next
-/// renewal that their lease lapsed, which is not what this test is about.
+/// A silo ends its lease as it finishes draining, and its lease watch then
+/// ends without fencing it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cloud_silo_that_shuts_down_is_not_fenced() {
     let Some(binary) = PrivateEtcd::binary() else {
@@ -85,7 +85,7 @@ async fn a_cloud_silo_that_shuts_down_is_not_fenced() {
         .build();
     for _ in 0..ROUNDS {
         let silo = CloudSilo::start(&deployment).await.unwrap();
-        silo.shut_down().await.unwrap();
+        silo.shut_down().await;
     }
     let fenced: Vec<String> = warnings
         .try_iter()

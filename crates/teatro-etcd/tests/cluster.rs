@@ -51,6 +51,7 @@ use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Release;
+use teatro::system::Renew;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -88,6 +89,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 
@@ -517,6 +519,52 @@ async fn proxy(endpoint: &str) -> (String, JoinHandle<()>) {
     (address, task)
 }
 
+/// A proxy to `endpoint`, like [`proxy`], that stops passing anything on
+/// once told through the sender, keeping every connection open: etcd then
+/// seems to hang rather than to be gone.
+async fn stalling_proxy(endpoint: &str) -> (String, JoinHandle<()>, mpsc::UnboundedSender<()>) {
+    let target = endpoint.trim_start_matches("http://").to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (stall, mut stalled) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut carried = JoinSet::new();
+        let mut stops: Vec<mpsc::UnboundedSender<()>> = Vec::new();
+        let mut held = Vec::new();
+        let mut stalling = false;
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else { break };
+                    if stalling {
+                        held.push(inbound);
+                        continue;
+                    }
+                    let target = target.clone();
+                    let (stop, mut stopped) = mpsc::unbounded_channel::<()>();
+                    stops.push(stop);
+                    carried.spawn(async move {
+                        let Ok(mut outbound) = TcpStream::connect(target).await else {
+                            return;
+                        };
+                        tokio::select! {
+                            _copied = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                            _stopped = stopped.recv() => core::future::pending::<()>().await,
+                        }
+                    });
+                }
+                _told = stalled.recv(), if !stalling => {
+                    stalling = true;
+                    for stop in stops.drain(..) {
+                        let _ended_already = stop.send(());
+                    }
+                }
+            }
+        }
+    });
+    (address, task, stall)
+}
+
 fn fast() -> ClusterConfig {
     ClusterConfig::builder()
         .lease(Duration::from_millis(1_000))
@@ -524,26 +572,30 @@ fn fast() -> ClusterConfig {
         .build()
 }
 
+/// How long the silos of these tests wait for one etcd request.
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+
 async fn connect(me: KitPeer, endpoint: &str, cluster: &str, config: &ClusterConfig) -> Etcd {
-    connect_as(me, None, endpoint, cluster, config).await
+    connect_as(me, None, endpoint, cluster, config, REQUEST_TIMEOUT).await
 }
 
-/// Connect as silo `me`, known by `name` across restarts.
+/// Connect as silo `me`, known by `name` across restarts, giving up on an
+/// etcd request after `request_timeout`.
 async fn connect_as(
     me: KitPeer,
     name: Option<&str>,
     endpoint: &str,
     cluster: &str,
     config: &ClusterConfig,
+    request_timeout: Duration,
 ) -> Etcd {
     let etcd = EtcdConfig::builder()
         .endpoints(vec![endpoint.to_owned()])
         .cluster(cluster.to_owned())
         .maybe_name(name)
-        .request_timeout(Duration::from_millis(250))
+        .request_timeout(request_timeout)
         .connect_timeout(Duration::from_millis(500))
         .ttl_margin(Duration::from_millis(600))
-        .keepalive_every(Duration::from_millis(200))
         .build();
     EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, config, &etcd)
         .await
@@ -623,7 +675,6 @@ fn read(silo: &'static Pool, mut frames: Inbox) {
 struct Side {
     client: Client<Pool>,
     running: Running<Pool>,
-    keepalive: JoinHandle<()>,
     publishing: Option<JoinHandle<()>>,
     fencing: Option<JoinHandle<()>>,
     sightings: Sightings,
@@ -633,11 +684,22 @@ struct Side {
 
 impl Drop for Side {
     fn drop(&mut self) {
-        self.keepalive.abort();
         for task in [&self.publishing, &self.fencing].into_iter().flatten() {
             task.abort();
         }
     }
+}
+
+/// How the left silo of [`pair_on`] reaches etcd.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Straight.
+    Direct,
+    /// Through a proxy whose task the caller aborts to cut it off.
+    Proxied,
+    /// Through a proxy that the sender in [`Pair::stall`] makes stop
+    /// passing anything on.
+    Stalling,
 }
 
 /// How [`pair_on`] sets the two silos up.
@@ -645,7 +707,8 @@ impl Drop for Side {
 struct Setup {
     hosts: [bool; 2],
     config: ClusterConfig,
-    proxied: bool,
+    reach: Reach,
+    request_timeout: Duration,
     left_name: Option<&'static str>,
     publishing: [bool; 2],
     gated: bool,
@@ -657,7 +720,8 @@ impl Setup {
         Self {
             hosts: [left_hosts, right_hosts],
             config,
-            proxied: false,
+            reach: Reach::Direct,
+            request_timeout: REQUEST_TIMEOUT,
             left_name: None,
             publishing: [false; 2],
             gated: false,
@@ -671,6 +735,7 @@ struct Pair {
     right: Side,
     endpoint: String,
     cluster: String,
+    stall: Option<mpsc::UnboundedSender<()>>,
     _server: Server,
 }
 
@@ -691,28 +756,38 @@ async fn pair_with(setup: Setup) -> Option<(Pair, Option<JoinHandle<()>>)> {
     Some(Box::pin(pair_on(server, cluster, setup)).await)
 }
 
-/// Two started silos of `cluster` on `server`. With `proxied`, the left
-/// silo reaches etcd through a proxy whose task the caller aborts to cut it
-/// off; with `publishing`, either silo takes its turn at publishing presence
-/// on [`Silos`]; with `gated`, the left silo's [`Silos`] stream waits for its
-/// gate; with `fencing`, the left silo fences as soon as its lease
-/// goes.
+/// Two started silos of `cluster` on `server`. The left silo reaches etcd
+/// as `reach` says; with `publishing`, either silo takes its
+/// turn at publishing presence on [`Silos`]; with `gated`, the left silo's
+/// [`Silos`] stream waits for its gate; with `fencing`, the left silo fences as
+/// soon as its lease goes.
 async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option<JoinHandle<()>>) {
     let config = setup.config;
-    let (left_endpoint, cut) = if setup.proxied {
-        let (address, task) = proxy(&server.endpoint).await;
-        (address, Some(task))
-    } else {
-        (server.endpoint.clone(), None)
+    let (left_endpoint, cut, stall) = match setup.reach {
+        Reach::Direct => (server.endpoint.clone(), None, None),
+        Reach::Proxied => {
+            let (address, task) = proxy(&server.endpoint).await;
+            (address, Some(task), None)
+        }
+        Reach::Stalling => {
+            let (address, task, stall) = stalling_proxy(&server.endpoint).await;
+            (address, Some(task), Some(stall))
+        }
     };
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
     let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
-    let left_etcd = connect_as(LEFT, setup.left_name, &left_endpoint, &cluster, &config).await;
+    let mut left_etcd = connect_as(
+        LEFT,
+        setup.left_name,
+        &left_endpoint,
+        &cluster,
+        &config,
+        setup.request_timeout,
+    )
+    .await;
     let right_etcd = connect(RIGHT, &server.endpoint, &cluster, &config).await;
-    let left_keepalive = tokio::spawn(left_etcd.keepalive());
-    let right_keepalive = tokio::spawn(right_etcd.keepalive());
     let (left_revoker, right_revoker) = (left_etcd.revoker(), right_etcd.revoker());
     let left_publisher = setup.publishing[0].then(|| left_etcd.publisher());
     let right_publisher = setup.publishing[1].then(|| right_etcd.publisher());
@@ -751,7 +826,6 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
             left: Side {
                 client: Client::new(left),
                 running: left_running,
-                keepalive: left_keepalive,
                 revoker: left_revoker,
                 publishing: publishing(left_publisher, left),
                 fencing,
@@ -761,7 +835,6 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
             right: Side {
                 client: Client::new(right),
                 running: right_running,
-                keepalive: right_keepalive,
                 revoker: right_revoker,
                 publishing: publishing(right_publisher, right),
                 fencing: None,
@@ -770,6 +843,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
             },
             endpoint: server.endpoint.clone(),
             cluster,
+            stall,
             _server: server,
         },
         cut,
@@ -958,16 +1032,20 @@ async fn advertisements_honour_keys_and_withdrawals() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lapsed_leases_drop_their_claims() {
-    let Some((pair, _)) = pair(false, false, fast()).await else {
+    let setup = Setup {
+        reach: Reach::Proxied,
+        ..Setup::new(false, false, fast())
+    };
+    let Some((pair, cut)) = pair_with(setup).await else {
         return;
     };
-    pair.left.keepalive.abort();
     let (left, right) = (pair.left.client, pair.right.client);
     assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
     assert_eq!(
         directory(right, claim(other(), b"k")).await,
         Ok(Err(Claimed(LEFT)))
     );
+    cut.unwrap().abort();
     let started = Instant::now();
     while directory(right, claim(other(), b"k")).await != Ok(Ok(())) {
         assert!(
@@ -1077,7 +1155,7 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
         .renew_every(Duration::from_millis(100))
         .build();
     let setup = Setup {
-        proxied: true,
+        reach: Reach::Proxied,
         ..Setup::new(true, true, config)
     };
     let Some((pair, cut)) = pair_with(setup).await else {
@@ -1128,6 +1206,55 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
     );
     assert_eq!(ask(right, 9, Bump(1)).await, Ok(2));
     assert_eq!(ask(right, 9, Read).await, Ok((2, 2)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse() {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_millis(3_000))
+        .renew_every(Duration::from_millis(100))
+        .build();
+    let setup = Setup {
+        reach: Reach::Stalling,
+        request_timeout: Duration::from_millis(1_000),
+        ..Setup::new(true, true, config)
+    };
+    let Some((pair, _proxy)) = pair_with(setup).await else {
+        return;
+    };
+    let (left, right) = (pair.left.client, pair.right.client);
+    assert!(advertised(left).await, "no silo advertised tallies");
+    assert_eq!(ask(left, 9, Bump(1)).await, Ok(1));
+    assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 1);
+    pair.stall.as_ref().unwrap().send(()).unwrap();
+    let started = Instant::now();
+    let mut fenced = None;
+    let mut lapsed = None;
+    let fencing = async {
+        while ask(left, 9, Read).await == Ok((1, 1)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        fenced = Some(started.elapsed());
+    };
+    let lapsing = async {
+        while claims(&pair.endpoint, &pair.cluster).await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        lapsed = Some(started.elapsed());
+    };
+    let both = async { tokio::join!(fencing, lapsing) };
+    assert!(
+        Box::pin(tokio::time::timeout(Duration::from_secs(15), both))
+            .await
+            .is_ok(),
+        "fenced {fenced:?}, lapsed {lapsed:?}"
+    );
+    let (fenced, lapsed) = (fenced.unwrap(), lapsed.unwrap());
+    assert!(
+        fenced < lapsed,
+        "fenced after {fenced:?}, claims lapsed after {lapsed:?}"
+    );
+    assert_eq!(ask(right, 9, Bump(1)).await, Ok(2));
 }
 
 /// The lease ids of every silo present in `cluster`.
@@ -1198,20 +1325,26 @@ async fn silos_whose_lease_was_revoked_fence_at_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claims_fail_until_a_lapsed_lease_is_reported() {
-    let Some((pair, _)) = pair(false, false, fast()).await else {
+    let lease = Duration::from_secs(60);
+    let config = ClusterConfig::builder()
+        .lease(lease)
+        .renew_every(Duration::from_secs(30))
+        .build();
+    let Some((pair, _)) = pair(false, false, config).await else {
         return;
     };
     let left = pair.left.client;
-    let lease = Duration::from_secs(30);
     assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
     revoke_all(&pair.endpoint, &pair.cluster).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(directory(left, claim(other(), b"j")).await, Err(NoReply));
     assert_eq!(
         directory(left, advertise(1, Eligible::AnyKey, lease)).await,
-        Ok(Err(Lapsed))
+        Err(NoReply)
     );
+    assert_eq!(directory(left, Renew { lease }).await, Ok(Err(Lapsed)));
     assert_eq!(directory(left, claim(other(), b"j")).await, Ok(Ok(())));
+    assert_eq!(directory(left, Renew { lease }).await, Ok(Ok(())));
     assert_eq!(
         directory(left, advertise(1, Eligible::AnyKey, lease)).await,
         Ok(Ok(()))
@@ -1219,28 +1352,25 @@ async fn claims_fail_until_a_lapsed_lease_is_reported() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_that_advertise_nothing_get_a_lapsed_lease_back() {
+async fn silos_that_advertise_nothing_keep_their_lease() {
     let config = fast();
     let Some((pair, _)) = pair(false, false, config).await else {
         return;
     };
     let left = pair.left.client;
+    assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
+    tokio::time::sleep((config.lease + config.renew_every) * 3).await;
+    assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
+    assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 1);
     revoke_all(&pair.endpoint, &pair.cluster).await;
     let revoked = Instant::now();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(directory(left, claim(other(), b"k")).await, Err(NoReply));
-    while directory(left, claim(other(), b"k")).await != Ok(Ok(())) {
+    while directory(left, claim(other(), b"j")).await != Ok(Ok(())) {
         assert!(
-            revoked.elapsed() < Duration::from_secs(10),
+            revoked.elapsed() < config.renew_every * 10,
             "the lease never came back"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        revoked.elapsed() >= config.lease + config.renew_every,
-        "{:?}",
-        revoked.elapsed()
-    );
 }
 
 /// Environment variable that turns [`earlier_incarnation`] into a silo
@@ -1261,8 +1391,15 @@ async fn earlier_incarnation() {
     };
     let (endpoint, cluster) = spec.split_once(' ').unwrap();
     let config = ClusterConfig::default();
-    let etcd = connect_as(THIRD, Some("pod-0"), endpoint, cluster, &config).await;
-    let _keepalive = tokio::spawn(etcd.keepalive());
+    let etcd = connect_as(
+        THIRD,
+        Some("pod-0"),
+        endpoint,
+        cluster,
+        &config,
+        REQUEST_TIMEOUT,
+    )
+    .await;
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_me, frames) = StdChannels::channel(Capacity::Unbounded);
     let (silo, boot, _sightings, _) = member(
@@ -1343,6 +1480,24 @@ async fn restarted_silos_supersede_their_earlier_incarnation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leases_already_gone_end_at_once() {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(30))
+        .renew_every(Duration::from_secs(10))
+        .build();
+    let Some((pair, _)) = pair(false, false, config).await else {
+        return;
+    };
+    let left = pair.left.client;
+    let end = Renew {
+        lease: Duration::ZERO,
+    };
+    assert_eq!(directory(left, end).await, Ok(Ok(())));
+    assert_eq!(directory(left, end).await, Ok(Ok(())));
+    assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drained_silos_revoke_their_lease() {
     let Some((pair, _)) = pair(true, true, ClusterConfig::default()).await else {
         return;
@@ -1352,7 +1507,6 @@ async fn drained_silos_revoke_their_lease() {
     assert_eq!(ask(left, 6, Bump(1)).await, Ok(1));
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
     pair.left.running.drain().await;
-    pair.left.revoker.revoke().await.unwrap();
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 1);
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 0);
 }
@@ -1540,12 +1694,12 @@ async fn one_silo_publishes_presence_at_a_time() {
     let config = ClusterConfig::default();
     let third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
     heard_once(&mut pair, Change::Joined(THIRD)).await;
-    let (revoker, follower) = if leader == LEFT {
-        (pair.left.revoker.clone(), RIGHT)
+    let (leaving, follower) = if leader == LEFT {
+        (pair.left.running.drain(), RIGHT)
     } else {
-        (pair.right.revoker.clone(), LEFT)
+        (pair.right.running.drain(), LEFT)
     };
-    revoker.revoke().await.unwrap();
+    leaving.await;
     heard_once(&mut pair, Change::Left(leader)).await;
     assert_eq!(
         presence_leader(&pair.endpoint, &pair.cluster).await,
@@ -1588,12 +1742,12 @@ async fn presence_published_again_keeps_its_revision() {
     )
     .await
     .unwrap();
-    let revoker = if leader == LEFT {
-        pair.left.revoker.clone()
+    let leaving = if leader == LEFT {
+        pair.left.running.drain()
     } else {
-        pair.right.revoker.clone()
+        pair.right.running.drain()
     };
-    revoker.revoke().await.unwrap();
+    leaving.await;
     let again = heard(&mut pair, Change::Joined(THIRD)).await;
     assert_eq!(again, joined);
     let left = heard_once(&mut pair, Change::Left(leader)).await;
@@ -1651,12 +1805,12 @@ async fn presence_resumes_after_etcd_compacts_its_history() {
         .unwrap()
         .revision();
     etcd.compact(now, None).await.unwrap();
-    let (revoker, follower) = if leader == LEFT {
-        (pair.left.revoker.clone(), RIGHT)
+    let (leaving, follower) = if leader == LEFT {
+        (pair.left.running.drain(), RIGHT)
     } else {
-        (pair.right.revoker.clone(), LEFT)
+        (pair.right.running.drain(), LEFT)
     };
-    revoker.revoke().await.unwrap();
+    leaving.await;
     heard(&mut pair, Change::Joined(follower)).await;
     let again = heard_once(&mut pair, Change::Joined(THIRD)).await;
     assert_eq!(again, joined);

@@ -430,11 +430,7 @@ async fn presence_survives_nats_losing_its_leaders() {
         trio.crash_leader("teatro-directory", Duration::from_millis(700))
             .await;
         let leaving = silos.remove(0);
-        assert!(
-            eventually(|| async { teatro_nats::leave(leaving.client).await.is_ok() }).await,
-            "{:?} could not leave",
-            leaving.me
-        );
+        leaving.leave().await;
         let joined = feed.joined(leaving.me).await;
         assert!(feed.left(leaving.me).await > joined);
     }

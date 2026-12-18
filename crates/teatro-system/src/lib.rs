@@ -37,6 +37,7 @@ pub use directory::Lapsed;
 pub use directory::Locate;
 pub use directory::Presence;
 pub use directory::Release;
+pub use directory::Renew;
 pub use directory::Silos;
 pub use link::Continuation;
 pub use link::Frame;
