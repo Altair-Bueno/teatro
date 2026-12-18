@@ -29,7 +29,15 @@ bytes = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "net", "io-util", "process"] }
+tokio = { workspace = true, features = [
+  "rt",
+  "rt-multi-thread",
+  "time",
+  "macros",
+  "net",
+  "io-util",
+  "process",
+] }
 
 [lints]
 workspace = true

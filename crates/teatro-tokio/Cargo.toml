@@ -20,7 +20,14 @@ teatro-silo = { workspace = true, features = ["conformance"] }
 futures-executor = { workspace = true, features = ["std"] }
 postcard = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "test-util"] }
+tokio = { workspace = true, features = [
+  "rt",
+  "rt-multi-thread",
+  "sync",
+  "time",
+  "macros",
+  "test-util",
+] }
 
 [lints]
 workspace = true
