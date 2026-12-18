@@ -1,5 +1,6 @@
 [tools]
 "github:etcd-io/etcd" = "3.7"
+"github:CtrlSpice/otel-desktop-viewer" = "0.10.0"
 "github:nats-io/nats-server" = "2.14"
 protoc = "37"
 rust = { version = "1.100", components = "clippy,rustfmt,rust-analyzer", targets = "thumbv7em-none-eabi" }
@@ -8,3 +9,21 @@ rust = { version = "1.100", components = "clippy,rustfmt,rust-analyzer", targets
 description = "Check formatting with the nightly rustfmt that rustfmt.toml requires"
 tools = { rust = { version = "nightly-2026-12-16", components = "rustfmt" } }
 run = "cargo fmt --all --check"
+
+[tasks.etcd]
+description = "Run the etcd that the example's silos meet in"
+run = "etcd --data-dir /tmp/hvac-etcd"
+
+[tasks.viewer]
+description = "Show what the example's silos do, at http://localhost:8000"
+run = "otel-desktop-viewer"
+
+[tasks.cloud]
+description = "Run a cloud silo of the example, traced to the viewer"
+env = { HVAC_TRACE = "http://127.0.0.1:4317" }
+run = "cargo run -q -p example-cloud-to-things --features silos --bin cloud --"
+
+[tasks.edge]
+description = "Run an edge silo of the example, traced to the viewer"
+env = { HVAC_TRACE = "http://127.0.0.1:4317" }
+run = "cargo run -q -p example-cloud-to-things --features silos --bin edge --"
