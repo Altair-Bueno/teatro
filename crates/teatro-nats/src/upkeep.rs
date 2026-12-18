@@ -38,6 +38,7 @@ use crate::ledger::Ledger;
 use crate::ledger::SessionId;
 use crate::ledger::signature;
 use crate::presence::forget;
+use crate::trace;
 
 /// The background work of a [`NatsDirectory`](crate::NatsDirectory). Every
 /// silo must run it once started. It is what makes a silo cut off from NATS
@@ -178,8 +179,12 @@ impl<P: 'static> Upkeep<P> {
         let turn = self.ledger.turn();
         loop {
             silo.binding().sleep(self.sweep_every).await;
-            let Ok(found) = self.ledger.read(&turn).await else {
-                continue;
+            let found = match self.ledger.read(&turn).await {
+                Ok(found) => found,
+                Err(error) => {
+                    trace::cluster("taking the turn to sweep ended sessions", error);
+                    continue;
+                }
             };
             if found.value.is_some() {
                 continue;
@@ -188,8 +193,10 @@ impl<P: 'static> Upkeep<P> {
                 .ledger
                 .write(&turn, found.sequence, Bytes::new(), Some(self.sweep_every))
                 .await;
-            if matches!(taken, Ok(Ok(_))) {
-                let _tried_again_next_turn = self.clean().await;
+            if matches!(taken, Ok(Ok(_)))
+                && let Err(error) = self.clean().await
+            {
+                trace::cluster("sweeping ended sessions", error);
             }
         }
     }

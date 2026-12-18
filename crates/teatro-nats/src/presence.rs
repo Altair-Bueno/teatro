@@ -42,6 +42,7 @@ use crate::ledger::record;
 use crate::ledger::signature;
 use crate::ledger::signed;
 use crate::ledger::within;
+use crate::trace;
 
 /// How far the cluster was told about a silo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,14 +308,16 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
         loop {
             match self.bid().await {
                 Ok(Turn::Mine) => {
-                    let _tried_again = self.lead(&tell).await;
-                }
-                Ok(Turn::Other(Some(publishing))) => {
-                    if self.stand_by(publishing).await.is_ok() {
-                        continue;
+                    if let Err(error) = self.lead(&tell).await {
+                        trace::cluster("publishing silo presence", error);
                     }
                 }
-                Ok(Turn::Other(None)) | Err(_) => {}
+                Ok(Turn::Other(Some(publishing))) => match self.stand_by(publishing).await {
+                    Ok(()) => continue,
+                    Err(error) => trace::cluster("standing by to publish silo presence", error),
+                },
+                Ok(Turn::Other(None)) => {}
+                Err(error) => trace::cluster("bidding to publish silo presence", error),
             }
             within(self.retry_every).await;
         }

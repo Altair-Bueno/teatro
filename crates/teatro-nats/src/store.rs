@@ -31,6 +31,7 @@ use teatro::system::StoreApi;
 use teatro::system::StoreRequest;
 
 use crate::config::StoreConfig;
+use crate::trace;
 use crate::wire::encode;
 
 /// The header telling a deleted entry's marker from a value.
@@ -228,7 +229,9 @@ impl<G: Virtual, D: 'static> Pinned for StoreGrain<G, D> {}
 type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 
 fn failed(error: impl Into<async_nats::Error>) -> StoreError {
-    StoreError::JetStream(error.into())
+    let error = error.into();
+    trace::grain("reading or writing grain state", &error);
+    StoreError::JetStream(error)
 }
 
 /// What a bucket holds under an entry.

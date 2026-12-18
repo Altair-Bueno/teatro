@@ -36,6 +36,7 @@ use crate::ledger::signature;
 use crate::ledger::signed;
 use crate::presence::Publisher;
 use crate::presence::enroll;
+use crate::trace;
 use crate::upkeep::Upkeep;
 use crate::wire::encode;
 
@@ -134,7 +135,8 @@ pub(crate) fn keepalive<P: 'static>() -> Fingerprint {
     Fingerprint::interface::<DirectoryApi<Bytes, P>>()
 }
 
-fn unconfirmed(_error: async_nats::Error) -> NoReply {
+fn unconfirmed(error: async_nats::Error) -> NoReply {
+    trace::cluster("answering a directory request", error);
     NoReply
 }
 
@@ -563,6 +565,7 @@ macro_rules! dispatch {
             ) -> Result<(), NoReply> {
                 match self.look(request, responder).await {
                     Ok(answered) => answered,
+                    Err(advert) if self.session.left && !advert.lease.is_zero() => Err(NoReply),
                     Err(advert) => {
                         let renewal = self.advertise(advert).await.map_err(unconfirmed)?;
                         Respond::<Advertise<Bytes>>::respond(responder, renewal);

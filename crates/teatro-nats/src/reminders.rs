@@ -63,6 +63,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::config::ReminderConfig;
 use crate::firings::Firings;
+use crate::trace;
 use crate::wire;
 
 /// The message a fired reminder delivers, as its fingerprint in hex.
@@ -406,15 +407,15 @@ where
                 register.payload,
             )
             .await
-            .map_err(|_error| NoReply)?
+            .map_err(|error| unregistered("registering a reminder", &error))?
             .await
-            .map_err(|_error| NoReply)?;
+            .map_err(|error| unregistered("registering a reminder", &error))?;
         self.stream
             .purge()
             .filter(due)
             .sequence(stored.sequence)
             .await
-            .map_err(|_error| NoReply)?;
+            .map_err(|error| unregistered("replacing a reminder", &error))?;
         Ok(())
     }
 
@@ -424,7 +425,7 @@ where
                 .purge()
                 .filter(format!("{subject}.{suffix}"))
                 .await
-                .map_err(|_error| NoReply)?;
+                .map_err(|error| unregistered("unregistering a reminder", &error))?;
         }
         Ok(())
     }
@@ -484,6 +485,13 @@ macro_rules! dispatch {
 
 dispatch!(LocalDispatch, []);
 dispatch!(Dispatch, [I::Key: Send + Sync, C: Send, R: Send,]);
+
+/// A request for the reminder stream failed: tell `error`, met while
+/// `doing` something, and answer nothing.
+fn unregistered(doing: &'static str, error: &impl fmt::Display) -> NoReply {
+    trace::grain(doing, error);
+    NoReply
+}
 
 #[cfg(test)]
 mod tests {

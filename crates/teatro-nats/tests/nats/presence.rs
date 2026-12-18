@@ -212,6 +212,26 @@ async fn standing(server: &Server, kind: &str) -> usize {
     standing
 }
 
+/// On one thread, so that the test hears everything the silo tells.
+#[cfg(feature = "tracing")]
+#[tokio::test]
+async fn silos_that_left_tell_no_failure() {
+    let Some(server) = server().await else { return };
+    let (_recording, events) = crate::told::record();
+    let leaving = Box::pin(start(&server, plan(1, None))).await;
+    let _staying = Box::pin(start(&server, plan(1, None))).await;
+    let bump = || Bump { by: 1, failures: 0 };
+    assert!(eventually(|| async { ask(leaving.client, 3, bump()).await.is_ok() }).await);
+    leaving.leave().await;
+    let _before: Vec<String> = events.try_iter().collect();
+    tokio::time::sleep(LEASE).await;
+    let failed: Vec<String> = events
+        .try_iter()
+        .filter(|event| event.contains(crate::told::FAILED))
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// The silo keeps running, upkeep included, and must not come back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_that_leave_end_their_session_at_once() {

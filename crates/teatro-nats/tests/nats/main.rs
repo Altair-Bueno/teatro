@@ -24,3 +24,5 @@ mod server;
 mod silo;
 mod store;
 mod tally;
+#[cfg(feature = "tracing")]
+mod told;

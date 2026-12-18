@@ -223,6 +223,28 @@ async fn grains_too_large_fail_their_turn() {
     }
 }
 
+#[cfg(feature = "tracing")]
+#[tokio::test]
+async fn store_requests_nats_refuses_tell_why() {
+    let Some(server) = server().await else { return };
+    let settings = StoreConfig::builder().max_encoded_len(2 << 20).build();
+    let store = open(&server, &settings).await.grain::<Blob>();
+    let (_recording, events) = crate::told::record();
+    let save = Save {
+        grain: Blob(vec![7; 1_500_000]),
+        expected: None,
+    };
+    let saved = turn(&store, 1, save).await;
+    assert!(matches!(saved, Err(StoreError::JetStream(_))), "{saved:?}");
+    let events: Vec<String> = events.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.contains(crate::told::FAILED) && event.contains("payload")),
+        "{events:#?}"
+    );
+}
+
 #[tokio::test]
 async fn values_the_codec_cannot_read_fail_the_turn() {
     let Some(server) = server().await else { return };

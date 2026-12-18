@@ -3151,6 +3151,8 @@ dependencies = [
  "teatro-tokio",
  "time",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
