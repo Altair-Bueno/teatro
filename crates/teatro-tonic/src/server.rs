@@ -34,8 +34,8 @@ use crate::proto::Accepted;
 use crate::proto::Delivery;
 use crate::proto::link_server::Link;
 use crate::proto::link_server::LinkServer;
+use crate::wire;
 use crate::wire::Peer;
-use crate::wire::{self};
 
 /// Why a silo's server stopped.
 #[derive(Debug)]

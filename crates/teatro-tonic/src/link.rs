@@ -46,8 +46,8 @@ use tonic::transport::Endpoint;
 use crate::config::TonicConfig;
 use crate::proto::Delivery;
 use crate::proto::link_client::LinkClient;
+use crate::wire;
 use crate::wire::Peer;
-use crate::wire::{self};
 
 /// How a frame sent to the peer at `endpoint` fared.
 #[derive(Debug)]

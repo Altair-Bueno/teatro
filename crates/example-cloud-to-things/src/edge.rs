@@ -21,10 +21,10 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
+use teatro::runtime;
 use teatro::runtime::Access;
 use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
-use teatro::runtime::{self};
 use teatro::system::Start;
 use teatro::system::TimerApi;
 

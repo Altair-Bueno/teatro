@@ -5,9 +5,9 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::task::Context;
 use core::task::Poll;
+use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
-use std::sync::mpsc::{self};
 
 use futures_util::task::ArcWake;
 use futures_util::task::waker;

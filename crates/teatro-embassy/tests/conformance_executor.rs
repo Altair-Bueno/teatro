@@ -9,8 +9,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
+use std::sync::mpsc;
 use std::sync::mpsc::Sender;
-use std::sync::mpsc::{self};
 
 use embassy_executor::Executor;
 use embassy_executor::Spawner;
