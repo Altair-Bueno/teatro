@@ -11,16 +11,20 @@ as it does it: each command is one trace, across every silo it crosses.
 viewer) with `mise install`. Then start each of these in a terminal of its own,
 from the root of the repository:
 
-| Terminal | Command                         | What it is                                             |
-| -------- | ------------------------------- | ------------------------------------------------------ |
-| 1        | `mise run etcd`                 | Where silos find each other and the grains they host   |
-| 2        | `mise run viewer`               | The OpenTelemetry viewer, at <http://localhost:8000>   |
-| 3        | `mise run cloud --name cloud-a` | A cloud silo                                           |
-| 4        | `mise run cloud --name cloud-b` | Another cloud silo, sharing the cloud's grains with it |
-| 5        | `mise run edge --device 1`      | An edge silo, wired to the unit of device 1            |
-| 6        | `mise run edge --device 2`      | Another edge silo, wired to device 2                   |
+| Terminal | Command                                 | What it is                                             |
+| -------- | --------------------------------------- | ------------------------------------------------------ |
+| 1        | `mise run example-cloud --name cloud-a` | A cloud silo                                           |
+| 2        | `mise run example-cloud --name cloud-b` | Another cloud silo, sharing the cloud's grains with it |
+| 3        | `mise run example-edge --device 1`      | An edge silo, wired to the unit of device 1            |
+| 4        | `mise run example-edge --device 2`      | Another edge silo, wired to device 2                   |
 
-Start etcd and the viewer first. Each silo opens a shell: `help` lists its
+Each silo first starts, in the background as
+[mise daemons](https://mise.jdx.dev/daemons.html), what it needs: etcd, where
+silos find each other and the grains they host, and the OpenTelemetry viewer,
+at <http://localhost:8000>. `mise daemons status` shows them and
+`mise daemons stop` stops them.
+
+Each silo opens a shell: `help` lists its
 commands, and every command reaches grains on any silo of the cluster. `quit`
 hands the silo's grains over to the others and leaves; `crash` stops it at once,
 as if its process were killed.

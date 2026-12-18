@@ -1,29 +1,97 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+min_version = "2026.12"
+
 [tools]
 "github:etcd-io/etcd" = "3.7"
 "github:CtrlSpice/otel-desktop-viewer" = "0.10.0"
 "github:nats-io/nats-server" = "2.14"
-protoc = "37"
-rust = { version = "1.100", components = "clippy,rustfmt,rust-analyzer", targets = "thumbv7em-none-eabi" }
+"aqua:oxc-project/oxc/oxfmt" = "0.83"
+cargo-nextest = "0.9"
+mr-boxington = "2.2"
+cargo-deny = "0.22"
+typos = "1.53"
+ast-grep = "0.51"
+pitchfork = "2.39"
+
+[tools.rust]
+version = '{% set cargo = read_toml(path="Cargo.toml") %}{{ cargo.workspace.package["rust-version"] }}'
+components = "clippy,rustfmt,rust-analyzer"
+targets = "thumbv7em-none-eabi"
+mr_boxington = true
+
+[settings]
+experimental = true
+
+[daemons.etcd]
+run = "exec etcd --data-dir .data/etcd"
+ready_port = 2379
+
+[daemons.nats]
+preset = "nats"
+version = "2.14"
+data_dir = ".data/nats"
+
+[daemons.otel-desktop-viewer]
+run = "exec otel-desktop-viewer"
+ready_port = 4317
+
+[hooks]
+postinstall = [
+  "mise generate git-pre-commit --write --hook pre-commit --task pre-commit",
+  "mise generate git-pre-commit --write --hook pre-push --task pre-push",
+]
+
+[task_templates.nightly-rustfmt]
+tools = { rust = { version = "nightly-2026-12-16", components = "rustfmt" } }
+
+[task_templates.example-silo]
+env = { HVAC_TRACE = "http://127.0.0.1:4317" }
+daemons = ["etcd", "otel-desktop-viewer"]
+
+[tasks.test]
+description = "Run the workspace's tests with nextest, then its doctests"
+run = ["cargo nextest run --workspace", "cargo test --workspace --doc"]
+
+[tasks.lint]
+description = "Lint every target of the workspace with clippy"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.check-embedded]
+description = "Check that the embedded crates build for thumbv7em-none-eabi"
+run = "cargo check -p teatro-embassy --target thumbv7em-none-eabi"
+
+[tasks.deny]
+description = "Check dependencies for advisories, banned crates and copyleft licences"
+run = "cargo deny check"
+
+[tasks.typos]
+description = "Check spelling with typos"
+run = "typos"
+
+[tasks.pre-commit]
+description = "Check what a commit must pass: formatting and spelling"
+depends = ["check-fmt", "typos"]
+
+[tasks.pre-push]
+description = "Check what a push must pass: clippy, the embedded build and dependencies"
+depends = ["lint", "check-embedded", "deny"]
+
+[tasks.fmt]
+description = "Format Rust with the nightly rustfmt that rustfmt.toml requires, and everything else with oxfmt"
+extends = "nightly-rustfmt"
+run = ["cargo fmt --all", "oxfmt"]
 
 [tasks.check-fmt]
-description = "Check formatting with the nightly rustfmt that rustfmt.toml requires"
-tools = { rust = { version = "nightly-2026-12-16", components = "rustfmt" } }
-run = "cargo fmt --all --check"
+description = "Check formatting of Rust with nightly rustfmt, and of everything else with oxfmt"
+extends = "nightly-rustfmt"
+run = ["cargo fmt --all --check", "oxfmt --check"]
 
-[tasks.etcd]
-description = "Run the etcd that the example's silos meet in"
-run = "etcd --data-dir /tmp/hvac-etcd"
-
-[tasks.viewer]
-description = "Show what the example's silos do, at http://localhost:8000"
-run = "otel-desktop-viewer"
-
-[tasks.cloud]
+[tasks.example-cloud]
 description = "Run a cloud silo of the example, traced to the viewer"
-env = { HVAC_TRACE = "http://127.0.0.1:4317" }
+extends = "example-silo"
 run = "cargo run -q -p example-cloud-to-things --features silos --bin cloud --"
 
-[tasks.edge]
+[tasks.example-edge]
 description = "Run an edge silo of the example, traced to the viewer"
-env = { HVAC_TRACE = "http://127.0.0.1:4317" }
+extends = "example-silo"
 run = "cargo run -q -p example-cloud-to-things --features silos --bin edge --"
