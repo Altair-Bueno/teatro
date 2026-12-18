@@ -2,7 +2,7 @@
 "github:etcd-io/etcd" = "3.7"
 "github:nats-io/nats-server" = "2.14"
 protoc = "37"
-rust = { version = "1.100", components = "clippy,rustfmt", targets = "thumbv7em-none-eabi" }
+rust = { version = "1.100", components = "clippy,rustfmt,rust-analyzer", targets = "thumbv7em-none-eabi" }
 
 [tasks.check-fmt]
 description = "Check formatting with the nightly rustfmt that rustfmt.toml requires"
