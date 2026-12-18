@@ -103,6 +103,7 @@ pub struct EdgeSilo {
     pub undelivered: Option<UnboundedReceiver<Undeliverable<Peer>>>,
     running: Running<Edge>,
     revoker: Revoker,
+    lease_watch: JoinHandle<()>,
     beside: Vec<JoinHandle<()>>,
 }
 
@@ -170,8 +171,8 @@ impl EdgeSilo {
             binding.spawn_local(async move {
                 let _stopped = listener.serve_local(silo, core::future::pending()).await;
             }),
-            binding.spawn_local(lease_watch.run(move || fencer.fence())),
         ];
+        let lease_watch = binding.spawn_local(lease_watch.run(move || fencer.fence()));
         let every = deployment.devices.sample_every;
         for device in devices {
             let sensor = GrainId::<SensorApi>::new(device);
@@ -184,6 +185,7 @@ impl EdgeSilo {
             undelivered: Some(reports),
             running,
             revoker,
+            lease_watch,
             beside,
         })
     }
@@ -198,9 +200,10 @@ impl EdgeSilo {
     pub async fn end(self, exit: Exit) {
         if exit == Exit::ShutDown {
             self.running.drain().await;
+            self.lease_watch.abort();
             let _left_to_the_lease = self.revoker.revoke().await;
         }
-        for task in self.beside {
+        for task in self.beside.into_iter().chain([self.lease_watch]) {
             task.abort();
             let _aborted = task.await;
         }

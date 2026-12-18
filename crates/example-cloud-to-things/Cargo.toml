@@ -99,5 +99,9 @@ required-features = ["silos"]
 name = "cluster"
 required-features = ["silos"]
 
+[[test]]
+name = "shutdown"
+required-features = ["silos"]
+
 [lints]
 workspace = true

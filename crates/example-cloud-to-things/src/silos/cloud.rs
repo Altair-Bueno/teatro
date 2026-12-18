@@ -43,6 +43,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::task::AbortHandle;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -137,6 +138,7 @@ pub struct CloudSilo {
     pub undelivered: Option<UnboundedReceiver<Undeliverable<Peer>>>,
     running: Running<Cloud>,
     revoker: Revoker,
+    lease_watch: AbortHandle,
     tasks: JoinSet<()>,
 }
 
@@ -191,7 +193,7 @@ impl CloudSilo {
             let _stopped = listener.serve(silo, core::future::pending()).await;
         });
         let fencer = running.fencer();
-        tasks.spawn(lease_watch.run(move || fencer.fence()));
+        let lease_watch = tasks.spawn(lease_watch.run(move || fencer.fence()));
         let retry = deployment.cluster.renew_every;
         tasks.spawn(async move {
             let client = Client::new(silo);
@@ -206,6 +208,7 @@ impl CloudSilo {
             undelivered: Some(reports),
             running,
             revoker,
+            lease_watch,
             tasks,
         })
     }
@@ -223,6 +226,7 @@ impl CloudSilo {
     /// When etcd cannot be told; the silo then leaves once its lease ends.
     pub async fn shut_down(mut self) -> Result<(), teatro_etcd::Error> {
         self.running.drain().await;
+        self.lease_watch.abort();
         let left = self.revoker.revoke().await;
         self.tasks.shutdown().await;
         left

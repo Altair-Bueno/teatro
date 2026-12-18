@@ -283,7 +283,8 @@ impl Revoker {
     /// Revoke the silo's lease, dropping its claims, advertisements and
     /// presence at once. Call it once
     /// [`Running::drain`](teatro_silo::Running::drain) returned, when the
-    /// silo holds no activation any more.
+    /// silo holds no activation any more. Stop the silo's [`LeaseWatch`]
+    /// first, or it fences the silo for leaving.
     ///
     /// # Errors
     ///
