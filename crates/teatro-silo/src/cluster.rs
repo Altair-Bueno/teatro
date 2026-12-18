@@ -23,6 +23,7 @@ pub use ingress::Ingress;
 pub(crate) use ingress::local;
 pub(crate) use ingress::outcome_frame;
 pub(crate) use ingress::route;
+pub(crate) use ingress::sender;
 pub(crate) use ingress::shared;
 use teatro::Anywhere;
 use teatro::GrainInterface;

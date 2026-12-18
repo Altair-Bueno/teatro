@@ -5,7 +5,6 @@ use core::fmt;
 use core::future::Future;
 use core::future::poll_fn;
 use core::hash::Hash;
-use core::num::NonZeroU64;
 use core::pin::Pin;
 use core::time::Duration;
 
@@ -244,29 +243,28 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
         msg: M,
         sink: Sink<S>,
         deadline: Option<Duration>,
-        trace: Option<NonZeroU64>,
     ) -> Self
     where
         I::Request: From<M>,
     {
-        Self::new(key, msg.into(), sink, deadline).caused(Some(M::NAME), trace)
+        Self::new(key, msg.into(), sink, deadline).caused(Some(M::NAME))
     }
 
     /// A request already built that nobody awaits, whose turn descends from
     /// the span that is current now, like [`message`](Self::message). `name`
     /// is its message, if known.
     pub(crate) fn request(key: I::Key, request: I::Request, name: Option<&'static str>) -> Self {
-        Self::internal(key, request).caused(name, None)
+        Self::internal(key, request).caused(name)
     }
 
     #[cfg(not(feature = "tracing"))]
-    const fn caused(self, _: Option<&'static str>, _: Option<NonZeroU64>) -> Self {
+    const fn caused(self, _: Option<&'static str>) -> Self {
         self
     }
 
     #[cfg(feature = "tracing")]
-    fn caused(self, message: Option<&'static str>, trace: Option<NonZeroU64>) -> Self {
-        let cause = Cause::here(self.sink.awaits(), message, trace);
+    fn caused(self, message: Option<&'static str>) -> Self {
+        let cause = Cause::here(self.sink.awaits(), message);
         self.because(cause)
     }
 
@@ -277,12 +275,12 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
         self
     }
 
-    /// The span of the turn handling this request.
+    /// The span of the turn handling this request on `silo`.
     #[cfg(feature = "tracing")]
-    pub(crate) fn turn(&mut self) -> tracing::Span {
-        self.cause
-            .take()
-            .map_or_else(tracing::Span::none, |cause| cause.turn::<I>(&self.key))
+    pub(crate) fn turn(&mut self, silo: &S) -> tracing::Span {
+        self.cause.take().map_or_else(tracing::Span::none, |cause| {
+            cause.turn::<I, S>(silo, &self.key)
+        })
     }
 
     pub(crate) fn expired(&self, silo: &S) -> bool {

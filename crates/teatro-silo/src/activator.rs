@@ -926,7 +926,7 @@ macro_rules! dispatch {
                 (),
                 (msg, Sink::then(silo, next)),
                 None,
-                |key, (msg, sink)| Envelope::message(key, msg, sink, None, None),
+                |key, (msg, sink)| Envelope::message(key, msg, sink, None),
             )
             .await;
         }
@@ -956,7 +956,7 @@ macro_rules! dispatch {
                 (),
                 msg,
                 None,
-                |key, msg| Envelope::message(key, msg, Sink::ignore(), None, None),
+                |key, msg| Envelope::message(key, msg, Sink::ignore(), None),
             )
             .await;
         }

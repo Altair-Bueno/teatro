@@ -457,6 +457,14 @@ where
         .map_err(DecodeError::Codec)
     }
 
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        message
+            .name_of::<SetDevicePower>()
+            .or_else(|| message.name_of::<GetDevicePower>())
+            .or_else(|| message.name_of::<RefreshPower>())
+            .or_else(|| message.name_of::<PowerReported>())
+    }
+
     fn decode_outcome(
         codec: &D,
         message: Fingerprint,
@@ -498,6 +506,13 @@ where
         }
         .map_err(DecodeError::Codec)
     }
+
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        message
+            .name_of::<SetPower>()
+            .or_else(|| message.name_of::<GetPower>())
+            .or_else(|| message.name_of::<VerifyPower>())
+    }
 }
 
 const POST_POWER: Fingerprint = Fingerprint::message::<PostPower>();
@@ -515,5 +530,9 @@ impl<D: Decode<PostPower>> DecodeRequest<D> for GatewayApi {
                 .map_err(DecodeError::Codec),
             _ => Err(DecodeError::UnknownMessage),
         }
+    }
+
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        message.name_of::<PostPower>()
     }
 }

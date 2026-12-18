@@ -2,8 +2,6 @@
 //! their shells.
 
 use core::time::Duration;
-use std::collections::HashSet;
-use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -15,11 +13,12 @@ use tokio::process::Child;
 use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
 use tokio::process::Command;
-use tokio::time::sleep;
 use tokio::time::timeout;
 
 use crate::PATIENCE;
 use crate::etcd::PrivateEtcd;
+use crate::viewer::Shown;
+use crate::viewer::Viewer;
 
 /// How long a command may take before it is typed again.
 const PAUSE: Duration = Duration::from_millis(500);
@@ -106,40 +105,23 @@ impl Drop for Files {
     }
 }
 
-/// The values of the `msg` fields of the lines of `trace` containing every
-/// one of `texts`.
-fn messages(trace: &Path, texts: &[&str]) -> HashSet<String> {
-    std::fs::read_to_string(trace)
-        .unwrap()
-        .lines()
-        .filter(|line| texts.iter().all(|text| line.contains(text)))
-        .flat_map(|line| line.split("msg=").skip(1))
-        .filter_map(|rest| rest.get(..16).map(ToOwned::to_owned))
-        .collect()
-}
-
-/// A command the cloud sends to a device shows the same identity where it
-/// was sent, on its way over gRPC and where the device handled it.
+/// A command the cloud sends to a device is one trace: the turn of the
+/// device is part of it, as a child of the span that sent the command.
+/// Activations, which are part of no span, are told too.
 #[tokio::test]
-async fn traces_of_two_processes_show_a_command_crossing_between_them() {
+async fn commands_are_one_trace_across_processes() {
     let Some(binary) = PrivateEtcd::binary() else {
         eprintln!("skipped: no etcd binary; install etcd or set TEATRO_ETCD");
         return;
     };
     let etcd = PrivateEtcd::start(binary, PATIENCE).await.unwrap();
     let files = Files::new();
-    let (sent, handled) = (files.0.join("cloud.trace"), files.0.join("edge.trace"));
-    let args = ["--trace", sent.to_str().unwrap()];
+    let mut viewer = Viewer::start().await;
+    let trace = ["--trace", viewer.endpoint.as_str()];
+    let args = [&["--name", "cloud"], trace.as_slice()].concat();
     let mut cloud = Process::start(env!("CARGO_BIN_EXE_cloud"), &args, &etcd);
     let data = files.0.to_str().unwrap();
-    let args = [
-        "--device",
-        "1",
-        "--data",
-        data,
-        "--trace",
-        handled.to_str().unwrap(),
-    ];
+    let args = [&["--device", "1", "--data", data], trace.as_slice()].concat();
     let mut edge = Process::start(env!("CARGO_BIN_EXE_edge"), &args, &etcd);
     cloud.answers("switch 1 on", "done").await;
     timeout(PATIENCE, edge.prints("device 1 is now On"))
@@ -147,29 +129,56 @@ async fn traces_of_two_processes_show_a_command_crossing_between_them() {
         .unwrap();
 
     let crossed = timeout(PATIENCE, async {
+        let command = ("request", "hvac.device.set_power");
         loop {
-            let left = messages(&sent, &["teatro::cluster: close", "transmit{", "kind=Send"]);
-            let sent = messages(
-                &sent,
-                &[
-                    "teatro::message: close",
-                    "request=\"hvac.device.set_power\"",
-                ],
-            );
-            let handled = messages(
-                &handled,
-                &["teatro::message: close", "turn{grain=\"hvac.device\""],
-            );
-            if sent
+            let sent = viewer
+                .spans
                 .iter()
-                .any(|msg| left.contains(msg) && handled.contains(msg))
-            {
+                .filter(|span| span.silo == "cloud" && span.name == "tell" && span.has(command));
+            let handled = |sent: &Shown| {
+                viewer.spans.iter().any(|turn| {
+                    turn.silo == "edge-1"
+                        && turn.name == "receive"
+                        && turn.has(("grain", "hvac.device"))
+                        && turn.has(command)
+                        && (&turn.trace, &turn.parent) == (&sent.trace, &sent.id)
+                })
+            };
+            let activated = ("edge-1".to_owned(), "grain activated".to_owned());
+            if sent.into_iter().any(handled) && viewer.events.contains(&activated) {
                 return;
             }
-            sleep(PAUSE).await;
+            viewer.look().await;
         }
     });
-    assert!(crossed.await.is_ok(), "no command shows in both traces");
+    assert!(
+        crossed.await.is_ok(),
+        "no trace holds a command: {viewer:#?}"
+    );
+}
+
+/// Silos run and end well with nobody to show what they do to.
+#[tokio::test]
+async fn silos_do_not_need_the_viewer_they_are_traced_to() {
+    let Some(binary) = PrivateEtcd::binary() else {
+        eprintln!("skipped: no etcd binary; install etcd or set TEATRO_ETCD");
+        return;
+    };
+    let etcd = PrivateEtcd::start(binary, PATIENCE).await.unwrap();
+    let files = Files::new();
+    let args = [
+        "--device",
+        "1",
+        "--data",
+        files.0.to_str().unwrap(),
+        "--trace",
+        "http://127.0.0.1:1",
+    ];
+    let mut edge = Process::start(env!("CARGO_BIN_EXE_edge"), &args, &etcd);
+    edge.answers("switch 1 on", "no reply").await;
+    edge.type_in("quit").await;
+    let ended = timeout(PATIENCE, edge.child.wait()).await.unwrap();
+    assert!(ended.unwrap().success());
 }
 
 /// The last command is sent until support keeps it: while the grains of the

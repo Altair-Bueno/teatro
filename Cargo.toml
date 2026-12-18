@@ -35,6 +35,11 @@ futures-util = { version = "0.3.34", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher"] }
 hex = { version = "0.4.3", default-features = false }
+opentelemetry = { version = "0.33.1", default-features = false }
+opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
+opentelemetry-otlp = { version = "0.33.1", default-features = false }
+opentelemetry-proto = { version = "0.33.1", default-features = false }
+opentelemetry_sdk = { version = "0.33.1", default-features = false }
 pollster = { version = "1.0.3", default-features = false }
 postcard = { version = "1.2.0", default-features = false }
 prost = { version = "0.14.6", default-features = false }
@@ -50,6 +55,7 @@ tonic-health = { version = "0.14.10", default-features = false }
 tonic-prost = { version = "0.14.10", default-features = false }
 tonic-prost-build = { version = "0.14.10", default-features = false }
 tracing = { version = "0.1.44", default-features = false }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false }
 turso = { version = "0.8.4", default-features = false }
 xxhash-rust = { version = "0.8.21", default-features = false }

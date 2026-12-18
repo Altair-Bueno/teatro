@@ -5,7 +5,8 @@
 //! cargo run -p example-cloud-to-things --features silos --bin cloud
 //! ```
 //!
-//! Add `--trace /tmp/cloud.trace` to follow its messages.
+//! Add `--trace http://127.0.0.1:4317` to follow its messages in an
+//! OpenTelemetry viewer listening there.
 
 use core::error::Error;
 use std::io::Write as _;
@@ -41,7 +42,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cluster,
         trace,
     } = Cloud::parse();
-    trace.start()?;
+    let tracing = trace.start(name.as_deref().unwrap_or("cloud"))?;
     let deployment = cluster.deployment(name.as_deref(), DeviceConfig::default());
     let mut silo = CloudSilo::start(&deployment).await?;
     writeln!(
@@ -67,5 +68,5 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if exit == Exit::ShutDown {
         silo.shut_down().await?;
     }
-    Ok(())
+    tracing.finish().await
 }

@@ -73,6 +73,15 @@ pub trait DecodeRequest<D: Codec>: GrainInterface {
         payload: &[u8],
     ) -> Result<Self::Request, DecodeError<D::Error>>;
 
+    /// The name of the message `message` identifies, so that whoever traces
+    /// it reads which one arrived from another silo; `None`, the default,
+    /// shows its fingerprint instead.
+    #[must_use]
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        let _ = message;
+        None
+    }
+
     /// Decode the outcome of a call made with
     /// [`LocalCallInto`](crate::LocalCallInto) into the
     /// [`Outcome`](crate::Outcome) message identified by `message`: its

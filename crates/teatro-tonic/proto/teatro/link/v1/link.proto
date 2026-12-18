@@ -42,7 +42,13 @@ message Frame {
   bytes payload = 9;
   Continuation continuation = 10;
   Peer peer = 11;
-  fixed64 trace = 12;
+  TraceContext trace = 12;
+}
+
+message TraceContext {
+  bytes trace = 1;
+  fixed64 span = 2;
+  uint32 flags = 3;
 }
 
 message Delivery {

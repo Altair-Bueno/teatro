@@ -23,6 +23,8 @@ use core::fmt;
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
+#[cfg(feature = "tracing")]
+use core::num::NonZeroU128;
 use core::pin::pin;
 use core::time::Duration;
 
@@ -95,6 +97,8 @@ use teatro::system::SubscriberType;
 use teatro::system::SubscribersApi;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
+#[cfg(feature = "tracing")]
+use teatro::system::TraceContext;
 use teatro::system::Transmit;
 use teatro::system::Unsubscribe;
 
@@ -905,6 +909,22 @@ impl<B: Binding> Silo for Kit<B> {
 
     fn network(&self) -> Option<&Network<Self>> {
         self.network.as_ref()
+    }
+
+    /// Every silo of the kit shares the subscriber of its test, so a span's
+    /// own identity tells it apart on all of them.
+    #[cfg(feature = "tracing")]
+    fn trace_context(&self, span: &tracing::Span) -> Option<TraceContext> {
+        Some(TraceContext {
+            trace: NonZeroU128::MIN,
+            span: span.id()?.into_non_zero_u64(),
+            flags: 0,
+        })
+    }
+
+    #[cfg(feature = "tracing")]
+    fn continue_trace(&self, span: &tracing::Span, sender: TraceContext) {
+        span.follows_from(tracing::span::Id::from_non_zero_u64(sender.span));
     }
 }
 
@@ -1971,6 +1991,25 @@ impl DecodeRequest<KitCodec> for CounterApi {
             .or_else(|| decode_as::<Unlisten, _>(message, payload))
             .or_else(|| decode_as::<Heard, _>(message, payload))
             .unwrap_or(Err(DecodeError::UnknownMessage))
+    }
+
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        [
+            message.name_of::<Add>(),
+            message.name_of::<Get>(),
+            message.name_of::<Fail>(),
+            message.name_of::<Activations>(),
+            message.name_of::<Poke>(),
+            message.name_of::<Survey>(),
+            message.name_of::<LastReport>(),
+            message.name_of::<Listen>(),
+            message.name_of::<Unlisten>(),
+            message.name_of::<Heard>(),
+            message.name_of::<Reported>(),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
     }
 
     fn decode_outcome(

@@ -249,9 +249,7 @@ impl Departure {
         fields(
             to = %self.to.endpoint,
             kind = ?self.frame.header.kind,
-            msg = self.frame.header.trace.map(|id| {
-                tracing::field::display(format!("{id:016x}"))
-            }),
+            trace = self.frame.header.trace.map(tracing::field::display),
         ),
     ))]
     async fn deliver(self) -> Aftermath {

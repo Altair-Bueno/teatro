@@ -1,6 +1,5 @@
 use alloc::boxed::Box;
 use core::future::Future;
-use core::num::NonZeroU64;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::Context;
@@ -8,6 +7,8 @@ use core::task::Poll;
 use core::time::Duration;
 
 use teatro::GrainInterface;
+#[cfg(feature = "tracing")]
+use teatro::system::TraceContext;
 
 use crate::cluster::Cluster;
 use crate::cluster::Network;
@@ -184,16 +185,21 @@ pub trait Silo: Sized + 'static {
         None
     }
 
-    /// A random number identifying a message in the spans of everyone who
-    /// handles it, or `None` to leave messages unidentified. Asked for each
-    /// message while the `tracing` feature records them.
-    ///
-    /// Defaults to the entropy of the silo's network, so a silo without
-    /// peers identifies its messages only when it provides a source here.
-    fn trace_id(&self) -> Option<NonZeroU64> {
-        self.network()
-            .and_then(|network| NonZeroU64::new((network.entropy)()))
+    /// The distributed trace `span` is part of, for the messages sent from it
+    /// to carry. `None`, the default, when nobody keeps such traces.
+    #[cfg(feature = "tracing")]
+    fn trace_context(&self, _span: &tracing::Span) -> Option<TraceContext> {
+        None
     }
+
+    /// Make `span`, just created, part of the distributed trace of the span
+    /// `sender`, whose message it is about: as its child, or linked to it.
+    ///
+    /// Asked whenever `sender` is no parent of `span` already: it is on
+    /// another silo, or does not wait for what it sent. Does nothing by
+    /// default.
+    #[cfg(feature = "tracing")]
+    fn continue_trace(&self, _span: &tracing::Span, _sender: TraceContext) {}
 }
 
 /// The silo hosts, or knows how to reach, grains of interface `I`.

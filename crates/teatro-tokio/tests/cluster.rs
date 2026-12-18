@@ -7,6 +7,7 @@ use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
 use core::num::NonZeroU64;
+use core::num::NonZeroU128;
 use core::time::Duration;
 
 use serde::Deserialize;
@@ -37,6 +38,7 @@ use teatro::system::Locate;
 use teatro::system::Receive;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro::system::TraceContext;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -416,10 +418,15 @@ async fn calls_reach_send_grains_on_other_silos() {
     assert_eq!(ask(left, 7, Read).await, Ok((5, 1)));
 }
 
-/// Silos hand back the identity of a message whether or not they trace it,
+/// Silos hand back the trace context of a message whether or not they trace it,
 /// so clusters may mix both kinds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replies_carry_the_identity_of_their_call() {
+async fn replies_carry_the_trace_context_of_their_call() {
+    let trace = Some(TraceContext {
+        trace: NonZeroU128::MAX,
+        span: NonZeroU64::MIN,
+        flags: 1,
+    });
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_left, mut left_frames) = StdChannels::channel(Capacity::Unbounded);
     let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)]);
@@ -436,7 +443,7 @@ async fn replies_carry_the_identity_of_their_call() {
             kind: Kind::Call(9),
             ttl: None,
             hops: 0,
-            trace: NonZeroU64::new(5),
+            trace,
         },
         key,
         payload: buf[..written].to_vec(),
@@ -450,7 +457,7 @@ async fn replies_carry_the_identity_of_their_call() {
         .unwrap()
         .unwrap();
     assert_eq!(frame.header.kind, Kind::Reply(9));
-    assert_eq!(frame.header.trace, NonZeroU64::new(5));
+    assert_eq!(frame.header.trace, trace);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

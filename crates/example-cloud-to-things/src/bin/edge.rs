@@ -6,7 +6,8 @@
 //! cargo run -p example-cloud-to-things --features silos --bin edge -- --device 2 --device 3
 //! ```
 //!
-//! Add `--trace /tmp/edge.trace` to follow its messages.
+//! Add `--trace http://127.0.0.1:4317` to follow its messages in an
+//! OpenTelemetry viewer listening there.
 
 use core::error::Error;
 use core::time::Duration;
@@ -105,9 +106,9 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
     if edge.coldest > edge.warmest {
         return Err("--coldest must not exceed --warmest".into());
     }
-    edge.trace.start()?;
     let first = edge.devices.first().ok_or("no device")?;
     let name = edge.name.unwrap_or_else(|| format!("edge-{first}"));
+    let tracing = edge.trace.start(&name)?;
     let data = edge.data.unwrap_or_else(|| {
         temp_dir()
             .join("cloud-to-things")
@@ -165,5 +166,5 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         shell(client, &silo.me, format!("{name}> "), events).await?
     };
     silo.end(exit).await;
-    Ok(())
+    tracing.finish().await
 }

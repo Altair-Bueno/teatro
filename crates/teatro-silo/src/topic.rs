@@ -339,13 +339,12 @@ impl<T: Topic, S: Silo, F: 'static> Pinned for Fanout<T, S, F> {}
 #[cfg_attr(feature = "tracing", tracing::instrument(
     target = "teatro::message",
     level = "debug",
-    name = "send",
+    name = "tell",
     skip_all,
     fields(
         to = %format_args!("{:#018x}", subscribers.interface.get()),
         key = ?key,
         request = <Publish<T> as Message>::NAME,
-        msg = tracing::field::Empty,
     ),
 ))]
 fn delivery_frame<S, T>(
@@ -360,10 +359,6 @@ where
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
 {
     let network = silo.network()?;
-    #[cfg(feature = "tracing")]
-    let trace = crate::trace::identify(silo);
-    #[cfg(not(feature = "tracing"))]
-    let trace = None;
     Some(Frame {
         header: Header {
             interface: subscribers.interface,
@@ -372,7 +367,7 @@ where
             kind: Kind::Delivery,
             ttl: None,
             hops: 0,
-            trace,
+            trace: crate::cluster::sender(silo),
         },
         key: encode(&network.codec, key, network.frame_limit)?,
         payload: encode(&network.codec, item, network.frame_limit)?,
@@ -473,10 +468,10 @@ macro_rules! flavor {
                     SubscriberType::of::<T, J, R>().interface,
                     |silo, stream, item| {
                         #[cfg(feature = "tracing")]
-                        let span = crate::trace::detached::<SubscribersApi<T, J, R>>(
+                        let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
+                            silo,
                             &stream,
                             <Publish<T> as Message>::NAME,
-                            None,
                         );
                         let spreading = async move {
                             let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream);
@@ -743,7 +738,7 @@ macro_rules! flavor {
                     let subscriber = GrainId::<J>::new(subscriber.clone());
                     let (context, item) = (context.clone(), item.clone());
                     #[cfg(feature = "tracing")]
-                    let span = crate::trace::detached::<J>(subscriber.key(), M::NAME, None);
+                    let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
                     let delivering = async move {
                         insist(silo, || {
                             let delivery = M::from((context.clone(), item.clone()));

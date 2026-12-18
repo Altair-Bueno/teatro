@@ -48,6 +48,7 @@ pub use link::LinkApi;
 pub use link::Loss;
 pub use link::Receive;
 pub use link::Refused;
+pub use link::TraceContext;
 pub use link::Transmit;
 pub use link::Undeliverable;
 pub use reminder::Forget;

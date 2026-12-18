@@ -1,6 +1,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
+use core::num::NonZeroU128;
 use core::time::Duration;
 
 use teatro_core::Accepts;
@@ -56,11 +57,35 @@ pub struct Header {
     /// How many silos forwarded the frame because the grain it names had
     /// moved on; silos stop forwarding past their own limit.
     pub hops: u8,
-    /// Identity of the message for whoever traces it, shared by every frame
-    /// it causes: forwarded, answered or redelivered. Silos carry it along
-    /// whether or not they trace messages themselves, so that all of them
-    /// read each other's frames.
-    pub trace: Option<NonZeroU64>,
+    /// Where the message was sent from, for whoever traces it; every frame it
+    /// causes has the same: forwarded, answered or redelivered. Silos carry
+    /// it along whether or not they trace messages themselves, so that all of
+    /// them read each other's frames.
+    pub trace: Option<TraceContext>,
+}
+
+/// A span of a distributed trace, as W3C Trace Context identifies it.
+///
+/// It displays as the `traceparent` of that standard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TraceContext {
+    /// The trace the span is part of.
+    pub trace: NonZeroU128,
+    /// The span itself.
+    pub span: NonZeroU64,
+    /// Trace flags, such as whether the trace is sampled.
+    pub flags: u8,
+}
+
+impl fmt::Display for TraceContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "00-{:032x}-{:016x}-{:02x}",
+            self.trace, self.span, self.flags
+        )
+    }
 }
 
 /// Where the outcome of a call goes when nobody awaits it: message `message`

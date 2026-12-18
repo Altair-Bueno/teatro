@@ -43,6 +43,10 @@ macro_rules! mailbox {
                 )+
                 Err(teatro::runtime::DecodeError::UnknownMessage)
             }
+
+            fn message_name(message: teatro::runtime::Fingerprint) -> Option<&'static str> {
+                None$(.or_else(|| message.name_of::<$message>()))+
+            }
         }
     };
     (@accept $name:ident of $interface:ident { $($message:ident),+ }) => {

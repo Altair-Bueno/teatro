@@ -18,7 +18,6 @@ macro_rules! delivery {
         pub(crate) mod $flavor {
             use core::future::Future;
             use core::hash::Hash;
-            use core::num::NonZeroU64;
             use core::pin::pin;
             use core::time::Duration;
 
@@ -288,13 +287,11 @@ macro_rules! delivery {
                         == Ok(Ok(()))
             }
 
-            /// How a message travels: until when it is worth delivering, how
-            /// its reply is read back from another silo, and its identity
-            /// for whoever traces it.
+            /// How a message travels: until when it is worth delivering, and
+            /// how its reply is read back from another silo.
             struct Terms<S: Silo> {
                 deadline: Option<Duration>,
                 decode: Option<Decoder<S>>,
-                trace: Option<NonZeroU64>,
             }
 
             /// What became of a message offered to another silo.
@@ -363,7 +360,7 @@ macro_rules! delivery {
                         kind,
                         ttl: terms.deadline.map(|deadline| deadline.saturating_sub(now)),
                         hops: 0,
-                        trace: terms.trace,
+                        trace: crate::cluster::sender(silo),
                     },
                     key: encoded_key,
                     payload,
@@ -475,7 +472,7 @@ macro_rules! delivery {
                         terms.deadline,
                         false,
                         |key, (msg, sink)| {
-                            Envelope::message(key, msg, sink, terms.deadline, terms.trace)
+                            Envelope::message(key, msg, sink, terms.deadline)
                         },
                     )
                     .await;
@@ -520,13 +517,12 @@ macro_rules! delivery {
             #[cfg_attr(feature = "tracing", tracing::instrument(
                 target = "teatro::message",
                 level = "debug",
-                name = "send",
+                name = "tell",
                 skip_all,
                 fields(
                     to = J::NAME,
                     key = ?key,
                     request = M::NAME,
-                    msg = tracing::field::Empty,
                     outcome = tracing::field::Empty,
                 ),
             ))]
@@ -543,11 +539,7 @@ macro_rules! delivery {
                 $($deliver)*
                 $($remote)*
             {
-                #[cfg(feature = "tracing")]
-                let trace = crate::trace::identify(silo);
-                #[cfg(not(feature = "tracing"))]
-                let trace = None;
-                post(silo, key, msg, Sink::ignore(), Terms { deadline, decode: None, trace })
+                post(silo, key, msg, Sink::ignore(), Terms { deadline, decode: None })
                     .await
                     .map_err(|(msg, _)| Undelivered::new(msg))
             }
@@ -556,13 +548,12 @@ macro_rules! delivery {
             #[cfg_attr(feature = "tracing", tracing::instrument(
                 target = "teatro::message",
                 level = "debug",
-                name = "call",
+                name = "ask",
                 skip_all,
                 fields(
                     to = J::NAME,
                     key = ?key,
                     request = M::NAME,
-                    msg = tracing::field::Empty,
                     outcome = tracing::field::Empty,
                 ),
             ))]
@@ -581,12 +572,8 @@ macro_rules! delivery {
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let decode = crate::cluster::decoder::<S, J, M>();
-                #[cfg(feature = "tracing")]
-                let trace = crate::trace::identify(silo);
-                #[cfg(not(feature = "tracing"))]
-                let trace = None;
                 let sink = Sink::awaiting(sender);
-                let terms = Terms { deadline, decode: Some(decode), trace };
+                let terms = Terms { deadline, decode: Some(decode) };
                 match post(silo, key, msg, sink, terms).await {
                     Ok(()) => Ok(Awaiting::called(silo, receiver)),
                     Err((msg, _)) => Err(Undelivered::new(msg)),
@@ -598,13 +585,12 @@ macro_rules! delivery {
             #[cfg_attr(feature = "tracing", tracing::instrument(
                 target = "teatro::message",
                 level = "debug",
-                name = "send",
+                name = "tell",
                 skip_all,
                 fields(
                     to = J::NAME,
                     key = ?key,
                     request = M::NAME,
-                    msg = tracing::field::Empty,
                     outcome = tracing::field::Empty,
                 ),
             ))]
@@ -622,11 +608,7 @@ macro_rules! delivery {
                 $($deliver)*
                 $($remote)*
             {
-                #[cfg(feature = "tracing")]
-                let trace = crate::trace::identify(silo);
-                #[cfg(not(feature = "tracing"))]
-                let trace = None;
-                post(silo, key, msg, Sink::then(silo, then), Terms { deadline, decode: None, trace })
+                post(silo, key, msg, Sink::then(silo, then), Terms { deadline, decode: None })
                     .await
                     .map_err(|(msg, _)| Undelivered::new(msg))
             }

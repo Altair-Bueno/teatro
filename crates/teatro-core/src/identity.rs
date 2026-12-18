@@ -78,6 +78,12 @@ impl Fingerprint {
         Self(xxh64(M::NAME.as_bytes(), 0))
     }
 
+    /// The name of message `M`, if this is its fingerprint.
+    #[must_use]
+    pub fn name_of<M: Message>(self) -> Option<&'static str> {
+        (self == Self::message::<M>()).then_some(M::NAME)
+    }
+
     /// The raw hash, as written on the wire.
     #[must_use]
     pub const fn get(self) -> u64 {

@@ -4,13 +4,14 @@
 /// The message every activation handles first, when its grain asks to.
 const ACTIVATED: &str = <teatro::Activated as teatro::Message>::NAME;
 
-/// `$future`, the turn of the request in `$envelope`, within its span.
+/// `$future`, the turn on `$silo` of the request in `$envelope`, within its
+/// span.
 macro_rules! turn {
-    ($envelope:ident, $future:expr) => {{
+    ($silo:expr, $envelope:ident, $future:expr) => {{
         #[cfg(feature = "tracing")]
         let (span, $envelope) = {
             let mut envelope = $envelope;
-            (envelope.turn(), envelope)
+            (envelope.turn($silo), envelope)
         };
         let turn = $future;
         #[cfg(feature = "tracing")]
@@ -177,7 +178,7 @@ macro_rules! flavor {
                     id.clone(),
                     msg,
                     None,
-                    |key, msg| Envelope::message(key, msg, Sink::awaiting(sender), None, None),
+                    |key, msg| Envelope::message(key, msg, Sink::awaiting(sender), None),
                 )
                 .await;
                 match delivered {
@@ -219,7 +220,7 @@ macro_rules! flavor {
                 S: Silo,
             {
                 let mut running = FuturesUnordered::new();
-                running.push(turn!(first, query_turn(silo, grain, first)));
+                running.push(turn!(silo, first, query_turn(silo, grain, first)));
                 loop {
                     let next = {
                         let incoming = pin!(recv(inbox));
@@ -242,7 +243,7 @@ macro_rules! flavor {
                                 while running.next().await.is_some() {}
                                 return Some(envelope);
                             } else {
-                                running.push(turn!(envelope, query_turn(silo, grain, envelope)));
+                                running.push(turn!(silo, envelope, query_turn(silo, grain, envelope)));
                             }
                         }
                         Either::Right(None) => {
@@ -561,6 +562,7 @@ macro_rules! flavor {
                         continue;
                     }
                     let turn = turn!(
+                        silo,
                         envelope,
                         write_turn(silo, &id, grain, tag, &mut unsaved, envelope)
                     );
@@ -801,7 +803,7 @@ macro_rules! flavor {
                     return;
                 }
                 let grain = G::default();
-                turn!(envelope, query_turn(silo, &grain, envelope)).await;
+                turn!(silo, envelope, query_turn(silo, &grain, envelope)).await;
             }
 
             fn activate_stateless<G, S>(
@@ -877,7 +879,7 @@ macro_rules! flavor {
                     #[cfg(feature = "tracing")]
                     let (turn, envelope) = {
                         let mut envelope = envelope;
-                        (envelope.turn(), envelope)
+                        (envelope.turn(silo), envelope)
                     };
                     let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
                     let mut responder = Responder::of(silo, &envelope.sink);

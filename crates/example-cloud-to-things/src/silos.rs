@@ -13,7 +13,7 @@
 //!
 //! Each silo can run in a process of its own, as the `cloud` and `edge`
 //! binaries do, with a [`shell`](shell::shell) to command the cluster from,
-//! and [write what it does](trace) to a file.
+//! and can [show what it does](trace) in an OpenTelemetry viewer.
 
 pub mod args;
 pub mod cloud;
@@ -201,6 +201,21 @@ macro_rules! silo {
 
             fn network(&self) -> Option<&teatro_silo::Network<Self>> {
                 Some(&self.network)
+            }
+
+            fn trace_context(
+                &self,
+                span: &tracing::Span,
+            ) -> Option<teatro::system::TraceContext> {
+                crate::silos::trace::context(span)
+            }
+
+            fn continue_trace(
+                &self,
+                span: &tracing::Span,
+                sender: teatro::system::TraceContext,
+            ) {
+                crate::silos::trace::adopt(span, sender);
             }
         }
 

@@ -5,6 +5,7 @@
 
 use core::fmt;
 use core::future::Future;
+use core::ptr;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::channel;
@@ -178,13 +179,15 @@ impl Trace {
         found.unwrap()
     }
 
-    /// The turns handling the message `sent` identifies.
+    /// The turns following from `sent`.
     fn turns_of(&self, sent: &Span) -> Vec<&Span> {
-        let msg = sent.get("msg");
-        assert!(msg.is_some(), "{sent:?} is not identified");
         self.spans
             .iter()
-            .filter(|span| span.name == "turn" && span.get("msg") == msg)
+            .filter(|span| span.name == "receive")
+            .filter(|span| {
+                span.follows
+                    .is_some_and(|at| ptr::eq(&raw const self.spans[at], sent))
+            })
             .collect()
     }
 
@@ -197,26 +200,16 @@ impl Trace {
         })
     }
 
-    /// Whether going back from `from` through parents, links and shared
-    /// message identities reaches a span `to` accepts.
+    /// Whether going back from `from` through parents and links reaches a
+    /// span `to` accepts.
     fn leads_back(&self, from: &Span, to: impl Fn(&Span) -> bool) -> bool {
-        let sender = |span: &Span| {
-            let msg = span.get("msg").filter(|_| span.name == "turn")?;
-            self.spans
-                .iter()
-                .find(|sent| sent.name != "turn" && sent.get("msg") == Some(msg))
-        };
         let mut at = Some(from);
         for _ in 0..=self.spans.len() {
             let Some(span) = at else { return false };
             if to(span) {
                 return true;
             }
-            at = span
-                .parent
-                .or(span.follows)
-                .map(|cause| &self.spans[cause])
-                .or_else(|| sender(span));
+            at = span.parent.or(span.follows).map(|cause| &self.spans[cause]);
         }
         false
     }
@@ -225,9 +218,9 @@ impl Trace {
 #[test]
 fn awaited_calls_hold_the_turns_they_cause() {
     let trace = Trace::of(kit::virtual_grains_start_from_default_and_keep_writes);
-    let turn = trace.find("turn", "kit.counter.add");
+    let turn = trace.find("receive", "kit.counter.add");
     let call = &trace.spans[turn.parent.unwrap()];
-    assert!(call.is("call", "kit.counter.add"), "{call:?}");
+    assert!(call.is("ask", "kit.counter.add"), "{call:?}");
     assert_eq!(call.get("to"), Some("kit.counter"));
     assert_eq!(call.get("key"), turn.get("key"));
     assert_eq!(call.get("outcome"), Some("ok"));
@@ -241,58 +234,59 @@ fn turns_hold_the_saves_they_wait_for() {
     assert!(trace.spans.iter().any(|span| {
         span.is("store", "teatro.store.save")
             && span.get("grain") == Some("kit.counter")
-            && trace.leads_back(span, |span| span.is("turn", "kit.counter.add"))
+            && trace.leads_back(span, |span| span.is("receive", "kit.counter.add"))
     }));
 }
 
 #[test]
 fn one_way_messages_link_turns_without_holding_them() {
     let trace = Trace::of(kit::one_way_messages_arrive);
-    let poked = trace.find("turn", "kit.counter.add");
+    let poked = trace.find("receive", "kit.counter.add");
     assert_eq!(poked.parent, None);
     let send = &trace.spans[poked.follows.unwrap()];
-    assert!(send.is("send", "kit.counter.add"), "{send:?}");
-    assert!(trace.leads_back(poked, |span| span.is("turn", "kit.counter.poke")));
+    assert!(send.is("tell", "kit.counter.add"), "{send:?}");
+    assert!(trace.leads_back(poked, |span| span.is("receive", "kit.counter.poke")));
 }
 
 #[test]
-fn turns_name_the_call_that_crossed_to_their_silo() {
+fn turns_follow_the_call_that_crossed_to_their_silo() {
     let trace = Trace::of(kit::calls_reach_grains_on_other_silos::<Harness>);
-    let call = trace.find("call", "kit.counter.add");
+    let call = trace.find("ask", "kit.counter.add");
     let turns = trace.turns_of(call);
     assert_eq!(turns.len(), 1, "{turns:?}");
     assert_eq!(turns[0].get("grain"), Some("kit.counter"));
+    assert_eq!(turns[0].get("request"), Some("kit.counter.add"));
     assert_eq!(turns[0].get("from"), Some("1"));
     assert_eq!(turns[0].parent, None);
     assert_eq!(call.get("outcome"), Some("ok"));
 }
 
 #[test]
-fn turns_name_the_one_way_message_that_crossed_to_their_silo() {
+fn turns_follow_the_one_way_message_that_crossed_to_their_silo() {
     let trace = Trace::of(kit::one_way_messages_reach_other_silos::<Harness>);
-    let send = trace.find("send", "kit.counter.add");
+    let send = trace.find("tell", "kit.counter.add");
     assert_eq!(trace.turns_of(send).len(), 1);
 }
 
 #[test]
 fn outcomes_lead_back_to_their_call_on_one_silo() {
     let trace = Trace::of(kit::outcomes_arrive_as_messages);
-    let reported = trace.find("turn", "kit.counter.reported");
-    assert!(trace.leads_back(reported, |span| span.is("turn", "kit.counter.survey")));
+    let reported = trace.find("receive", "kit.counter.reported");
+    assert!(trace.leads_back(reported, |span| span.is("receive", "kit.counter.survey")));
 }
 
 #[test]
-fn outcomes_keep_the_identity_of_their_call_across_silos() {
+fn outcomes_follow_their_call_across_silos() {
     let trace = Trace::of(kit::outcomes_cross_silos::<Harness>);
-    let turns = trace.turns_of(trace.find("send", "kit.counter.get"));
+    let turns = trace.turns_of(trace.find("tell", "kit.counter.get"));
     assert_eq!(turns.len(), 2, "the call's and its outcome's: {turns:?}");
 }
 
 #[test]
 fn topic_items_lead_back_to_their_publisher_across_silos() {
     let trace = Trace::of(kit::subscribers_hear_items_from_other_silos::<Harness>);
-    let heard = trace.find("turn", "kit.counter.heard");
-    let published = |span: &Span| span.name == "turn" && span.get("grain") == Some("kit.ticks");
+    let heard = trace.find("receive", "kit.counter.heard");
+    let published = |span: &Span| span.name == "receive" && span.get("grain") == Some("kit.ticks");
     assert!(trace.leads_back(heard, published), "{trace:#?}");
 }
 
@@ -311,7 +305,7 @@ fn renewed_advertisements_open_no_turn() {
 #[test]
 fn activations_name_the_turn_they_start_with() {
     let trace = Trace::of(kit::virtual_grains_start_from_default_and_keep_writes);
-    let first = trace.find("turn", "teatro.activated");
+    let first = trace.find("receive", "teatro.activated");
     assert_eq!(first.get("grain"), Some("kit.counter"));
 }
 
@@ -328,7 +322,7 @@ fn the_engines_own_messages_open_no_turn() {
     let opened: Vec<_> = trace
         .spans
         .iter()
-        .filter(|span| span.name == "turn")
+        .filter(|span| span.name == "receive")
         .filter(|span| engine.contains(&span.get("grain").unwrap()))
         .collect();
     assert!(opened.is_empty(), "{opened:?}");
@@ -337,7 +331,7 @@ fn the_engines_own_messages_open_no_turn() {
 #[test]
 fn failed_turns_are_told() {
     let trace = Trace::of(kit::failed_write_turns_are_saved_without_a_reply);
-    let turn = trace.find("turn", "kit.counter.fail");
+    let turn = trace.find("receive", "kit.counter.fail");
     assert_eq!(turn.get("outcome"), Some("failed"));
     let call = &trace.spans[turn.parent.unwrap()];
     assert_eq!(call.get("outcome"), Some("no reply"));

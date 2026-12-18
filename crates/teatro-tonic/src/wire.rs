@@ -1,4 +1,5 @@
 use core::num::NonZeroU64;
+use core::num::NonZeroU128;
 use core::time::Duration;
 
 use bytes::Bytes;
@@ -7,6 +8,7 @@ use teatro::system::Continuation;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
+use teatro::system::TraceContext;
 use tonic::Status;
 
 use crate::proto;
@@ -111,8 +113,29 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
             context: continuation.context,
         }),
         peer: peer.map(proto::Peer::from),
-        trace: header.trace.map_or(0, NonZeroU64::get),
+        trace: header.trace.map(proto::TraceContext::from),
     }
+}
+
+impl From<TraceContext> for proto::TraceContext {
+    fn from(TraceContext { trace, span, flags }: TraceContext) -> Self {
+        Self {
+            trace: Bytes::copy_from_slice(&trace.get().to_be_bytes()),
+            span: span.get(),
+            flags: flags.into(),
+        }
+    }
+}
+
+/// The trace context `context` carried across the wire. One that W3C Trace
+/// Context does not allow reads as none: it is no reason to refuse a frame.
+fn traced(context: &proto::TraceContext) -> Option<TraceContext> {
+    let trace = <[u8; 16]>::try_from(context.trace.as_ref()).ok()?;
+    Some(TraceContext {
+        trace: NonZeroU128::new(u128::from_be_bytes(trace))?,
+        span: NonZeroU64::new(context.span)?,
+        flags: context.flags.try_into().ok()?,
+    })
 }
 
 /// The frame `frame` carried across the wire.
@@ -138,7 +161,7 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
             ttl: frame.ttl_nanos.map(Duration::from_nanos),
             hops: u8::try_from(frame.hops)
                 .map_err(|_| Status::invalid_argument("hops out of range"))?,
-            trace: NonZeroU64::new(frame.trace),
+            trace: frame.trace.as_ref().and_then(traced),
         },
         key: frame.key,
         payload: frame.payload,
@@ -198,19 +221,28 @@ pub(crate) fn no_reply(header: Header, id: u64) -> Frame<Bytes, Peer> {
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU64;
+    use core::num::NonZeroU128;
 
     use bytes::Bytes;
     use teatro::runtime::Fingerprint;
     use teatro::system::Frame;
     use teatro::system::Header;
     use teatro::system::Kind;
+    use teatro::system::TraceContext;
 
     use super::frame;
     use super::unframe;
 
     #[test]
-    fn frames_keep_the_identity_of_their_message() {
-        for trace in [None, NonZeroU64::new(7), Some(NonZeroU64::MAX)] {
+    fn frames_keep_the_trace_context_of_their_message() {
+        let contexts = [
+            (NonZeroU128::MIN, NonZeroU64::MIN, 0),
+            (NonZeroU128::MAX, NonZeroU64::MAX, u8::MAX),
+            (NonZeroU128::new(3 << 64).unwrap(), NonZeroU64::MIN, 1),
+        ];
+        let contexts =
+            contexts.map(|(trace, span, flags)| Some(TraceContext { trace, span, flags }));
+        for trace in contexts.into_iter().chain([None]) {
             let sent = Frame {
                 header: Header {
                     interface: Fingerprint::from(1),

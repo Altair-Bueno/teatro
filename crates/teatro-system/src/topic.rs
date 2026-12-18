@@ -96,6 +96,10 @@ impl<T: Topic, D: Decode<Publish<T>>> DecodeRequest<D> for TopicApi<T> {
             Err(DecodeError::UnknownMessage)
         }
     }
+
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        message.name_of::<Publish<T>>()
+    }
 }
 
 /// The streams of topic `T` inside the cluster, one virtual grain per key.
@@ -171,6 +175,12 @@ where
             return Err(DecodeError::UnknownMessage);
         }
         .map_err(DecodeError::Codec)
+    }
+
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        message
+            .name_of::<Publish<T>>()
+            .or_else(|| message.name_of::<Enlist>())
     }
 }
 
@@ -377,6 +387,13 @@ where
             return Err(DecodeError::UnknownMessage);
         }
         .map_err(DecodeError::Codec)
+    }
+
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        message
+            .name_of::<Subscribe<J::Key, R::Context>>()
+            .or_else(|| message.name_of::<Unsubscribe<J::Key>>())
+            .or_else(|| message.name_of::<Publish<T>>())
     }
 }
 

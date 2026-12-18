@@ -4,7 +4,6 @@
 
 use alloc::vec::Vec;
 use core::fmt;
-use core::num::NonZeroU64;
 
 use hashbrown::HashMap;
 use teatro::Grain;
@@ -16,6 +15,7 @@ use teatro::system::Header;
 use teatro::system::IngressApi;
 use teatro::system::Kind;
 use teatro::system::Receive;
+use teatro::system::TraceContext;
 
 use super::BufferOf;
 use super::Eligibility;
@@ -57,12 +57,12 @@ pub(crate) fn lose<S: Silo>(
 }
 
 /// The frame carrying the outcome of a call to the grain its
-/// `continuation` names: the encoded `reply`, or no outcome. It is traced as
-/// the message `trace`.
+/// `continuation` names: the encoded `reply`, or no outcome. `trace` is where
+/// it is traced to have been sent from.
 pub(crate) fn outcome_frame<S: Silo>(
     continuation: Continuation<BufferOf<S>>,
     reply: Option<BufferOf<S>>,
-    trace: Option<NonZeroU64>,
+    trace: Option<TraceContext>,
 ) -> Frame<BufferOf<S>, PeerOf<S>> {
     let (kind, payload) = match reply {
         Some(reply) => (Kind::Outcome, reply),
@@ -83,6 +83,18 @@ pub(crate) fn outcome_frame<S: Silo>(
         continuation: Some(continuation),
         peer: None,
     }
+}
+
+/// What frames sent from the current span tell whoever traces them.
+#[cfg(feature = "tracing")]
+pub(crate) fn sender<S: Silo>(silo: &S) -> Option<TraceContext> {
+    silo.trace_context(&tracing::Span::current())
+}
+
+/// What frames tell whoever traces them: nothing, as this silo does not.
+#[cfg(not(feature = "tracing"))]
+pub(crate) const fn sender<S: Silo>(_: &S) -> Option<TraceContext> {
+    None
 }
 
 /// Hand `frame` to the silo's own ingress, as if this silo had received
@@ -180,7 +192,6 @@ macro_rules! flavor {
             use core::convert::Infallible;
             use core::future::{Future, poll_fn};
             use core::hash::Hash;
-            use core::num::NonZeroU64;
             use core::pin::pin;
             use core::time::Duration;
 
@@ -324,7 +335,7 @@ macro_rules! flavor {
                 #[cfg(feature = "tracing")]
                 tracing::trace!(
                     target: crate::trace::CLUSTER,
-                    msg = header.trace.map(|id| tracing::field::display(crate::trace::Id(id))),
+                    trace = header.trace.map(tracing::field::display),
                     ?holder,
                     "frame forwarded"
                 );
@@ -348,10 +359,7 @@ macro_rules! flavor {
                 skip_all,
                 fields(
                     kind = ?frame.header.kind,
-                    msg = frame
-                        .header
-                        .trace
-                        .map(|id| tracing::field::display(crate::trace::Id(id))),
+                    trace = frame.header.trace.map(tracing::field::display),
                     from = ?from,
                 ),
             ))]
@@ -394,7 +402,7 @@ macro_rules! flavor {
             /// continuation names.
             fn outcome<S: Silo>(
                 continuation: Continuation<BufferOf<S>>,
-                trace: Option<NonZeroU64>,
+                trace: Option<teatro::system::TraceContext>,
             ) -> Continue<S> {
                 Box::new(move |silo: &'static S, outcome: Result<crate::host::Reply, teatro::NoReply>| {
                     let reply = outcome
@@ -488,7 +496,9 @@ macro_rules! flavor {
                         return;
                     };
                     #[cfg(feature = "tracing")]
-                    let cause = crate::trace::Cause::frame(&header, &origin);
+                    let name = <I as DecodeRequest<CodecOf<S>>>::message_name(header.message);
+                    #[cfg(feature = "tracing")]
+                    let cause = crate::trace::Cause::frame(&header, &origin, name);
                     let delivered = delivery::deliver_to::<I, S, _>(
                         silo,
                         crate::cluster::routed::<I, S>,

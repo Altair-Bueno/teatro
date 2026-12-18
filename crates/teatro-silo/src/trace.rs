@@ -3,15 +3,14 @@
 
 use core::any::type_name;
 use core::fmt;
-use core::num::NonZeroU64;
 
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::system::Header;
 use teatro::system::Loss;
+use teatro::system::TraceContext;
 use tracing::Span;
 use tracing::field::Empty;
-use tracing::field::display;
 
 use crate::binding::Silo;
 
@@ -33,7 +32,7 @@ enum Origin {
     /// span they ever opened.
     Followed(Span),
     /// The sender is on another silo.
-    Remote,
+    Remote(Option<TraceContext>),
 }
 
 /// Why a request was sent, travelling with it to its turn.
@@ -41,7 +40,6 @@ pub(crate) struct Cause {
     origin: Origin,
     message: Option<Name>,
     peer: Option<alloc::string::String>,
-    id: Option<NonZeroU64>,
 }
 
 /// A message, by its name or, when only a frame told of it, by its
@@ -65,29 +63,13 @@ impl fmt::Debug for Cause {
         if let Some(message) = &self.message {
             write!(f, "{message}")?;
         }
-        if let Some(id) = self.id {
-            write!(f, "#{}", Id(id))?;
-        }
         Ok(())
-    }
-}
-
-/// The identity of a message, as spans show it.
-pub(crate) struct Id(pub(crate) NonZeroU64);
-
-impl fmt::Display for Id {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:016x}", self.0)
     }
 }
 
 impl Cause {
     /// A request sent from the current span.
-    pub(crate) fn here(
-        awaited: bool,
-        message: Option<&'static str>,
-        id: Option<NonZeroU64>,
-    ) -> Self {
+    pub(crate) fn here(awaited: bool, message: Option<&'static str>) -> Self {
         let sender = Span::current();
         Self {
             origin: if awaited {
@@ -97,63 +79,55 @@ impl Cause {
             },
             message: message.map(Name::Known),
             peer: None,
-            id,
         }
     }
 
-    /// The request of the frame that `header` describes, from `origin`.
-    pub(crate) fn frame(header: &Header, origin: &impl fmt::Debug) -> Self {
+    /// The request of the frame that `header` describes, from `origin`,
+    /// whose message is `name` when the interface knows it.
+    pub(crate) fn frame(
+        header: &Header,
+        origin: &impl fmt::Debug,
+        name: Option<&'static str>,
+    ) -> Self {
         Self {
-            origin: Origin::Remote,
-            message: Some(Name::Hashed(header.message.get())),
+            origin: Origin::Remote(header.trace),
+            message: Some(name.map_or(Name::Hashed(header.message.get()), Name::Known)),
             peer: tracing::enabled!(target: MESSAGE, tracing::Level::DEBUG)
                 .then(|| alloc::format!("{origin:?}")),
-            id: header.trace,
         }
     }
 
-    /// The span of the turn of the grain `key` of `I` this caused.
-    pub(crate) fn turn<I: GrainInterface>(self, key: &I::Key) -> Span {
+    /// The span of the turn of the grain `key` of `I` this caused on `silo`.
+    pub(crate) fn turn<I: GrainInterface, S: Silo>(self, silo: &S, key: &I::Key) -> Span {
         let parent = match &self.origin {
             Origin::Awaited(sender) => sender.id(),
-            Origin::Followed(_) | Origin::Remote => None,
+            Origin::Followed(_) | Origin::Remote(_) => None,
         };
         let turn = tracing::debug_span!(
             target: MESSAGE,
             parent: parent,
-            "turn",
+            "receive",
             grain = I::NAME,
             ?key,
             request = self.message.map(display),
-            msg = self.id.map(|id| display(Id(id))),
             from = self.peer,
             outcome = Empty,
         );
-        if let Origin::Followed(sender) = &self.origin {
-            turn.follows_from(sender);
+        match &self.origin {
+            Origin::Followed(sender) => follow(silo, &turn, sender),
+            Origin::Remote(Some(sender)) => silo.continue_trace(&turn, *sender),
+            Origin::Awaited(_) | Origin::Remote(None) => {}
         }
         turn
     }
 }
 
-/// The identity of a message about to be sent from the current span, shown
-/// in its `msg` field; `None` when nobody records it.
-pub(crate) fn identify<S: Silo>(silo: &S) -> Option<NonZeroU64> {
-    let id = mint(silo);
-    if let Some(id) = id {
-        Span::current().record("msg", display(Id(id)));
+/// Tell that `span` came of `sender`, which does not wait for it.
+fn follow<S: Silo>(silo: &S, span: &Span, sender: &Span) {
+    if let Some(context) = silo.trace_context(sender) {
+        silo.continue_trace(span, context);
     }
-    id
-}
-
-/// The identity of a message about to be sent, `None` when nobody records
-/// it.
-pub(crate) fn mint<S: Silo>(silo: &S) -> Option<NonZeroU64> {
-    if tracing::enabled!(target: MESSAGE, tracing::Level::DEBUG) {
-        silo.trace_id()
-    } else {
-        None
-    }
+    span.follows_from(sender);
 }
 
 /// Tell how the turn of `G` that the current span covers ended.
@@ -183,7 +157,7 @@ pub(crate) fn lost(header: &Header, origin: &impl fmt::Debug, loss: Loss) {
         target: CLUSTER,
         grain = %format_args!("{:#018x}", header.interface.get()),
         request = %format_args!("{:#018x}", header.message.get()),
-        msg = header.trace.map(|id| display(Id(id))),
+        trace = header.trace.map(display),
         kind = ?header.kind,
         hops = header.hops,
         from = ?origin,
@@ -194,20 +168,19 @@ pub(crate) fn lost(header: &Header, origin: &impl fmt::Debug, loss: Loss) {
 
 /// The span of work a task does on behalf of the current span, which does
 /// not wait for it: `request` going to `key` of `I`.
-pub(crate) fn detached<I: GrainInterface>(
+pub(crate) fn detached<I: GrainInterface, S: Silo>(
+    silo: &S,
     key: &I::Key,
     request: &'static str,
-    id: Option<NonZeroU64>,
 ) -> Span {
     let sent = tracing::debug_span!(
         target: MESSAGE,
         parent: None,
-        "send",
+        "tell",
         to = I::NAME,
         ?key,
         request,
-        msg = id.map(|id| display(Id(id))),
     );
-    sent.follows_from(Span::current());
+    follow(silo, &sent, &Span::current());
     sent
 }

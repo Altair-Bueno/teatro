@@ -14,6 +14,7 @@
 
 mod etcd;
 mod processes;
+mod viewer;
 
 use core::future::Future;
 use core::time::Duration;
