@@ -69,14 +69,17 @@ use crate::silo::eventually;
 use crate::silo::nats_directory;
 use crate::silo::start;
 use crate::tally::Arm;
+use crate::tally::ArmChime;
 use crate::tally::ArmNap;
 use crate::tally::Bump;
+use crate::tally::Chime;
 use crate::tally::Disarm;
 use crate::tally::Nap;
 use crate::tally::Postcard;
 use crate::tally::Read;
 use crate::tally::Tally;
 use crate::tally::TallyApi;
+use crate::tally::TallyMail;
 
 /// A directory that finds every grain on one silo, and grants every claim.
 #[derive(Debug)]
@@ -146,7 +149,7 @@ struct Edge {
     binding: TokioLocal,
     config: SiloConfig,
     spawner: Host<SpawnApi<LocalTask>, Self>,
-    tallies: Host<TallyApi, Self>,
+    tallies: Host<TallyApi, Self, TallyMail>,
     store: Host<StoreApi<Tally>, Self>,
     reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
@@ -173,7 +176,7 @@ impl Silo for Edge {
 
 teatro_silo::routes!(Edge {
     SpawnApi<LocalTask> => spawner,
-    TallyApi => tallies,
+    TallyApi => tallies as Tally,
     StoreApi<Tally> => store,
     ReminderApi<TallyApi, Bytes> => reminders,
     DirectoryApi<Bytes, Peer> => directory,
@@ -221,7 +224,8 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         Postcard,
         Known::<_, _, LocalDelivery>::default()
             .knowing::<Bump>()
-            .knowing::<Nap>(),
+            .knowing::<Nap>()
+            .knowing::<Chime>(),
         &ReminderConfig::builder()
             .ack_wait(Duration::from_secs(1))
             .retry_every(Duration::from_millis(100))
@@ -417,6 +421,24 @@ async fn silos_on_one_thread_are_reminded_until_they_forget() {
             assert_eq!(ask(silo, 1, Disarm {}).await, Ok(true));
             tokio::time::sleep(Duration::from_millis(1_500)).await;
             assert_eq!(ask(silo, 1, Read {}).await, Ok((2, 1)));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn silos_on_one_thread_deliver_messages_only_their_grain_takes() {
+    let Some(server) = server().await else { return };
+    let binding = TokioLocal::current().unwrap();
+    binding
+        .run_until(async {
+            let silo = Box::pin(edge(&server, &binding, None)).await.client;
+            let arm = ArmChime {
+                schedule: Schedule::Once(Duration::ZERO),
+                by: 2,
+                failures: 1,
+            };
+            assert_eq!(ask(silo, 1, arm).await, Ok(true));
+            assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((2, 1)) }).await);
         })
         .await;
 }

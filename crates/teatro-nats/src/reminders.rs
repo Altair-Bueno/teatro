@@ -19,7 +19,6 @@ use async_nats::jetstream::stream::RetentionPolicy;
 use async_nats::jetstream::stream::Stream;
 use bytes::Bytes;
 use duplicate::duplicate;
-use teatro::Accepts;
 use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
@@ -28,7 +27,7 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::runtime::Access;
-use teatro::runtime::Decode;
+use teatro::runtime::DecodeMail;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -42,8 +41,8 @@ use teatro::system::ReminderRequest;
 use teatro::system::Schedule;
 use teatro::system::Unregister;
 use teatro_silo::ActivatorApi;
-use teatro_silo::Awaits;
 use teatro_silo::Binding;
+use teatro_silo::BufferOf;
 use teatro_silo::CallsApi;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -58,7 +57,6 @@ use teatro_silo::Resolution;
 use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::SendChannels;
-use teatro_silo::Sends;
 use teatro_silo::Silo;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -71,10 +69,10 @@ use crate::wire;
 /// The message a fired reminder delivers, as its fingerprint in hex.
 pub(crate) const MESSAGE: &str = "Teatro-Message";
 
-/// Delivers an encoded message to a grain, telling whether the grain
-/// answered it; `None` when the message cannot be read.
+/// Delivers a message stored encoded to a grain, telling whether the grain
+/// answered it.
 pub(crate) type Deliver<I, S, F> =
-    fn(&'static S, <I as GrainInterface>::Key, &CodecOf<S>, &[u8]) -> Option<F>;
+    fn(&'static S, <I as GrainInterface>::Key, Fingerprint, BufferOf<S>) -> F;
 
 /// A delivery under way on the current thread, telling whether the grain
 /// answered.
@@ -107,15 +105,16 @@ impl<I: GrainInterface, S: Silo, F> fmt::Debug for Known<I, S, F> {
 }
 
 impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
-    /// Also deliver message `M`.
+    /// Also deliver message `M`, of any interface the grains of `I` this
+    /// silo routes implement.
     #[must_use]
     pub fn knowing<M>(mut self) -> Self
     where
-        I: Accepts<M>
-            + GrainInterface<Key: Hash + Send, Placement: Sends<S, I, M> + Awaits<S, I, M>>,
-        M: Message<Reply: Send> + Send,
-        CodecOf<S>: Decode<M>,
-        S: Route<I> + Sync,
+        I: GrainInterface<Key: Hash + Send>,
+        M: Message,
+        CodecOf<S>: Encode<I::Key>,
+        S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Sync,
+        Mail<I, S>: Send,
         <S::Binding as Binding>::Channels: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         Envelope<I, S, Mail<I, S>>: Send,
@@ -131,42 +130,37 @@ impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
         Mailbox<LinkApi<<S::Cluster as Cluster>::Buffer, PeerOf<S>>, S>: Send,
         Envelope<LinkApi<<S::Cluster as Cluster>::Buffer, PeerOf<S>>, S>: Send,
     {
-        self.messages
-            .insert(Fingerprint::message::<M>(), |silo, key, codec, payload| {
-                let msg: M = codec.decode(payload).ok()?;
-                let asked = Client::new(silo).request(&GrainId::<I>::new(key), msg);
-                Some(Box::pin(async move {
-                    match asked.await {
-                        Ok(awaiting) => awaiting.reply().await.is_ok(),
-                        Err(_undelivered) => false,
-                    }
-                }))
-            });
+        self.messages.insert(
+            Fingerprint::message::<M>(),
+            |silo, key, message, payload| {
+                let to = GrainId::<I>::new(key);
+                let answered = Client::new(silo).request_encoded(&to, message, payload);
+                Box::pin(async move { answered.await.is_ok() })
+            },
+        );
         self
     }
 }
 
 impl<I: GrainInterface, S: Silo> Known<I, S, LocalDelivery> {
-    /// Also deliver message `M`.
+    /// Also deliver message `M`, of any interface the grains of `I` this
+    /// silo routes implement.
     #[must_use]
     pub fn knowing<M>(mut self) -> Self
     where
-        I: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, I, M> + Awaits<S, I, M>>,
-        M: Message<Reply: Send>,
-        CodecOf<S>: Decode<M>,
-        S: Route<I>,
+        I: GrainInterface<Key: Hash>,
+        M: Message,
+        CodecOf<S>: Encode<I::Key>,
+        S: Route<I, Implements: DecodeMail<CodecOf<S>>>,
     {
-        self.messages
-            .insert(Fingerprint::message::<M>(), |silo, key, codec, payload| {
-                let msg: M = codec.decode(payload).ok()?;
-                let asked = Client::new(silo).request_local(&GrainId::<I>::new(key), msg);
-                Some(Box::pin(async move {
-                    match asked.await {
-                        Ok(awaiting) => awaiting.reply().await.is_ok(),
-                        Err(_undelivered) => false,
-                    }
-                }))
-            });
+        self.messages.insert(
+            Fingerprint::message::<M>(),
+            |silo, key, message, payload| {
+                let to = GrainId::<I>::new(key);
+                let answered = Client::new(silo).request_encoded_local(&to, message, payload);
+                Box::pin(async move { answered.await.is_ok() })
+            },
+        );
         self
     }
 }

@@ -64,10 +64,12 @@ use crate::directory::View;
 use crate::presence::Watcher;
 use crate::server::Server;
 use crate::tally::Bump;
+use crate::tally::Chime;
 use crate::tally::Nap;
 use crate::tally::Postcard;
 use crate::tally::Tally;
 use crate::tally::TallyApi;
+use crate::tally::TallyMail;
 
 /// How long a silo that died keeps its place in the cluster, at most
 /// twice over.
@@ -89,7 +91,7 @@ pub(crate) struct Node {
     binding: Tokio,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
-    tallies: Host<TallyApi, Self>,
+    tallies: Host<TallyApi, Self, TallyMail>,
     store: Host<StoreApi<Tally>, Self>,
     registry: Host<RegistryApi, Self>,
     reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
@@ -119,7 +121,7 @@ impl Silo for Node {
 
 teatro_silo::routes!(Node {
     SpawnApi<SendTask> => spawner,
-    TallyApi => tallies,
+    TallyApi => tallies as Tally,
     StoreApi<Tally> => store,
     RegistryApi => registry,
     ReminderApi<TallyApi, Bytes> => reminders,
@@ -356,7 +358,8 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         Postcard,
         Known::<_, _, SendDelivery>::default()
             .knowing::<Bump>()
-            .knowing::<Nap>(),
+            .knowing::<Nap>()
+            .knowing::<Chime>(),
         &reminders,
     )
     .await

@@ -17,6 +17,7 @@ use crate::silo::ask;
 use crate::silo::eventually;
 use crate::silo::start;
 use crate::tally::Arm;
+use crate::tally::ArmChime;
 use crate::tally::ArmNap;
 use crate::tally::ArmUnknown;
 use crate::tally::Bump;
@@ -51,6 +52,19 @@ async fn arm(silo: &Started, schedule: Schedule, by: u32, failures: u32) {
     let bump = Bump { by, failures };
     assert_eq!(
         ask(silo.client, KEY, Arm { schedule, bump }).await,
+        Ok(true),
+        "the reminder was refused"
+    );
+}
+
+async fn arm_chime(silo: &Started, schedule: Schedule, by: u32, failures: u32) {
+    let arm = ArmChime {
+        schedule,
+        by,
+        failures,
+    };
+    assert_eq!(
+        ask(silo.client, KEY, arm).await,
         Ok(true),
         "the reminder was refused"
     );
@@ -291,4 +305,37 @@ async fn periodic_reminders_catch_up_once_after_nats_was_down() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(count(&silo).await, 1, "missed periods did not collapse");
     assert!(counts(&silo, 2).await, "the reminder lost its pace");
+}
+
+/// A grain reminds itself of a message of an interface only it implements:
+/// the silo decodes it into the grain's mailbox when it fires, and delivers
+/// it again until the grain answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_deliver_messages_only_their_grain_takes() {
+    let Some(server) = server().await else { return };
+    let mut silo = alone(&server).await;
+    let _reminding = silo.remind();
+    arm_chime(&silo, Schedule::Once(Duration::ZERO), 3, 1).await;
+    assert!(counts(&silo, 3).await);
+    assert_eq!(ask(silo.client, KEY, Read {}).await, Ok((3, 1)));
+}
+
+/// The silo that delivers the firing does not hold the grain: it sends the
+/// stored message on as it is, and the silo that holds the grain decodes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_of_messages_only_their_grain_takes_reach_it_on_another_silo() {
+    let Some(server) = server().await else { return };
+    let holder = alone(&server).await;
+    let mut courier = start(
+        &server,
+        Plan {
+            shared: Some(holder.silo),
+            reminders: hasty(),
+            ..Plan::default()
+        },
+    )
+    .await;
+    arm_chime(&holder, Schedule::Once(Duration::ZERO), 2, 0).await;
+    let _reminding = courier.remind();
+    assert!(counts(&holder, 2).await);
 }
