@@ -9,10 +9,10 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use hashbrown::HashMap;
+use teatro::Accepts;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::InterfaceId;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -75,20 +75,19 @@ use crate::host::Stopper;
 /// grain it claims the grain in the directory, and releases it once the
 /// activation ends; when another silo holds the grain, or the grain cannot
 /// live here, it sends senders to that silo and remembers it.
-#[derive(GrainInterface)]
-#[interface(
-    name = "teatro.activator",
-    version = 1,
-    params = &[InterfaceId::of::<I>()],
-    key = (),
-    request = ActivatorRequest<I, S, Q>,
-    placement = SiloOnly,
-    bounds(I: GrainInterface, S: Silo, Q: 'static),
-)]
 pub struct ActivatorApi<I: GrainInterface, S, Q = <I as GrainInterface>::Request>(
     PhantomData<fn() -> (I, S)>,
     PhantomData<fn() -> Q>,
 );
+
+impl<I: GrainInterface, S: Silo, Q: 'static> GrainInterface for ActivatorApi<I, S, Q> {
+    const NAME: &'static str = "teatro.activator";
+    const VERSION: u16 = 1;
+    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<I>()];
+    type Key = ();
+    type Request = ActivatorRequest<I, S, Q>;
+    type Placement = SiloOnly;
+}
 
 impl<I: GrainInterface, S, Q> fmt::Debug for ActivatorApi<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,8 +96,6 @@ impl<I: GrainInterface, S, Q> fmt::Debug for ActivatorApi<I, S, Q> {
 }
 
 /// Mailbox of [`ActivatorApi`].
-#[derive(Mailbox)]
-#[mailbox(interface = ActivatorApi<I, S, Q>, local)]
 pub enum ActivatorRequest<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
     /// See [`Resolve`].
     Resolve(Resolve<I, S, Q>),
@@ -115,6 +112,62 @@ pub enum ActivatorRequest<I: GrainInterface, S: Silo, Q: 'static = <I as GrainIn
     /// See [`Fence`].
     Fence(Fence),
 }
+
+impl<I: GrainInterface, S: Silo, Q: 'static> From<Resolve<I, S, Q>> for ActivatorRequest<I, S, Q> {
+    fn from(msg: Resolve<I, S, Q>) -> Self {
+        Self::Resolve(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> Accepts<Resolve<I, S, Q>> for ActivatorApi<I, S, Q> {}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> From<Retired<I>> for ActivatorRequest<I, S, Q> {
+    fn from(msg: Retired<I>) -> Self {
+        Self::Retired(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> Accepts<Retired<I>> for ActivatorApi<I, S, Q> {}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> From<Drain<S>> for ActivatorRequest<I, S, Q> {
+    fn from(msg: Drain<S>) -> Self {
+        Self::Drain(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> Accepts<Drain<S>> for ActivatorApi<I, S, Q> {}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> From<Settled<I, S>> for ActivatorRequest<I, S, Q> {
+    fn from(msg: Settled<I, S>) -> Self {
+        Self::Settled(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> Accepts<Settled<I, S>> for ActivatorApi<I, S, Q> {}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> From<Evict<I, S>> for ActivatorRequest<I, S, Q> {
+    fn from(msg: Evict<I, S>) -> Self {
+        Self::Evict(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> Accepts<Evict<I, S>> for ActivatorApi<I, S, Q> {}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> From<Relocated<I, S>> for ActivatorRequest<I, S, Q> {
+    fn from(msg: Relocated<I, S>) -> Self {
+        Self::Relocated(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> Accepts<Relocated<I, S>> for ActivatorApi<I, S, Q> {}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> From<Fence> for ActivatorRequest<I, S, Q> {
+    fn from(msg: Fence) -> Self {
+        Self::Fence(msg)
+    }
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> Accepts<Fence> for ActivatorApi<I, S, Q> {}
 
 impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for ActivatorRequest<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

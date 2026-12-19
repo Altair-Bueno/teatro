@@ -2031,15 +2031,16 @@ impl Cluster for KitCluster {
 
 /// The directory of the suite's cluster, shared by its silos and keyed by
 /// the silo asking.
-#[derive(Debug, GrainInterface)]
-#[interface(
-    name = "kit.claims",
-    version = 1,
-    key = KitPeer,
-    request = KitClaimsRequest,
-    placement = SiloOnly,
-)]
+#[derive(Debug)]
 pub enum KitClaimsApi {}
+
+impl GrainInterface for KitClaimsApi {
+    const NAME: &'static str = "kit.claims";
+    const VERSION: u16 = 1;
+    type Key = KitPeer;
+    type Request = KitClaimsRequest;
+    type Placement = SiloOnly;
+}
 
 /// Take the suite's directory down, or bring it back: while down, every
 /// directory request fails.

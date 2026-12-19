@@ -35,6 +35,7 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
+use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::Caller;
@@ -45,7 +46,6 @@ use teatro::InterfaceId;
 use teatro::LocalCaller;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::Messenger;
 use teatro::NoReply;
@@ -219,17 +219,16 @@ impl<T: Topic, J: Receives<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> 
 
 /// The way from this silo to the subscribers of the streams of topic `T`,
 /// whatever their type: one pinned grain per silo, serving every stream.
-#[derive(GrainInterface)]
-#[interface(
-    name = "teatro.stream.fanout",
-    version = 1,
-    params = &[InterfaceId::of::<TopicApi<T>>()],
-    key = T::Key,
-    request = FanoutRequest<T>,
-    placement = SiloOnly,
-    bounds(T: Topic),
-)]
 pub struct FanoutApi<T>(PhantomData<fn() -> T>);
+
+impl<T: Topic> GrainInterface for FanoutApi<T> {
+    const NAME: &'static str = "teatro.stream.fanout";
+    const VERSION: u16 = 1;
+    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<TopicApi<T>>()];
+    type Key = T::Key;
+    type Request = FanoutRequest<T>;
+    type Placement = SiloOnly;
+}
 
 impl<T> fmt::Debug for FanoutApi<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -238,14 +237,28 @@ impl<T> fmt::Debug for FanoutApi<T> {
 }
 
 /// Mailbox of [`FanoutApi`].
-#[derive(Mailbox)]
-#[mailbox(interface = FanoutApi<T>, local)]
 pub enum FanoutRequest<T: Topic> {
     /// See [`Spread`].
     Spread(Spread<T>),
     /// See [`Reaches`].
     Reaches(Reaches),
 }
+
+impl<T: Topic> From<Spread<T>> for FanoutRequest<T> {
+    fn from(msg: Spread<T>) -> Self {
+        Self::Spread(msg)
+    }
+}
+
+impl<T: Topic> Accepts<Spread<T>> for FanoutApi<T> {}
+
+impl<T: Topic> From<Reaches> for FanoutRequest<T> {
+    fn from(msg: Reaches) -> Self {
+        Self::Reaches(msg)
+    }
+}
+
+impl<T: Topic> Accepts<Reaches> for FanoutApi<T> {}
 
 impl<T: Topic> fmt::Debug for FanoutRequest<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

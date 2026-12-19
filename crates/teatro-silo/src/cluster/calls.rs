@@ -6,9 +6,9 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use hashbrown::HashMap;
+use teatro::Accepts;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -33,16 +33,15 @@ use crate::host::ReplySender;
 ///
 /// Both go through the same mailbox, so a call is always registered before
 /// its reply arrives.
-#[derive(GrainInterface)]
-#[interface(
-    name = "teatro.calls",
-    version = 1,
-    key = (),
-    request = CallsRequest<S>,
-    placement = SiloOnly,
-    bounds(S: Silo),
-)]
 pub struct CallsApi<S>(PhantomData<fn() -> S>);
+
+impl<S: Silo> GrainInterface for CallsApi<S> {
+    const NAME: &'static str = "teatro.calls";
+    const VERSION: u16 = 1;
+    type Key = ();
+    type Request = CallsRequest<S>;
+    type Placement = SiloOnly;
+}
 
 impl<S> fmt::Debug for CallsApi<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -51,8 +50,6 @@ impl<S> fmt::Debug for CallsApi<S> {
 }
 
 /// Mailbox of [`CallsApi`].
-#[derive(Mailbox)]
-#[mailbox(interface = CallsApi<S>, local)]
 pub enum CallsRequest<S: Silo> {
     /// See [`Expect`].
     Expect(Expect<S>),
@@ -61,6 +58,30 @@ pub enum CallsRequest<S: Silo> {
     /// See [`Forget`].
     Forget(Forget),
 }
+
+impl<S: Silo> From<Expect<S>> for CallsRequest<S> {
+    fn from(msg: Expect<S>) -> Self {
+        Self::Expect(msg)
+    }
+}
+
+impl<S: Silo> Accepts<Expect<S>> for CallsApi<S> {}
+
+impl<S: Silo> From<Answer<BufferOf<S>>> for CallsRequest<S> {
+    fn from(msg: Answer<BufferOf<S>>) -> Self {
+        Self::Answer(msg)
+    }
+}
+
+impl<S: Silo> Accepts<Answer<BufferOf<S>>> for CallsApi<S> {}
+
+impl<S: Silo> From<Forget> for CallsRequest<S> {
+    fn from(msg: Forget) -> Self {
+        Self::Forget(msg)
+    }
+}
+
+impl<S: Silo> Accepts<Forget> for CallsApi<S> {}
 
 impl<S: Silo> fmt::Debug for CallsRequest<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
