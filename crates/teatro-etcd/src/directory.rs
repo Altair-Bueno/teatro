@@ -9,6 +9,7 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::time::Duration;
 
+use duplicate::duplicate;
 use etcd_client::Client;
 use etcd_client::Compare;
 use etcd_client::CompareOp;
@@ -713,47 +714,48 @@ impl<B: 'static, P: 'static, C: 'static> Grain for EtcdDirectory<B, P, C> {
 
 impl<B: 'static, P: 'static, C: 'static> Pinned for EtcdDirectory<B, P, C> {}
 
-macro_rules! dispatch {
-    ($dispatch:ident, [$($send:tt)*]) => {
-        impl<B, P, C, X, R> $dispatch<X, R> for EtcdDirectory<B, P, C>
-        where
-            B: AsRef<[u8]> + Send + Sync + 'static,
-            P: Send + Sync + 'static,
-            C: Decode<P> + Send + Sync + 'static,
-            R: Respond<Renew>
-                + Respond<Advertise<B>>
-                + Respond<Claim<B, P>>
-                + Respond<Release<B>>
-                + Respond<Locate<B, P>>
-                $($send)*,
-        {
-            fn access(_: &DirectoryRequest<B, P>) -> Access {
-                Access::Read
-            }
-
-            fn dispatch(
-                &mut self,
-                request: DirectoryRequest<B, P>,
-                _: &mut X,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                self.serve(request, responder)
-            }
-
-            fn query(
-                &self,
-                request: DirectoryRequest<B, P>,
-                _: &mut X,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<B, P>>> $($send)* {
-                async move { Ok(self.serve(request, responder).await) }
-            }
+duplicate! {
+    [
+        dispatch_trait maybe_send;
+        [LocalDispatch] [];
+        [Dispatch] [+ Send];
+    ]
+    impl<B, P, C, X, R> dispatch_trait<X, R> for EtcdDirectory<B, P, C>
+    where
+        B: AsRef<[u8]> + Send + Sync + 'static,
+        P: Send + Sync + 'static,
+        C: Decode<P> + Send + Sync + 'static,
+        R: Respond<Renew>
+            + Respond<Advertise<B>>
+            + Respond<Claim<B, P>>
+            + Respond<Release<B>>
+            + Respond<Locate<B, P>>
+            maybe_send,
+    {
+        fn access(_: &DirectoryRequest<B, P>) -> Access {
+            Access::Read
         }
-    };
-}
 
-dispatch!(LocalDispatch, []);
-dispatch!(Dispatch, [+ Send]);
+        fn dispatch(
+            &mut self,
+            request: DirectoryRequest<B, P>,
+            _: &mut X,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            self.serve(request, responder)
+        }
+
+        fn query(
+            &self,
+            request: DirectoryRequest<B, P>,
+            _: &mut X,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<B, P>>> maybe_send {
+            let served = self.serve(request, responder);
+            async move { Ok(served.await) }
+        }
+    }
+}
 
 /// Silos joining and leaving the cluster, from
 /// [`EtcdDirectory::presence`].

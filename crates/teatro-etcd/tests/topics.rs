@@ -25,16 +25,14 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::DecodeError;
-use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
-use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
@@ -64,7 +62,6 @@ use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
-use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
@@ -104,31 +101,19 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
 type Peers = Silos<KitPeer>;
 
 /// Subscribe to [`Silos`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.watcher.watch", reply = bool)]
 struct Watch;
 
-impl Message for Watch {
-    const NAME: &'static str = "pool.watcher.watch";
-    type Reply = bool;
-}
-
 /// Every silo joining or leaving heard so far.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.watcher.logged", reply = Vec<Presence<KitPeer>>)]
 struct Logged;
 
-impl Message for Logged {
-    const NAME: &'static str = "pool.watcher.logged";
-    type Reply = Vec<Presence<KitPeer>>;
-}
-
 /// A silo joining or leaving.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.watcher.seen", reply = ())]
 struct Seen(Presence<KitPeer>);
-
-impl Message for Seen {
-    const NAME: &'static str = "pool.watcher.seen";
-    type Reply = ();
-}
 
 impl From<((), Presence<KitPeer>)> for Seen {
     fn from(((), presence): ((), Presence<KitPeer>)) -> Self {
@@ -141,64 +126,22 @@ impl Delivery<Peers> for Seen {
 }
 
 /// A grain listening to silos joining and leaving.
+#[derive(GrainInterface)]
+#[interface(
+    name = "pool.watcher",
+    version = 1,
+    key = u32,
+    request = WatcherRequest,
+    placement = Anywhere,
+)]
 enum WatcherApi {}
 
-impl GrainInterface for WatcherApi {
-    const NAME: &'static str = "pool.watcher";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = WatcherRequest;
-    type Placement = Anywhere;
-}
-
-#[derive(Debug)]
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = WatcherApi)]
 enum WatcherRequest {
     Watch(Watch),
     Logged(Logged),
     Seen(Seen),
-}
-
-impl Accepts<Watch> for WatcherApi {}
-impl Accepts<Logged> for WatcherApi {}
-impl Accepts<Seen> for WatcherApi {}
-
-impl From<Watch> for WatcherRequest {
-    fn from(msg: Watch) -> Self {
-        Self::Watch(msg)
-    }
-}
-
-impl From<Logged> for WatcherRequest {
-    fn from(msg: Logged) -> Self {
-        Self::Logged(msg)
-    }
-}
-
-impl From<Seen> for WatcherRequest {
-    fn from(msg: Seen) -> Self {
-        Self::Seen(msg)
-    }
-}
-
-impl DecodeRequest<Postcard> for WatcherApi {
-    fn decode_request(
-        codec: &Postcard,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<WatcherRequest, DecodeError<postcard::Error>> {
-        match message {
-            m if m == Fingerprint::message::<Watch>() => Decode::<Watch>::decode(codec, payload)
-                .map(Into::into)
-                .map_err(DecodeError::Codec),
-            m if m == Fingerprint::message::<Logged>() => Decode::<Logged>::decode(codec, payload)
-                .map(Into::into)
-                .map_err(DecodeError::Codec),
-            m if m == Fingerprint::message::<Seen>() => Decode::<Seen>::decode(codec, payload)
-                .map(Into::into)
-                .map_err(DecodeError::Codec),
-            _ => Err(DecodeError::UnknownMessage),
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -314,19 +257,7 @@ impl Silo for Pool {
     }
 }
 
-macro_rules! routes {
-    ($($interface:ty => $field:ident),* $(,)?) => {
-        $(
-            impl Route<$interface> for Pool {
-                fn host(&self) -> &Host<$interface, Self> {
-                    &self.$field
-                }
-            }
-        )*
-    };
-}
-
-routes! {
+teatro_silo::routes!(Pool {
     SpawnApi<SendTask> => spawner,
     WatcherApi => watchers,
     StoreApi<Watcher> => watcher_store,
@@ -337,7 +268,7 @@ routes! {
     StoreApi<Subscribers<Peers, WatcherApi, Seen>> => peer_subscriber_store,
     StoreApi<Stream<Peers>> => peer_store,
     Dir => directory,
-}
+});
 
 type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
 type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;

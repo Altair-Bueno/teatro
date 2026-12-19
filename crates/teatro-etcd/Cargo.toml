@@ -16,12 +16,13 @@ tracing = ["dep:tracing"]
 teatro = { workspace = true }
 teatro-silo = { workspace = true }
 bon = { workspace = true }
+duplicate = { workspace = true }
 etcd-client = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["serde"] }
+teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-silo = { workspace = true, features = ["conformance"] }
 teatro-tokio = { workspace = true }
 teatro-tonic = { workspace = true }

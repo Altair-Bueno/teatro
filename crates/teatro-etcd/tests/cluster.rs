@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Instant;
 
+use duplicate::duplicate;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,6 +27,7 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -33,8 +35,6 @@ use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::DecodeError;
-use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -72,7 +72,6 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
-use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
@@ -112,79 +111,31 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "etcd.tally.bump", reply = u32)]
 struct Bump(u32);
 
-impl Message for Bump {
-    const NAME: &'static str = "etcd.tally.bump";
-    type Reply = u32;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "etcd.tally.read", reply = (u32, u32))]
 struct Read;
 
-impl Message for Read {
-    const NAME: &'static str = "etcd.tally.read";
-    type Reply = (u32, u32);
-}
-
+#[derive(GrainInterface)]
+#[interface(
+    name = "etcd.tally",
+    version = 1,
+    key = u32,
+    request = TallyRequest,
+    placement = Anywhere,
+)]
 enum TallyApi {}
 
-impl GrainInterface for TallyApi {
-    const NAME: &'static str = "etcd.tally";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = TallyRequest;
-    type Placement = Anywhere;
-}
-
-#[derive(Debug)]
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = TallyApi)]
 enum TallyRequest {
     Bump(Bump),
     Read(Read),
+    #[mailbox(local)]
     Activated(Activated),
-}
-
-impl From<Bump> for TallyRequest {
-    fn from(msg: Bump) -> Self {
-        Self::Bump(msg)
-    }
-}
-
-impl From<Read> for TallyRequest {
-    fn from(msg: Read) -> Self {
-        Self::Read(msg)
-    }
-}
-
-impl From<Activated> for TallyRequest {
-    fn from(msg: Activated) -> Self {
-        Self::Activated(msg)
-    }
-}
-
-impl Accepts<Bump> for TallyApi {}
-impl Accepts<Read> for TallyApi {}
-impl Accepts<Activated> for TallyApi {}
-
-impl DecodeRequest<Postcard> for TallyApi {
-    fn decode_request(
-        codec: &Postcard,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<TallyRequest, DecodeError<postcard::Error>> {
-        if message == Fingerprint::message::<Bump>() {
-            return Decode::<Bump>::decode(codec, payload)
-                .map(TallyRequest::from)
-                .map_err(DecodeError::Codec);
-        }
-        if message == Fingerprint::message::<Read>() {
-            return Decode::<Read>::decode(codec, payload)
-                .map(TallyRequest::from)
-                .map_err(DecodeError::Codec);
-        }
-        Err(DecodeError::UnknownMessage)
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -275,48 +226,46 @@ impl Grain for Watcher {
 
 impl Pinned for Watcher {}
 
-macro_rules! watcher_dispatch {
-    ($dispatch:ident, [$($send:tt)*]) => {
-        impl<C, R> $dispatch<C, R> for Watcher
-        where
-            R: Respond<Publish<Silos<KitPeer>>> $($send)*,
-        {
-            fn access(_: &Publish<Silos<KitPeer>>) -> Access {
-                Access::Write
-            }
+duplicate! {
+[
+    dispatch_trait maybe_send;
+    [LocalDispatch] [];
+    [Dispatch] [+ Send];
+]
+impl<C, R> dispatch_trait<C, R> for Watcher
+where
+    R: Respond<Publish<Silos<KitPeer>>> maybe_send,
+{
+    fn access(_: &Publish<Silos<KitPeer>>) -> Access {
+        Access::Write
+    }
 
-            fn dispatch(
-                &mut self,
-                Publish(presence): Publish<Silos<KitPeer>>,
-                _: &mut C,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                async move {
-                    if let Some(failure) =
-                        poll_fn(|cx| StdChannels::poll_recv(&mut self.gated, cx)).await
-                    {
-                        return Err(failure);
-                    }
-                    let _gone = StdChannels::try_send(&self.seen, presence);
-                    Respond::<Publish<Silos<KitPeer>>>::respond(responder, ());
-                    Ok(())
-                }
+    fn dispatch(
+        &mut self,
+        Publish(presence): Publish<Silos<KitPeer>>,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+        let Self { seen, gated } = self;
+        async move {
+            if let Some(failure) = poll_fn(|cx| StdChannels::poll_recv(gated, cx)).await {
+                return Err(failure);
             }
-
-            fn query(
-                &self,
-                request: Publish<Silos<KitPeer>>,
-                _: &mut C,
-                _: &mut R,
-            ) -> impl Future<Output = Result<Result<(), NoReply>, Publish<Silos<KitPeer>>>> $($send)* {
-                ready(Err(request))
-            }
+            let _gone = StdChannels::try_send(seen, presence);
+            Respond::<Publish<Silos<KitPeer>>>::respond(responder, ());
+            Ok(())
         }
-    };
-}
+    }
 
-watcher_dispatch!(LocalDispatch, []);
-watcher_dispatch!(Dispatch, [+ Send]);
+    fn query(
+        &self,
+        request: Publish<Silos<KitPeer>>,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), NoReply>, Publish<Silos<KitPeer>>>> maybe_send {
+        ready(Err(request))
+    }
+}}
 
 /// A silo joining or leaving, whatever revision it came with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,12 +312,6 @@ struct Pool {
     network: Option<Network<Self>>,
 }
 
-impl Route<Feed> for Pool {
-    fn host(&self) -> &Host<Feed, Self> {
-        &self.feed
-    }
-}
-
 impl Silo for Pool {
     type Binding = Tokio;
     type Cluster = PoolCluster;
@@ -386,29 +329,13 @@ impl Silo for Pool {
     }
 }
 
-impl Route<SpawnApi<SendTask>> for Pool {
-    fn host(&self) -> &Host<SpawnApi<SendTask>, Self> {
-        &self.spawner
-    }
-}
-
-impl Route<TallyApi> for Pool {
-    fn host(&self) -> &Host<TallyApi, Self> {
-        &self.tallies
-    }
-}
-
-impl Route<StoreApi<Tally>> for Pool {
-    fn host(&self) -> &Host<StoreApi<Tally>, Self> {
-        &self.store
-    }
-}
-
-impl Route<Dir> for Pool {
-    fn host(&self) -> &Host<Dir, Self> {
-        &self.directory
-    }
-}
+teatro_silo::routes!(Pool {
+    Feed => feed,
+    SpawnApi<SendTask> => spawner,
+    TallyApi => tallies,
+    StoreApi<Tally> => store,
+    Dir => directory,
+});
 
 type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
 type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
