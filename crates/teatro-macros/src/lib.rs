@@ -75,6 +75,23 @@ mod message;
 /// fn send<I: teatro::Accepts<M>, M: teatro::Message>() {}
 /// send::<LampApi, Switched>();
 /// ```
+///
+/// `#[interface(private, ..)]` declares an interface that is never
+/// addressed or routed, only implemented by a grain besides its own, such
+/// as the messages its timers deliver to it. It takes no `name`, `version`,
+/// `key`, `placement` or `params`: it is named after its module and trait,
+/// its messages, unless `#[message(name = "..")]` names them, after its
+/// methods, none of them is decoded from a frame, and its key is
+/// uninhabited, so no grain id of it exists:
+///
+/// ```compile_fail,E0308
+/// #[teatro::interface(private)]
+/// trait LampTimers {
+///     fn dim();
+/// }
+///
+/// let _ = teatro::GrainId::<LampTimers>::new(());
+/// ```
 #[proc_macro_attribute]
 pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as syn::ItemTrait);

@@ -43,6 +43,7 @@ struct Args {
     params: Option<Expr>,
     derives: Vec<Path>,
     mailbox: Vec<Path>,
+    private: bool,
 }
 
 fn paths(meta: &ParseNestedMeta<'_>) -> syn::Result<Punctuated<Path, Token![,]>> {
@@ -54,6 +55,8 @@ fn paths(meta: &ParseNestedMeta<'_>) -> syn::Result<Punctuated<Path, Token![,]>>
 impl Args {
     fn parse(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
         if self.krate.parse(meta)? {
+        } else if meta.path.is_ident("private") {
+            self.private = true;
         } else if meta.path.is_ident("name") {
             self.name = Some(meta.value()?.parse()?);
         } else if meta.path.is_ident("version") {
@@ -77,7 +80,7 @@ impl Args {
             })?;
         } else {
             return Err(meta.error(
-                "expected `name`, `version`, `key`, `placement`, `params`, `derive`, `mailbox` or `crate`",
+                "expected `private`, `name`, `version`, `key`, `placement`, `params`, `derive`, `mailbox` or `crate`",
             ));
         }
         Ok(())
@@ -186,12 +189,28 @@ fn fields(method: &TraitItemFn) -> syn::Result<Vec<(&Ident, &Type)>> {
         .collect()
 }
 
+/// How the messages of an interface are named on the wire by default.
+enum Naming {
+    /// After the interface's literal name: `"<interface>.<method>"`.
+    Literal(String),
+    /// After the module and the trait of a private interface.
+    Private(String),
+    /// Each message names itself.
+    Explicit,
+}
+
 /// What generating a message needs from the interface.
 struct Context<'a> {
     krate: &'a Path,
     vis: &'a Visibility,
-    name: Option<String>,
+    naming: Naming,
     derives: &'a [Path],
+}
+
+impl Context<'_> {
+    const fn private(&self) -> bool {
+        matches!(self.naming, Naming::Private(_))
+    }
 }
 
 /// The message struct of `method` and its `Message` impl.
@@ -204,17 +223,21 @@ fn message(
     let Context {
         krate,
         vis,
-        name: interface,
+        naming,
         derives,
     } = cx;
     let ident = pascal(&method.sig.ident);
-    let wire_name = match (&markers.name, interface) {
+    let wire_name = match (&markers.name, naming) {
         (Some(name), _) => quote!(#name),
-        (None, Some(interface)) => {
+        (None, Naming::Literal(interface)) => {
             let name = format!("{interface}.{}", method.sig.ident);
             quote!(#name)
         }
-        (None, None) => {
+        (None, Naming::Private(interface)) => {
+            let name = format!("::{interface}.{}", method.sig.ident);
+            quote!(::core::concat!(::core::module_path!(), #name))
+        }
+        (None, Naming::Explicit) => {
             return Err(syn::Error::new(
                 method.sig.ident.span(),
                 "name the message, `#[message(name = \"...\")]`, when the interface's name is not a literal",
@@ -307,6 +330,7 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
         };
         let wire = markers.wire.unwrap_or(Wire::Request);
         let callback = markers.callback || matches!(wire, Wire::Outcome(_));
+        let wire = if cx.private() { Wire::Local } else { wire };
         entries.push(Entry {
             variant: Variant {
                 ident,
@@ -318,6 +342,68 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
         });
     }
     Ok((entries, generated))
+}
+
+/// The `GrainInterface` items an interface is known by, and how its
+/// messages are named.
+fn identity(args: &mut Args, span: Span) -> syn::Result<(TokenStream, Naming)> {
+    let name = args::required(args.name.take(), span, r#"#[interface(name = "...")]"#)?;
+    let version = args::required(args.version.take(), span, "#[interface(version = N)]")?;
+    let key = args::required(args.key.take(), span, "#[interface(key = K)]")?;
+    let placement = args::required(args.placement.take(), span, "#[interface(placement = P)]")?;
+    let krate = args.krate.path();
+    let params = args.params.as_ref().map(|params| {
+        quote! { const PARAMS: &'static [#krate::InterfaceId] = #params; }
+    });
+    let naming = if let Expr::Lit(ExprLit {
+        lit: Lit::Str(name),
+        ..
+    }) = &name
+    {
+        Naming::Literal(name.value())
+    } else {
+        Naming::Explicit
+    };
+    Ok((
+        quote! {
+            const NAME: &'static str = #name;
+            const VERSION: u16 = #version;
+            #params
+            type Key = #key;
+            type Placement = #placement;
+        },
+        naming,
+    ))
+}
+
+/// The `GrainInterface` items of a private interface: named after its
+/// module and trait, and keyed by nothing, so that no grain id of it
+/// exists and nobody addresses it.
+fn identity_private(args: &Args, item: &ItemTrait) -> syn::Result<(TokenStream, Naming)> {
+    let given = [
+        (args.name.is_some(), "name"),
+        (args.version.is_some(), "version"),
+        (args.key.is_some(), "key"),
+        (args.placement.is_some(), "placement"),
+        (args.params.is_some(), "params"),
+    ];
+    if let Some((_, arg)) = given.iter().find(|(given, _)| *given) {
+        return Err(syn::Error::new(
+            item.ident.span(),
+            format!("a private interface is never addressed: remove `{arg}`"),
+        ));
+    }
+    let krate = args.krate.path();
+    let name = format!("::{}", item.ident);
+    Ok((
+        quote! {
+            const NAME: &'static str = ::core::concat!(::core::module_path!(), #name);
+            const VERSION: u16 = 1;
+            type Key = ::core::convert::Infallible;
+            type Placement = #krate::SiloOnly;
+        },
+        Naming::Private(item.ident.to_string()),
+    ))
 }
 
 /// What the expansion names, gathered once.
@@ -333,25 +419,17 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     let mut args = Args::default();
     syn::meta::parser(|meta| args.parse(&meta)).parse(attr)?;
     let span = item.ident.span();
-    let name = args::required(args.name.take(), span, r#"#[interface(name = "...")]"#)?;
-    let version = args::required(args.version.take(), span, "#[interface(version = N)]")?;
-    let key = args::required(args.key.take(), span, "#[interface(key = K)]")?;
-    let placement = args::required(args.placement.take(), span, "#[interface(placement = P)]")?;
-    let krate = args.krate.path();
-    let literal = if let Expr::Lit(ExprLit {
-        lit: Lit::Str(name),
-        ..
-    }) = &name
-    {
-        Some(name.value())
+    let (identity, naming) = if args.private {
+        identity_private(&args, item)?
     } else {
-        None
+        identity(&mut args, span)?
     };
+    let krate = args.krate.path();
     let (entries, messages) = entries(
         &Context {
             krate,
             vis: &item.vis,
-            name: literal,
+            naming,
             derives: &args.derives,
         },
         item,
@@ -391,11 +469,8 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     let derives = &args.mailbox;
     let derive = (!derives.is_empty()).then(|| quote!(#[derive(#(#derives),*)]));
     let mailbox_doc = format!("Mailbox of [`{ident}`].");
-    let params_const = args.params.as_ref().map(|params| {
-        quote! { const PARAMS: &'static [#krate::InterfaceId] = #params; }
-    });
     let interface = &names.interface;
-    let accepts = accepts(&names, &entries);
+    let accepts = accepts(&names, &entries, !args.private);
     let local = serve(&names, &entries, Flavor::Local);
     let shared = serve(&names, &entries, Flavor::Shared);
 
@@ -413,12 +488,8 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
         }
 
         impl #impl_generics #krate::GrainInterface for #interface #bounds {
-            const NAME: &'static str = #name;
-            const VERSION: u16 = #version;
-            #params_const
-            type Key = #key;
+            #identity
             type Request = #request #params;
-            type Placement = #placement;
         }
 
         #accepts
@@ -429,8 +500,9 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     })
 }
 
-/// `From` and `Accepts` of every message, and the decoding of the mailbox.
-fn accepts(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
+/// `From` and `Accepts` of every message, and, unless the interface is
+/// private, the decoding of the mailbox.
+fn accepts(names: &Names<'_>, entries: &[Entry], decoded: bool) -> TokenStream {
     let Names {
         krate,
         interface,
@@ -468,7 +540,8 @@ fn accepts(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
             wire: variant.wire.clone(),
         })
         .collect();
-    let decode = mailbox::decode_request(request, generics, krate, interface, &wire);
+    let decode =
+        decoded.then(|| mailbox::decode_request(request, generics, krate, interface, &wire));
     quote! {
         #(#each)*
 

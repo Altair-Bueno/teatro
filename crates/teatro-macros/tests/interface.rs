@@ -520,9 +520,8 @@ trait PingerApi {
     fn pings() -> u32;
 }
 
-#[teatro::interface(name = "test.pinger.timers", version = 1, key = (), placement = Anywhere)]
+#[teatro::interface(private)]
 trait PingerTimers {
-    #[local]
     fn tick();
 }
 
@@ -669,6 +668,12 @@ impl<F: Fruit, C> LocalHandle<Activated, C> for Crate<F> {
         self.0 = 100;
         ready(Ok(()))
     }
+}
+
+#[test]
+fn private_interfaces_are_named_after_their_module() {
+    assert_eq!(PingerTimers::NAME, "interface::PingerTimers");
+    assert_eq!(Tick::NAME, "interface::PingerTimers.tick");
 }
 
 #[test]
