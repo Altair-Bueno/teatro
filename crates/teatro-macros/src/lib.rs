@@ -8,9 +8,6 @@
 //!   on a grain, route its interface's mailbox to its handlers.
 //! - [`Message`](macro@Message): implements `Message` for a message declared
 //!   outside an interface, such as one several interfaces accept.
-//! - [`GrainInterface`](macro@GrainInterface) and [`Mailbox`](macro@Mailbox):
-//!   for interfaces whose mailbox is not a list of messages, or whose bounds
-//!   belong on their impls only.
 //!
 //! Every macro names the teatro crate it expands to with `crate = path`,
 //! `::teatro` by default, for crates that depend on `teatro-core` directly.
@@ -27,7 +24,6 @@ use syn::parse_macro_input;
 mod api;
 mod args;
 mod dispatch;
-mod interface;
 mod mailbox;
 mod message;
 
@@ -104,62 +100,6 @@ pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn derive_message(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     message::derive(&input)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-/// Implements `GrainInterface`.
-///
-/// ```ignore
-/// #[derive(GrainInterface)]
-/// #[interface(
-///     name = "hvac.support",
-///     version = 1,
-///     key = (),
-///     request = SupportRequest,
-///     placement = Anywhere,
-/// )]
-/// pub enum SupportApi {}
-/// ```
-///
-/// Every argument but `params` is required: the name and version are what
-/// the interface is known by on the wire, so they never default to the Rust
-/// name. `bounds(T: Bound, ..)` adds where predicates the type itself does
-/// not carry.
-#[proc_macro_derive(GrainInterface, attributes(interface))]
-pub fn derive_grain_interface(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    interface::derive(&input)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-/// Implements, for the request enum of an interface, `From` for each
-/// variant's message, `Accepts` of every message, and `DecodeRequest` for
-/// any codec that decodes them.
-///
-/// ```ignore
-/// #[derive(Debug, Mailbox)]
-/// #[mailbox(interface = InstallationApi)]
-/// pub enum InstallationRequest {
-///     SetDevicePower(SetDevicePower),
-///     #[mailbox(outcome = GetPower)]
-///     PowerReported(PowerReported),
-///     #[mailbox(local)]
-///     Activated(Activated),
-/// }
-/// ```
-///
-/// Every variant holds one message. A variant marked `local` is never
-/// decoded from a frame; one marked `outcome = M` is decoded only as the
-/// outcome of a call with message `M`, from its context and reply. When the
-/// interface has generic parameters the enum lacks, `params(F: Bound)`
-/// declares them. A mailbox marked `local` as a whole never crosses silos
-/// and gets no `DecodeRequest`.
-#[proc_macro_derive(Mailbox, attributes(mailbox))]
-pub fn derive_mailbox(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    mailbox::derive(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

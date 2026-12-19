@@ -1,19 +1,11 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::Data;
-use syn::DeriveInput;
-use syn::Fields;
-use syn::GenericParam;
 use syn::Generics;
 use syn::Ident;
-use syn::Token;
 use syn::Type;
 use syn::parse_quote;
-use syn::punctuated::Punctuated;
-use syn::spanned::Spanned as _;
 
 use crate::args;
-use crate::args::Krate;
 
 /// How a variant's message reaches the grain from another silo.
 #[derive(Clone)]
@@ -30,96 +22,6 @@ pub(crate) struct Variant {
     pub(crate) ident: Ident,
     pub(crate) message: Type,
     pub(crate) wire: Wire,
-}
-
-fn variants(input: &DeriveInput) -> syn::Result<Vec<Variant>> {
-    let Data::Enum(data) = &input.data else {
-        return Err(syn::Error::new(
-            input.ident.span(),
-            "a mailbox is an enum with one variant per message",
-        ));
-    };
-    data.variants
-        .iter()
-        .map(|variant| {
-            let message = match &variant.fields {
-                Fields::Unnamed(fields) if fields.unnamed.len() == 1 => &fields.unnamed[0].ty,
-                Fields::Named(_) | Fields::Unnamed(_) | Fields::Unit => {
-                    return Err(syn::Error::new(
-                        variant.span(),
-                        "a mailbox variant holds exactly one message: `Name(Message)`",
-                    ));
-                }
-            };
-            let mut wire = Wire::Request;
-            args::each(&variant.attrs, "mailbox", |meta| {
-                if meta.path.is_ident("local") {
-                    wire = Wire::Local;
-                } else if meta.path.is_ident("outcome") {
-                    wire = Wire::Outcome(meta.value()?.parse()?);
-                } else {
-                    return Err(meta.error("expected `local` or `outcome = M`"));
-                }
-                Ok(())
-            })?;
-            Ok(Variant {
-                ident: variant.ident.clone(),
-                message: message.clone(),
-                wire,
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
-    let mut krate = Krate::default();
-    let mut interface = None::<Type>;
-    let mut generics = input.generics.clone();
-    let mut local = false;
-    args::each(&input.attrs, "mailbox", |meta| {
-        if krate.parse(&meta)? {
-        } else if meta.path.is_ident("interface") {
-            interface = Some(meta.value()?.parse()?);
-        } else if meta.path.is_ident("local") {
-            local = true;
-        } else if meta.path.is_ident("params") {
-            let content;
-            syn::parenthesized!(content in meta.input);
-            generics
-                .params
-                .extend(Punctuated::<GenericParam, Token![,]>::parse_terminated(
-                    &content,
-                )?);
-        } else {
-            return Err(meta.error("expected `interface`, `params`, `local` or `crate`"));
-        }
-        Ok(())
-    })?;
-    let interface = args::required(interface, input.ident.span(), "#[mailbox(interface = I)]")?;
-    let krate = krate.path();
-    let variants = variants(input)?;
-    let request = &input.ident;
-    let (own, params, bounds) = input.generics.split_for_impl();
-    let (interface_generics, _, interface_bounds) = generics.split_for_impl();
-
-    let each = variants.iter().map(|Variant { ident, message, .. }| {
-        quote! {
-            impl #own ::core::convert::From<#message> for #request #params #bounds {
-                fn from(msg: #message) -> Self {
-                    Self::#ident(msg)
-                }
-            }
-
-            impl #interface_generics #krate::Accepts<#message> for #interface #interface_bounds {}
-        }
-    });
-
-    let decode = (!local).then(|| decode_request(request, &generics, krate, &interface, &variants));
-    Ok(quote! {
-        #(#each)*
-
-        #decode
-    })
 }
 
 /// `DecodeRequest` for `interface`, decoding every variant that crosses silos.

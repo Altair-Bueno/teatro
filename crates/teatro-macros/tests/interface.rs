@@ -26,7 +26,7 @@ use teatro::runtime::Also;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::DecodeError;
-use teatro::runtime::DecodeRequest as _;
+use teatro::runtime::DecodeRequest;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
 
@@ -241,6 +241,14 @@ fn outcomes_are_decoded_from_their_context_and_reply() {
         }
         .into())
     );
+}
+
+#[test]
+fn messages_that_cross_silos_are_named() {
+    let name = <CounterApi as DecodeRequest<Bytes>>::message_name;
+    assert_eq!(name(Fingerprint::message::<Add>()), Some(Add::NAME));
+    assert_eq!(name(Fingerprint::message::<Got>()), Some(Got::NAME));
+    assert_eq!(name(Fingerprint::message::<Poke>()), None);
 }
 
 #[test]
