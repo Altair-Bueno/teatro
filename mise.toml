@@ -60,8 +60,13 @@ run = [
 ]
 
 [tasks.check-embedded]
-description = "Check that the embedded crates build for thumbv7em-none-eabi"
-run = "cargo check -p teatro-embassy --target thumbv7em-none-eabi"
+description = "Check that the embedded crates and the example's no_std libraries build for thumbv7em-none-eabi"
+run = [
+  "cargo check -p teatro-embassy --target thumbv7em-none-eabi",
+  "cargo check -p cloud-to-things-api --target thumbv7em-none-eabi",
+  "cargo check -p cloud-to-things-cloud --target thumbv7em-none-eabi",
+  "cargo check -p cloud-to-things-edge --target thumbv7em-none-eabi",
+]
 
 [tasks.deny]
 description = "Check dependencies for advisories, banned crates and copyleft licences"
