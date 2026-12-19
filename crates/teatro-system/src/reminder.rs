@@ -10,6 +10,7 @@ use teatro_core::Message;
 use teatro_core::NoReply;
 use teatro_core::SiloOnly;
 use teatro_core::Undelivered;
+use teatro_core::runtime::Decodes;
 use teatro_core::runtime::Embed;
 use teatro_core::runtime::Fingerprint;
 use teatro_core::runtime::Pick;
@@ -123,7 +124,8 @@ impl Message for Unregister {
 /// and any silo routing `G` decodes it when the reminder fires. A private
 /// message is stored only if `#[message(name)]` names it, so that it keeps
 /// its fingerprint when its module moves; the reminder of any other is
-/// refused. A silo whose codec cannot encode the grain's messages cannot
+/// refused, at compile time: its interface does not
+/// [`Decodes`](teatro_core::runtime::Decodes) it. A silo whose codec cannot encode the grain's messages cannot
 /// host a grain that asks for this, as with remote sends, and a silo
 /// without a network has no codec to encode with and refuses every
 /// reminder.
@@ -137,7 +139,8 @@ pub trait LocalSetReminder<G: Interfaces>: Activation<Interface = G::Interface> 
         msg: M,
     ) -> impl Future<Output = Result<(), NoReply>>
     where
-        G::Implements: Pick<M, N>,
+        M: Message,
+        G::Implements: Pick<M, N, Interface: Decodes<M>>,
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>;
 }
 
@@ -152,7 +155,8 @@ pub trait SetReminder<G: Interfaces>: Activation<Interface = G::Interface> {
         msg: M,
     ) -> impl Future<Output = Result<(), NoReply>> + Send
     where
-        G::Implements: Pick<M, N>,
+        M: Message,
+        G::Implements: Pick<M, N, Interface: Decodes<M>>,
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>;
 }
 

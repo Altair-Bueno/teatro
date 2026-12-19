@@ -9,9 +9,11 @@ use teatro::Activation as _;
 use teatro::GrainInterface;
 use teatro::Interfaces;
 use teatro::LocalOnSilo;
+use teatro::Message;
 use teatro::NoReply;
 use teatro::OnSilo;
 use teatro::Undelivered;
+use teatro::runtime::Decodes;
 use teatro::runtime::Embed;
 use teatro::runtime::EncodeMail;
 use teatro::runtime::Pick;
@@ -74,7 +76,8 @@ macro_rules! flavor {
                 msg: M,
             ) -> impl Future<Output = Result<(), NoReply>> $($send)*
             where
-                G::Implements: Pick<M, N>,
+                M: Message,
+                G::Implements: Pick<M, N, Interface: Decodes<M>>,
                 G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
             {
                 let register = register_mail::<S, G>(self.silo(), schedule, &G::mail(msg));

@@ -35,6 +35,7 @@ use teatro::runtime::Decode;
 use teatro::runtime::DecodeError;
 use teatro::runtime::DecodeMail;
 use teatro::runtime::DecodeRequest;
+use teatro::runtime::Decodes;
 use teatro::runtime::Embed;
 use teatro::runtime::Encode;
 use teatro::runtime::EncodeMail;
@@ -932,7 +933,8 @@ where
         msg: M,
     ) -> impl Future<Output = Result<(), NoReply>> + Send
     where
-        G::Implements: Pick<M, N>,
+        M: Message,
+        G::Implements: Pick<M, N, Interface: Decodes<M>>,
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
     {
         let stored = G::Implements::encode_mail(&Bytes, &G::mail(msg), &mut [0; 4]);
@@ -946,21 +948,18 @@ where
     }
 }
 
-/// What a handler of [`Pinger`] would do: be reminded to tock, and to
-/// tick.
-async fn set_reminders<C: SetReminder<Pinger>>(cx: &mut C) -> [Result<(), NoReply>; 2] {
+/// What a handler of [`Pinger`] would do: be reminded to tock. Being
+/// reminded to tick, a message no name keeps, does not compile.
+async fn set_reminders<C: SetReminder<Pinger>>(cx: &mut C) -> Result<(), NoReply> {
     let daily = Schedule::Every(Duration::from_hours(24));
-    [
-        cx.remind(ReminderName::new("tock"), daily, Tock).await,
-        cx.remind(ReminderName::new("tick"), daily, Tick).await,
-    ]
+    cx.remind(ReminderName::new("tock"), daily, Tock).await
 }
 
 #[test]
-fn grains_set_reminders_of_their_named_private_messages_only() {
+fn grains_set_reminders_of_their_named_private_messages() {
     let mut cx = RemindingCx(GrainId::new(()), Vec::new());
     let reminded = pollster::block_on(assert_send(set_reminders(&mut cx)));
-    assert_eq!(reminded, [Ok(()), Err(NoReply)]);
+    assert_eq!(reminded, Ok(()));
     assert_eq!(
         cx.1,
         [(ReminderName::new("tock"), Fingerprint::message::<Tock>())]

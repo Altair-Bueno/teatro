@@ -85,10 +85,7 @@ mod message;
 /// as the messages its timers deliver to it. It takes no `name`, `version`,
 /// `key`, `placement` or `params`: it is named after its module and trait,
 /// its messages, unless `#[message(name = "..")]` names them, after its
-/// methods, and its key is uninhabited, so no grain id of it exists. Only
-/// the messages `#[message(name = "..")]` names are decoded from a frame,
-/// such as those a reminder delivers on another silo: a stored message must
-/// keep its name when its module moves:
+/// methods, and its key is uninhabited, so no grain id of it exists:
 ///
 /// ```compile_fail,E0308
 /// #[teatro::interface(private)]
@@ -97,6 +94,66 @@ mod message;
 /// }
 ///
 /// let _ = teatro::GrainId::<LampTimers>::new(());
+/// ```
+///
+/// Only the messages `#[message(name = "..")]` names are decoded from a
+/// frame, such as those a reminder delivers on another silo: a stored
+/// message must keep its name when its module moves. A grain cannot set a
+/// reminder of any other:
+///
+/// ```compile_fail,E0277
+/// use teatro::system::{LocalSetReminder, ReminderName, Schedule};
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// trait LampApi {}
+///
+/// #[teatro::interface(private)]
+/// trait LampTimers {
+///     fn dim();
+/// }
+///
+/// #[derive(teatro::Interfaces)]
+/// #[interfaces(LampTimers)]
+/// struct Lamp;
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
+///     let tonight = Schedule::Once(core::time::Duration::from_hours(8));
+///     let _ = cx.remind(ReminderName::new("dim"), tonight, Dim).await;
+/// }
+/// ```
+///
+/// Named, it is stored, and decoded wherever the reminder fires:
+///
+/// ```
+/// use teatro::system::{LocalSetReminder, ReminderName, Schedule};
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// trait LampApi {}
+///
+/// #[teatro::interface(private)]
+/// trait LampTimers {
+///     #[message(name = "doc.lamp.dim")]
+///     fn dim();
+/// }
+///
+/// #[derive(teatro::Interfaces)]
+/// #[interfaces(LampTimers)]
+/// struct Lamp;
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
+///     let tonight = Schedule::Once(core::time::Duration::from_hours(8));
+///     let _ = cx.remind(ReminderName::new("dim"), tonight, Dim).await;
+/// }
 /// ```
 #[proc_macro_attribute]
 pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
