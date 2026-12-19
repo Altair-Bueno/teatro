@@ -17,7 +17,17 @@
 //! }
 //!
 //! teatro_silo::directory_scenarios!(contract);
+//! teatro_silo::directory_ending_scenarios!(contract);
+//! teatro_silo::directory_naming_scenarios!(contract);
 //! ```
+//!
+//! Every directory runs [`directory_scenarios!`](crate::directory_scenarios).
+//! Those that end leases on a zero renewal, which [`DirectoryApi`] leaves
+//! to the backend, also run
+//! [`directory_ending_scenarios!`](crate::directory_ending_scenarios); and
+//! those that know silos by a stable name
+//! [`directory_naming_scenarios!`](crate::directory_naming_scenarios). A
+//! harness that cannot do either leaves its scenarios out.
 //!
 //! The scenarios ask each silo's directory directly, with no silo around
 //! it, and only assert what [`DirectoryApi`] promises: which silo a lookup
@@ -50,8 +60,8 @@ pub trait DirectoryHarness {
     type Member: DirectoryMember<Peer = Self::Peer>;
 
     /// Open the directory as silo `silo` would, starting it under that
-    /// name: an earlier incarnation of the same name is superseded, and
-    /// everything it held goes with it.
+    /// name where the backend knows names: an earlier incarnation of the
+    /// same name is then superseded, and everything it held goes with it.
     fn open(&mut self, silo: u8) -> impl Future<Output = Self::Member>;
 
     /// End the lease of every silo of the cluster behind their backs, as an
@@ -283,9 +293,9 @@ pub async fn restarted_silos_supersede_their_earlier_incarnation<H: DirectoryHar
     );
 }
 
-/// Expands `$tests!` with every scenario of
-/// [`conformance::directory`](crate::conformance::directory), for a
-/// backend to wrap each in a test.
+/// Expands `$tests!` with the scenarios of
+/// [`conformance::directory`](crate::conformance::directory) that every
+/// directory runs, for a backend to wrap each in a test.
 #[macro_export]
 macro_rules! directory_scenarios {
     ($tests:ident) => {
@@ -295,10 +305,28 @@ macro_rules! directory_scenarios {
             lookups_prefer_holders_then_current_versions,
             advertisements_honour_keys_and_withdrawals,
             claims_fail_until_a_lapsed_lease_is_reported,
-            renewals_of_a_held_lease_succeed,
-            ended_leases_free_their_grains,
-            ending_a_lease_already_gone_succeeds,
-            restarted_silos_supersede_their_earlier_incarnation
+            renewals_of_a_held_lease_succeed
         );
+    };
+}
+
+/// Expands `$tests!` with the scenarios of a directory that ends leases
+/// on a zero [`Renew`](teatro::system::Renew), as a drained silo asks.
+#[macro_export]
+macro_rules! directory_ending_scenarios {
+    ($tests:ident) => {
+        $tests!(
+            ended_leases_free_their_grains,
+            ending_a_lease_already_gone_succeeds
+        );
+    };
+}
+
+/// Expands `$tests!` with the scenarios of a directory that knows silos
+/// by a name they keep across restarts.
+#[macro_export]
+macro_rules! directory_naming_scenarios {
+    ($tests:ident) => {
+        $tests!(restarted_silos_supersede_their_earlier_incarnation);
     };
 }

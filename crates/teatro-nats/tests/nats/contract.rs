@@ -168,6 +168,8 @@ macro_rules! contract {
 }
 
 teatro_silo::directory_scenarios!(contract);
+teatro_silo::directory_ending_scenarios!(contract);
+teatro_silo::directory_naming_scenarios!(contract);
 
 /// Which of the silos advertising a grain a lookup picks is the backend's
 /// policy: this one spreads lookups among them at random.

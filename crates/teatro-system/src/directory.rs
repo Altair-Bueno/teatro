@@ -116,6 +116,12 @@ pub struct Claimed<P>(pub P);
 /// Record that this silo activates grain `key` of `interface`, unless
 /// another silo already holds the activation. This is what guarantees a
 /// single activation per virtual grain.
+///
+/// Once the silo's lease ended, claims fail with
+/// [`NoReply`](teatro_core::NoReply) until a [`Renew`] answered [`Lapsed`]:
+/// a claim made meanwhile would hang from a lease that no longer holds
+/// it, so another silo could take the grain while this one believes it
+/// holds it.
 pub struct Claim<B, P> {
     /// Interface of the grain.
     pub interface: Fingerprint,
