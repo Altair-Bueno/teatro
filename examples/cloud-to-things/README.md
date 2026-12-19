@@ -1,9 +1,23 @@
-# example-cloud-to-things
+# cloud-to-things
 
 Turning an HVAC unit on or off from a cloud API, with teatro. Cloud silos host
 the API and the installations; edge silos host the devices wired to them and
 drive their units. Every silo can show what it does in an OpenTelemetry viewer,
 as it does it: each command is one trace, across every silo it crosses.
+
+## Packages
+
+| Directory | Package                 | What it holds                                                        |
+| --------- | ----------------------- | -------------------------------------------------------------------- |
+| `api`     | `cloud-to-things-api`   | The interfaces and messages every silo and the shell share           |
+| `cloud`   | `cloud-to-things-cloud` | The cloud's grains and, with the `silo` feature, its silo and binary |
+| `edge`    | `cloud-to-things-edge`  | The edge's grains and, with the `silo` feature, its silo and binary  |
+| `silo`    | `cloud-to-things-silo`  | What both silos share: deployment, command line, shell and tracing   |
+
+The grains of both sides know no silo, only the `teatro` traits and the api,
+and build without `std`. The packages are members of the workspace but not
+among its default ones: `cargo build --workspace` builds them, `cargo build`
+does not.
 
 ## Running a cluster
 
