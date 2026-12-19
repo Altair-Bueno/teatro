@@ -254,6 +254,20 @@ pub async fn ended_leases_free_their_grains<H: DirectoryHarness>(mut cluster: H)
     assert_eq!(right.locate(tallies(), 1, b"other").await, Ok(None));
 }
 
+/// A silo that left is gone for good: renewing, advertising and claiming
+/// fail, rather than bringing it back.
+pub async fn left_silos_are_refused<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    assert_eq!(left.leave().await, Ok(()));
+    assert_eq!(left.renew(LEASE).await, Err(NoReply));
+    let advertised = left.advertise(tallies(), 1, Eligible::AnyKey, LEASE).await;
+    assert_eq!(advertised, Err(NoReply));
+    assert_eq!(left.claim(tallies(), b"k").await, Err(NoReply));
+    assert_eq!(left.renew(LEASE).await, Err(NoReply));
+    let mut other = cluster.open(2).await;
+    assert_eq!(other.locate(tallies(), 1, b"k").await, Ok(None));
+}
+
 /// Ending a lease that already ended, as a drained silo does after an
 /// operator revoked it, succeeds.
 pub async fn ending_a_lease_already_gone_succeeds<H: DirectoryHarness>(mut cluster: H) {
@@ -303,6 +317,7 @@ macro_rules! directory_scenarios {
             renewals_of_a_held_lease_succeed,
             ended_leases_free_their_grains,
             ending_a_lease_already_gone_succeeds,
+            left_silos_are_refused,
             restarted_silos_supersede_their_earlier_incarnation
         );
     };

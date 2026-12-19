@@ -29,6 +29,8 @@ use etcd_client::WatchStream;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
+use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -322,8 +324,9 @@ impl Revoker {
 /// Peers of type `P` are written with the codec `C`; keys of type `B`
 /// are the cluster's encoded grain keys.
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
-#[dispatch(reads)]
+#[dispatch(reads(Renew, Advertise<B>))]
 pub struct EtcdDirectory<B, P, C> {
+    left: bool,
     lease: Lease,
     keys: Keys,
     codec: C,
@@ -404,6 +407,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             retry_every: config.retry_every,
             entropy,
             leaving: Vec::new(),
+            left: false,
             types: PhantomData,
         })
     }
@@ -554,6 +558,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         B: AsRef<[u8]>,
         C: Decode<P>,
     {
+        if self.left {
+            return Err(NoReply);
+        }
         let mut client = self.lease.client.clone();
         let key = self.keys.claim(claim.interface, claim.key.as_ref());
         let put = PutOptions::new().with_lease(self.lease.id);
@@ -673,34 +680,24 @@ duplicate! {
         query_trait maybe_send message reply body;
         [LocalQuery] [] [Renew] [Result<(), Lapsed>] [
             let Renew { lease: _ } = msg;
-            let renewal = self.renew();
-            async move { renewal.await.map_err(|_unconfirmed| NoReply) }
-        ];
-        [LocalQuery] [] [Leave] [()] [
-            let Leave = msg;
-            let left = self.leave();
-            async move { left.await.map_err(|_unconfirmed| NoReply) }
+            let renewal = (!self.left).then(|| self.renew());
+            async move { renewal.ok_or(NoReply)?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [LocalQuery] [] [Advertise<B>] [Result<(), Lapsed>] [
-            let renewal = self.advertise(msg);
-            async move { renewal.await.map_err(|_unconfirmed| NoReply) }
+            let renewal = (!self.left || msg.lease.is_zero()).then(|| self.advertise(msg));
+            async move { renewal.ok_or(NoReply)?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
         [LocalQuery] [] [Locate<B, P>] [Option<P>] [self.locate(msg)];
         [Query] [+ Send] [Renew] [Result<(), Lapsed>] [
             let Renew { lease: _ } = msg;
-            let renewal = self.renew();
-            async move { renewal.await.map_err(|_unconfirmed| NoReply) }
-        ];
-        [Query] [+ Send] [Leave] [()] [
-            let Leave = msg;
-            let left = self.leave();
-            async move { left.await.map_err(|_unconfirmed| NoReply) }
+            let renewal = (!self.left).then(|| self.renew());
+            async move { renewal.ok_or(NoReply)?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [Query] [+ Send] [Advertise<B>] [Result<(), Lapsed>] [
-            let renewal = self.advertise(msg);
-            async move { renewal.await.map_err(|_unconfirmed| NoReply) }
+            let renewal = (!self.left || msg.lease.is_zero()).then(|| self.advertise(msg));
+            async move { renewal.ok_or(NoReply)?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [Query] [+ Send] [Release<B>] [()] [self.release(msg)];
@@ -718,6 +715,30 @@ duplicate! {
             _: &mut X,
         ) -> impl Future<Output = Result<reply, NoReply>> maybe_send {
             body
+        }
+    }
+}
+
+duplicate! {
+    [
+        handle_trait maybe_send;
+        [LocalHandle] [];
+        [Handle] [+ Send];
+    ]
+    impl<B, P, C, X> handle_trait<Leave, X> for EtcdDirectory<B, P, C>
+    where
+        B: Send + Sync + 'static,
+        P: Send + Sync + 'static,
+        C: Send + Sync + 'static,
+    {
+        fn handle(
+            &mut self,
+            Leave: Leave,
+            _: &mut X,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            self.left = true;
+            let left = self.leave();
+            async move { left.await.map_err(|_unconfirmed| NoReply) }
         }
     }
 }

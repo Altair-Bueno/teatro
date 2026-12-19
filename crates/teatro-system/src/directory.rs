@@ -87,6 +87,11 @@ impl Message for Renew {
 /// End this silo's lease for good, as a silo that finished draining does:
 /// what it claimed and advertised is free at once, instead of when the
 /// lease would have run out. Leaving a lease that already ended succeeds.
+///
+/// A silo that left is gone for good: the directory refuses its renewals,
+/// advertisements and claims with [`NoReply`](teatro_core::NoReply). To
+/// come back, a silo starts again as a new incarnation, under its name if
+/// it has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Leave;
 
