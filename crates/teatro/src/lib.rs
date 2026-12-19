@@ -17,3 +17,5 @@ pub use teatro_macros::Message;
 #[cfg(feature = "macros")]
 pub use teatro_macros::interface;
 pub use teatro_system as system;
+#[cfg(feature = "testing")]
+pub use teatro_test as testing;

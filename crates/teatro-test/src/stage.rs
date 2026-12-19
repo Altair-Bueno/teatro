@@ -1,0 +1,417 @@
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::fmt;
+use core::future::Future;
+use core::pin::pin;
+use core::task::Context;
+use core::task::Poll;
+use core::task::Waker;
+
+use teatro_core::Grain;
+use teatro_core::GrainInterface;
+use teatro_core::Message;
+use teatro_core::Persistence;
+use teatro_core::runtime::Access;
+use teatro_core::runtime::Dispatch;
+use teatro_core::runtime::LocalDispatch;
+use teatro_core::runtime::Respond;
+
+use crate::context::StageCx;
+
+/// One grain, run turn by turn against a [`StageCx`] that answers what the
+/// grain asks of it with what each turn expects.
+///
+/// The grain is the persisted state: a stage starts from
+/// [`Default`](Stage::new) or from [a given value](Stage::with), and keeps
+/// the grain across turns as an activation does.
+pub struct Stage<G: Grain, T = ()> {
+    grain: G,
+    cx: StageCx<G, T>,
+}
+
+impl<G: Grain + fmt::Debug, T: fmt::Debug> fmt::Debug for Stage<G, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stage")
+            .field("grain", &self.grain)
+            .field("cx", &self.cx)
+            .finish()
+    }
+}
+
+impl<G: Grain + Default> Stage<G> {
+    /// The grain with key `key`, never stored before.
+    #[must_use]
+    pub fn new(key: <G::Interface as GrainInterface>::Key) -> Self {
+        Self::with(G::default(), key)
+    }
+}
+
+impl<G: Grain> Stage<G> {
+    /// The grain with key `key`, as `grain` was stored or created.
+    #[must_use]
+    pub fn with(grain: G, key: <G::Interface as GrainInterface>::Key) -> Self {
+        Self {
+            grain,
+            cx: StageCx::new(key, ()),
+        }
+    }
+}
+
+impl<G: Grain, T> Stage<G, T> {
+    /// Let the grain's clock read `now`.
+    #[must_use]
+    pub fn clock<U>(self, now: U) -> Stage<G, U> {
+        Stage {
+            grain: self.grain,
+            cx: self.cx.at(now),
+        }
+    }
+
+    /// Move the grain's clock to `now`.
+    pub fn set_clock(&mut self, now: T) {
+        self.cx.set_now(now);
+    }
+
+    /// The grain as the last turn left it.
+    pub const fn grain(&self) -> &G {
+        &self.grain
+    }
+
+    /// Prepare a turn that hands `msg` to the grain.
+    pub fn on<M>(&mut self, msg: M) -> Turn<'_, G, T, M>
+    where
+        M: Message,
+        <G::Interface as GrainInterface>::Request: From<M>,
+    {
+        Turn {
+            stage: self,
+            request: <G::Interface as GrainInterface>::Request::from(msg),
+            checks: Vec::new(),
+        }
+    }
+}
+
+/// A test of the outcome of a turn, run once the turn ends.
+type Check<'s, R, E> = Box<dyn FnOnce(&Ran<R, E>) -> Option<String> + 's>;
+
+/// A turn being prepared: the requests the grain is expected to make, what
+/// each gets back, and what the turn must end with. [`run`](Self::run)
+/// runs it.
+#[must_use = "a turn does nothing until it runs"]
+pub struct Turn<'s, G: Grain, T, M: Message> {
+    pub(crate) stage: &'s mut Stage<G, T>,
+    request: <G::Interface as GrainInterface>::Request,
+    checks: Vec<Check<'s, M::Reply, G::Error>>,
+}
+
+impl<G: Grain, T, M: Message> fmt::Debug for Turn<'_, G, T, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Turn")
+            .field("message", &M::NAME)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'s, G: Grain, T, M: Message> Turn<'s, G, T, M> {
+    pub(crate) const fn cx(&mut self) -> &mut StageCx<G, T> {
+        &mut self.stage.cx
+    }
+
+    /// Check the outcome of the turn with `check`, which says what is wrong
+    /// with it, if anything.
+    pub fn check(
+        mut self,
+        check: impl FnOnce(&Ran<M::Reply, G::Error>) -> Option<String> + 's,
+    ) -> Self {
+        self.checks.push(Box::new(check));
+        self
+    }
+
+    /// The turn succeeds with `reply`.
+    pub fn replies(self, reply: M::Reply) -> Self
+    where
+        M::Reply: PartialEq + fmt::Debug,
+        G::Error: fmt::Debug,
+    {
+        self.check(move |ran| match &ran.result {
+            Ok(got) if *got == reply => None,
+            got => Some(format!(
+                "the turn ended with {got:?}, expected Ok({reply:?})"
+            )),
+        })
+    }
+
+    /// The turn fails with `error`, and its caller gets no reply.
+    pub fn fails(self, error: G::Error) -> Self
+    where
+        M::Reply: fmt::Debug,
+        G::Error: PartialEq + fmt::Debug,
+    {
+        self.check(move |ran| match &ran.result {
+            Err(got) if *got == error => None,
+            got => Some(format!(
+                "the turn ended with {got:?}, expected Err({error:?})"
+            )),
+        })
+    }
+
+    /// The turn is a write turn the runtime persists as `persistence` says.
+    pub fn persists(self, persistence: Persistence) -> Self {
+        self.check(move |ran| match ran.persistence {
+            Some(got) if got == persistence => None,
+            got => Some(format!(
+                "the turn persisted as {got:?}, expected Some({persistence:?})"
+            )),
+        })
+    }
+
+    /// The turn is a read turn, which the runtime never saves.
+    pub fn only_reads(self) -> Self {
+        self.check(|ran| {
+            ran.persistence.map(|got| {
+                format!("the turn was a write turn persisted as {got:?}, expected a read turn")
+            })
+        })
+    }
+
+    /// Run the turn, check it, and hand back how it ended.
+    ///
+    /// `F` is the flavour of dispatch the grain derives, [`Shared`] or
+    /// [`Local`], and is inferred.
+    ///
+    /// # Panics
+    ///
+    /// If the grain made a request the turn did not expect, missed one it
+    /// expected, waited on something the stage never answers, or ended in a
+    /// way a check refuses.
+    #[track_caller]
+    pub fn run<F>(self) -> Ran<M::Reply, G::Error>
+    where
+        G: Drive<StageCx<G, T>, Slot, F>,
+    {
+        let Self {
+            stage,
+            request,
+            checks,
+        } = self;
+        stage.cx.persistence = None;
+        let mut slot = Slot::default();
+        let mailbox = G::Mailbox::from(request);
+        let access = G::access(&mailbox);
+        let result = match access {
+            Access::Read => {
+                match poll_once(G::read(&stage.grain, mailbox, &mut stage.cx, &mut slot)) {
+                    Ok(result) => result,
+                    Err(_) => fail(&[format!(
+                        "the grain handed back `{}` from a read turn",
+                        M::NAME
+                    )]),
+                }
+            }
+            Access::Write => poll_once(G::write(
+                &mut stage.grain,
+                mailbox,
+                &mut stage.cx,
+                &mut slot,
+            )),
+        };
+        let persistence = match (access, &result) {
+            (Access::Read, _) => None,
+            (Access::Write, Err(_)) => Some(Persistence::Save),
+            (Access::Write, Ok(())) => Some(stage.cx.persistence.unwrap_or_default()),
+        };
+        let mut failures = stage.cx.script.finish();
+        let result = match result {
+            Ok(()) => match slot.take::<M::Reply>() {
+                Some(reply) => Ok(reply),
+                None => fail(&[format!(
+                    "the turn of `{}` succeeded without a reply",
+                    M::NAME
+                )]),
+            },
+            Err(error) => Err(error),
+        };
+        let ran = Ran {
+            result,
+            persistence,
+        };
+        failures.extend(checks.into_iter().filter_map(|check| check(&ran)));
+        if !failures.is_empty() {
+            fail(&failures);
+        }
+        ran
+    }
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ran<R, E> {
+    /// The reply, or the error that left the caller without one.
+    pub result: Result<R, E>,
+    /// How the runtime persists the turn: `None` for a read turn.
+    pub persistence: Option<Persistence>,
+}
+
+impl<R, E: fmt::Debug> Ran<R, E> {
+    /// The reply of a turn that succeeded.
+    ///
+    /// # Panics
+    ///
+    /// If the turn failed.
+    #[track_caller]
+    pub fn reply(self) -> R {
+        match self.result {
+            Ok(reply) => reply,
+            Err(error) => fail(&[format!("the turn failed with {error:?}")]),
+        }
+    }
+}
+
+impl<R: fmt::Debug, E> Ran<R, E> {
+    /// The error of a turn that failed.
+    ///
+    /// # Panics
+    ///
+    /// If the turn succeeded.
+    #[track_caller]
+    pub fn error(self) -> E {
+        match self.result {
+            Ok(reply) => fail(&[format!("the turn succeeded with {reply:?}")]),
+            Err(error) => error,
+        }
+    }
+}
+
+/// Keeps the reply of a turn.
+#[derive(Default)]
+pub struct Slot(Option<Box<dyn Any + Send>>);
+
+impl fmt::Debug for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Slot").field(&self.0.is_some()).finish()
+    }
+}
+
+impl Slot {
+    fn take<R: 'static>(&mut self) -> Option<R> {
+        self.0.take()?.downcast().ok().map(|reply| *reply)
+    }
+}
+
+impl<M: Message<Reply: Send>> Respond<M> for Slot {
+    fn respond(&mut self, reply: M::Reply) {
+        self.0 = Some(Box::new(reply));
+    }
+}
+
+/// Grains dispatched through [`Dispatch`], for work-stealing executors.
+#[derive(Debug)]
+pub enum Shared {}
+
+/// Grains dispatched through [`LocalDispatch`], for local executors.
+#[derive(Debug)]
+pub enum Local {}
+
+/// Runs a turn of a grain through the dispatch of flavour `F`: [`Shared`]
+/// or [`Local`].
+pub trait Drive<C, R, F>: Grain {
+    /// The requests the grain takes.
+    type Mailbox: From<<Self::Interface as GrainInterface>::Request>;
+
+    /// Whether `request` needs a write turn.
+    fn access(request: &Self::Mailbox) -> Access;
+
+    /// Run a write turn.
+    fn write(
+        &mut self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// Run a read turn, or hand back a write request.
+    fn read(
+        &self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Self::Error>, Self::Mailbox>>;
+}
+
+const fn shared<F: Future + Send>(future: F) -> F {
+    future
+}
+
+impl<G: Dispatch<C, R>, C, R> Drive<C, R, Shared> for G {
+    type Mailbox = <G as Dispatch<C, R>>::Mailbox;
+
+    fn access(request: &Self::Mailbox) -> Access {
+        <G as Dispatch<C, R>>::access(request)
+    }
+
+    fn write(
+        &mut self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), G::Error>> {
+        shared(Dispatch::dispatch(self, request, cx, responder))
+    }
+
+    fn read(
+        &self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Mailbox>> {
+        shared(Dispatch::query(self, request, cx, responder))
+    }
+}
+
+impl<G: LocalDispatch<C, R>, C, R> Drive<C, R, Local> for G {
+    type Mailbox = <G as LocalDispatch<C, R>>::Mailbox;
+
+    fn access(request: &Self::Mailbox) -> Access {
+        <G as LocalDispatch<C, R>>::access(request)
+    }
+
+    fn write(
+        &mut self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), G::Error>> {
+        LocalDispatch::dispatch(self, request, cx, responder)
+    }
+
+    fn read(
+        &self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Mailbox>> {
+        LocalDispatch::query(self, request, cx, responder)
+    }
+}
+
+/// Every request the stage answers resolves at once, so one poll finishes
+/// a turn.
+#[track_caller]
+fn poll_once<F: Future>(future: F) -> F::Output {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => fail(&[String::from(
+            "the turn waited on something the stage never answers",
+        )]),
+    }
+}
+
+/// Fail the test with everything that went wrong.
+#[track_caller]
+#[expect(clippy::panic, reason = "a test library reports failures by panicking")]
+pub(crate) fn fail(failures: &[String]) -> ! {
+    panic!("{}", failures.join("\n"))
+}

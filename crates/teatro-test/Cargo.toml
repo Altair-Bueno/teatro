@@ -1,0 +1,20 @@
+[package]
+name = "teatro-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Run one grain's turns against a scripted context"
+publish = false
+
+[dependencies]
+duplicate = { workspace = true }
+teatro-core = { workspace = true }
+teatro-system = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+teatro = { workspace = true, features = ["macros"] }

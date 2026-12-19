@@ -3137,6 +3137,7 @@ dependencies = [
  "teatro-core",
  "teatro-macros",
  "teatro-system",
+ "teatro-test",
 ]
 
 [[package]]
@@ -3255,6 +3256,16 @@ dependencies = [
  "teatro-core",
  "teatro-macros",
  "xxhash-rust",
+]
+
+[[package]]
+name = "teatro-test"
+version = "0.1.0"
+dependencies = [
+ "duplicate",
+ "teatro",
+ "teatro-core",
+ "teatro-system",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ teatro-etcd = { path = "crates/teatro-etcd", default-features = false }
 teatro-silo = { path = "crates/teatro-silo", default-features = false }
 teatro-std = { path = "crates/teatro-std", default-features = false }
 teatro-system = { path = "crates/teatro-system", default-features = false }
+teatro-test = { path = "crates/teatro-test", default-features = false }
 teatro-tokio = { path = "crates/teatro-tokio", default-features = false }
 teatro-tonic = { path = "crates/teatro-tonic", default-features = false }
 teatro-turso = { path = "crates/teatro-turso", default-features = false }

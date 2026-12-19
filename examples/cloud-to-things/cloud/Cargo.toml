@@ -44,6 +44,9 @@ tokio = { workspace = true, features = [
   "time",
 ], optional = true }
 
+[dev-dependencies]
+teatro = { workspace = true, features = ["macros", "serde", "testing"] }
+
 [[bin]]
 name = "cloud"
 required-features = ["silo"]
