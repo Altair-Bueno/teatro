@@ -340,6 +340,8 @@ where
     S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     shared_bounds
 {
+    type Mailbox = Transmit<Bytes, Peer>;
+
     fn access(_: &Transmit<Bytes, Peer>) -> Access {
         Access::Write
     }

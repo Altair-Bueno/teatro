@@ -306,6 +306,8 @@ where
     >,
     shared_bounds
 {
+    type Mailbox = Transmit<Bytes, Peer>;
+
     fn access(_: &Transmit<Bytes, Peer>) -> Access {
         Access::Write
     }

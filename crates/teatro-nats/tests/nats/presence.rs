@@ -74,6 +74,8 @@ impl<C, R> dispatch_trait<C, R> for Watcher
 where
     R: Respond<Publish<Silos<Peer>>>,
 {
+    type Mailbox = Publish<Silos<Peer>>;
+
     fn access(_: &Publish<Silos<Peer>>) -> Access {
         Access::Write
     }

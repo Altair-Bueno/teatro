@@ -98,6 +98,8 @@ impl Ticks {
 }
 
 impl<C, R: Respond<Tick>> Dispatch<C, R> for Ticks {
+    type Mailbox = TickApiRequest;
+
     fn access(_: &TickApiRequest) -> Access {
         Access::Write
     }

@@ -1,8 +1,12 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::DeriveInput;
+use syn::Ident;
 use syn::Path;
+use syn::Token;
+use syn::Type;
 use syn::parse_quote;
+use syn::punctuated::Punctuated;
 
 use crate::args;
 use crate::args::Krate;
@@ -18,54 +22,131 @@ pub(crate) enum Flavor {
 
 pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenStream> {
     let mut krate = Krate::default();
+    let mut also = Vec::new();
     args::each(&input.attrs, "dispatch", |meta| {
         if krate.parse(&meta)? {
-            Ok(())
+        } else if meta.path.is_ident("also") {
+            let content;
+            syn::parenthesized!(content in meta.input);
+            also.extend(Punctuated::<Type, Token![,]>::parse_terminated(&content)?);
         } else {
-            Err(meta.error("expected `crate`"))
+            return Err(meta.error("expected `also(..)` or `crate`"));
         }
+        Ok(())
     })?;
-    Ok(forward(input, flavor, krate.path()))
+    let parts = Parts::new(input, flavor, krate.path(), &also);
+    Ok(if also.is_empty() {
+        single(&parts)
+    } else {
+        union(&parts)
+    })
 }
 
-/// The dispatch trait of `flavor`, forwarded to the grain's interface, which
-/// serves every grain that handles its messages.
-fn forward(input: &DeriveInput, flavor: Flavor, krate: &Path) -> TokenStream {
-    let runtime = quote!(#krate::runtime);
-    let (dispatch, serve, send) = match flavor {
-        Flavor::Local => (
-            quote!(#runtime::LocalDispatch),
-            quote!(#runtime::LocalServe),
-            None,
-        ),
-        Flavor::Shared => (
-            quote!(#runtime::Dispatch),
-            quote!(#runtime::Serve),
-            Some(quote!(+ ::core::marker::Send)),
-        ),
-    };
-    let mut generics = input.generics.clone();
-    let cx = args::fresh("C", &generics);
-    generics.params.push(parse_quote!(#cx));
-    let responder = args::fresh("R", &generics);
-    generics.params.push(parse_quote!(#responder));
-    let interface = quote!(<Self as #krate::Grain>::Interface);
-    let request = quote!(<#interface as #krate::GrainInterface>::Request);
-    let error = quote!(<Self as #krate::Grain>::Error);
-    let predicates = &mut generics.make_where_clause().predicates;
-    predicates.push(parse_quote!(Self: #krate::Grain));
-    predicates.push(parse_quote!(#interface: #serve<Self, #cx, #responder>));
-    let (impl_generics, _, bounds) = generics.split_for_impl();
-    let (_, params, _) = input.generics.split_for_impl();
-    let grain = &input.ident;
+/// What either expansion names, gathered once.
+struct Parts<'a> {
+    runtime: TokenStream,
+    head: TokenStream,
+    serve: TokenStream,
+    send: Option<TokenStream>,
+    error: TokenStream,
+    interfaces: Vec<Type>,
+    krate: &'a Path,
+    cx: Ident,
+    responder: Ident,
+}
+
+impl<'a> Parts<'a> {
+    fn new(input: &DeriveInput, flavor: Flavor, krate: &'a Path, also: &[Type]) -> Self {
+        let runtime = quote!(#krate::runtime);
+        let (dispatch, serve, send) = match flavor {
+            Flavor::Local => (
+                quote!(#runtime::LocalDispatch),
+                quote!(#runtime::LocalServe),
+                None,
+            ),
+            Flavor::Shared => (
+                quote!(#runtime::Dispatch),
+                quote!(#runtime::Serve),
+                Some(quote!(+ ::core::marker::Send)),
+            ),
+        };
+        let mut generics = input.generics.clone();
+        let cx = args::fresh("C", &generics);
+        generics.params.push(parse_quote!(#cx));
+        let responder = args::fresh("R", &generics);
+        generics.params.push(parse_quote!(#responder));
+        let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
+        let interfaces: Vec<Type> = core::iter::once(own).chain(also.iter().cloned()).collect();
+        let predicates = &mut generics.make_where_clause().predicates;
+        predicates.push(parse_quote!(Self: #krate::Grain));
+        for interface in &interfaces {
+            predicates.push(parse_quote!(#interface: #serve<Self, #cx, #responder>));
+        }
+        let (impl_generics, _, bounds) = generics.split_for_impl();
+        let (_, params, _) = input.generics.split_for_impl();
+        let grain = &input.ident;
+        Self {
+            head: quote!(impl #impl_generics #dispatch<#cx, #responder> for #grain #params #bounds),
+            error: quote!(<Self as #krate::Grain>::Error),
+            runtime,
+            serve,
+            send,
+            interfaces,
+            krate,
+            cx,
+            responder,
+        }
+    }
+
+    /// The `Serve` of `interface` for this grain.
+    fn serving(&self, interface: &Type) -> TokenStream {
+        let Self {
+            serve,
+            cx,
+            responder,
+            ..
+        } = self;
+        quote!(<#interface as #serve<Self, #cx, #responder>>)
+    }
+
+    /// `inner` at `depth` in the grain's mailbox: `Here(..)` wrapped in
+    /// `depth` `There(..)`s.
+    fn place(&self, depth: usize, inner: &TokenStream) -> TokenStream {
+        let runtime = &self.runtime;
+        let mut place = quote!(#runtime::Also::Here(#inner));
+        for _ in 0..depth {
+            place = quote!(#runtime::Also::There(#place));
+        }
+        place
+    }
+}
+
+/// The dispatch trait of a grain with one interface, whose mailbox is that
+/// interface's.
+fn single(parts: &Parts<'_>) -> TokenStream {
+    let Parts {
+        runtime,
+        head,
+        send,
+        error,
+        interfaces,
+        krate,
+        cx,
+        responder,
+        ..
+    } = parts;
+    let own = parts.serving(&interfaces[0]);
+    let request = quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request);
     quote! {
-        impl #impl_generics #dispatch<#cx, #responder> for #grain #params #bounds {
+        #head {
+            type Mailbox = #request;
+
             fn access(request: &#request) -> #runtime::Access {
-                <#interface as #serve<Self, #cx, #responder>>::access(request)
+                #own::access(request)
             }
 
             fn activated() -> ::core::option::Option<#request> {
-                <#interface as #serve<Self, #cx, #responder>>::activated()
+                #own::activated()
             }
 
             fn dispatch(
@@ -74,7 +155,7 @@ fn forward(input: &DeriveInput, flavor: Flavor, krate: &Path) -> TokenStream {
                 cx: &mut #cx,
                 responder: &mut #responder,
             ) -> impl ::core::future::Future<Output = ::core::result::Result<(), #error>> #send {
-                <#interface as #serve<Self, #cx, #responder>>::dispatch(self, request, cx, responder)
+                #own::dispatch(self, request, cx, responder)
             }
 
             fn query(
@@ -85,7 +166,92 @@ fn forward(input: &DeriveInput, flavor: Flavor, krate: &Path) -> TokenStream {
             ) -> impl ::core::future::Future<
                 Output = ::core::result::Result<::core::result::Result<(), #error>, #request>,
             > #send {
-                <#interface as #serve<Self, #cx, #responder>>::query(self, request, cx, responder)
+                #own::query(self, request, cx, responder)
+            }
+        }
+    }
+}
+
+/// The dispatch trait of a grain with several interfaces, whose mailbox is
+/// the union of theirs, each request handed to the interface it belongs to.
+fn union(parts: &Parts<'_>) -> TokenStream {
+    let Parts {
+        runtime,
+        head,
+        error,
+        interfaces,
+        krate,
+        cx,
+        responder,
+        ..
+    } = parts;
+    let mut mailbox = quote!(::core::convert::Infallible);
+    for interface in interfaces.iter().rev() {
+        mailbox = quote!(#runtime::Also<<#interface as #krate::GrainInterface>::Request, #mailbox>);
+    }
+    let mut never = quote!(never);
+    for _ in interfaces {
+        never = quote!(#runtime::Also::There(#never));
+    }
+    let arms = |logic: &dyn Fn(&TokenStream, usize) -> TokenStream| -> Vec<TokenStream> {
+        interfaces
+            .iter()
+            .enumerate()
+            .map(|(depth, interface)| {
+                let pattern = parts.place(depth, &quote!(r));
+                let body = logic(&parts.serving(interface), depth);
+                quote!(#pattern => #body,)
+            })
+            .collect()
+    };
+    let access = arms(&|serving, _| quote!(#serving::access(r)));
+    let dispatch = arms(&|serving, _| quote!(#serving::dispatch(self, r, cx, responder).await));
+    let query = arms(&|serving, depth| {
+        let back = parts.place(depth, &quote!(r));
+        quote!(#serving::query(self, r, cx, responder).await.map_err(|r| #back))
+    });
+    let activated = interfaces.iter().enumerate().map(|(depth, interface)| {
+        let serving = parts.serving(interface);
+        let wrapped = parts.place(depth, &quote!(r));
+        quote!(.or_else(|| #serving::activated().map(|r| #wrapped)))
+    });
+    quote! {
+        #head {
+            type Mailbox = #mailbox;
+
+            fn access(request: &Self::Mailbox) -> #runtime::Access {
+                match request {
+                    #(#access)*
+                    #never => match *never {},
+                }
+            }
+
+            fn activated() -> ::core::option::Option<Self::Mailbox> {
+                ::core::option::Option::None #(#activated)*
+            }
+
+            async fn dispatch(
+                &mut self,
+                request: Self::Mailbox,
+                cx: &mut #cx,
+                responder: &mut #responder,
+            ) -> ::core::result::Result<(), #error> {
+                match request {
+                    #(#dispatch)*
+                    #never => match never {},
+                }
+            }
+
+            async fn query(
+                &self,
+                request: Self::Mailbox,
+                cx: &mut #cx,
+                responder: &mut #responder,
+            ) -> ::core::result::Result<::core::result::Result<(), #error>, Self::Mailbox> {
+                match request {
+                    #(#query)*
+                    #never => match never {},
+                }
             }
         }
     }

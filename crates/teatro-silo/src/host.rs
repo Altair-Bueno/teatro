@@ -193,16 +193,16 @@ impl<S: Silo> Drop for Sink<S> {
 }
 
 /// One request queued for a grain.
-pub struct Envelope<I: GrainInterface, S: Silo> {
+pub struct Envelope<I: GrainInterface, S: Silo, R = <I as GrainInterface>::Request> {
     pub(crate) key: I::Key,
-    pub(crate) request: I::Request,
+    pub(crate) request: R,
     pub(crate) sink: Sink<S>,
     pub(crate) deadline: Option<Duration>,
     #[cfg(feature = "tracing")]
     cause: Option<Cause>,
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for Envelope<I, S> {
+impl<I: GrainInterface, S: Silo, R> fmt::Debug for Envelope<I, S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Envelope")
             .field("key", &self.key)
@@ -212,29 +212,6 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Envelope<I, S> {
 }
 
 impl<I: GrainInterface, S: Silo> Envelope<I, S> {
-    /// A request the engine sends for its own sake, whose turn no span
-    /// records.
-    pub(crate) const fn new(
-        key: I::Key,
-        request: I::Request,
-        sink: Sink<S>,
-        deadline: Option<Duration>,
-    ) -> Self {
-        Self {
-            key,
-            request,
-            sink,
-            deadline,
-            #[cfg(feature = "tracing")]
-            cause: None,
-        }
-    }
-
-    /// [`new`](Self::new), for a request nobody awaits that never expires.
-    pub(crate) const fn internal(key: I::Key, request: I::Request) -> Self {
-        Self::new(key, request, Sink::ignore(), None)
-    }
-
     /// Message `M`, whose turn descends from the span that is current now:
     /// as its child when the sender awaits the reply, and following from it
     /// otherwise.
@@ -249,12 +226,50 @@ impl<I: GrainInterface, S: Silo> Envelope<I, S> {
     {
         Self::new(key, msg.into(), sink, deadline).caused(Some(M::NAME))
     }
+}
+
+impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
+    /// A request the engine sends for its own sake, whose turn no span
+    /// records.
+    pub(crate) const fn new(
+        key: I::Key,
+        request: R,
+        sink: Sink<S>,
+        deadline: Option<Duration>,
+    ) -> Self {
+        Self {
+            key,
+            request,
+            sink,
+            deadline,
+            #[cfg(feature = "tracing")]
+            cause: None,
+        }
+    }
+
+    /// [`new`](Self::new), for a request nobody awaits that never expires.
+    pub(crate) const fn internal(key: I::Key, request: R) -> Self {
+        Self::new(key, request, Sink::ignore(), None)
+    }
 
     /// A request already built that nobody awaits, whose turn descends from
     /// the span that is current now, like [`message`](Self::message). `name`
     /// is its message, if known.
-    pub(crate) fn request(key: I::Key, request: I::Request, name: Option<&'static str>) -> Self {
+    pub(crate) fn request(key: I::Key, request: R, name: Option<&'static str>) -> Self {
         Self::internal(key, request).caused(name)
+    }
+
+    /// This envelope with its request in the mailbox of the grain that
+    /// takes it.
+    pub(crate) fn into_mailbox<T: From<R>>(self) -> Envelope<I, S, T> {
+        Envelope {
+            key: self.key,
+            request: self.request.into(),
+            sink: self.sink,
+            deadline: self.deadline,
+            #[cfg(feature = "tracing")]
+            cause: self.cause,
+        }
     }
 
     #[cfg(not(feature = "tracing"))]

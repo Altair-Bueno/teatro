@@ -535,6 +535,8 @@ duplicate! {
     where
         R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow> maybe_send,
     {
+        type Mailbox = DatabaseRequest;
+
         fn access(_: &DatabaseRequest) -> Access {
             Access::Write
         }
@@ -755,6 +757,8 @@ duplicate! {
             maybe_send,
         R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>> maybe_send,
     {
+        type Mailbox = StoreRequest<G>;
+
         fn access(_: &StoreRequest<G>) -> Access {
             Access::Write
         }

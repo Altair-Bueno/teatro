@@ -106,6 +106,8 @@ duplicate! {
         [Dispatch] [+ Send];
     ]
     impl<C, R: Respond<Tick>> dispatch_trait<C, R> for Ticks {
+        type Mailbox = TickApiRequest;
+
         fn access(_: &TickApiRequest) -> Access {
             Access::Write
         }

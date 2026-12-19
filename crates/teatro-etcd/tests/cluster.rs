@@ -122,6 +122,7 @@ trait TallyApi {
     #[query]
     fn read() -> (u32, u32);
     #[accepts]
+    #[local]
     fn activated(_: Activated);
 }
 
@@ -143,6 +144,8 @@ where
     C: Send,
     R: Respond<Bump> + Respond<Read> + Respond<Activated> + Send,
 {
+    type Mailbox = TallyApiRequest;
+
     fn access(request: &TallyApiRequest) -> Access {
         match request {
             TallyApiRequest::Read(_) => Access::Read,
@@ -223,6 +226,8 @@ impl<C, R> dispatch_trait<C, R> for Watcher
 where
     R: Respond<Publish<Silos<KitPeer>>> maybe_send,
 {
+    type Mailbox = Publish<Silos<KitPeer>>;
+
     fn access(_: &Publish<Silos<KitPeer>>) -> Access {
         Access::Write
     }

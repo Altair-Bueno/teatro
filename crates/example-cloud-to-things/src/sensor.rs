@@ -11,6 +11,7 @@ use teatro::Activated;
 use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
@@ -59,13 +60,12 @@ pub trait SensorApi {
     /// Timer tick: measure, and publish the temperature if it changed.
     #[local]
     fn sample();
-    #[accepts]
-    fn activated(_: Activated);
 }
 
 /// How often the sensor samples, and what it last published. This is the
 /// persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[dispatch(also(LifecycleApi))]
 pub struct Sensor {
     every: Option<Duration>,
     last: Option<Reading>,

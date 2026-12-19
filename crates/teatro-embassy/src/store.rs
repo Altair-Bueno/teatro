@@ -113,6 +113,8 @@ where
     C: Activation<Interface = StoreApi<G>>,
     R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
 {
+    type Mailbox = StoreRequest<G>;
+
     fn access(_: &StoreRequest<G>) -> Access {
         Access::Write
     }

@@ -167,13 +167,14 @@ fn save_after(saves: &mut u32, access: Access) {
 async fn local_turn<G, C, R>(
     grain: &mut G,
     saves: &mut u32,
-    request: <G::Interface as GrainInterface>::Request,
+    request: impl Into<<G as LocalDispatch<C, R>>::Mailbox>,
     cx: &mut C,
     responder: &mut R,
 ) -> Result<(), G::Error>
 where
     G: Virtual + LocalDispatch<C, R>,
 {
+    let request = request.into();
     let access = G::access(&request);
     let outcome = match access {
         Access::Read => match grain.query(request, cx, responder).await {
@@ -194,13 +195,14 @@ fn assert_send<F: Future + Send>(future: F) -> F {
 async fn send_turn<G, C, R>(
     grain: &mut G,
     saves: &mut u32,
-    request: <G::Interface as GrainInterface>::Request,
+    request: impl Into<<G as Dispatch<C, R>>::Mailbox>,
     cx: &mut C,
     responder: &mut R,
 ) -> Result<(), G::Error>
 where
     G: Virtual + Dispatch<C, R>,
 {
+    let request = request.into();
     let access = G::access(&request);
     let outcome = match access {
         Access::Read => match assert_send(grain.query(request, cx, responder)).await {
@@ -216,14 +218,14 @@ where
 /// A turn of a stateless grain: a fresh activation, queries only, never
 /// saved. A write request is handed back, and its caller gets no reply.
 async fn stateless_turn<G, C, R>(
-    request: <G::Interface as GrainInterface>::Request,
+    request: impl Into<G::Mailbox>,
     cx: &mut C,
     responder: &mut R,
-) -> Result<Result<(), G::Error>, <G::Interface as GrainInterface>::Request>
+) -> Result<Result<(), G::Error>, G::Mailbox>
 where
     G: Stateless + Dispatch<C, R>,
 {
-    assert_send(G::default().query(request, cx, responder)).await
+    assert_send(G::default().query(request.into(), cx, responder)).await
 }
 
 /// Cloud silo context for a grain of interface `I`.
@@ -439,7 +441,7 @@ fn installation_saves_power_when_the_device_accepts() {
     run(send_turn(
         &mut installation,
         &mut saves,
-        set.into(),
+        set,
         &mut cx,
         &mut replies,
     ))
@@ -476,7 +478,7 @@ fn installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_is_o
     let result = run(send_turn(
         &mut installation,
         &mut saves,
-        set.into(),
+        set,
         &mut cx,
         &mut replies,
     ));
@@ -509,11 +511,7 @@ fn stateless_gateway_calls_the_installation_named_by_its_own_key() {
         power: Power::Off,
     };
 
-    let outcome = run(stateless_turn::<Gateway, _, _>(
-        post.into(),
-        &mut cx,
-        &mut replies,
-    ));
+    let outcome = run(stateless_turn::<Gateway, _, _>(post, &mut cx, &mut replies));
 
     assert!(matches!(outcome, Ok(Ok(()))));
     let expected = SetDevicePower {
@@ -1440,13 +1438,7 @@ fn known_power(installation: &mut Installation, cx: &mut InstallationCx) -> Opti
     let get = GetDevicePower {
         device: DeviceId(9),
     };
-    let asked = run(send_turn(
-        installation,
-        &mut 0,
-        get.into(),
-        cx,
-        &mut replies,
-    ));
+    let asked = run(send_turn(installation, &mut 0, get, cx, &mut replies));
     asked
         .ok()
         .and(replies.last::<Option<Power>>().copied().flatten())
@@ -1557,7 +1549,7 @@ fn a_continuation_delivers_the_device_power_to_the_installation_later() {
     run(local_turn(
         &mut device,
         &mut 0,
-        SetPower { power: Power::On }.into(),
+        DeviceRequest::from(SetPower { power: Power::On }),
         &mut edge,
         &mut Replies::default(),
     ))
@@ -1891,7 +1883,7 @@ fn an_in_process_continuation_builds_its_outcome_without_a_codec() {
     run(local_turn(
         &mut device,
         &mut 0,
-        SetPower { power: Power::On }.into(),
+        DeviceRequest::from(SetPower { power: Power::On }),
         &mut edge,
         &mut Replies::default(),
     ))

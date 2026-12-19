@@ -547,6 +547,8 @@ duplicate! {
             + Respond<Locate<Bytes, P>>,
         shared_bounds
     {
+        type Mailbox = DirectoryRequest<Bytes, P>;
+
         fn access(request: &DirectoryRequest<Bytes, P>) -> Access {
             match request {
                 DirectoryRequest::Renew(_) | DirectoryRequest::Advertise(_) => Access::Write,

@@ -124,6 +124,8 @@ impl Grain for Doubler {
 impl Stateless for Doubler {}
 
 impl<C, R: Respond<Double>> LocalDispatch<C, R> for Doubler {
+    type Mailbox = Double;
+
     fn access(_: &Double) -> Access {
         Access::Read
     }
@@ -168,6 +170,8 @@ where
         + Respond<Release<Bytes>>
         + Respond<Locate<Bytes, Peer>>,
 {
+    type Mailbox = DirectoryRequest<Bytes, Peer>;
+
     fn access(_: &DirectoryRequest<Bytes, Peer>) -> Access {
         Access::Write
     }

@@ -187,10 +187,14 @@ macro_rules! flavor {
                 }
             }
 
+            /// A request in the mailbox of grain `G`.
+            type Mail<G, S> =
+                Envelope<Of<G>, S, <G as $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>>::Mailbox>;
+
             async fn query_turn<G, S>(
                 silo: &'static S,
                 grain: &G,
-                envelope: Envelope<Of<G>, S>,
+                envelope: Mail<G, S>,
             ) where
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
@@ -212,9 +216,9 @@ macro_rules! flavor {
             async fn read_batch<G, S>(
                 silo: &'static S,
                 grain: &G,
-                first: Envelope<Of<G>, S>,
+                first: Mail<G, S>,
                 inbox: &mut Inbox<Of<G>, S>,
-            ) -> Option<Envelope<Of<G>, S>>
+            ) -> Option<Mail<G, S>>
             where
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
@@ -237,6 +241,7 @@ macro_rules! flavor {
                         }
                         Either::Left(None) => return None,
                         Either::Right(Some(envelope)) => {
+                            let envelope: Mail<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
                                 envelope.sink.fail();
                             } else if G::access(&envelope.request) == Access::Write {
@@ -334,7 +339,7 @@ macro_rules! flavor {
                 mut grain: G,
                 expected: Option<ETag>,
                 unsaved: &mut Unsaved,
-                envelope: Envelope<Of<G>, S>,
+                envelope: Mail<G, S>,
             ) -> Option<(G, Option<ETag>)>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
@@ -389,13 +394,23 @@ macro_rules! flavor {
             }
 
             /// What an activation does next.
-            enum Next<I: GrainInterface, S: Silo> {
+            enum Next<I: GrainInterface, S: Silo, R = <I as GrainInterface>::Request> {
                 /// Run this request.
-                Request(Envelope<I, S>),
+                Request(Envelope<I, S, R>),
                 /// Save the deferred turns: they waited long enough.
                 Flush,
                 /// The inbox is closed and empty.
                 Ended,
+            }
+
+            impl<I: GrainInterface, S: Silo, R> Next<I, S, R> {
+                fn into_mailbox<T: From<R>>(self) -> Next<I, S, T> {
+                    match self {
+                        Self::Request(envelope) => Next::Request(envelope.into_mailbox()),
+                        Self::Flush => Next::Flush,
+                        Self::Ended => Next::Ended,
+                    }
+                }
             }
 
             /// What woke an activation waiting for its next request.
@@ -533,6 +548,7 @@ macro_rules! flavor {
                             &mut retiring,
                         )
                         .await
+                        .into_mailbox()
                     };
                     let envelope = match next {
                         Next::Request(envelope) => envelope,
@@ -798,6 +814,7 @@ macro_rules! flavor {
                 let Some(envelope) = recv(&mut inbox).await else {
                     return;
                 };
+                let envelope: Mail<G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
                     envelope.sink.fail();
                     return;
@@ -864,7 +881,7 @@ macro_rules! flavor {
                     let envelope = match held.take() {
                         Some(envelope) => envelope,
                         None => match recv(&mut inbox).await {
-                            Some(envelope) => envelope,
+                            Some(envelope) => envelope.into_mailbox(),
                             None => return,
                         },
                     };

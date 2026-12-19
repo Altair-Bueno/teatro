@@ -386,6 +386,8 @@ where
     R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
     shared_bounds
 {
+    type Mailbox = StoreRequest<G>;
+
     fn access(_: &StoreRequest<G>) -> Access {
         Access::Read
     }

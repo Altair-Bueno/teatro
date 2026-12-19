@@ -894,6 +894,8 @@ macro_rules! dispatch {
             CodecOf<S>: Encode<I::Key>,
             $($bounds)*
         {
+            type Mailbox = ActivatorRequest<I, S>;
+
             fn access(_: &ActivatorRequest<I, S>) -> Access {
                 Access::Write
             }

@@ -112,6 +112,7 @@ trait TallyApi {
     #[query]
     fn read() -> (u32, u32);
     #[accepts]
+    #[local]
     fn activated(_: Activated);
 }
 
@@ -133,6 +134,8 @@ where
     C: Send,
     R: Respond<Bump> + Respond<Read> + Respond<Activated> + Send,
 {
+    type Mailbox = TallyApiRequest;
+
     fn access(request: &TallyApiRequest) -> Access {
         match request {
             TallyApiRequest::Read(_) => Access::Read,
@@ -247,6 +250,8 @@ where
         + Respond<Locate<Bytes, Peer>>
         + Send,
 {
+    type Mailbox = DirectoryRequest<Bytes, Peer>;
+
     fn access(_: &DirectoryRequest<Bytes, Peer>) -> Access {
         Access::Write
     }
@@ -343,6 +348,8 @@ where
         + Respond<Locate<Bytes, Peer>>
         + Send,
 {
+    type Mailbox = DirectoryRequest<Bytes, Peer>;
+
     fn access(_: &DirectoryRequest<Bytes, Peer>) -> Access {
         Access::Write
     }

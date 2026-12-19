@@ -99,6 +99,8 @@ where
         + Respond<Release<Bytes>>
         + Respond<Locate<Bytes, Peer>>,
 {
+    type Mailbox = DirectoryRequest<Bytes, Peer>;
+
     fn access(_: &DirectoryRequest<Bytes, Peer>) -> Access {
         Access::Write
     }

@@ -97,6 +97,8 @@ impl<R> Dispatch<Cx<Lone, ListenerApi>, R> for Listener
 where
     R: Respond<Listen> + Respond<Unlisten> + Respond<Logged> + Respond<Heard> + Send,
 {
+    type Mailbox = ListenerApiRequest;
+
     fn access(request: &ListenerApiRequest) -> Access {
         match request {
             ListenerApiRequest::Logged(_) => Access::Read,

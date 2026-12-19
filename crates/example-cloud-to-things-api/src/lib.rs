@@ -9,7 +9,6 @@ use core::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Accepts;
-use teatro::Activated;
 use teatro::Anywhere;
 use teatro::GrainInterface;
 use teatro::Message;
@@ -125,9 +124,6 @@ pub trait DeviceApi {
     fn get_power() -> Option<Power>;
     /// Timer tick: read the unit back and re-apply the expected power on drift.
     fn verify_power();
-    /// The device was activated: re-apply its stored power to the unit.
-    #[accepts]
-    fn activated(_: Activated);
 }
 
 /// The link to one HVAC unit, keyed by the device it belongs to. A

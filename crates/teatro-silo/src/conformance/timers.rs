@@ -95,6 +95,7 @@ pub trait BellApi {
     #[local]
     fn listen() -> Struck;
     #[accepts]
+    #[local]
     fn activated(_: Activated);
 }
 
@@ -116,6 +117,8 @@ impl<C, R> LocalDispatch<C, R> for Bell
 where
     R: Respond<Strike> + Respond<Listen> + Respond<Activated>,
 {
+    type Mailbox = BellApiRequest;
+
     fn access(_: &BellApiRequest) -> Access {
         Access::Write
     }

@@ -939,6 +939,8 @@ macro_rules! flavor {
                 S: Route<SpawnApi<$task>>,
                 $($bounds)*
             {
+                type Mailbox = IngressRequest<BufferOf<S>, PeerOf<S>>;
+
                 fn access(_: &IngressRequest<BufferOf<S>, PeerOf<S>>) -> Access {
                     Access::Write
                 }

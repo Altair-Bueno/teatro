@@ -168,6 +168,8 @@ duplicate! {
         [Dispatch] [+ Send];
     ]
     impl<F: Fruit, C, R: Respond<Add> + Respond<Turns>> dispatch_trait<C, R> for Tally<F> {
+        type Mailbox = TallyRequest;
+
         fn access(_: &TallyRequest) -> Access {
             Access::Write
         }

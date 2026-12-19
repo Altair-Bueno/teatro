@@ -447,6 +447,8 @@ where
     R: Respond<Register<Bytes>> + Respond<Unregister>,
     shared_bounds
 {
+    type Mailbox = ReminderRequest<Bytes>;
+
     fn access(_: &ReminderRequest<Bytes>) -> Access {
         Access::Read
     }

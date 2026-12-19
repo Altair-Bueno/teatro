@@ -12,6 +12,7 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Activation;
 use teatro::Grain;
+use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
@@ -72,6 +73,8 @@ impl<C, R> LocalDispatch<C, R> for ConfiguredDevices
 where
     R: Respond<GetVerifyAfter>,
 {
+    type Mailbox = GetVerifyAfter;
+
     fn access(_: &GetVerifyAfter) -> Access {
         Access::Read
     }
@@ -109,6 +112,7 @@ pub const TEMPERATURE_REGISTER: u8 = 0x11;
 
 /// Power last applied to the unit. This is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[dispatch(also(LifecycleApi))]
 pub struct Device {
     power: Option<Power>,
 }

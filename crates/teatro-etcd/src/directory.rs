@@ -732,6 +732,8 @@ duplicate! {
             + Respond<Locate<B, P>>
             maybe_send,
     {
+        type Mailbox = DirectoryRequest<B, P>;
+
         fn access(_: &DirectoryRequest<B, P>) -> Access {
             Access::Read
         }

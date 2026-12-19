@@ -31,6 +31,7 @@ use core::fmt;
 use crate::Activated;
 pub use crate::capability::Capabilities;
 pub use crate::grain::Access;
+pub use crate::grain::Also;
 pub use crate::grain::Dispatch;
 pub use crate::grain::LocalDispatch;
 pub use crate::grain::LocalServe;

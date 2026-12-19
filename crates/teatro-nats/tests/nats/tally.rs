@@ -108,6 +108,8 @@ where
         + Respond<Ballast>
         maybe_send,
 {
+    type Mailbox = TallyApiRequest;
+
     fn access(request: &TallyApiRequest) -> Access {
         if matches!(request, TallyApiRequest::Read(_)) {
             Access::Read

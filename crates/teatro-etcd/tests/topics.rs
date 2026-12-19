@@ -144,6 +144,8 @@ impl<R> Dispatch<Cx<Pool, WatcherApi>, R> for Watcher
 where
     R: Respond<Watch> + Respond<Logged> + Respond<Seen> + Send,
 {
+    type Mailbox = WatcherApiRequest;
+
     fn access(request: &WatcherApiRequest) -> Access {
         match request {
             WatcherApiRequest::Logged(_) => Access::Read,

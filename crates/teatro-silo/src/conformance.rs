@@ -257,6 +257,7 @@ pub trait CounterApi {
     /// context is the counter's own key.
     fn heard(counter: u32, item: u32);
     #[accepts]
+    #[local]
     fn activated(_: Activated);
 }
 
@@ -278,6 +279,8 @@ impl Virtual for Counter {}
 impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Kit<B>, CounterApi>>
     for Counter
 {
+    type Mailbox = CounterApiRequest;
+
     fn access(request: &CounterApiRequest) -> Access {
         match request {
             CounterApiRequest::Get(_)
@@ -470,6 +473,8 @@ where
     C: teatro::Activation<Interface = StoreApi<G>>,
     R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
 {
+    type Mailbox = StoreRequest<G>;
+
     fn access(_: &StoreRequest<G>) -> Access {
         Access::Write
     }
@@ -561,6 +566,8 @@ impl Stateless for Reader {}
 impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder<Kit<B>, WorkerApi>>
     for Reader
 {
+    type Mailbox = WorkerApiRequest;
+
     fn access(request: &WorkerApiRequest) -> Access {
         match request {
             WorkerApiRequest::Total(_) => Access::Read,
@@ -629,6 +636,8 @@ impl Grain for Bus {
 impl Pinned for Bus {}
 
 impl<C: teatro::Activation<Interface = BusApi>, R: Respond<Sense>> LocalDispatch<C, R> for Bus {
+    type Mailbox = BusApiRequest;
+
     fn access(_: &BusApiRequest) -> Access {
         Access::Write
     }
@@ -681,6 +690,8 @@ impl Grain for Echo {
 impl Pinned for Echo {}
 
 impl<B: Binding> LocalDispatch<Cx<Kit<B>, EchoApi>, Responder<Kit<B>, EchoApi>> for Echo {
+    type Mailbox = EchoApiRequest;
+
     fn access(_: &EchoApiRequest) -> Access {
         Access::Read
     }
@@ -742,6 +753,8 @@ impl Virtual for Meter {}
 impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder<Kit<B>, MeterApi>>
     for Meter
 {
+    type Mailbox = MeterApiRequest;
+
     fn access(_: &MeterApiRequest) -> Access {
         Access::Write
     }
@@ -2262,6 +2275,8 @@ duplicate! {
             + Respond<Hang>
             + Respond<Hung>,
     {
+        type Mailbox = KitClaimsRequest;
+
         fn access(_: &KitClaimsRequest) -> Access {
             Access::Write
         }
@@ -2357,6 +2372,8 @@ duplicate! {
             + Respond<Locate<Vec<u8>, KitPeer>>
             shared_bounds,
     {
+        type Mailbox = DirectoryRequest<Vec<u8>, KitPeer>;
+
         fn access(_: &DirectoryRequest<Vec<u8>, KitPeer>) -> Access {
             Access::Write
         }
@@ -2471,6 +2488,8 @@ duplicate! {
         R: Respond<Transmit<Vec<u8>, KitPeer>>,
         shared_bounds
     {
+        type Mailbox = Transmit<Vec<u8>, KitPeer>;
+
         fn access(_: &Transmit<Vec<u8>, KitPeer>) -> Access {
             Access::Write
         }

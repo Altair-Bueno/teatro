@@ -104,6 +104,7 @@ pub use grain::Grain;
 pub use grain::GrainId;
 pub use grain::GrainInterface;
 pub use grain::Handle;
+pub use grain::LifecycleApi;
 pub use grain::LocalHandle;
 pub use grain::LocalQuery;
 pub use grain::Message;

@@ -11,6 +11,7 @@ use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Handle;
+use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
@@ -20,6 +21,7 @@ use teatro::Outcome;
 use teatro::Query;
 use teatro::runtime;
 use teatro::runtime::Access;
+use teatro::runtime::Also;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::DecodeError;
@@ -46,8 +48,6 @@ trait CounterApi {
     fn got(from: u8, count: Result<u32, NoReply>);
     #[local]
     fn poke();
-    #[accepts]
-    fn activated(_: Activated);
 }
 
 impl Outcome<Get> for Got {
@@ -60,7 +60,17 @@ impl From<(u8, Result<u32, NoReply>)> for Got {
     }
 }
 
-type Request = <CounterApi as GrainInterface>::Request;
+type Request = <Counter as runtime::LocalDispatch<(), Replies>>::Mailbox;
+
+/// `msg` in the mailbox of [`Counter`], as a request of its own interface.
+fn mail(msg: impl Into<<CounterApi as GrainInterface>::Request>) -> Request {
+    Also::Here(msg.into())
+}
+
+/// [`Activated`] in the mailbox of [`Counter`], from [`LifecycleApi`].
+fn activated() -> Request {
+    Also::There(Also::Here(runtime::activated()))
+}
 
 /// Numbers as one little-endian byte, and `Get` as nothing.
 struct Bytes;
@@ -97,6 +107,7 @@ impl Decode<Get> for Bytes {
 }
 
 #[derive(Default, LocalDispatch)]
+#[dispatch(also(LifecycleApi))]
 struct Counter {
     total: u32,
     activations: u32,
@@ -234,16 +245,17 @@ fn outcomes_are_decoded_from_their_context_and_reply() {
 #[test]
 fn queries_are_reads_and_the_rest_writes() {
     let access = <Counter as runtime::LocalDispatch<(), Replies>>::access;
-    assert_eq!(access(&Get.into()), Access::Read);
-    assert_eq!(access(&Add { n: 1 }.into()), Access::Write);
-    assert_eq!(access(&Poke.into()), Access::Write);
+    assert_eq!(access(&mail(Get)), Access::Read);
+    assert_eq!(access(&mail(Add { n: 1 })), Access::Write);
+    assert_eq!(access(&mail(Poke)), Access::Write);
+    assert_eq!(access(&activated()), Access::Write);
 }
 
 #[test]
-fn accepting_activated_makes_it_the_first_turn() {
+fn implementing_the_lifecycle_makes_activated_the_first_turn() {
     assert_eq!(
         <Counter as runtime::LocalDispatch<(), Replies>>::activated(),
-        Some(runtime::activated().into())
+        Some(activated())
     );
 }
 
@@ -253,16 +265,15 @@ fn write_turns_run_every_handler_and_reply() {
     let mut replies = Replies::default();
     let mut cx = ();
     let requests: [Request; 6] = [
-        runtime::activated().into(),
-        Add { n: 2 }.into(),
-        Add { n: 3 }.into(),
-        Get.into(),
-        Got {
+        activated(),
+        mail(Add { n: 2 }),
+        mail(Add { n: 3 }),
+        mail(Get),
+        mail(Got {
             from: 1,
             count: Ok(9),
-        }
-        .into(),
-        Poke.into(),
+        }),
+        mail(Poke),
     ];
     for request in requests {
         let turn = runtime::LocalDispatch::dispatch(&mut counter, request, &mut cx, &mut replies);
@@ -291,7 +302,7 @@ fn failed_handlers_send_no_reply() {
     let mut replies = Replies::default();
     let mut cx = ();
     let turn =
-        runtime::LocalDispatch::dispatch(&mut counter, Add { n: 1 }.into(), &mut cx, &mut replies);
+        runtime::LocalDispatch::dispatch(&mut counter, mail(Add { n: 1 }), &mut cx, &mut replies);
     assert_eq!(pollster::block_on(turn), Err(NoReply));
     assert_eq!(replies, Replies::default());
 }
@@ -312,8 +323,9 @@ fn read_turns_answer_queries_and_hand_writes_back() {
             &mut replies,
         ))
     };
-    assert_eq!(query(Get.into()), Ok(Ok(())));
-    assert_eq!(query(Add { n: 1 }.into()), Err(Add { n: 1 }.into()));
+    assert_eq!(query(mail(Get)), Ok(Ok(())));
+    assert_eq!(query(activated()), Err(activated()));
+    assert_eq!(query(mail(Add { n: 1 })), Err(mail(Add { n: 1 })));
     assert_eq!(replies, Replies(vec![Some(4)]));
 }
 

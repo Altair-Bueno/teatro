@@ -174,7 +174,7 @@ pub trait Pinned: Grain {}
 /// Mutating handler for message `M`, given capabilities through context `C`.
 ///
 /// Runs on single-threaded or thread-per-core executors.
-pub trait LocalHandle<M: Message, C>: Grain<Interface: Accepts<M>> {
+pub trait LocalHandle<M: Message, C>: Grain {
     /// Handle one message. The state is saved either way, unless an `Ok`
     /// turn chose otherwise through [`Persist`](crate::Persist); `Err`
     /// means the caller gets no reply.
@@ -186,7 +186,7 @@ pub trait LocalHandle<M: Message, C>: Grain<Interface: Accepts<M>> {
 ///
 /// A local executor can run it too, provided its context implements the
 /// `Send` variants of the capabilities the grain asks for.
-pub trait Handle<M: Message, C>: Grain<Interface: Accepts<M>> + Send {
+pub trait Handle<M: Message, C>: Grain + Send {
     /// Handle one message. The state is saved either way, unless an `Ok`
     /// turn chose otherwise through [`Persist`](crate::Persist); `Err`
     /// means the caller gets no reply.
@@ -199,13 +199,13 @@ pub trait Handle<M: Message, C>: Grain<Interface: Accepts<M>> + Send {
 
 /// Read-only handler for message `M`. Never saves; may interleave with other
 /// queries on the same activation.
-pub trait LocalQuery<M: Message, C>: Grain<Interface: Accepts<M>> {
+pub trait LocalQuery<M: Message, C>: Grain {
     /// Answer one message without changing state.
     fn query(&self, msg: M, cx: &mut C) -> impl Future<Output = Result<M::Reply, Self::Error>>;
 }
 
 /// [`LocalQuery`] for work-stealing executors.
-pub trait Query<M: Message, C>: Grain<Interface: Accepts<M>> + Sync {
+pub trait Query<M: Message, C>: Grain + Sync {
     /// Answer one message without changing state.
     fn query(
         &self,
@@ -251,21 +251,25 @@ pub trait Respond<M: Message> {
 /// can share the activation, and write requests through
 /// [`dispatch`](Self::dispatch), alone.
 pub trait LocalDispatch<C, R>: Grain {
+    /// The requests the grain takes: its interface's mailbox, or the union
+    /// of the mailboxes of every interface it implements.
+    type Mailbox: From<<Self::Interface as GrainInterface>::Request>;
+
     /// Whether `request` needs a write turn.
-    fn access(request: &<Self::Interface as GrainInterface>::Request) -> Access;
+    fn access(request: &Self::Mailbox) -> Access;
 
     /// The request delivered as the first turn of every activation: the
     /// [`Activated`] message, when the interface accepts it. The derive
     /// overrides it for such interfaces.
     #[must_use]
-    fn activated() -> Option<<Self::Interface as GrainInterface>::Request> {
+    fn activated() -> Option<Self::Mailbox> {
         None
     }
 
     /// Run the handler for `request` and send its reply to `responder`.
     fn dispatch(
         &mut self,
-        request: <Self::Interface as GrainInterface>::Request,
+        request: Self::Mailbox,
         cx: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>>;
@@ -274,31 +278,33 @@ pub trait LocalDispatch<C, R>: Grain {
     /// `responder`. A write request is handed back as `Err`, unhandled.
     fn query(
         &self,
-        request: <Self::Interface as GrainInterface>::Request,
+        request: Self::Mailbox,
         cx: &mut C,
         responder: &mut R,
-    ) -> impl Future<
-        Output = Result<Result<(), Self::Error>, <Self::Interface as GrainInterface>::Request>,
-    >;
+    ) -> impl Future<Output = Result<Result<(), Self::Error>, Self::Mailbox>>;
 }
 
 /// [`LocalDispatch`] for work-stealing executors.
 pub trait Dispatch<C, R>: Grain + Send + Sync {
+    /// The requests the grain takes: its interface's mailbox, or the union
+    /// of the mailboxes of every interface it implements.
+    type Mailbox: From<<Self::Interface as GrainInterface>::Request> + Send;
+
     /// Whether `request` needs a write turn.
-    fn access(request: &<Self::Interface as GrainInterface>::Request) -> Access;
+    fn access(request: &Self::Mailbox) -> Access;
 
     /// The request delivered as the first turn of every activation: the
     /// [`Activated`] message, when the interface accepts it. The derive
     /// overrides it for such interfaces.
     #[must_use]
-    fn activated() -> Option<<Self::Interface as GrainInterface>::Request> {
+    fn activated() -> Option<Self::Mailbox> {
         None
     }
 
     /// Run the handler for `request` and send its reply to `responder`.
     fn dispatch(
         &mut self,
-        request: <Self::Interface as GrainInterface>::Request,
+        request: Self::Mailbox,
         cx: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
@@ -307,12 +313,10 @@ pub trait Dispatch<C, R>: Grain + Send + Sync {
     /// `responder`. A write request is handed back as `Err`, unhandled.
     fn query(
         &self,
-        request: <Self::Interface as GrainInterface>::Request,
+        request: Self::Mailbox,
         cx: &mut C,
         responder: &mut R,
-    ) -> impl Future<
-        Output = Result<Result<(), Self::Error>, <Self::Interface as GrainInterface>::Request>,
-    > + Send;
+    ) -> impl Future<Output = Result<Result<(), Self::Error>, Self::Mailbox>> + Send;
 }
 
 /// Routes the mailbox of interface `Self` to the handlers of grain `G`.
@@ -401,6 +405,110 @@ impl Activated {
 impl Message for Activated {
     const NAME: &'static str = "teatro.activated";
     type Reply = ();
+}
+
+/// The interface of the activation lifecycle, which a grain implements
+/// besides its own to receive [`Activated`] as the first turn of every
+/// activation. Only runtimes send it, so it is never decoded from a frame
+/// and grains reach it through no reference.
+#[derive(Debug)]
+pub enum LifecycleApi {}
+
+impl GrainInterface for LifecycleApi {
+    const NAME: &'static str = "teatro.lifecycle";
+    const VERSION: u16 = 1;
+    type Key = ();
+    type Request = Activated;
+    type Placement = crate::SiloOnly;
+}
+
+impl Accepts<Activated> for LifecycleApi {}
+
+impl<G, C, R> LocalServe<G, C, R> for LifecycleApi
+where
+    G: LocalHandle<Activated, C>,
+    R: Respond<Activated>,
+{
+    fn access(_: &Activated) -> Access {
+        Access::Write
+    }
+
+    fn activated() -> Option<Activated> {
+        Some(Activated::new())
+    }
+
+    async fn dispatch(
+        grain: &mut G,
+        request: Activated,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<(), G::Error> {
+        grain.handle(request, cx).await?;
+        responder.respond(());
+        Ok(())
+    }
+
+    fn query(
+        _: &G,
+        request: Activated,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Activated>> {
+        core::future::ready(Err(request))
+    }
+}
+
+impl<G, C, R> Serve<G, C, R> for LifecycleApi
+where
+    G: Handle<Activated, C> + Sync,
+    G::Error: Send,
+    C: Send,
+    R: Respond<Activated> + Send,
+{
+    fn access(_: &Activated) -> Access {
+        Access::Write
+    }
+
+    fn activated() -> Option<Activated> {
+        Some(Activated::new())
+    }
+
+    async fn dispatch(
+        grain: &mut G,
+        request: Activated,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<(), G::Error> {
+        grain.handle(request, cx).await?;
+        responder.respond(());
+        Ok(())
+    }
+
+    fn query(
+        _: &G,
+        request: Activated,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Activated>> + Send {
+        core::future::ready(Err(request))
+    }
+}
+
+/// The mailbox of a grain that implements several interfaces: a request
+/// of the first interface, `Here`, or of one of the rest, `There`. The
+/// list ends with [`Infallible`](core::convert::Infallible).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Also<H, T> {
+    /// A request of the first interface.
+    Here(H),
+    /// A request of one of the other interfaces.
+    There(T),
+}
+
+impl<H, T> From<H> for Also<H, T> {
+    fn from(request: H) -> Self {
+        Self::Here(request)
+    }
 }
 
 /// Capability: the identity of the running activation.

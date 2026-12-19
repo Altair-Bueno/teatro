@@ -167,6 +167,8 @@ where
     C: Send,
     R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow> + Send,
 {
+    type Mailbox = DatabaseRequest;
+
     fn access(_: &DatabaseRequest) -> Access {
         Access::Read
     }

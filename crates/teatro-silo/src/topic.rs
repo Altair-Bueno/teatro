@@ -485,6 +485,8 @@ macro_rules! flavor {
             Cx<S, TopicApi<T>>: $messenger<StreamApi<T>, Publish<T>>,
             $($common)*
         {
+            type Mailbox = Publish<T>;
+
             fn access(_: &Publish<T>) -> Access {
                 Access::Read
             }
@@ -523,6 +525,8 @@ macro_rules! flavor {
             Cx<S, StreamApi<T>>: $on_silo<FanoutApi<T>, Spread<T>> + $on_silo<FanoutApi<T>, Reaches>,
             $($common)*
         {
+            type Mailbox = StreamRequest<T>;
+
             fn access(request: &StreamRequest<T>) -> Access {
                 match request {
                     StreamRequest::Publish(_) => Access::Read,
@@ -593,6 +597,8 @@ macro_rules! flavor {
             $($common)*
             $($frames)*
         {
+            type Mailbox = FanoutRequest<T>;
+
             fn access(_: &FanoutRequest<T>) -> Access {
                 Access::Read
             }
@@ -663,6 +669,8 @@ macro_rules! flavor {
             $($common)*
             $($deliver)*
         {
+            type Mailbox = SubscribersRequest<T, J::Key, M::Context>;
+
             fn access(request: &SubscribersRequest<T, J::Key, M::Context>) -> Access {
                 match request {
                     SubscribersRequest::Publish(_) => Access::Read,

@@ -114,6 +114,8 @@ where
     I: GrainInterface<Key: Hash, Request: Clone>,
     R: Respond<Start<I>> + Respond<Stop>,
 {
+    type Mailbox = TimerRequest<I>;
+
     fn access(_: &TimerRequest<I>) -> Access {
         Access::Write
     }

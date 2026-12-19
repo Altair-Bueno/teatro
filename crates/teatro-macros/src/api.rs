@@ -300,10 +300,7 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
             generated.extend(tokens);
             (ident.clone(), parse_quote!(#ident))
         };
-        let mut wire = markers.wire.unwrap_or(Wire::Request);
-        if ident == "Activated" {
-            wire = Wire::Local;
-        }
+        let wire = markers.wire.unwrap_or(Wire::Request);
         entries.push(Entry {
             variant: Variant {
                 ident,
@@ -587,16 +584,6 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> TokenStream {
     let access_reads = (!reads.is_empty()).then(|| quote!(#(#reads)|* => #runtime::Access::Read,));
     let access_writes =
         (!writes.is_empty()).then(|| quote!(#(#writes)|* => #runtime::Access::Write,));
-    let activated = entries
-        .iter()
-        .any(|entry| entry.variant.ident == "Activated")
-        .then(|| {
-            quote! {
-                fn activated() -> ::core::option::Option<Self::Request> {
-                    ::core::option::Option::Some(::core::convert::From::from(#runtime::activated()))
-                }
-            }
-        });
     let turns = entries.iter().map(|Entry { variant, read }| {
         let (ident, message) = (&variant.ident, &variant.message);
         let call = if *read {
@@ -640,8 +627,6 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> TokenStream {
                     #never_ref
                 }
             }
-
-            #activated
 
             async fn dispatch(
                 grain: &mut #grain,

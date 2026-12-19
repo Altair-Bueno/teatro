@@ -209,6 +209,8 @@ fn respond<S: Silo>(request: &CallsRequest<S>, responder: &mut Responder<S, Call
 }
 
 impl<S: Silo> LocalDispatch<Cx<S, CallsApi<S>>, Responder<S, CallsApi<S>>> for Calls<S> {
+    type Mailbox = CallsRequest<S>;
+
     fn access(_: &CallsRequest<S>) -> Access {
         Access::Write
     }
@@ -240,6 +242,8 @@ where
     Self: Send + Sync,
     CallsRequest<S>: Send,
 {
+    type Mailbox = CallsRequest<S>;
+
     fn access(_: &CallsRequest<S>) -> Access {
         Access::Write
     }

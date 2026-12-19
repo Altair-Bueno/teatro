@@ -55,6 +55,8 @@ impl<S> LocalDispatch<Cx<S, SpawnApi<LocalTask>>, Responder<S, SpawnApi<LocalTas
 where
     S: Silo<Binding: SpawnLocal>,
 {
+    type Mailbox = Run<LocalTask>;
+
     fn access(_: &Run<LocalTask>) -> Access {
         Access::Write
     }
@@ -89,6 +91,8 @@ impl<S> Dispatch<Cx<S, SpawnApi<SendTask>>, Responder<S, SpawnApi<SendTask>>> fo
 where
     S: Silo<Binding: Spawn> + Sync,
 {
+    type Mailbox = Run<SendTask>;
+
     fn access(_: &Run<SendTask>) -> Access {
         Access::Write
     }

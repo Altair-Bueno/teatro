@@ -174,6 +174,8 @@ where
         + Respond<Seen>
         + Send,
 {
+    type Mailbox = ListenerApiRequest;
+
     fn access(request: &ListenerApiRequest) -> Access {
         match request {
             ListenerApiRequest::Logged(_) | ListenerApiRequest::Missed(_) => Access::Read,

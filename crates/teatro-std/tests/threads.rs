@@ -84,6 +84,8 @@ impl Grain for Counter {
 impl Virtual for Counter {}
 
 impl<C, R: Respond<Add>> Dispatch<C, R> for Counter {
+    type Mailbox = CounterApiRequest;
+
     fn access(_: &CounterApiRequest) -> Access {
         Access::Write
     }
@@ -136,6 +138,8 @@ where
     C: Activation<Interface = FrontApi> + Caller<CounterApi, Add> + Send,
     R: Respond<Add> + Send,
 {
+    type Mailbox = FrontApiRequest;
+
     fn access(_: &FrontApiRequest) -> Access {
         Access::Read
     }
