@@ -68,6 +68,7 @@ use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
+use teatro_silo::pick_advertiser;
 use tokio::sync::mpsc;
 
 use crate::EtcdConfig;
@@ -174,7 +175,9 @@ impl Keys {
 }
 
 fn ttl_seconds(ttl: Duration) -> i64 {
-    let whole = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
+    let whole = ttl
+        .as_secs()
+        .saturating_add(u64::from(ttl.subsec_nanos() > 0));
     i64::try_from(whole.max(1)).unwrap_or(i64::MAX)
 }
 
@@ -613,21 +616,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                 .collect(),
             _ => Vec::new(),
         };
-        let current: Vec<&[u8]> = eligible
-            .iter()
-            .filter(|&&(version, _)| version >= locate.version)
-            .map(|&(_, peer)| peer)
-            .collect();
-        let pool = if current.is_empty() {
-            eligible.iter().map(|&(_, peer)| peer).collect()
-        } else {
-            current
-        };
-        let Some(count) = u64::try_from(pool.len()).ok().filter(|&count| count > 0) else {
-            return Ok(None);
-        };
-        let pick = usize::try_from((self.entropy)() % count).unwrap_or(0);
-        pool.get(pick).map(|peer| self.decode(peer)).transpose()
+        pick_advertiser(eligible, locate.version, (self.entropy)())
+            .map(|peer| self.decode(peer))
+            .transpose()
     }
 }
 
@@ -1153,5 +1144,58 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 tokio::time::sleep(self.retry_every).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use teatro::runtime::Fingerprint;
+    use teatro::system::Eligible;
+
+    use super::Keys;
+    use super::eligibility;
+    use super::record;
+    use super::split_record;
+    use super::ttl_seconds;
+
+    #[test]
+    fn records_read_back_what_was_recorded() {
+        for peer in [&b""[..], b"\0silo"] {
+            assert_eq!(split_record(&record(-7, peer)), Some((-7, peer)));
+        }
+        assert_eq!(split_record(b"1234567"), None);
+    }
+
+    #[test]
+    fn leases_round_up_to_whole_seconds_of_at_least_one() {
+        assert_eq!(ttl_seconds(Duration::ZERO), 1);
+        assert_eq!(ttl_seconds(Duration::from_millis(1_001)), 2);
+        assert_eq!(ttl_seconds(Duration::from_secs(30)), 30);
+        assert_eq!(ttl_seconds(Duration::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn keys_are_laid_out_under_prefix_and_cluster() {
+        let keys = Keys::new("/teatro/", "/prod/");
+        let interface = Fingerprint::from(0xab);
+        assert_eq!(keys.silos(), "/teatro/prod/silos/");
+        assert_eq!(keys.leader(), "/teatro/prod/presence/leader");
+        assert_eq!(keys.cursor(), "/teatro/prod/presence/cursor");
+        assert_eq!(
+            keys.adverts(interface),
+            "/teatro/prod/advertise/00000000000000ab/"
+        );
+        assert_eq!(
+            keys.claim(interface, b"\x01/"),
+            "/teatro/prod/claims/00000000000000ab/012f"
+        );
+    }
+
+    #[test]
+    fn eligibility_names_any_key_or_the_key_in_hex() {
+        assert_eq!(eligibility(&Eligible::<&[u8]>::AnyKey), "any");
+        assert_eq!(eligibility(&Eligible::Key(b"\xff\x00")), "key-ff00");
     }
 }

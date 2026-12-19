@@ -145,6 +145,7 @@ pub use cluster::Sends;
 pub use cluster::Standalone;
 pub use cluster::Undeliverable;
 pub use cluster::Unencodable;
+pub use cluster::pick_advertiser;
 pub use config::ClusterConfig;
 pub use config::HostConfig;
 pub use config::SiloConfig;

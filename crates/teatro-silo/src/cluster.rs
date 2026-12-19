@@ -4,6 +4,7 @@
 
 mod calls;
 mod ingress;
+mod lookup;
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -24,6 +25,7 @@ pub(crate) use ingress::outcome_frame;
 pub(crate) use ingress::route;
 pub(crate) use ingress::sender;
 pub(crate) use ingress::shared;
+pub use lookup::pick_advertiser;
 use teatro::Anywhere;
 use teatro::GrainInterface;
 use teatro::Message;
