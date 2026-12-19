@@ -395,7 +395,7 @@ fn every_request_is_a_write_turn_and_query_hands_it_back() {
         &mut store.cx(1),
         &mut Replies::default(),
     ));
-    assert!(handed_back.is_err());
+    assert!(matches!(handed_back, Err(StoreRequest::Load(_))));
 }
 
 #[test]
