@@ -341,19 +341,17 @@ fn memory() -> Fixture {
 }
 
 #[test]
-fn every_request_is_a_write_turn() {
+fn every_request_is_a_write_turn_and_query_hands_it_back() {
     let fixture = memory();
     let store = fixture.grain::<Counter>();
-    for ran in [
-        store.stage(1).on(Load::new()).run::<Local>().persistence,
-        store
-            .stage(1)
-            .on(Clear::new(ETag(1)))
-            .run::<Local>()
-            .persistence,
-    ] {
-        assert_eq!(ran, Some(Persistence::Save));
-    }
+    store
+        .stage(1)
+        .on(Load::new())
+        .persists(Persistence::Save)
+        .run::<Local>();
+    store.stage(1).on(Load::new()).hands_back::<Local>();
+    store.stage(1).on(Load::new()).hands_back::<Shared>();
+    store.stage(1).on(Clear::new(ETag(1))).hands_back::<Local>();
 }
 
 #[test]

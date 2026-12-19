@@ -9,11 +9,9 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use teatro::Activated;
-use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Dispatch;
 use teatro::Grain;
-use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::Interfaces;
@@ -35,13 +33,10 @@ use teatro::runtime::Decode;
 use teatro::runtime::DecodeError;
 use teatro::runtime::DecodeMail;
 use teatro::runtime::DecodeRequest;
-use teatro::runtime::Decodes;
-use teatro::runtime::Embed;
 use teatro::runtime::Encode;
-use teatro::runtime::EncodeMail;
+use teatro::runtime::EncodeMail as _;
 use teatro::runtime::EncodeRequest as _;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::Pick;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
@@ -357,17 +352,11 @@ fn read_turns_answer_queries_and_hand_writes_back() {
         total: 4,
         ..Counter::default()
     };
-    let mut slot = Slot::default();
-    let mut cx = ();
-    let mut query = |request: Request| {
-        pollster::block_on(runtime::LocalDispatch::query(
-            &counter, request, &mut cx, &mut slot,
-        ))
-    };
-    assert_eq!(query(mail(Get)), Ok(Ok(())));
-    assert_eq!(query(activated()), Err(activated()));
-    assert_eq!(query(mail(Add { n: 1 })), Err(mail(Add { n: 1 })));
-    assert_eq!(slot.take::<u32>(), Some(4));
+    let mut stage = Stage::with(counter, 1);
+    stage.on(Get).replies(4).only_reads().run();
+    stage.deliver(runtime::activated()).hands_back();
+    stage.on(Add { n: 1 }).hands_back();
+    assert_eq!(stage.grain().total, 4);
 }
 
 /// A grain for work-stealing executors.
@@ -409,14 +398,9 @@ fn shared_turns_are_send() {
         .replies(6)
         .only_reads()
         .run::<teatro::testing::Shared>();
-    let (mut cx, mut slot) = ((), Slot::default());
-    let turn = assert_send(runtime::Dispatch::query(
-        &Shared(6),
-        Add { n: 1 }.into(),
-        &mut cx,
-        &mut slot,
-    ));
-    assert_eq!(pollster::block_on(turn), Err(Add { n: 1 }.into()));
+    Stage::with(Shared(6), 1)
+        .on(Add { n: 1 })
+        .hands_back::<teatro::testing::Shared>();
 }
 
 trait Fruit: 'static {}
@@ -546,6 +530,9 @@ trait PingerApi {
     /// Tick once, and tock every two seconds.
     #[local]
     fn arm();
+    /// Be reminded to tock every day.
+    #[local]
+    fn remind();
 }
 
 #[teatro::interface(private)]
@@ -620,6 +607,14 @@ impl<C: Send> Handle<Activated, C> for Pinger {
     }
 }
 
+/// Being reminded to tick, a message no name keeps, does not compile.
+impl<C: SetReminder<Self> + Send> Handle<Remind, C> for Pinger {
+    async fn handle(&mut self, Remind: Remind, cx: &mut C) -> Result<(), NoReply> {
+        let daily = Schedule::Every(Duration::from_hours(24));
+        cx.remind(ReminderName::new("tock"), daily, Tock).await
+    }
+}
+
 impl<C: SetTimer<Self>> Handle<Arm, C> for Pinger {
     async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), NoReply> {
         cx.after("tick", Duration::from_secs(1), Tick).await?;
@@ -639,6 +634,7 @@ fn shared_grains_serve_every_interface_they_implement() {
         .persists(Persistence::Save)
         .run();
     stage.on(Pings).replies(1).only_reads().run();
+    stage.deliver(Tick).hands_back();
 
     let grain = stage.grain();
     assert_eq!((grain.pings, grain.ticks, grain.activations), (1, 1, 1));
@@ -786,60 +782,19 @@ fn unnamed_private_messages_stay_on_their_silo() {
     assert_eq!(name(Fingerprint::message::<Tick>()), None);
 }
 
-/// The context of a [`Pinger`], keeping the reminders it sets as a silo
-/// stores them.
-struct RemindingCx(GrainId<PingerApi>, Vec<(ReminderName, Fingerprint)>);
-
-impl Activation for RemindingCx {
-    type Interface = PingerApi;
-
-    fn id(&self) -> &GrainId<PingerApi> {
-        &self.0
-    }
-}
-
-impl<G> SetReminder<G> for RemindingCx
-where
-    G: Interfaces<Interface = PingerApi, Implements: EncodeMail<Bytes>>,
-{
-    fn remind<M, N>(
-        &mut self,
-        name: ReminderName,
-        _: Schedule,
-        msg: M,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send
-    where
-        M: Message,
-        G::Implements: Pick<M, N, Interface: Decodes<M>>,
-        G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
-    {
-        let stored = G::Implements::encode_mail(&Bytes, &G::mail(msg), &mut [0; 4]);
-        ready(match stored {
-            Some((message, Ok(_))) => {
-                self.1.push((name, message));
-                Ok(())
-            }
-            Some((_, Err(()))) | None => Err(NoReply),
-        })
-    }
-}
-
-/// What a handler of [`Pinger`] would do: be reminded to tock. Being
-/// reminded to tick, a message no name keeps, does not compile.
-async fn set_reminders<C: SetReminder<Pinger>>(cx: &mut C) -> Result<(), NoReply> {
-    let daily = Schedule::Every(Duration::from_hours(24));
-    cx.remind(ReminderName::new("tock"), daily, Tock).await
-}
-
 #[test]
 fn grains_set_reminders_of_their_named_private_messages() {
-    let mut cx = RemindingCx(GrainId::new(()), Vec::new());
-    let reminded = pollster::block_on(assert_send(set_reminders(&mut cx)));
-    assert_eq!(reminded, Ok(()));
-    assert_eq!(
-        cx.1,
-        [(ReminderName::new("tock"), Fingerprint::message::<Tock>())]
-    );
+    let tock = ReminderName::new("tock");
+    let mut stage = Stage::<Pinger>::new(());
+    stage
+        .on(Remind)
+        .sets_reminder(tock, Schedule::Every(Duration::from_hours(24)))
+        .replies(())
+        .run();
+
+    stage.fire(tock).run();
+
+    assert_eq!(stage.grain().ticks, 10);
 }
 
 /// Neither `Debug` nor `Default`: the interface over it needs neither.

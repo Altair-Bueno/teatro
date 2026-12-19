@@ -15,6 +15,7 @@ use teatro_core::ForKey;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
+use teatro_core::Interfaces;
 use teatro_core::LocalCallInto;
 use teatro_core::LocalCaller;
 use teatro_core::LocalForKey;
@@ -32,8 +33,17 @@ use teatro_core::Receives;
 use teatro_core::Remote;
 use teatro_core::SingleActivation;
 use teatro_core::Undelivered;
+use teatro_core::runtime::Decodes;
+use teatro_core::runtime::Embed;
+use teatro_core::runtime::Pick;
 use teatro_system::Delivery;
+use teatro_system::Forget;
+use teatro_system::LocalForget;
+use teatro_system::LocalSetReminder;
 use teatro_system::LocalSubscriptions;
+use teatro_system::ReminderName;
+use teatro_system::Schedule;
+use teatro_system::SetReminder;
 use teatro_system::Subscriptions;
 use teatro_system::Topic;
 
@@ -192,6 +202,21 @@ impl<G: Grain, T> StageCx<G, T> {
     }
 }
 
+/// What setting a reminder passes: its name, its schedule and the request
+/// it delivers.
+pub(crate) type Reminded<Q> = (ReminderName, Schedule, Q);
+
+/// What removing a reminder passes: its name.
+pub(crate) type Forgotten = (ReminderName, PhantomData<fn() -> Schedule>);
+
+pub(crate) fn remind_effect<I: GrainInterface>(name: ReminderName) -> Effect {
+    Effect::new(Kind::Remind, I::NAME, "", &name)
+}
+
+pub(crate) fn forget_effect<I: GrainInterface>(name: ReminderName) -> Effect {
+    Effect::new(Kind::Forget, I::NAME, "", &name)
+}
+
 pub(crate) fn send_effect<I: GrainInterface, M: Message>(to: &GrainId<I>) -> Effect {
     Effect::new(Kind::Send, I::NAME, M::NAME, to.key())
 }
@@ -214,9 +239,9 @@ pub(crate) fn unsubscribe_effect<T: Topic, R: Message>(stream: &T::Key) -> Effec
 
 duplicate! {
     [
-        messenger caller call_into_trait subscriptions on_silo for_key maybe_send;
-        [LocalMessenger] [LocalCaller] [LocalCallInto] [LocalSubscriptions] [LocalOnSilo] [LocalForKey] [];
-        [Messenger] [Caller] [CallInto] [Subscriptions] [OnSilo] [ForKey] [+ Send];
+        messenger caller call_into_trait subscriptions on_silo for_key set_reminder forget_trait maybe_send;
+        [LocalMessenger] [LocalCaller] [LocalCallInto] [LocalSubscriptions] [LocalOnSilo] [LocalForKey] [LocalSetReminder] [LocalForget] [];
+        [Messenger] [Caller] [CallInto] [Subscriptions] [OnSilo] [ForKey] [SetReminder] [Forget] [+ Send];
     ]
     impl<G, T, I, M> messenger<I, M> for StageCx<G, T>
     where
@@ -359,6 +384,44 @@ duplicate! {
                 &key,
                 (msg, PhantomData),
                 |(msg, _)| msg,
+            ))
+        }
+    }
+
+    impl<G, T> set_reminder<G> for StageCx<G, T>
+    where
+        G: Interfaces,
+    {
+        fn remind<M, N>(
+            &mut self,
+            name: ReminderName,
+            schedule: Schedule,
+            msg: M,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send
+        where
+            M: Message,
+            G::Implements: Pick<M, N, Interface: Decodes<M>>,
+            G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
+        {
+            let mut effect = remind_effect::<G::Interface>(name);
+            effect.set_message(M::NAME);
+            ready(self.script.answer::<Reminded<G::Mailbox>, Result<(), NoReply>>(
+                &effect,
+                (name, schedule, G::mail(msg)),
+                |_| Ok(()),
+                |_| Err(NoReply),
+            ))
+        }
+    }
+
+    impl<G: Grain, T> forget_trait for StageCx<G, T> {
+        fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), Undelivered<()>>> maybe_send {
+            let effect = forget_effect::<G::Interface>(name);
+            ready(self.script.answer::<Forgotten, Result<(), Undelivered<()>>>(
+                &effect,
+                (name, PhantomData),
+                |_| Ok(()),
+                |_| Err(Undelivered::new(())),
             ))
         }
     }

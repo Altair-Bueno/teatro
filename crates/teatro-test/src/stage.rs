@@ -1,10 +1,12 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::string::ToString as _;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 use core::future::Future;
+use core::panic::Location;
 use core::pin::pin;
 use core::task::Context;
 use core::task::Poll;
@@ -27,6 +29,7 @@ use teatro_core::runtime::Pick;
 use teatro_core::runtime::Respond;
 
 use crate::context::StageCx;
+use crate::script::Due;
 use crate::script::unit;
 
 /// One grain, run turn by turn against a [`StageCx`] that answers what the
@@ -94,6 +97,7 @@ impl<G: Grain, T> Stage<G, T> {
     }
 
     /// Prepare a turn that hands the grain `msg`, of its own interface.
+    #[track_caller]
     pub fn on<M>(&mut self, msg: M) -> Turn<'_, G, T, M>
     where
         M: Message,
@@ -103,6 +107,8 @@ impl<G: Grain, T> Stage<G, T> {
             stage: self,
             request: Request::Given(<G::Interface as GrainInterface>::Request::from(msg)),
             checks: Vec::new(),
+            label: format!("`{}`", M::NAME),
+            at: Location::caller(),
         }
     }
 
@@ -111,6 +117,7 @@ impl<G: Grain, T> Stage<G, T> {
     /// or what the grain sends itself through its timers.
     ///
     /// [`Activated`]: teatro_core::Activated
+    #[track_caller]
     pub fn deliver<M, N>(&mut self, msg: M) -> Turn<'_, G, T, M, G::Mailbox>
     where
         G: Interfaces<Implements: Pick<M, N>>,
@@ -121,25 +128,31 @@ impl<G: Grain, T> Stage<G, T> {
             stage: self,
             request: Request::Given(G::mail(msg)),
             checks: Vec::new(),
+            label: format!("`{}`", M::NAME),
+            at: Location::caller(),
         }
     }
 
-    /// Prepare the turn that timer `name` runs when it fires: the request
-    /// it was started with. Only the timers an expected turn started can
-    /// fire, and each fires once.
+    /// Prepare the turn that a timer or a reminder runs when it is due:
+    /// the request it was set with. Only what an expected turn set can
+    /// fire, and each fires once: a timer by its name, a reminder by its
+    /// [`ReminderName`](teatro_system::ReminderName).
     ///
     /// # Panics
     ///
-    /// If no expected turn started a timer called `name`.
+    /// If no expected turn set `due`.
     #[track_caller]
-    pub fn fire(&mut self, name: &'static str) -> Turn<'_, G, T, Fired> {
-        let Some(request) = self.cx.script.timers.fire(name) else {
-            fail(&[format!("no timer `{name}` was started")])
+    pub fn fire(&mut self, due: impl Into<Due>) -> Turn<'_, G, T, Fired> {
+        let due = due.into();
+        let Some(request) = self.cx.script.timers.fire(due) else {
+            fail(&[format!("no {due} was set")])
         };
         Turn {
             stage: self,
-            request: Request::Fired(name, request),
+            request: Request::Fired(request),
             checks: Vec::new(),
+            label: due.to_string(),
+            at: Location::caller(),
         }
     }
 
@@ -186,7 +199,7 @@ impl<G: Grain, T> Stage<G, T> {
 /// a timer delivers when it fires.
 enum Request<Q> {
     Given(Q),
-    Fired(&'static str, Box<dyn Any + Send>),
+    Fired(Box<dyn Any + Send>),
 }
 
 /// The message of a turn a timer runs. Whatever the grain replies to a
@@ -216,6 +229,8 @@ pub struct Turn<
     pub(crate) stage: &'s mut Stage<G, T>,
     request: Request<Q>,
     checks: Vec<Check<'s, M::Reply, G::Error>>,
+    label: String,
+    at: &'static Location<'static>,
 }
 
 impl<G: Grain, T, M: Message, Q> fmt::Debug for Turn<'_, G, T, M, Q> {
@@ -307,7 +322,17 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     where
         G: Drive<StageCx<G, T>, Slot, F, Mailbox: From<Q>>,
     {
-        poll_once(self.run_async())
+        let (label, at) = (self.label.clone(), self.at);
+        match pin!(self.run_async()).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(ran) => ran,
+            Poll::Pending => fail_at(
+                &label,
+                at,
+                &[String::from(
+                    "the turn waited on something the stage never answers",
+                )],
+            ),
+        }
     }
 
     /// Run the turn as a future, which waits for whatever the grain waits
@@ -324,21 +349,22 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
             stage,
             request,
             checks,
+            label,
+            at,
         } = self;
         stage.cx.persistence = None;
         let mut slot = Slot::default();
-        let (mailbox, fired) = match request {
-            Request::Given(request) => (G::Mailbox::from(request), false),
-            Request::Fired(name, request) => (fired::<G, _, _, _>(name, request), true),
-        };
+        let fired = matches!(request, Request::Fired(_));
+        let mailbox = mailbox::<G, _, _, _, _>(request, &label, at);
         let access = G::access(&mailbox);
         let result = match access {
             Access::Read => match G::read(&stage.grain, mailbox, &mut stage.cx, &mut slot).await {
                 Ok(result) => result,
-                Err(_) => fail(&[format!(
-                    "the grain handed back `{}` from a read turn",
-                    M::NAME
-                )]),
+                Err(_) => fail_at(
+                    &label,
+                    at,
+                    &[String::from("the grain handed back from a read turn")],
+                ),
             },
             Access::Write => G::write(&mut stage.grain, mailbox, &mut stage.cx, &mut slot).await,
         };
@@ -358,14 +384,15 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
             }
             Ok(()) => match slot.take::<M::Reply>() {
                 Some(reply) => Ok(reply),
-                None => fail(&[format!(
-                    "the turn of `{}` succeeded without a reply",
-                    M::NAME
-                )]),
+                None => fail_at(
+                    &label,
+                    at,
+                    &[String::from("the turn succeeded without a reply")],
+                ),
             },
             Err(error) => {
                 if slot.take_any().is_some() {
-                    failures.push(format!("the turn of `{}` failed, yet replied", M::NAME));
+                    failures.push(String::from("the turn failed, yet replied"));
                 }
                 Err(error)
             }
@@ -376,27 +403,85 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
         };
         failures.extend(checks.into_iter().filter_map(|check| check(&ran)));
         if !failures.is_empty() {
-            fail(&failures);
+            fail_at(&label, at, &failures);
         }
         ran
+    }
+
+    /// Run the request as a read turn, as a runtime that shares the grain
+    /// among queries would, and check that the grain hands it back
+    /// unanswered: that it takes the request only in a write turn.
+    ///
+    /// # Panics
+    ///
+    /// If the grain answered the request, or made a request the turn did
+    /// not expect.
+    #[track_caller]
+    pub fn hands_back<F>(self)
+    where
+        G: Drive<StageCx<G, T>, Slot, F, Mailbox: From<Q>>,
+    {
+        let Self {
+            stage,
+            request,
+            label,
+            at,
+            ..
+        } = self;
+        let mailbox = mailbox::<G, _, _, _, _>(request, &label, at);
+        let mut slot = Slot::default();
+        let read = G::read(&stage.grain, mailbox, &mut stage.cx, &mut slot);
+        let answered = match pin!(read).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(read) => read.is_ok(),
+            Poll::Pending => true,
+        };
+        let mut failures = stage.cx.script.finish();
+        if answered {
+            failures.insert(
+                0,
+                String::from("the grain took the request in a read turn, expected it handed back"),
+            );
+        }
+        if !failures.is_empty() {
+            fail_at(&label, at, &failures);
+        }
+    }
+}
+
+/// The request of a turn in the grain's mailbox.
+#[track_caller]
+fn mailbox<G, C, R, F, Q>(
+    request: Request<Q>,
+    label: &str,
+    at: &'static Location<'static>,
+) -> G::Mailbox
+where
+    G: Drive<C, R, F, Mailbox: From<Q>>,
+{
+    match request {
+        Request::Given(request) => G::Mailbox::from(request),
+        Request::Fired(request) => fired::<G, _, _, _>(request).unwrap_or_else(|| {
+            fail_at(
+                label,
+                at,
+                &[String::from("it delivers what the grain does not take")],
+            )
+        }),
     }
 }
 
 /// The request of a fired timer in the grain's mailbox: started with
 /// either the mailbox itself or the requests of the grain's interface.
-#[track_caller]
-fn fired<G, C, R, F>(name: &str, request: Box<dyn Any + Send>) -> G::Mailbox
+fn fired<G, C, R, F>(request: Box<dyn Any + Send>) -> Option<G::Mailbox>
 where
     G: Drive<C, R, F>,
 {
     match request.downcast::<G::Mailbox>() {
-        Ok(mailbox) => *mailbox,
-        Err(request) => match request.downcast::<<G::Interface as GrainInterface>::Request>() {
-            Ok(request) => G::Mailbox::from(*request),
-            Err(_) => fail(&[format!(
-                "timer `{name}` delivers what the grain does not take"
-            )]),
-        },
+        Ok(mailbox) => Some(*mailbox),
+        Err(request) => request
+            .downcast::<<G::Interface as GrainInterface>::Request>()
+            .ok()
+            .map(|request| G::Mailbox::from(*request)),
     }
 }
 
@@ -568,6 +653,16 @@ pub(crate) fn poll_once<F: Future>(future: F) -> F::Output {
             "the turn waited on something the stage never answers",
         )]),
     }
+}
+
+/// Fail the test with everything that went wrong in the turn `label` the
+/// test prepared at `at`.
+#[track_caller]
+fn fail_at(label: &str, at: &'static Location<'static>, failures: &[String]) -> ! {
+    fail(&[format!(
+        "the turn of {label} at {at} went wrong:\n{}",
+        failures.join("\n")
+    )])
 }
 
 /// Fail the test with everything that went wrong.

@@ -21,6 +21,8 @@ use teatro_core::Receives;
 use teatro_core::Remote;
 use teatro_core::Undelivered;
 use teatro_system::Delivery;
+use teatro_system::ReminderName;
+use teatro_system::Schedule;
 use teatro_system::Start;
 use teatro_system::TimerApi;
 use teatro_system::Topic;
@@ -29,7 +31,9 @@ use crate::context::CallAnswer;
 use crate::context::CalledColocated;
 use crate::context::CalledInto;
 use crate::context::CalledLocal;
+use crate::context::Forgotten;
 use crate::context::LocalAnswer;
+use crate::context::Reminded;
 use crate::context::SendAnswer;
 use crate::context::Sent;
 use crate::context::Subscribed;
@@ -38,9 +42,12 @@ use crate::context::call_colocated_effect;
 use crate::context::call_effect;
 use crate::context::call_into_effect;
 use crate::context::call_local_effect;
+use crate::context::forget_effect;
+use crate::context::remind_effect;
 use crate::context::send_effect;
 use crate::context::subscribe_effect;
 use crate::context::unsubscribe_effect;
+use crate::script::Due;
 use crate::script::Effect;
 use crate::script::equal;
 use crate::stage::Turn;
@@ -394,10 +401,50 @@ impl<G: Grain, T, M: Message, Req> Turn<'_, G, T, M, Req> {
                 equal("the period", &start.period, &period)
             },
             move |(_, start, PhantomData), timers| {
-                timers.start(name, Box::new(start.request));
+                timers.start(Due::Timer(name), Box::new(start.request));
                 Ok(())
             },
         );
+        self
+    }
+
+    /// The grain sets its reminder `name` on `schedule`, through
+    /// [`SetReminder`](teatro_system::SetReminder).
+    pub fn sets_reminder(mut self, name: ReminderName, schedule: Schedule) -> Self
+    where
+        G: Interfaces<Mailbox: Send>,
+    {
+        let description = format!("{} on {schedule:?}", remind_effect::<G::Interface>(name));
+        self.cx()
+            .script
+            .expect_with_timers::<Reminded<G::Mailbox>, Result<(), NoReply>>(
+                description,
+                move |(got, when, _)| {
+                    equal("the reminder", got, &name)?;
+                    equal("the schedule", when, &schedule)
+                },
+                move |(_, _, request), timers| {
+                    timers.start(Due::Reminder(name), Box::new(request));
+                    Ok(())
+                },
+            );
+        self
+    }
+
+    /// The grain removes its reminder `name`, through
+    /// [`Forget`](teatro_system::Forget).
+    pub fn forgets(mut self, name: ReminderName) -> Self {
+        let description = forget_effect::<G::Interface>(name).to_string();
+        self.cx()
+            .script
+            .expect_with_timers::<Forgotten, Result<(), Undelivered<()>>>(
+                description,
+                move |(got, PhantomData)| equal("the reminder", got, &name),
+                move |_, timers| {
+                    timers.forget(Due::Reminder(name));
+                    Ok(())
+                },
+            );
         self
     }
 }

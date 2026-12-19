@@ -28,6 +28,7 @@ mod script;
 mod stage;
 
 pub use context::StageCx;
+pub use script::Due;
 pub use script::Effect;
 pub use script::Kind;
 pub use stage::Drive;

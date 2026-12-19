@@ -15,11 +15,16 @@ use teatro::Interfaces;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalOnSilo;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::SiloOnly;
 use teatro::Virtual;
+use teatro::system::LocalForget;
+use teatro::system::LocalSetReminder;
 use teatro::system::LocalSetTimer;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
 use teatro_test::Stage;
 
 #[teatro::interface(
@@ -72,12 +77,25 @@ trait RoomApi {
     fn arm();
     /// Answer once the executor has polled twice.
     fn wait() -> u8;
+    /// Be woken every morning.
+    fn remind();
+    /// Be woken no more.
+    fn unremind();
+    /// How many times the room dimmed.
+    #[query]
+    fn dims() -> u32;
 }
 
 #[teatro::interface(private)]
 trait RoomTimers {
     fn dim();
+    #[message(name = "test.hosting.room.wake")]
+    fn wake();
 }
+
+const WAKE: ReminderName = ReminderName::new("wake");
+
+const MORNINGS: Schedule = Schedule::Every(Duration::from_hours(24));
 
 #[derive(Debug, Default, LocalDispatch, Interfaces)]
 #[interfaces(RoomTimers)]
@@ -101,6 +119,31 @@ impl<C: LocalOnSilo<LampApi, Switch>> LocalHandle<Light, C> for Room {
 impl<C: LocalSetTimer<Self>> LocalHandle<Arm, C> for Room {
     async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), NoReply> {
         cx.after("dim", Duration::from_secs(1), Dim).await
+    }
+}
+
+impl<C: LocalSetReminder<Self>> LocalHandle<Remind, C> for Room {
+    async fn handle(&mut self, Remind: Remind, cx: &mut C) -> Result<(), NoReply> {
+        cx.remind(WAKE, MORNINGS, Wake).await
+    }
+}
+
+impl<C: LocalForget> LocalHandle<Unremind, C> for Room {
+    async fn handle(&mut self, Unremind: Unremind, cx: &mut C) -> Result<(), NoReply> {
+        cx.forget(WAKE).await.map_err(|_undelivered| NoReply)
+    }
+}
+
+impl<C> LocalHandle<Wake, C> for Room {
+    fn handle(&mut self, Wake: Wake, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.dims = 0;
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalQuery<Dims, C> for Room {
+    fn query(&self, Dims: Dims, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(self.dims))
     }
 }
 
@@ -205,7 +248,7 @@ fn a_timer_fires_the_request_it_was_set_with() {
 }
 
 #[test]
-#[should_panic(expected = "no timer `dim` was started")]
+#[should_panic(expected = "no timer `dim` was set")]
 fn a_timer_fires_once() {
     let mut stage = Stage::<Room>::new(1);
     stage
@@ -227,7 +270,7 @@ fn a_timer_set_for_another_time_fails_the_turn() {
 }
 
 #[test]
-#[should_panic(expected = "no timer `dim` was started")]
+#[should_panic(expected = "no timer `dim` was set")]
 fn a_timer_a_catch_all_accepted_never_fires() {
     let mut stage = Stage::<Room>::new(1);
     stage.on(Arm).accepts(|_| true).run();
@@ -248,4 +291,48 @@ fn a_turn_run_as_a_future_waits_for_the_grain() {
 #[should_panic(expected = "the turn waited on something the stage never answers")]
 fn a_turn_run_at_once_must_not_wait() {
     Stage::<Room>::new(1).on(Wait).run();
+}
+
+#[test]
+fn a_reminder_fires_the_request_it_was_set_with() {
+    let mut stage = Stage::with(Room { dims: 4 }, 1);
+    stage
+        .on(Remind)
+        .sets_reminder(WAKE, MORNINGS)
+        .replies(())
+        .run();
+
+    stage.fire(WAKE).run();
+
+    stage.on(Dims).replies(0).run();
+}
+
+#[test]
+#[should_panic(expected = "the schedule was Every(86400s), expected Once(0ns)")]
+fn a_reminder_set_on_another_schedule_fails_the_turn() {
+    Stage::<Room>::new(1)
+        .on(Remind)
+        .sets_reminder(WAKE, Schedule::Once(Duration::ZERO))
+        .run();
+}
+
+#[test]
+#[should_panic(expected = "was set")]
+fn a_forgotten_reminder_never_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage.on(Remind).sets_reminder(WAKE, MORNINGS).run();
+    stage.on(Unremind).forgets(WAKE).replies(()).run();
+
+    stage.fire(WAKE).run();
+}
+
+#[test]
+fn a_write_request_is_handed_back_from_a_read_turn() {
+    Stage::<Room>::new(1).on(Arm).hands_back();
+}
+
+#[test]
+#[should_panic(expected = "the grain took the request in a read turn, expected it handed back")]
+fn a_query_is_never_handed_back() {
+    Stage::<Room>::new(1).on(Dims).hands_back();
 }

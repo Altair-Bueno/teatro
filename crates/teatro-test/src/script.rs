@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 
+use teatro_system::ReminderName;
+
 /// What a grain asked of its context during a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effect {
@@ -28,6 +30,10 @@ impl Effect {
             message,
             target: format!("{target:?}"),
         }
+    }
+
+    pub(crate) const fn set_message(&mut self, message: &'static str) {
+        self.message = message;
     }
 
     /// What kind of request the grain made.
@@ -83,6 +89,10 @@ pub enum Kind {
     CallLocal,
     /// A call to the capability that shares the grain's key.
     CallColocated,
+    /// A reminder set.
+    Remind,
+    /// A reminder removed.
+    Forget,
 }
 
 impl fmt::Display for Kind {
@@ -95,6 +105,8 @@ impl fmt::Display for Kind {
             Self::Unsubscribe => "unsubscription",
             Self::CallLocal => "local call",
             Self::CallColocated => "colocated call",
+            Self::Remind => "reminder",
+            Self::Forget => "forgetting",
         })
     }
 }
@@ -127,20 +139,57 @@ pub(crate) struct Script {
     pub(crate) timers: Timers,
 }
 
-/// The timers expected turns started, each with the request it delivers.
+/// A delivery the runtime makes when it is due: a timer or a reminder of
+/// the grain, by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Due {
+    /// The timer of this name.
+    Timer(&'static str),
+    /// The reminder of this name.
+    Reminder(ReminderName),
+}
+
+impl From<&'static str> for Due {
+    fn from(name: &'static str) -> Self {
+        Self::Timer(name)
+    }
+}
+
+impl From<ReminderName> for Due {
+    fn from(name: ReminderName) -> Self {
+        Self::Reminder(name)
+    }
+}
+
+impl fmt::Display for Due {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timer(name) => write!(f, "timer `{name}`"),
+            Self::Reminder(name) => write!(f, "reminder {name:?}"),
+        }
+    }
+}
+
+/// The timers and reminders expected turns set, each with the request it
+/// delivers.
 #[derive(Default)]
-pub(crate) struct Timers(Vec<(&'static str, Box<dyn Any + Send>)>);
+pub(crate) struct Timers(Vec<(Due, Box<dyn Any + Send>)>);
 
 impl Timers {
-    /// Start timer `name`, replacing any timer of that name.
-    pub(crate) fn start(&mut self, name: &'static str, request: Box<dyn Any + Send>) {
-        self.0.retain(|(started, _)| *started != name);
-        self.0.push((name, request));
+    /// Set `due` to deliver `request`, replacing what it delivered before.
+    pub(crate) fn start(&mut self, due: Due, request: Box<dyn Any + Send>) {
+        self.forget(due);
+        self.0.push((due, request));
     }
 
-    /// The request timer `name` delivers, if it was started.
-    pub(crate) fn fire(&mut self, name: &str) -> Option<Box<dyn Any + Send>> {
-        let at = self.0.iter().position(|(started, _)| *started == name)?;
+    /// Unset `due`.
+    pub(crate) fn forget(&mut self, due: Due) {
+        self.0.retain(|(set, _)| *set != due);
+    }
+
+    /// The request `due` delivers, if it was set.
+    pub(crate) fn fire(&mut self, due: Due) -> Option<Box<dyn Any + Send>> {
+        let at = self.0.iter().position(|(set, _)| *set == due)?;
         Some(self.0.remove(at).1)
     }
 }
