@@ -25,7 +25,6 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Access;
@@ -100,48 +99,33 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
 
 type Peers = Silos<KitPeer>;
 
-/// Subscribe to [`Silos`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.watcher.watch", reply = bool)]
-struct Watch;
-
-/// Every silo joining or leaving heard so far.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.watcher.logged", reply = Vec<Presence<KitPeer>>)]
-struct Logged;
-
-/// A silo joining or leaving.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.watcher.seen", reply = ())]
-struct Seen(Presence<KitPeer>);
+/// A grain listening to silos joining and leaving.
+#[teatro::interface(
+    name = "pool.watcher",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
+)]
+trait WatcherApi {
+    /// Subscribe to [`Silos`].
+    fn watch() -> bool;
+    /// Every silo joining or leaving heard so far.
+    #[query]
+    fn logged() -> Vec<Presence<KitPeer>>;
+    /// A silo joining or leaving.
+    fn seen(presence: Presence<KitPeer>);
+}
 
 impl From<((), Presence<KitPeer>)> for Seen {
     fn from(((), presence): ((), Presence<KitPeer>)) -> Self {
-        Self(presence)
+        Self { presence }
     }
 }
 
 impl Delivery<Peers> for Seen {
     type Context = ();
-}
-
-/// A grain listening to silos joining and leaving.
-#[derive(GrainInterface)]
-#[interface(
-    name = "pool.watcher",
-    version = 1,
-    key = u32,
-    request = WatcherRequest,
-    placement = Anywhere,
-)]
-enum WatcherApi {}
-
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = WatcherApi)]
-enum WatcherRequest {
-    Watch(Watch),
-    Logged(Logged),
-    Seen(Seen),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -160,31 +144,31 @@ impl<R> Dispatch<Cx<Pool, WatcherApi>, R> for Watcher
 where
     R: Respond<Watch> + Respond<Logged> + Respond<Seen> + Send,
 {
-    fn access(request: &WatcherRequest) -> Access {
+    fn access(request: &WatcherApiRequest) -> Access {
         match request {
-            WatcherRequest::Logged(_) => Access::Read,
-            WatcherRequest::Watch(_) | WatcherRequest::Seen(_) => Access::Write,
+            WatcherApiRequest::Logged(_) => Access::Read,
+            WatcherApiRequest::Watch(_) | WatcherApiRequest::Seen(_) => Access::Write,
         }
     }
 
     async fn dispatch(
         &mut self,
-        request: WatcherRequest,
+        request: WatcherApiRequest,
         cx: &mut Cx<Pool, WatcherApi>,
         responder: &mut R,
     ) -> Result<(), NoReply> {
         let me = cx.id().clone();
         match request {
-            WatcherRequest::Watch(_) => {
+            WatcherApiRequest::Watch(_) => {
                 let subscribed =
                     Subscriptions::<Peers, WatcherApi, Seen>::subscribe(cx, &(), &me, ()).await;
                 Respond::<Watch>::respond(responder, subscribed.is_ok());
             }
-            WatcherRequest::Seen(Seen(presence)) => {
+            WatcherApiRequest::Seen(Seen { presence }) => {
                 self.seen.push(presence);
                 Respond::<Seen>::respond(responder, ());
             }
-            WatcherRequest::Logged(_) => {
+            WatcherApiRequest::Logged(_) => {
                 Respond::<Logged>::respond(responder, self.seen.clone());
             }
         }
@@ -193,16 +177,16 @@ where
 
     fn query(
         &self,
-        request: WatcherRequest,
+        request: WatcherApiRequest,
         _: &mut Cx<Pool, WatcherApi>,
         responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, WatcherRequest>> + Send {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, WatcherApiRequest>> + Send {
         ready(match request {
-            WatcherRequest::Logged(_) => {
+            WatcherApiRequest::Logged(_) => {
                 Respond::<Logged>::respond(responder, self.seen.clone());
                 Ok(Ok(()))
             }
-            write @ (WatcherRequest::Watch(_) | WatcherRequest::Seen(_)) => Err(write),
+            write @ (WatcherApiRequest::Watch(_) | WatcherApiRequest::Seen(_)) => Err(write),
         })
     }
 }

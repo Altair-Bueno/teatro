@@ -45,7 +45,6 @@ use teatro::LocalCaller;
 use teatro::LocalForKey;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NextTo;
 use teatro::NoReply;
@@ -170,85 +169,15 @@ pub mod timers;
 #[message(name = "kit.counter.add", reply = u32)]
 pub struct Add(pub u32);
 
-/// Suite message `kit.counter.get`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.get", reply = u32)]
-pub struct Get;
-
-/// Suite message `kit.counter.fail`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.fail", reply = ())]
-pub struct Fail;
-
-/// Suite message `kit.counter.stash`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.stash", reply = u32)]
-pub struct Stash(pub u32);
-
-/// Suite message `kit.counter.note`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.note", reply = u32)]
-pub struct Note(pub u32);
-
-/// Suite message `kit.counter.slow`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.slow", reply = u32)]
-pub struct Slow(pub Duration);
-
-/// Suite message `kit.counter.busy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.busy", reply = ())]
-pub struct Busy(pub Duration);
-
-/// Suite message `kit.counter.expiring`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.expiring", reply = (), ttl = Duration::from_millis(50))]
-pub struct Expiring;
-
-/// Suite message `kit.counter.activations`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.activations", reply = u32)]
-pub struct Activations;
-
-/// Suite message `kit.counter.poke`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.poke", reply = ())]
-pub struct Poke(pub u32);
-
-/// Suite message `kit.counter.survey`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.survey", reply = ())]
-pub struct Survey(pub u32);
-
-/// Suite message `kit.counter.last_report`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.last_report", reply = Option<Result<u32, NoReply>>)]
-pub struct LastReport;
-
-/// Outcome of a [`Survey`]: the count of the surveyed counter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.reported", reply = ())]
-pub struct Reported(pub u32, pub Result<u32, NoReply>);
-
 impl Outcome<Get> for Reported {
     type Context = u32;
 }
 
 impl From<(u32, Result<u32, NoReply>)> for Reported {
     fn from((from, count): (u32, Result<u32, NoReply>)) -> Self {
-        Self(from, count)
+        Self { from, count }
     }
 }
-
-/// Suite message `kit.counter.listen`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.listen", reply = bool)]
-pub struct Listen(pub u32);
-
-/// Suite message `kit.counter.unlisten`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.unlisten", reply = bool)]
-pub struct Unlisten(pub u32);
 
 /// Numbers ticked on streams keyed by number.
 #[derive(Debug)]
@@ -260,78 +189,75 @@ impl Topic for Ticks {
     type Item = u32;
 }
 
-/// An item of [`Ticks`] a counter listens to, added to its count; the
-/// context is the counter's own key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.counter.heard", reply = ())]
-pub struct Heard(pub u32, pub u32);
-
 impl Delivery<Ticks> for Heard {
     type Context = u32;
 }
 
 impl From<(u32, u32)> for Heard {
     fn from((context, item): (u32, u32)) -> Self {
-        Self(context, item)
+        Self {
+            counter: context,
+            item,
+        }
     }
 }
 
 /// A virtual counter.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "kit.counter",
     version = 1,
     key = u32,
-    request = CounterRequest,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
 )]
-pub enum CounterApi {}
-
-/// Mailbox of [`CounterApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = CounterApi)]
-pub enum CounterRequest {
-    /// See [`Add`].
-    Add(Add),
-    /// See [`Get`].
-    Get(Get),
-    /// See [`Fail`].
-    Fail(Fail),
-    /// See [`Stash`].
-    #[mailbox(local)]
-    Stash(Stash),
-    /// See [`Note`].
-    #[mailbox(local)]
-    Note(Note),
-    /// See [`Slow`].
-    #[mailbox(local)]
-    Slow(Slow),
-    /// See [`Busy`].
-    #[mailbox(local)]
-    Busy(Busy),
-    /// See [`Expiring`].
-    #[mailbox(local)]
-    Expiring(Expiring),
-    /// See [`Activations`].
-    Activations(Activations),
-    /// See [`Poke`].
-    Poke(Poke),
-    /// See [`Survey`].
-    Survey(Survey),
-    /// See [`Reported`].
-    #[mailbox(outcome = Get)]
-    Reported(Reported),
-    /// See [`LastReport`].
-    LastReport(LastReport),
-    /// See [`Listen`].
-    Listen(Listen),
-    /// See [`Unlisten`].
-    Unlisten(Unlisten),
-    /// See [`Heard`].
-    Heard(Heard),
-    /// See [`Activated`].
-    #[mailbox(local)]
-    Activated(Activated),
+pub trait CounterApi {
+    #[accepts]
+    fn add(_: Add);
+    /// Suite message `kit.counter.get`.
+    #[query]
+    fn get() -> u32;
+    /// Suite message `kit.counter.fail`.
+    fn fail();
+    /// Suite message `kit.counter.stash`.
+    #[local]
+    fn stash(n: u32) -> u32;
+    /// Suite message `kit.counter.note`.
+    #[local]
+    fn note(n: u32) -> u32;
+    /// Suite message `kit.counter.slow`.
+    #[local]
+    #[query]
+    fn slow(duration: Duration) -> u32;
+    /// Suite message `kit.counter.busy`.
+    #[local]
+    fn busy(duration: Duration);
+    /// Suite message `kit.counter.expiring`.
+    #[local]
+    #[message(ttl = Duration::from_millis(50))]
+    fn expiring();
+    /// Suite message `kit.counter.activations`.
+    #[query]
+    fn activations() -> u32;
+    /// Suite message `kit.counter.poke`.
+    fn poke(other: u32);
+    /// Suite message `kit.counter.survey`.
+    fn survey(other: u32);
+    /// Outcome of a [`Survey`]: the count of the surveyed counter.
+    #[outcome(Get)]
+    fn reported(from: u32, count: Result<u32, NoReply>);
+    /// Suite message `kit.counter.last_report`.
+    #[query]
+    fn last_report() -> Option<Result<u32, NoReply>>;
+    /// Suite message `kit.counter.listen`.
+    fn listen(stream: u32) -> bool;
+    /// Suite message `kit.counter.unlisten`.
+    fn unlisten(stream: u32) -> bool;
+    /// An item of [`Ticks`] a counter listens to, added to its count; the
+    /// context is the counter's own key.
+    fn heard(counter: u32, item: u32);
+    #[accepts]
+    fn activated(_: Activated);
 }
 
 /// State of a counter.
@@ -352,73 +278,73 @@ impl Virtual for Counter {}
 impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Kit<B>, CounterApi>>
     for Counter
 {
-    fn access(request: &CounterRequest) -> Access {
+    fn access(request: &CounterApiRequest) -> Access {
         match request {
-            CounterRequest::Get(_)
-            | CounterRequest::Slow(_)
-            | CounterRequest::Activations(_)
-            | CounterRequest::LastReport(_) => Access::Read,
-            CounterRequest::Add(_)
-            | CounterRequest::Fail(_)
-            | CounterRequest::Stash(_)
-            | CounterRequest::Note(_)
-            | CounterRequest::Busy(_)
-            | CounterRequest::Expiring(_)
-            | CounterRequest::Poke(_)
-            | CounterRequest::Survey(_)
-            | CounterRequest::Reported(_)
-            | CounterRequest::Listen(_)
-            | CounterRequest::Unlisten(_)
-            | CounterRequest::Heard(_)
-            | CounterRequest::Activated(_) => Access::Write,
+            CounterApiRequest::Get(_)
+            | CounterApiRequest::Slow(_)
+            | CounterApiRequest::Activations(_)
+            | CounterApiRequest::LastReport(_) => Access::Read,
+            CounterApiRequest::Add(_)
+            | CounterApiRequest::Fail(_)
+            | CounterApiRequest::Stash(_)
+            | CounterApiRequest::Note(_)
+            | CounterApiRequest::Busy(_)
+            | CounterApiRequest::Expiring(_)
+            | CounterApiRequest::Poke(_)
+            | CounterApiRequest::Survey(_)
+            | CounterApiRequest::Reported(_)
+            | CounterApiRequest::Listen(_)
+            | CounterApiRequest::Unlisten(_)
+            | CounterApiRequest::Heard(_)
+            | CounterApiRequest::Activated(_) => Access::Write,
         }
     }
 
-    fn activated() -> Option<CounterRequest> {
+    fn activated() -> Option<CounterApiRequest> {
         Some(crate::activated().into())
     }
 
     async fn dispatch(
         &mut self,
-        request: CounterRequest,
+        request: CounterApiRequest,
         cx: &mut Cx<Kit<B>, CounterApi>,
         responder: &mut Responder<Kit<B>, CounterApi>,
     ) -> Result<(), ()> {
         match request {
-            CounterRequest::Add(Add(n)) => {
+            CounterApiRequest::Add(Add(n)) => {
                 self.count += n;
                 Respond::<Add>::respond(responder, self.count);
             }
-            CounterRequest::Fail(_) => {
+            CounterApiRequest::Fail(_) => {
                 self.count += 1000;
                 cx.persist(Persistence::Skip);
                 return Err(());
             }
-            CounterRequest::Stash(Stash(n)) => {
+            CounterApiRequest::Stash(Stash { n }) => {
                 self.count += n;
                 cx.persist(Persistence::Skip);
                 Respond::<Stash>::respond(responder, self.count);
             }
-            CounterRequest::Note(Note(n)) => {
+            CounterApiRequest::Note(Note { n }) => {
                 self.count += n;
                 cx.persist(Persistence::Defer);
                 Respond::<Note>::respond(responder, self.count);
             }
-            CounterRequest::Busy(Busy(duration)) => {
+            CounterApiRequest::Busy(Busy { duration }) => {
                 cx.silo().binding().sleep(duration).await;
                 Respond::<Busy>::respond(responder, ());
             }
-            CounterRequest::Expiring(_) => {
+            CounterApiRequest::Expiring(_) => {
                 self.count += 1;
                 Respond::<Expiring>::respond(responder, ());
             }
-            CounterRequest::Poke(Poke(other)) => {
+            CounterApiRequest::Poke(Poke { other }) => {
                 LocalMessenger::send(cx, &GrainId::<CounterApi>::new(other), Add(1))
                     .await
                     .map_err(|_| ())?;
                 Respond::<Poke>::respond(responder, ());
             }
-            CounterRequest::Survey(Survey(other)) => {
+            CounterApiRequest::Survey(Survey { other }) => {
                 let me = cx.id().clone();
                 let to = GrainId::<CounterApi>::new(other);
                 LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
@@ -428,11 +354,11 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Ki
                 .map_err(|_| ())?;
                 Respond::<Survey>::respond(responder, ());
             }
-            CounterRequest::Reported(Reported(_, count)) => {
+            CounterApiRequest::Reported(Reported { count, .. }) => {
                 self.report = Some(count);
                 Respond::<Reported>::respond(responder, ());
             }
-            CounterRequest::Listen(Listen(stream)) => {
+            CounterApiRequest::Listen(Listen { stream }) => {
                 let me = cx.id().clone();
                 let key = *me.key();
                 let subscribed = LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(
@@ -442,7 +368,7 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Ki
                 cx.persist(Persistence::Skip);
                 Respond::<Listen>::respond(responder, subscribed.is_ok());
             }
-            CounterRequest::Unlisten(Unlisten(stream)) => {
+            CounterApiRequest::Unlisten(Unlisten { stream }) => {
                 let me = cx.id().clone();
                 let unsubscribed =
                     LocalSubscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &stream, &me)
@@ -450,18 +376,18 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Ki
                 cx.persist(Persistence::Skip);
                 Respond::<Unlisten>::respond(responder, unsubscribed.is_ok());
             }
-            CounterRequest::Heard(Heard(_, item)) => {
+            CounterApiRequest::Heard(Heard { item, .. }) => {
                 self.count += item;
                 Respond::<Heard>::respond(responder, ());
             }
-            CounterRequest::Activated(_) => {
+            CounterApiRequest::Activated(_) => {
                 self.activations += 1;
                 Respond::<Activated>::respond(responder, ());
             }
-            read @ (CounterRequest::Get(_)
-            | CounterRequest::Slow(_)
-            | CounterRequest::Activations(_)
-            | CounterRequest::LastReport(_)) => {
+            read @ (CounterApiRequest::Get(_)
+            | CounterApiRequest::Slow(_)
+            | CounterApiRequest::Activations(_)
+            | CounterApiRequest::LastReport(_)) => {
                 return LocalDispatch::query(&*self, read, cx, responder)
                     .await
                     .unwrap_or(Err(()));
@@ -472,35 +398,35 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Ki
 
     async fn query(
         &self,
-        request: CounterRequest,
+        request: CounterApiRequest,
         cx: &mut Cx<Kit<B>, CounterApi>,
         responder: &mut Responder<Kit<B>, CounterApi>,
-    ) -> Result<Result<(), ()>, CounterRequest> {
+    ) -> Result<Result<(), ()>, CounterApiRequest> {
         match request {
-            CounterRequest::Get(_) => Respond::<Get>::respond(responder, self.count),
-            CounterRequest::Slow(Slow(duration)) => {
+            CounterApiRequest::Get(_) => Respond::<Get>::respond(responder, self.count),
+            CounterApiRequest::Slow(Slow { duration }) => {
                 cx.silo().binding().sleep(duration).await;
                 Respond::<Slow>::respond(responder, self.count);
             }
-            CounterRequest::Activations(_) => {
+            CounterApiRequest::Activations(_) => {
                 Respond::<Activations>::respond(responder, self.activations);
             }
-            CounterRequest::LastReport(_) => {
+            CounterApiRequest::LastReport(_) => {
                 Respond::<LastReport>::respond(responder, self.report);
             }
-            write @ (CounterRequest::Add(_)
-            | CounterRequest::Fail(_)
-            | CounterRequest::Stash(_)
-            | CounterRequest::Note(_)
-            | CounterRequest::Busy(_)
-            | CounterRequest::Expiring(_)
-            | CounterRequest::Poke(_)
-            | CounterRequest::Survey(_)
-            | CounterRequest::Reported(_)
-            | CounterRequest::Listen(_)
-            | CounterRequest::Unlisten(_)
-            | CounterRequest::Heard(_)
-            | CounterRequest::Activated(_)) => return Err(write),
+            write @ (CounterApiRequest::Add(_)
+            | CounterApiRequest::Fail(_)
+            | CounterApiRequest::Stash(_)
+            | CounterApiRequest::Note(_)
+            | CounterApiRequest::Busy(_)
+            | CounterApiRequest::Expiring(_)
+            | CounterApiRequest::Poke(_)
+            | CounterApiRequest::Survey(_)
+            | CounterApiRequest::Reported(_)
+            | CounterApiRequest::Listen(_)
+            | CounterApiRequest::Unlisten(_)
+            | CounterApiRequest::Heard(_)
+            | CounterApiRequest::Activated(_)) => return Err(write),
         }
         Ok(Ok(()))
     }
@@ -602,35 +528,23 @@ where
     }
 }
 
-/// Suite message `kit.worker.total`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.worker.total", reply = u32)]
-pub struct Total;
-
-/// Suite message `kit.worker.mutate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.worker.mutate", reply = ())]
-pub struct Mutate;
-
 /// A stateless worker reading counters.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "kit.worker",
     version = 1,
     key = u32,
-    request = WorkerRequest,
     placement = Worker,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
 )]
-pub enum WorkerApi {}
-
-/// Mailbox of [`WorkerApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = WorkerApi, local)]
-pub enum WorkerRequest {
-    /// See [`Total`].
-    Total(Total),
-    /// See [`Mutate`].
-    Mutate(Mutate),
+pub trait WorkerApi {
+    /// Suite message `kit.worker.total`.
+    #[local]
+    #[query]
+    fn total() -> u32;
+    /// Suite message `kit.worker.mutate`.
+    #[local]
+    fn mutate();
 }
 
 /// Reads the counter sharing its key, awaiting the reply in its turn.
@@ -647,16 +561,16 @@ impl Stateless for Reader {}
 impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder<Kit<B>, WorkerApi>>
     for Reader
 {
-    fn access(request: &WorkerRequest) -> Access {
+    fn access(request: &WorkerApiRequest) -> Access {
         match request {
-            WorkerRequest::Total(_) => Access::Read,
-            WorkerRequest::Mutate(_) => Access::Write,
+            WorkerApiRequest::Total(_) => Access::Read,
+            WorkerApiRequest::Mutate(_) => Access::Write,
         }
     }
 
     async fn dispatch(
         &mut self,
-        request: WorkerRequest,
+        request: WorkerApiRequest,
         cx: &mut Cx<Kit<B>, WorkerApi>,
         responder: &mut Responder<Kit<B>, WorkerApi>,
     ) -> Result<(), NoReply> {
@@ -667,12 +581,12 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder<Kit
 
     async fn query(
         &self,
-        request: WorkerRequest,
+        request: WorkerApiRequest,
         cx: &mut Cx<Kit<B>, WorkerApi>,
         responder: &mut Responder<Kit<B>, WorkerApi>,
-    ) -> Result<Result<(), NoReply>, WorkerRequest> {
+    ) -> Result<Result<(), NoReply>, WorkerApiRequest> {
         match request {
-            WorkerRequest::Total(_) => {
+            WorkerApiRequest::Total(_) => {
                 let counter = GrainId::<CounterApi>::new(*cx.id().key());
                 let total = async {
                     let pending = LocalCaller::call(cx, &counter, Get)
@@ -683,33 +597,24 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder<Kit
                 .await;
                 Ok(total.map(|total| Respond::<Total>::respond(responder, total)))
             }
-            write @ WorkerRequest::Mutate(_) => Err(write),
+            write @ WorkerApiRequest::Mutate(_) => Err(write),
         }
     }
 }
 
-/// Suite message `kit.bus.sense`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.bus.sense", reply = u32)]
-pub struct Sense;
-
 /// A capability pinned per key.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "kit.bus",
     version = 1,
     key = u32,
-    request = BusRequest,
     placement = SiloOnly,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
 )]
-pub enum BusApi {}
-
-/// Mailbox of [`BusApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = BusApi, local)]
-pub enum BusRequest {
-    /// See [`Sense`].
-    Sense(Sense),
+pub trait BusApi {
+    /// Suite message `kit.bus.sense`.
+    #[local]
+    fn sense() -> u32;
 }
 
 /// Answers [`Sense`] with ten times its key.
@@ -724,13 +629,13 @@ impl Grain for Bus {
 impl Pinned for Bus {}
 
 impl<C: teatro::Activation<Interface = BusApi>, R: Respond<Sense>> LocalDispatch<C, R> for Bus {
-    fn access(_: &BusRequest) -> Access {
+    fn access(_: &BusApiRequest) -> Access {
         Access::Write
     }
 
     fn dispatch(
         &mut self,
-        BusRequest::Sense(_): BusRequest,
+        BusApiRequest::Sense(_): BusApiRequest,
         cx: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
@@ -740,36 +645,28 @@ impl<C: teatro::Activation<Interface = BusApi>, R: Respond<Sense>> LocalDispatch
 
     fn query(
         &self,
-        request: BusRequest,
+        request: BusApiRequest,
         _: &mut C,
         _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, BusRequest>> {
+    ) -> impl Future<Output = Result<Result<(), Infallible>, BusApiRequest>> {
         ready(Err(request))
     }
 }
 
-/// Suite message `kit.echo.name`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.echo.name", reply = u32)]
-pub struct Name(pub Duration);
-
 /// A capability one pinned grain serves for every key.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "kit.echo",
     version = 1,
     key = u32,
-    request = EchoRequest,
     placement = SiloOnly,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
 )]
-pub enum EchoApi {}
-
-/// Mailbox of [`EchoApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = EchoApi, local)]
-pub enum EchoRequest {
-    /// See [`Name`].
-    Name(Name),
+pub trait EchoApi {
+    /// Suite message `kit.echo.name`.
+    #[query]
+    #[local]
+    fn name(after: Duration) -> u32;
 }
 
 /// Answers [`Name`] with its key, after a while, in read turns.
@@ -784,13 +681,13 @@ impl Grain for Echo {
 impl Pinned for Echo {}
 
 impl<B: Binding> LocalDispatch<Cx<Kit<B>, EchoApi>, Responder<Kit<B>, EchoApi>> for Echo {
-    fn access(_: &EchoRequest) -> Access {
+    fn access(_: &EchoApiRequest) -> Access {
         Access::Read
     }
 
     async fn dispatch(
         &mut self,
-        request: EchoRequest,
+        request: EchoApiRequest,
         cx: &mut Cx<Kit<B>, EchoApi>,
         responder: &mut Responder<Kit<B>, EchoApi>,
     ) -> Result<(), Infallible> {
@@ -801,45 +698,32 @@ impl<B: Binding> LocalDispatch<Cx<Kit<B>, EchoApi>, Responder<Kit<B>, EchoApi>> 
 
     async fn query(
         &self,
-        EchoRequest::Name(Name(after)): EchoRequest,
+        EchoApiRequest::Name(Name { after }): EchoApiRequest,
         cx: &mut Cx<Kit<B>, EchoApi>,
         responder: &mut Responder<Kit<B>, EchoApi>,
-    ) -> Result<Result<(), Infallible>, EchoRequest> {
+    ) -> Result<Result<(), Infallible>, EchoApiRequest> {
         cx.silo().binding().sleep(after).await;
         Respond::<Name>::respond(responder, *cx.id().key());
         Ok(Ok(()))
     }
 }
 
-/// Suite message `kit.meter.measure`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.meter.measure", reply = u32)]
-pub struct Measure;
-
-/// Suite message `kit.meter.peek`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.meter.peek", reply = u32)]
-pub struct Peek;
-
 /// A virtual grain placed next to its bus.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "kit.meter",
     version = 1,
     key = u32,
-    request = MeterRequest,
     placement = NextTo<BusApi>,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
 )]
-pub enum MeterApi {}
-
-/// Mailbox of [`MeterApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = MeterApi, local)]
-pub enum MeterRequest {
-    /// See [`Measure`].
-    Measure(Measure),
-    /// See [`Peek`].
-    Peek(Peek),
+pub trait MeterApi {
+    /// Suite message `kit.meter.measure`.
+    #[local]
+    fn measure() -> u32;
+    /// Suite message `kit.meter.peek`.
+    #[local]
+    fn peek() -> u32;
 }
 
 /// Reads its bus and keeps the last reading.
@@ -858,22 +742,22 @@ impl Virtual for Meter {}
 impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder<Kit<B>, MeterApi>>
     for Meter
 {
-    fn access(_: &MeterRequest) -> Access {
+    fn access(_: &MeterApiRequest) -> Access {
         Access::Write
     }
 
     async fn dispatch(
         &mut self,
-        request: MeterRequest,
+        request: MeterApiRequest,
         cx: &mut Cx<Kit<B>, MeterApi>,
         responder: &mut Responder<Kit<B>, MeterApi>,
     ) -> Result<(), NoReply> {
         match request {
-            MeterRequest::Measure(_) => {
+            MeterApiRequest::Measure(_) => {
                 self.last = LocalForKey::<BusApi, Sense>::call_colocated(cx, Sense).await?;
                 Respond::<Measure>::respond(responder, self.last);
             }
-            MeterRequest::Peek(_) => {
+            MeterApiRequest::Peek(_) => {
                 cx.persist(Persistence::Skip);
                 Respond::<Peek>::respond(responder, self.last);
             }
@@ -883,31 +767,26 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder<Kit<
 
     fn query(
         &self,
-        request: MeterRequest,
+        request: MeterApiRequest,
         _: &mut Cx<Kit<B>, MeterApi>,
         _: &mut Responder<Kit<B>, MeterApi>,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, MeterRequest>> {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, MeterApiRequest>> {
         ready(Err(request))
     }
 }
 
 /// An interface no grain is registered for.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "kit.nobody",
     version = 1,
     key = u32,
-    request = NobodyRequest,
     placement = Anywhere,
+    mailbox(derive(Debug)),
 )]
-pub enum NobodyApi {}
-
-/// Mailbox of [`NobodyApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = NobodyApi, local)]
-pub enum NobodyRequest {
-    /// See [`Get`].
-    Get(Get),
+pub trait NobodyApi {
+    #[local]
+    #[accepts]
+    fn get(_: Get);
 }
 
 /// The silo the suite runs.
@@ -1177,7 +1056,10 @@ pub async fn skipped_saves_store_nothing<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
     let client = Client::new(silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Stash(5)).await, Ok(6));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Stash { n: 5 }).await,
+        Ok(6)
+    );
     assert_eq!(count(client, 1).await, Ok(6));
     silo.binding().sleep(Duration::from_millis(200)).await;
     assert_eq!(count(client, 1).await, Ok(1));
@@ -1189,7 +1071,10 @@ pub async fn skipped_saves_keep_the_entity_tag<B: Binding + SpawnLocal>(binding:
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
     let client = Client::new(silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Stash(2)).await, Ok(3));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Stash { n: 2 }).await,
+        Ok(3)
+    );
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(6));
     silo.binding().sleep(Duration::from_millis(200)).await;
     assert_eq!(count(client, 1).await, Ok(6));
@@ -1230,7 +1115,13 @@ pub async fn reads_interleave<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
     assert_eq!(count(client, 1).await, Ok(0));
-    let slow = ask::<B, CounterApi, _>(client, 1, Slow(Duration::from_millis(300)));
+    let slow = ask::<B, CounterApi, _>(
+        client,
+        1,
+        Slow {
+            duration: Duration::from_millis(300),
+        },
+    );
     let fast = async {
         silo.binding().sleep(Duration::from_millis(20)).await;
         let started = silo.binding().now();
@@ -1250,7 +1141,15 @@ pub async fn reads_interleave<B: Binding + SpawnLocal>(binding: B) {
 /// asked as, whatever the turns running alongside.
 pub async fn overlapping_reads_know_their_grain<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
-    let name = |key, after| ask::<B, EchoApi, _>(client, key, Name(Duration::from_millis(after)));
+    let name = |key, after| {
+        ask::<B, EchoApi, _>(
+            client,
+            key,
+            Name {
+                after: Duration::from_millis(after),
+            },
+        )
+    };
     let (slow, fast) = join(name(1, 60), name(2, 20)).await;
     assert_eq!((slow, fast), (Ok(1), Ok(2)));
 }
@@ -1260,7 +1159,13 @@ pub async fn overlapping_reads_know_their_grain<B: Binding + SpawnLocal>(binding
 pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
-    let busy = ask::<B, CounterApi, _>(client, 1, Busy(Duration::from_millis(150)));
+    let busy = ask::<B, CounterApi, _>(
+        client,
+        1,
+        Busy {
+            duration: Duration::from_millis(150),
+        },
+    );
     let expiring = async {
         silo.binding().sleep(Duration::from_millis(20)).await;
         ask::<B, CounterApi, _>(client, 1, Expiring).await
@@ -1276,7 +1181,14 @@ pub async fn replies_time_out<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
     let started = silo.binding().now();
-    let reply = ask::<B, CounterApi, _>(client, 1, Busy(RESPONSE_TIMEOUT * 3)).await;
+    let reply = ask::<B, CounterApi, _>(
+        client,
+        1,
+        Busy {
+            duration: RESPONSE_TIMEOUT * 3,
+        },
+    )
+    .await;
     assert_eq!(reply, Err(NoReply));
     assert!(silo.binding().now().saturating_sub(started) < RESPONSE_TIMEOUT * 2);
 }
@@ -1285,7 +1197,10 @@ pub async fn replies_time_out<B: Binding + SpawnLocal>(binding: B) {
 pub async fn one_way_messages_arrive<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Poke(2)).await, Ok(()));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Poke { other: 2 }).await,
+        Ok(())
+    );
     silo.binding().sleep(Duration::from_millis(50)).await;
     assert_eq!(count(client, 2).await, Ok(1));
 }
@@ -1296,14 +1211,17 @@ pub async fn outcomes_arrive_as_messages<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 2, Add(4)).await, Ok(4));
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Survey(2)).await, Ok(()));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Survey { other: 2 }).await,
+        Ok(())
+    );
     silo.binding().sleep(Duration::from_millis(50)).await;
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, LastReport).await,
         Ok(Some(Ok(4)))
     );
     assert_eq!(
-        ask::<B, CounterApi, _>(client, 1, Survey(UNREADABLE)).await,
+        ask::<B, CounterApi, _>(client, 1, Survey { other: UNREADABLE }).await,
         Ok(())
     );
     silo.binding().sleep(Duration::from_millis(50)).await;
@@ -1331,15 +1249,15 @@ pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
     assert_eq!(
-        ask::<B, CounterApi, _>(client, 41, Listen(7)).await,
+        ask::<B, CounterApi, _>(client, 41, Listen { stream: 7 }).await,
         Ok(true)
     );
     assert_eq!(
-        ask::<B, CounterApi, _>(client, 42, Listen(7)).await,
+        ask::<B, CounterApi, _>(client, 42, Listen { stream: 7 }).await,
         Ok(true)
     );
     assert_eq!(
-        ask::<B, CounterApi, _>(client, 43, Listen(8)).await,
+        ask::<B, CounterApi, _>(client, 43, Listen { stream: 8 }).await,
         Ok(true)
     );
     tick(client, 7, 5).await;
@@ -1353,7 +1271,7 @@ pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding
         count(client, 42).await
     );
     assert_eq!(
-        ask::<B, CounterApi, _>(client, 42, Unlisten(7)).await,
+        ask::<B, CounterApi, _>(client, 42, Unlisten { stream: 7 }).await,
         Ok(true)
     );
     tick(client, 7, 2).await;
@@ -1374,7 +1292,7 @@ pub async fn items_published_at_once_keep_to_their_stream<B: Binding + SpawnLoca
     let client = Client::new(silo);
     for (counter, stream) in [(46, 10), (47, 11)] {
         assert_eq!(
-            ask::<B, CounterApi, _>(client, counter, Listen(stream)).await,
+            ask::<B, CounterApi, _>(client, counter, Listen { stream }).await,
             Ok(true)
         );
     }
@@ -1395,15 +1313,15 @@ pub async fn subscribing_twice_delivers_once<B: Binding + SpawnLocal>(binding: B
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
     assert_eq!(
-        ask::<B, CounterApi, _>(client, 44, Listen(9)).await,
+        ask::<B, CounterApi, _>(client, 44, Listen { stream: 9 }).await,
         Ok(true)
     );
     assert_eq!(
-        ask::<B, CounterApi, _>(client, 44, Listen(9)).await,
+        ask::<B, CounterApi, _>(client, 44, Listen { stream: 9 }).await,
         Ok(true)
     );
     assert_eq!(
-        ask::<B, CounterApi, _>(client, 45, Listen(9)).await,
+        ask::<B, CounterApi, _>(client, 45, Listen { stream: 9 }).await,
         Ok(true)
     );
     tick(client, 9, 3).await;
@@ -1534,7 +1452,12 @@ pub async fn mailboxes_that_stay_full_hand_messages_back<B: Binding + SpawnLocal
     let counter = GrainId::<CounterApi>::new(1);
     assert_eq!(count(client, 1).await, Ok(0));
     let busy = client
-        .post_local(&counter, Busy(RESPONSE_TIMEOUT * 3))
+        .post_local(
+            &counter,
+            Busy {
+                duration: RESPONSE_TIMEOUT * 3,
+            },
+        )
         .await;
     assert!(busy.is_ok(), "the idle activation took the busy request");
     silo.binding().sleep(Duration::from_millis(20)).await;
@@ -1615,10 +1538,19 @@ fn deferring<B: Binding + SpawnLocal>(
 /// of them are unsaved.
 pub async fn deferred_turns_are_saved_after_enough_turns<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(deferring(binding, None, 3, None));
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(1)).await, Ok(1));
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(1)).await, Ok(2));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 1 }).await,
+        Ok(1)
+    );
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 1 }).await,
+        Ok(2)
+    );
     assert_eq!(stored(client, 1).await, Some(0));
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(1)).await, Ok(3));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 1 }).await,
+        Ok(3)
+    );
     assert_eq!(stored(client, 1).await, Some(3));
 }
 
@@ -1626,7 +1558,10 @@ pub async fn deferred_turns_are_saved_after_enough_turns<B: Binding + SpawnLocal
 pub async fn deferred_turns_are_saved_after_waiting<B: Binding + SpawnLocal>(binding: B) {
     let silo = deferring(binding, None, 0, Some(Duration::from_millis(50)));
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(4)).await, Ok(4));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 4 }).await,
+        Ok(4)
+    );
     assert_eq!(stored(client, 1).await, Some(0));
     silo.binding().sleep(Duration::from_millis(200)).await;
     assert_eq!(stored(client, 1).await, Some(4));
@@ -1637,7 +1572,11 @@ pub async fn busy_grains_save_deferred_turns_in_time<B: Binding + SpawnLocal>(bi
     let silo = deferring(binding, None, 0, Some(Duration::from_millis(50)));
     let client = Client::new(silo);
     for _ in 0..20 {
-        assert!(ask::<B, CounterApi, _>(client, 1, Note(1)).await.is_ok());
+        assert!(
+            ask::<B, CounterApi, _>(client, 1, Note { n: 1 })
+                .await
+                .is_ok()
+        );
         silo.binding().sleep(Duration::from_millis(10)).await;
     }
     assert!(stored(client, 1).await.is_some_and(|count| count > 0));
@@ -1646,7 +1585,10 @@ pub async fn busy_grains_save_deferred_turns_in_time<B: Binding + SpawnLocal>(bi
 /// A turn that saves stores the deferred turns before it.
 pub async fn saved_turns_store_deferred_ones<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(deferring(binding, None, 10, None));
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
+        Ok(2)
+    );
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(3));
     assert_eq!(stored(client, 1).await, Some(3));
 }
@@ -1655,7 +1597,10 @@ pub async fn saved_turns_store_deferred_ones<B: Binding + SpawnLocal>(binding: B
 pub async fn retiring_activations_save_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
     let silo = deferring(binding, Some(Duration::from_millis(50)), 10, None);
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
+        Ok(2)
+    );
     silo.binding().sleep(Duration::from_millis(200)).await;
     assert_eq!(stored(client, 1).await, Some(2));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Activations).await, Ok(2));
@@ -1666,11 +1611,11 @@ pub async fn retiring_activations_save_deferred_turns<B: Binding + SpawnLocal>(b
 pub async fn failed_saves_lose_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(deferring(binding, None, 2, None));
     assert_eq!(
-        ask::<B, CounterApi, _>(client, CONFLICTING, Note(1)).await,
+        ask::<B, CounterApi, _>(client, CONFLICTING, Note { n: 1 }).await,
         Ok(1)
     );
     assert_eq!(
-        ask::<B, CounterApi, _>(client, CONFLICTING, Note(1)).await,
+        ask::<B, CounterApi, _>(client, CONFLICTING, Note { n: 1 }).await,
         Ok(2)
     );
     assert_eq!(count(client, CONFLICTING).await, Ok(0));
@@ -1683,7 +1628,10 @@ pub async fn failed_saves_lose_deferred_turns<B: Binding + SpawnLocal>(binding: 
 /// Without bounds on deferring, a deferred turn is saved like any other.
 pub async fn unbounded_hosts_save_deferred_turns_at_once<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
+        Ok(2)
+    );
     assert_eq!(stored(client, 1).await, Some(2));
 }
 
@@ -1708,7 +1656,10 @@ fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Kit<B>, Running<K
 pub async fn draining_saves_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
     let (silo, running) = drainable(binding);
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
+        Ok(2)
+    );
     assert_eq!(stored(client, 1).await, Some(0));
     running.drain().await;
     assert_eq!(stored(client, 1).await, Some(2));
@@ -1720,7 +1671,13 @@ pub async fn draining_handles_queued_requests<B: Binding + SpawnLocal>(binding: 
     let client = Client::new(silo);
     assert_eq!(count(client, 1).await, Ok(0));
     let (busy, (added, ())) = join(
-        ask::<B, CounterApi, _>(client, 1, Busy(Duration::from_millis(100))),
+        ask::<B, CounterApi, _>(
+            client,
+            1,
+            Busy {
+                duration: Duration::from_millis(100),
+            },
+        ),
         join(
             async {
                 silo.binding().sleep(Duration::from_millis(10)).await;
@@ -1742,12 +1699,18 @@ pub async fn draining_handles_queued_requests<B: Binding + SpawnLocal>(binding: 
 pub async fn draining_outlasts_the_response_timeout<B: Binding + SpawnLocal>(binding: B) {
     let (silo, running) = drainable(binding);
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(3)).await, Ok(3));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 3 }).await,
+        Ok(3)
+    );
     let long = RESPONSE_TIMEOUT.saturating_add(Duration::from_millis(200));
-    let (_timed_out, ()) = join(ask::<B, CounterApi, _>(client, 1, Busy(long)), async {
-        silo.binding().sleep(Duration::from_millis(20)).await;
-        running.drain().await;
-    })
+    let (_timed_out, ()) = join(
+        ask::<B, CounterApi, _>(client, 1, Busy { duration: long }),
+        async {
+            silo.binding().sleep(Duration::from_millis(20)).await;
+            running.drain().await;
+        },
+    )
     .await;
     assert_eq!(stored(client, 1).await, Some(3));
 }
@@ -1782,8 +1745,17 @@ pub async fn draining_twice_returns<B: Binding + SpawnLocal>(binding: B) {
 pub async fn draining_after_an_abandoned_drain_waits<B: Binding + SpawnLocal>(binding: B) {
     let (silo, running) = drainable(binding);
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Note(2)).await, Ok(2));
-    let busy = ask::<B, CounterApi, _>(client, 1, Busy(Duration::from_millis(200)));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
+        Ok(2)
+    );
+    let busy = ask::<B, CounterApi, _>(
+        client,
+        1,
+        Busy {
+            duration: Duration::from_millis(200),
+        },
+    );
     let (busy, ()) = join(busy, async {
         silo.binding().sleep(Duration::from_millis(10)).await;
         let abandoned = pin!(running.drain());
@@ -1891,7 +1863,7 @@ impl KitWire for () {
 }
 
 macro_rules! kit_wire {
-    (units: $($unit:ident),*; numbers: $($number:ident),*; durations: $($duration:ident),* $(,)?) => {
+    (units: $($unit:ident),*; numbers: $($number:ident { $nfield:tt }),*; durations: $($duration:ident { $dfield:tt }),* $(,)?) => {
         $(
             impl KitWire for $unit {
                 fn write(&self, _: &mut [u8]) -> Option<usize> {
@@ -1906,22 +1878,22 @@ macro_rules! kit_wire {
         $(
             impl KitWire for $number {
                 fn write(&self, out: &mut [u8]) -> Option<usize> {
-                    self.0.write(out)
+                    self.$nfield.write(out)
                 }
 
                 fn read(bytes: &[u8]) -> Option<Self> {
-                    u32::read(bytes).map($number)
+                    u32::read(bytes).map(|value| $number { $nfield: value })
                 }
             }
         )*
         $(
             impl KitWire for $duration {
                 fn write(&self, out: &mut [u8]) -> Option<usize> {
-                    self.0.write(out)
+                    self.$dfield.write(out)
                 }
 
                 fn read(bytes: &[u8]) -> Option<Self> {
-                    Duration::read(bytes).map($duration)
+                    Duration::read(bytes).map(|value| $duration { $dfield: value })
                 }
             }
         )*
@@ -1930,8 +1902,9 @@ macro_rules! kit_wire {
 
 kit_wire!(
     units: Get, Fail, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek;
-    numbers: Add, Stash, Note, Poke, Survey, Listen, Unlisten;
-    durations: Slow, Busy,
+    numbers: Add { 0 }, Stash { n }, Note { n }, Poke { other }, Survey { other }, Listen { stream },
+        Unlisten { stream };
+    durations: Slow { duration }, Busy { duration },
 );
 
 impl KitWire for Enlist {
@@ -1989,11 +1962,14 @@ impl KitWire for Unsubscribe<u32> {
 
 impl KitWire for Heard {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
-        write_pair(self.0, self.1, out)
+        write_pair(self.counter, self.item, out)
     }
 
     fn read(bytes: &[u8]) -> Option<Self> {
-        read_pair(bytes).map(|(context, item)| Self(context, item))
+        read_pair(bytes).map(|(context, item)| Self {
+            counter: context,
+            item,
+        })
     }
 }
 
@@ -2930,7 +2906,10 @@ pub async fn outcomes_cross_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = (Client::new(left), Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(left, 21, Add(1)).await, Ok(1));
     assert_eq!(ask::<_, CounterApi, _>(right, 22, Add(5)).await, Ok(5));
-    assert_eq!(ask::<_, CounterApi, _>(left, 21, Survey(22)).await, Ok(()));
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, 21, Survey { other: 22 }).await,
+        Ok(())
+    );
     assert!(
         eventually(&binding, || async {
             ask::<_, CounterApi, _>(left, 21, LastReport).await == Ok(Some(Ok(5)))
@@ -2948,7 +2927,7 @@ pub async fn failed_turns_on_other_silos_answer_no_outcome<H: Harness>(binding: 
     assert_eq!(ask::<_, CounterApi, _>(left, 23, Add(1)).await, Ok(1));
     claim_as(right, RIGHT, UNREADABLE).await;
     assert_eq!(
-        ask::<_, CounterApi, _>(left, 23, Survey(UNREADABLE)).await,
+        ask::<_, CounterApi, _>(left, 23, Survey { other: UNREADABLE }).await,
         Ok(())
     );
     assert!(
@@ -2993,11 +2972,11 @@ pub async fn subscribers_hear_items_from_other_silos<H: Harness>(binding: H::Bin
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(
-        ask::<_, CounterApi, _>(left, 47, Listen(11)).await,
+        ask::<_, CounterApi, _>(left, 47, Listen { stream: 11 }).await,
         Ok(true)
     );
     assert_eq!(
-        ask::<_, CounterApi, _>(right, 48, Listen(11)).await,
+        ask::<_, CounterApi, _>(right, 48, Listen { stream: 11 }).await,
         Ok(true)
     );
     tick(right, 11, 4).await;
@@ -3009,7 +2988,7 @@ pub async fn subscribers_hear_items_from_other_silos<H: Harness>(binding: H::Bin
         counts().await
     );
     assert_eq!(
-        ask::<_, CounterApi, _>(right, 48, Unlisten(11)).await,
+        ask::<_, CounterApi, _>(right, 48, Unlisten { stream: 11 }).await,
         Ok(true)
     );
     tick(right, 11, 2).await;

@@ -12,12 +12,9 @@ use core::time::Duration;
 use std::sync::mpsc;
 
 use duplicate::duplicate;
-use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
-use teatro::Message;
 use teatro::Pinned;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
@@ -43,21 +40,17 @@ use teatro_tokio::Timers;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "test.ticks.tick", reply = u32)]
-struct Tick;
-
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "test.ticks",
     version = 1,
     key = u32,
-    request = Tick,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone)),
 )]
-enum TickApi {}
-
-impl Accepts<Tick> for TickApi {}
+trait TickApi {
+    fn tick() -> u32;
+}
 
 /// Counts the ticks it receives and reports each on a channel.
 struct Ticks {
@@ -113,13 +106,13 @@ duplicate! {
         [Dispatch] [+ Send];
     ]
     impl<C, R: Respond<Tick>> dispatch_trait<C, R> for Ticks {
-        fn access(_: &Tick) -> Access {
+        fn access(_: &TickApiRequest) -> Access {
             Access::Write
         }
 
         fn dispatch(
             &mut self,
-            _: Tick,
+            _: TickApiRequest,
             _: &mut C,
             responder: &mut R,
         ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
@@ -129,10 +122,10 @@ duplicate! {
 
         fn query(
             &self,
-            request: Tick,
+            request: TickApiRequest,
             _: &mut C,
             _: &mut R,
-        ) -> impl Future<Output = Result<Result<(), Infallible>, Tick>> maybe_send {
+        ) -> impl Future<Output = Result<Result<(), Infallible>, TickApiRequest>> maybe_send {
             ready(Err(request))
         }
     }
@@ -232,7 +225,7 @@ fn every(due: u64, period: Option<u64>) -> Start<TickApi> {
     Start {
         due: Duration::from_secs(due),
         period: period.map(Duration::from_secs),
-        request: Tick,
+        request: Tick.into(),
     }
 }
 
@@ -303,7 +296,7 @@ async fn shared_timers_fire_on_a_multi_thread_runtime() {
     let fast = Start {
         due: Duration::from_millis(10),
         period: Some(Duration::from_millis(10)),
-        request: Tick,
+        request: Tick.into(),
     };
     start(client, "beat", fast).await;
     let mut waited = 0;

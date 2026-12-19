@@ -1,20 +1,19 @@
-//! Derives for the boilerplate of teatro grains, re-exported by `teatro`
+//! Macros for the boilerplate of teatro grains, re-exported by `teatro`
 //! under its `macros` feature.
 //!
-//! Every derive names the teatro crate it expands to with `crate = path`,
-//! `::teatro` by default, for crates that depend on `teatro-core` directly.
-//!
-//! - [`Message`](macro@Message): `#[message(name = "...", reply = T, ttl =
-//!   expr)]` implements `Message`.
-//! - [`GrainInterface`](macro@GrainInterface): `#[interface(name = "...",
-//!   version = 1, key = K, request = R, placement = P, params = expr)]`
-//!   implements `GrainInterface`.
-//! - [`Mailbox`](macro@Mailbox): on the request enum of an interface,
-//!   `#[mailbox(interface = I)]` implements `From` for every variant, `Accepts`
-//!   and `DecodeRequest`.
+//! - [`interface`](macro@interface): declares an interface as a trait whose
+//!   methods are its messages, and generates its messages, its mailbox and
+//!   their routing to any grain's handlers.
 //! - [`LocalDispatch`](macro@LocalDispatch) and [`Dispatch`](macro@Dispatch):
-//!   on a grain, `#[dispatch(request = R, handle(..), query(..))]` routes its
-//!   mailbox to its handlers.
+//!   on a grain, route its interface's mailbox to its handlers.
+//! - [`Message`](macro@Message): implements `Message` for a message declared
+//!   outside an interface, such as one several interfaces accept.
+//! - [`GrainInterface`](macro@GrainInterface) and [`Mailbox`](macro@Mailbox):
+//!   for interfaces whose mailbox is not a list of messages, or whose bounds
+//!   belong on their impls only.
+//!
+//! Every macro names the teatro crate it expands to with `crate = path`,
+//! `::teatro` by default, for crates that depend on `teatro-core` directly.
 
 #![expect(
     clippy::redundant_pub_crate,
@@ -149,19 +148,18 @@ pub fn derive_mailbox(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `LocalDispatch` from the grain's `LocalHandle` and
-/// `LocalQuery` implementations.
+/// Implements `LocalDispatch` by handing every request to the grain's
+/// interface, which routes it to the grain's `LocalHandle` and `LocalQuery`
+/// implementations.
 ///
 /// ```ignore
 /// #[derive(LocalDispatch)]
-/// #[dispatch(request = SensorRequest, handle(Sample, Activated), query(GetTemperature))]
 /// pub struct Sensor { /* ... */ }
 /// ```
 ///
-/// Every variant of `request` is named after its message type, as
-/// [`Mailbox`](macro@Mailbox) builds them, and is listed exactly once:
-/// `handle` messages run as write turns, `query` messages as read turns.
-/// Listing `Activated` makes it the first turn of every activation.
+/// The interface must be declared with [`interface`](macro@interface), or
+/// implement `LocalServe` by hand. A missing handler shows as an unsatisfied
+/// `LocalHandle` or `LocalQuery` bound where the grain is hosted.
 #[proc_macro_derive(LocalDispatch, attributes(dispatch))]
 pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -170,8 +168,8 @@ pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `Dispatch` from the grain's `Handle` and `Query`
-/// implementations. Takes the same arguments as
+/// Implements `Dispatch` through the interface's `Serve`, from the grain's
+/// `Handle` and `Query` implementations, like
 /// [`LocalDispatch`](macro@LocalDispatch); a grain that runs on both kinds
 /// of executor derives both.
 #[proc_macro_derive(Dispatch, attributes(dispatch))]

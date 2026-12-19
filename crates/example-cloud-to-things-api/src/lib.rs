@@ -12,7 +12,6 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Anywhere;
 use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NextTo;
 use teatro::NoReply;
@@ -49,85 +48,42 @@ pub enum Power {
 
 /// `POST /api/{installation}/power`: a stateless entry point, activated on
 /// whichever silo receives the HTTP request.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "hvac.api",
     version = 1,
     key = InstallationId,
-    request = GatewayRequest,
     placement = Worker,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
 )]
-pub enum GatewayApi {}
-
-/// Mailbox of [`GatewayApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = GatewayApi)]
-pub enum GatewayRequest {
-    /// See [`PostPower`].
-    PostPower(PostPower),
-}
-
-/// Ask an installation to switch one of its devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.api.post_power", reply = ())]
-pub struct PostPower {
-    /// Device to switch.
-    pub device: DeviceId,
-    /// Requested state.
-    pub power: Power,
+pub trait GatewayApi {
+    /// Ask an installation to switch one of its devices.
+    #[query]
+    fn post_power(device: DeviceId, power: Power);
 }
 
 /// An installation and the last power it commanded to each device.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "hvac.installation",
     version = 1,
     key = InstallationId,
-    request = InstallationRequest,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
 )]
-pub enum InstallationApi {}
-
-/// Mailbox of [`InstallationApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = InstallationApi)]
-pub enum InstallationRequest {
-    /// See [`SetDevicePower`].
-    SetDevicePower(SetDevicePower),
-    /// See [`GetDevicePower`].
-    GetDevicePower(GetDevicePower),
-    /// See [`RefreshPower`].
-    RefreshPower(RefreshPower),
-    /// See [`PowerReported`].
-    #[mailbox(outcome = GetPower)]
-    PowerReported(PowerReported),
-}
-
-/// Switch one device of the installation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.installation.set_device_power", reply = (), ttl = COMMAND_TTL)]
-pub struct SetDevicePower {
-    /// Device to switch.
-    pub device: DeviceId,
-    /// Requested state.
-    pub power: Power,
-}
-
-/// Last power the installation commanded to a device, if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.installation.get_device_power", reply = Option<Power>)]
-pub struct GetDevicePower {
-    /// Device to look up.
-    pub device: DeviceId,
-}
-
-/// Ask a device for its actual power. The answer arrives later as
-/// [`PowerReported`]; nothing waits for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.installation.refresh_power", reply = ())]
-pub struct RefreshPower {
-    /// Device to ask.
-    pub device: DeviceId,
+pub trait InstallationApi {
+    /// Switch one device of the installation.
+    #[message(ttl = COMMAND_TTL)]
+    fn set_device_power(device: DeviceId, power: Power);
+    /// Last power the installation commanded to a device, if any.
+    #[query]
+    fn get_device_power(device: DeviceId) -> Option<Power>;
+    /// Ask a device for its actual power. The answer arrives later as
+    /// [`PowerReported`]; nothing waits for it.
+    fn refresh_power(device: DeviceId);
+    #[accepts]
+    #[outcome(GetPower)]
+    fn power_reported(_: PowerReported);
 }
 
 /// The outcome of the [`GetPower`] call made by [`RefreshPower`], naming the
@@ -152,58 +108,50 @@ impl From<(DeviceId, Result<Option<Power>, NoReply>)> for PowerReported {
 }
 
 /// An edge device in front of one HVAC unit.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "hvac.device",
     version = 1,
     key = DeviceId,
-    request = DeviceRequest,
     placement = NextTo<HvacBusApi>,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug, Clone)),
 )]
-pub enum DeviceApi {}
-
-/// Mailbox of [`DeviceApi`].
-#[derive(Debug, Clone, Mailbox)]
-#[mailbox(interface = DeviceApi)]
-pub enum DeviceRequest {
-    /// See [`SetPower`].
-    SetPower(SetPower),
-    /// See [`GetPower`].
-    GetPower(GetPower),
-    /// See [`VerifyPower`].
-    VerifyPower(VerifyPower),
+pub trait DeviceApi {
+    /// Switch the unit.
+    #[message(ttl = COMMAND_TTL)]
+    fn set_power(power: Power);
+    /// Last power the device applied, if any.
+    #[query]
+    fn get_power() -> Option<Power>;
+    /// Timer tick: read the unit back and re-apply the expected power on drift.
+    fn verify_power();
     /// The device was activated: re-apply its stored power to the unit.
-    #[mailbox(local)]
-    Activated(Activated),
+    #[accepts]
+    fn activated(_: Activated);
 }
-
-/// Switch the unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.device.set_power", reply = (), ttl = COMMAND_TTL)]
-pub struct SetPower(pub Power);
-
-/// Last power the device applied, if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.device.get_power", reply = Option<Power>)]
-pub struct GetPower;
-
-/// Timer tick: read the unit back and re-apply the expected power on drift.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.device.verify_power", reply = ())]
-pub struct VerifyPower;
 
 /// The link to one HVAC unit, keyed by the device it belongs to. A
 /// capability: it only exists on the edge silo wired to that unit, and
 /// [`DeviceApi`] grains are placed next to it.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "hvac.bus",
     version = 1,
     key = DeviceId,
-    request = HvacBusRequest,
     placement = SiloOnly,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
 )]
-pub enum HvacBusApi {}
+pub trait HvacBusApi {
+    /// Apply a power state to the unit.
+    #[local]
+    fn write_power(power: Power) -> Result<(), UnitFault>;
+    /// Read the unit's power state.
+    #[local]
+    fn read_power() -> Result<Power, UnitFault>;
+    /// Read the temperature the unit measures, in degrees Celsius.
+    #[local]
+    fn read_temperature() -> Result<i8, UnitFault>;
+}
 
 /// The HVAC unit did not accept or report its power state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,33 +161,6 @@ pub enum UnitFault {
     /// The unit answered with a value that is not a power state.
     InvalidReading,
 }
-
-/// Mailbox of [`HvacBusApi`].
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = HvacBusApi, local)]
-pub enum HvacBusRequest {
-    /// See [`WritePower`].
-    WritePower(WritePower),
-    /// See [`ReadPower`].
-    ReadPower(ReadPower),
-    /// See [`ReadTemperature`].
-    ReadTemperature(ReadTemperature),
-}
-
-/// Apply a power state to the unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "hvac.bus.write_power", reply = Result<(), UnitFault>)]
-pub struct WritePower(pub Power);
-
-/// Read the unit's power state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "hvac.bus.read_power", reply = Result<Power, UnitFault>)]
-pub struct ReadPower;
-
-/// Read the temperature the unit measures, in degrees Celsius.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "hvac.bus.read_temperature", reply = Result<i8, UnitFault>)]
-pub struct ReadTemperature;
 
 /// The settings of the devices on a silo: a capability of every silo hosting
 /// [`DeviceApi`] grains, which are created by the framework and so cannot

@@ -432,3 +432,62 @@ fn generic_interfaces_serve_their_grains() {
     }
     assert_eq!(replies, Replies(vec![Some(3), Some(4)]));
 }
+
+#[teatro::interface(name = "test.lookup", version = 1, key = (), placement = Anywhere)]
+trait LookupApi {
+    #[query]
+    fn look() -> u32;
+}
+
+/// A grain for work-stealing executors that only answers queries.
+#[derive(Default, Dispatch)]
+struct Lookup(u32);
+
+impl Grain for Lookup {
+    type Interface = LookupApi;
+    type Error = NoReply;
+}
+
+impl<C: Send> Query<Look, C> for Lookup {
+    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(self.0))
+    }
+}
+
+impl Respond<Look> for Replies {
+    fn respond(&mut self, reply: u32) {
+        self.0.push(Some(reply));
+    }
+}
+
+#[test]
+fn query_only_interfaces_serve_shared_grains() {
+    let mut grain = Lookup(8);
+    let mut replies = Replies::default();
+    let mut cx = ();
+    let turn = assert_send(runtime::Dispatch::dispatch(
+        &mut grain,
+        Look.into(),
+        &mut cx,
+        &mut replies,
+    ));
+    assert_eq!(pollster::block_on(turn), Ok(()));
+    assert_eq!(replies, Replies(vec![Some(8)]));
+}
+
+#[teatro::interface(name = "test.silent", version = 1, key = (), placement = Anywhere)]
+trait SilentApi {}
+
+#[derive(Default, Dispatch, LocalDispatch)]
+struct Silent;
+
+impl Grain for Silent {
+    type Interface = SilentApi;
+    type Error = NoReply;
+}
+
+#[test]
+fn interfaces_without_messages_serve_their_grains() {
+    assert_eq!(SilentApi::NAME, "test.silent");
+    assert!(<Silent as runtime::LocalDispatch<(), Replies>>::activated().is_none());
+}

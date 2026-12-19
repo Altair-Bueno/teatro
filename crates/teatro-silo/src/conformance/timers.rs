@@ -29,8 +29,6 @@ use teatro::Activated;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -71,16 +69,6 @@ pub trait TimerHarness: Harness {
         >;
 }
 
-/// Suite message `kit.bell.strike`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.bell.strike", reply = ())]
-pub struct Strike(pub u32);
-
-/// Suite message `kit.bell.listen`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.bell.listen", reply = Struck)]
-pub struct Listen;
-
 /// What a bell was struck with so far.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Struck {
@@ -91,26 +79,23 @@ pub struct Struck {
 }
 
 /// A virtual grain timers deliver to.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "kit.bell",
     version = 1,
     key = u32,
-    request = BellRequest,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone)),
 )]
-pub enum BellApi {}
-
-/// Mailbox of [`BellApi`].
-#[derive(Debug, Clone, Mailbox)]
-#[mailbox(interface = BellApi, local)]
-pub enum BellRequest {
-    /// See [`Strike`].
-    Strike(Strike),
-    /// See [`Listen`].
-    Listen(Listen),
-    /// See [`Activated`].
-    Activated(Activated),
+pub trait BellApi {
+    /// Suite message `kit.bell.strike`.
+    #[local]
+    fn strike(n: u32);
+    /// Suite message `kit.bell.listen`.
+    #[local]
+    fn listen() -> Struck;
+    #[accepts]
+    fn activated(_: Activated);
 }
 
 /// Adds up its strikes.
@@ -131,28 +116,28 @@ impl<C, R> LocalDispatch<C, R> for Bell
 where
     R: Respond<Strike> + Respond<Listen> + Respond<Activated>,
 {
-    fn access(_: &BellRequest) -> Access {
+    fn access(_: &BellApiRequest) -> Access {
         Access::Write
     }
 
-    fn activated() -> Option<BellRequest> {
+    fn activated() -> Option<BellApiRequest> {
         Some(crate::activated().into())
     }
 
     fn dispatch(
         &mut self,
-        request: BellRequest,
+        request: BellApiRequest,
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
         match request {
-            BellRequest::Strike(Strike(n)) => {
+            BellApiRequest::Strike(Strike { n }) => {
                 self.struck.total += n;
                 self.struck.activation = self.activations;
                 Respond::<Strike>::respond(responder, ());
             }
-            BellRequest::Listen(_) => Respond::<Listen>::respond(responder, self.struck),
-            BellRequest::Activated(_) => {
+            BellApiRequest::Listen(_) => Respond::<Listen>::respond(responder, self.struck),
+            BellApiRequest::Activated(_) => {
                 self.activations += 1;
                 Respond::<Activated>::respond(responder, ());
             }
@@ -162,10 +147,10 @@ where
 
     fn query(
         &self,
-        request: BellRequest,
+        request: BellApiRequest,
         _: &mut C,
         _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, BellRequest>> {
+    ) -> impl Future<Output = Result<Result<(), Infallible>, BellApiRequest>> {
         ready(Err(request))
     }
 }
@@ -263,7 +248,7 @@ impl<B: Binding> Tower<B> {
         let start = Start {
             due: period,
             period: Some(period),
-            request: Strike(strike).into(),
+            request: Strike { n: strike }.into(),
         };
         self.timer(bell, name, start).await;
     }
@@ -272,7 +257,7 @@ impl<B: Binding> Tower<B> {
         let start = Start {
             due,
             period: None,
-            request: Strike(strike).into(),
+            request: Strike { n: strike }.into(),
         };
         self.timer(bell, name, start).await;
     }
@@ -417,7 +402,7 @@ pub async fn timers_are_told_apart_by_grain_and_name<H: TimerHarness>(binding: H
 pub async fn timers_wake_retired_grains<H: TimerHarness>(binding: H::Binding) {
     let idle = Duration::from_millis(50);
     let silo = Tower::start::<H>(binding, Some(idle));
-    assert_eq!(silo.ask(BELL, Strike(1)).await, Ok(()));
+    assert_eq!(silo.ask(BELL, Strike { n: 1 }).await, Ok(()));
     silo.once(BELL, "wake", idle * 8, 1).await;
     silo.binding.sleep(idle * 12).await;
     assert_eq!(

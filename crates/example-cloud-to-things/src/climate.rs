@@ -12,10 +12,7 @@ use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Dispatch;
 use teatro::Grain;
-use teatro::GrainInterface;
 use teatro::Handle;
-use teatro::Mailbox;
-use teatro::Message;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Query;
@@ -29,59 +26,24 @@ use crate::telemetry::Reading;
 use crate::telemetry::Telemetry;
 
 /// The temperatures of one installation.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "hvac.climate",
     version = 1,
     key = InstallationId,
-    request = ClimateRequest,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug, Clone)),
 )]
-pub enum ClimateApi {}
-
-/// Mailbox of [`ClimateApi`].
-#[derive(Debug, Clone, Mailbox)]
-#[mailbox(interface = ClimateApi)]
-pub enum ClimateRequest {
-    /// See [`Follow`].
-    Follow(Follow),
-    /// See [`Unfollow`].
-    Unfollow(Unfollow),
-    /// See [`GetClimate`].
-    GetClimate(GetClimate),
-    /// See [`TemperatureRead`].
-    TemperatureRead(TemperatureRead),
-}
-
-/// Follow the temperature of a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.climate.follow", reply = ())]
-pub struct Follow {
-    /// Device to follow.
-    pub device: DeviceId,
-}
-
-/// Stop following a device and forget its temperature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.climate.unfollow", reply = ())]
-pub struct Unfollow {
-    /// Device to stop following.
-    pub device: DeviceId,
-}
-
-/// The latest reading of every device followed that sent one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.climate.get_climate", reply = Vec<(DeviceId, Reading)>)]
-pub struct GetClimate;
-
-/// An item of [`Telemetry`]: the subscription's context names the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.climate.temperature_read", reply = ())]
-pub struct TemperatureRead {
-    /// The device that measured it.
-    pub device: DeviceId,
-    /// What it measured.
-    pub reading: Reading,
+pub trait ClimateApi {
+    /// Follow the temperature of a device.
+    fn follow(device: DeviceId);
+    /// Stop following a device and forget its temperature.
+    fn unfollow(device: DeviceId);
+    /// The latest reading of every device followed that sent one.
+    #[query]
+    fn get_climate() -> Vec<(DeviceId, Reading)>;
+    /// An item of [`Telemetry`]: the subscription's context names the device.
+    fn temperature_read(device: DeviceId, reading: Reading);
 }
 
 impl From<(DeviceId, Reading)> for TemperatureRead {
@@ -97,11 +59,6 @@ impl Delivery<Telemetry> for TemperatureRead {
 /// The devices followed and the latest reading of each. This is the
 /// persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
-#[dispatch(
-    request = ClimateRequest,
-    handle(Follow, Unfollow, TemperatureRead),
-    query(GetClimate)
-)]
 pub struct Climate {
     devices: BTreeMap<DeviceId, Option<Reading>>,
 }

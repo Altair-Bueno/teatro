@@ -28,12 +28,10 @@ use teatro::system::Start;
 use teatro::system::TimerApi;
 
 use crate::api::DeviceApi;
-use crate::api::DeviceRequest;
 use crate::api::DeviceSettingsApi;
 use crate::api::GetPower;
 use crate::api::GetVerifyAfter;
 use crate::api::HvacBusApi;
-use crate::api::HvacBusRequest;
 use crate::api::Power;
 use crate::api::ReadPower;
 use crate::api::ReadTemperature;
@@ -111,11 +109,6 @@ pub const TEMPERATURE_REGISTER: u8 = 0x11;
 
 /// Power last applied to the unit. This is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
-#[dispatch(
-    request = DeviceRequest,
-    handle(SetPower, VerifyPower, Activated),
-    query(GetPower)
-)]
 pub struct Device {
     power: Option<Power>,
 }
@@ -156,8 +149,12 @@ where
         + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
         + LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>>,
 {
-    async fn handle(&mut self, SetPower(power): SetPower, cx: &mut C) -> Result<(), DeviceError> {
-        on_bus(cx, WritePower(power)).await?;
+    async fn handle(
+        &mut self,
+        SetPower { power }: SetPower,
+        cx: &mut C,
+    ) -> Result<(), DeviceError> {
+        on_bus(cx, WritePower { power }).await?;
         self.power = Some(power);
         let due = LocalOnSilo::<DeviceSettingsApi, _>::call_local(cx, &(), GetVerifyAfter)
             .await
@@ -183,7 +180,7 @@ where
             return Ok(());
         };
         if on_bus(cx, ReadPower).await? != expected {
-            on_bus(cx, WritePower(expected)).await?;
+            on_bus(cx, WritePower { power: expected }).await?;
         }
         Ok(())
     }
@@ -197,7 +194,7 @@ where
 {
     async fn handle(&mut self, _: Activated, cx: &mut C) -> Result<(), DeviceError> {
         match self.power {
-            Some(power) => on_bus(cx, WritePower(power)).await,
+            Some(power) => on_bus(cx, WritePower { power }).await,
             None => Ok(()),
         }
     }
@@ -234,10 +231,6 @@ pub(crate) const fn power(value: u8) -> Result<Power, UnitFault> {
 /// its bus. Hosting it gives the silo the [`HvacBusApi`] capability for one
 /// device. The bus need not be `Send`.
 #[derive(Debug, LocalDispatch)]
-#[dispatch(
-    request = HvacBusRequest,
-    handle(WritePower, ReadPower, ReadTemperature)
-)]
 pub struct HvacBus<B> {
     bus: B,
     address: u8,
@@ -260,7 +253,7 @@ impl<B: I2c + 'static> Pinned for HvacBus<B> {}
 impl<B: I2c + 'static, C> LocalHandle<WritePower, C> for HvacBus<B> {
     async fn handle(
         &mut self,
-        WritePower(power): WritePower,
+        WritePower { power }: WritePower,
         _cx: &mut C,
     ) -> Result<Result<(), UnitFault>, Infallible> {
         let written = self

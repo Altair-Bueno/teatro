@@ -7,9 +7,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Anywhere;
 use teatro::Grain;
-use teatro::GrainInterface;
-use teatro::Mailbox;
-use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
 use teatro::runtime::Access;
@@ -47,79 +44,34 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
 }
 
 /// A counter that reminds itself to count.
-#[derive(GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "nats.tally",
     version = 1,
     key = u32,
-    request = TallyRequest,
     placement = Anywhere,
+    derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
 )]
-pub(crate) enum TallyApi {}
-
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = TallyApi)]
-pub(crate) enum TallyRequest {
-    Bump(Bump),
-    Read(Read),
-    Arm(Arm),
-    Disarm(Disarm),
-    ArmUnknown(ArmUnknown),
-    Nap(Nap),
-    ArmNap(ArmNap),
-    Ballast(Ballast),
-}
-
-/// Count by `by`, after failing as often as `failures` says in total.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "nats.tally.bump", reply = u32)]
-pub(crate) struct Bump {
-    pub(crate) by: u32,
-    pub(crate) failures: u32,
-}
-
-/// The count, and how often counting failed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "nats.tally.read", reply = (u32, u32))]
-pub(crate) struct Read {}
-
-/// Be reminded of `bump`, and tell whether the silo took the reminder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "nats.tally.arm", reply = bool)]
-pub(crate) struct Arm {
-    pub(crate) schedule: Schedule,
-    pub(crate) bump: Bump,
-}
-
-/// Drop the reminder, and tell whether the silo did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "nats.tally.disarm", reply = bool)]
-pub(crate) struct Disarm {}
-
-/// Be reminded of a message no silo knows how to deliver.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "nats.tally.arm-unknown", reply = bool)]
-pub(crate) struct ArmUnknown {}
-
-/// Count one, after this many milliseconds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "nats.tally.nap", reply = ())]
-pub(crate) struct Nap {
-    pub(crate) millis: u64,
-}
-
-/// Be reminded at once to nap.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "nats.tally.arm-nap", reply = bool)]
-pub(crate) struct ArmNap {
-    pub(crate) nap: Nap,
-}
-
-/// Carry bytes to nowhere.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "nats.tally.ballast", reply = ())]
-pub(crate) struct Ballast {
-    pub(crate) bytes: Vec<u8>,
+pub(crate) trait TallyApi {
+    /// Count by `by`, after failing as often as `failures` says in total.
+    fn bump(by: u32, failures: u32) -> u32;
+    /// The count, and how often counting failed.
+    #[query]
+    fn read() -> (u32, u32);
+    /// Be reminded of `bump`, and tell whether the silo took the reminder.
+    fn arm(schedule: Schedule, bump: Bump) -> bool;
+    /// Drop the reminder, and tell whether the silo did.
+    fn disarm() -> bool;
+    /// Be reminded of a message no silo knows how to deliver.
+    #[message(name = "nats.tally.arm-unknown")]
+    fn arm_unknown() -> bool;
+    /// Count one, after this many milliseconds.
+    fn nap(millis: u64);
+    /// Be reminded at once to nap.
+    #[message(name = "nats.tally.arm-nap")]
+    fn arm_nap(nap: Nap) -> bool;
+    /// Carry bytes to nowhere.
+    fn ballast(bytes: Vec<u8>);
 }
 
 pub(crate) const WAKE: ReminderName = ReminderName::new("wake");
@@ -156,8 +108,8 @@ where
         + Respond<Ballast>
         maybe_send,
 {
-    fn access(request: &TallyRequest) -> Access {
-        if matches!(request, TallyRequest::Read(_)) {
+    fn access(request: &TallyApiRequest) -> Access {
+        if matches!(request, TallyApiRequest::Read(_)) {
             Access::Read
         } else {
             Access::Write
@@ -166,47 +118,47 @@ where
 
     async fn dispatch(
         &mut self,
-        request: TallyRequest,
+        request: TallyApiRequest,
         cx: &mut C,
         responder: &mut R,
     ) -> Result<(), NoReply> {
         match request {
-            TallyRequest::Bump(Bump { failures, .. }) if self.failures < failures => {
+            TallyApiRequest::Bump(Bump { failures, .. }) if self.failures < failures => {
                 self.failures += 1;
                 return Err(NoReply);
             }
-            TallyRequest::Bump(Bump { by, .. }) => {
+            TallyApiRequest::Bump(Bump { by, .. }) => {
                 self.count += by;
                 Respond::<Bump>::respond(responder, self.count);
             }
-            TallyRequest::Read(Read {}) => {
+            TallyApiRequest::Read(Read {}) => {
                 Respond::<Read>::respond(responder, (self.count, self.failures));
             }
-            TallyRequest::Arm(Arm { schedule, bump }) => {
+            TallyApiRequest::Arm(Arm { schedule, bump }) => {
                 let armed = cx.remind(WAKE, schedule, bump).await.is_ok();
                 Respond::<Arm>::respond(responder, armed);
             }
-            TallyRequest::Disarm(Disarm {}) => {
+            TallyApiRequest::Disarm(Disarm {}) => {
                 let disarmed = cx.forget(WAKE).await.is_ok();
                 Respond::<Disarm>::respond(responder, disarmed);
             }
-            TallyRequest::Nap(Nap { millis }) => {
+            TallyApiRequest::Nap(Nap { millis }) => {
                 tokio::time::sleep(core::time::Duration::from_millis(millis)).await;
                 self.count += 1;
                 Respond::<Nap>::respond(responder, ());
             }
-            TallyRequest::ArmNap(ArmNap { nap }) => {
+            TallyApiRequest::ArmNap(ArmNap { nap }) => {
                 let soon = Schedule::Once(core::time::Duration::ZERO);
                 let armed = cx.remind(WAKE, soon, nap).await.is_ok();
                 Respond::<ArmNap>::respond(responder, armed);
             }
-            TallyRequest::ArmUnknown(ArmUnknown {}) => {
+            TallyApiRequest::ArmUnknown(ArmUnknown {}) => {
                 let soon = Schedule::Once(core::time::Duration::ZERO);
                 let unknown = Ballast { bytes: Vec::new() };
                 let armed = cx.remind(WAKE, soon, unknown).await.is_ok();
                 Respond::<ArmUnknown>::respond(responder, armed);
             }
-            TallyRequest::Ballast(Ballast { .. }) => {
+            TallyApiRequest::Ballast(Ballast { .. }) => {
                 Respond::<Ballast>::respond(responder, ());
             }
         }
@@ -215,11 +167,11 @@ where
 
     fn query(
         &self,
-        request: TallyRequest,
+        request: TallyApiRequest,
         _: &mut C,
         responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyRequest>> maybe_send {
-        ready(if matches!(request, TallyRequest::Read(_)) {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyApiRequest>> maybe_send {
+        ready(if matches!(request, TallyApiRequest::Read(_)) {
             Respond::<Read>::respond(responder, (self.count, self.failures));
             Ok(Ok(()))
         } else {

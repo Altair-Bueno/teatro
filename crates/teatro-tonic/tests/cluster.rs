@@ -19,7 +19,6 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::OnSilo;
@@ -99,32 +98,21 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "grpc.tally.bump", reply = u32)]
-struct Bump(u32);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "grpc.tally.read", reply = (u32, u32))]
-struct Read;
-
 /// A counter that also counts its activations.
-#[derive(GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "grpc.tally",
     version = 1,
     key = u32,
-    request = TallyRequest,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
 )]
-enum TallyApi {}
-
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = TallyApi)]
-enum TallyRequest {
-    Bump(Bump),
-    Read(Read),
-    #[mailbox(local)]
-    Activated(Activated),
+trait TallyApi {
+    fn bump(by: u32) -> u32;
+    #[query]
+    fn read() -> (u32, u32);
+    #[accepts]
+    fn activated(_: Activated);
 }
 
 #[derive(Debug, Default, Clone)]
@@ -145,33 +133,33 @@ where
     C: Send,
     R: Respond<Bump> + Respond<Read> + Respond<Activated> + Send,
 {
-    fn access(request: &TallyRequest) -> Access {
+    fn access(request: &TallyApiRequest) -> Access {
         match request {
-            TallyRequest::Read(_) => Access::Read,
-            TallyRequest::Bump(_) | TallyRequest::Activated(_) => Access::Write,
+            TallyApiRequest::Read(_) => Access::Read,
+            TallyApiRequest::Bump(_) | TallyApiRequest::Activated(_) => Access::Write,
         }
     }
 
-    fn activated() -> Option<TallyRequest> {
+    fn activated() -> Option<TallyApiRequest> {
         Some(teatro::runtime::activated().into())
     }
 
     fn dispatch(
         &mut self,
-        request: TallyRequest,
+        request: TallyApiRequest,
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         match request {
-            TallyRequest::Bump(Bump(by)) => {
+            TallyApiRequest::Bump(Bump { by }) => {
                 self.count += by;
                 Respond::<Bump>::respond(responder, self.count);
             }
-            TallyRequest::Activated(_) => {
+            TallyApiRequest::Activated(_) => {
                 self.activations += 1;
                 Respond::<Activated>::respond(responder, ());
             }
-            TallyRequest::Read(_) => {
+            TallyApiRequest::Read(_) => {
                 Respond::<Read>::respond(responder, (self.count, self.activations));
             }
         }
@@ -180,16 +168,16 @@ where
 
     fn query(
         &self,
-        request: TallyRequest,
+        request: TallyApiRequest,
         _: &mut C,
         responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyRequest>> + Send {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyApiRequest>> + Send {
         ready(match request {
-            TallyRequest::Read(_) => {
+            TallyApiRequest::Read(_) => {
                 Respond::<Read>::respond(responder, (self.count, self.activations));
                 Ok(Ok(()))
             }
-            write @ (TallyRequest::Bump(_) | TallyRequest::Activated(_)) => Err(write),
+            write @ (TallyApiRequest::Bump(_) | TallyApiRequest::Activated(_)) => Err(write),
         })
     }
 }
@@ -625,8 +613,8 @@ async fn calls_reach_grains_on_other_silos() {
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
     );
-    assert_eq!(ask(left, 7, Bump(2)).await, Ok(2));
-    assert_eq!(ask(left, 7, Bump(3)).await, Ok(5));
+    assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(left, 7, Bump { by: 3 }).await, Ok(5));
     assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
     assert_eq!(ask(left, 7, Read).await, Ok((5, 1)));
 }
@@ -638,7 +626,9 @@ async fn one_way_messages_reach_other_silos() {
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
     );
-    let sent = left.post(&GrainId::<TallyApi>::new(8), Bump(3)).await;
+    let sent = left
+        .post(&GrainId::<TallyApi>::new(8), Bump { by: 3 })
+        .await;
     assert!(sent.is_ok(), "the message was not delivered");
     assert!(eventually(|| async { ask(right, 8, Read).await == Ok((3, 1)) }).await);
 }
@@ -651,8 +641,10 @@ async fn grains_have_one_activation_across_silos() {
         "no silo advertised tallies"
     );
     for key in 0..16 {
-        let (from_left, from_right) =
-            tokio::join!(ask(left, key, Bump(1)), ask(right, key, Bump(1)));
+        let (from_left, from_right) = tokio::join!(
+            ask(left, key, Bump { by: 1 }),
+            ask(right, key, Bump { by: 1 })
+        );
         assert!(
             from_left.is_ok() && from_right.is_ok(),
             "{from_left:?} {from_right:?}"
@@ -677,7 +669,7 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
         "no silo advertised tallies"
     );
     let asked = Instant::now();
-    assert_eq!(ask(left, 3, Bump(1)).await, Err(NoReply));
+    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(NoReply));
     assert!(
         asked.elapsed() < RESPONSE_TIMEOUT / 2,
         "{:?}",
@@ -725,12 +717,14 @@ async fn one_way_messages_follow_grains_whose_silo_went_away() {
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
     );
-    assert_eq!(ask(right, 4, Bump(1)).await, Ok(1));
+    assert_eq!(ask(right, 4, Bump { by: 1 }).await, Ok(1));
     assert_eq!(ask(left, 4, Read).await, Ok((1, 1)));
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
     forget(left, &gone, 4).await;
-    let sent = left.post(&GrainId::<TallyApi>::new(4), Bump(3)).await;
+    let sent = left
+        .post(&GrainId::<TallyApi>::new(4), Bump { by: 3 })
+        .await;
     assert!(sent.is_ok(), "the message was refused");
     assert!(
         eventually(|| async { ask(left, 4, Read).await == Ok((4, 2)) }).await,
@@ -788,14 +782,14 @@ async fn calls_to_unreachable_silos_answer_no_reply_early() {
         "no silo advertised tallies"
     );
     let asked = Instant::now();
-    assert_eq!(ask(left, 3, Bump(1)).await, Err(NoReply));
+    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(NoReply));
     assert!(
         asked.elapsed() < RESPONSE_TIMEOUT / 2,
         "{:?}",
         asked.elapsed()
     );
     let asked = Instant::now();
-    assert_eq!(ask(left, 3, Bump(1)).await, Err(NoReply));
+    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(NoReply));
     assert!(
         asked.elapsed() < RESPONSE_TIMEOUT / 2,
         "{:?}",
@@ -930,8 +924,8 @@ mod tls {
             advertised(left, &anyone()).await,
             "no silo advertised tallies"
         );
-        assert_eq!(ask(left, 7, Bump(2)).await, Ok(2));
-        assert_eq!(ask(right, 7, Bump(3)).await, Ok(5));
+        assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
+        assert_eq!(ask(right, 7, Bump { by: 3 }).await, Ok(5));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -943,12 +937,12 @@ mod tls {
             "no silo advertised tallies"
         );
         let asked = Instant::now();
-        assert_eq!(ask(left, 7, Bump(2)).await, Err(NoReply));
+        assert_eq!(ask(left, 7, Bump { by: 2 }).await, Err(NoReply));
         assert!(
             asked.elapsed() < RESPONSE_TIMEOUT / 2,
             "{:?}",
             asked.elapsed()
         );
-        assert_eq!(ask(right, 7, Bump(3)).await, Ok(3));
+        assert_eq!(ask(right, 7, Bump { by: 3 }).await, Ok(3));
     }
 }

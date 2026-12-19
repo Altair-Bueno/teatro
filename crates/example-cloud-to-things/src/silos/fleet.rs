@@ -10,14 +10,11 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::GrainInterface;
-use teatro::Mailbox;
-use teatro::Message;
+use teatro::Handle;
+use teatro::Query;
 use teatro::Virtual;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::Respond;
 use teatro::system::Delivery;
 use teatro::system::Presence;
 use teatro::system::Silos;
@@ -27,46 +24,27 @@ use teatro_tonic::Peer;
 use crate::climate::NotSubscribed;
 
 /// The silos of the cluster.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "hvac.fleet",
     version = 1,
     key = (),
-    request = FleetRequest,
     placement = Anywhere,
+    derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug, Clone)),
 )]
-pub enum FleetApi {}
-
-/// Mailbox of [`FleetApi`].
-#[derive(Debug, Clone, Mailbox)]
-#[mailbox(interface = FleetApi)]
-pub enum FleetRequest {
-    /// See [`Watch`].
-    Watch(Watch),
-    /// See [`GetSilos`].
-    GetSilos(GetSilos),
-    /// See [`SiloSeen`].
-    SiloSeen(SiloSeen),
+pub trait FleetApi {
+    /// Follow the silos joining and leaving from now on.
+    fn watch();
+    /// The silos that joined since the fleet watches and did not leave.
+    #[query]
+    fn get_silos() -> Vec<Peer>;
+    /// A silo joined or left.
+    fn silo_seen(presence: Presence<Peer>);
 }
-
-/// Follow the silos joining and leaving from now on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.fleet.watch", reply = ())]
-pub struct Watch;
-
-/// The silos that joined since the fleet watches and did not leave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.fleet.get_silos", reply = Vec<Peer>)]
-pub struct GetSilos;
-
-/// A silo joined or left.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.fleet.silo_seen", reply = ())]
-pub struct SiloSeen(pub Presence<Peer>);
 
 impl From<((), Presence<Peer>)> for SiloSeen {
     fn from(((), presence): ((), Presence<Peer>)) -> Self {
-        Self(presence)
+        Self { presence }
     }
 }
 
@@ -84,7 +62,7 @@ struct Standing {
 /// Every silo seen. Those that left are kept too, so that a late
 /// [`Presence::Joined`] does not bring them back. This is the persisted
 /// state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
 pub struct Fleet {
     silos: HashMap<Peer, Standing>,
 }
@@ -118,53 +96,35 @@ impl Grain for Fleet {
 
 impl Virtual for Fleet {}
 
-impl<C, R> Dispatch<C, R> for Fleet
+impl<C> Handle<Watch, C> for Fleet
 where
     C: Activation<Interface = FleetApi> + Subscriptions<Silos<Peer>, FleetApi, SiloSeen> + Send,
-    R: Respond<Watch> + Respond<GetSilos> + Respond<SiloSeen> + Send,
 {
-    fn access(request: &FleetRequest) -> Access {
-        match request {
-            FleetRequest::GetSilos(_) => Access::Read,
-            FleetRequest::Watch(_) | FleetRequest::SiloSeen(_) => Access::Write,
-        }
+    async fn handle(&mut self, Watch: Watch, cx: &mut C) -> Result<(), NotSubscribed> {
+        let me = cx.id().clone();
+        cx.subscribe(&(), &me, ())
+            .await
+            .map_err(|_undelivered| NotSubscribed)
     }
+}
 
-    async fn dispatch(
+impl<C: Send> Handle<SiloSeen, C> for Fleet {
+    fn handle(
         &mut self,
-        request: FleetRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), NotSubscribed> {
-        match request {
-            FleetRequest::Watch(_) => {
-                let me = cx.id().clone();
-                cx.subscribe(&(), &me, ())
-                    .await
-                    .map_err(|_undelivered| NotSubscribed)?;
-                Respond::<Watch>::respond(responder, ());
-            }
-            FleetRequest::SiloSeen(SiloSeen(presence)) => {
-                self.see(presence);
-                Respond::<SiloSeen>::respond(responder, ());
-            }
-            FleetRequest::GetSilos(_) => Respond::<GetSilos>::respond(responder, self.up()),
-        }
-        Ok(())
+        SiloSeen { presence }: SiloSeen,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NotSubscribed>> + Send {
+        self.see(presence);
+        ready(Ok(()))
     }
+}
 
+impl<C: Send> Query<GetSilos, C> for Fleet {
     fn query(
         &self,
-        request: FleetRequest,
+        GetSilos: GetSilos,
         _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NotSubscribed>, FleetRequest>> + Send {
-        ready(match request {
-            FleetRequest::GetSilos(_) => {
-                Respond::<GetSilos>::respond(responder, self.up());
-                Ok(Ok(()))
-            }
-            write @ (FleetRequest::Watch(_) | FleetRequest::SiloSeen(_)) => Err(write),
-        })
+    ) -> impl Future<Output = Result<Vec<Peer>, NotSubscribed>> + Send {
+        ready(Ok(self.up()))
     }
 }

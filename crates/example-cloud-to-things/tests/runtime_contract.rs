@@ -32,7 +32,6 @@ use example_cloud_to_things::api::DeadLetters;
 use example_cloud_to_things::api::DeviceApi;
 use example_cloud_to_things::api::DeviceDisconnected;
 use example_cloud_to_things::api::DeviceId;
-use example_cloud_to_things::api::DeviceRequest;
 use example_cloud_to_things::api::DeviceSettingsApi;
 use example_cloud_to_things::api::GatewayApi;
 use example_cloud_to_things::api::GetDevicePower;
@@ -41,7 +40,6 @@ use example_cloud_to_things::api::GetVerifyAfter;
 use example_cloud_to_things::api::HvacBusApi;
 use example_cloud_to_things::api::InstallationApi;
 use example_cloud_to_things::api::InstallationId;
-use example_cloud_to_things::api::InstallationRequest;
 use example_cloud_to_things::api::PostPower;
 use example_cloud_to_things::api::Power;
 use example_cloud_to_things::api::PowerReported;
@@ -127,6 +125,9 @@ use teatro::system::Start;
 use teatro::system::TimerApi;
 use teatro::system::TopicApi;
 use teatro::system::Transmit;
+
+type DeviceRequest = <DeviceApi as GrainInterface>::Request;
+type InstallationRequest = <InstallationApi as GrainInterface>::Request;
 
 /// Every stub resolves immediately, so one poll finishes a turn.
 #[expect(clippy::panic, reason = "a stub that waits is a bug in this test")]
@@ -374,7 +375,7 @@ impl EdgeCx {
     fn force_unit(&mut self, power: Power) -> Result<(), UnitFault> {
         let Ok(reply) = run(LocalHandle::handle(
             &mut self.hvac,
-            WritePower(power),
+            WritePower { power },
             &mut (),
         ));
         reply
@@ -455,7 +456,7 @@ fn installation_saves_power_when_the_device_accepts() {
     ))
     .unwrap();
 
-    assert_eq!(cx.sent, [(DeviceId(9), SetPower(Power::On))]);
+    assert_eq!(cx.sent, [(DeviceId(9), SetPower { power: Power::On })]);
     assert_eq!(replies.last::<Option<Power>>(), Some(&Some(Power::On)));
     assert_eq!(saves, 1, "the query turn must not save");
 }
@@ -495,7 +496,7 @@ fn installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_is_o
     assert_eq!(saves, 1, "failed write turns are saved too");
     assert_eq!(replies.last::<Option<Power>>(), Some(&None));
     assert_eq!(cx.dead_letters.len(), 1);
-    assert_eq!(cx.dead_letters[0].message, SetPower(Power::On));
+    assert_eq!(cx.dead_letters[0].message, SetPower { power: Power::On });
     assert_eq!(cx.dead_letters[0].installation, InstallationId(1));
 }
 
@@ -551,7 +552,7 @@ fn an_activated_device_reapplies_its_stored_power_before_anything_else() {
     let mut cx = EdgeCx::new(DeviceId(9));
     let mut replies = Replies::default();
     let mut device = Device::default();
-    let set = DeviceRequest::from(SetPower(Power::On));
+    let set = DeviceRequest::from(SetPower { power: Power::On });
     run(local_turn(
         &mut device,
         &mut saves,
@@ -588,7 +589,7 @@ fn device_writes_the_unit_and_starts_a_read_back_timer() {
     let mut cx = EdgeCx::new(DeviceId(9));
     let mut replies = Replies::default();
     let mut device = Device::default();
-    let set = DeviceRequest::from(SetPower(Power::On));
+    let set = DeviceRequest::from(SetPower { power: Power::On });
 
     run(local_turn(
         &mut device,
@@ -610,7 +611,7 @@ fn device_read_back_restores_a_unit_that_drifted() {
     let mut cx = EdgeCx::new(DeviceId(9));
     let mut replies = Replies::default();
     let mut device = Device::default();
-    let set = DeviceRequest::from(SetPower(Power::On));
+    let set = DeviceRequest::from(SetPower { power: Power::On });
     run(local_turn(
         &mut device,
         &mut saves,
@@ -650,7 +651,7 @@ fn device_turn_fails_but_is_saved_when_the_unit_reports_garbage() {
     let mut cx = EdgeCx::new(DeviceId(9));
     let mut replies = Replies::default();
     let mut device = Device::default();
-    let set = DeviceRequest::from(SetPower(Power::On));
+    let set = DeviceRequest::from(SetPower { power: Power::On });
     run(local_turn(
         &mut device,
         &mut saves,
@@ -1536,7 +1537,7 @@ fn an_offline_device_yields_a_dead_letter_received_by_the_topic_silo() {
     assert_eq!(result, Err(InstallationError::DeviceUnreachable));
     assert!(to_edge.pop().is_none());
     let Publish(letter) = router.inbox.pop_front().unwrap().request;
-    assert_eq!(letter.message, SetPower(Power::On));
+    assert_eq!(letter.message, SetPower { power: Power::On });
     assert_eq!(letter.device, DeviceId(9));
 }
 
@@ -1556,7 +1557,7 @@ fn a_continuation_delivers_the_device_power_to_the_installation_later() {
     run(local_turn(
         &mut device,
         &mut 0,
-        SetPower(Power::On).into(),
+        SetPower { power: Power::On }.into(),
         &mut edge,
         &mut Replies::default(),
     ))
@@ -1804,9 +1805,16 @@ fn a_call_reply_travels_back_through_both_routers() {
 }
 
 /// A test-only interface with a message that cannot leave the process.
-#[derive(Debug, GrainInterface)]
-#[interface(name = "test.shard", version = 1, key = u8, request = Handoff, placement = Anywhere)]
+#[derive(Debug)]
 enum ShardApi {}
+
+impl GrainInterface for ShardApi {
+    const NAME: &'static str = "test.shard";
+    const VERSION: u16 = 1;
+    type Key = u8;
+    type Request = Handoff;
+    type Placement = Anywhere;
+}
 
 /// Hands an in-process resource to another grain: neither `Send` nor
 /// encodable.
@@ -1883,7 +1891,7 @@ fn an_in_process_continuation_builds_its_outcome_without_a_codec() {
     run(local_turn(
         &mut device,
         &mut 0,
-        SetPower(Power::On).into(),
+        SetPower { power: Power::On }.into(),
         &mut edge,
         &mut Replies::default(),
     ))
@@ -1970,15 +1978,16 @@ fn locate_prefers_a_silo_at_or_above_the_callers_version() {
 }
 
 /// A test-only operator console that watches dead letters.
-#[derive(Debug, GrainInterface)]
-#[interface(
-    name = "test.operator",
-    version = 1,
-    key = u8,
-    request = LetterReceived,
-    placement = Anywhere,
-)]
+#[derive(Debug)]
 enum OperatorApi {}
+
+impl GrainInterface for OperatorApi {
+    const NAME: &'static str = "test.operator";
+    const VERSION: u16 = 1;
+    type Key = u8;
+    type Request = LetterReceived;
+    type Placement = Anywhere;
+}
 
 /// A dead letter, delivered with the shift the console subscribed for.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Message)]
@@ -2104,7 +2113,7 @@ fn a_dead_letter() -> DeviceDisconnected {
     DeviceDisconnected {
         installation: InstallationId(1),
         device: DeviceId(9),
-        message: SetPower(Power::On),
+        message: SetPower { power: Power::On },
         at: Timestamp(Duration::from_secs(1)),
     }
 }

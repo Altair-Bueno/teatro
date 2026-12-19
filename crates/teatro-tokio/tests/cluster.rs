@@ -18,8 +18,6 @@ use teatro::Activated;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
@@ -82,33 +80,21 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.tally.bump", reply = u32)]
-struct Bump(u32);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.tally.read", reply = (u32, u32))]
-struct Read;
-
 /// A counter that also counts its activations, which it learns of from
 /// [`Activated`]: a message no codec encodes.
-#[derive(GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "pool.tally",
     version = 1,
     key = u32,
-    request = TallyRequest,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
 )]
-enum TallyApi {}
-
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = TallyApi)]
-enum TallyRequest {
-    Bump(Bump),
-    Read(Read),
-    #[mailbox(local)]
-    Activated(Activated),
+trait TallyApi {
+    fn bump(by: u32) -> u32;
+    fn read() -> (u32, u32);
+    #[accepts]
+    fn activated(_: Activated);
 }
 
 #[derive(Debug, Default, Clone)]
@@ -129,33 +115,33 @@ where
     C: Send,
     R: Respond<Bump> + Respond<Read> + Respond<Activated> + Send,
 {
-    fn access(request: &TallyRequest) -> Access {
+    fn access(request: &TallyApiRequest) -> Access {
         match request {
-            TallyRequest::Read(_) => Access::Read,
-            TallyRequest::Bump(_) | TallyRequest::Activated(_) => Access::Write,
+            TallyApiRequest::Read(_) => Access::Read,
+            TallyApiRequest::Bump(_) | TallyApiRequest::Activated(_) => Access::Write,
         }
     }
 
-    fn activated() -> Option<TallyRequest> {
+    fn activated() -> Option<TallyApiRequest> {
         Some(teatro::runtime::activated().into())
     }
 
     fn dispatch(
         &mut self,
-        request: TallyRequest,
+        request: TallyApiRequest,
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         match request {
-            TallyRequest::Bump(Bump(by)) => {
+            TallyApiRequest::Bump(Bump { by }) => {
                 self.count += by;
                 Respond::<Bump>::respond(responder, self.count);
             }
-            TallyRequest::Activated(_) => {
+            TallyApiRequest::Activated(_) => {
                 self.activations += 1;
                 Respond::<Activated>::respond(responder, ());
             }
-            TallyRequest::Read(_) => {
+            TallyApiRequest::Read(_) => {
                 Respond::<Read>::respond(responder, (self.count, self.activations));
             }
         }
@@ -164,16 +150,16 @@ where
 
     fn query(
         &self,
-        request: TallyRequest,
+        request: TallyApiRequest,
         _: &mut C,
         responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyRequest>> + Send {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyApiRequest>> + Send {
         ready(match request {
-            TallyRequest::Read(_) => {
+            TallyApiRequest::Read(_) => {
                 Respond::<Read>::respond(responder, (self.count, self.activations));
                 Ok(Ok(()))
             }
-            write @ (TallyRequest::Bump(_) | TallyRequest::Activated(_)) => Err(write),
+            write @ (TallyApiRequest::Bump(_) | TallyApiRequest::Activated(_)) => Err(write),
         })
     }
 }
@@ -345,8 +331,8 @@ async fn advertised(client: Client<Pool>) -> bool {
 async fn calls_reach_send_grains_on_other_silos() {
     let (left, right) = pool(false, true);
     assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 7, Bump(2)).await, Ok(2));
-    assert_eq!(ask(left, 7, Bump(3)).await, Ok(5));
+    assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(left, 7, Bump { by: 3 }).await, Ok(5));
     assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
     assert_eq!(ask(left, 7, Read).await, Ok((5, 1)));
 }
@@ -367,7 +353,7 @@ async fn replies_carry_the_trace_context_of_their_call() {
     let mut buf = [0; 16];
     let written = Encode::<u32>::encode(&Postcard, &7, &mut buf).unwrap();
     let key = buf[..written].to_vec();
-    let written = Encode::<Bump>::encode(&Postcard, &Bump(2), &mut buf).unwrap();
+    let written = Encode::<Bump>::encode(&Postcard, &Bump { by: 2 }, &mut buf).unwrap();
     let call = Frame {
         header: Header {
             interface: Fingerprint::interface::<TallyApi>(),
@@ -398,8 +384,10 @@ async fn send_grains_have_one_activation_across_silos() {
     let (left, right) = pool(true, true);
     assert!(advertised(left).await, "no silo advertised tallies");
     for key in 0..16 {
-        let (from_left, from_right) =
-            tokio::join!(ask(left, key, Bump(1)), ask(right, key, Bump(1)));
+        let (from_left, from_right) = tokio::join!(
+            ask(left, key, Bump { by: 1 }),
+            ask(right, key, Bump { by: 1 })
+        );
         assert!(
             from_left.is_ok() && from_right.is_ok(),
             "{from_left:?} {from_right:?}"

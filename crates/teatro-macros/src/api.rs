@@ -523,6 +523,7 @@ impl Serving {
             predicates.push(parse_quote!(#responder: #runtime::Respond<#message>));
         }
         if let Flavor::Shared = flavor {
+            predicates.push(parse_quote!(#grain: ::core::marker::Send + ::core::marker::Sync));
             predicates.push(parse_quote!(#cx: ::core::marker::Send));
             predicates.push(parse_quote!(#responder: ::core::marker::Send));
             predicates.push(parse_quote!(<#grain as #krate::Grain>::Error: ::core::marker::Send));
@@ -612,11 +613,28 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> TokenStream {
     });
     let error = quote!(<#grain as #krate::Grain>::Error);
     let query_turn = read_turn(names, entries, &serving, &writes);
+    let empty = entries.is_empty() && names.phantom.is_none();
+    let scrutinee = if empty {
+        quote!(*request)
+    } else {
+        quote!(request)
+    };
+    let dispatch_body = if empty {
+        quote!(match request {})
+    } else {
+        quote! {
+            match request {
+                #(#turns)*
+                #never
+            }
+            ::core::result::Result::Ok(())
+        }
+    };
 
     quote! {
         impl #impl_generics #serve<#grain, #cx, #responder> for #interface #bounds {
             fn access(request: &Self::Request) -> #runtime::Access {
-                match request {
+                match #scrutinee {
                     #access_reads
                     #access_writes
                     #never_ref
@@ -631,11 +649,7 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> TokenStream {
                 cx: &mut #cx,
                 responder: &mut #responder,
             ) -> ::core::result::Result<(), #error> {
-                match request {
-                    #(#turns)*
-                    #never
-                }
-                ::core::result::Result::Ok(())
+                #dispatch_body
             }
 
             #query_turn

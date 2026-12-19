@@ -12,14 +12,11 @@ use core::time::Duration;
 
 use futures_executor::ThreadPool;
 use futures_util::future::join_all;
-use teatro::Accepts;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Caller;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
-use teatro::Message;
 use teatro::NoReply;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -50,22 +47,18 @@ struct Counted {
     turns: u32,
 }
 
-/// Count `0` more.
-#[derive(Debug, Clone, Copy, Message)]
-#[message(name = "test.threads.add", reply = Counted)]
-struct Add(u32);
-
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "test.threads.counter",
     version = 1,
     key = u32,
-    request = Add,
     placement = Anywhere,
+    derive(Debug, Clone, Copy),
 )]
-enum CounterApi {}
-
-impl Accepts<Add> for CounterApi {}
+trait CounterApi {
+    /// Count `n` more.
+    #[message(name = "test.threads.add")]
+    fn add(n: u32) -> Counted;
+}
 
 #[derive(Debug, Default)]
 struct Counter {
@@ -91,13 +84,13 @@ impl Grain for Counter {
 impl Virtual for Counter {}
 
 impl<C, R: Respond<Add>> Dispatch<C, R> for Counter {
-    fn access(_: &Add) -> Access {
+    fn access(_: &CounterApiRequest) -> Access {
         Access::Write
     }
 
     fn dispatch(
         &mut self,
-        Add(n): Add,
+        CounterApiRequest::Add(Add { n }): CounterApiRequest,
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
@@ -112,25 +105,19 @@ impl<C, R: Respond<Add>> Dispatch<C, R> for Counter {
 
     fn query(
         &self,
-        request: Add,
+        request: CounterApiRequest,
         _: &mut C,
         _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, Add>> + Send {
+    ) -> impl Future<Output = Result<Result<(), Infallible>, CounterApiRequest>> + Send {
         ready(Err(request))
     }
 }
 
-#[derive(Debug, GrainInterface)]
-#[interface(
-    name = "test.threads.front",
-    version = 1,
-    key = u32,
-    request = Add,
-    placement = Worker,
-)]
-enum FrontApi {}
-
-impl Accepts<Add> for FrontApi {}
+#[teatro::interface(name = "test.threads.front", version = 1, key = u32, placement = Worker)]
+trait FrontApi {
+    #[accepts]
+    fn add(_: Add);
+}
 
 /// Passes requests on to the counter sharing its key, awaiting the reply in
 /// its turn.
@@ -149,13 +136,13 @@ where
     C: Activation<Interface = FrontApi> + Caller<CounterApi, Add> + Send,
     R: Respond<Add> + Send,
 {
-    fn access(_: &Add) -> Access {
+    fn access(_: &FrontApiRequest) -> Access {
         Access::Read
     }
 
     async fn dispatch(
         &mut self,
-        request: Add,
+        request: FrontApiRequest,
         cx: &mut C,
         responder: &mut R,
     ) -> Result<(), NoReply> {
@@ -166,12 +153,12 @@ where
 
     async fn query(
         &self,
-        request: Add,
+        FrontApiRequest::Add(add): FrontApiRequest,
         cx: &mut C,
         responder: &mut R,
-    ) -> Result<Result<(), NoReply>, Add> {
+    ) -> Result<Result<(), NoReply>, FrontApiRequest> {
         let counter = GrainId::new(*cx.id().key());
-        let reply = match cx.call(&counter, request).await {
+        let reply = match cx.call(&counter, add).await {
             Ok(pending) => pending.await,
             Err(_undelivered) => Err(NoReply),
         };
@@ -231,7 +218,7 @@ fn counting(idle: Option<Duration>) -> &'static Counting {
 
 async fn add(client: Client<Counting>, key: u32, n: u32) -> Result<Counted, NoReply> {
     let awaiting = client
-        .request(&GrainId::<FrontApi>::new(key), Add(n))
+        .request(&GrainId::<FrontApi>::new(key), Add { n })
         .await
         .map_err(|_| NoReply)?;
     awaiting.reply().await

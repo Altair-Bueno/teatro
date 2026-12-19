@@ -27,11 +27,9 @@ use crate::api::DeviceApi;
 use crate::api::DeviceDisconnected;
 use crate::api::DeviceId;
 use crate::api::GatewayApi;
-use crate::api::GatewayRequest;
 use crate::api::GetDevicePower;
 use crate::api::GetPower;
 use crate::api::InstallationApi;
-use crate::api::InstallationRequest;
 use crate::api::PostPower;
 use crate::api::Power;
 use crate::api::PowerReported;
@@ -42,7 +40,6 @@ use crate::api::Timestamp;
 
 /// Stateless entry point for API requests about one installation.
 #[derive(Debug, Default, Dispatch)]
-#[dispatch(request = GatewayRequest, query(PostPower))]
 pub struct Gateway;
 
 /// The installation did not confirm the change.
@@ -87,11 +84,6 @@ where
 /// Power last commanded to, or reported by, each device of an installation.
 /// This map is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
-#[dispatch(
-    request = InstallationRequest,
-    handle(SetDevicePower, RefreshPower, PowerReported),
-    query(GetDevicePower)
-)]
 pub struct Installation {
     devices: BTreeMap<DeviceId, Power>,
 }
@@ -123,7 +115,7 @@ where
 {
     async fn handle(&mut self, msg: SetDevicePower, cx: &mut C) -> Result<(), InstallationError> {
         let device = GrainId::<DeviceApi>::new(msg.device);
-        match cx.send(&device, SetPower(msg.power)).await {
+        match cx.send(&device, SetPower { power: msg.power }).await {
             Ok(()) => {
                 self.devices.insert(msg.device, msg.power);
                 Ok(())

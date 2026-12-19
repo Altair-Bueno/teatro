@@ -13,7 +13,6 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Access;
@@ -55,51 +54,31 @@ impl Topic for Chatter {
     type Item = u32;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "lone.listener.listen", reply = bool)]
-struct Listen(u32);
-
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "lone.listener.unlisten", reply = bool)]
-struct Unlisten(u32);
-
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "lone.listener.logged", reply = Vec<(u32, u32)>)]
-struct Logged;
-
-/// An item of [`Chatter`], with the context its listener subscribed with.
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "lone.listener.heard", reply = ())]
-struct Heard(u32, u32);
+/// A grain listening to [`Chatter`].
+#[teatro::interface(
+    name = "lone.listener",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, PartialEq, Eq),
+    mailbox(derive(Debug)),
+)]
+trait ListenerApi {
+    fn listen(stream: u32) -> bool;
+    fn unlisten(stream: u32) -> bool;
+    fn logged() -> Vec<(u32, u32)>;
+    /// An item of [`Chatter`], with the context its listener subscribed with.
+    fn heard(context: u32, item: u32);
+}
 
 impl From<(u32, u32)> for Heard {
     fn from((context, item): (u32, u32)) -> Self {
-        Self(context, item)
+        Self { context, item }
     }
 }
 
 impl Delivery<Chatter> for Heard {
     type Context = u32;
-}
-
-/// A grain listening to [`Chatter`].
-#[derive(GrainInterface)]
-#[interface(
-    name = "lone.listener",
-    version = 1,
-    key = u32,
-    request = ListenerRequest,
-    placement = Anywhere,
-)]
-enum ListenerApi {}
-
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = ListenerApi)]
-enum ListenerRequest {
-    Listen(Listen),
-    Unlisten(Unlisten),
-    Logged(Logged),
-    Heard(Heard),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -118,24 +97,24 @@ impl<R> Dispatch<Cx<Lone, ListenerApi>, R> for Listener
 where
     R: Respond<Listen> + Respond<Unlisten> + Respond<Logged> + Respond<Heard> + Send,
 {
-    fn access(request: &ListenerRequest) -> Access {
+    fn access(request: &ListenerApiRequest) -> Access {
         match request {
-            ListenerRequest::Logged(_) => Access::Read,
-            ListenerRequest::Listen(_)
-            | ListenerRequest::Unlisten(_)
-            | ListenerRequest::Heard(_) => Access::Write,
+            ListenerApiRequest::Logged(_) => Access::Read,
+            ListenerApiRequest::Listen(_)
+            | ListenerApiRequest::Unlisten(_)
+            | ListenerApiRequest::Heard(_) => Access::Write,
         }
     }
 
     async fn dispatch(
         &mut self,
-        request: ListenerRequest,
+        request: ListenerApiRequest,
         cx: &mut Cx<Lone, ListenerApi>,
         responder: &mut R,
     ) -> Result<(), NoReply> {
         let me = cx.id().clone();
         match request {
-            ListenerRequest::Listen(Listen(stream)) => {
+            ListenerApiRequest::Listen(Listen { stream }) => {
                 let context = me.key() * 10;
                 let subscribed = Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                     cx, &stream, &me, context,
@@ -143,17 +122,17 @@ where
                 .await;
                 Respond::<Listen>::respond(responder, subscribed.is_ok());
             }
-            ListenerRequest::Unlisten(Unlisten(stream)) => {
+            ListenerApiRequest::Unlisten(Unlisten { stream }) => {
                 let unsubscribed =
                     Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me)
                         .await;
                 Respond::<Unlisten>::respond(responder, unsubscribed.is_ok());
             }
-            ListenerRequest::Heard(heard) => {
-                self.heard.push((heard.0, heard.1));
+            ListenerApiRequest::Heard(heard) => {
+                self.heard.push((heard.context, heard.item));
                 Respond::<Heard>::respond(responder, ());
             }
-            ListenerRequest::Logged(_) => {
+            ListenerApiRequest::Logged(_) => {
                 Respond::<Logged>::respond(responder, self.heard.clone());
             }
         }
@@ -162,18 +141,18 @@ where
 
     fn query(
         &self,
-        request: ListenerRequest,
+        request: ListenerApiRequest,
         _: &mut Cx<Lone, ListenerApi>,
         responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, ListenerRequest>> + Send {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, ListenerApiRequest>> + Send {
         ready(match request {
-            ListenerRequest::Logged(_) => {
+            ListenerApiRequest::Logged(_) => {
                 Respond::<Logged>::respond(responder, self.heard.clone());
                 Ok(Ok(()))
             }
-            write @ (ListenerRequest::Listen(_)
-            | ListenerRequest::Unlisten(_)
-            | ListenerRequest::Heard(_)) => Err(write),
+            write @ (ListenerApiRequest::Listen(_)
+            | ListenerApiRequest::Unlisten(_)
+            | ListenerApiRequest::Heard(_)) => Err(write),
         })
     }
 }
@@ -314,12 +293,12 @@ async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> b
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_without_a_network_deliver_topics() {
     let client = Client::new(lone(None));
-    assert_eq!(ask(client, 1, Listen(5)).await, Ok(true));
-    assert_eq!(ask(client, 2, Listen(5)).await, Ok(true));
+    assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
+    assert_eq!(ask(client, 2, Listen { stream: 5 }).await, Ok(true));
     say(client, 5, 42).await;
     assert!(eventually(|| async { ask(client, 1, Logged).await == Ok(vec![(10, 42)]) }).await);
     assert!(eventually(|| async { ask(client, 2, Logged).await == Ok(vec![(20, 42)]) }).await);
-    assert_eq!(ask(client, 2, Unlisten(5)).await, Ok(true));
+    assert_eq!(ask(client, 2, Unlisten { stream: 5 }).await, Ok(true));
     say(client, 5, 43).await;
     assert!(
         eventually(|| async { ask(client, 1, Logged).await == Ok(vec![(10, 42), (10, 43)]) }).await
@@ -331,7 +310,10 @@ async fn silos_without_a_network_deliver_topics() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscriptions_survive_restarts_without_a_network() {
     let first = lone(None);
-    assert_eq!(ask(Client::new(first), 1, Listen(5)).await, Ok(true));
+    assert_eq!(
+        ask(Client::new(first), 1, Listen { stream: 5 }).await,
+        Ok(true)
+    );
     let client = Client::new(lone(Some(first)));
     say(client, 5, 42).await;
     assert!(eventually(|| async { ask(client, 1, Logged).await == Ok(vec![(10, 42)]) }).await);
@@ -341,5 +323,5 @@ async fn subscriptions_survive_restarts_without_a_network() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_without_a_network_refuse_types_of_subscriber_they_do_not_know() {
     let client = Client::new(lone_with(None, Fanout::default()));
-    assert_eq!(ask(client, 1, Listen(5)).await, Ok(false));
+    assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(false));
 }

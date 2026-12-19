@@ -11,15 +11,12 @@ use teatro::Activated;
 use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
 use teatro::LocalDispatch;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
 use teatro::LocalQuery;
-use teatro::Mailbox;
-use teatro::Message;
 use teatro::NextTo;
 use teatro::NoReply;
 use teatro::Persist;
@@ -43,65 +40,32 @@ use crate::telemetry::Telemetry;
 pub const SAMPLE_TIMER: &str = "sample";
 
 /// The temperature sensor of one device, placed next to its bus.
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "hvac.sensor",
     version = 1,
     key = DeviceId,
-    request = SensorRequest,
     placement = NextTo<HvacBusApi>,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug, Clone)),
 )]
-pub enum SensorApi {}
-
-/// Mailbox of [`SensorApi`].
-#[derive(Debug, Clone, Mailbox)]
-#[mailbox(interface = SensorApi)]
-pub enum SensorRequest {
-    /// See [`StartSampling`].
-    StartSampling(StartSampling),
-    /// See [`StopSampling`].
-    StopSampling(StopSampling),
-    /// See [`GetReading`].
-    GetReading(GetReading),
-    /// See [`Sample`].
-    #[mailbox(local)]
-    Sample(Sample),
-    /// See [`Activated`].
-    #[mailbox(local)]
-    Activated(Activated),
+pub trait SensorApi {
+    /// Measure the temperature now and then every `every`.
+    fn start_sampling(every: Duration);
+    /// Measure nothing more.
+    fn stop_sampling();
+    /// The last reading published, if any.
+    #[query]
+    fn get_reading() -> Option<Reading>;
+    /// Timer tick: measure, and publish the temperature if it changed.
+    #[local]
+    fn sample();
+    #[accepts]
+    fn activated(_: Activated);
 }
-
-/// Measure the temperature now and then every `every`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.sensor.start_sampling", reply = ())]
-pub struct StartSampling {
-    /// Time between two measurements.
-    pub every: Duration,
-}
-
-/// Measure nothing more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.sensor.stop_sampling", reply = ())]
-pub struct StopSampling;
-
-/// The last reading published, if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.sensor.get_reading", reply = Option<Reading>)]
-pub struct GetReading;
-
-/// Timer tick: measure, and publish the temperature if it changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "hvac.sensor.sample", reply = ())]
-pub struct Sample;
 
 /// How often the sensor samples, and what it last published. This is the
 /// persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
-#[dispatch(
-    request = SensorRequest,
-    handle(StartSampling, StopSampling, Sample, Activated),
-    query(GetReading)
-)]
 pub struct Sensor {
     every: Option<Duration>,
     last: Option<Reading>,

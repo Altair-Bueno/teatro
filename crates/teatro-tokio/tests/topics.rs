@@ -17,7 +17,6 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Access;
@@ -104,38 +103,31 @@ type Peers = Silos<KitPeer>;
 /// silos joining or leaving.
 type Log = (Vec<(u32, u32)>, Vec<Presence<KitPeer>>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.listener.listen", reply = bool)]
-struct Listen(u32);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.listener.unlisten", reply = bool)]
-struct Unlisten(u32);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.listener.watch", reply = bool)]
-struct Watch;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.listener.logged", reply = Log)]
-struct Logged;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.listener.deafen", reply = ())]
-struct Deafen(bool);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.listener.missed", reply = u32)]
-struct Missed;
-
-/// An item of [`Chatter`], with the context its listener subscribed with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.listener.heard", reply = ())]
-struct Heard(u32, u32);
+/// A grain listening to [`Chatter`] and to silos joining and leaving.
+#[teatro::interface(
+    name = "pool.listener",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
+)]
+trait ListenerApi {
+    fn listen(stream: u32) -> bool;
+    fn unlisten(stream: u32) -> bool;
+    fn watch() -> bool;
+    fn logged() -> Log;
+    fn deafen(deaf: bool);
+    fn missed() -> u32;
+    /// An item of [`Chatter`], with the context its listener subscribed with.
+    fn heard(context: u32, item: u32);
+    /// A silo joining or leaving.
+    fn seen(presence: Presence<KitPeer>);
+}
 
 impl From<(u32, u32)> for Heard {
     fn from((context, item): (u32, u32)) -> Self {
-        Self(context, item)
+        Self { context, item }
     }
 }
 
@@ -143,43 +135,14 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-/// A silo joining or leaving.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "pool.listener.seen", reply = ())]
-struct Seen(Presence<KitPeer>);
-
 impl From<((), Presence<KitPeer>)> for Seen {
     fn from(((), presence): ((), Presence<KitPeer>)) -> Self {
-        Self(presence)
+        Self { presence }
     }
 }
 
 impl Delivery<Peers> for Seen {
     type Context = ();
-}
-
-/// A grain listening to [`Chatter`] and to silos joining and leaving.
-#[derive(GrainInterface)]
-#[interface(
-    name = "pool.listener",
-    version = 1,
-    key = u32,
-    request = ListenerRequest,
-    placement = Anywhere,
-)]
-enum ListenerApi {}
-
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = ListenerApi)]
-enum ListenerRequest {
-    Listen(Listen),
-    Unlisten(Unlisten),
-    Watch(Watch),
-    Logged(Logged),
-    Deafen(Deafen),
-    Missed(Missed),
-    Heard(Heard),
-    Seen(Seen),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -211,27 +174,27 @@ where
         + Respond<Seen>
         + Send,
 {
-    fn access(request: &ListenerRequest) -> Access {
+    fn access(request: &ListenerApiRequest) -> Access {
         match request {
-            ListenerRequest::Logged(_) | ListenerRequest::Missed(_) => Access::Read,
-            ListenerRequest::Listen(_)
-            | ListenerRequest::Unlisten(_)
-            | ListenerRequest::Watch(_)
-            | ListenerRequest::Deafen(_)
-            | ListenerRequest::Heard(_)
-            | ListenerRequest::Seen(_) => Access::Write,
+            ListenerApiRequest::Logged(_) | ListenerApiRequest::Missed(_) => Access::Read,
+            ListenerApiRequest::Listen(_)
+            | ListenerApiRequest::Unlisten(_)
+            | ListenerApiRequest::Watch(_)
+            | ListenerApiRequest::Deafen(_)
+            | ListenerApiRequest::Heard(_)
+            | ListenerApiRequest::Seen(_) => Access::Write,
         }
     }
 
     async fn dispatch(
         &mut self,
-        request: ListenerRequest,
+        request: ListenerApiRequest,
         cx: &mut Cx<Pool, ListenerApi>,
         responder: &mut R,
     ) -> Result<(), NoReply> {
         let me = cx.id().clone();
         match request {
-            ListenerRequest::Listen(Listen(stream)) => {
+            ListenerApiRequest::Listen(Listen { stream }) => {
                 let context = me.key() * 10;
                 let subscribed = Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                     cx, &stream, &me, context,
@@ -239,37 +202,37 @@ where
                 .await;
                 Respond::<Listen>::respond(responder, subscribed.is_ok());
             }
-            ListenerRequest::Unlisten(Unlisten(stream)) => {
+            ListenerApiRequest::Unlisten(Unlisten { stream }) => {
                 let unsubscribed =
                     Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me)
                         .await;
                 Respond::<Unlisten>::respond(responder, unsubscribed.is_ok());
             }
-            ListenerRequest::Watch(_) => {
+            ListenerApiRequest::Watch(_) => {
                 let subscribed =
                     Subscriptions::<Peers, ListenerApi, Seen>::subscribe(cx, &(), &me, ()).await;
                 Respond::<Watch>::respond(responder, subscribed.is_ok());
             }
-            ListenerRequest::Deafen(Deafen(deaf)) => {
+            ListenerApiRequest::Deafen(Deafen { deaf }) => {
                 self.deaf = deaf;
                 Respond::<Deafen>::respond(responder, ());
             }
-            ListenerRequest::Missed(_) => {
+            ListenerApiRequest::Missed(_) => {
                 Respond::<Missed>::respond(responder, self.missed);
             }
-            ListenerRequest::Heard(_) if self.deaf => {
+            ListenerApiRequest::Heard(_) if self.deaf => {
                 self.missed += 1;
                 return Err(NoReply);
             }
-            ListenerRequest::Heard(heard) => {
-                self.heard.push((heard.0, heard.1));
+            ListenerApiRequest::Heard(heard) => {
+                self.heard.push((heard.context, heard.item));
                 Respond::<Heard>::respond(responder, ());
             }
-            ListenerRequest::Seen(Seen(presence)) => {
+            ListenerApiRequest::Seen(Seen { presence }) => {
                 self.seen.push(presence);
                 Respond::<Seen>::respond(responder, ());
             }
-            ListenerRequest::Logged(_) => {
+            ListenerApiRequest::Logged(_) => {
                 Respond::<Logged>::respond(responder, (self.heard.clone(), self.seen.clone()));
             }
         }
@@ -278,25 +241,25 @@ where
 
     fn query(
         &self,
-        request: ListenerRequest,
+        request: ListenerApiRequest,
         _: &mut Cx<Pool, ListenerApi>,
         responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, ListenerRequest>> + Send {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, ListenerApiRequest>> + Send {
         ready(match request {
-            ListenerRequest::Logged(_) => {
+            ListenerApiRequest::Logged(_) => {
                 Respond::<Logged>::respond(responder, (self.heard.clone(), self.seen.clone()));
                 Ok(Ok(()))
             }
-            ListenerRequest::Missed(_) => {
+            ListenerApiRequest::Missed(_) => {
                 Respond::<Missed>::respond(responder, self.missed);
                 Ok(Ok(()))
             }
-            write @ (ListenerRequest::Listen(_)
-            | ListenerRequest::Unlisten(_)
-            | ListenerRequest::Watch(_)
-            | ListenerRequest::Deafen(_)
-            | ListenerRequest::Heard(_)
-            | ListenerRequest::Seen(_)) => Err(write),
+            write @ (ListenerApiRequest::Listen(_)
+            | ListenerApiRequest::Unlisten(_)
+            | ListenerApiRequest::Watch(_)
+            | ListenerApiRequest::Deafen(_)
+            | ListenerApiRequest::Heard(_)
+            | ListenerApiRequest::Seen(_)) => Err(write),
         })
     }
 }
@@ -619,8 +582,8 @@ async fn heard(client: Client<Pool>, key: u32) -> Vec<(u32, u32)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribers_on_every_silo_hear_what_any_silo_publishes() {
     let (left, right) = pool();
-    assert_eq!(ask(left, 1, Listen(5)).await, Ok(true));
-    assert_eq!(ask(right, 2, Listen(5)).await, Ok(true));
+    assert_eq!(ask(left, 1, Listen { stream: 5 }).await, Ok(true));
+    assert_eq!(ask(right, 2, Listen { stream: 5 }).await, Ok(true));
     say(right, 5, 42).await;
     assert!(eventually(|| async { heard(left, 1).await == [(10, 42)] }).await);
     assert!(eventually(|| async { heard(right, 2).await == [(20, 42)] }).await);
@@ -631,11 +594,11 @@ async fn subscribers_on_every_silo_hear_what_any_silo_publishes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unsubscribed_grains_hear_nothing_more() {
     let (left, right) = pool();
-    assert_eq!(ask(left, 1, Listen(6)).await, Ok(true));
-    assert_eq!(ask(right, 2, Listen(6)).await, Ok(true));
+    assert_eq!(ask(left, 1, Listen { stream: 6 }).await, Ok(true));
+    assert_eq!(ask(right, 2, Listen { stream: 6 }).await, Ok(true));
     say(left, 6, 1).await;
     assert!(eventually(|| async { heard(right, 2).await == [(20, 1)] }).await);
-    assert_eq!(ask(right, 2, Unlisten(6)).await, Ok(true));
+    assert_eq!(ask(right, 2, Unlisten { stream: 6 }).await, Ok(true));
     say(right, 6, 2).await;
     assert!(eventually(|| async { heard(left, 1).await == [(10, 1), (10, 2)] }).await);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -693,7 +656,7 @@ async fn silos_pass_items_on_to_types_of_subscriber_they_do_not_know() {
     let _new_running = new_boot.start(new).unwrap();
     read(new, left_frames);
     let new = Client::new(new);
-    assert!(eventually(|| async { ask(new, 1, Listen(7)).await == Ok(true) }).await);
+    assert!(eventually(|| async { ask(new, 1, Listen { stream: 7 }).await == Ok(true) }).await);
 
     say(old, 7, 2).await;
     assert!(eventually(|| async { heard(new, 1).await == [(10, 2)] }).await);
@@ -704,14 +667,14 @@ async fn silos_pass_items_on_to_types_of_subscriber_they_do_not_know() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn items_their_subscriber_fails_are_delivered_again() {
     let (left, right) = pool();
-    assert_eq!(ask(left, 1, Listen(8)).await, Ok(true));
-    assert_eq!(ask(right, 2, Listen(8)).await, Ok(true));
-    assert_eq!(ask(left, 1, Deafen(true)).await, Ok(()));
+    assert_eq!(ask(left, 1, Listen { stream: 8 }).await, Ok(true));
+    assert_eq!(ask(right, 2, Listen { stream: 8 }).await, Ok(true));
+    assert_eq!(ask(left, 1, Deafen { deaf: true }).await, Ok(()));
     say(right, 8, 42).await;
     assert!(
         eventually(|| async { ask(left, 1, Missed).await.is_ok_and(|missed| missed > 0) }).await
     );
-    assert_eq!(ask(left, 1, Deafen(false)).await, Ok(()));
+    assert_eq!(ask(left, 1, Deafen { deaf: false }).await, Ok(()));
     assert!(
         eventually(|| async { heard(left, 1).await == [(10, 42)] }).await,
         "the item the listener failed was lost"
@@ -724,8 +687,8 @@ async fn items_their_subscriber_fails_are_delivered_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn items_their_subscriber_always_fails_are_dropped_in_the_end() {
     let (left, _right) = pool();
-    assert_eq!(ask(left, 1, Listen(10)).await, Ok(true));
-    assert_eq!(ask(left, 1, Deafen(true)).await, Ok(()));
+    assert_eq!(ask(left, 1, Listen { stream: 10 }).await, Ok(true));
+    assert_eq!(ask(left, 1, Deafen { deaf: true }).await, Ok(()));
     say(left, 10, 42).await;
     let missed = || async { ask(left, 1, Missed).await };
     assert!(eventually(|| async { missed().await == Ok(DELIVERY_ATTEMPTS) }).await);
@@ -756,7 +719,7 @@ async fn items_published_while_no_silo_runs_their_subscribers_arrive_later() {
     let right_reading = read(right, right_frames);
     let shared = left;
     let (left, right) = (Client::new(left), Client::new(right));
-    assert!(eventually(|| async { ask(right, 1, Listen(9)).await == Ok(true) }).await);
+    assert!(eventually(|| async { ask(right, 1, Listen { stream: 9 }).await == Ok(true) }).await);
     say(left, 9, 1).await;
     assert!(eventually(|| async { heard(right, 1).await == [(10, 1)] }).await);
 

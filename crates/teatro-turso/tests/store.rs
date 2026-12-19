@@ -65,15 +65,8 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
-#[derive(GrainInterface)]
-#[interface(
-    name = "test.counter",
-    version = 1,
-    key = u32,
-    request = (),
-    placement = Anywhere,
-)]
-enum CounterApi {}
+#[teatro::interface(name = "test.counter", version = 1, key = u32, placement = Anywhere)]
+trait CounterApi {}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Counter(u64);
@@ -85,15 +78,8 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-#[derive(GrainInterface)]
-#[interface(
-    name = "test.thermostat",
-    version = 1,
-    key = u32,
-    request = (),
-    placement = Anywhere,
-)]
-enum ThermostatApi {}
+#[teatro::interface(name = "test.thermostat", version = 1, key = u32, placement = Anywhere)]
+trait ThermostatApi {}
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Thermostat {
@@ -107,15 +93,8 @@ impl Grain for Thermostat {
 
 impl Virtual for Thermostat {}
 
-#[derive(GrainInterface)]
-#[interface(
-    name = "test.blob",
-    version = 1,
-    key = u32,
-    request = (),
-    placement = Anywhere,
-)]
-enum BlobApi {}
+#[teatro::interface(name = "test.blob", version = 1, key = u32, placement = Anywhere)]
+trait BlobApi {}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Blob(Vec<u8>);

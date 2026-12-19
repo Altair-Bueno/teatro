@@ -26,8 +26,6 @@ use teatro::Activated;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -111,31 +109,20 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "etcd.tally.bump", reply = u32)]
-struct Bump(u32);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "etcd.tally.read", reply = (u32, u32))]
-struct Read;
-
-#[derive(GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "etcd.tally",
     version = 1,
     key = u32,
-    request = TallyRequest,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
 )]
-enum TallyApi {}
-
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = TallyApi)]
-enum TallyRequest {
-    Bump(Bump),
-    Read(Read),
-    #[mailbox(local)]
-    Activated(Activated),
+trait TallyApi {
+    fn bump(by: u32) -> u32;
+    #[query]
+    fn read() -> (u32, u32);
+    #[accepts]
+    fn activated(_: Activated);
 }
 
 #[derive(Debug, Default, Clone)]
@@ -156,33 +143,33 @@ where
     C: Send,
     R: Respond<Bump> + Respond<Read> + Respond<Activated> + Send,
 {
-    fn access(request: &TallyRequest) -> Access {
+    fn access(request: &TallyApiRequest) -> Access {
         match request {
-            TallyRequest::Read(_) => Access::Read,
-            TallyRequest::Bump(_) | TallyRequest::Activated(_) => Access::Write,
+            TallyApiRequest::Read(_) => Access::Read,
+            TallyApiRequest::Bump(_) | TallyApiRequest::Activated(_) => Access::Write,
         }
     }
 
-    fn activated() -> Option<TallyRequest> {
+    fn activated() -> Option<TallyApiRequest> {
         Some(teatro::runtime::activated().into())
     }
 
     fn dispatch(
         &mut self,
-        request: TallyRequest,
+        request: TallyApiRequest,
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         match request {
-            TallyRequest::Bump(Bump(by)) => {
+            TallyApiRequest::Bump(Bump { by }) => {
                 self.count += by;
                 Respond::<Bump>::respond(responder, self.count);
             }
-            TallyRequest::Activated(_) => {
+            TallyApiRequest::Activated(_) => {
                 self.activations += 1;
                 Respond::<Activated>::respond(responder, ());
             }
-            TallyRequest::Read(_) => {
+            TallyApiRequest::Read(_) => {
                 Respond::<Read>::respond(responder, (self.count, self.activations));
             }
         }
@@ -191,16 +178,16 @@ where
 
     fn query(
         &self,
-        request: TallyRequest,
+        request: TallyApiRequest,
         _: &mut C,
         responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyRequest>> + Send {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyApiRequest>> + Send {
         ready(match request {
-            TallyRequest::Read(_) => {
+            TallyApiRequest::Read(_) => {
                 Respond::<Read>::respond(responder, (self.count, self.activations));
                 Ok(Ok(()))
             }
-            write @ (TallyRequest::Bump(_) | TallyRequest::Activated(_)) => Err(write),
+            write @ (TallyApiRequest::Bump(_) | TallyApiRequest::Activated(_)) => Err(write),
         })
     }
 }
@@ -1031,8 +1018,10 @@ async fn grains_have_one_activation_across_silos() {
     let (left, right) = (pair.left.client, pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     for key in 0..16 {
-        let (from_left, from_right) =
-            tokio::join!(ask(left, key, Bump(1)), ask(right, key, Bump(1)));
+        let (from_left, from_right) = tokio::join!(
+            ask(left, key, Bump { by: 1 }),
+            ask(right, key, Bump { by: 1 })
+        );
         assert!(
             from_left.is_ok() && from_right.is_ok(),
             "{from_left:?} {from_right:?}"
@@ -1049,8 +1038,8 @@ async fn calls_reach_grains_through_the_directory() {
     };
     let (left, right) = (pair.left.client, pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 7, Bump(2)).await, Ok(2));
-    assert_eq!(ask(left, 7, Bump(3)).await, Ok(5));
+    assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(left, 7, Bump { by: 3 }).await, Ok(5));
     assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
 }
 
@@ -1061,13 +1050,13 @@ async fn drained_silos_hand_their_grains_over() {
     };
     let (left, right) = (pair.left.client, pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 6, Bump(4)).await, Ok(4));
+    assert_eq!(ask(left, 6, Bump { by: 4 }).await, Ok(4));
     assert_eq!(
         directory(right, locate(tallies(), 1, &encoded(6))).await,
         Ok(Some(LEFT))
     );
     pair.left.running.drain().await;
-    assert_eq!(ask(right, 6, Bump(1)).await, Ok(5));
+    assert_eq!(ask(right, 6, Bump { by: 1 }).await, Ok(5));
     assert_eq!(ask(right, 6, Read).await, Ok((5, 2)));
     assert_eq!(
         directory(right, locate(tallies(), 1, &encoded(6))).await,
@@ -1090,7 +1079,7 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
     };
     let (left, right) = (pair.left.client, pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 9, Bump(1)).await, Ok(1));
+    assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     let mut etcd = etcd_client::Client::connect([&pair.endpoint], None)
         .await
         .unwrap();
@@ -1131,7 +1120,7 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
         fenced < lapsed,
         "fenced after {fenced:?}, claims lapsed after {lapsed:?}"
     );
-    assert_eq!(ask(right, 9, Bump(1)).await, Ok(2));
+    assert_eq!(ask(right, 9, Bump { by: 1 }).await, Ok(2));
     assert_eq!(ask(right, 9, Read).await, Ok((2, 2)));
 }
 
@@ -1151,7 +1140,7 @@ async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse() {
     };
     let (left, right) = (pair.left.client, pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 9, Bump(1)).await, Ok(1));
+    assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 1);
     pair.stall.as_ref().unwrap().send(()).unwrap();
     let started = Instant::now();
@@ -1181,7 +1170,7 @@ async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse() {
         fenced < lapsed,
         "fenced after {fenced:?}, claims lapsed after {lapsed:?}"
     );
-    assert_eq!(ask(right, 9, Bump(1)).await, Ok(2));
+    assert_eq!(ask(right, 9, Bump { by: 1 }).await, Ok(2));
 }
 
 /// The lease ids of every silo present in `cluster`.
@@ -1237,7 +1226,7 @@ async fn silos_whose_lease_was_revoked_fence_at_once() {
     };
     let left = pair.left.client;
     assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 9, Bump(1)).await, Ok(1));
+    assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert_eq!(ask(left, 9, Read).await, Ok((1, 1)));
     revoke_all(&pair.endpoint, &pair.cluster).await;
     let started = Instant::now();
@@ -1345,7 +1334,7 @@ async fn earlier_incarnation() {
         advertised(client).await,
         "the silo never advertised tallies"
     );
-    assert_eq!(ask(client, 5, Bump(1)).await, Ok(1));
+    assert_eq!(ask(client, 5, Bump { by: 1 }).await, Ok(1));
     println!("{HOLDING}");
     core::future::pending::<()>().await;
 }
@@ -1399,7 +1388,7 @@ async fn restarted_silos_supersede_their_earlier_incarnation() {
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 0);
     let right = pair.right.client;
     assert!(advertised(right).await, "no silo advertised tallies");
-    assert_eq!(ask(right, 5, Bump(1)).await, Ok(1));
+    assert_eq!(ask(right, 5, Bump { by: 1 }).await, Ok(1));
     assert_eq!(
         directory(right, locate(tallies(), 1, &encoded(5))).await,
         Ok(Some(LEFT))
@@ -1431,7 +1420,7 @@ async fn drained_silos_revoke_their_lease() {
     };
     let left = pair.left.client;
     assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 6, Bump(1)).await, Ok(1));
+    assert_eq!(ask(left, 6, Bump { by: 1 }).await, Ok(1));
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
     pair.left.running.drain().await;
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 1);
@@ -1760,7 +1749,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease() {
     };
     let (left, right) = (pair.left.client, pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 9, Bump(1)).await, Ok(1));
+    assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert_eq!(ask(left, 9, Read).await, Ok((1, 1)));
     pair.left.revoker.revoke().await.unwrap();
     let revoked = Instant::now();
@@ -1772,7 +1761,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(ask(right, 9, Bump(1)).await, Ok(2));
+    assert_eq!(ask(right, 9, Bump { by: 1 }).await, Ok(2));
 }
 
 async fn sighting(sightings: &mut Sightings) -> Presence<KitPeer> {

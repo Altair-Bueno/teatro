@@ -16,8 +16,6 @@ use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Access;
@@ -87,51 +85,31 @@ impl Topic for Chatter {
     type Item = u32;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "durable.listener.listen", reply = bool)]
-struct Listen(u32);
-
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "durable.listener.unlisten", reply = bool)]
-struct Unlisten(u32);
-
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "durable.listener.logged", reply = Vec<(u32, u32)>)]
-struct Logged;
-
-/// An item of [`Chatter`], with the context its listener subscribed with.
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
-#[message(name = "durable.listener.heard", reply = ())]
-struct Heard(u32, u32);
+/// A grain listening to [`Chatter`].
+#[teatro::interface(
+    name = "durable.listener",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, PartialEq, Eq),
+    mailbox(derive(Debug)),
+)]
+trait ListenerApi {
+    fn listen(stream: u32) -> bool;
+    fn unlisten(stream: u32) -> bool;
+    fn logged() -> Vec<(u32, u32)>;
+    /// An item of [`Chatter`], with the context its listener subscribed with.
+    fn heard(context: u32, item: u32);
+}
 
 impl From<(u32, u32)> for Heard {
     fn from((context, item): (u32, u32)) -> Self {
-        Self(context, item)
+        Self { context, item }
     }
 }
 
 impl Delivery<Chatter> for Heard {
     type Context = u32;
-}
-
-/// A grain listening to [`Chatter`].
-#[derive(GrainInterface)]
-#[interface(
-    name = "durable.listener",
-    version = 1,
-    key = u32,
-    request = ListenerRequest,
-    placement = Anywhere,
-)]
-enum ListenerApi {}
-
-#[derive(Debug, Mailbox)]
-#[mailbox(interface = ListenerApi)]
-enum ListenerRequest {
-    Listen(Listen),
-    Unlisten(Unlisten),
-    Logged(Logged),
-    Heard(Heard),
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -150,24 +128,24 @@ impl<R> Dispatch<Cx<Lone, ListenerApi>, R> for Listener
 where
     R: Respond<Listen> + Respond<Unlisten> + Respond<Logged> + Respond<Heard> + Send,
 {
-    fn access(request: &ListenerRequest) -> Access {
+    fn access(request: &ListenerApiRequest) -> Access {
         match request {
-            ListenerRequest::Logged(_) => Access::Read,
-            ListenerRequest::Listen(_)
-            | ListenerRequest::Unlisten(_)
-            | ListenerRequest::Heard(_) => Access::Write,
+            ListenerApiRequest::Logged(_) => Access::Read,
+            ListenerApiRequest::Listen(_)
+            | ListenerApiRequest::Unlisten(_)
+            | ListenerApiRequest::Heard(_) => Access::Write,
         }
     }
 
     async fn dispatch(
         &mut self,
-        request: ListenerRequest,
+        request: ListenerApiRequest,
         cx: &mut Cx<Lone, ListenerApi>,
         responder: &mut R,
     ) -> Result<(), NoReply> {
         let me = cx.id().clone();
         match request {
-            ListenerRequest::Listen(Listen(stream)) => {
+            ListenerApiRequest::Listen(Listen { stream }) => {
                 let context = me.key() * 10;
                 let subscribed = Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                     cx, &stream, &me, context,
@@ -175,17 +153,17 @@ where
                 .await;
                 Respond::<Listen>::respond(responder, subscribed.is_ok());
             }
-            ListenerRequest::Unlisten(Unlisten(stream)) => {
+            ListenerApiRequest::Unlisten(Unlisten { stream }) => {
                 let unsubscribed =
                     Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me)
                         .await;
                 Respond::<Unlisten>::respond(responder, unsubscribed.is_ok());
             }
-            ListenerRequest::Heard(heard) => {
-                self.heard.push((heard.0, heard.1));
+            ListenerApiRequest::Heard(heard) => {
+                self.heard.push((heard.context, heard.item));
                 Respond::<Heard>::respond(responder, ());
             }
-            ListenerRequest::Logged(_) => {
+            ListenerApiRequest::Logged(_) => {
                 Respond::<Logged>::respond(responder, self.heard.clone());
             }
         }
@@ -194,18 +172,18 @@ where
 
     fn query(
         &self,
-        request: ListenerRequest,
+        request: ListenerApiRequest,
         _: &mut Cx<Lone, ListenerApi>,
         responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, ListenerRequest>> + Send {
+    ) -> impl Future<Output = Result<Result<(), NoReply>, ListenerApiRequest>> + Send {
         ready(match request {
-            ListenerRequest::Logged(_) => {
+            ListenerApiRequest::Logged(_) => {
                 Respond::<Logged>::respond(responder, self.heard.clone());
                 Ok(Ok(()))
             }
-            write @ (ListenerRequest::Listen(_)
-            | ListenerRequest::Unlisten(_)
-            | ListenerRequest::Heard(_)) => Err(write),
+            write @ (ListenerApiRequest::Listen(_)
+            | ListenerApiRequest::Unlisten(_)
+            | ListenerApiRequest::Heard(_)) => Err(write),
         })
     }
 }
@@ -323,9 +301,9 @@ fn subscriptions_are_kept_in_the_database_across_restarts() {
     block_on(async {
         let (silo, running) = lone(path).await;
         let client = Client::new(silo);
-        assert_eq!(ask(client, 1, Listen(5)).await, Ok(true));
-        assert_eq!(ask(client, 2, Listen(5)).await, Ok(true));
-        assert_eq!(ask(client, 2, Unlisten(5)).await, Ok(true));
+        assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
+        assert_eq!(ask(client, 2, Listen { stream: 5 }).await, Ok(true));
+        assert_eq!(ask(client, 2, Unlisten { stream: 5 }).await, Ok(true));
         running.drain().await;
 
         let (silo, _running) = lone(path).await;

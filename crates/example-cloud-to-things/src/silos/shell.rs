@@ -319,7 +319,7 @@ async fn run<S: Operated>(client: Client<S>, me: &Peer, command: Command) -> Res
             |letter| {
                 format!(
                     "device {} did not receive {:?} from installation {}",
-                    letter.device.0, letter.message.0, letter.installation.0
+                    letter.device.0, letter.message.power, letter.installation.0
                 )
             },
         ),

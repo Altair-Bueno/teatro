@@ -16,7 +16,6 @@ use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::runtime::Access;
@@ -39,21 +38,17 @@ use teatro_std::Threads;
 use teatro_std::Timers;
 use teatro_std::block_on;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "test.ticks.tick", reply = u32)]
-struct Tick;
-
-#[derive(Debug, GrainInterface)]
-#[interface(
+#[teatro::interface(
     name = "test.ticks",
     version = 1,
     key = u32,
-    request = Tick,
     placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone)),
 )]
-enum TickApi {}
-
-impl Accepts<Tick> for TickApi {}
+trait TickApi {
+    fn tick() -> u32;
+}
 
 /// Counts the ticks it receives and reports each on a channel.
 struct Ticks {
@@ -103,13 +98,13 @@ impl Ticks {
 }
 
 impl<C, R: Respond<Tick>> Dispatch<C, R> for Ticks {
-    fn access(_: &Tick) -> Access {
+    fn access(_: &TickApiRequest) -> Access {
         Access::Write
     }
 
     fn dispatch(
         &mut self,
-        _: Tick,
+        _: TickApiRequest,
         _: &mut C,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
@@ -119,10 +114,10 @@ impl<C, R: Respond<Tick>> Dispatch<C, R> for Ticks {
 
     fn query(
         &self,
-        request: Tick,
+        request: TickApiRequest,
         _: &mut C,
         _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, Tick>> + Send {
+    ) -> impl Future<Output = Result<Result<(), Infallible>, TickApiRequest>> + Send {
         ready(Err(request))
     }
 }
@@ -182,7 +177,7 @@ fn start(due: Duration, period: Option<Duration>) -> Start<TickApi> {
     Start {
         due,
         period,
-        request: Tick,
+        request: Tick.into(),
     }
 }
 
