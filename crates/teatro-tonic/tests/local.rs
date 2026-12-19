@@ -14,10 +14,10 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use teatro::Accepts;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -26,8 +26,6 @@ use teatro::Worker;
 use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::DecodeError;
-use teatro::runtime::DecodeRequest;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::LocalDispatch;
@@ -87,33 +85,14 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
 #[message(name = "grpc.local.doubler.double", reply = u32)]
 struct Double(u32);
 
-enum DoublerApi {}
-
-impl GrainInterface for DoublerApi {
-    const NAME: &'static str = "grpc.local.doubler";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = Double;
-    type Placement = Worker;
+#[teatro::interface(name = "grpc.local.doubler", version = 1, key = u32, placement = Worker)]
+trait DoublerApi {
+    #[accepts]
+    #[query]
+    fn double(_: Double);
 }
 
-impl Accepts<Double> for DoublerApi {}
-
-impl DecodeRequest<Postcard> for DoublerApi {
-    fn decode_request(
-        codec: &Postcard,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<Double, DecodeError<postcard::Error>> {
-        if message == Fingerprint::message::<Double>() {
-            codec.decode(payload).map_err(DecodeError::Codec)
-        } else {
-            Err(DecodeError::UnknownMessage)
-        }
-    }
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug, Default, LocalDispatch)]
 struct Doubler;
 
 impl Grain for Doubler {
@@ -123,31 +102,13 @@ impl Grain for Doubler {
 
 impl Stateless for Doubler {}
 
-impl<C, R: Respond<Double>> LocalDispatch<C, R> for Doubler {
-    type Mailbox = Double;
-
-    fn access(_: &Double) -> Access {
-        Access::Read
-    }
-
-    fn dispatch(
-        &mut self,
-        Double(value): Double,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        responder.respond(value * 2);
-        ready(Ok(()))
-    }
-
+impl<C> LocalQuery<Double, C> for Doubler {
     fn query(
         &self,
         Double(value): Double,
         _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, Double>> {
-        responder.respond(value * 2);
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<u32, Infallible>> {
+        ready(Ok(value * 2))
     }
 }
 

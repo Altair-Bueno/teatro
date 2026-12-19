@@ -26,9 +26,13 @@ use teatro::Activated;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
+use teatro::Interfaces;
+use teatro::LifecycleApi;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::runtime::Codec;
@@ -121,12 +125,10 @@ trait TallyApi {
     fn bump(by: u32) -> u32;
     #[query]
     fn read() -> (u32, u32);
-    #[accepts]
-    #[local]
-    fn activated(_: Activated);
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, teatro::Dispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
 struct Tally {
     count: u32,
     activations: u32,
@@ -139,59 +141,35 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C, R> Dispatch<C, R> for Tally
-where
-    C: Send,
-    R: Respond<Bump> + Respond<Read> + Respond<Activated> + Send,
-{
-    type Mailbox = TallyApiRequest;
-
-    fn access(request: &TallyApiRequest) -> Access {
-        match request {
-            TallyApiRequest::Read(_) => Access::Read,
-            TallyApiRequest::Bump(_) | TallyApiRequest::Activated(_) => Access::Write,
-        }
-    }
-
-    fn activated() -> Option<TallyApiRequest> {
-        Some(teatro::runtime::activated().into())
-    }
-
-    fn dispatch(
+impl<C: Send> Handle<Bump, C> for Tally {
+    fn handle(
         &mut self,
-        request: TallyApiRequest,
+        Bump { by }: Bump,
         _: &mut C,
-        responder: &mut R,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        self.count += by;
+        ready(Ok(self.count))
+    }
+}
+
+impl<C: Send> Handle<Activated, C> for Tally {
+    fn handle(
+        &mut self,
+        _: Activated,
+        _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        match request {
-            TallyApiRequest::Bump(Bump { by }) => {
-                self.count += by;
-                Respond::<Bump>::respond(responder, self.count);
-            }
-            TallyApiRequest::Activated(_) => {
-                self.activations += 1;
-                Respond::<Activated>::respond(responder, ());
-            }
-            TallyApiRequest::Read(_) => {
-                Respond::<Read>::respond(responder, (self.count, self.activations));
-            }
-        }
+        self.activations += 1;
         ready(Ok(()))
     }
+}
 
+impl<C: Send> Query<Read, C> for Tally {
     fn query(
         &self,
-        request: TallyApiRequest,
+        _: Read,
         _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyApiRequest>> + Send {
-        ready(match request {
-            TallyApiRequest::Read(_) => {
-                Respond::<Read>::respond(responder, (self.count, self.activations));
-                Ok(Ok(()))
-            }
-            write @ (TallyApiRequest::Bump(_) | TallyApiRequest::Activated(_)) => Err(write),
-        })
+    ) -> impl Future<Output = Result<(u32, u32), NoReply>> + Send {
+        ready(Ok((self.count, self.activations)))
     }
 }
 
@@ -297,7 +275,7 @@ struct Pool {
     binding: Tokio,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
-    tallies: Host<TallyApi, Self>,
+    tallies: Host<TallyApi, Self, <Tally as Interfaces>::Mailbox>,
     store: Host<StoreApi<Tally>, Self>,
     directory: Host<Dir, Self>,
     feed: Host<Feed, Self>,
@@ -324,7 +302,7 @@ impl Silo for Pool {
 teatro_silo::routes!(Pool {
     Feed => feed,
     SpawnApi<SendTask> => spawner,
-    TallyApi => tallies,
+    TallyApi => tallies as Tally,
     StoreApi<Tally> => store,
     Dir => directory,
 });

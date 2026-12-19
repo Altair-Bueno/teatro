@@ -22,17 +22,17 @@ use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::runtime::Access;
+use teatro::Query;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
-use teatro::runtime::Respond;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::Presence;
@@ -129,7 +129,7 @@ impl Delivery<Peers> for Seen {
     type Context = ();
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Dispatch)]
 struct Watcher {
     seen: Vec<Presence<KitPeer>>,
 }
@@ -141,56 +141,33 @@ impl Grain for Watcher {
 
 impl teatro::Virtual for Watcher {}
 
-impl<R> Dispatch<Cx<Pool, WatcherApi>, R> for Watcher
-where
-    R: Respond<Watch> + Respond<Logged> + Respond<Seen> + Send,
-{
-    type Mailbox = WatcherApiRequest;
-
-    fn access(request: &WatcherApiRequest) -> Access {
-        match request {
-            WatcherApiRequest::Logged(_) => Access::Read,
-            WatcherApiRequest::Watch(_) | WatcherApiRequest::Seen(_) => Access::Write,
-        }
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: WatcherApiRequest,
-        cx: &mut Cx<Pool, WatcherApi>,
-        responder: &mut R,
-    ) -> Result<(), NoReply> {
+impl Handle<Watch, Cx<Pool, WatcherApi>> for Watcher {
+    async fn handle(&mut self, _: Watch, cx: &mut Cx<Pool, WatcherApi>) -> Result<bool, NoReply> {
         let me = cx.id().clone();
-        match request {
-            WatcherApiRequest::Watch(_) => {
-                let subscribed =
-                    Subscriptions::<Peers, WatcherApi, Seen>::subscribe(cx, &(), &me, ()).await;
-                Respond::<Watch>::respond(responder, subscribed.is_ok());
-            }
-            WatcherApiRequest::Seen(Seen { presence }) => {
-                self.seen.push(presence);
-                Respond::<Seen>::respond(responder, ());
-            }
-            WatcherApiRequest::Logged(_) => {
-                Respond::<Logged>::respond(responder, self.seen.clone());
-            }
-        }
-        Ok(())
+        let subscribed =
+            Subscriptions::<Peers, WatcherApi, Seen>::subscribe(cx, &(), &me, ()).await;
+        Ok(subscribed.is_ok())
     }
+}
 
+impl Handle<Seen, Cx<Pool, WatcherApi>> for Watcher {
+    fn handle(
+        &mut self,
+        Seen { presence }: Seen,
+        _: &mut Cx<Pool, WatcherApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.seen.push(presence);
+        ready(Ok(()))
+    }
+}
+
+impl Query<Logged, Cx<Pool, WatcherApi>> for Watcher {
     fn query(
         &self,
-        request: WatcherApiRequest,
+        _: Logged,
         _: &mut Cx<Pool, WatcherApi>,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, WatcherApiRequest>> + Send {
-        ready(match request {
-            WatcherApiRequest::Logged(_) => {
-                Respond::<Logged>::respond(responder, self.seen.clone());
-                Ok(Ok(()))
-            }
-            write @ (WatcherApiRequest::Watch(_) | WatcherApiRequest::Seen(_)) => Err(write),
-        })
+    ) -> impl Future<Output = Result<Vec<Presence<KitPeer>>, NoReply>> + Send {
+        ready(Ok(self.seen.clone()))
     }
 }
 
