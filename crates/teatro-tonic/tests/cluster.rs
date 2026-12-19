@@ -16,7 +16,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Activated;
+use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::CallInto;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
@@ -26,6 +28,7 @@ use teatro::LifecycleApi;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::OnSilo;
+use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::SiloOnly;
@@ -38,6 +41,7 @@ use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
+use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::Frame;
@@ -47,26 +51,38 @@ use teatro::system::Lapsed;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Loss;
+use teatro::system::Publish;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro::system::StreamApi;
+use teatro::system::SubscribersApi;
+use teatro::system::Subscriptions;
+use teatro::system::Topic;
+use teatro::system::TopicApi;
 use teatro::system::Transmit;
 use teatro::system::Undeliverable;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Cx;
 use teatro_silo::Exposed;
+use teatro_silo::Fanout;
+use teatro_silo::FanoutApi;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
+use teatro_silo::Publisher;
 use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::Stream;
+use teatro_silo::Subscribers;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -101,6 +117,15 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
+/// Numbers said on channels keyed by number.
+enum Chatter {}
+
+impl Topic for Chatter {
+    const NAMESPACE: &'static str = "grpc.chatter";
+    type Key = u32;
+    type Item = u32;
+}
+
 /// A counter that also counts its activations.
 #[teatro::interface(
     name = "grpc.tally",
@@ -114,6 +139,42 @@ trait TallyApi {
     fn bump(by: u32) -> u32;
     #[query]
     fn read() -> (u32, u32);
+    fn survey(other: u32);
+    #[accepts]
+    #[outcome(Read)]
+    fn reported(_: Reported);
+    #[query]
+    fn last_report() -> Option<Result<(u32, u32), ()>>;
+    fn listen(stream: u32) -> bool;
+    #[callback]
+    fn heard(tally: u32, item: u32);
+}
+
+/// The outcome of the [`Read`] a [`Survey`] made of another tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "grpc.tally.reported", reply = ())]
+struct Reported {
+    tally: Result<(u32, u32), NoReply>,
+}
+
+impl Outcome<Read> for Reported {
+    type Context = u32;
+}
+
+impl From<(u32, Result<(u32, u32), NoReply>)> for Reported {
+    fn from((_, tally): (u32, Result<(u32, u32), NoReply>)) -> Self {
+        Self { tally }
+    }
+}
+
+impl Delivery<Chatter> for Heard {
+    type Context = u32;
+}
+
+impl From<(u32, u32)> for Heard {
+    fn from((tally, item): (u32, u32)) -> Self {
+        Self { tally, item }
+    }
 }
 
 #[derive(Debug, Default, Clone, teatro::Dispatch, Interfaces)]
@@ -121,6 +182,7 @@ trait TallyApi {
 struct Tally {
     count: u32,
     activations: u32,
+    report: Option<Result<(u32, u32), ()>>,
 }
 
 impl Grain for Tally {
@@ -159,6 +221,64 @@ impl<C: Send> Query<Read, C> for Tally {
         _: &mut C,
     ) -> impl Future<Output = Result<(u32, u32), NoReply>> + Send {
         ready(Ok((self.count, self.activations)))
+    }
+}
+
+type TallyCx = Cx<Node, TallyApi>;
+
+impl Handle<Survey, TallyCx> for Tally {
+    async fn handle(&mut self, Survey { other }: Survey, cx: &mut TallyCx) -> Result<(), NoReply> {
+        let me = cx.id().clone();
+        let to = GrainId::<TallyApi>::new(other);
+        CallInto::<TallyApi, Read, TallyApi, Reported>::call_into(cx, &to, Read, &me, other)
+            .await
+            .map_err(|_| NoReply)
+    }
+}
+
+impl<C: Send> Handle<Reported, C> for Tally {
+    fn handle(
+        &mut self,
+        Reported { tally }: Reported,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.report = Some(tally.map_err(|NoReply| ()));
+        ready(Ok(()))
+    }
+}
+
+impl<C: Send> Query<LastReport, C> for Tally {
+    fn query(
+        &self,
+        _: LastReport,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<Result<(u32, u32), ()>>, NoReply>> + Send {
+        ready(Ok(self.report))
+    }
+}
+
+impl Handle<Listen, TallyCx> for Tally {
+    async fn handle(
+        &mut self,
+        Listen { stream }: Listen,
+        cx: &mut TallyCx,
+    ) -> Result<bool, NoReply> {
+        let me = cx.id().clone();
+        let key = *me.key();
+        let subscribed =
+            Subscriptions::<Chatter, TallyApi, Heard>::subscribe(cx, &stream, &me, key).await;
+        Ok(subscribed.is_ok())
+    }
+}
+
+impl<C: Send> Handle<Heard, C> for Tally {
+    fn handle(
+        &mut self,
+        Heard { item, .. }: Heard,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.count += item;
+        ready(Ok(()))
     }
 }
 
@@ -410,6 +530,12 @@ struct Node {
     spawner: Host<SpawnApi<SendTask>, Self>,
     tallies: Host<TallyApi, Self, <Tally as Interfaces>::Mailbox>,
     store: Host<StoreApi<Tally>, Self>,
+    chatter: Host<TopicApi<Chatter>, Self>,
+    chatter_streams: Host<StreamApi<Chatter>, Self>,
+    chatter_store: Host<StoreApi<Stream<Chatter>>, Self>,
+    chatter_fanout: Host<FanoutApi<Chatter>, Self>,
+    chatter_subscribers: Host<SubscribersApi<Chatter, TallyApi, Heard>, Self>,
+    chatter_subscriber_store: Host<StoreApi<Subscribers<Chatter, TallyApi, Heard>>, Self>,
     registry: Host<RegistryApi, Self>,
     links: Option<Host<LinkApi<Bytes, Peer>, Self>>,
     lost: Option<UnboundedSender<Undeliverable<Peer>>>,
@@ -460,6 +586,12 @@ teatro_silo::routes!(Node {
     SpawnApi<SendTask> => spawner,
     TallyApi => tallies as Tally,
     StoreApi<Tally> => store,
+    TopicApi<Chatter> => chatter,
+    StreamApi<Chatter> => chatter_streams,
+    StoreApi<Stream<Chatter>> => chatter_store,
+    FanoutApi<Chatter> => chatter_fanout,
+    SubscribersApi<Chatter, TallyApi, Heard> => chatter_subscribers,
+    StoreApi<Subscribers<Chatter, TallyApi, Heard>> => chatter_subscriber_store,
     RegistryApi => registry,
 });
 
@@ -512,18 +644,46 @@ fn build(
     let registry = shared
         .and_then(|other| other.registry.share())
         .unwrap_or_else(|| shared::pin_all(&mut boot, config(), Registry::default()));
+    let chatter_store = shared
+        .and_then(|other| other.chatter_store.share())
+        .unwrap_or_else(|| {
+            shared::pin_all(
+                &mut boot,
+                config(),
+                MemoryStore::<Stream<Chatter>>::default(),
+            )
+        });
+    let chatter_subscriber_store = shared
+        .and_then(|other| other.chatter_subscriber_store.share())
+        .unwrap_or_else(|| {
+            shared::pin_all(
+                &mut boot,
+                config(),
+                MemoryStore::<Subscribers<Chatter, TallyApi, Heard>>::default(),
+            )
+        });
     let links = shared::pin_all(&mut boot, config(), TonicLink::new(me.clone(), settings));
     let link_host = links.share();
     let directory = shared::pin_all(&mut boot, config(), View { me: me.clone() });
-    let tallies = if hosts {
-        shared::host_virtual::<Tally, _>(&mut boot, config())
+    let (tallies, chatter_subscribers, chatter_fanout) = if hosts {
+        (
+            shared::host_virtual::<Tally, _>(&mut boot, config()),
+            shared::host_virtual::<Subscribers<Chatter, TallyApi, Heard>, _>(&mut boot, config()),
+            Fanout::<Chatter, Node, SendTask>::default().knowing::<TallyApi, Heard>(),
+        )
     } else {
-        shared::host_remote::<TallyApi, _>(&mut boot, config())
+        (
+            shared::host_remote::<TallyApi, _>(&mut boot, config()),
+            shared::host_remote(&mut boot, config()),
+            Fanout::<Chatter, Node, SendTask>::default(),
+        )
     };
     let mut exposed = Exposed::new();
     if hosts {
         shared::expose::<TallyApi, Node>(&mut exposed);
+        shared::expose::<SubscribersApi<Chatter, TallyApi, Heard>, Node>(&mut exposed);
     }
+    shared::expose::<StreamApi<Chatter>, Node>(&mut exposed);
     let joining = Joining {
         me,
         codec: Postcard,
@@ -541,6 +701,12 @@ fn build(
         spawner: shared::spawner(&mut boot, config()),
         tallies,
         store,
+        chatter: shared::pin_all(&mut boot, config(), Publisher::<Chatter>::default()),
+        chatter_streams: shared::host_virtual::<Stream<Chatter>, _>(&mut boot, config()),
+        chatter_store,
+        chatter_fanout: shared::pin_all(&mut boot, config(), chatter_fanout),
+        chatter_subscribers,
+        chatter_subscriber_store,
         registry,
         links: link_host,
         lost,
@@ -688,6 +854,62 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
         asked.elapsed()
     );
     assert_eq!(ask(right, 3, Read).await, Ok((0, 1)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outcomes_cross_silos() {
+    let (left, right) = pair(true, true);
+    assert_eq!(ask(left, 21, Bump { by: 1 }).await, Ok(1));
+    assert_eq!(ask(right, 22, Bump { by: 5 }).await, Ok(5));
+    assert_eq!(ask(left, 21, Survey { other: 22 }).await, Ok(()));
+    assert!(
+        eventually(|| async { ask(left, 21, LastReport).await == Ok(Some(Ok((5, 1)))) }).await,
+        "{:?}",
+        ask(left, 21, LastReport).await
+    );
+    assert_eq!(ask(left, 21, Read).await, Ok((1, 1)));
+    assert_eq!(ask(right, 22, Read).await, Ok((5, 1)));
+}
+
+async fn say(client: Client<Node>, stream: u32, item: u32) {
+    let said = client
+        .request(&GrainId::<TopicApi<Chatter>>::new(stream), Publish(item))
+        .await
+        .unwrap();
+    assert_eq!(said.reply().await, Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribers_hear_items_from_other_silos() {
+    let (left, right) = pair(true, true);
+    assert_eq!(ask(left, 47, Listen { stream: 11 }).await, Ok(true));
+    assert_eq!(ask(right, 48, Listen { stream: 11 }).await, Ok(true));
+    say(right, 11, 4).await;
+    say(left, 11, 1).await;
+    let counts = || async { (ask(left, 47, Read).await, ask(right, 48, Read).await) };
+    assert!(
+        eventually(|| async { counts().await == (Ok((5, 1)), Ok((5, 1))) }).await,
+        "{:?}",
+        counts().await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn items_reach_subscribers_their_stream_does_not_know() {
+    let (left, right) = pair(false, true);
+    assert!(
+        advertised(left, &anyone()).await,
+        "no silo advertised tallies"
+    );
+    say(left, 12, 1).await;
+    assert_eq!(ask(right, 49, Listen { stream: 12 }).await, Ok(true));
+    say(left, 12, 2).await;
+    say(right, 12, 4).await;
+    assert!(
+        eventually(|| async { ask(right, 49, Read).await == Ok((6, 1)) }).await,
+        "{:?}",
+        ask(right, 49, Read).await
+    );
 }
 
 /// Make the registry forget that `silo` advertises or holds tally `key`.
