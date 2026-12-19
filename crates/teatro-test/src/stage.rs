@@ -163,7 +163,7 @@ impl<G: Grain, T> Stage<G, T> {
 }
 
 /// A test of the outcome of a turn, run once the turn ends.
-type Check<'s, R, E> = Box<dyn FnOnce(&Ran<R, E>) -> Option<String> + 's>;
+type Check<'s, R, E> = Box<dyn FnOnce(&Ran<R, E>) -> Option<String> + Send + 's>;
 
 /// A turn being prepared: the requests the grain is expected to make, what
 /// each gets back, and what the turn must end with. [`run`](Self::run)
@@ -198,7 +198,7 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     /// with it, if anything.
     pub fn check(
         mut self,
-        check: impl FnOnce(&Ran<M::Reply, G::Error>) -> Option<String> + 's,
+        check: impl FnOnce(&Ran<M::Reply, G::Error>) -> Option<String> + Send + 's,
     ) -> Self {
         self.checks.push(Box::new(check));
         self
@@ -207,7 +207,7 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     /// The turn succeeds with `reply`.
     pub fn replies(self, reply: M::Reply) -> Self
     where
-        M::Reply: PartialEq + fmt::Debug,
+        M::Reply: PartialEq + fmt::Debug + Send,
         G::Error: fmt::Debug,
     {
         self.check(move |ran| match &ran.result {
@@ -222,7 +222,7 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     pub fn fails(self, error: G::Error) -> Self
     where
         M::Reply: fmt::Debug,
-        G::Error: PartialEq + fmt::Debug,
+        G::Error: PartialEq + fmt::Debug + Send,
     {
         self.check(move |ran| match &ran.result {
             Err(got) if *got == error => None,
@@ -254,7 +254,11 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     /// Run the turn, check it, and hand back how it ended.
     ///
     /// `F` is the flavour of dispatch the grain derives, [`Shared`] or
-    /// [`Local`], and is inferred.
+    /// [`Local`], and is inferred unless the grain derives both.
+    ///
+    /// Every request the stage answers resolves at once, so one poll ends
+    /// the turn; a grain that waits on anything else, such as a database,
+    /// runs with [`run_async`](Self::run_async).
     ///
     /// # Panics
     ///
@@ -263,6 +267,19 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     /// way a check refuses.
     #[track_caller]
     pub fn run<F>(self) -> Ran<M::Reply, G::Error>
+    where
+        G: Drive<StageCx<G, T>, Slot, F, Mailbox: From<Q>>,
+    {
+        poll_once(self.run_async())
+    }
+
+    /// Run the turn as a future, which waits for whatever the grain waits
+    /// on, then check it and hand back how it ended.
+    ///
+    /// # Panics
+    ///
+    /// As [`run`](Self::run), except that waiting is no failure.
+    pub async fn run_async<F>(self) -> Ran<M::Reply, G::Error>
     where
         G: Drive<StageCx<G, T>, Slot, F, Mailbox: From<Q>>,
     {
@@ -276,21 +293,14 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
         let mailbox = G::Mailbox::from(request);
         let access = G::access(&mailbox);
         let result = match access {
-            Access::Read => {
-                match poll_once(G::read(&stage.grain, mailbox, &mut stage.cx, &mut slot)) {
-                    Ok(result) => result,
-                    Err(_) => fail(&[format!(
-                        "the grain handed back `{}` from a read turn",
-                        M::NAME
-                    )]),
-                }
-            }
-            Access::Write => poll_once(G::write(
-                &mut stage.grain,
-                mailbox,
-                &mut stage.cx,
-                &mut slot,
-            )),
+            Access::Read => match G::read(&stage.grain, mailbox, &mut stage.cx, &mut slot).await {
+                Ok(result) => result,
+                Err(_) => fail(&[format!(
+                    "the grain handed back `{}` from a read turn",
+                    M::NAME
+                )]),
+            },
+            Access::Write => G::write(&mut stage.grain, mailbox, &mut stage.cx, &mut slot).await,
         };
         let persistence = match (access, &result) {
             (Access::Read, _) => None,

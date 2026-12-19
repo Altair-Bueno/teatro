@@ -1,6 +1,5 @@
 //! The directory kept in NATS, asked directly as several silos.
 
-use core::any::Any;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -12,10 +11,7 @@ use futures_util::StreamExt as _;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::Respond;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -24,6 +20,8 @@ use teatro::system::Eligible;
 use teatro::system::Lapsed;
 use teatro::system::Locate;
 use teatro::system::Release;
+use teatro::testing::Shared;
+use teatro::testing::Stage;
 use teatro_nats::DirectoryConfig;
 use teatro_nats::DirectoryError;
 use teatro_nats::NatsDirectory;
@@ -45,38 +43,18 @@ fn interface() -> Fingerprint {
     Fingerprint::from(7)
 }
 
-/// Keeps the reply of a turn.
-#[derive(Default)]
-struct Kept(Option<Box<dyn Any + Send>>);
-
-impl<M: Message<Reply: Send>> Respond<M> for Kept {
-    fn respond(&mut self, reply: M::Reply) {
-        self.0 = Some(Box::new(reply));
-    }
-}
-
 /// One silo's directory, asked without a silo around it.
 struct Member {
-    directory: NatsDirectory<Peer, Postcard>,
+    directory: Stage<NatsDirectory<Peer, Postcard>>,
 }
 
 impl Member {
     async fn ask<M>(&mut self, msg: M) -> Result<M::Reply, NoReply>
     where
-        M: Message<Reply: 'static> + Into<<DirectoryApi<Bytes, Peer> as GrainInterface>::Request>,
+        M: Message,
+        <DirectoryApi<Bytes, Peer> as GrainInterface>::Request: From<M>,
     {
-        let request = msg.into();
-        let mut kept = Kept::default();
-        match <NatsDirectory<Peer, Postcard> as Dispatch<(), Kept>>::access(&request) {
-            Access::Write => self.directory.dispatch(request, &mut (), &mut kept).await?,
-            Access::Read => self
-                .directory
-                .query(request, &mut (), &mut kept)
-                .await
-                .ok()
-                .unwrap()?,
-        }
-        Ok(*kept.0.unwrap().downcast::<M::Reply>().unwrap())
+        self.directory.on(msg).run_async::<Shared>().await.result
     }
 
     async fn claim(&mut self, key: &[u8]) -> Result<Result<(), Claimed<Peer>>, NoReply> {
@@ -158,7 +136,9 @@ async fn open(
         settings,
     )
     .await
-    .map(|directory| Member { directory })
+    .map(|directory| Member {
+        directory: Stage::with(directory, ()),
+    })
 }
 
 /// [`open`], again while a cluster has no leader yet, or lost it.

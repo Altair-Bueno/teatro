@@ -1,11 +1,9 @@
-use core::any::Any;
 use core::time::Duration;
 
 use async_nats::jetstream;
 use async_nats::jetstream::kv;
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
@@ -13,8 +11,6 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
-use teatro::runtime::Dispatch;
-use teatro::runtime::Respond;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -22,6 +18,11 @@ use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::StoreApi;
+use teatro::testing::Drive;
+use teatro::testing::Shared;
+use teatro::testing::Slot;
+use teatro::testing::Stage;
+use teatro::testing::StageCx;
 use teatro_nats::BucketError;
 use teatro_nats::NatsStore;
 use teatro_nats::StoreConfig;
@@ -56,62 +57,54 @@ grains! {
     Blob(Vec<u8>), BlobApi => "nats.store.blob";
 }
 
-/// The context of a store turn about one grain.
-struct About<G: Virtual>(GrainId<StoreApi<G>>);
-
-impl<G: Virtual> Activation for About<G> {
-    type Interface = StoreApi<G>;
-
-    fn id(&self) -> &GrainId<StoreApi<G>> {
-        &self.0
-    }
-}
-
-/// Keeps the reply of a turn.
-#[derive(Default)]
-struct Kept(Option<Box<dyn Any + Send>>);
-
-impl<M: Message<Reply: Send>> Respond<M> for Kept {
-    fn respond(&mut self, reply: M::Reply) {
-        self.0 = Some(Box::new(reply));
-    }
-}
-
 type Store<G> = StoreGrain<G, Postcard>;
 
-async fn turn<G, M>(store: &Store<G>, key: u32, msg: M) -> Result<M::Reply, StoreError>
+/// A turn of the store about grain `key`, run on a stage of its own: one
+/// store serves every grain of its type.
+async fn turn<G, M>(store: &NatsStore<Postcard>, key: u32, msg: M) -> Result<M::Reply, StoreError>
 where
-    G: Virtual<Interface: GrainInterface<Key = u32>>
-        + Serialize
-        + serde::de::DeserializeOwned
-        + Send,
-    M: Message<Reply: 'static> + Into<<StoreApi<G> as GrainInterface>::Request>,
+    G: Virtual<Interface: GrainInterface<Key = u32>>,
+    M: Message,
+    <StoreApi<G> as GrainInterface>::Request: From<M>,
+    Store<G>: Grain<Interface = StoreApi<G>, Error = StoreError>
+        + Drive<
+            StageCx<Store<G>>,
+            Slot,
+            Shared,
+            Mailbox: From<<StoreApi<G> as GrainInterface>::Request>,
+        >,
 {
-    let mut about = About(GrainId::new(GrainId::new(key)));
-    let mut kept = Kept::default();
-    let handed_back = Dispatch::query(store, msg.into(), &mut about, &mut kept).await;
-    handed_back.ok().unwrap()?;
-    Ok(*kept.0.unwrap().downcast::<M::Reply>().unwrap())
+    let mut stage = Stage::with(store.grain::<G>(), GrainId::new(key));
+    stage
+        .on(msg)
+        .only_reads()
+        .run_async::<Shared>()
+        .await
+        .result
 }
 
-async fn load(store: &Store<Counter>, key: u32) -> Option<(Counter, ETag)> {
-    turn(store, key, Load::new()).await.unwrap()
+async fn load(store: &NatsStore<Postcard>, key: u32) -> Option<(Counter, ETag)> {
+    turn::<Counter, _>(store, key, Load::new()).await.unwrap()
 }
 
 async fn save(
-    store: &Store<Counter>,
+    store: &NatsStore<Postcard>,
     key: u32,
     count: u64,
     expected: Option<ETag>,
 ) -> Result<ETag, Conflict> {
     let grain = Counter(count);
-    let saved: Saved<Counter> = turn(store, key, Save { grain, expected }).await.unwrap();
+    let saved: Saved<Counter> = turn::<Counter, _>(store, key, Save { grain, expected })
+        .await
+        .unwrap();
     assert_eq!(saved.grain, Counter(count), "another grain came back");
     saved.outcome
 }
 
-async fn clear(store: &Store<Counter>, key: u32, expected: ETag) -> Result<(), Conflict> {
-    turn(store, key, Clear::new(expected)).await.unwrap()
+async fn clear(store: &NatsStore<Postcard>, key: u32, expected: ETag) -> Result<(), Conflict> {
+    turn::<Counter, _>(store, key, Clear::new(expected))
+        .await
+        .unwrap()
 }
 
 async fn open(server: &Server, settings: &StoreConfig) -> NatsStore<Postcard> {
@@ -121,8 +114,8 @@ async fn open(server: &Server, settings: &StoreConfig) -> NatsStore<Postcard> {
         .unwrap()
 }
 
-async fn counters(server: &Server) -> Store<Counter> {
-    open(server, &StoreConfig::default()).await.grain()
+async fn counters(server: &Server) -> NatsStore<Postcard> {
+    open(server, &StoreConfig::default()).await
 }
 
 #[tokio::test]
@@ -191,9 +184,8 @@ async fn racing_saves_lose_no_update() {
 async fn grain_types_with_equal_keys_do_not_collide() {
     let Some(server) = server().await else { return };
     let store = open(&server, &StoreConfig::default()).await;
-    let (counters, blobs) = (store.grain::<Counter>(), store.grain::<Blob>());
-    save(&counters, 1, 5, None).await.unwrap();
-    assert_eq!(turn(&blobs, 1, Load::<Blob>::new()).await.unwrap(), None);
+    save(&store, 1, 5, None).await.unwrap();
+    assert_eq!(turn(&store, 1, Load::<Blob>::new()).await.unwrap(), None);
 }
 
 /// Under the bound of the store, over that of the server, and back to
@@ -202,7 +194,7 @@ async fn grain_types_with_equal_keys_do_not_collide() {
 async fn grains_too_large_fail_their_turn() {
     let Some(server) = server().await else { return };
     let settings = StoreConfig::builder().max_encoded_len(2 << 20).build();
-    let store = open(&server, &settings).await.grain::<Blob>();
+    let store = open(&server, &settings).await;
     for (len, fits) in [(700_000, true), (1_500_000, false), (3_000_000, false)] {
         let save = Save {
             grain: Blob(vec![7; len]),
@@ -220,7 +212,7 @@ async fn grains_too_large_fail_their_turn() {
 async fn store_requests_nats_refuses_tell_why() {
     let Some(server) = server().await else { return };
     let settings = StoreConfig::builder().max_encoded_len(2 << 20).build();
-    let store = open(&server, &settings).await.grain::<Blob>();
+    let store = open(&server, &settings).await;
     let (_recording, events) = crate::told::record();
     let save = Save {
         grain: Blob(vec![7; 1_500_000]),
