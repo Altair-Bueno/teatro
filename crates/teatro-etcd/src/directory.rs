@@ -29,20 +29,17 @@ use etcd_client::WatchStream;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::runtime::Access;
+use teatro::Query;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
-use teatro::system::DirectoryRequest;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
 use teatro::system::LinkApi;
@@ -320,6 +317,8 @@ impl Revoker {
 ///
 /// Peers of type `P` are written with the codec `C`; keys of type `B`
 /// are the cluster's encoded grain keys.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[dispatch(reads)]
 pub struct EtcdDirectory<B, P, C> {
     lease: Lease,
     keys: Keys,
@@ -630,48 +629,6 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         let pick = usize::try_from((self.entropy)() % count).unwrap_or(0);
         pool.get(pick).map(|peer| self.decode(peer)).transpose()
     }
-
-    async fn serve<R>(
-        &self,
-        request: DirectoryRequest<B, P>,
-        responder: &mut R,
-    ) -> Result<(), NoReply>
-    where
-        B: AsRef<[u8]>,
-        C: Decode<P>,
-        R: Respond<Renew>
-            + Respond<Advertise<B>>
-            + Respond<Claim<B, P>>
-            + Respond<Release<B>>
-            + Respond<Locate<B, P>>,
-    {
-        match request {
-            DirectoryRequest::Renew(renew) => {
-                let renewal = self.renew(renew).await.map_err(|_unconfirmed| NoReply)?;
-                Respond::<Renew>::respond(responder, renewal);
-            }
-            DirectoryRequest::Advertise(advert) => {
-                let renewal = self
-                    .advertise(advert)
-                    .await
-                    .map_err(|_unconfirmed| NoReply)?;
-                Respond::<Advertise<B>>::respond(responder, renewal);
-            }
-            DirectoryRequest::Claim(claim) => {
-                let outcome = self.claim(claim).await?;
-                Respond::<Claim<B, P>>::respond(responder, outcome);
-            }
-            DirectoryRequest::Release(release) => {
-                self.release(release).await?;
-                Respond::<Release<B>>::respond(responder, ());
-            }
-            DirectoryRequest::Locate(locate) => {
-                let found = self.locate(locate).await?;
-                Respond::<Locate<B, P>>::respond(responder, found);
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Lease {
@@ -717,45 +674,42 @@ impl<B: 'static, P: 'static, C: 'static> Pinned for EtcdDirectory<B, P, C> {}
 
 duplicate! {
     [
-        dispatch_trait maybe_send;
-        [LocalDispatch] [];
-        [Dispatch] [+ Send];
+        query_trait maybe_send message reply body;
+        [LocalQuery] [] [Renew] [Result<(), Lapsed>] [
+            let renewal = self.renew(msg);
+            async move { renewal.await.map_err(|_unconfirmed| NoReply) }
+        ];
+        [LocalQuery] [] [Advertise<B>] [Result<(), Lapsed>] [
+            let renewal = self.advertise(msg);
+            async move { renewal.await.map_err(|_unconfirmed| NoReply) }
+        ];
+        [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
+        [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
+        [LocalQuery] [] [Locate<B, P>] [Option<P>] [self.locate(msg)];
+        [Query] [+ Send] [Renew] [Result<(), Lapsed>] [
+            let renewal = self.renew(msg);
+            async move { renewal.await.map_err(|_unconfirmed| NoReply) }
+        ];
+        [Query] [+ Send] [Advertise<B>] [Result<(), Lapsed>] [
+            let renewal = self.advertise(msg);
+            async move { renewal.await.map_err(|_unconfirmed| NoReply) }
+        ];
+        [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
+        [Query] [+ Send] [Release<B>] [()] [self.release(msg)];
+        [Query] [+ Send] [Locate<B, P>] [Option<P>] [self.locate(msg)];
     ]
-    impl<B, P, C, X, R> dispatch_trait<X, R> for EtcdDirectory<B, P, C>
+    impl<B, P, C, X> query_trait<message, X> for EtcdDirectory<B, P, C>
     where
         B: AsRef<[u8]> + Send + Sync + 'static,
         P: Send + Sync + 'static,
         C: Decode<P> + Send + Sync + 'static,
-        R: Respond<Renew>
-            + Respond<Advertise<B>>
-            + Respond<Claim<B, P>>
-            + Respond<Release<B>>
-            + Respond<Locate<B, P>>
-            maybe_send,
     {
-        type Mailbox = DirectoryRequest<B, P>;
-
-        fn access(_: &DirectoryRequest<B, P>) -> Access {
-            Access::Read
-        }
-
-        fn dispatch(
-            &mut self,
-            request: DirectoryRequest<B, P>,
-            _: &mut X,
-            responder: &mut R,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.serve(request, responder)
-        }
-
         fn query(
             &self,
-            request: DirectoryRequest<B, P>,
+            msg: message,
             _: &mut X,
-            responder: &mut R,
-        ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<B, P>>> maybe_send {
-            let served = self.serve(request, responder);
-            async move { Ok(served.await) }
+        ) -> impl Future<Output = Result<reply, NoReply>> maybe_send {
+            body
         }
     }
 }

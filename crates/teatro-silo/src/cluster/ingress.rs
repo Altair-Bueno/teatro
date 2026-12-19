@@ -151,6 +151,7 @@ impl<S: Silo, F> Exposed<S, F> {
 /// request to a task of type `F` that delivers it to its grain, so a busy
 /// grain never holds up the frames behind it. A call it cannot deliver is
 /// answered with no reply.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct Ingress<S: Silo, F> {
     pub(crate) inbound: HashMap<Fingerprint, Inbound<S, F>>,
     pub(crate) relocations: HashMap<Fingerprint, Relocate<S>>,
@@ -177,7 +178,7 @@ impl<S: Silo, F: 'static> Pinned for Ingress<S, F> {}
 macro_rules! flavor {
     (
         $flavor:ident,
-        $dispatch:ident,
+        $handle:ident,
         $spawn:ident :: $method:ident,
         $task:ty,
         [$($send:tt)*],
@@ -199,9 +200,10 @@ macro_rules! flavor {
             use futures_util::future::{Either, select};
             use hashbrown::HashMap;
 
-            use teatro::runtime::{Access, Decode, DecodeMail, DecodeRequest, Fingerprint, Respond, $dispatch};
+            use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Fingerprint};
+            use teatro::$handle;
             use teatro::system::{
-                Advertise, Continuation, Frame, Header, IngressApi, IngressRequest, Kind, Lapsed,
+                Advertise, Continuation, Frame, Header, IngressApi, Kind, Lapsed,
                 Locate, Receive, Renew, Spawn as Run, SpawnApi, Transmit, Undeliverable,
             };
             use teatro::GrainInterface;
@@ -213,7 +215,7 @@ macro_rules! flavor {
                 PeerOf,
             };
             use crate::config::HostConfig;
-            use crate::context::{Cx, Responder};
+            use crate::context::Cx;
             use crate::delivery::$flavor as delivery;
             use crate::host::{Boot, ChannelsOf, Continue, Envelope, Hooks, Host, Sink};
             use crate::placement::Placed;
@@ -242,7 +244,7 @@ macro_rules! flavor {
                         peer,
                         frame,
                         None,
-                        |key, frame| Envelope::internal(key, Transmit(frame)),
+                        |key, frame| Envelope::internal(key, Transmit(frame).into()),
                     )
                     .await;
                 })
@@ -300,7 +302,7 @@ macro_rules! flavor {
                     peer,
                     frame,
                     None,
-                    |key, frame| Envelope::new(key, Transmit(frame), Sink::awaiting(sender), None),
+                    |key, frame| Envelope::new(key, Transmit(frame).into(), Sink::awaiting(sender), None),
                 )
                 .await;
                 handed.is_ok()
@@ -627,7 +629,7 @@ macro_rules! flavor {
             where
                 S: Silo,
                 M: teatro::Message<Reply: Send> $($send)*,
-                teatro::system::DirectoryRequest<BufferOf<S>, PeerOf<S>>: From<M>,
+                <teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request: From<M>,
                 $($bounds)*
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -934,61 +936,47 @@ macro_rules! flavor {
                 }
             }
 
-            impl<S> $dispatch<
-                Cx<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
-                Responder<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
-            > for Ingress<S, $task>
+            impl<S> $handle<Receive<BufferOf<S>, PeerOf<S>>, Cx<S, IngressApi<BufferOf<S>, PeerOf<S>>>>
+                for Ingress<S, $task>
             where
                 S: Route<SpawnApi<$task>>,
                 $($bounds)*
             {
-                type Mailbox = IngressRequest<BufferOf<S>, PeerOf<S>>;
-
-                fn access(_: &IngressRequest<BufferOf<S>, PeerOf<S>>) -> Access {
-                    Access::Write
-                }
-
-                fn dispatch(
+                fn handle(
                     &mut self,
-                    request: IngressRequest<BufferOf<S>, PeerOf<S>>,
+                    Receive { from, frame }: Receive<BufferOf<S>, PeerOf<S>>,
                     cx: &mut Cx<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
-                    responder: &mut Responder<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
                 ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                     let silo = cx.silo();
-                    let received = match request {
-                        IngressRequest::Receive(Receive { from, frame }) => {
-                            Respond::<Receive<BufferOf<S>, PeerOf<S>>>::respond(responder, ());
-                            Some((from, frame))
-                        }
-                        IngressRequest::Undelivered(undeliverable) => {
-                            Respond::<Undeliverable<PeerOf<S>>>::respond(responder, ());
-                            #[cfg(feature = "tracing")]
-                            crate::trace::lost(
-                                &undeliverable.header,
-                                &undeliverable.origin,
-                                undeliverable.loss,
-                            );
-                            for hook in self.undelivered {
-                                hook(silo, &undeliverable);
-                            }
-                            None
-                        }
-                    };
                     async move {
-                        if let Some((from, frame)) = received {
-                            self.receive(silo, from, frame).await;
-                        }
+                        self.receive(silo, from, frame).await;
                         Ok(())
                     }
                 }
+            }
 
-                fn query(
-                    &self,
-                    request: IngressRequest<BufferOf<S>, PeerOf<S>>,
-                    _: &mut Cx<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
-                    _: &mut Responder<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
-                ) -> impl Future<Output = Result<Result<(), Infallible>, IngressRequest<BufferOf<S>, PeerOf<S>>>> $($send)* {
-                    core::future::ready(Err(request))
+            impl<S> $handle<Undeliverable<PeerOf<S>>, Cx<S, IngressApi<BufferOf<S>, PeerOf<S>>>>
+                for Ingress<S, $task>
+            where
+                S: Route<SpawnApi<$task>>,
+                $($bounds)*
+            {
+                fn handle(
+                    &mut self,
+                    undeliverable: Undeliverable<PeerOf<S>>,
+                    cx: &mut Cx<S, IngressApi<BufferOf<S>, PeerOf<S>>>,
+                ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                    let silo = cx.silo();
+                    #[cfg(feature = "tracing")]
+                    crate::trace::lost(
+                        &undeliverable.header,
+                        &undeliverable.origin,
+                        undeliverable.loss,
+                    );
+                    for hook in self.undelivered {
+                        hook(silo, &undeliverable);
+                    }
+                    core::future::ready(Ok(()))
                 }
             }
         }
@@ -997,7 +985,7 @@ macro_rules! flavor {
 
 flavor!(
     local,
-    LocalDispatch,
+    LocalHandle,
     SpawnLocal::spawn_local,
     crate::binding::LocalTask,
     [],
@@ -1008,7 +996,7 @@ flavor!(
 
 flavor!(
     shared,
-    Dispatch,
+    Handle,
     Spawn::spawn,
     crate::binding::SendTask,
     [+ Send],

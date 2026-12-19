@@ -9,6 +9,7 @@ use async_nats::jetstream;
 use async_nats::jetstream::stream;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
+use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Access;
@@ -18,7 +19,7 @@ use teatro::runtime::Respond;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
-use teatro::system::DirectoryRequest;
+use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
 use teatro::system::Locate;
@@ -62,7 +63,7 @@ struct Member {
 impl Member {
     async fn ask<M>(&mut self, msg: M) -> Result<M::Reply, NoReply>
     where
-        M: Message<Reply: 'static> + Into<DirectoryRequest<Bytes, Peer>>,
+        M: Message<Reply: 'static> + Into<<DirectoryApi<Bytes, Peer> as GrainInterface>::Request>,
     {
         let request = msg.into();
         let mut kept = Kept::default();

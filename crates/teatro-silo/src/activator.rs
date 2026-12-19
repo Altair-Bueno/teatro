@@ -826,7 +826,7 @@ macro_rules! dispatch {
             Q: 'static,
             S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             M: Message $($send)*,
-            teatro::system::DirectoryRequest<BufferOf<S>, PeerOf<S>>: From<M>,
+            <teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request: From<M>,
             $($bounds)*
             $($mail)*
         {

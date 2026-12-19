@@ -17,23 +17,22 @@ use serde::de::DeserializeOwned;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Stateless;
 use teatro::Worker;
-use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
-use teatro::system::DirectoryRequest;
+use teatro::system::Lapsed;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
@@ -113,7 +112,8 @@ impl<C> LocalQuery<Double, C> for Doubler {
 }
 
 /// A directory that names the same silo for every grain.
-#[derive(Debug)]
+#[derive(Debug, LocalDispatch)]
+#[dispatch(writes)]
 struct Always(Option<Peer>);
 
 impl Grain for Always {
@@ -123,51 +123,53 @@ impl Grain for Always {
 
 impl Pinned for Always {}
 
-impl<C, R> LocalDispatch<C, R> for Always
-where
-    R: Respond<Renew>
-        + Respond<Advertise<Bytes>>
-        + Respond<Claim<Bytes, Peer>>
-        + Respond<Release<Bytes>>
-        + Respond<Locate<Bytes, Peer>>,
-{
-    type Mailbox = DirectoryRequest<Bytes, Peer>;
-
-    fn access(_: &DirectoryRequest<Bytes, Peer>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+impl<C> LocalHandle<Renew, C> for Always {
+    fn handle(
         &mut self,
-        request: DirectoryRequest<Bytes, Peer>,
+        _: Renew,
         _: &mut C,
-        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Lapsed>, Infallible>> {
+        ready(Ok(Ok(())))
+    }
+}
+
+impl<C> LocalHandle<Advertise<Bytes>, C> for Always {
+    fn handle(
+        &mut self,
+        _: Advertise<Bytes>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Lapsed>, Infallible>> {
+        ready(Ok(Ok(())))
+    }
+}
+
+impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Always {
+    fn handle(
+        &mut self,
+        _: Claim<Bytes, Peer>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, Infallible>> {
+        ready(Ok(Ok(())))
+    }
+}
+
+impl<C> LocalHandle<Release<Bytes>, C> for Always {
+    fn handle(
+        &mut self,
+        _: Release<Bytes>,
+        _: &mut C,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        match request {
-            DirectoryRequest::Renew(_) => {
-                Respond::<Renew>::respond(responder, Ok(()));
-            }
-            DirectoryRequest::Advertise(_) => {
-                Respond::<Advertise<Bytes>>::respond(responder, Ok(()));
-            }
-            DirectoryRequest::Claim(_) => {
-                Respond::<Claim<Bytes, Peer>>::respond(responder, Ok(()));
-            }
-            DirectoryRequest::Release(_) => Respond::<Release<Bytes>>::respond(responder, ()),
-            DirectoryRequest::Locate(_) => {
-                Respond::<Locate<Bytes, Peer>>::respond(responder, self.0.clone());
-            }
-        }
         ready(Ok(()))
     }
+}
 
-    fn query(
-        &self,
-        request: DirectoryRequest<Bytes, Peer>,
+impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Always {
+    fn handle(
+        &mut self,
+        _: Locate<Bytes, Peer>,
         _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, DirectoryRequest<Bytes, Peer>>> {
-        ready(Err(request))
+    ) -> impl Future<Output = Result<Option<Peer>, Infallible>> {
+        ready(Ok(self.0.clone()))
     }
 }
 

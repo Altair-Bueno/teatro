@@ -9,11 +9,9 @@ use bytes::Bytes;
 use duplicate::duplicate;
 use teatro::Activation as _;
 use teatro::Grain;
+use teatro::Handle;
+use teatro::LocalHandle;
 use teatro::Pinned;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro::system::Kind;
@@ -29,7 +27,6 @@ use teatro_silo::Cluster;
 use teatro_silo::Cx;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
-use teatro_silo::Responder;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 use teatro_silo::Spawn;
@@ -91,6 +88,7 @@ struct Reach {
 /// It serves silos hosting grains on any thread, pinned with
 /// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
 /// with [`local`](teatro_silo::local); both kinds reach each other.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct TonicLink {
     me: Peer,
     reach: Reach,
@@ -324,34 +322,26 @@ impl Departure {
 
 duplicate! {
 [
-    dispatch_trait spawn_trait spawn_method receive_method undelivered_method maybe_send shared_bounds;
-    [LocalDispatch] [SpawnLocal] [spawn_local] [receive_local] [undelivered_local] [] [];
-    [Dispatch] [Spawn] [spawn] [receive] [undelivered] [+ Send] [
+    handle_trait spawn_trait spawn_method receive_method undelivered_method maybe_send shared_bounds;
+    [LocalHandle] [SpawnLocal] [spawn_local] [receive_local] [undelivered_local] [] [];
+    [Handle] [Spawn] [spawn] [receive] [undelivered] [+ Send] [
         S: Sync,
         <S::Binding as Binding>::Channels: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-        Responder<S, LinkApi<Bytes, Peer>>: Send,
     ];
 ]
-impl<S> dispatch_trait<Cx<S, LinkApi<Bytes, Peer>>, Responder<S, LinkApi<Bytes, Peer>>> for TonicLink
+impl<S> handle_trait<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for TonicLink
 where
     S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     shared_bounds
 {
-    type Mailbox = Transmit<Bytes, Peer>;
-
-    fn access(_: &Transmit<Bytes, Peer>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+    fn handle(
         &mut self,
         Transmit(frame): Transmit<Bytes, Peer>,
         cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
-        responder: &mut Responder<S, LinkApi<Bytes, Peer>>,
-    ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+    ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> maybe_send {
         let silo = cx.silo();
         let to = cx.id().key().clone();
         let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
@@ -367,16 +357,6 @@ where
             });
             silo.binding().spawn_method(task).is_ok()
         });
-        Respond::<Transmit<Bytes, Peer>>::respond(responder, sent);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: Transmit<Bytes, Peer>,
-        _: &mut Cx<S, LinkApi<Bytes, Peer>>,
-        _: &mut Responder<S, LinkApi<Bytes, Peer>>,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Bytes, Peer>>> maybe_send {
-        ready(Err(request))
+        ready(Ok(sent))
     }
 }}

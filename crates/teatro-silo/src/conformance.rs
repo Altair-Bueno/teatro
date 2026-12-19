@@ -62,14 +62,10 @@ use teatro::SiloOnly;
 use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
-use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -77,7 +73,6 @@ use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
-use teatro::system::DirectoryRequest;
 use teatro::system::ETag;
 use teatro::system::Eligible;
 use teatro::system::Enlist;
@@ -2243,7 +2238,8 @@ duplicate! {
 
 /// A silo's view of the suite's directory: it asks [`KitClaims`] as the
 /// silo `me`.
-#[derive(Debug)]
+#[derive(Debug, teatro::LocalDispatch, teatro::Dispatch)]
+#[dispatch(writes)]
 pub struct KitDirectory {
     me: KitPeer,
 }
@@ -2265,81 +2261,82 @@ impl KitDirectory {
 
 duplicate! {
     [
-        dispatch_trait on_silo_trait maybe_send shared_bounds;
-        [LocalDispatch] [LocalOnSilo] [] [];
-        [Dispatch] [OnSilo] [+ Send] [+ Send];
+        handle_trait on_silo_trait maybe_send shared_bounds;
+        [LocalHandle] [LocalOnSilo] [] [];
+        [Handle] [OnSilo] [+ Send] [+ Send];
     ]
-    impl<C, R> dispatch_trait<C, R> for KitDirectory
+    impl<C> handle_trait<Renew, C> for KitDirectory
     where
-        C: on_silo_trait<KitClaimsApi, Renew>
-            + on_silo_trait<KitClaimsApi, Hung>
-            + on_silo_trait<KitClaimsApi, Advertise<Vec<u8>>>
-            + on_silo_trait<KitClaimsApi, Claim<Vec<u8>, KitPeer>>
-            + on_silo_trait<KitClaimsApi, Release<Vec<u8>>>
-            + on_silo_trait<KitClaimsApi, Locate<Vec<u8>, KitPeer>>
-            shared_bounds,
-        R: Respond<Renew>
-            + Respond<Advertise<Vec<u8>>>
-            + Respond<Claim<Vec<u8>, KitPeer>>
-            + Respond<Release<Vec<u8>>>
-            + Respond<Locate<Vec<u8>, KitPeer>>
-            shared_bounds,
+        C: on_silo_trait<KitClaimsApi, Renew> + on_silo_trait<KitClaimsApi, Hung> shared_bounds,
     {
-        type Mailbox = DirectoryRequest<Vec<u8>, KitPeer>;
-
-        fn access(_: &DirectoryRequest<Vec<u8>, KitPeer>) -> Access {
-            Access::Write
-        }
-
-        fn dispatch(
+        fn handle(
             &mut self,
-            request: DirectoryRequest<Vec<u8>, KitPeer>,
+            msg: Renew,
             cx: &mut C,
-            responder: &mut R,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+        ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
             let me = self.me;
             async move {
-                match request {
-                    DirectoryRequest::Renew(msg) => {
-                        if on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me)).await? {
-                            pending::<()>().await;
-                        }
-                        let renewal =
-                            on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                        Respond::<Renew>::respond(responder, renewal);
-                    }
-                    DirectoryRequest::Advertise(msg) => {
-                        let renewal =
-                            on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                        Respond::<Advertise<Vec<u8>>>::respond(responder, renewal);
-                    }
-                    DirectoryRequest::Claim(msg) => {
-                        let outcome =
-                            on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                        Respond::<Claim<Vec<u8>, KitPeer>>::respond(responder, outcome);
-                    }
-                    DirectoryRequest::Release(msg) => {
-                        on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                        Respond::<Release<Vec<u8>>>::respond(responder, ());
-                    }
-                    DirectoryRequest::Locate(msg) => {
-                        let found =
-                            on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                        Respond::<Locate<Vec<u8>, KitPeer>>::respond(responder, found);
-                    }
+                if on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me)).await? {
+                    pending::<()>().await;
                 }
-                Ok(())
+                on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await
             }
         }
+    }
 
-        fn query(
-            &self,
-            request: DirectoryRequest<Vec<u8>, KitPeer>,
-            _: &mut C,
-            _: &mut R,
-        ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<Vec<u8>, KitPeer>>>
-               maybe_send {
-            ready(Err(request))
+    impl<C> handle_trait<Advertise<Vec<u8>>, C> for KitDirectory
+    where
+        C: on_silo_trait<KitClaimsApi, Advertise<Vec<u8>>> shared_bounds,
+    {
+        fn handle(
+            &mut self,
+            msg: Advertise<Vec<u8>>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
+            let me = self.me;
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
+        }
+    }
+
+    impl<C> handle_trait<Claim<Vec<u8>, KitPeer>, C> for KitDirectory
+    where
+        C: on_silo_trait<KitClaimsApi, Claim<Vec<u8>, KitPeer>> shared_bounds,
+    {
+        fn handle(
+            &mut self,
+            msg: Claim<Vec<u8>, KitPeer>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
+            let me = self.me;
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
+        }
+    }
+
+    impl<C> handle_trait<Release<Vec<u8>>, C> for KitDirectory
+    where
+        C: on_silo_trait<KitClaimsApi, Release<Vec<u8>>> shared_bounds,
+    {
+        fn handle(
+            &mut self,
+            msg: Release<Vec<u8>>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            let me = self.me;
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
+        }
+    }
+
+    impl<C> handle_trait<Locate<Vec<u8>, KitPeer>, C> for KitDirectory
+    where
+        C: on_silo_trait<KitClaimsApi, Locate<Vec<u8>, KitPeer>> shared_bounds,
+    {
+        fn handle(
+            &mut self,
+            msg: Locate<Vec<u8>, KitPeer>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> maybe_send {
+            let me = self.me;
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
         }
     }
 }
@@ -2349,6 +2346,7 @@ pub type KitFrames<B> = <<B as Binding>::Channels as Channels>::Sender<Receive<V
 
 /// A silo's links to its peers: each frame goes straight into the channel
 /// its peer's reader task drains.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct KitLink<B: Binding> {
     me: KitPeer,
     peers: Vec<(KitPeer, KitFrames<B>)>,
@@ -2390,41 +2388,22 @@ impl<B: Binding> KitLink<B> {
 
 duplicate! {
     [
-        dispatch_trait maybe_send shared_bounds;
-        [LocalDispatch] [] [];
-        [Dispatch] [+ Send] [KitFrames<B>: Send + Sync,];
+        handle_trait maybe_send shared_bounds;
+        [LocalHandle] [] [];
+        [Handle] [+ Send] [KitFrames<B>: Send + Sync,];
     ]
-    impl<B, C, R> dispatch_trait<C, R> for KitLink<B>
+    impl<B, C> handle_trait<Transmit<Vec<u8>, KitPeer>, C> for KitLink<B>
     where
         B: Binding,
         C: teatro::Activation<Interface = LinkApi<Vec<u8>, KitPeer>>,
-        R: Respond<Transmit<Vec<u8>, KitPeer>>,
         shared_bounds
     {
-        type Mailbox = Transmit<Vec<u8>, KitPeer>;
-
-        fn access(_: &Transmit<Vec<u8>, KitPeer>) -> Access {
-            Access::Write
-        }
-
-        fn dispatch(
+        fn handle(
             &mut self,
             Transmit(frame): Transmit<Vec<u8>, KitPeer>,
             cx: &mut C,
-            responder: &mut R,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            let sent = self.transmit(*cx.id().key(), frame);
-            Respond::<Transmit<Vec<u8>, KitPeer>>::respond(responder, sent);
-            ready(Ok(()))
-        }
-
-        fn query(
-            &self,
-            request: Transmit<Vec<u8>, KitPeer>,
-            _: &mut C,
-            _: &mut R,
-        ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Vec<u8>, KitPeer>>> maybe_send {
-            ready(Err(request))
+        ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> maybe_send {
+            ready(Ok(self.transmit(*cx.id().key(), frame)))
         }
     }
 }

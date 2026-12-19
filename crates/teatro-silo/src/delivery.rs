@@ -322,7 +322,7 @@ macro_rules! delivery {
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let handed = to_pinned(silo, links::<S>, peer, frame, None, |key, frame| {
-                    Envelope::new(key, Transmit(frame), Sink::awaiting(sender), None)
+                    Envelope::new(key, Transmit(frame).into(), Sink::awaiting(sender), None)
                 })
                 .await;
                 handed.is_ok()

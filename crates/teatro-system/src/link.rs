@@ -1,11 +1,8 @@
 use core::fmt;
-use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use core::num::NonZeroU128;
 use core::time::Duration;
 
-use teatro_core::Accepts;
-use teatro_core::GrainInterface;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
@@ -157,20 +154,17 @@ pub struct Frame<B, P> {
 /// store-and-forward line without a clock, refuses frames that carry a TTL,
 /// so their senders get [`Undelivered`](teatro_core::Undelivered) instead of
 /// a stale delivery.
-pub struct LinkApi<B, P>(PhantomData<fn(B, P)>);
-
-impl<B, P> fmt::Debug for LinkApi<B, P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("LinkApi")
-    }
-}
-
-impl<B: 'static, P: Clone + Eq + fmt::Debug + 'static> GrainInterface for LinkApi<B, P> {
-    const NAME: &'static str = "teatro.link";
-    const VERSION: u16 = 1;
-    type Key = P;
-    type Request = Transmit<B, P>;
-    type Placement = SiloOnly;
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.link",
+    version = 1,
+    key = P,
+    placement = SiloOnly,
+)]
+pub trait LinkApi<B: 'static, P: Clone + Eq + fmt::Debug + 'static> {
+    #[accepts]
+    #[local]
+    fn transmit(_: Transmit<B, P>);
 }
 
 /// Hand a frame to the transport.
@@ -188,8 +182,6 @@ impl<B: 'static, P: 'static> Message for Transmit<B, P> {
     type Reply = Result<(), Refused>;
 }
 
-impl<B: 'static, P: Clone + Eq + fmt::Debug + 'static> Accepts<Transmit<B, P>> for LinkApi<B, P> {}
-
 /// Where links deliver the frames they receive from peers of address type
 /// `P`: the silo's router.
 ///
@@ -198,41 +190,20 @@ impl<B: 'static, P: Clone + Eq + fmt::Debug + 'static> Accepts<Transmit<B, P>> f
 /// and answers calls it cannot decode with [`Kind::NoReply`] or a failed
 /// [`Continuation`]. A link reads its transport outside of grain turns, in a
 /// task of its own, and sends each frame here.
-pub struct IngressApi<B, P>(PhantomData<fn(B, P)>);
-
-impl<B, P> fmt::Debug for IngressApi<B, P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("IngressApi")
-    }
-}
-
-impl<B: 'static, P: 'static> GrainInterface for IngressApi<B, P> {
-    const NAME: &'static str = "teatro.ingress";
-    const VERSION: u16 = 1;
-    type Key = ();
-    type Request = IngressRequest<B, P>;
-    type Placement = SiloOnly;
-}
-
-/// Mailbox of [`IngressApi`].
-#[derive(Debug)]
-pub enum IngressRequest<B, P> {
-    /// See [`Receive`].
-    Receive(Receive<B, P>),
-    /// See [`Undeliverable`].
-    Undelivered(Undeliverable<P>),
-}
-
-impl<B, P> From<Receive<B, P>> for IngressRequest<B, P> {
-    fn from(msg: Receive<B, P>) -> Self {
-        Self::Receive(msg)
-    }
-}
-
-impl<B, P> From<Undeliverable<P>> for IngressRequest<B, P> {
-    fn from(msg: Undeliverable<P>) -> Self {
-        Self::Undelivered(msg)
-    }
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.ingress",
+    version = 1,
+    key = (),
+    placement = SiloOnly,
+)]
+pub trait IngressApi<B: 'static, P: 'static> {
+    #[accepts]
+    #[local]
+    fn receive(_: Receive<B, P>);
+    #[accepts]
+    #[local]
+    fn undelivered(_: Undeliverable<P>);
 }
 
 /// Why a frame never reached its grain.
@@ -274,8 +245,6 @@ impl<P: 'static> Message for Undeliverable<P> {
     type Reply = ();
 }
 
-impl<B: 'static, P: 'static> Accepts<Undeliverable<P>> for IngressApi<B, P> {}
-
 /// A frame received from a peer.
 #[derive(Debug)]
 pub struct Receive<B, P> {
@@ -289,5 +258,3 @@ impl<B: 'static, P: 'static> Message for Receive<B, P> {
     const NAME: &'static str = "teatro.ingress.receive";
     type Reply = ();
 }
-
-impl<B: 'static, P: 'static> Accepts<Receive<B, P>> for IngressApi<B, P> {}

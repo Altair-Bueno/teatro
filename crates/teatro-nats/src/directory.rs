@@ -8,20 +8,19 @@ use async_nats::jetstream::Context as JetStream;
 use bytes::Bytes;
 use duplicate::duplicate;
 use teatro::Grain;
+use teatro::Handle;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::runtime::Access;
+use teatro::Query;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
-use teatro::system::DirectoryRequest;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
 use teatro::system::Locate;
@@ -98,6 +97,7 @@ struct Session {
 /// message sent to the wrong silo for it is passed on by that silo. They
 /// fail for an interface more silos advertise than NATS hands out records
 /// at once, which is 1024 in version 2.14.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct NatsDirectory<P, C> {
     ledger: Ledger,
     session: Session,
@@ -500,103 +500,85 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let pick = usize::try_from((self.entropy)() % count).unwrap_or(0);
         pool.get(pick).map(|peer| self.decode(peer)).transpose()
     }
-
-    /// Answer a request that leaves the session alone.
-    async fn look<R>(
-        &self,
-        request: DirectoryRequest<Bytes, P>,
-        responder: &mut R,
-    ) -> Result<Result<(), NoReply>, DirectoryRequest<Bytes, P>>
-    where
-        P: 'static,
-        C: Decode<P>,
-        R: Respond<Claim<Bytes, P>> + Respond<Release<Bytes>> + Respond<Locate<Bytes, P>>,
-    {
-        Ok(match request {
-            DirectoryRequest::Renew(_) | DirectoryRequest::Advertise(_) => return Err(request),
-            DirectoryRequest::Claim(claim) => self
-                .claim(claim)
-                .await
-                .map(|outcome| Respond::<Claim<Bytes, P>>::respond(responder, outcome)),
-            DirectoryRequest::Release(release) => self
-                .release(release)
-                .await
-                .map(|()| Respond::<Release<Bytes>>::respond(responder, ())),
-            DirectoryRequest::Locate(locate) => self
-                .locate(locate)
-                .await
-                .map(|found| Respond::<Locate<Bytes, P>>::respond(responder, found)),
-        })
-    }
 }
 
 duplicate! {
     [
-        dispatch_trait shared_bounds;
-        [LocalDispatch] [];
-        [Dispatch] [P: Send + Sync, C: Send + Sync, X: Send, R: Send,];
+        handle_trait query_trait shared_bounds;
+        [LocalHandle] [LocalQuery] [];
+        [Handle] [Query] [P: Send + Sync, C: Send + Sync, X: Send,];
     ]
-    impl<P, C, X, R> dispatch_trait<X, R> for NatsDirectory<P, C>
+    impl<P, C, X> handle_trait<Renew, X> for NatsDirectory<P, C>
+    where
+        P: 'static,
+        C: 'static,
+        shared_bounds
+    {
+        async fn handle(&mut self, renew: Renew, _: &mut X) -> Result<Result<(), Lapsed>, NoReply> {
+            if self.session.left && !renew.lease.is_zero() {
+                return Err(NoReply);
+            }
+            let renewal = if renew.lease.is_zero() {
+                self.leave().await
+            } else {
+                self.renew().await
+            };
+            renewal.map_err(unconfirmed)
+        }
+    }
+
+    impl<P, C, X> handle_trait<Advertise<Bytes>, X> for NatsDirectory<P, C>
+    where
+        P: 'static,
+        C: 'static,
+        shared_bounds
+    {
+        async fn handle(
+            &mut self,
+            advert: Advertise<Bytes>,
+            _: &mut X,
+        ) -> Result<Result<(), Lapsed>, NoReply> {
+            if self.session.left && !advert.lease.is_zero() {
+                return Err(NoReply);
+            }
+            self.advertise(advert).await.map_err(unconfirmed)
+        }
+    }
+
+    impl<P, C, X> query_trait<Claim<Bytes, P>, X> for NatsDirectory<P, C>
     where
         P: 'static,
         C: Decode<P> + 'static,
-        R: Respond<Renew>
-            + Respond<Advertise<Bytes>>
-            + Respond<Claim<Bytes, P>>
-            + Respond<Release<Bytes>>
-            + Respond<Locate<Bytes, P>>,
         shared_bounds
     {
-        type Mailbox = DirectoryRequest<Bytes, P>;
-
-        fn access(request: &DirectoryRequest<Bytes, P>) -> Access {
-            match request {
-                DirectoryRequest::Renew(_) | DirectoryRequest::Advertise(_) => Access::Write,
-                DirectoryRequest::Claim(_)
-                | DirectoryRequest::Release(_)
-                | DirectoryRequest::Locate(_) => Access::Read,
-            }
-        }
-
-        async fn dispatch(
-            &mut self,
-            request: DirectoryRequest<Bytes, P>,
-            _: &mut X,
-            responder: &mut R,
-        ) -> Result<(), NoReply> {
-            match self.look(request, responder).await {
-                Ok(answered) => answered,
-                Err(DirectoryRequest::Renew(renew)) if self.session.left && !renew.lease.is_zero() => {
-                    Err(NoReply)
-                }
-                Err(DirectoryRequest::Advertise(advert)) if self.session.left && !advert.lease.is_zero() => {
-                    Err(NoReply)
-                }
-                Err(DirectoryRequest::Renew(renew)) => {
-                    let renewal = if renew.lease.is_zero() {
-                        self.leave().await
-                    } else {
-                        self.renew().await
-                    };
-                    Respond::<Renew>::respond(responder, renewal.map_err(unconfirmed)?);
-                    Ok(())
-                }
-                Err(DirectoryRequest::Advertise(advert)) => {
-                    let renewal = self.advertise(advert).await.map_err(unconfirmed)?;
-                    Respond::<Advertise<Bytes>>::respond(responder, renewal);
-                    Ok(())
-                }
-                Err(_) => Err(NoReply),
-            }
-        }
-
         async fn query(
             &self,
-            request: DirectoryRequest<Bytes, P>,
+            claim: Claim<Bytes, P>,
             _: &mut X,
-            responder: &mut R,
-        ) -> Result<Result<(), NoReply>, DirectoryRequest<Bytes, P>> {
-            self.look(request, responder).await
+        ) -> Result<Result<(), Claimed<P>>, NoReply> {
+            self.claim(claim).await
+        }
+    }
+
+    impl<P, C, X> query_trait<Release<Bytes>, X> for NatsDirectory<P, C>
+    where
+        P: 'static,
+        C: 'static,
+        shared_bounds
+    {
+        async fn query(&self, release: Release<Bytes>, _: &mut X) -> Result<(), NoReply> {
+            self.release(release).await
+        }
+    }
+
+    impl<P, C, X> query_trait<Locate<Bytes, P>, X> for NatsDirectory<P, C>
+    where
+        P: 'static,
+        C: Decode<P> + 'static,
+        shared_bounds
+    {
+        async fn query(&self, locate: Locate<Bytes, P>, _: &mut X) -> Result<Option<P>, NoReply> {
+            self.locate(locate).await
         }
     }
 }

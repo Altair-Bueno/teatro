@@ -2,8 +2,6 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::time::Duration;
 
-use teatro_core::Accepts;
-use teatro_core::GrainInterface;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
@@ -19,46 +17,32 @@ use crate::Topic;
 /// edge, or etcd or a SQL table in the cloud. Silos announce themselves with
 /// leases, so a silo whose lease lapses is gone; the backend then publishes
 /// [`Presence::Left`] on [`Silos`].
-pub struct DirectoryApi<B, P>(PhantomData<fn(B, P)>);
-
-impl<B, P> fmt::Debug for DirectoryApi<B, P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DirectoryApi")
-    }
-}
-
-impl<B: 'static, P: 'static> GrainInterface for DirectoryApi<B, P> {
-    const NAME: &'static str = "teatro.directory";
-    const VERSION: u16 = 1;
-    type Key = ();
-    type Request = DirectoryRequest<B, P>;
-    type Placement = SiloOnly;
-}
-
-/// Mailbox of [`DirectoryApi`].
-pub enum DirectoryRequest<B, P> {
-    /// See [`Renew`].
-    Renew(Renew),
-    /// See [`Advertise`].
-    Advertise(Advertise<B>),
-    /// See [`Claim`].
-    Claim(Claim<B, P>),
-    /// See [`Release`].
-    Release(Release<B>),
-    /// See [`Locate`].
-    Locate(Locate<B, P>),
-}
-
-impl<B, P> fmt::Debug for DirectoryRequest<B, P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Renew(_) => "Renew",
-            Self::Advertise(_) => "Advertise",
-            Self::Claim(_) => "Claim",
-            Self::Release(_) => "Release",
-            Self::Locate(_) => "Locate",
-        })
-    }
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.directory",
+    version = 1,
+    key = (),
+    placement = SiloOnly,
+)]
+pub trait DirectoryApi<B: 'static, P: 'static> {
+    #[accepts]
+    #[local]
+    fn renew(_: Renew);
+    #[accepts]
+    #[local]
+    fn advertise(_: Advertise<B>);
+    #[accepts]
+    #[local]
+    #[query]
+    fn claim(_: Claim<B, P>);
+    #[accepts]
+    #[local]
+    #[query]
+    fn release(_: Release<B>);
+    #[accepts]
+    #[local]
+    #[query]
+    fn locate(_: Locate<B, P>);
 }
 
 /// Which grains of an interface a silo may host, as its own
@@ -94,14 +78,6 @@ impl Message for Renew {
     type Reply = Result<(), Lapsed>;
 }
 
-impl<B, P> From<Renew> for DirectoryRequest<B, P> {
-    fn from(msg: Renew) -> Self {
-        Self::Renew(msg)
-    }
-}
-
-impl<B: 'static, P: 'static> Accepts<Renew> for DirectoryApi<B, P> {}
-
 /// Announce that this silo may host `eligible` grains of `interface` at
 /// `version`, for `lease`. The silo advertises again with every [`Renew`];
 /// a zero lease withdraws the advertisement.
@@ -132,14 +108,6 @@ impl<B: 'static> Message for Advertise<B> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Lapsed;
-
-impl<B, P> From<Advertise<B>> for DirectoryRequest<B, P> {
-    fn from(msg: Advertise<B>) -> Self {
-        Self::Advertise(msg)
-    }
-}
-
-impl<B: 'static, P: 'static> Accepts<Advertise<B>> for DirectoryApi<B, P> {}
 
 /// The activation is held by another silo, which callers should use instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -181,14 +149,6 @@ impl<B: 'static, P: 'static> Message for Claim<B, P> {
     type Reply = Result<(), Claimed<P>>;
 }
 
-impl<B, P> From<Claim<B, P>> for DirectoryRequest<B, P> {
-    fn from(msg: Claim<B, P>) -> Self {
-        Self::Claim(msg)
-    }
-}
-
-impl<B: 'static, P: 'static> Accepts<Claim<B, P>> for DirectoryApi<B, P> {}
-
 /// This silo no longer activates grain `key` of `interface`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release<B> {
@@ -202,14 +162,6 @@ impl<B: 'static> Message for Release<B> {
     const NAME: &'static str = "teatro.directory.release";
     type Reply = ();
 }
-
-impl<B, P> From<Release<B>> for DirectoryRequest<B, P> {
-    fn from(msg: Release<B>) -> Self {
-        Self::Release(msg)
-    }
-}
-
-impl<B: 'static, P: 'static> Accepts<Release<B>> for DirectoryApi<B, P> {}
 
 /// Where should a message to grain `key` of `interface` go? The reply is
 /// the silo holding its activation, or else one chosen among the silos
@@ -253,14 +205,6 @@ impl<B: 'static, P: 'static> Message for Locate<B, P> {
     const NAME: &'static str = "teatro.directory.locate";
     type Reply = Option<P>;
 }
-
-impl<B, P> From<Locate<B, P>> for DirectoryRequest<B, P> {
-    fn from(msg: Locate<B, P>) -> Self {
-        Self::Locate(msg)
-    }
-}
-
-impl<B: 'static, P: 'static> Accepts<Locate<B, P>> for DirectoryApi<B, P> {}
 
 /// A silo joining or leaving the cluster.
 ///

@@ -2,47 +2,47 @@ use core::future::Future;
 use core::future::ready;
 
 use bytes::Bytes;
-use teatro::Accepts;
 use teatro::Grain;
-use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::Message;
 use teatro::NoReply;
 use teatro::OnSilo;
 use teatro::Pinned;
 use teatro::SiloOnly;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::Respond;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
-use teatro::system::DirectoryRequest;
 use teatro::system::Eligible;
+use teatro::system::Lapsed;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro_nats::Peer;
 
 /// The directory both silos share, keyed by the silo asking.
-pub(crate) enum RegistryApi {}
-
-impl GrainInterface for RegistryApi {
-    const NAME: &'static str = "nats.registry";
-    const VERSION: u16 = 1;
-    type Key = Peer;
-    type Request = DirectoryRequest<Bytes, Peer>;
-    type Placement = SiloOnly;
+#[teatro::interface(name = "nats.registry", version = 1, key = Peer, placement = SiloOnly)]
+pub(crate) trait RegistryApi {
+    #[accepts]
+    #[local]
+    fn renew(_: Renew);
+    #[accepts]
+    #[local]
+    fn advertise(_: Advertise<Bytes>);
+    #[accepts]
+    #[local]
+    fn claim(_: Claim<Bytes, Peer>);
+    #[accepts]
+    #[local]
+    fn release(_: Release<Bytes>);
+    #[accepts]
+    #[local]
+    fn locate(_: Locate<Bytes, Peer>);
 }
 
-impl Accepts<Renew> for RegistryApi {}
-impl Accepts<Advertise<Bytes>> for RegistryApi {}
-impl Accepts<Claim<Bytes, Peer>> for RegistryApi {}
-impl Accepts<Release<Bytes>> for RegistryApi {}
-impl Accepts<Locate<Bytes, Peer>> for RegistryApi {}
-
 /// The grains each silo advertises and the activations each holds.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub(crate) struct Registry {
     advertised: Vec<(Fingerprint, Eligible<Bytes>, Peer, u16)>,
     claims: Vec<(Fingerprint, Bytes, Peer)>,
@@ -79,88 +79,99 @@ impl Registry {
     }
 }
 
-impl<C, R> Dispatch<C, R> for Registry
+impl<C> Handle<Renew, C> for Registry
 where
     C: teatro::Activation<Interface = RegistryApi> + Send,
-    R: Respond<Renew>
-        + Respond<Advertise<Bytes>>
-        + Respond<Claim<Bytes, Peer>>
-        + Respond<Release<Bytes>>
-        + Respond<Locate<Bytes, Peer>>
-        + Send,
 {
-    type Mailbox = DirectoryRequest<Bytes, Peer>;
-
-    fn access(_: &DirectoryRequest<Bytes, Peer>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+    fn handle(
         &mut self,
-        request: DirectoryRequest<Bytes, Peer>,
+        renew: Renew,
         cx: &mut C,
-        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> + Send {
+        let asking = *cx.id().key();
+        if renew.lease.is_zero() {
+            self.claims.retain(|(_, _, holder)| *holder != asking);
+            self.advertised.retain(|(_, _, peer, _)| *peer != asking);
+        }
+        ready(Ok(Ok(())))
+    }
+}
+
+impl<C> Handle<Advertise<Bytes>, C> for Registry
+where
+    C: teatro::Activation<Interface = RegistryApi> + Send,
+{
+    fn handle(
+        &mut self,
+        advert: Advertise<Bytes>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> + Send {
+        let asking = *cx.id().key();
+        self.advertised
+            .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
+        if !advert.lease.is_zero() {
+            self.advertised
+                .push((advert.interface, advert.eligible, asking, advert.version));
+        }
+        ready(Ok(Ok(())))
+    }
+}
+
+impl<C> Handle<Claim<Bytes, Peer>, C> for Registry
+where
+    C: teatro::Activation<Interface = RegistryApi> + Send,
+{
+    fn handle(
+        &mut self,
+        claim: Claim<Bytes, Peer>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, NoReply>> + Send {
+        let asking = *cx.id().key();
+        let outcome = match self.holder(claim.interface, &claim.key) {
+            Some(holder) if holder != asking => Err(Claimed(holder)),
+            Some(_) => Ok(()),
+            None => {
+                self.claims.push((claim.interface, claim.key, asking));
+                Ok(())
+            }
+        };
+        ready(Ok(outcome))
+    }
+}
+
+impl<C> Handle<Release<Bytes>, C> for Registry
+where
+    C: teatro::Activation<Interface = RegistryApi> + Send,
+{
+    fn handle(
+        &mut self,
+        release: Release<Bytes>,
+        cx: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         let asking = *cx.id().key();
-        match request {
-            DirectoryRequest::Renew(renew) => {
-                if renew.lease.is_zero() {
-                    self.claims.retain(|(_, _, holder)| *holder != asking);
-                    self.advertised.retain(|(_, _, peer, _)| *peer != asking);
-                }
-                Respond::<Renew>::respond(responder, Ok(()));
-            }
-            DirectoryRequest::Advertise(advert) => {
-                self.advertised
-                    .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
-                if !advert.lease.is_zero() {
-                    self.advertised.push((
-                        advert.interface,
-                        advert.eligible,
-                        asking,
-                        advert.version,
-                    ));
-                }
-                Respond::<Advertise<Bytes>>::respond(responder, Ok(()));
-            }
-            DirectoryRequest::Claim(claim) => {
-                let outcome = match self.holder(claim.interface, &claim.key) {
-                    Some(holder) if holder != asking => Err(Claimed(holder)),
-                    Some(_) => Ok(()),
-                    None => {
-                        self.claims.push((claim.interface, claim.key, asking));
-                        Ok(())
-                    }
-                };
-                Respond::<Claim<Bytes, Peer>>::respond(responder, outcome);
-            }
-            DirectoryRequest::Release(release) => {
-                self.claims.retain(|(at, key, holder)| {
-                    !(*at == release.interface && *key == release.key && *holder == asking)
-                });
-                Respond::<Release<Bytes>>::respond(responder, ());
-            }
-            DirectoryRequest::Locate(locate) => {
-                let found = self.locate(locate.interface, &locate.key);
-                Respond::<Locate<Bytes, Peer>>::respond(responder, found);
-            }
-        }
+        self.claims.retain(|(at, key, holder)| {
+            !(*at == release.interface && *key == release.key && *holder == asking)
+        });
         ready(Ok(()))
     }
+}
 
-    fn query(
-        &self,
-        request: DirectoryRequest<Bytes, Peer>,
+impl<C> Handle<Locate<Bytes, Peer>, C> for Registry
+where
+    C: teatro::Activation<Interface = RegistryApi> + Send,
+{
+    fn handle(
+        &mut self,
+        locate: Locate<Bytes, Peer>,
         _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<Bytes, Peer>>> + Send
-    {
-        ready(Err(request))
+    ) -> impl Future<Output = Result<Option<Peer>, NoReply>> + Send {
+        ready(Ok(self.locate(locate.interface, &locate.key)))
     }
 }
 
 /// A silo's view of the shared registry: it asks as the silo `me`.
-#[derive(Debug)]
+#[derive(Debug, teatro::Dispatch)]
+#[dispatch(writes)]
 pub(crate) struct View {
     pub(crate) me: Peer,
 }
@@ -172,68 +183,72 @@ impl Grain for View {
 
 impl Pinned for View {}
 
-impl<C, R> Dispatch<C, R> for View
+impl<C> Handle<Renew, C> for View
 where
-    C: OnSilo<RegistryApi, Renew>
-        + OnSilo<RegistryApi, Advertise<Bytes>>
-        + OnSilo<RegistryApi, Claim<Bytes, Peer>>
-        + OnSilo<RegistryApi, Release<Bytes>>
-        + OnSilo<RegistryApi, Locate<Bytes, Peer>>
-        + Send,
-    R: Respond<Renew>
-        + Respond<Advertise<Bytes>>
-        + Respond<Claim<Bytes, Peer>>
-        + Respond<Release<Bytes>>
-        + Respond<Locate<Bytes, Peer>>
-        + Send,
+    C: OnSilo<RegistryApi, Renew> + Send,
 {
-    type Mailbox = DirectoryRequest<Bytes, Peer>;
-
-    fn access(_: &DirectoryRequest<Bytes, Peer>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+    fn handle(
         &mut self,
-        request: DirectoryRequest<Bytes, Peer>,
+        msg: Renew,
         cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<<Renew as Message>::Reply, NoReply>> + Send {
         let me = self.me;
-        async move {
-            match request {
-                DirectoryRequest::Renew(msg) => {
-                    let renewal = OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
-                    Respond::<Renew>::respond(responder, renewal);
-                }
-                DirectoryRequest::Advertise(msg) => {
-                    let renewal = OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
-                    Respond::<Advertise<Bytes>>::respond(responder, renewal);
-                }
-                DirectoryRequest::Claim(msg) => {
-                    let outcome = OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
-                    Respond::<Claim<Bytes, Peer>>::respond(responder, outcome);
-                }
-                DirectoryRequest::Release(msg) => {
-                    OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
-                    Respond::<Release<Bytes>>::respond(responder, ());
-                }
-                DirectoryRequest::Locate(msg) => {
-                    let found = OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?;
-                    Respond::<Locate<Bytes, Peer>>::respond(responder, found);
-                }
-            }
-            Ok(())
-        }
+        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }
+}
 
-    fn query(
-        &self,
-        request: DirectoryRequest<Bytes, Peer>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<Bytes, Peer>>> + Send
-    {
-        ready(Err(request))
+impl<C> Handle<Advertise<Bytes>, C> for View
+where
+    C: OnSilo<RegistryApi, Advertise<Bytes>> + Send,
+{
+    fn handle(
+        &mut self,
+        msg: Advertise<Bytes>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<<Advertise<Bytes> as Message>::Reply, NoReply>> + Send {
+        let me = self.me;
+        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+    }
+}
+
+impl<C> Handle<Claim<Bytes, Peer>, C> for View
+where
+    C: OnSilo<RegistryApi, Claim<Bytes, Peer>> + Send,
+{
+    fn handle(
+        &mut self,
+        msg: Claim<Bytes, Peer>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<<Claim<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
+        let me = self.me;
+        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+    }
+}
+
+impl<C> Handle<Release<Bytes>, C> for View
+where
+    C: OnSilo<RegistryApi, Release<Bytes>> + Send,
+{
+    fn handle(
+        &mut self,
+        msg: Release<Bytes>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<<Release<Bytes> as Message>::Reply, NoReply>> + Send {
+        let me = self.me;
+        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+    }
+}
+
+impl<C> Handle<Locate<Bytes, Peer>, C> for View
+where
+    C: OnSilo<RegistryApi, Locate<Bytes, Peer>> + Send,
+{
+    fn handle(
+        &mut self,
+        msg: Locate<Bytes, Peer>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<<Locate<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
+        let me = self.me;
+        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }
 }
