@@ -18,6 +18,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
@@ -26,10 +27,12 @@ use core::future::poll_fn;
 use core::future::ready;
 #[cfg(feature = "tracing")]
 use core::num::NonZeroU128;
+use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::time::Duration;
 
 use duplicate::duplicate;
+use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
@@ -123,6 +126,7 @@ use crate::Joining;
 use crate::LocalTask;
 use crate::Loss;
 use crate::Network;
+use crate::PoolConfig;
 use crate::Publisher;
 use crate::Route;
 use crate::Running;
@@ -668,6 +672,183 @@ impl<B: Binding> LocalQuery<Name, Cx<Kit<B>, EchoApi>> for Echo {
     }
 }
 
+/// Key of the suite's pools.
+const POOL: u32 = 1;
+
+/// Members of each of the suite's pools.
+const MEMBERS: NonZeroUsize = NonZeroUsize::new(2).expect("two is not zero");
+
+/// The counter whose count lets members of [`FlakyPoolApi`] start.
+const SWITCH: u32 = 900;
+
+/// How long a scenario gives a pool to break a rule before checking it
+/// did not.
+const SETTLE: Duration = Duration::from_millis(20);
+
+/// The channels a [`Wait`] carries, type-erased so that the message does
+/// not name the binding: where its member tells which request it started,
+/// and where the test releases it.
+pub struct Gate(Box<dyn Any>);
+
+impl Gate {
+    /// A gate over the channels of binding `B`.
+    pub fn new<B: Binding>(
+        started: <B::Channels as Channels>::Sender<usize>,
+        release: <B::Channels as Channels>::Receiver<()>,
+    ) -> Self {
+        Self(Box::new((started, release)))
+    }
+}
+
+impl fmt::Debug for Gate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Gate")
+    }
+}
+
+/// A pool of members that open their resource in their first turn.
+#[teatro::interface(
+    name = "kit.pool",
+    version = 1,
+    key = u32,
+    placement = SiloOnly,
+    derive(Debug),
+    mailbox(derive(Debug)),
+)]
+pub trait PoolApi {
+    /// Suite message `kit.pool.wait`: tell `gate` that request `request`
+    /// started, keep the member until `gate` releases it, and answer how
+    /// many turns the member has run since it opened its resource.
+    #[local]
+    fn wait(request: usize, gate: Gate) -> u32;
+    /// Suite message `kit.pool.count`: answer the same, at once.
+    #[local]
+    fn count() -> u32;
+    /// Suite message `kit.pool.refuse`: fail the turn, which still counts.
+    #[local]
+    fn refuse();
+}
+
+/// A pool member holding a resource it opens when activated.
+#[derive(Debug, Default, teatro::LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
+pub struct Member {
+    open: bool,
+    turns: u32,
+}
+
+impl Member {
+    fn turn(&mut self) -> Result<u32, NoReply> {
+        if !self.open {
+            return Err(NoReply);
+        }
+        self.turns += 1;
+        Ok(self.turns)
+    }
+}
+
+impl Grain for Member {
+    type Interface = PoolApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Member {}
+
+impl<C> LocalHandle<Activated, C> for Member {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.open = true;
+        ready(Ok(()))
+    }
+}
+
+impl<B: Binding> LocalHandle<Wait, Cx<Kit<B>, PoolApi>> for Member {
+    async fn handle(
+        &mut self,
+        Wait { request, gate }: Wait,
+        _: &mut Cx<Kit<B>, PoolApi>,
+    ) -> Result<u32, NoReply> {
+        let Ok(gate) = gate.0.downcast::<(
+            <B::Channels as Channels>::Sender<usize>,
+            <B::Channels as Channels>::Receiver<()>,
+        )>() else {
+            return Err(NoReply);
+        };
+        let (started, mut release) = *gate;
+        let _test_gone = B::Channels::try_send(&started, request);
+        let _released = poll_fn(|cx| B::Channels::poll_recv(&mut release, cx)).await;
+        self.turn()
+    }
+}
+
+impl<C> LocalHandle<Count, C> for Member {
+    fn handle(&mut self, Count: Count, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(self.turn())
+    }
+}
+
+impl<C> LocalHandle<Refuse, C> for Member {
+    fn handle(&mut self, Refuse: Refuse, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        let _counted = self.turn();
+        ready(Err(NoReply))
+    }
+}
+
+/// A pool whose members open their resource only once counter [`SWITCH`]
+/// counts above zero.
+#[teatro::interface(
+    name = "kit.pool.flaky",
+    version = 1,
+    key = u32,
+    placement = SiloOnly,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
+)]
+pub trait FlakyPoolApi {
+    /// Suite message `kit.pool.flaky.ping`.
+    #[local]
+    fn ping();
+}
+
+/// A pool member whose first turn fails while counter [`SWITCH`] is zero.
+#[derive(Debug, Default, teatro::LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
+pub struct Flaky;
+
+impl Grain for Flaky {
+    type Interface = FlakyPoolApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Flaky {}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Activated, Cx<Kit<B>, FlakyPoolApi>> for Flaky {
+    async fn handle(
+        &mut self,
+        _: Activated,
+        cx: &mut Cx<Kit<B>, FlakyPoolApi>,
+    ) -> Result<(), NoReply> {
+        let switch = GrainId::<CounterApi>::new(SWITCH);
+        let pending = LocalCaller::call(cx, &switch, Get)
+            .await
+            .map_err(|_| NoReply)?;
+        if pending.await? == 0 {
+            return Err(NoReply);
+        }
+        Ok(())
+    }
+}
+
+impl<C> LocalHandle<Ping, C> for Flaky {
+    fn handle(&mut self, Ping: Ping, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        ready(Ok(()))
+    }
+}
+
+/// The settings of the suite's pools.
+fn pool_config() -> PoolConfig {
+    PoolConfig::builder().members(MEMBERS).build()
+}
+
 /// A virtual grain placed next to its bus.
 #[teatro::interface(
     name = "kit.meter",
@@ -741,6 +922,8 @@ pub struct Kit<B: Binding> {
     workers: Host<WorkerApi, Self>,
     buses: Host<BusApi, Self>,
     echoes: Host<EchoApi, Self>,
+    pool: Host<PoolApi, Self>,
+    flaky_pool: Host<FlakyPoolApi, Self>,
     meters: Host<MeterApi, Self>,
     meter_store: Host<StoreApi<Meter>, Self>,
     nobody: Host<NobodyApi, Self>,
@@ -830,6 +1013,8 @@ crate::routes!(impl<B: Binding> Kit<B> {
     WorkerApi => workers,
     BusApi => buses,
     EchoApi => echoes,
+    PoolApi => pool,
+    FlakyPoolApi => flaky_pool,
     MeterApi => meters,
     StoreApi<Meter> => meter_store,
     NobodyApi => nobody,
@@ -916,6 +1101,8 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),
             echoes: local::pin_all(&mut boot, HostConfig::default(), Echo),
+            pool: local::pool::<Member, _>(&mut boot, pool_config(), [POOL]),
+            flaky_pool: local::pool::<Flaky, _>(&mut boot, pool_config(), [POOL]),
             meters: local::host_virtual::<Meter, _>(&mut boot, HostConfig::default()),
             meter_store: local::pin_all(
                 &mut boot,
@@ -1094,6 +1281,93 @@ pub async fn overlapping_reads_know_their_grain<B: Binding + SpawnLocal>(binding
     };
     let (slow, fast) = join(name(1, 60), name(2, 20)).await;
     assert_eq!((slow, fast), (Ok(1), Ok(2)));
+}
+
+/// The next request a member of `silo`'s pool reports it started, within
+/// the response timeout.
+async fn next_start<B: Binding>(
+    silo: &'static Kit<B>,
+    starts: &mut <B::Channels as Channels>::Receiver<usize>,
+) -> usize {
+    let started = pin!(poll_fn(|cx| B::Channels::poll_recv(starts, cx)));
+    let timeout = pin!(silo.binding().sleep(RESPONSE_TIMEOUT));
+    let started = match select(started, timeout).await {
+        Either::Left((started, _)) => started,
+        Either::Right(((), _)) => None,
+    };
+    assert!(started.is_some(), "no request started in time");
+    let Some(request) = started else {
+        unreachable!("asserted above");
+    };
+    request
+}
+
+/// A pool takes as many requests at once as it may have members, starting
+/// a member for each, and queues the rest until one is free, which takes
+/// the next request without starting again.
+pub async fn pools_take_one_request_per_member<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, None);
+    let client = Client::new(silo);
+    let (started, mut starts) = B::Channels::channel::<usize>(Capacity::Unbounded);
+    let mut releases = Vec::new();
+    let waits = (0..=MEMBERS.get())
+        .map(|request| {
+            let (release, gate) = B::Channels::channel::<()>(Capacity::ONE);
+            releases.push(release);
+            let gate = Gate::new::<B>(started.clone(), gate);
+            ask::<B, PoolApi, _>(client, POOL, Wait { request, gate })
+        })
+        .collect::<Vec<_>>();
+    let steer = async {
+        let mut running = Vec::new();
+        for _ in 0..MEMBERS.get() {
+            running.push(next_start(silo, &mut starts).await);
+        }
+        silo.binding().sleep(SETTLE).await;
+        assert!(
+            B::Channels::try_recv(&mut starts).is_none(),
+            "a request started while every member was busy"
+        );
+        let _released = B::Channels::try_send(&releases[running[0]], ());
+        let last = next_start(silo, &mut starts).await;
+        assert!(!running.contains(&last), "a request started twice");
+        for request in running.iter().skip(1).chain([&last]) {
+            let _released = B::Channels::try_send(&releases[*request], ());
+        }
+    };
+    let (turns, ()) = join(join_all(waits), steer).await;
+    let mut turns: Vec<_> = turns.into_iter().map(Result::ok).collect();
+    turns.sort_unstable();
+    let mut expected: Vec<_> = (0..MEMBERS.get()).map(|_| Some(1)).collect();
+    expected.push(Some(2));
+    assert_eq!(turns, expected);
+}
+
+/// A member whose turn fails answers no reply and stays in its pool, with
+/// what it holds.
+pub async fn pool_members_outlast_failed_turns<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    assert_eq!(
+        ask::<B, PoolApi, _>(client, POOL, Refuse).await,
+        Err(NoReply)
+    );
+    assert_eq!(
+        ask::<B, PoolApi, _>(client, POOL, Refuse).await,
+        Err(NoReply)
+    );
+    assert_eq!(ask::<B, PoolApi, _>(client, POOL, Count).await, Ok(3));
+}
+
+/// A member that fails to start answers the request that started it with
+/// no reply and leaves its place free, so the next request starts another.
+pub async fn pools_start_members_again_after_failed_starts<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    let ping = || ask::<B, FlakyPoolApi, _>(client, POOL, Ping);
+    for _ in 0..=MEMBERS.get() {
+        assert_eq!(ping().await, Err(NoReply));
+    }
+    assert_eq!(ask::<B, CounterApi, _>(client, SWITCH, Add(1)).await, Ok(1));
+    assert_eq!(ping().await, Ok(()));
 }
 
 /// A request that expires while queued is answered with no reply and never
@@ -2553,6 +2827,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
             echoes: local::pin_all(&mut boot, config(), Echo),
+            pool: local::pool::<Member, _>(&mut boot, pool_config(), [POOL]),
+            flaky_pool: local::pool::<Flaky, _>(&mut boot, pool_config(), [POOL]),
             meters: local::host_virtual::<Meter, _>(&mut boot, config()),
             meter_store,
             nobody: Host::nothing(),
@@ -3195,6 +3471,9 @@ macro_rules! conformance_tests {
             conflicting_saves_discard_the_turn,
             reads_interleave,
             overlapping_reads_know_their_grain,
+            pools_take_one_request_per_member,
+            pool_members_outlast_failed_turns,
+            pools_start_members_again_after_failed_starts,
             expired_requests_are_never_handled,
             replies_time_out,
             one_way_messages_arrive,

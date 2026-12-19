@@ -8,10 +8,12 @@ extern crate alloc;
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use futures_executor::ThreadPool;
 use futures_util::future::join_all;
+use teatro::Activated;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Caller;
@@ -19,8 +21,12 @@ use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
+use teatro::Interfaces;
+use teatro::LifecycleApi;
 use teatro::NoReply;
+use teatro::Pinned;
 use teatro::Query;
+use teatro::SiloOnly;
 use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
@@ -31,6 +37,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
+use teatro_silo::PoolConfig;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -130,6 +137,59 @@ where
     }
 }
 
+/// Members of the silo's pool.
+const MEMBERS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+
+#[teatro::interface(
+    name = "test.threads.pool",
+    version = 1,
+    key = u32,
+    placement = SiloOnly,
+    derive(Debug, Clone, Copy),
+)]
+trait PoolApi {
+    /// Keep the member for `ms` milliseconds, then answer how many turns it
+    /// has run since it started.
+    fn take(ms: u64) -> u32;
+}
+
+/// A pool member counting its turns once started.
+#[derive(Debug, Default, Dispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
+struct Tally {
+    started: bool,
+    turns: u32,
+}
+
+impl Grain for Tally {
+    type Interface = PoolApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Tally {}
+
+impl<C> Handle<Activated, C> for Tally {
+    fn handle(
+        &mut self,
+        _: Activated,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.started = true;
+        ready(Ok(()))
+    }
+}
+
+impl<C: Send> Handle<Take, C> for Tally {
+    async fn handle(&mut self, Take { ms }: Take, _: &mut C) -> Result<u32, NoReply> {
+        if !self.started {
+            return Err(NoReply);
+        }
+        futures_timer::Delay::new(Duration::from_millis(ms)).await;
+        self.turns += 1;
+        Ok(self.turns)
+    }
+}
+
 struct Counting {
     binding: Threads,
     config: SiloConfig,
@@ -137,6 +197,7 @@ struct Counting {
     fronts: Host<FrontApi, Self>,
     counters: Host<CounterApi, Self>,
     store: Host<StoreApi<Counter>, Self>,
+    pool: Host<PoolApi, Self>,
 }
 
 impl Silo for Counting {
@@ -157,6 +218,7 @@ teatro_silo::routes!(Counting {
     FrontApi => fronts,
     CounterApi => counters,
     StoreApi<Counter> => store,
+    PoolApi => pool,
 });
 
 fn counting(idle: Option<Duration>) -> &'static Counting {
@@ -174,6 +236,11 @@ fn counting(idle: Option<Duration>) -> &'static Counting {
             &mut boot,
             HostConfig::default(),
             MemoryStore::<Counter>::default(),
+        ),
+        pool: shared::pool::<Tally, _>(
+            &mut boot,
+            PoolConfig::builder().members(MEMBERS).build(),
+            [1],
         ),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -217,6 +284,28 @@ fn retired_grains_reload_from_the_memory_store() {
             add(client, 1, 3).await,
             Ok(Counted { total: 5, turns: 1 }),
             "a new activation starts from the stored total"
+        );
+    });
+}
+
+#[test]
+fn pools_serve_requests_from_many_threads_with_their_members() {
+    const REQUESTS: usize = 64;
+    let client = Client::new(counting(None));
+    block_on(async {
+        let take = || async {
+            let awaiting = client
+                .request(&GrainId::<PoolApi>::new(1), Take { ms: 1 })
+                .await
+                .map_err(|_| NoReply)?;
+            awaiting.reply().await
+        };
+        let turns = join_all((0..REQUESTS).map(|_| take())).await;
+        assert!(turns.iter().all(Result::is_ok), "{turns:?}");
+        let started = turns.iter().filter(|turns| **turns == Ok(1)).count();
+        assert!(
+            (1..=MEMBERS.get()).contains(&started),
+            "{started} members started"
         );
     });
 }

@@ -1,4 +1,5 @@
 use alloc::string::String;
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use crate::binding::Capacity;
@@ -83,6 +84,17 @@ impl Default for ClusterConfig {
     fn default() -> Self {
         Self::builder().build()
     }
+}
+
+/// Settings of a pool of grains of one interface on a silo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct PoolConfig {
+    /// How many grains may serve each key at once, each one request at a
+    /// time. Members start when a request finds none idle.
+    pub members: NonZeroUsize,
+    /// Requests each key queues while every member is busy.
+    #[builder(default = Capacity::Unbounded)]
+    pub mailbox: Capacity,
 }
 
 /// Settings of the grains of one interface on a silo.

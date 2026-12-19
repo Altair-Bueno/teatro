@@ -32,13 +32,16 @@ macro_rules! flavor {
         [$($spawner:tt)*],
         [$($reach:tt)*],
         [$($stored:tt)*],
-        [$($interface:tt)*]
+        [$($interface:tt)*],
+        [$($pool:tt)*]
     ) => {
         #[doc = $doc]
         pub mod $flavor {
             use alloc::boxed::Box;
+            use alloc::vec::Vec;
             use core::future::{Future as _, poll_fn};
             use core::hash::Hash;
+            use core::num::NonZeroUsize;
             use core::pin::pin;
             use core::task::Poll;
             use core::time::Duration;
@@ -54,7 +57,7 @@ macro_rules! flavor {
             use crate::activator::{Activator, Drain, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::cluster::CodecOf;
-            use crate::config::{Deferral, HostConfig, Locating};
+            use crate::config::{Deferral, HostConfig, Locating, PoolConfig};
             use crate::context::{Awaiting, Cx, Responder};
             use crate::delivery::$flavor as delivery;
             use crate::host::{
@@ -901,27 +904,7 @@ macro_rules! flavor {
                         held = read_batch(silo, &grain, envelope, &mut inbox).await;
                         continue;
                     }
-                    #[cfg(feature = "tracing")]
-                    let (turn, envelope) = {
-                        let mut envelope = envelope;
-                        (envelope.turn(silo), envelope)
-                    };
-                    let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
-                    let mut responder = Responder::of(silo, &envelope.sink);
-                    #[cfg(not(feature = "tracing"))]
-                    let handling = grain.dispatch(envelope.request, &mut cx, &mut responder);
-                    #[cfg(feature = "tracing")]
-                    let handling = tracing::Instrument::instrument(
-                        turn.in_scope(|| grain.dispatch(envelope.request, &mut cx, &mut responder)),
-                        turn.clone(),
-                    );
-                    let handled = handling.await;
-                    #[cfg(feature = "tracing")]
-                    let _ending = turn.enter();
-                    #[cfg(feature = "tracing")]
-                    crate::trace::handled::<G>(handled.is_ok());
-                    let reply = handled.map_err(|_| NoReply).and_then(|()| responder.take());
-                    envelope.sink.complete(reply);
+                    let _outcome_is_the_callers = unstored_turn(silo, &mut grain, envelope).await;
                 }
             }
 
@@ -975,6 +958,155 @@ macro_rules! flavor {
                 Host::pinned(HashMap::new(), Some(mailbox))
             }
 
+            /// Host a pool of up to [`PoolConfig::members`] grains of type
+            /// `G` for each key in `keys`, started once the silo is shared.
+            ///
+            /// The requests of a key queue in one mailbox, and an idle
+            /// member takes the next one, answering its caller itself. A
+            /// request that finds no member idle starts one while the pool
+            /// has room, and otherwise waits. A member is built with
+            /// `Default` and runs [`Activated`](teatro::Activated) first,
+            /// when its grain asks to; if that turn fails, the request that
+            /// started it is answered with no reply and the next one tries
+            /// again. Members stay whatever their later turns return.
+            pub fn pool<G, S>(
+                boot: &mut Boot<S>,
+                config: PoolConfig,
+                keys: impl IntoIterator<Item = Key<G>>,
+            ) -> Host<Of<G>, S>
+            where
+                G: Pinned + Default + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Silo,
+                S::Binding: $spawn,
+                Key<G>: Hash,
+                $($extra)*
+                $($pool)*
+            {
+                let mut mailboxes = HashMap::new();
+                for key in keys {
+                    let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
+                    mailboxes.insert(key.clone(), mailbox);
+                    boot.defer(move |silo| {
+                        let pool = run_pool::<G, S>(silo, key, config.members, inbox);
+                        silo.binding()
+                            .$method(Box::pin(pool))
+                            .map_err(|_task| Refused)
+                    });
+                }
+                Host::pinned(mailboxes, None)
+            }
+
+            /// The pool of grain `key`: hands each request in `inbox` to an
+            /// idle member, or to a new one while fewer than `members` are
+            /// alive, until the silo stops and the busy members are done.
+            async fn run_pool<G, S>(
+                silo: &'static S,
+                key: Key<G>,
+                members: NonZeroUsize,
+                mut inbox: Inbox<Of<G>, S>,
+            ) where
+                G: Default + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Silo,
+            {
+                let mut idle = Vec::new();
+                let mut busy = FuturesUnordered::new();
+                let mut open = true;
+                loop {
+                    let room = !idle.is_empty() || idle.len() + busy.len() < members.get();
+                    let next = if !(open && room) {
+                        match busy.next().await {
+                            Some(member) => Either::Left(member),
+                            None => return,
+                        }
+                    } else if busy.is_empty() {
+                        Either::Right(recv(&mut inbox).await)
+                    } else {
+                        let incoming = pin!(recv(&mut inbox));
+                        match select(busy.next(), incoming).await {
+                            Either::Left((member, _)) => Either::Left(member.flatten()),
+                            Either::Right((arrived, _)) => Either::Right(arrived),
+                        }
+                    };
+                    match next {
+                        Either::Left(member) => idle.extend(member),
+                        Either::Right(None) => open = false,
+                        Either::Right(Some(envelope)) => {
+                            let envelope: Turn<G, S> = envelope.into_mailbox();
+                            if envelope.expired(silo) {
+                                envelope.sink.fail();
+                                continue;
+                            }
+                            let member = idle
+                                .pop()
+                                .map_or_else(|| (G::default(), Some(key.clone())), |grain| (grain, None));
+                            busy.push(serve::<G, S>(silo, member, envelope));
+                        }
+                    }
+                }
+            }
+
+            /// One turn of a pool member on `envelope`, after starting it as
+            /// the grain of its key when it is new. Hands the member back,
+            /// unless it failed to start, which answers the request with no
+            /// reply.
+            async fn serve<G, S>(
+                silo: &'static S,
+                (mut grain, new): (G, Option<Key<G>>),
+                envelope: Turn<G, S>,
+            ) -> Option<G>
+            where
+                G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Silo,
+            {
+                if let Some(key) = new
+                    && let Some(request) = G::activated()
+                {
+                    let first = Envelope::request(key, request, Some(ACTIVATED));
+                    if !unstored_turn(silo, &mut grain, first).await {
+                        envelope.sink.fail();
+                        return None;
+                    }
+                }
+                if G::access(&envelope.request) == Access::Read {
+                    turn!(silo, envelope, query_turn(silo, &grain, envelope)).await;
+                } else {
+                    let _outcome_is_the_callers = unstored_turn(silo, &mut grain, envelope).await;
+                }
+                Some(grain)
+            }
+
+            /// Run the write turn of `envelope` on `grain`, which is never
+            /// saved, and answer its sender; whether the handler succeeded.
+            async fn unstored_turn<G, S>(silo: &'static S, grain: &mut G, envelope: Turn<G, S>) -> bool
+            where
+                G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Silo,
+            {
+                #[cfg(feature = "tracing")]
+                let (turn, envelope) = {
+                    let mut envelope = envelope;
+                    (envelope.turn(silo), envelope)
+                };
+                let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
+                let mut responder = Responder::of(silo, &envelope.sink);
+                #[cfg(not(feature = "tracing"))]
+                let handling = grain.dispatch(envelope.request, &mut cx, &mut responder);
+                #[cfg(feature = "tracing")]
+                let handling = tracing::Instrument::instrument(
+                    turn.in_scope(|| grain.dispatch(envelope.request, &mut cx, &mut responder)),
+                    turn.clone(),
+                );
+                let handled = handling.await;
+                #[cfg(feature = "tracing")]
+                let _ending = turn.enter();
+                #[cfg(feature = "tracing")]
+                crate::trace::handled::<G>(handled.is_ok());
+                let succeeded = handled.is_ok();
+                let reply = handled.map_err(|_| NoReply).and_then(|()| responder.take());
+                envelope.sink.complete(reply);
+                succeeded
+            }
+
             /// Host the silo's spawner grain, which starts every activation
             /// of grains hosted with this flavor.
             pub fn spawner<S>(
@@ -1011,6 +1143,7 @@ flavor!(
     LocalDispatch,
     SpawnLocal::spawn_local,
     crate::binding::LocalTask,
+    [],
     [],
     [],
     [],
@@ -1111,5 +1244,8 @@ flavor!(
         Envelope<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
         Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
+    ],
+    [
+        G: Send,
     ]
 );
