@@ -8,7 +8,7 @@
 //! teatro_silo::conformance_tests!(my_binding::Harness);
 //! ```
 //!
-//! The suite runs on the [`local`](crate::local) flavor, which every binding
+//! The suite runs on the [`local`] flavor, which every binding
 //! supports. Bindings with a timer grain run the scenarios of [`timers`] too.
 #![expect(
     clippy::missing_panics_doc,
