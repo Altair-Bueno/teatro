@@ -329,12 +329,31 @@ pub trait Dispatch<C, R>: Grain + Send + Sync {
     ) -> impl Future<Output = Result<Result<(), Self::Error>, Self::Mailbox>> + Send;
 }
 
-/// Routes the mailbox of interface `Self` to the handlers of grain `G`.
+/// Which turns a grain takes an interface's messages in, as the interface
+/// declares them: its queries as reads, through [`LocalQuery`] or
+/// [`Query`], and the rest as writes, through [`LocalHandle`] or
+/// [`Handle`].
+#[derive(Debug)]
+pub enum Declared {}
+
+/// Every message of the interface in a read turn, through [`LocalQuery`] or
+/// [`Query`], whatever the interface declares: for grains that serve
+/// requests side by side, such as a store over a remote database.
+#[derive(Debug)]
+pub enum Reads {}
+
+/// Every message of the interface in a write turn, through [`LocalHandle`]
+/// or [`Handle`], whatever the interface declares.
+#[derive(Debug)]
+pub enum Writes {}
+
+/// Routes the mailbox of interface `Self` to the handlers of grain `G`, in
+/// the turns `T` says: [`Declared`], [`Reads`] or [`Writes`].
 ///
 /// Generated with the interface, next to its mailbox, so that whoever
 /// implements it only writes handlers; a grain forwards its
 /// [`LocalDispatch`] here.
-pub trait LocalServe<G: Grain, C, R>: GrainInterface {
+pub trait LocalServe<G: Grain, C, R, T = Declared>: GrainInterface {
     /// Whether `request` needs a write turn.
     fn access(request: &Self::Request) -> Access;
 
@@ -364,7 +383,7 @@ pub trait LocalServe<G: Grain, C, R>: GrainInterface {
 }
 
 /// [`LocalServe`] for work-stealing executors.
-pub trait Serve<G: Grain, C, R>: GrainInterface {
+pub trait Serve<G: Grain, C, R, T = Declared>: GrainInterface {
     /// Whether `request` needs a write turn.
     fn access(request: &Self::Request) -> Access;
 
