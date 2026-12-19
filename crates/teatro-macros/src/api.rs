@@ -207,12 +207,6 @@ struct Context<'a> {
     derives: &'a [Path],
 }
 
-impl Context<'_> {
-    const fn private(&self) -> bool {
-        matches!(self.naming, Naming::Private(_))
-    }
-}
-
 /// The message struct of `method` and its `Message` impl.
 fn message(
     cx: &Context<'_>,
@@ -330,7 +324,6 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
         };
         let wire = markers.wire.unwrap_or(Wire::Request);
         let callback = markers.callback || matches!(wire, Wire::Outcome(_));
-        let wire = if cx.private() { Wire::Local } else { wire };
         entries.push(Entry {
             variant: Variant {
                 ident,
