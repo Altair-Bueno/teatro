@@ -12,6 +12,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::forward::forward_stalling;
 use crate::forward::forward_tcp;
 use crate::scratch::Scratch;
 use crate::scratch::ScratchSetup;
@@ -80,6 +81,36 @@ impl Drop for Nats {
     }
 }
 
+/// Another way to a private nats-server, which hangs once
+/// [stalled](Self::stall): it keeps every connection open and passes
+/// nothing on. Cut when dropped.
+#[derive(Debug)]
+pub struct NatsDetour {
+    port: u16,
+    stalls: mpsc::UnboundedSender<()>,
+    forwarder: JoinHandle<()>,
+}
+
+impl Drop for NatsDetour {
+    fn drop(&mut self) {
+        self.forwarder.abort();
+    }
+}
+
+impl NatsDetour {
+    /// Where clients reach the server this way, as
+    /// `nats://127.0.0.1:{port}`.
+    #[must_use]
+    pub fn address(&self) -> String {
+        format!("nats://127.0.0.1:{}", self.port)
+    }
+
+    /// Make the server hang for whoever reaches it this way, for good.
+    pub fn stall(&self) {
+        let _forwarder_gone = self.stalls.send(());
+    }
+}
+
 /// A private nats-server for one test, or `None` when no nats-server
 /// binary is found.
 #[fixture]
@@ -145,6 +176,25 @@ impl Nats {
             .connect(self.address())
             .await
             .unwrap_or_else(|error| panic!("nats-server refused a client: {error}"))
+    }
+
+    /// Another way to the server as it runs now, which the test can make
+    /// hang while the server stays reachable at [`address`](Self::address).
+    ///
+    /// # Panics
+    ///
+    /// If the server is not running.
+    pub async fn detour(&self) -> NatsDetour {
+        let target = self
+            .listening()
+            .unwrap_or_else(|| panic!("nats-server is not running"));
+        let (stalls, stalled) = mpsc::unbounded_channel();
+        let (port, forwarder) = forward_stalling(target, stalled).await;
+        NatsDetour {
+            port,
+            stalls,
+            forwarder,
+        }
     }
 
     /// Kill the server without letting it write anything more.

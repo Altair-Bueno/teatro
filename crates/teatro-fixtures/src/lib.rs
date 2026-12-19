@@ -31,6 +31,7 @@ pub use etcd_server::Etcd;
 pub use etcd_server::EtcdSetup;
 pub use etcd_server::etcd;
 pub use nats_server::Nats;
+pub use nats_server::NatsDetour;
 pub use nats_server::NatsSetup;
 pub use nats_server::nats;
 pub use scratch::Scratch;
