@@ -1252,3 +1252,30 @@ fn generic_interfaces_without_messages_serve_their_grains() {
     assert_eq!(<HollowApi<u8> as GrainInterface>::NAME, "test.hollow");
     assert!(<Hollow as runtime::Dispatch<(), Replies>>::activated().is_none());
 }
+
+/// Implements only its own interface, yet has a grain's mailbox, so that
+/// capabilities over `Interfaces`, such as reminders, take its messages.
+#[derive(Default, LocalDispatch, Interfaces)]
+#[interfaces]
+struct Alone(u32);
+
+impl Grain for Alone {
+    type Interface = LookupApi;
+    type Error = NoReply;
+}
+
+impl<C> LocalQuery<Look, C> for Alone {
+    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(self.0))
+    }
+}
+
+#[test]
+fn grains_may_implement_their_own_interface_alone() {
+    let mail: Also<LookupApiRequest, core::convert::Infallible> = Alone::mail(Look);
+    let mut cx = ();
+    let mut replies = Replies::default();
+    let turn = runtime::LocalDispatch::query(&Alone(4), mail, &mut cx, &mut replies);
+    assert!(matches!(pollster::block_on(turn), Ok(Ok(()))));
+    assert_eq!(replies, Replies(vec![Some(4)]));
+}

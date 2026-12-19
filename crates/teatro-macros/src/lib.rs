@@ -137,6 +137,12 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 /// pub struct Device { /* ... */ }
 /// ```
 ///
+/// A bare `#[interfaces]` lists none: the grain implements its own
+/// interface alone, with a grain's mailbox all the same, so that the
+/// capabilities over `Interfaces`, such as setting reminders and timers,
+/// take its messages. Such a grain, as any deriving `Interfaces`, is routed
+/// `Api => field as Grain`.
+///
 /// `Interfaces::mail(msg)` puts a message of one of them in the grain's
 /// mailbox, as a timer the grain sets for itself holds it. A callback is not
 /// among them, as only the runtime delivers it:

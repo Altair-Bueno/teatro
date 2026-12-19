@@ -44,23 +44,29 @@ fn options(input: &DeriveInput) -> syn::Result<(Krate, Turns)> {
 pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenStream> {
     let (krate, turns) = options(input)?;
     let also = interfaces(input)?;
-    let parts = Parts::new(input, flavor, krate.path(), &also, turns);
-    Ok(if also.is_empty() {
-        single(&parts)
-    } else {
+    let parts = Parts::new(input, flavor, krate.path(), also.as_deref(), turns);
+    Ok(if also.is_some() {
         union(&parts)
+    } else {
+        single(&parts)
     })
 }
 
-/// The interfaces `#[interfaces(..)]` lists besides the grain's own.
-pub(crate) fn interfaces(input: &DeriveInput) -> syn::Result<Vec<Type>> {
-    let mut also = Vec::new();
+/// The interfaces `#[interfaces(..)]` lists besides the grain's own, none
+/// without the attribute.
+pub(crate) fn interfaces(input: &DeriveInput) -> syn::Result<Option<Vec<Type>>> {
+    let mut also: Option<Vec<Type>> = None;
     for attr in input
         .attrs
         .iter()
         .filter(|attr| attr.path().is_ident("interfaces"))
     {
-        also.extend(attr.parse_args_with(Punctuated::<Type, Token![,]>::parse_terminated)?);
+        let listed = if let syn::Meta::Path(_) = &attr.meta {
+            Punctuated::new()
+        } else {
+            attr.parse_args_with(Punctuated::<Type, Token![,]>::parse_terminated)?
+        };
+        also.get_or_insert_with(Vec::new).extend(listed);
     }
     Ok(also)
 }
@@ -69,13 +75,12 @@ pub(crate) fn interfaces(input: &DeriveInput) -> syn::Result<Vec<Type>> {
 /// own interface and of every one `#[interfaces(..)]` lists, and the list
 /// of those interfaces.
 pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream> {
-    let also = interfaces(input)?;
-    if also.is_empty() {
+    let Some(also) = interfaces(input)? else {
         return Err(syn::Error::new(
             input.ident.span(),
-            "list the other interfaces the grain implements: `#[interfaces(LifecycleApi)]`",
+            "list the other interfaces the grain implements, `#[interfaces(LifecycleApi)]`, or none, `#[interfaces]`",
         ));
-    }
+    };
     let (krate, _) = options(input)?;
     let krate = krate.path();
     let runtime = quote!(#krate::runtime);
@@ -118,7 +123,7 @@ impl<'a> Parts<'a> {
         input: &DeriveInput,
         flavor: Flavor,
         krate: &'a Path,
-        also: &[Type],
+        also: Option<&[Type]>,
         turns: Turns,
     ) -> Self {
         let runtime = quote!(#krate::runtime);
@@ -143,7 +148,8 @@ impl<'a> Parts<'a> {
         let declared = Turns::Declared.marker(krate);
         let interfaces: Vec<(Type, TokenStream)> = core::iter::once((own, turns.marker(krate)))
             .chain(
-                also.iter()
+                also.unwrap_or_default()
+                    .iter()
                     .map(|interface| (interface.clone(), declared.clone())),
             )
             .map(|(interface, mode)| (interface, quote!(#serve<Self, #cx, #responder, #mode>)))
@@ -157,10 +163,10 @@ impl<'a> Parts<'a> {
             predicates.push(parse_quote!(Self: ::core::marker::Send + ::core::marker::Sync));
             predicates.push(parse_quote!(#cx: ::core::marker::Send));
             predicates.push(parse_quote!(#responder: ::core::marker::Send));
-            let mailbox: Type = if also.is_empty() {
-                parse_quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request)
-            } else {
+            let mailbox: Type = if also.is_some() {
                 parse_quote!(<Self as #krate::Interfaces>::Mailbox)
+            } else {
+                parse_quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request)
             };
             predicates.push(parse_quote!(#mailbox: ::core::marker::Send));
         }
