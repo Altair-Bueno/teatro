@@ -10,13 +10,20 @@ use core::task::Context;
 use core::task::Poll;
 use core::task::Waker;
 
+use teatro_core::Activation as _;
+use teatro_core::Capability;
 use teatro_core::Grain;
+use teatro_core::GrainId;
 use teatro_core::GrainInterface;
+use teatro_core::Interfaces;
 use teatro_core::Message;
+use teatro_core::NoReply;
 use teatro_core::Persistence;
 use teatro_core::runtime::Access;
 use teatro_core::runtime::Dispatch;
+use teatro_core::runtime::Embed;
 use teatro_core::runtime::LocalDispatch;
+use teatro_core::runtime::Pick;
 use teatro_core::runtime::Respond;
 
 use crate::context::StageCx;
@@ -75,12 +82,17 @@ impl<G: Grain, T> Stage<G, T> {
         self.cx.set_now(now);
     }
 
+    /// The id of the grain.
+    pub fn grain_id(&self) -> &GrainId<G::Interface> {
+        self.cx.id()
+    }
+
     /// The grain as the last turn left it.
     pub const fn grain(&self) -> &G {
         &self.grain
     }
 
-    /// Prepare a turn that hands `msg` to the grain.
+    /// Prepare a turn that hands the grain `msg`, of its own interface.
     pub fn on<M>(&mut self, msg: M) -> Turn<'_, G, T, M>
     where
         M: Message,
@@ -92,6 +104,62 @@ impl<G: Grain, T> Stage<G, T> {
             checks: Vec::new(),
         }
     }
+
+    /// Prepare a turn that hands the grain `msg`, of any interface it
+    /// implements: what only the runtime delivers, such as [`Activated`],
+    /// or what the grain sends itself through its timers.
+    ///
+    /// [`Activated`]: teatro_core::Activated
+    pub fn deliver<M, N>(&mut self, msg: M) -> Turn<'_, G, T, M, G::Mailbox>
+    where
+        G: Interfaces<Implements: Pick<M, N>>,
+        M: Message,
+        G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
+    {
+        Turn {
+            stage: self,
+            request: G::mail(msg),
+            checks: Vec::new(),
+        }
+    }
+
+    /// Host `grain` for its capability with key `key`, in place of any
+    /// grain hosted there before. Calls the grain makes to the capability
+    /// reach it, unless the turn expects them.
+    ///
+    /// `F` is the flavour of dispatch `grain` derives, and is inferred. The
+    /// hosted grain runs with `()` as its context.
+    pub fn hosts<P, F>(&mut self, key: <P::Interface as GrainInterface>::Key, grain: P) -> &mut Self
+    where
+        P: Drive<(), Slot, F> + Send,
+        P::Interface: Capability<Key: Send>,
+        F: 'static,
+    {
+        self.cx.hosts.host(key, grain);
+        self
+    }
+
+    /// Ask the grain hosted for capability `C` with key `key` to handle
+    /// `msg`, as the test.
+    ///
+    /// # Errors
+    ///
+    /// [`NoReply`] if the hosted grain's turn failed.
+    ///
+    /// # Panics
+    ///
+    /// If the stage hosts no grain for `C` with that key.
+    #[track_caller]
+    pub fn ask<C, M>(&mut self, key: &C::Key, msg: M) -> Result<M::Reply, NoReply>
+    where
+        C: Capability<Request: From<M>>,
+        M: Message,
+    {
+        match self.cx.hosts.ask::<C, M>(key, msg) {
+            Some(reply) => reply,
+            None => fail(&[format!("the stage hosts no `{}` {key:?}", C::NAME)]),
+        }
+    }
 }
 
 /// A test of the outcome of a turn, run once the turn ends.
@@ -101,13 +169,19 @@ type Check<'s, R, E> = Box<dyn FnOnce(&Ran<R, E>) -> Option<String> + 's>;
 /// each gets back, and what the turn must end with. [`run`](Self::run)
 /// runs it.
 #[must_use = "a turn does nothing until it runs"]
-pub struct Turn<'s, G: Grain, T, M: Message> {
+pub struct Turn<
+    's,
+    G: Grain,
+    T,
+    M: Message,
+    Q = <<G as Grain>::Interface as GrainInterface>::Request,
+> {
     pub(crate) stage: &'s mut Stage<G, T>,
-    request: <G::Interface as GrainInterface>::Request,
+    request: Q,
     checks: Vec<Check<'s, M::Reply, G::Error>>,
 }
 
-impl<G: Grain, T, M: Message> fmt::Debug for Turn<'_, G, T, M> {
+impl<G: Grain, T, M: Message, Q> fmt::Debug for Turn<'_, G, T, M, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Turn")
             .field("message", &M::NAME)
@@ -115,7 +189,7 @@ impl<G: Grain, T, M: Message> fmt::Debug for Turn<'_, G, T, M> {
     }
 }
 
-impl<'s, G: Grain, T, M: Message> Turn<'s, G, T, M> {
+impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     pub(crate) const fn cx(&mut self) -> &mut StageCx<G, T> {
         &mut self.stage.cx
     }
@@ -190,7 +264,7 @@ impl<'s, G: Grain, T, M: Message> Turn<'s, G, T, M> {
     #[track_caller]
     pub fn run<F>(self) -> Ran<M::Reply, G::Error>
     where
-        G: Drive<StageCx<G, T>, Slot, F>,
+        G: Drive<StageCx<G, T>, Slot, F, Mailbox: From<Q>>,
     {
         let Self {
             stage,
@@ -297,7 +371,11 @@ impl fmt::Debug for Slot {
 
 impl Slot {
     fn take<R: 'static>(&mut self) -> Option<R> {
-        self.0.take()?.downcast().ok().map(|reply| *reply)
+        self.take_any()?.downcast().ok().map(|reply| *reply)
+    }
+
+    pub(crate) const fn take_any(&mut self) -> Option<Box<dyn Any + Send>> {
+        self.0.take()
     }
 }
 
@@ -400,7 +478,7 @@ impl<G: LocalDispatch<C, R>, C, R> Drive<C, R, Local> for G {
 /// Every request the stage answers resolves at once, so one poll finishes
 /// a turn.
 #[track_caller]
-fn poll_once<F: Future>(future: F) -> F::Output {
+pub(crate) fn poll_once<F: Future>(future: F) -> F::Output {
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => output,
         Poll::Pending => fail(&[String::from(

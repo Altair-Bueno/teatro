@@ -1,19 +1,13 @@
-//! The rules of the edge grains, each turn run against a stub context.
+//! The rules of the edge grains, each turn run on a stage that hosts the
+//! device's bus and the silo's settings.
 
 use core::future::Future;
 use core::future::ready;
-use core::pin::pin;
-use core::task::Context;
-use core::task::Poll;
-use core::task::Waker;
 use core::time::Duration;
 
-use cloud_to_things_edge::api::DeviceApi;
 use cloud_to_things_edge::api::DeviceId;
-use cloud_to_things_edge::api::DeviceSettingsApi;
 use cloud_to_things_edge::api::GetPower;
 use cloud_to_things_edge::api::GetReading;
-use cloud_to_things_edge::api::GetVerifyAfter;
 use cloud_to_things_edge::api::HvacBusApi;
 use cloud_to_things_edge::api::Power;
 use cloud_to_things_edge::api::ReadPower;
@@ -21,53 +15,47 @@ use cloud_to_things_edge::api::Reading;
 use cloud_to_things_edge::api::Sample;
 use cloud_to_things_edge::api::SensorApi;
 use cloud_to_things_edge::api::SetPower;
+use cloud_to_things_edge::api::StartSampling;
+use cloud_to_things_edge::api::StopSampling;
 use cloud_to_things_edge::api::Telemetry;
 use cloud_to_things_edge::api::UnitFault;
 use cloud_to_things_edge::api::WritePower;
+use cloud_to_things_edge::device::ConfiguredDevices;
 use cloud_to_things_edge::device::Device;
+use cloud_to_things_edge::device::DeviceConfig;
 use cloud_to_things_edge::device::DeviceError;
-use cloud_to_things_edge::device::DeviceMail;
 use cloud_to_things_edge::device::HvacBus;
 use cloud_to_things_edge::device::TEMPERATURE_REGISTER;
 use cloud_to_things_edge::device::VERIFY_TIMER;
 use cloud_to_things_edge::device::VerifyPower;
+use cloud_to_things_edge::sensor::SAMPLE_TIMER;
 use cloud_to_things_edge::sensor::Sensor;
 use embedded_hal_async::i2c::ErrorKind;
 use embedded_hal_async::i2c::ErrorType;
 use embedded_hal_async::i2c::I2c;
 use embedded_hal_async::i2c::Operation;
-use teatro::Accepts;
-use teatro::Activation;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalForKey;
-use teatro::LocalHandle;
-use teatro::LocalMessenger;
-use teatro::LocalOnSilo;
-use teatro::LocalQuery;
-use teatro::Message;
-use teatro::NextTo;
 use teatro::NoReply;
-use teatro::Persist;
 use teatro::Persistence;
-use teatro::Undelivered;
 use teatro::runtime::activated;
 use teatro::system::Publish;
-use teatro::system::Start;
+use teatro::system::Stop;
 use teatro::system::TimerApi;
 use teatro::system::TopicApi;
-
-/// Every stub resolves immediately, so one poll finishes a turn.
-#[expect(clippy::panic, reason = "a stub that waits is a bug in this test")]
-fn run<F: Future>(future: F) -> F::Output {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("stub contexts never wait"),
-    }
-}
+use teatro::testing::Stage;
 
 /// An I2C register file standing in for the HVAC unit.
 struct Registers([u8; 256]);
+
+impl Registers {
+    /// A unit that measures `celsius`.
+    fn measuring(celsius: i8) -> Self {
+        let mut registers = [0; 256];
+        registers[usize::from(TEMPERATURE_REGISTER)] = celsius.cast_unsigned();
+        Self(registers)
+    }
+}
 
 impl ErrorType for Registers {
     type Error = ErrorKind;
@@ -100,175 +88,100 @@ impl I2c for Registers {
     }
 }
 
-/// Edge silo context of one grain of interface `I` next to its device's
-/// bus. It hosts the bus grain, a timer and a topic, and delivers calls to
-/// them on the same thread.
-struct EdgeCx<I: GrainInterface> {
-    id: GrainId<I>,
-    hvac: HvacBus<Registers>,
-    timers: Vec<(&'static str, Duration)>,
-    published: Vec<Reading>,
-    persisted: Option<Persistence>,
-}
+/// Address of the unit on its bus.
+const UNIT: u8 = 0x42;
 
-impl<I: GrainInterface<Key = DeviceId>> EdgeCx<I> {
-    fn new(device: DeviceId) -> Self {
-        Self {
-            id: GrainId::new(device),
-            hvac: HvacBus::new(Registers([0; 256]), 0x42),
-            timers: Vec::new(),
-            published: Vec::new(),
-            persisted: None,
-        }
-    }
-
-    fn unit(&mut self) -> Result<Power, UnitFault> {
-        let Ok(reply) = run(LocalHandle::handle(&mut self.hvac, ReadPower, &mut ()));
-        reply
-    }
-
-    fn force_unit(&mut self, power: Power) -> Result<(), UnitFault> {
-        let Ok(reply) = run(LocalHandle::handle(
-            &mut self.hvac,
-            WritePower { power },
-            &mut (),
-        ));
-        reply
-    }
-
-    fn set_temperature(&mut self, celsius: i8) {
-        let mut registers = [0; 256];
-        registers[usize::from(TEMPERATURE_REGISTER)] = celsius.cast_unsigned();
-        self.hvac = HvacBus::new(Registers(registers), 0x42);
-    }
-}
-
-impl<I: GrainInterface> Activation for EdgeCx<I> {
-    type Interface = I;
-
-    fn id(&self) -> &GrainId<I> {
-        &self.id
-    }
-}
-
-impl<I, M> LocalForKey<HvacBusApi, M> for EdgeCx<I>
-where
-    I: GrainInterface<Placement = NextTo<HvacBusApi>>,
-    M: Message,
-    HvacBusApi: Accepts<M>,
-    HvacBus<Registers>: LocalHandle<M, ()>,
-{
-    async fn call_colocated(&mut self, msg: M) -> Result<M::Reply, NoReply> {
-        let Ok(reply) = LocalHandle::handle(&mut self.hvac, msg, &mut ()).await;
-        Ok(reply)
-    }
-}
+const KITCHEN: DeviceId = DeviceId(9);
 
 /// The read-back delay the edge silo is configured with.
 const READ_BACK: Duration = Duration::from_secs(3);
 
-impl LocalOnSilo<DeviceSettingsApi, GetVerifyAfter> for EdgeCx<DeviceApi> {
-    fn call_local(
-        &mut self,
-        (): &(),
-        _: GetVerifyAfter,
-    ) -> impl Future<Output = Result<Duration, NoReply>> {
-        ready(Ok(READ_BACK))
-    }
+/// A grain of the kitchen, next to a unit whose registers are `registers`,
+/// on a silo that reads units back after [`READ_BACK`].
+fn kitchen<G: teatro::Grain<Interface: GrainInterface<Key = DeviceId>> + Default>(
+    registers: Registers,
+) -> Stage<G> {
+    let mut stage = Stage::new(KITCHEN);
+    stage.hosts(KITCHEN, HvacBus::new(registers, UNIT)).hosts(
+        (),
+        ConfiguredDevices(DeviceConfig::builder().verify_after(READ_BACK).build()),
+    );
+    stage
 }
 
-impl LocalOnSilo<TimerApi<DeviceApi, DeviceMail>, Start<DeviceApi, DeviceMail>>
-    for EdgeCx<DeviceApi>
-{
-    fn call_local(
-        &mut self,
-        (_, name): &(GrainId<DeviceApi>, &'static str),
-        msg: Start<DeviceApi, DeviceMail>,
-    ) -> impl Future<Output = Result<(), NoReply>> {
-        self.timers.push((name, msg.due));
-        ready(Ok(()))
-    }
+/// The power the unit reports, asked as the test.
+fn unit<G: teatro::Grain>(stage: &mut Stage<G>) -> Result<Result<Power, UnitFault>, NoReply> {
+    stage.ask::<HvacBusApi, _>(&KITCHEN, ReadPower)
 }
 
-impl Persist for EdgeCx<SensorApi> {
-    fn persist(&mut self, persistence: Persistence) {
-        self.persisted = Some(persistence);
-    }
-}
-
-impl LocalMessenger<TopicApi<Telemetry>, Publish<Telemetry>> for EdgeCx<SensorApi> {
-    fn send(
-        &mut self,
-        _: &GrainId<TopicApi<Telemetry>>,
-        Publish(reading): Publish<Telemetry>,
-    ) -> impl Future<Output = Result<(), Undelivered<Publish<Telemetry>>>> {
-        self.published.push(reading);
-        ready(Ok(()))
-    }
+/// Switch the unit behind the grain's back, as a reboot would.
+fn force_unit<G: teatro::Grain>(stage: &mut Stage<G>, power: Power) {
+    let written = stage.ask::<HvacBusApi, _>(&KITCHEN, WritePower { power });
+    assert_eq!(written, Ok(Ok(())));
 }
 
 #[test]
 fn a_device_switches_its_unit_and_starts_a_read_back_timer() {
-    let mut cx = EdgeCx::<DeviceApi>::new(DeviceId(9));
-    let mut device = Device::default();
+    let mut stage = kitchen::<Device>(Registers([0; 256]));
 
-    run(device.handle(SetPower { power: Power::On }, &mut cx)).unwrap();
+    stage
+        .on(SetPower { power: Power::On })
+        .sets_timer(VERIFY_TIMER, READ_BACK, None)
+        .replies(())
+        .run();
 
-    assert_eq!(cx.unit(), Ok(Power::On));
-    assert_eq!(cx.timers, [(VERIFY_TIMER, READ_BACK)]);
+    assert_eq!(unit(&mut stage), Ok(Ok(Power::On)));
 }
 
 #[test]
 fn a_device_reading_back_restores_a_unit_that_drifted() {
-    let mut cx = EdgeCx::<DeviceApi>::new(DeviceId(9));
-    let mut device = Device::default();
-    run(device.handle(SetPower { power: Power::On }, &mut cx)).unwrap();
-    cx.force_unit(Power::Off).unwrap();
+    let mut stage = kitchen::<Device>(Registers([0; 256]));
+    stage
+        .on(SetPower { power: Power::On })
+        .accepts(|_| true)
+        .run();
+    force_unit(&mut stage, Power::Off);
 
-    run(device.handle(VerifyPower, &mut cx)).unwrap();
+    stage.deliver(VerifyPower).replies(()).run();
 
-    assert_eq!(cx.unit(), Ok(Power::On));
-    let power = run(LocalQuery::query(&device, GetPower, &mut cx));
-    assert_eq!(power, Ok(Some(Power::On)));
+    assert_eq!(unit(&mut stage), Ok(Ok(Power::On)));
+    stage.on(GetPower).replies(Some(Power::On)).run();
 }
 
 #[test]
 fn an_activated_device_reapplies_its_stored_power() {
-    let mut cx = EdgeCx::<DeviceApi>::new(DeviceId(9));
-    let mut device = Device::default();
-    run(device.handle(SetPower { power: Power::On }, &mut cx)).unwrap();
-    cx.force_unit(Power::Off).unwrap();
+    let mut stage = kitchen::<Device>(Registers([0; 256]));
+    stage
+        .on(SetPower { power: Power::On })
+        .accepts(|_| true)
+        .run();
+    force_unit(&mut stage, Power::Off);
 
-    run(device.handle(activated(), &mut cx)).unwrap();
+    stage.deliver(activated()).replies(()).run();
 
-    assert_eq!(cx.unit(), Ok(Power::On));
+    assert_eq!(unit(&mut stage), Ok(Ok(Power::On)));
 }
 
 #[test]
 fn a_device_fails_when_the_unit_reports_garbage() {
-    let mut cx = EdgeCx::<DeviceApi>::new(DeviceId(9));
-    let mut device = Device::default();
-    run(device.handle(SetPower { power: Power::On }, &mut cx)).unwrap();
-    cx.hvac = HvacBus::new(Registers([0xff; 256]), 0x42);
+    let mut stage = kitchen::<Device>(Registers([0; 256]));
+    stage
+        .on(SetPower { power: Power::On })
+        .accepts(|_| true)
+        .run();
+    stage.hosts(KITCHEN, HvacBus::new(Registers([0xff; 256]), UNIT));
 
-    let result = run(device.handle(VerifyPower, &mut cx));
-
-    assert_eq!(result, Err(DeviceError::Unit(UnitFault::InvalidReading)));
+    stage
+        .deliver(VerifyPower)
+        .fails(DeviceError::Unit(UnitFault::InvalidReading))
+        .persists(Persistence::Save)
+        .run();
 }
 
 #[test]
 fn a_sensor_publishes_a_new_temperature_and_skips_the_save_of_an_unchanged_one() {
-    let mut cx = EdgeCx::<SensorApi>::new(DeviceId(9));
-    let mut sensor = Sensor::default();
-    cx.set_temperature(21);
-
-    run(sensor.handle(Sample, &mut cx)).unwrap();
-    assert_eq!(cx.persisted, None);
-    run(sensor.handle(Sample, &mut cx)).unwrap();
-    assert_eq!(cx.persisted, Some(Persistence::Skip));
-    cx.set_temperature(22);
-    run(sensor.handle(Sample, &mut cx)).unwrap();
-
+    let mut stage = kitchen::<Sensor>(Registers::measuring(21));
+    let telemetry = GrainId::<TopicApi<Telemetry>>::new(KITCHEN);
     let first = Reading {
         revision: 1,
         celsius: 21,
@@ -277,7 +190,49 @@ fn a_sensor_publishes_a_new_temperature_and_skips_the_save_of_an_unchanged_one()
         revision: 2,
         celsius: 22,
     };
-    assert_eq!(cx.published, [first, second]);
-    let last = run(LocalQuery::query(&sensor, GetReading, &mut cx));
-    assert_eq!(last, Ok(Some(second)));
+
+    stage
+        .on(Sample)
+        .sends(&telemetry, Publish(first))
+        .persists(Persistence::Save)
+        .run();
+    stage.on(Sample).persists(Persistence::Skip).run();
+    stage.hosts(KITCHEN, HvacBus::new(Registers::measuring(22), UNIT));
+    stage.on(Sample).sends(&telemetry, Publish(second)).run();
+
+    stage.on(GetReading).replies(Some(second)).run();
+}
+
+#[test]
+fn a_sensor_samples_on_a_timer_until_it_is_stopped() {
+    let mut stage = kitchen::<Sensor>(Registers::measuring(21));
+    let timer = (stage.grain_id().clone(), SAMPLE_TIMER);
+    let every = Duration::from_secs(10);
+
+    stage
+        .on(StartSampling { every })
+        .starts_timer(SAMPLE_TIMER, Duration::ZERO, Some(every))
+        .replies(())
+        .run();
+
+    stage
+        .on(StopSampling)
+        .calls_local::<TimerApi<SensorApi>, _>(&timer, Stop, Ok(()))
+        .replies(())
+        .run();
+}
+
+#[test]
+fn an_activated_sensor_samples_again_only_if_it_was_sampling() {
+    let mut idle = kitchen::<Sensor>(Registers::measuring(21));
+    idle.deliver(activated()).replies(()).run();
+
+    let mut sampling = kitchen::<Sensor>(Registers::measuring(21));
+    let every = Duration::from_secs(10);
+    sampling.on(StartSampling { every }).accepts(|_| true).run();
+    sampling
+        .deliver(activated())
+        .starts_timer(SAMPLE_TIMER, Duration::ZERO, Some(every))
+        .replies(())
+        .run();
 }

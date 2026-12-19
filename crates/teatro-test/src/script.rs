@@ -79,6 +79,10 @@ pub enum Kind {
     Subscribe,
     /// The end of a subscription to a stream.
     Unsubscribe,
+    /// A call to a capability on the grain's silo.
+    CallLocal,
+    /// A call to the capability that shares the grain's key.
+    CallColocated,
 }
 
 impl fmt::Display for Kind {
@@ -89,6 +93,8 @@ impl fmt::Display for Kind {
             Self::CallInto => "call into",
             Self::Subscribe => "subscription",
             Self::Unsubscribe => "unsubscription",
+            Self::CallLocal => "local call",
+            Self::CallColocated => "colocated call",
         })
     }
 }
@@ -149,6 +155,14 @@ impl Script {
 
     pub(crate) fn accept(&mut self, filter: impl Fn(&Effect) -> bool + Send + 'static) {
         self.accepts.push(Box::new(filter));
+    }
+
+    /// Whether the next expected request is `args`.
+    pub(crate) fn next_matches<A: 'static, R: 'static>(&self, args: &A) -> bool {
+        self.expected
+            .front()
+            .and_then(|next| next.rule.downcast_ref::<Rule<A, R>>())
+            .is_some_and(|rule| (rule.matches)(args).is_ok())
     }
 
     /// Answer request `args`: with the next expected request if it matches,

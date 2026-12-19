@@ -4,11 +4,15 @@ use alloc::string::ToString as _;
 use core::fmt;
 use core::future::ready;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use teatro_core::Accepts;
+use teatro_core::Activation as _;
+use teatro_core::Capability;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
+use teatro_core::Interfaces;
 use teatro_core::Message;
 use teatro_core::NoReply;
 use teatro_core::Outcome;
@@ -16,16 +20,23 @@ use teatro_core::Receives;
 use teatro_core::Remote;
 use teatro_core::Undelivered;
 use teatro_system::Delivery;
+use teatro_system::Start;
+use teatro_system::TimerApi;
 use teatro_system::Topic;
 
 use crate::context::CallAnswer;
+use crate::context::CalledColocated;
 use crate::context::CalledInto;
+use crate::context::CalledLocal;
+use crate::context::LocalAnswer;
 use crate::context::SendAnswer;
 use crate::context::Sent;
 use crate::context::Subscribed;
 use crate::context::Unsubscribed;
+use crate::context::call_colocated_effect;
 use crate::context::call_effect;
 use crate::context::call_into_effect;
+use crate::context::call_local_effect;
 use crate::context::send_effect;
 use crate::context::subscribe_effect;
 use crate::context::unsubscribe_effect;
@@ -48,7 +59,7 @@ fn satisfying<M>(predicate: impl Fn(&M) -> bool) -> impl Fn(&M) -> Result<(), St
     }
 }
 
-impl<G: Grain, T, M: Message> Turn<'_, G, T, M> {
+impl<G: Grain, T, M: Message, Req> Turn<'_, G, T, M, Req> {
     /// Answer every request `filter` accepts that no expectation matches:
     /// sends and subscriptions are taken, calls whose reply is `()` succeed
     /// and other calls get [`NoReply`]. `|_| true` accepts everything.
@@ -257,5 +268,120 @@ impl<G: Grain, T, M: Message> Turn<'_, G, T, M> {
                 |_| Ok(()),
             );
         self
+    }
+
+    /// The grain calls capability `C` with key `key` on its silo with
+    /// `msg`, and gets `reply`.
+    pub fn calls_local<C, N>(
+        mut self,
+        key: &C::Key,
+        msg: N,
+        reply: Result<N::Reply, NoReply>,
+    ) -> Self
+    where
+        C: Capability<Key: Send> + Accepts<N>,
+        N: Message<Reply: Send> + PartialEq + fmt::Debug + Send,
+    {
+        let description = format!("{} {msg:?}", call_local_effect::<C, N>(key));
+        let expected = (key.clone(), msg);
+        self.cx()
+            .script
+            .expect::<CalledLocal<C, N>, LocalAnswer<N>>(
+                description,
+                move |(key, msg, PhantomData)| {
+                    equal("the key", key, &expected.0)?;
+                    equal("the message", msg, &expected.1)
+                },
+                move |_| reply,
+            );
+        self
+    }
+
+    /// The grain calls capability `C` with key `key` on its silo with a
+    /// message `predicate` accepts, and gets `reply`.
+    pub fn calls_local_where<C, N>(
+        mut self,
+        key: &C::Key,
+        predicate: impl Fn(&N) -> bool + Send + 'static,
+        reply: Result<N::Reply, NoReply>,
+    ) -> Self
+    where
+        C: Capability<Key: Send> + Accepts<N>,
+        N: Message<Reply: Send>,
+    {
+        let description = call_local_effect::<C, N>(key).to_string();
+        let expected = key.clone();
+        let msg = satisfying(predicate);
+        self.cx()
+            .script
+            .expect::<CalledLocal<C, N>, LocalAnswer<N>>(
+                description,
+                move |(key, sent, PhantomData)| {
+                    equal("the key", key, &expected)?;
+                    msg(sent)
+                },
+                move |_| reply,
+            );
+        self
+    }
+
+    /// The grain calls the capability `C` that shares its key with `msg`,
+    /// and gets `reply`.
+    pub fn calls_colocated<C, N>(mut self, msg: N, reply: Result<N::Reply, NoReply>) -> Self
+    where
+        C: Capability<Key = <G::Interface as GrainInterface>::Key> + Accepts<N>,
+        N: Message<Reply: Send> + PartialEq + fmt::Debug + Send,
+    {
+        let description = format!(
+            "{} {msg:?}",
+            call_colocated_effect::<C, N>(self.cx().id().key())
+        );
+        let msg = exactly(msg);
+        self.cx()
+            .script
+            .expect::<CalledColocated<C, N>, LocalAnswer<N>>(
+                description,
+                move |(sent, PhantomData)| msg(sent),
+                move |_| reply,
+            );
+        self
+    }
+
+    /// The grain starts its timer `name` with a [`Start`] of its
+    /// interface's requests, due after `due` and then every `period`.
+    pub fn starts_timer(self, name: &'static str, due: Duration, period: Option<Duration>) -> Self
+    where
+        <G::Interface as GrainInterface>::Key: Send,
+        <G::Interface as GrainInterface>::Request: Send,
+    {
+        self.timer::<<G::Interface as GrainInterface>::Request>(name, due, period)
+    }
+
+    /// The grain sets its timer `name` through
+    /// [`SetTimer`](teatro_system::SetTimer), due after `due` and then every
+    /// `period`.
+    pub fn sets_timer(self, name: &'static str, due: Duration, period: Option<Duration>) -> Self
+    where
+        G: Interfaces<Mailbox: Send>,
+        <G::Interface as GrainInterface>::Key: Send,
+    {
+        self.timer::<G::Mailbox>(name, due, period)
+    }
+
+    fn timer<Q: Send + 'static>(
+        self,
+        name: &'static str,
+        due: Duration,
+        period: Option<Duration>,
+    ) -> Self
+    where
+        <G::Interface as GrainInterface>::Key: Send,
+    {
+        let key = (self.stage.grain_id().clone(), name);
+        self.calls_local_where::<TimerApi<G::Interface, Q>, Start<G::Interface, Q>>(
+            &key,
+            move |start| start.due == due && start.period == period,
+            Ok(()),
+        )
     }
 }

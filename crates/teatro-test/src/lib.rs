@@ -23,6 +23,7 @@ extern crate alloc;
 
 mod context;
 mod expect;
+mod host;
 mod script;
 mod stage;
 

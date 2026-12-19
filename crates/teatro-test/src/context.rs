@@ -9,16 +9,22 @@ use teatro_core::Accepts;
 use teatro_core::Activation;
 use teatro_core::CallInto;
 use teatro_core::Caller;
+use teatro_core::Capability;
 use teatro_core::Clock;
+use teatro_core::ForKey;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
 use teatro_core::LocalCallInto;
 use teatro_core::LocalCaller;
+use teatro_core::LocalForKey;
 use teatro_core::LocalMessenger;
+use teatro_core::LocalOnSilo;
 use teatro_core::Message;
 use teatro_core::Messenger;
+use teatro_core::NextTo;
 use teatro_core::NoReply;
+use teatro_core::OnSilo;
 use teatro_core::Outcome;
 use teatro_core::Persist;
 use teatro_core::Persistence;
@@ -31,6 +37,7 @@ use teatro_system::LocalSubscriptions;
 use teatro_system::Subscriptions;
 use teatro_system::Topic;
 
+use crate::host::Hosts;
 use crate::script::Effect;
 use crate::script::Kind;
 use crate::script::Script;
@@ -45,6 +52,7 @@ pub struct StageCx<G: Grain, T = ()> {
     now: T,
     pub(crate) script: Script,
     pub(crate) persistence: Option<Persistence>,
+    pub(crate) hosts: Hosts,
 }
 
 impl<G: Grain, T: fmt::Debug> fmt::Debug for StageCx<G, T> {
@@ -54,6 +62,7 @@ impl<G: Grain, T: fmt::Debug> fmt::Debug for StageCx<G, T> {
             .field("now", &self.now)
             .field("script", &self.script)
             .field("persistence", &self.persistence)
+            .field("hosts", &self.hosts)
             .finish()
     }
 }
@@ -65,6 +74,7 @@ impl<G: Grain, T> StageCx<G, T> {
             now,
             script: Script::default(),
             persistence: None,
+            hosts: Hosts::default(),
         }
     }
 
@@ -74,6 +84,7 @@ impl<G: Grain, T> StageCx<G, T> {
             now,
             script: self.script,
             persistence: self.persistence,
+            hosts: self.hosts,
         }
     }
 
@@ -135,6 +146,52 @@ pub(crate) type Subscribed<T, J, R> = (
 pub(crate) type Unsubscribed<T, J, R> =
     (<T as Topic>::Key, GrainId<J>, PhantomData<fn() -> (T, R)>);
 
+/// What a call to a capability on the silo passes: the capability's key
+/// and the message, tagged with the capability.
+pub(crate) type CalledLocal<C, M> = (<C as GrainInterface>::Key, M, PhantomData<fn() -> C>);
+
+/// What a call to the colocated capability passes: the message, tagged
+/// with the capability.
+pub(crate) type CalledColocated<C, M> = (M, PhantomData<fn() -> C>);
+
+/// What a call to a capability gets back.
+pub(crate) type LocalAnswer<M> = Result<<M as Message>::Reply, NoReply>;
+
+pub(crate) fn call_local_effect<C: GrainInterface, M: Message>(key: &C::Key) -> Effect {
+    Effect::new(Kind::CallLocal, C::NAME, M::NAME, key)
+}
+
+pub(crate) fn call_colocated_effect<C: GrainInterface, M: Message>(key: &C::Key) -> Effect {
+    Effect::new(Kind::CallColocated, C::NAME, M::NAME, key)
+}
+
+impl<G: Grain, T> StageCx<G, T> {
+    /// Answer a call to capability `C` with key `key`: with the next
+    /// expected request if it matches, or else with the grain the stage
+    /// hosts for `C`, or else as the script says.
+    fn call_capability<C, M, A>(
+        &mut self,
+        effect: &Effect,
+        key: &C::Key,
+        args: A,
+        msg: impl FnOnce(A) -> M,
+    ) -> LocalAnswer<M>
+    where
+        C: Capability<Request: From<M>>,
+        M: Message,
+        A: 'static,
+    {
+        if !self.script.next_matches::<A, LocalAnswer<M>>(&args) && self.hosts.hosts::<C>(key) {
+            if let Some(reply) = self.hosts.ask::<C, M>(key, msg(args)) {
+                return reply;
+            }
+            unreachable!("the stage hosts the capability");
+        }
+        self.script
+            .answer(effect, args, |_| unit().ok_or(NoReply), |_| Err(NoReply))
+    }
+}
+
 pub(crate) fn send_effect<I: GrainInterface, M: Message>(to: &GrainId<I>) -> Effect {
     Effect::new(Kind::Send, I::NAME, M::NAME, to.key())
 }
@@ -157,9 +214,9 @@ pub(crate) fn unsubscribe_effect<T: Topic, R: Message>(stream: &T::Key) -> Effec
 
 duplicate! {
     [
-        messenger caller call_into_trait subscriptions maybe_send;
-        [LocalMessenger] [LocalCaller] [LocalCallInto] [LocalSubscriptions] [];
-        [Messenger] [Caller] [CallInto] [Subscriptions] [+ Send];
+        messenger caller call_into_trait subscriptions on_silo for_key maybe_send;
+        [LocalMessenger] [LocalCaller] [LocalCallInto] [LocalSubscriptions] [LocalOnSilo] [LocalForKey] [];
+        [Messenger] [Caller] [CallInto] [Subscriptions] [OnSilo] [ForKey] [+ Send];
     ]
     impl<G, T, I, M> messenger<I, M> for StageCx<G, T>
     where
@@ -263,6 +320,45 @@ duplicate! {
                 (stream.clone(), subscriber.clone(), PhantomData),
                 |_| Ok(()),
                 |_| Err(Undelivered::new(())),
+            ))
+        }
+    }
+
+    impl<G, T, C, M> on_silo<C, M> for StageCx<G, T>
+    where
+        G: Grain,
+        C: Capability<Key: 'static> + Accepts<M>,
+        M: Message<Reply: 'static maybe_send> maybe_send,
+    {
+        fn call_local(
+            &mut self,
+            key: &C::Key,
+            msg: M,
+        ) -> impl Future<Output = LocalAnswer<M>> maybe_send {
+            let effect = call_local_effect::<C, M>(key);
+            ready(self.call_capability::<C, M, CalledLocal<C, M>>(
+                &effect,
+                key,
+                (key.clone(), msg, PhantomData),
+                |(_, msg, _)| msg,
+            ))
+        }
+    }
+
+    impl<G, T, C, M> for_key<C, M> for StageCx<G, T>
+    where
+        G: Grain<Interface: GrainInterface<Placement = NextTo<C>>>,
+        C: Capability<Key = <G::Interface as GrainInterface>::Key> + Accepts<M>,
+        M: Message<Reply: 'static maybe_send> maybe_send,
+    {
+        fn call_colocated(&mut self, msg: M) -> impl Future<Output = LocalAnswer<M>> maybe_send {
+            let key = self.id().key().clone();
+            let effect = call_colocated_effect::<C, M>(&key);
+            ready(self.call_capability::<C, M, CalledColocated<C, M>>(
+                &effect,
+                &key,
+                (msg, PhantomData),
+                |(msg, _)| msg,
             ))
         }
     }
