@@ -25,7 +25,8 @@ pub(crate) struct Variant {
     pub(crate) wire: Wire,
 }
 
-/// `DecodeRequest` for `interface`, decoding every variant that crosses silos.
+/// `DecodeRequest` for `interface`, decoding every variant that crosses
+/// silos, and `Decodes` of each message it decodes from a request.
 pub(crate) fn decode_request(
     request: &Ident,
     generics: &Generics,
@@ -42,6 +43,8 @@ pub(crate) fn decode_request(
     let mut requests = Vec::new();
     let mut outcomes = Vec::new();
     let mut named = Vec::new();
+    let mut decodes = Vec::new();
+    let (impl_generics, _, bounds) = generics.split_for_impl();
     for Variant {
         ident,
         message,
@@ -53,6 +56,9 @@ pub(crate) fn decode_request(
             Wire::Request => {
                 predicates.push(parse_quote!(#codec: #runtime::Decode<#message>));
                 named.push(message);
+                decodes.push(quote! {
+                    impl #impl_generics #runtime::Decodes<#message> for #interface #bounds {}
+                });
                 requests.push(quote! {
                     if message == #runtime::Fingerprint::message::<#message>() {
                         return #runtime::Decode::<#message>::decode(codec, payload)
@@ -108,6 +114,8 @@ pub(crate) fn decode_request(
 
             #decode_outcome
         }
+
+        #(#decodes)*
     }
 }
 

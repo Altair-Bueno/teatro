@@ -50,6 +50,7 @@ pub use crate::wire::Codec;
 pub use crate::wire::Decode;
 pub use crate::wire::DecodeMail;
 pub use crate::wire::DecodeRequest;
+pub use crate::wire::Decodes;
 pub use crate::wire::Encode;
 pub use crate::wire::EncodeMail;
 pub use crate::wire::EncodeRequest;

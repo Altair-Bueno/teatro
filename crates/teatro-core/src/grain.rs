@@ -571,6 +571,8 @@ impl<H, T: Embed<R, N>, R, N> Embed<R, After<N>> for Also<H, T> {
 /// `M`, and builds its request. `N` says where that interface sits, and is
 /// always inferred.
 pub trait Pick<M, N> {
+    /// The interface that accepts `M`.
+    type Interface: GrainInterface;
     /// Mailbox of the interface that accepts `M`.
     type Request;
     /// `msg` as a request of that interface.
@@ -578,6 +580,7 @@ pub trait Pick<M, N> {
 }
 
 impl<J: Accepts<M>, T, M: Message> Pick<M, First> for Also<J, T> {
+    type Interface = J;
     type Request = J::Request;
 
     fn request(msg: M) -> J::Request {
@@ -586,6 +589,7 @@ impl<J: Accepts<M>, T, M: Message> Pick<M, First> for Also<J, T> {
 }
 
 impl<J, T: Pick<M, N>, M, N> Pick<M, After<N>> for Also<J, T> {
+    type Interface = T::Interface;
     type Request = T::Request;
 
     fn request(msg: M) -> T::Request {

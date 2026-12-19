@@ -3,6 +3,7 @@ use core::convert::Infallible;
 use crate::Activated;
 use crate::GrainInterface;
 use crate::LifecycleApi;
+use crate::Message;
 use crate::grain::Also;
 use crate::grain::Mailboxes;
 use crate::identity::Fingerprint;
@@ -63,6 +64,13 @@ pub trait Decode<T>: Codec {
     /// Fails if `bytes` is not a valid encoding of `T`.
     fn decode(&self, bytes: &[u8]) -> Result<T, Self::Error>;
 }
+
+/// Interface `Self` decodes message `M` from the request frames it
+/// receives, so that `M` may travel or be stored encoded, as a reminder
+/// stores its message, and reach a grain of `Self` on any silo. Generated
+/// per message next to [`DecodeRequest`]; `#[local]` messages and private
+/// ones that `#[message(name)]` does not name have none.
+pub trait Decodes<M: Message>: GrainInterface {}
 
 /// Decodes the mailbox of an interface from incoming frames. Generated per
 /// interface next to [`LocalDispatch`](crate::runtime::LocalDispatch).
