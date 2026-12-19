@@ -31,7 +31,6 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -40,24 +39,19 @@ use teatro_std::Threads;
 use teatro_std::Timers;
 use teatro_std::block_on;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "test.ticks.tick", reply = u32)]
 struct Tick;
 
-impl Message for Tick {
-    const NAME: &'static str = "test.ticks.tick";
-    type Reply = u32;
-}
-
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "test.ticks",
+    version = 1,
+    key = u32,
+    request = Tick,
+    placement = Anywhere,
+)]
 enum TickApi {}
-
-impl GrainInterface for TickApi {
-    const NAME: &'static str = "test.ticks";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = Tick;
-    type Placement = Anywhere;
-}
 
 impl Accepts<Tick> for TickApi {}
 
@@ -154,23 +148,11 @@ impl Silo for Clocks {
     }
 }
 
-impl Route<SpawnApi<SendTask>> for Clocks {
-    fn host(&self) -> &Host<SpawnApi<SendTask>, Self> {
-        &self.spawner
-    }
-}
-
-impl Route<TickApi> for Clocks {
-    fn host(&self) -> &Host<TickApi, Self> {
-        &self.ticks
-    }
-}
-
-impl Route<TimerApi<TickApi>> for Clocks {
-    fn host(&self) -> &Host<TimerApi<TickApi>, Self> {
-        &self.timers
-    }
-}
+teatro_silo::routes!(Clocks {
+    SpawnApi<SendTask> => spawner,
+    TickApi => ticks,
+    TimerApi<TickApi> => timers,
+});
 
 fn clocks(binding: Threads) -> (&'static Clocks, Seen) {
     let (ticks, seen) = ticks();

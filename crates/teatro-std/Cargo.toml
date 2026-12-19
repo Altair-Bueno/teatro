@@ -11,6 +11,7 @@ description = "Standard-library binding and in-memory system grains for teatro s
 [dependencies]
 teatro = { workspace = true }
 teatro-silo = { workspace = true }
+duplicate = { workspace = true }
 futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 futures-timer = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
@@ -18,6 +19,7 @@ getrandom = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true, features = ["conformance"] }
 
 [lints]

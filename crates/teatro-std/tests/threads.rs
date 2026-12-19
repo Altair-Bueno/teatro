@@ -34,7 +34,6 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -52,24 +51,19 @@ struct Counted {
 }
 
 /// Count `0` more.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Message)]
+#[message(name = "test.threads.add", reply = Counted)]
 struct Add(u32);
 
-impl Message for Add {
-    const NAME: &'static str = "test.threads.add";
-    type Reply = Counted;
-}
-
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "test.threads.counter",
+    version = 1,
+    key = u32,
+    request = Add,
+    placement = Anywhere,
+)]
 enum CounterApi {}
-
-impl GrainInterface for CounterApi {
-    const NAME: &'static str = "test.threads.counter";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = Add;
-    type Placement = Anywhere;
-}
 
 impl Accepts<Add> for CounterApi {}
 
@@ -126,16 +120,15 @@ impl<C, R: Respond<Add>> Dispatch<C, R> for Counter {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "test.threads.front",
+    version = 1,
+    key = u32,
+    request = Add,
+    placement = Worker,
+)]
 enum FrontApi {}
-
-impl GrainInterface for FrontApi {
-    const NAME: &'static str = "test.threads.front";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = Add;
-    type Placement = Worker;
-}
 
 impl Accepts<Add> for FrontApi {}
 
@@ -208,29 +201,12 @@ impl Silo for Counting {
     }
 }
 
-impl Route<SpawnApi<SendTask>> for Counting {
-    fn host(&self) -> &Host<SpawnApi<SendTask>, Self> {
-        &self.spawner
-    }
-}
-
-impl Route<FrontApi> for Counting {
-    fn host(&self) -> &Host<FrontApi, Self> {
-        &self.fronts
-    }
-}
-
-impl Route<CounterApi> for Counting {
-    fn host(&self) -> &Host<CounterApi, Self> {
-        &self.counters
-    }
-}
-
-impl Route<StoreApi<Counter>> for Counting {
-    fn host(&self) -> &Host<StoreApi<Counter>, Self> {
-        &self.store
-    }
-}
+teatro_silo::routes!(Counting {
+    SpawnApi<SendTask> => spawner,
+    FrontApi => fronts,
+    CounterApi => counters,
+    StoreApi<Counter> => store,
+});
 
 fn counting(idle: Option<Duration>) -> &'static Counting {
     let mut boot = Boot::new();

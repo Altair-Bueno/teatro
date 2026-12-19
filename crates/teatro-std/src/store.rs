@@ -5,6 +5,7 @@ use core::future::ready;
 use core::hash::Hash;
 use std::collections::HashMap;
 
+use duplicate::duplicate;
 use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
@@ -102,64 +103,40 @@ where
     }
 }
 
-impl<G, C, R> LocalDispatch<C, R> for MemoryStore<G>
-where
-    G: Virtual + Clone,
-    <G::Interface as GrainInterface>::Key: Hash,
-    C: Activation<Interface = StoreApi<G>>,
-    R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
-{
-    fn access(_: &StoreRequest<G>) -> Access {
-        Access::Write
-    }
+duplicate! {
+    [
+        dispatch_trait maybe_send shared_bounds;
+        [LocalDispatch] [] [];
+        [Dispatch] [+ Send] [+ Send + Sync];
+    ]
+    impl<G, C, R> dispatch_trait<C, R> for MemoryStore<G>
+    where
+        G: Virtual + Clone shared_bounds,
+        <G::Interface as GrainInterface>::Key: Hash shared_bounds,
+        C: Activation<Interface = StoreApi<G>>,
+        R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
+    {
+        fn access(_: &StoreRequest<G>) -> Access {
+            Access::Write
+        }
 
-    fn dispatch(
-        &mut self,
-        request: StoreRequest<G>,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        self.apply(cx.id().key(), request, responder);
-        ready(Ok(()))
-    }
+        fn dispatch(
+            &mut self,
+            request: StoreRequest<G>,
+            cx: &mut C,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+            self.apply(cx.id().key(), request, responder);
+            ready(Ok(()))
+        }
 
-    fn query(
-        &self,
-        request: StoreRequest<G>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, StoreRequest<G>>> {
-        ready(Err(request))
-    }
-}
-
-impl<G, C, R> Dispatch<C, R> for MemoryStore<G>
-where
-    G: Virtual + Clone + Send + Sync,
-    <G::Interface as GrainInterface>::Key: Hash + Send + Sync,
-    C: Activation<Interface = StoreApi<G>>,
-    R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
-{
-    fn access(_: &StoreRequest<G>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        request: StoreRequest<G>,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.apply(cx.id().key(), request, responder);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: StoreRequest<G>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, StoreRequest<G>>> + Send {
-        ready(Err(request))
+        fn query(
+            &self,
+            request: StoreRequest<G>,
+            _: &mut C,
+            _: &mut R,
+        ) -> impl Future<Output = Result<Result<(), Infallible>, StoreRequest<G>>> maybe_send {
+            ready(Err(request))
+        }
     }
 }
