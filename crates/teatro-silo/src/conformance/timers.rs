@@ -38,6 +38,7 @@ use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::LocalDispatch;
+use teatro::system::LocalSetTimer;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -93,6 +94,10 @@ pub trait BellApi {
     /// Suite message `kit.bell.listen`.
     #[local]
     fn listen() -> Struck;
+    /// Suite message `kit.bell.ring`: the bell strikes itself with `n`
+    /// after `due`, then every `period`, on the timer called `ring`.
+    #[local]
+    fn ring(due: Duration, period: Option<Duration>, n: u32) -> Result<(), NoReply>;
 }
 
 /// What only a bell's timers deliver to it, which no other grain can send.
@@ -149,6 +154,20 @@ impl<C> LocalHandle<Listen, C> for Bell {
         _: &mut C,
     ) -> impl Future<Output = Result<Struck, Infallible>> {
         ready(Ok(self.struck))
+    }
+}
+
+impl<C: LocalSetTimer<Self>> LocalHandle<Ring, C> for Bell {
+    async fn handle(
+        &mut self,
+        Ring { due, period, n }: Ring,
+        cx: &mut C,
+    ) -> Result<Result<(), NoReply>, Infallible> {
+        let strike = Strike { n };
+        Ok(match period {
+            Some(period) => cx.every("ring", due, period, strike).await,
+            None => cx.after("ring", due, strike).await,
+        })
     }
 }
 
@@ -411,6 +430,27 @@ pub async fn timers_wake_retired_grains<H: TimerHarness>(binding: H::Binding) {
     );
 }
 
+/// A grain sets timers on itself, once or with a period, for messages
+/// only it takes.
+pub async fn grains_set_their_own_timers<H: TimerHarness>(binding: H::Binding) {
+    let silo = Tower::start::<H>(binding, None);
+    let once = Ring {
+        due: PERIOD,
+        period: None,
+        n: 1,
+    };
+    assert_eq!(silo.ask(BELL, once).await, Ok(Ok(())));
+    silo.reaches(BELL, 1).await;
+    assert_eq!(silo.silent(BELL).await, 1);
+    let every = Ring {
+        due: PERIOD,
+        period: Some(PERIOD),
+        n: 1,
+    };
+    assert_eq!(silo.ask(BELL, every).await, Ok(Ok(())));
+    silo.reaches(BELL, 4).await;
+}
+
 /// Expands one `#[test]` per timer scenario for a [`TimerHarness`].
 #[macro_export]
 macro_rules! timer_tests {
@@ -424,6 +464,7 @@ macro_rules! timer_tests {
             stopping_absent_timers_is_harmless,
             timers_are_told_apart_by_grain_and_name,
             timers_wake_retired_grains,
+            grains_set_their_own_timers,
         );
     };
     ($harness:ty; $($scenario:ident),* $(,)?) => {
