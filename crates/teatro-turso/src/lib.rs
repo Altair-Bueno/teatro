@@ -64,6 +64,7 @@ use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
 
+use duplicate::duplicate;
 use teatro_core::Accepts;
 use teatro_core::Activation;
 use teatro_core::Grain;
@@ -524,57 +525,37 @@ impl Grain for Database {
 
 impl Pinned for Database {}
 
-impl<C, R> LocalDispatch<C, R> for Database
-where
-    R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow>,
-{
-    fn access(_: &DatabaseRequest) -> Access {
-        Access::Write
-    }
+duplicate! {
+    [
+        dispatch_trait maybe_send;
+        [LocalDispatch] [];
+        [Dispatch] [+ Send];
+    ]
+    impl<C, R> dispatch_trait<C, R> for Database
+    where
+        R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow> maybe_send,
+    {
+        fn access(_: &DatabaseRequest) -> Access {
+            Access::Write
+        }
 
-    fn dispatch(
-        &mut self,
-        request: DatabaseRequest,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = DatabaseTurn> {
-        self.run(request, responder)
-    }
+        fn dispatch(
+            &mut self,
+            request: DatabaseRequest,
+            _: &mut C,
+            responder: &mut R,
+        ) -> impl Future<Output = DatabaseTurn> maybe_send {
+            self.run(request, responder)
+        }
 
-    fn query(
-        &self,
-        request: DatabaseRequest,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<DatabaseTurn, DatabaseRequest>> {
-        ready(Err(request))
-    }
-}
-
-impl<C, R> Dispatch<C, R> for Database
-where
-    R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow> + Send,
-{
-    fn access(_: &DatabaseRequest) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        request: DatabaseRequest,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = DatabaseTurn> + Send {
-        self.run(request, responder)
-    }
-
-    fn query(
-        &self,
-        request: DatabaseRequest,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<DatabaseTurn, DatabaseRequest>> + Send {
-        ready(Err(request))
+        fn query(
+            &self,
+            request: DatabaseRequest,
+            _: &mut C,
+            _: &mut R,
+        ) -> impl Future<Output = Result<DatabaseTurn, DatabaseRequest>> maybe_send {
+            ready(Err(request))
+        }
     }
 }
 
@@ -757,108 +738,75 @@ where
     }
 }
 
-macro_rules! store_turn {
-    ($on_silo:ident, $store:ident, $request:ident, $cx:ident, $responder:ident) => {
-        async move {
-            let row = $store.row($cx)?;
-            match $request {
-                StoreRequest::Load(_) => {
-                    let stored =
-                        $on_silo::<DatabaseApi, LoadRow>::call_local($cx, &(), LoadRow(row))
+duplicate! {
+    [
+        dispatch_trait on_silo_trait codec_trait maybe_send shared_bounds;
+        [LocalDispatch] [LocalOnSilo] [Codec] [] [];
+        [Dispatch] [OnSilo] [Codec<Error: Send>] [+ Send] [+ Send + Sync];
+    ]
+    impl<G, D, C, R> dispatch_trait<C, R> for StoreGrain<G, D>
+    where
+        G: Virtual maybe_send,
+        D: codec_trait + Encode<G> + Decode<G> + Encode<KeyOf<G>> shared_bounds + 'static,
+        C: Activation<Interface = StoreApi<G>>
+            + on_silo_trait<DatabaseApi, LoadRow>
+            + on_silo_trait<DatabaseApi, SaveRow>
+            + on_silo_trait<DatabaseApi, ClearRow>
+            maybe_send,
+        R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>> maybe_send,
+    {
+        fn access(_: &StoreRequest<G>) -> Access {
+            Access::Write
+        }
+
+        fn dispatch(
+            &mut self,
+            request: StoreRequest<G>,
+            cx: &mut C,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<(), Self::Error>> maybe_send {
+            let store = &*self;
+            async move {
+                let row = store.row(cx)?;
+                match request {
+                    StoreRequest::Load(_) => {
+                        let stored =
+                            on_silo_trait::<DatabaseApi, LoadRow>::call_local(cx, &(), LoadRow(row))
+                                .await
+                                .map_err(StoreError::Database)?;
+                        Respond::<Load<G>>::respond(responder, store.decode(stored)?);
+                    }
+                    StoreRequest::Save(Save { grain, expected }) => {
+                        let value = store.shared.encode(&grain)?;
+                        let save = SaveRow {
+                            row,
+                            value,
+                            expected,
+                        };
+                        let outcome = on_silo_trait::<DatabaseApi, SaveRow>::call_local(cx, &(), save)
                             .await
                             .map_err(StoreError::Database)?;
-                    Respond::<Load<G>>::respond($responder, $store.decode(stored)?);
+                        Respond::<Save<G>>::respond(responder, Saved { grain, outcome });
+                    }
+                    StoreRequest::Clear(Clear { expected, .. }) => {
+                        let clear = ClearRow { row, expected };
+                        let outcome = on_silo_trait::<DatabaseApi, ClearRow>::call_local(cx, &(), clear)
+                            .await
+                            .map_err(StoreError::Database)?;
+                        Respond::<Clear<G>>::respond(responder, outcome);
+                    }
                 }
-                StoreRequest::Save(Save { grain, expected }) => {
-                    let value = $store.shared.encode(&grain)?;
-                    let save = SaveRow {
-                        row,
-                        value,
-                        expected,
-                    };
-                    let outcome = $on_silo::<DatabaseApi, SaveRow>::call_local($cx, &(), save)
-                        .await
-                        .map_err(StoreError::Database)?;
-                    Respond::<Save<G>>::respond($responder, Saved { grain, outcome });
-                }
-                StoreRequest::Clear(Clear { expected, .. }) => {
-                    let clear = ClearRow { row, expected };
-                    let outcome = $on_silo::<DatabaseApi, ClearRow>::call_local($cx, &(), clear)
-                        .await
-                        .map_err(StoreError::Database)?;
-                    Respond::<Clear<G>>::respond($responder, outcome);
-                }
+                Ok(())
             }
-            Ok(())
         }
-    };
-}
 
-impl<G, D, C, R> LocalDispatch<C, R> for StoreGrain<G, D>
-where
-    G: Virtual,
-    D: Codec + Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
-    C: Activation<Interface = StoreApi<G>>
-        + LocalOnSilo<DatabaseApi, LoadRow>
-        + LocalOnSilo<DatabaseApi, SaveRow>
-        + LocalOnSilo<DatabaseApi, ClearRow>,
-    R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
-{
-    fn access(_: &StoreRequest<G>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        request: StoreRequest<G>,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Self::Error>> {
-        let store = &*self;
-        store_turn!(LocalOnSilo, store, request, cx, responder)
-    }
-
-    fn query(
-        &self,
-        request: StoreRequest<G>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Self::Error>, StoreRequest<G>>> {
-        ready(Err(request))
-    }
-}
-
-impl<G, D, C, R> Dispatch<C, R> for StoreGrain<G, D>
-where
-    G: Virtual + Send,
-    D: Codec<Error: Send> + Encode<G> + Decode<G> + Encode<KeyOf<G>> + Send + Sync + 'static,
-    C: Activation<Interface = StoreApi<G>>
-        + OnSilo<DatabaseApi, LoadRow>
-        + OnSilo<DatabaseApi, SaveRow>
-        + OnSilo<DatabaseApi, ClearRow>
-        + Send,
-    R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>> + Send,
-{
-    fn access(_: &StoreRequest<G>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        request: StoreRequest<G>,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        let store = &*self;
-        store_turn!(OnSilo, store, request, cx, responder)
-    }
-
-    fn query(
-        &self,
-        request: StoreRequest<G>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Self::Error>, StoreRequest<G>>> + Send {
-        ready(Err(request))
+        fn query(
+            &self,
+            request: StoreRequest<G>,
+            _: &mut C,
+            _: &mut R,
+        ) -> impl Future<Output = Result<Result<(), Self::Error>, StoreRequest<G>>> maybe_send {
+            ready(Err(request))
+        }
     }
 }

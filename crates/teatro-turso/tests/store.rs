@@ -10,12 +10,12 @@ use std::thread::JoinHandle;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use teatro::GrainInterface;
 use teatro_core::Accepts;
 use teatro_core::Activation;
 use teatro_core::Anywhere;
 use teatro_core::Grain;
 use teatro_core::GrainId;
-use teatro_core::GrainInterface;
 use teatro_core::LocalOnSilo;
 use teatro_core::Message;
 use teatro_core::NoReply;
@@ -65,15 +65,15 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
+#[derive(GrainInterface)]
+#[interface(
+    name = "test.counter",
+    version = 1,
+    key = u32,
+    request = (),
+    placement = Anywhere,
+)]
 enum CounterApi {}
-
-impl GrainInterface for CounterApi {
-    const NAME: &'static str = "test.counter";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = ();
-    type Placement = Anywhere;
-}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Counter(u64);
@@ -85,15 +85,15 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
+#[derive(GrainInterface)]
+#[interface(
+    name = "test.thermostat",
+    version = 1,
+    key = u32,
+    request = (),
+    placement = Anywhere,
+)]
 enum ThermostatApi {}
-
-impl GrainInterface for ThermostatApi {
-    const NAME: &'static str = "test.thermostat";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = ();
-    type Placement = Anywhere;
-}
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Thermostat {
@@ -107,15 +107,15 @@ impl Grain for Thermostat {
 
 impl Virtual for Thermostat {}
 
+#[derive(GrainInterface)]
+#[interface(
+    name = "test.blob",
+    version = 1,
+    key = u32,
+    request = (),
+    placement = Anywhere,
+)]
 enum BlobApi {}
-
-impl GrainInterface for BlobApi {
-    const NAME: &'static str = "test.blob";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = ();
-    type Placement = Anywhere;
-}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Blob(Vec<u8>);

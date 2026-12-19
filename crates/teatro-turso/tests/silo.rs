@@ -9,6 +9,7 @@ use core::future::ready;
 use core::marker::PhantomData;
 use core::time::Duration;
 
+use duplicate::duplicate;
 use futures_executor::ThreadPool;
 use serde::Deserialize;
 use serde::Serialize;
@@ -18,6 +19,7 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
@@ -98,42 +100,22 @@ impl<F: Fruit> GrainInterface for TallyApi<F> {
     type Placement = Anywhere;
 }
 
+#[derive(Mailbox)]
+#[mailbox(interface = TallyApi<F>, params(F: Fruit))]
 enum TallyRequest {
     Add(Add),
     Turns(Turns),
 }
 
 /// Count `n` more; the reply is the new total.
+#[derive(Message)]
+#[message(name = "test.tally.add", reply = u64)]
 struct Add(u64);
 
-impl Message for Add {
-    const NAME: &'static str = "test.tally.add";
-    type Reply = u64;
-}
-
-impl From<Add> for TallyRequest {
-    fn from(msg: Add) -> Self {
-        Self::Add(msg)
-    }
-}
-
-impl<F: Fruit> Accepts<Add> for TallyApi<F> {}
-
 /// Ask how many requests this activation has handled, this one included.
+#[derive(Message)]
+#[message(name = "test.tally.turns", reply = u64)]
 struct Turns;
-
-impl Message for Turns {
-    const NAME: &'static str = "test.tally.turns";
-    type Reply = u64;
-}
-
-impl From<Turns> for TallyRequest {
-    fn from(msg: Turns) -> Self {
-        Self::Turns(msg)
-    }
-}
-
-impl<F: Fruit> Accepts<Turns> for TallyApi<F> {}
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
@@ -179,53 +161,35 @@ impl<F> Tally<F> {
     }
 }
 
-impl<F: Fruit, C, R: Respond<Add> + Respond<Turns>> Dispatch<C, R> for Tally<F> {
-    fn access(_: &TallyRequest) -> Access {
-        Access::Write
-    }
+duplicate! {
+    [
+        dispatch_trait maybe_send;
+        [LocalDispatch] [];
+        [Dispatch] [+ Send];
+    ]
+    impl<F: Fruit, C, R: Respond<Add> + Respond<Turns>> dispatch_trait<C, R> for Tally<F> {
+        fn access(_: &TallyRequest) -> Access {
+            Access::Write
+        }
 
-    fn dispatch(
-        &mut self,
-        request: TallyRequest,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.answer(&request, responder);
-        ready(Ok(()))
-    }
+        fn dispatch(
+            &mut self,
+            request: TallyRequest,
+            _: &mut C,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+            self.answer(&request, responder);
+            ready(Ok(()))
+        }
 
-    fn query(
-        &self,
-        request: TallyRequest,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, TallyRequest>> + Send {
-        ready(Err(request))
-    }
-}
-
-impl<F: Fruit, C, R: Respond<Add> + Respond<Turns>> LocalDispatch<C, R> for Tally<F> {
-    fn access(_: &TallyRequest) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        request: TallyRequest,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        self.answer(&request, responder);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: TallyRequest,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, TallyRequest>> {
-        ready(Err(request))
+        fn query(
+            &self,
+            request: TallyRequest,
+            _: &mut C,
+            _: &mut R,
+        ) -> impl Future<Output = Result<Result<(), Infallible>, TallyRequest>> maybe_send {
+            ready(Err(request))
+        }
     }
 }
 
@@ -253,19 +217,7 @@ impl Silo for Orchard {
     }
 }
 
-macro_rules! routes {
-    ($silo:ty { $($interface:ty => $field:ident),* $(,)? }) => {
-        $(
-            impl Route<$interface> for $silo {
-                fn host(&self) -> &Host<$interface, Self> {
-                    &self.$field
-                }
-            }
-        )*
-    };
-}
-
-routes!(Orchard {
+teatro_silo::routes!(Orchard {
     SpawnApi<SendTask> => spawner,
     TallyApi<Apples> => apples,
     TallyApi<Pears> => pears,
@@ -365,7 +317,7 @@ impl Silo for Grove {
     }
 }
 
-routes!(Grove {
+teatro_silo::routes!(Grove {
     SpawnApi<LocalTask> => spawner,
     TallyApi<Apples> => apples,
     StoreApi<Tally<Apples>> => stored_apples,
