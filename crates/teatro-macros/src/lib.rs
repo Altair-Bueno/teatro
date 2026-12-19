@@ -64,7 +64,21 @@ mod message;
 /// every message, `DecodeRequest`, and `LocalServe` and `Serve` for every
 /// grain that handles them: `#[query]` messages as read turns, the rest as
 /// write turns. `#[local]` messages are never decoded from a frame, and
-/// `#[outcome(M)]` ones only as the outcome of a call with `M`.
+/// `#[outcome(M)]` ones only as the outcome of a call with `M`. `#[outcome]`
+/// and `#[callback]` messages, such as topic items, are only `Receives`:
+/// the runtime delivers them, callers cannot send them:
+///
+/// ```compile_fail,E0277
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// trait LampApi {
+///     fn switch(on: bool);
+///     #[callback]
+///     fn switched(on: bool);
+/// }
+///
+/// fn send<I: teatro::Accepts<M>, M: teatro::Message>() {}
+/// send::<LampApi, Switched>();
+/// ```
 #[proc_macro_attribute]
 pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as syn::ItemTrait);

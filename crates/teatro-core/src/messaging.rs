@@ -6,6 +6,7 @@ use crate::Accepts;
 use crate::GrainId;
 use crate::GrainInterface;
 use crate::Message;
+use crate::Receives;
 use crate::Remote;
 
 /// A message the framework could not take responsibility for, handed back to
@@ -137,7 +138,7 @@ pub trait LocalCallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
     M: Message,
-    J: Accepts<R> + GrainInterface<Placement: Remote>,
+    J: Receives<R> + GrainInterface<Placement: Remote>,
     R: Outcome<M>,
 {
     /// Hand `msg` to the framework; its outcome will arrive at `reply_to`
@@ -156,7 +157,7 @@ pub trait CallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
     M: Message,
-    J: Accepts<R> + GrainInterface<Placement: Remote>,
+    J: Receives<R> + GrainInterface<Placement: Remote>,
     R: Outcome<M>,
 {
     /// Hand `msg` to the framework; its outcome will arrive at `reply_to`

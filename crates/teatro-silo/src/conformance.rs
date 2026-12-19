@@ -255,6 +255,7 @@ pub trait CounterApi {
     fn unlisten(stream: u32) -> bool;
     /// An item of [`Ticks`] a counter listens to, added to its count; the
     /// context is the counter's own key.
+    #[callback]
     fn heard(counter: u32, item: u32);
     #[accepts]
     #[local]

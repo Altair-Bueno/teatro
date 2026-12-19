@@ -85,6 +85,7 @@ use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Placement as _;
+use teatro::Receives;
 use teatro::Remote;
 use teatro::Stateless;
 use teatro::Undelivered;
@@ -1370,7 +1371,7 @@ impl<M, J, R> CallInto<DeviceApi, M, J, R> for InstallationCx
 where
     DeviceApi: Accepts<M>,
     M: Message + Serialize + Send + Sync,
-    J: Accepts<R> + GrainInterface<Placement: Remote, Key: Serialize + Sync>,
+    J: Receives<R> + GrainInterface<Placement: Remote, Key: Serialize + Sync>,
     R: Outcome<M, Context: Serialize + Send>,
 {
     async fn call_into(
@@ -1858,7 +1859,7 @@ struct InProcessCallCx {
 impl<R> LocalCallInto<DeviceApi, GetPower, InstallationApi, R> for InProcessCallCx
 where
     R: Outcome<GetPower>,
-    InstallationApi: Accepts<R>,
+    InstallationApi: Receives<R>,
 {
     async fn call_into(
         &mut self,

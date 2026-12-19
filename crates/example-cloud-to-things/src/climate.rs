@@ -43,6 +43,7 @@ pub trait ClimateApi {
     #[query]
     fn get_climate() -> Vec<(DeviceId, Reading)>;
     /// An item of [`Telemetry`]: the subscription's context names the device.
+    #[callback]
     fn temperature_read(device: DeviceId, reading: Reading);
 }
 

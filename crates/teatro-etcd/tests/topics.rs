@@ -115,6 +115,7 @@ trait WatcherApi {
     #[query]
     fn logged() -> Vec<Presence<KitPeer>>;
     /// A silo joining or leaving.
+    #[callback]
     fn seen(presence: Presence<KitPeer>);
 }
 

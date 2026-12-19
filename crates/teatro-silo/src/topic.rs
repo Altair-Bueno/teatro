@@ -35,7 +35,6 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
-use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::Caller;
@@ -52,6 +51,7 @@ use teatro::Messenger;
 use teatro::NoReply;
 use teatro::OnSilo;
 use teatro::Pinned;
+use teatro::Receives;
 use teatro::Remote;
 use teatro::SiloOnly;
 use teatro::Undelivered;
@@ -209,12 +209,12 @@ impl<T: Topic, J: GrainInterface, R: Delivery<T>> fmt::Debug for Subscribers<T, 
     }
 }
 
-impl<T: Topic, J: Accepts<R>, R: Delivery<T>> Grain for Subscribers<T, J, R> {
+impl<T: Topic, J: Receives<R>, R: Delivery<T>> Grain for Subscribers<T, J, R> {
     type Interface = SubscribersApi<T, J, R>;
     type Error = NoReply;
 }
 
-impl<T: Topic, J: Accepts<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> {}
+impl<T: Topic, J: Receives<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> {}
 
 /// The way from this silo to the subscribers of the streams of topic `T`,
 /// whatever their type: one pinned grain per silo, serving every stream.
@@ -438,7 +438,7 @@ macro_rules! flavor {
                 S: Route<SubscribersApi<T, J, R>>,
                 T::Key: Hash,
                 T::Item: Clone,
-                J: Accepts<R>,
+                J: Receives<R>,
                 R: Delivery<T>,
                 Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
                 CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
@@ -659,7 +659,7 @@ macro_rules! flavor {
         where
             T: Topic<Item: Clone>,
             S: Route<J> + Route<SpawnApi<$task>>,
-            J: Accepts<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
+            J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
             M: Delivery<T> + Message<Reply: Send>,
             R: Respond<Subscribe<J::Key, M::Context>>
                 + Respond<Unsubscribe<J::Key>>
@@ -756,7 +756,7 @@ macro_rules! flavor {
             S: Silo,
             I: GrainInterface,
             T: Topic,
-            J: Accepts<R> + GrainInterface<Placement: Remote>,
+            J: Receives<R> + GrainInterface<Placement: Remote>,
             R: Delivery<T>,
             Self: $caller<SubscribersApi<T, J, R>, Subscribe<J::Key, R::Context>>
                 + $caller<SubscribersApi<T, J, R>, Unsubscribe<J::Key>>,

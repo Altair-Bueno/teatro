@@ -39,6 +39,7 @@ pub trait FleetApi {
     #[query]
     fn get_silos() -> Vec<Peer>;
     /// A silo joined or left.
+    #[callback]
     fn silo_seen(presence: Presence<Peer>);
 }
 

@@ -8,6 +8,7 @@ use teatro_core::GrainId;
 use teatro_core::GrainInterface;
 use teatro_core::InterfaceId;
 use teatro_core::Message;
+use teatro_core::Receives;
 use teatro_core::Remote;
 use teatro_core::SiloOnly;
 use teatro_core::Undelivered;
@@ -203,7 +204,7 @@ impl SubscriberType {
     pub const fn of<T, J, R>() -> Self
     where
         T: Topic,
-        J: Accepts<R>,
+        J: Receives<R>,
         R: Delivery<T>,
     {
         Self {
@@ -255,7 +256,7 @@ impl<R: Message> GrainInterface for Carrying<R> {
 impl<T, J, R> GrainInterface for SubscribersApi<T, J, R>
 where
     T: Topic,
-    J: Accepts<R>,
+    J: Receives<R>,
     R: Delivery<T>,
 {
     const NAME: &'static str = "teatro.subscribers";
@@ -344,7 +345,7 @@ impl<T: Topic, K, C> From<Publish<T>> for SubscribersRequest<T, K, C> {
 impl<T, J, R> Accepts<Subscribe<J::Key, R::Context>> for SubscribersApi<T, J, R>
 where
     T: Topic,
-    J: Accepts<R>,
+    J: Receives<R>,
     R: Delivery<T>,
 {
 }
@@ -352,7 +353,7 @@ where
 impl<T, J, R> Accepts<Unsubscribe<J::Key>> for SubscribersApi<T, J, R>
 where
     T: Topic,
-    J: Accepts<R>,
+    J: Receives<R>,
     R: Delivery<T>,
 {
 }
@@ -360,7 +361,7 @@ where
 impl<T, J, R> Accepts<Publish<T>> for SubscribersApi<T, J, R>
 where
     T: Topic,
-    J: Accepts<R>,
+    J: Receives<R>,
     R: Delivery<T>,
 {
 }
@@ -368,7 +369,7 @@ where
 impl<T, J, R, D> DecodeRequest<D> for SubscribersApi<T, J, R>
 where
     T: Topic,
-    J: Accepts<R>,
+    J: Receives<R>,
     R: Delivery<T>,
     D: Decode<Subscribe<J::Key, R::Context>> + Decode<Unsubscribe<J::Key>> + Decode<Publish<T>>,
 {
@@ -419,7 +420,7 @@ pub trait Delivery<T: Topic>: Message + From<(Self::Context, T::Item)> {
 pub trait LocalSubscriptions<T, J, R>
 where
     T: Topic,
-    J: Accepts<R> + GrainInterface<Placement: Remote>,
+    J: Receives<R> + GrainInterface<Placement: Remote>,
     R: Delivery<T>,
 {
     /// Deliver every later item of `stream` to `subscriber`, as `R` built
@@ -443,7 +444,7 @@ where
 pub trait Subscriptions<T, J, R>
 where
     T: Topic,
-    J: Accepts<R> + GrainInterface<Placement: Remote>,
+    J: Receives<R> + GrainInterface<Placement: Remote>,
     R: Delivery<T>,
 {
     /// Deliver every later item of `stream` to `subscriber`, as `R` built

@@ -88,6 +88,7 @@ impl Args {
 struct Entry {
     variant: Variant,
     read: bool,
+    callback: bool,
 }
 
 /// How a method of the interface declares its message.
@@ -96,6 +97,7 @@ struct Markers {
     wire: Option<Wire>,
     read: bool,
     accepts: bool,
+    callback: bool,
     name: Option<Expr>,
     ttl: Option<Expr>,
 }
@@ -114,6 +116,9 @@ fn markers(attrs: &[Attribute]) -> syn::Result<(Markers, Vec<&Attribute>)> {
         } else if path.is_ident("accepts") {
             attr.meta.require_path_only()?;
             markers.accepts = true;
+        } else if path.is_ident("callback") {
+            attr.meta.require_path_only()?;
+            markers.callback = true;
         } else if path.is_ident("local") {
             attr.meta.require_path_only()?;
             markers.wire = Some(Wire::Local);
@@ -133,7 +138,7 @@ fn markers(attrs: &[Attribute]) -> syn::Result<(Markers, Vec<&Attribute>)> {
         } else {
             return Err(syn::Error::new(
                 attr.span(),
-                "expected `#[query]`, `#[accepts]`, `#[local]`, `#[outcome(M)]` or `#[message(..)]`",
+                "expected `#[query]`, `#[accepts]`, `#[callback]`, `#[local]`, `#[outcome(M)]` or `#[message(..)]`",
             ));
         }
     }
@@ -301,6 +306,7 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
             (ident.clone(), parse_quote!(#ident))
         };
         let wire = markers.wire.unwrap_or(Wire::Request);
+        let callback = markers.callback || matches!(wire, Wire::Outcome(_));
         entries.push(Entry {
             variant: Variant {
                 ident,
@@ -308,6 +314,7 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
                 wire,
             },
             read: markers.read,
+            callback,
         });
     }
     Ok((entries, generated))
@@ -432,18 +439,27 @@ fn accepts(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
         ..
     } = names;
     let (impl_generics, params, bounds) = generics.split_for_impl();
-    let each = entries.iter().map(|Entry { variant, .. }| {
-        let (ident, message) = (&variant.ident, &variant.message);
-        quote! {
-            impl #impl_generics ::core::convert::From<#message> for #request #params #bounds {
-                fn from(msg: #message) -> Self {
-                    Self::#ident(msg)
+    let each = entries.iter().map(
+        |Entry {
+             variant, callback, ..
+         }| {
+            let (ident, message) = (&variant.ident, &variant.message);
+            let takes = if *callback {
+                quote!(#krate::Receives)
+            } else {
+                quote!(#krate::Accepts)
+            };
+            quote! {
+                impl #impl_generics ::core::convert::From<#message> for #request #params #bounds {
+                    fn from(msg: #message) -> Self {
+                        Self::#ident(msg)
+                    }
                 }
-            }
 
-            impl #impl_generics #krate::Accepts<#message> for #interface #bounds {}
-        }
-    });
+                impl #impl_generics #takes<#message> for #interface #bounds {}
+            }
+        },
+    );
     let wire: Vec<Variant> = entries
         .iter()
         .map(|Entry { variant, .. }| Variant {
@@ -513,7 +529,7 @@ impl Serving {
         serving.params.push(parse_quote!(#responder));
         let predicates = &mut serving.make_where_clause().predicates;
         predicates.push(parse_quote!(#grain: #krate::Grain));
-        for Entry { variant, read } in entries {
+        for Entry { variant, read, .. } in entries {
             let message = &variant.message;
             let handler = if *read { &query } else { &handle };
             predicates.push(parse_quote!(#grain: #handler<#message, #cx>));
@@ -584,7 +600,7 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> TokenStream {
     let access_reads = (!reads.is_empty()).then(|| quote!(#(#reads)|* => #runtime::Access::Read,));
     let access_writes =
         (!writes.is_empty()).then(|| quote!(#(#writes)|* => #runtime::Access::Write,));
-    let turns = entries.iter().map(|Entry { variant, read }| {
+    let turns = entries.iter().map(|Entry { variant, read, .. }| {
         let (ident, message) = (&variant.ident, &variant.message);
         let call = if *read {
             quote!(#query::<#message, #cx>::query(&*grain, msg, cx))

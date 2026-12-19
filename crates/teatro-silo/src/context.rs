@@ -32,6 +32,7 @@ use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Persist;
 use teatro::Persistence;
+use teatro::Receives;
 use teatro::Remote;
 use teatro::SingleActivation;
 use teatro::Undelivered;
@@ -271,7 +272,7 @@ struct IntoReply<S: Silo, M: Message, K: GrainInterface, R: Outcome<M>, F> {
 impl<S, M, K, R, F> Proceed<S> for IntoReply<S, M, K, R, F>
 where
     S: Route<K> + Route<SpawnApi<F>>,
-    K: Accepts<R> + GrainInterface<Key: Hash + Send>,
+    K: Receives<R> + GrainInterface<Key: Hash + Send>,
     M: Message,
     R: Outcome<M, Context: Send>,
     F: Future<Output = ()> + 'static,
@@ -330,7 +331,7 @@ fn reply_into<S, M, K, R, F>(
 ) -> Continue<S>
 where
     S: Route<K> + Route<SpawnApi<F>>,
-    K: Accepts<R> + GrainInterface<Key: Hash + Send>,
+    K: Receives<R> + GrainInterface<Key: Hash + Send>,
     M: Message,
     R: Outcome<M, Context: Send>,
     F: Future<Output = ()> + 'static,
@@ -386,7 +387,7 @@ fn send_local<S, M, K, R>(
 ) -> LocalTask
 where
     S: Route<K>,
-    K: Accepts<R> + GrainInterface<Key: Hash>,
+    K: Receives<R> + GrainInterface<Key: Hash>,
     M: Message,
     R: Outcome<M>,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
@@ -407,7 +408,7 @@ where
 
 /// The envelope carrying the outcome built from `context` and `outcome` to
 /// grain `key`.
-fn outcome_of<S: Silo, M: Message, K: Accepts<R>, R: Outcome<M>>(
+fn outcome_of<S: Silo, M: Message, K: Receives<R>, R: Outcome<M>>(
     key: K::Key,
     (context, outcome): (R::Context, Result<M::Reply, NoReply>),
 ) -> Envelope<K, S> {
@@ -425,7 +426,7 @@ fn send_shared<S, M, K, R>(
 ) -> SendTask
 where
     S: Route<K> + Sync,
-    K: Accepts<R> + GrainInterface<Key: Hash + Send>,
+    K: Receives<R> + GrainInterface<Key: Hash + Send>,
     M: Message<Reply: Send>,
     R: Outcome<M, Context: Send> + Send,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
@@ -653,7 +654,7 @@ macro_rules! messaging {
             S: Route<J> + Route<K> + Route<SpawnApi<LocalTask>>,
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Replies<S, J, M>, Key: Hash>,
-            K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
+            K: Receives<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message,
             R: Outcome<M, Context: Send>,
             CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
@@ -680,7 +681,7 @@ macro_rules! messaging {
             S: Route<K> + Route<SpawnApi<SendTask>>,
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Replies<S, J, M>, Key: Hash>,
-            K: Accepts<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
+            K: Receives<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message<Reply: Send> + Send,
             R: Outcome<M, Context: Send> + Send,
             CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
@@ -853,7 +854,7 @@ impl<S: Silo> Client<S> {
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + use<S, J, M>
     where
         S: Route<J>,
-        J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
         M: Message,
     {
         local::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
@@ -892,7 +893,7 @@ impl<S: Silo> Client<S> {
     ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + use<S, J, M>
     where
         S: Route<J>,
-        J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
         M: Message<Reply: Send>,
     {
         local::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
@@ -910,7 +911,7 @@ impl<S: Silo> Client<S> {
         msg: M,
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send + use<S, J, M>
     where
-        J: Accepts<M>,
+        J: Receives<M>,
         M: Message + Send,
         S: Route<J> + Sync,
         J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M>>,
@@ -971,7 +972,7 @@ impl<S: Silo> Client<S> {
         msg: M,
     ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + Send + use<S, J, M>
     where
-        J: Accepts<M>,
+        J: Receives<M>,
         M: Message<Reply: Send> + Send,
         ReplyReceiver<S>: Send,
         S: Route<J> + Sync,

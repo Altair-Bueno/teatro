@@ -24,7 +24,7 @@ macro_rules! delivery {
             use futures_util::future::{Either, select};
             use teatro::runtime::Fingerprint;
             use teatro::system::{Frame, Header, Kind, Refused, Transmit};
-            use teatro::{Accepts, GrainInterface, Message, Undelivered};
+            use teatro::{GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
@@ -316,7 +316,7 @@ macro_rules! delivery {
             ) -> Offered<M, S>
             where
                 S: Silo,
-                J: Accepts<M> + GrainInterface<Placement: Sends<S, J, M>>,
+                J: Receives<M> + GrainInterface<Placement: Sends<S, J, M>>,
                 M: Message,
                 $($remote)*
             {
@@ -453,7 +453,7 @@ macro_rules! delivery {
             ) -> Result<(), (M, Sink<S>)>
             where
                 S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
+                J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
                 M: Message,
                 $($deliver)*
                 $($remote)*
@@ -534,7 +534,7 @@ macro_rules! delivery {
             ) -> Result<(), Undelivered<M>>
             where
                 S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
+                J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
                 M: Message,
                 $($deliver)*
                 $($remote)*
@@ -565,7 +565,7 @@ macro_rules! delivery {
             ) -> Result<Awaiting<S, M::Reply>, Undelivered<M>>
             where
                 S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
+                J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
                 M: Message<Reply: Send>,
                 $($deliver)*
                 $($remote)*
@@ -603,7 +603,7 @@ macro_rules! delivery {
             ) -> Result<(), Undelivered<M>>
             where
                 S: Route<J>,
-                J: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
+                J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
                 M: Message,
                 $($deliver)*
                 $($remote)*

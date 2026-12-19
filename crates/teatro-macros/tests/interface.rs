@@ -340,7 +340,7 @@ impl Grain for Shared {
 
 impl<M: Message<Reply: Send>, C: Send> Handle<M, C> for Shared
 where
-    CounterApi: teatro::Accepts<M>,
+    CounterApi: teatro::Receives<M>,
 {
     fn handle(
         &mut self,
@@ -674,4 +674,13 @@ fn generic_grains_serve_the_lifecycle_too() {
         assert_eq!(pollster::block_on(turn), Ok(()));
     }
     assert_eq!(replies, Replies(vec![None, Some(101)]));
+}
+
+#[test]
+fn outcomes_reach_the_mailbox_but_callers_cannot_send_them() {
+    fn accepts<I: teatro::Accepts<M>, M: Message>() {}
+    fn receives<I: teatro::Receives<M>, M: Message>() {}
+    accepts::<CounterApi, Add>();
+    receives::<CounterApi, Add>();
+    receives::<CounterApi, Got>();
 }

@@ -110,6 +110,7 @@ pub use grain::LocalQuery;
 pub use grain::Message;
 pub use grain::Pinned;
 pub use grain::Query;
+pub use grain::Receives;
 pub use grain::Stateless;
 pub use grain::Virtual;
 pub use identity::InterfaceId;

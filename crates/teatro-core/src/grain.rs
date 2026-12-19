@@ -56,6 +56,14 @@ pub trait GrainInterface: Sized + 'static {
 /// Declares that interface `Self` accepts message `M`.
 pub trait Accepts<M: Message>: GrainInterface<Request: From<M>> {}
 
+/// Declares that the mailbox of interface `Self` takes message `M`: every
+/// message it [`Accepts`], and the callbacks only the runtime delivers, such
+/// as the outcome of a call made with [`LocalCallInto`](crate::LocalCallInto)
+/// or a topic item, which callers cannot send.
+pub trait Receives<M: Message>: GrainInterface<Request: From<M>> {}
+
+impl<I: Accepts<M>, M: Message> Receives<M> for I {}
+
 /// Typed reference to one grain.
 ///
 /// Holding an id costs nothing: it neither activates nor locates the grain.

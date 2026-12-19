@@ -120,8 +120,10 @@ trait ListenerApi {
     fn deafen(deaf: bool);
     fn missed() -> u32;
     /// An item of [`Chatter`], with the context its listener subscribed with.
+    #[callback]
     fn heard(context: u32, item: u32);
     /// A silo joining or leaving.
+    #[callback]
     fn seen(presence: Presence<KitPeer>);
 }
 

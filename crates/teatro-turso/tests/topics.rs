@@ -99,6 +99,7 @@ trait ListenerApi {
     fn unlisten(stream: u32) -> bool;
     fn logged() -> Vec<(u32, u32)>;
     /// An item of [`Chatter`], with the context its listener subscribed with.
+    #[callback]
     fn heard(context: u32, item: u32);
 }
 

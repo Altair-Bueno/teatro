@@ -213,6 +213,7 @@ pub trait SupportApi {
     /// Keep the commands a device does not receive from now on.
     fn attend(device: DeviceId);
     /// An item of [`DeadLetters`].
+    #[callback]
     fn command_lost(letter: DeviceDisconnected);
     /// Every command lost so far.
     #[query]
