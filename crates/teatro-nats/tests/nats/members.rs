@@ -31,8 +31,9 @@ use teatro_silo::ClusterConfig;
 use tokio::sync::mpsc;
 
 use crate::server::Server;
+use crate::server::Trio;
 use crate::server::nats;
-use crate::server::trio;
+use crate::server::nats_cluster;
 use crate::tally::Postcard;
 
 const LEFT: Peer = Peer { incarnation: 1 };
@@ -427,8 +428,8 @@ enum Belief {
 /// Six silos claim three grains over and over for `lasting`, while the
 /// server leading the stream is killed and started again. Now and then a
 /// silo dies with its claims. No grain may ever have two holders.
-async fn contend(lasting: Duration) -> usize {
-    let Some(mut trio) = trio().await else {
+async fn contend(nats_cluster: Option<Trio>, lasting: Duration) -> usize {
+    let Some(mut trio) = nats_cluster else {
         return usize::MAX;
     };
     let (tell, mut told) = mpsc::unbounded_channel();
@@ -495,25 +496,30 @@ async fn contend(lasting: Duration) -> usize {
     checking.await.unwrap()
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grains_have_one_holder_while_nats_loses_its_leaders() {
-    let held = contend(Duration::from_secs(15)).await;
+async fn grains_have_one_holder_while_nats_loses_its_leaders(
+    #[future(awt)] nats_cluster: Option<Trio>,
+) {
+    let held = contend(nats_cluster, Duration::from_secs(15)).await;
     eprintln!("grains were held {held} times");
     assert!(held > 20, "only {held} claims succeeded");
 }
 
 /// The same for as many seconds as `TEATRO_SOAK` says.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "takes as long as it is told to"]
-async fn grains_have_one_holder_for_long() {
+async fn grains_have_one_holder_for_long(#[future(awt)] nats_cluster: Option<Trio>) {
     let seconds = std::env::var("TEATRO_SOAK").unwrap().parse().unwrap();
-    let held = contend(Duration::from_secs(seconds)).await;
+    let held = contend(nats_cluster, Duration::from_secs(seconds)).await;
     eprintln!("grains were held {held} times");
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn clusters_remember_claims_after_losing_a_server() {
-    let Some(mut trio) = trio().await else { return };
+async fn clusters_remember_claims_after_losing_a_server(#[future(awt)] nats_cluster: Option<Trio>) {
+    let Some(mut trio) = nats_cluster else { return };
     let settings = DirectoryConfig::builder().replicas(3).build();
     let mut left = join(trio.connect().await, LEFT, &settings).await;
     let mut right = join(trio.connect().await, RIGHT, &settings).await;

@@ -219,12 +219,7 @@ impl Nats {
     /// Where the running server listens for clients, from the ports file
     /// it writes once it does.
     fn listening(&self) -> Option<SocketAddr> {
-        let pid = self.child.id()?;
-        let ports = self.dir.path().join(format!("nats-server_{pid}.ports"));
-        let written = std::fs::read_to_string(ports).ok()?;
-        let (_, rest) = written.split_once("nats://")?;
-        let (address, _) = rest.split_once('"')?;
-        address.parse().ok()
+        reported(self.dir.path(), self.child.id()?, "nats")
     }
 
     async fn answers(&self) -> bool {
@@ -250,4 +245,14 @@ fn launch(binary: &Path, setup: &NatsSetup, dir: &Path) -> Child {
         .kill_on_drop(true)
         .spawn()
         .unwrap_or_else(|error| panic!("nats-server did not spawn: {error}"))
+}
+
+/// Where the nats-server with id `pid`, running in `dir`, listens for
+/// `kind` of connections, `nats` or `cluster`, from the ports file it
+/// writes there once it does.
+pub(crate) fn reported(dir: &Path, pid: u32, kind: &str) -> Option<SocketAddr> {
+    let written = std::fs::read_to_string(dir.join(format!("nats-server_{pid}.ports"))).ok()?;
+    let (_, rest) = written.split_once(&format!("\"{kind}\":[\"nats://"))?;
+    let (address, _) = rest.split_once('"')?;
+    address.parse().ok()
 }

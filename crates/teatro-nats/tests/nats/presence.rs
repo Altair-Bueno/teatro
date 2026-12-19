@@ -26,9 +26,10 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
 use crate::server::Server;
+use crate::server::Trio;
 use crate::server::connect;
 use crate::server::nats;
-use crate::server::trio;
+use crate::server::nats_cluster;
 use crate::silo::LEASE;
 use crate::silo::Plan;
 use crate::silo::Shares;
@@ -411,9 +412,10 @@ async fn silos_nobody_announced_are_forgotten(#[future(awt)] nats: Option<Server
 /// Every silo publishes, and the server leading the stream dies over and
 /// over: whoever hears it all must end up knowing who is there. A session may
 /// lapse on the way, so the silo staying may leave and join again.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn presence_survives_nats_losing_its_leaders() {
-    let Some(mut trio) = trio().await else { return };
+async fn presence_survives_nats_losing_its_leaders(#[future(awt)] nats_cluster: Option<Trio>) {
+    let Some(mut trio) = nats_cluster else { return };
     let (seen, mut feed) = Feed::new();
     let mut silos: Vec<Started> = Vec::new();
     for _ in 0..3 {

@@ -16,10 +16,14 @@
     reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
 )]
 
+mod cluster;
 mod etcd_server;
 mod forward;
 mod nats_server;
 
+pub use cluster::NatsCluster;
+pub use cluster::NatsClusterSetup;
+pub use cluster::nats_cluster;
 pub use etcd_server::Etcd;
 pub use etcd_server::EtcdSetup;
 pub use etcd_server::etcd;

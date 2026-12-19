@@ -14,10 +14,11 @@ use tokio::sync::oneshot;
 use crate::etcd::Etcd;
 use crate::etcd::etcd;
 use crate::server::Server;
+use crate::server::Trio;
 use crate::server::connect;
 use crate::server::nats;
+use crate::server::nats_cluster;
 use crate::server::proxy;
-use crate::server::trio;
 use crate::silo::LEASE;
 use crate::silo::Plan;
 use crate::silo::Shares;
@@ -239,9 +240,12 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] nats: Option<Server
 
 /// Two silos count while the servers leading their streams are killed. What
 /// was confirmed must be there in the end, whoever held the grain.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn confirmed_turns_survive_nats_losing_its_leaders() {
-    let Some(mut trio) = trio().await else { return };
+async fn confirmed_turns_survive_nats_losing_its_leaders(
+    #[future(awt)] nats_cluster: Option<Trio>,
+) {
+    let Some(mut trio) = nats_cluster else { return };
     let left = Box::pin(start_on(trio.connect().await, plan(Shares::Nats(3)))).await;
     let right = Box::pin(start_on(trio.connect().await, plan(Shares::Nats(3)))).await;
     let until = Instant::now() + Duration::from_secs(14);
