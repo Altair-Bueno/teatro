@@ -61,10 +61,12 @@ mod message;
 /// `mailbox(derive(..))` derived, such as `Clone` for timers), `Accepts` of
 /// every message, `DecodeRequest`, `EncodeRequest`, and `LocalServe` and
 /// `Serve` for every grain that handles them: `#[query]` messages as read
-/// turns, the rest as write turns. `#[local]` messages are never decoded from a
-/// frame, and `#[outcome(M)]` ones only as the outcome of a call with `M`.
-/// `#[outcome]` and `#[callback]` messages, such as topic items, are only
-/// `Receives`: the runtime delivers them, callers cannot send them:
+/// turns, the rest as write turns, or every one in the turns the grain's
+/// `#[dispatch(reads)]` or `#[dispatch(writes)]` says. `#[local]` messages are
+/// never decoded from a frame, and `#[outcome(M)]` ones only as the outcome of
+/// a call with `M`. `#[outcome]` and `#[callback]` messages, such as topic
+/// items, are only `Receives`: the runtime delivers them, callers cannot send
+/// them:
 ///
 /// ```compile_fail,E0277
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
@@ -182,6 +184,18 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 /// interface it lists, each request by the interface it belongs to. Every
 /// interface must be declared with [`interface`](macro@interface), or implement `LocalServe` by hand. A missing handler shows as an unsatisfied
 /// `LocalHandle` or `LocalQuery` bound where the grain is hosted.
+///
+/// The grain takes its own interface's queries as reads and the rest as
+/// writes, as the interface declares them. `#[dispatch(reads)]` takes every
+/// one of them as a read, through `LocalQuery`, such as a store whose
+/// requests run side by side against a remote database, and
+/// `#[dispatch(writes)]` every one as a write, through `LocalHandle`:
+///
+/// ```ignore
+/// #[derive(LocalDispatch)]
+/// #[dispatch(reads)]
+/// pub struct RemoteStore<G> { /* ... */ }
+/// ```
 #[proc_macro_derive(LocalDispatch, attributes(dispatch))]
 pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

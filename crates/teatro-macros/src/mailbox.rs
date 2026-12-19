@@ -18,6 +18,7 @@ pub(crate) enum Wire {
     Outcome(Box<Type>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Variant {
     pub(crate) ident: Ident,
     pub(crate) message: Type,

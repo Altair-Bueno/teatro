@@ -1028,3 +1028,84 @@ fn accepted_messages_can_be_queries() {
     assert_eq!(pollster::block_on(turn), Ok(Ok(())));
     assert_eq!(replies, Replies(vec![Some(8)]));
 }
+
+/// Takes the writes of its interface side by side, as a store over a remote
+/// database does.
+#[derive(Default, Dispatch, LocalDispatch)]
+#[dispatch(reads)]
+struct Remote;
+
+impl Grain for Remote {
+    type Interface = BasketApi<Apple>;
+    type Error = NoReply;
+}
+
+impl<C: Send> Query<Add, C> for Remote {
+    fn query(
+        &self,
+        Add { n }: Add,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(n + 10))
+    }
+}
+
+impl<C> LocalQuery<Add, C> for Remote {
+    fn query(&self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(n + 20))
+    }
+}
+
+impl<C: Send> Query<Put<Apple>, C> for Remote {
+    fn query(&self, _: Put<Apple>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(0))
+    }
+}
+
+impl<C> LocalQuery<Put<Apple>, C> for Remote {
+    fn query(&self, _: Put<Apple>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(0))
+    }
+}
+
+/// Takes the queries of its interface in write turns.
+#[derive(Default, LocalDispatch)]
+#[dispatch(writes)]
+struct Tallied(u32);
+
+impl Grain for Tallied {
+    type Interface = LookupApi;
+    type Error = NoReply;
+}
+
+impl<C> LocalHandle<Look, C> for Tallied {
+    fn handle(&mut self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        self.0 += 1;
+        ready(Ok(self.0))
+    }
+}
+
+#[test]
+fn grains_can_take_every_message_as_a_read_or_a_write() {
+    let mut cx = ();
+    let mut replies = Replies::default();
+    let request = || -> <BasketApi<Apple> as GrainInterface>::Request { Add { n: 1 }.into() };
+    assert_eq!(
+        <Remote as runtime::Dispatch<(), Replies>>::access(&request()),
+        Access::Read
+    );
+    let shared = runtime::Dispatch::query(&Remote, request(), &mut cx, &mut replies);
+    assert!(matches!(pollster::block_on(shared), Ok(Ok(()))));
+    let local = runtime::LocalDispatch::query(&Remote, request(), &mut cx, &mut replies);
+    assert!(matches!(pollster::block_on(local), Ok(Ok(()))));
+    assert_eq!(replies, Replies(vec![Some(11), Some(21)]));
+
+    let mut tallied = Tallied(0);
+    assert_eq!(
+        <Tallied as runtime::LocalDispatch<(), Replies>>::access(&Look.into()),
+        Access::Write
+    );
+    let turn = runtime::LocalDispatch::dispatch(&mut tallied, Look.into(), &mut cx, &mut replies);
+    assert_eq!(pollster::block_on(turn), Ok(()));
+    assert_eq!(replies.0.last(), Some(&Some(1)));
+}

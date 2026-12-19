@@ -88,6 +88,7 @@ impl Args {
 }
 
 /// One message the interface accepts, and how its grains take it.
+#[derive(Clone)]
 struct Entry {
     variant: Variant,
     read: bool,
@@ -470,8 +471,20 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     let interface = &names.interface;
     let accepts = accepts(&names, &entries);
     let wire = wire(&names, &entries);
-    let local = serve(&names, &entries, Flavor::Local);
-    let shared = serve(&names, &entries, Flavor::Shared);
+    let serves: TokenStream = [Turns::Declared, Turns::Reads, Turns::Writes]
+        .into_iter()
+        .flat_map(|turns| {
+            let entries: Vec<Entry> = entries
+                .iter()
+                .cloned()
+                .map(|entry| Entry {
+                    read: turns.read(entry.read),
+                    ..entry
+                })
+                .collect();
+            [Flavor::Local, Flavor::Shared].map(|flavor| serve(&names, &entries, flavor, turns))
+        })
+        .collect();
 
     Ok(quote! {
         #marker
@@ -501,9 +514,7 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
 
         #wire
 
-        #local
-
-        #shared
+        #serves
     })
 }
 
@@ -552,14 +563,7 @@ fn wire(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
         generics,
         ..
     } = names;
-    let wire: Vec<Variant> = entries
-        .iter()
-        .map(|Entry { variant, .. }| Variant {
-            ident: variant.ident.clone(),
-            message: variant.message.clone(),
-            wire: variant.wire.clone(),
-        })
-        .collect();
+    let wire: Vec<Variant> = entries.iter().map(|entry| entry.variant.clone()).collect();
     let decode = mailbox::decode_request(request, generics, krate, interface, &wire);
     let never = never(names, true);
     let encode =
@@ -575,6 +579,36 @@ fn wire(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
 enum Flavor {
     Local,
     Shared,
+}
+
+/// Which turns a grain takes the interface's messages in, the marker type
+/// its `Serve` impl is keyed by.
+#[derive(Clone, Copy)]
+pub(crate) enum Turns {
+    /// Queries as reads, the rest as writes.
+    Declared,
+    /// Every message as a read.
+    Reads,
+    /// Every message as a write.
+    Writes,
+}
+
+impl Turns {
+    const fn read(self, declared: bool) -> bool {
+        match self {
+            Self::Declared => declared,
+            Self::Reads => true,
+            Self::Writes => false,
+        }
+    }
+
+    pub(crate) fn marker(self, krate: &Path) -> TokenStream {
+        match self {
+            Self::Declared => quote!(#krate::runtime::Declared),
+            Self::Reads => quote!(#krate::runtime::Reads),
+            Self::Writes => quote!(#krate::runtime::Writes),
+        }
+    }
 }
 
 /// The traits of one flavor and the generics of its `Serve` impl: the
@@ -666,7 +700,7 @@ fn never(names: &Names<'_>, deref: bool) -> Option<TokenStream> {
 
 /// `LocalServe` or `Serve` of the interface, for every grain whose handlers
 /// take each of its messages.
-fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> TokenStream {
+fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor, turns: Turns) -> TokenStream {
     let Names {
         krate,
         interface,
@@ -674,6 +708,7 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> TokenStream {
         ..
     } = names;
     let runtime = quote!(#krate::runtime);
+    let mode = turns.marker(krate);
     let serving = Serving::new(names, entries, flavor);
     let Serving {
         serve,
@@ -730,7 +765,7 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> TokenStream {
     };
 
     quote! {
-        impl #impl_generics #serve<#grain, #cx, #responder> for #interface #bounds {
+        impl #impl_generics #serve<#grain, #cx, #responder, #mode> for #interface #bounds {
             fn access(request: &Self::Request) -> #runtime::Access {
                 match #scrutinee {
                     #access_reads

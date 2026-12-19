@@ -8,6 +8,7 @@ use syn::Type;
 use syn::parse_quote;
 use syn::punctuated::Punctuated;
 
+use crate::api::Turns;
 use crate::args;
 use crate::args::Krate;
 
@@ -20,23 +21,30 @@ pub(crate) enum Flavor {
     Shared,
 }
 
-/// The teatro crate `#[dispatch(crate = path)]` names.
-fn krate(input: &DeriveInput) -> syn::Result<Krate> {
+/// The teatro crate `#[dispatch(crate = path)]` names, and the turns
+/// `#[dispatch(reads)]` or `#[dispatch(writes)]` take the grain's own
+/// interface in.
+fn options(input: &DeriveInput) -> syn::Result<(Krate, Turns)> {
     let mut krate = Krate::default();
+    let mut turns = Turns::Declared;
     args::each(&input.attrs, "dispatch", |meta| {
         if krate.parse(&meta)? {
-            Ok(())
+        } else if meta.path.is_ident("reads") {
+            turns = Turns::Reads;
+        } else if meta.path.is_ident("writes") {
+            turns = Turns::Writes;
         } else {
-            Err(meta.error("expected `crate`"))
+            return Err(meta.error("expected `crate`, `reads` or `writes`"));
         }
+        Ok(())
     })?;
-    Ok(krate)
+    Ok((krate, turns))
 }
 
 pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenStream> {
-    let krate = krate(input)?;
+    let (krate, turns) = options(input)?;
     let also = interfaces(input)?;
-    let parts = Parts::new(input, flavor, krate.path(), &also);
+    let parts = Parts::new(input, flavor, krate.path(), &also, turns);
     Ok(if also.is_empty() {
         single(&parts)
     } else {
@@ -68,7 +76,7 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
             "list the other interfaces the grain implements: `#[interfaces(LifecycleApi)]`",
         ));
     }
-    let krate = krate(input)?;
+    let (krate, _) = options(input)?;
     let krate = krate.path();
     let runtime = quote!(#krate::runtime);
     let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
@@ -97,17 +105,22 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
 struct Parts<'a> {
     runtime: TokenStream,
     head: TokenStream,
-    serve: TokenStream,
     send: Option<TokenStream>,
     error: TokenStream,
-    interfaces: Vec<Type>,
+    interfaces: Vec<(Type, TokenStream)>,
     krate: &'a Path,
     cx: Ident,
     responder: Ident,
 }
 
 impl<'a> Parts<'a> {
-    fn new(input: &DeriveInput, flavor: Flavor, krate: &'a Path, also: &[Type]) -> Self {
+    fn new(
+        input: &DeriveInput,
+        flavor: Flavor,
+        krate: &'a Path,
+        also: &[Type],
+        turns: Turns,
+    ) -> Self {
         let runtime = quote!(#krate::runtime);
         let (dispatch, serve, send) = match flavor {
             Flavor::Local => (
@@ -127,11 +140,18 @@ impl<'a> Parts<'a> {
         let responder = args::fresh("R", &generics);
         generics.params.push(parse_quote!(#responder));
         let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
-        let interfaces: Vec<Type> = core::iter::once(own).chain(also.iter().cloned()).collect();
+        let declared = Turns::Declared.marker(krate);
+        let interfaces: Vec<(Type, TokenStream)> = core::iter::once((own, turns.marker(krate)))
+            .chain(
+                also.iter()
+                    .map(|interface| (interface.clone(), declared.clone())),
+            )
+            .map(|(interface, mode)| (interface, quote!(#serve<Self, #cx, #responder, #mode>)))
+            .collect();
         let predicates = &mut generics.make_where_clause().predicates;
         predicates.push(parse_quote!(Self: #krate::Grain));
-        for interface in &interfaces {
-            predicates.push(parse_quote!(#interface: #serve<Self, #cx, #responder>));
+        for (interface, serving) in &interfaces {
+            predicates.push(parse_quote!(#interface: #serving));
         }
         if let Flavor::Shared = flavor {
             predicates.push(parse_quote!(#cx: ::core::marker::Send));
@@ -144,7 +164,6 @@ impl<'a> Parts<'a> {
             head: quote!(impl #impl_generics #dispatch<#cx, #responder> for #grain #params #bounds),
             error: quote!(<Self as #krate::Grain>::Error),
             runtime,
-            serve,
             send,
             interfaces,
             krate,
@@ -153,15 +172,10 @@ impl<'a> Parts<'a> {
         }
     }
 
-    /// The `Serve` of `interface` for this grain.
-    fn serving(&self, interface: &Type) -> TokenStream {
-        let Self {
-            serve,
-            cx,
-            responder,
-            ..
-        } = self;
-        quote!(<#interface as #serve<Self, #cx, #responder>>)
+    /// The `Serve` of the interface at `depth` for this grain.
+    fn serving(&self, depth: usize) -> TokenStream {
+        let (interface, serving) = &self.interfaces[depth];
+        quote!(<#interface as #serving>)
     }
 
     /// `inner` at `depth` in the grain's mailbox: `Here(..)` wrapped in
@@ -184,13 +198,12 @@ fn single(parts: &Parts<'_>) -> TokenStream {
         head,
         send,
         error,
-        interfaces,
         krate,
         cx,
         responder,
         ..
     } = parts;
-    let own = parts.serving(&interfaces[0]);
+    let own = parts.serving(0);
     let request = quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request);
     quote! {
         #head {
@@ -249,9 +262,9 @@ fn union(parts: &Parts<'_>) -> TokenStream {
         interfaces
             .iter()
             .enumerate()
-            .map(|(depth, interface)| {
+            .map(|(depth, _)| {
                 let pattern = parts.place(depth, &quote!(r));
-                let body = logic(&parts.serving(interface), depth);
+                let body = logic(&parts.serving(depth), depth);
                 quote!(#pattern => #body,)
             })
             .collect()
@@ -262,8 +275,8 @@ fn union(parts: &Parts<'_>) -> TokenStream {
         let back = parts.place(depth, &quote!(r));
         quote!(#serving::query(self, r, cx, responder).await.map_err(|r| #back))
     });
-    let activated = interfaces.iter().enumerate().map(|(depth, interface)| {
-        let serving = parts.serving(interface);
+    let activated = (0..interfaces.len()).map(|depth| {
+        let serving = parts.serving(depth);
         let wrapped = parts.place(depth, &quote!(r));
         quote!(.or_else(|| #serving::activated().map(|r| #wrapped)))
     });
