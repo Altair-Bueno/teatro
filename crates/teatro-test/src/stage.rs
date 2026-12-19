@@ -27,6 +27,7 @@ use teatro_core::runtime::Pick;
 use teatro_core::runtime::Respond;
 
 use crate::context::StageCx;
+use crate::script::unit;
 
 /// One grain, run turn by turn against a [`StageCx`] that answers what the
 /// grain asks of it with what each turn expects.
@@ -100,7 +101,7 @@ impl<G: Grain, T> Stage<G, T> {
     {
         Turn {
             stage: self,
-            request: <G::Interface as GrainInterface>::Request::from(msg),
+            request: Request::Given(<G::Interface as GrainInterface>::Request::from(msg)),
             checks: Vec::new(),
         }
     }
@@ -118,7 +119,26 @@ impl<G: Grain, T> Stage<G, T> {
     {
         Turn {
             stage: self,
-            request: G::mail(msg),
+            request: Request::Given(G::mail(msg)),
+            checks: Vec::new(),
+        }
+    }
+
+    /// Prepare the turn that timer `name` runs when it fires: the request
+    /// it was started with. Only the timers an expected turn started can
+    /// fire, and each fires once.
+    ///
+    /// # Panics
+    ///
+    /// If no expected turn started a timer called `name`.
+    #[track_caller]
+    pub fn fire(&mut self, name: &'static str) -> Turn<'_, G, T, Fired> {
+        let Some(request) = self.cx.script.timers.fire(name) else {
+            fail(&[format!("no timer `{name}` was started")])
+        };
+        Turn {
+            stage: self,
+            request: Request::Fired(name, request),
             checks: Vec::new(),
         }
     }
@@ -162,6 +182,23 @@ impl<G: Grain, T> Stage<G, T> {
     }
 }
 
+/// What a turn hands the grain: a request the test built, or the request
+/// a timer delivers when it fires.
+enum Request<Q> {
+    Given(Q),
+    Fired(&'static str, Box<dyn Any + Send>),
+}
+
+/// The message of a turn a timer runs. Whatever the grain replies to a
+/// timer goes nowhere, so the turn's reply is `()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fired;
+
+impl Message for Fired {
+    const NAME: &'static str = "teatro.test.fired";
+    type Reply = ();
+}
+
 /// A test of the outcome of a turn, run once the turn ends.
 type Check<'s, R, E> = Box<dyn FnOnce(&Ran<R, E>) -> Option<String> + Send + 's>;
 
@@ -177,7 +214,7 @@ pub struct Turn<
     Q = <<G as Grain>::Interface as GrainInterface>::Request,
 > {
     pub(crate) stage: &'s mut Stage<G, T>,
-    request: Q,
+    request: Request<Q>,
     checks: Vec<Check<'s, M::Reply, G::Error>>,
 }
 
@@ -290,7 +327,10 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
         } = self;
         stage.cx.persistence = None;
         let mut slot = Slot::default();
-        let mailbox = G::Mailbox::from(request);
+        let (mailbox, fired) = match request {
+            Request::Given(request) => (G::Mailbox::from(request), false),
+            Request::Fired(name, request) => (fired::<G, _, _, _>(name, request), true),
+        };
         let access = G::access(&mailbox);
         let result = match access {
             Access::Read => match G::read(&stage.grain, mailbox, &mut stage.cx, &mut slot).await {
@@ -309,6 +349,13 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
         };
         let mut failures = stage.cx.script.finish();
         let result = match result {
+            Ok(()) if fired => {
+                drop(slot.take_any());
+                match unit::<M::Reply>() {
+                    Some(reply) => Ok(reply),
+                    None => unreachable!("a fired turn replies ()"),
+                }
+            }
             Ok(()) => match slot.take::<M::Reply>() {
                 Some(reply) => Ok(reply),
                 None => fail(&[format!(
@@ -332,6 +379,24 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
             fail(&failures);
         }
         ran
+    }
+}
+
+/// The request of a fired timer in the grain's mailbox: started with
+/// either the mailbox itself or the requests of the grain's interface.
+#[track_caller]
+fn fired<G, C, R, F>(name: &str, request: Box<dyn Any + Send>) -> G::Mailbox
+where
+    G: Drive<C, R, F>,
+{
+    match request.downcast::<G::Mailbox>() {
+        Ok(mailbox) => *mailbox,
+        Err(request) => match request.downcast::<<G::Interface as GrainInterface>::Request>() {
+            Ok(request) => G::Mailbox::from(*request),
+            Err(_) => fail(&[format!(
+                "timer `{name}` delivers what the grain does not take"
+            )]),
+        },
     }
 }
 
@@ -415,7 +480,7 @@ pub enum Local {}
 /// or [`Local`].
 pub trait Drive<C, R, F>: Grain {
     /// The requests the grain takes.
-    type Mailbox: From<<Self::Interface as GrainInterface>::Request>;
+    type Mailbox: From<<Self::Interface as GrainInterface>::Request> + 'static;
 
     /// Whether `request` needs a write turn.
     fn access(request: &Self::Mailbox) -> Access;
@@ -441,7 +506,7 @@ const fn shared<F: Future + Send>(future: F) -> F {
     future
 }
 
-impl<G: Dispatch<C, R>, C, R> Drive<C, R, Shared> for G {
+impl<G: Dispatch<C, R, Mailbox: 'static>, C, R> Drive<C, R, Shared> for G {
     type Mailbox = <G as Dispatch<C, R>>::Mailbox;
 
     fn access(request: &Self::Mailbox) -> Access {
@@ -467,7 +532,7 @@ impl<G: Dispatch<C, R>, C, R> Drive<C, R, Shared> for G {
     }
 }
 
-impl<G: LocalDispatch<C, R>, C, R> Drive<C, R, Local> for G {
+impl<G: LocalDispatch<C, R, Mailbox: 'static>, C, R> Drive<C, R, Local> for G {
     type Mailbox = <G as LocalDispatch<C, R>>::Mailbox;
 
     fn access(request: &Self::Mailbox) -> Access {

@@ -23,8 +23,8 @@ use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::OnSilo;
 use teatro::Outcome;
+use teatro::Persistence;
 use teatro::Query;
 use teatro::Worker;
 use teatro::runtime;
@@ -42,13 +42,13 @@ use teatro::runtime::EncodeMail;
 use teatro::runtime::EncodeRequest as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Pick;
-use teatro::runtime::Respond;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
 use teatro::system::SetTimer;
-use teatro::system::Start;
-use teatro::system::TimerApi;
+use teatro::testing::Local;
+use teatro::testing::Slot;
+use teatro::testing::Stage;
 
 #[teatro::interface(
     name = "test.counter",
@@ -81,7 +81,7 @@ impl From<(u8, Result<u32, NoReply>)> for Got {
     }
 }
 
-type Request = <Counter as runtime::LocalDispatch<(), Replies>>::Mailbox;
+type Request = <Counter as runtime::LocalDispatch<(), Slot>>::Mailbox;
 
 /// `msg` in the mailbox of [`Counter`], as a request of its own interface.
 fn mail(msg: impl Into<<CounterApi as GrainInterface>::Request>) -> Request {
@@ -175,28 +175,6 @@ impl<C> LocalHandle<Activated, C> for Counter {
 impl<C> LocalQuery<Get, C> for Counter {
     fn query(&self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.total))
-    }
-}
-
-/// The replies a turn sent, in order.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Replies(Vec<Option<u32>>);
-
-impl Respond<Add> for Replies {
-    fn respond(&mut self, reply: u32) {
-        self.0.push(Some(reply));
-    }
-}
-
-impl Respond<Get> for Replies {
-    fn respond(&mut self, reply: u32) {
-        self.0.push(Some(reply));
-    }
-}
-
-impl<M: Message<Reply = ()>> Respond<M> for Replies {
-    fn respond(&mut self, (): ()) {
-        self.0.push(None);
     }
 }
 
@@ -321,7 +299,7 @@ fn messages_that_cross_silos_are_named() {
 
 #[test]
 fn queries_are_reads_and_the_rest_writes() {
-    let access = <Counter as runtime::LocalDispatch<(), Replies>>::access;
+    let access = <Counter as runtime::LocalDispatch<(), Slot>>::access;
     assert_eq!(access(&mail(Get)), Access::Read);
     assert_eq!(access(&mail(Add { n: 1 })), Access::Write);
     assert_eq!(access(&mail(Poke)), Access::Write);
@@ -331,35 +309,26 @@ fn queries_are_reads_and_the_rest_writes() {
 #[test]
 fn implementing_the_lifecycle_makes_activated_the_first_turn() {
     assert_eq!(
-        <Counter as runtime::LocalDispatch<(), Replies>>::activated(),
+        <Counter as runtime::LocalDispatch<(), Slot>>::activated(),
         Some(activated())
     );
 }
 
 #[test]
 fn write_turns_run_every_handler_and_reply() {
-    let mut counter = Counter::default();
-    let mut replies = Replies::default();
-    let mut cx = ();
-    let requests: [Request; 6] = [
-        activated(),
-        mail(Add { n: 2 }),
-        mail(Add { n: 3 }),
-        mail(Get),
-        mail(Got {
-            from: 1,
-            count: Ok(9),
-        }),
-        mail(Poke),
-    ];
-    for request in requests {
-        let turn = runtime::LocalDispatch::dispatch(&mut counter, request, &mut cx, &mut replies);
-        assert_eq!(pollster::block_on(turn), Ok(()));
-    }
-    assert_eq!(
-        replies,
-        Replies(vec![None, Some(2), Some(5), Some(5), None, None])
-    );
+    let mut stage = Stage::<Counter>::new(1);
+    stage.deliver(runtime::activated()).replies(()).run();
+    stage.on(Add { n: 2 }).replies(2).run();
+    stage.on(Add { n: 3 }).replies(5).run();
+    stage.on(Get).replies(5).only_reads().run();
+    let got = Got {
+        from: 1,
+        count: Ok(9),
+    };
+    stage.on(got).replies(()).run();
+    stage.on(Poke).replies(()).run();
+
+    let counter = stage.grain();
     assert_eq!((counter.activations, counter.pokes), (1, 1));
     assert_eq!(
         counter.heard,
@@ -372,16 +341,14 @@ fn write_turns_run_every_handler_and_reply() {
 
 #[test]
 fn failed_handlers_send_no_reply() {
-    let mut counter = Counter {
+    let counter = Counter {
         total: u32::MAX,
         ..Counter::default()
     };
-    let mut replies = Replies::default();
-    let mut cx = ();
-    let turn =
-        runtime::LocalDispatch::dispatch(&mut counter, mail(Add { n: 1 }), &mut cx, &mut replies);
-    assert_eq!(pollster::block_on(turn), Err(NoReply));
-    assert_eq!(replies, Replies::default());
+    Stage::with(counter, 1)
+        .on(Add { n: 1 })
+        .fails(NoReply)
+        .run();
 }
 
 #[test]
@@ -390,20 +357,17 @@ fn read_turns_answer_queries_and_hand_writes_back() {
         total: 4,
         ..Counter::default()
     };
-    let mut replies = Replies::default();
+    let mut slot = Slot::default();
     let mut cx = ();
     let mut query = |request: Request| {
         pollster::block_on(runtime::LocalDispatch::query(
-            &counter,
-            request,
-            &mut cx,
-            &mut replies,
+            &counter, request, &mut cx, &mut slot,
         ))
     };
     assert_eq!(query(mail(Get)), Ok(Ok(())));
     assert_eq!(query(activated()), Err(activated()));
     assert_eq!(query(mail(Add { n: 1 })), Err(mail(Add { n: 1 })));
-    assert_eq!(replies, Replies(vec![Some(4)]));
+    assert_eq!(slot.take::<u32>(), Some(4));
 }
 
 /// A grain for work-stealing executors.
@@ -440,24 +404,19 @@ fn assert_send<T: Send>(value: T) -> T {
 
 #[test]
 fn shared_turns_are_send() {
-    let mut grain = Shared(6);
-    let mut replies = Replies::default();
-    let mut cx = ();
-    let turn = assert_send(runtime::Dispatch::dispatch(
-        &mut grain,
-        Get.into(),
-        &mut cx,
-        &mut replies,
-    ));
-    assert_eq!(pollster::block_on(turn), Ok(()));
+    Stage::with(Shared(6), 1)
+        .on(Get)
+        .replies(6)
+        .only_reads()
+        .run::<teatro::testing::Shared>();
+    let (mut cx, mut slot) = ((), Slot::default());
     let turn = assert_send(runtime::Dispatch::query(
-        &grain,
+        &Shared(6),
         Add { n: 1 }.into(),
         &mut cx,
-        &mut replies,
+        &mut slot,
     ));
     assert_eq!(pollster::block_on(turn), Err(Add { n: 1 }.into()));
-    assert_eq!(replies, Replies(vec![Some(6)]));
 }
 
 trait Fruit: 'static {}
@@ -502,24 +461,11 @@ impl<F: Fruit, C> LocalHandle<Put<F>, C> for Basket<F> {
     }
 }
 
-impl<F: Fruit> Respond<Put<F>> for Replies {
-    fn respond(&mut self, reply: u32) {
-        self.0.push(Some(reply));
-    }
-}
-
 #[test]
 fn generic_interfaces_serve_their_grains() {
-    let mut basket = Basket::<Apple>(1, PhantomData);
-    let mut replies = Replies::default();
-    let mut cx = ();
-    let requests: [<BasketApi<Apple> as GrainInterface>::Request; 2] =
-        [Add { n: 2 }.into(), Put(PhantomData).into()];
-    for request in requests {
-        let turn = runtime::LocalDispatch::dispatch(&mut basket, request, &mut cx, &mut replies);
-        assert_eq!(pollster::block_on(turn), Ok(()));
-    }
-    assert_eq!(replies, Replies(vec![Some(3), Some(4)]));
+    let mut stage = Stage::with(Basket::<Apple>(1, PhantomData), ());
+    stage.on(Add { n: 2 }).replies(3).run();
+    stage.on(Put(PhantomData)).replies(4).run();
 }
 
 #[teatro::interface(name = "test.lookup", version = 1, key = (), placement = Anywhere)]
@@ -543,25 +489,36 @@ impl<C: Send> Query<Look, C> for Lookup {
     }
 }
 
-impl Respond<Look> for Replies {
-    fn respond(&mut self, reply: u32) {
-        self.0.push(Some(reply));
-    }
+/// A runtime may run any request as a write turn: queries answer there
+/// too.
+#[test]
+fn write_turns_answer_queries_too() {
+    let (mut cx, mut slot) = ((), Slot::default());
+    let mut counter = Counter {
+        total: 7,
+        ..Counter::default()
+    };
+    let local = runtime::LocalDispatch::dispatch(&mut counter, mail(Get), &mut cx, &mut slot);
+    assert_eq!(pollster::block_on(local), Ok(()));
+    assert_eq!(slot.take::<u32>(), Some(7));
+    let mut lookup = Lookup(8);
+    let shared = assert_send(runtime::Dispatch::dispatch(
+        &mut lookup,
+        Look.into(),
+        &mut cx,
+        &mut slot,
+    ));
+    assert_eq!(pollster::block_on(shared), Ok(()));
+    assert_eq!(slot.take::<u32>(), Some(8));
 }
 
 #[test]
 fn query_only_interfaces_serve_shared_grains() {
-    let mut grain = Lookup(8);
-    let mut replies = Replies::default();
-    let mut cx = ();
-    let turn = assert_send(runtime::Dispatch::dispatch(
-        &mut grain,
-        Look.into(),
-        &mut cx,
-        &mut replies,
-    ));
-    assert_eq!(pollster::block_on(turn), Ok(()));
-    assert_eq!(replies, Replies(vec![Some(8)]));
+    Stage::with(Lookup(8), ())
+        .on(Look)
+        .replies(8)
+        .only_reads()
+        .run();
 }
 
 #[teatro::interface(name = "test.silent", version = 1, key = (), placement = Anywhere)]
@@ -578,7 +535,7 @@ impl Grain for Silent {
 #[test]
 fn interfaces_without_messages_serve_their_grains() {
     assert_eq!(SilentApi::NAME, "test.silent");
-    assert!(<Silent as runtime::LocalDispatch<(), Replies>>::activated().is_none());
+    assert!(<Silent as runtime::LocalDispatch<(), Slot>>::activated().is_none());
 }
 
 #[teatro::interface(name = "test.pinger", version = 1, key = (), placement = Anywhere)]
@@ -586,6 +543,9 @@ trait PingerApi {
     fn ping() -> u32;
     #[query]
     fn pings() -> u32;
+    /// Tick once, and tock every two seconds.
+    #[local]
+    fn arm();
 }
 
 #[teatro::interface(private)]
@@ -660,65 +620,28 @@ impl<C: Send> Handle<Activated, C> for Pinger {
     }
 }
 
-impl Respond<Ping> for Replies {
-    fn respond(&mut self, reply: u32) {
-        self.0.push(Some(reply));
+impl<C: SetTimer<Self>> Handle<Arm, C> for Pinger {
+    async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), NoReply> {
+        cx.after("tick", Duration::from_secs(1), Tick).await?;
+        cx.every("tock", Duration::ZERO, Duration::from_secs(2), Tock)
+            .await
     }
 }
-
-impl Respond<Pings> for Replies {
-    fn respond(&mut self, reply: u32) {
-        self.0.push(Some(reply));
-    }
-}
-
-type PingerMail = <Pinger as runtime::Dispatch<(), Replies>>::Mailbox;
 
 #[test]
 fn shared_grains_serve_every_interface_they_implement() {
-    let mut grain = Pinger::default();
-    let mut replies = Replies::default();
-    let mut cx = ();
-    let first = <Pinger as runtime::Dispatch<(), Replies>>::activated().unwrap();
-    let requests: [PingerMail; 4] = [
-        first,
-        Also::Here(Ping.into()),
-        Pinger::mail(Tick),
-        Also::Here(Pings.into()),
-    ];
-    for request in requests {
-        let turn = assert_send(runtime::Dispatch::dispatch(
-            &mut grain,
-            request,
-            &mut cx,
-            &mut replies,
-        ));
-        assert_eq!(pollster::block_on(turn), Ok(()));
-    }
-    let tick: PingerMail = Pinger::mail(Tick);
-    assert_eq!(
-        <Pinger as runtime::Dispatch<(), Replies>>::access(&tick),
-        Access::Write
-    );
-    let handed_back = assert_send(runtime::Dispatch::query(
-        &grain,
-        tick,
-        &mut cx,
-        &mut replies,
-    ));
-    assert!(pollster::block_on(handed_back).is_err());
-    let read = assert_send(runtime::Dispatch::query(
-        &grain,
-        Also::Here(Pings.into()),
-        &mut cx,
-        &mut replies,
-    ));
-    assert!(matches!(pollster::block_on(read), Ok(Ok(()))));
+    let mut stage = Stage::<Pinger>::new(());
+    stage.deliver(runtime::activated()).replies(()).run();
+    stage.on(Ping).replies(1).run();
+    stage
+        .deliver(Tick)
+        .replies(())
+        .persists(Persistence::Save)
+        .run();
+    stage.on(Pings).replies(1).only_reads().run();
+
+    let grain = stage.grain();
     assert_eq!((grain.pings, grain.ticks, grain.activations), (1, 1, 1));
-    assert_eq!(
-        replies,
-        Replies(vec![None, Some(1), None, Some(1), Some(1)])
-    );
 }
 
 /// A generic grain with the lifecycle besides its interface.
@@ -758,74 +681,27 @@ fn private_interfaces_are_named_after_their_module() {
     assert_eq!(Tock::NAME, "test.pinger.tock");
 }
 
-/// The context of a [`Pinger`], keeping the timers it starts.
-struct PingerCx(
-    GrainId<PingerApi>,
-    Vec<(&'static str, Start<PingerApi, PingerMail>)>,
-);
-
-impl Activation for PingerCx {
-    type Interface = PingerApi;
-
-    fn id(&self) -> &GrainId<PingerApi> {
-        &self.0
-    }
-}
-
-impl OnSilo<TimerApi<PingerApi, PingerMail>, Start<PingerApi, PingerMail>> for PingerCx {
-    fn call_local(
-        &mut self,
-        (_, name): &(GrainId<PingerApi>, &'static str),
-        start: Start<PingerApi, PingerMail>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.1.push((name, start));
-        ready(Ok(()))
-    }
-}
-
-/// What a handler of [`Pinger`] would do: tick once, and tock every two
-/// seconds.
-async fn start_timers<C: SetTimer<Pinger>>(cx: &mut C) -> Result<(), NoReply> {
-    cx.after("tick", Duration::from_secs(1), Tick).await?;
-    cx.every("tock", Duration::ZERO, Duration::from_secs(2), Tock)
-        .await
-}
-
 #[test]
 fn shared_grains_set_timers_for_their_private_messages() {
-    let mut cx = PingerCx(GrainId::new(()), Vec::new());
-    assert_eq!(
-        pollster::block_on(assert_send(start_timers(&mut cx))),
-        Ok(())
-    );
-    let mut grain = Pinger::default();
-    let mut replies = Replies::default();
-    let mut unit = ();
-    assert_eq!(
-        cx.1.iter()
-            .map(|(name, start)| (*name, start.period))
-            .collect::<Vec<_>>(),
-        [("tick", None), ("tock", Some(Duration::from_secs(2)))]
-    );
-    for (_, start) in cx.1 {
-        let turn = runtime::Dispatch::dispatch(&mut grain, start.request, &mut unit, &mut replies);
-        assert_eq!(pollster::block_on(turn), Ok(()));
-    }
-    assert_eq!(grain.ticks, 11);
+    let mut stage = Stage::<Pinger>::new(());
+    stage
+        .on(Arm)
+        .sets_timer("tick", Duration::from_secs(1), None)
+        .sets_timer("tock", Duration::ZERO, Some(Duration::from_secs(2)))
+        .replies(())
+        .run();
+
+    stage.fire("tick").run();
+    stage.fire("tock").run();
+
+    assert_eq!(stage.grain().ticks, 11);
 }
 
 #[test]
 fn generic_grains_serve_the_lifecycle_too() {
-    let mut grain = Crate::<Apple>(0, PhantomData);
-    let mut replies = Replies::default();
-    let mut cx = ();
-    let first = <Crate<Apple> as runtime::LocalDispatch<(), Replies>>::activated().unwrap();
-    let requests = [first, Also::Here(Add { n: 1 }.into())];
-    for request in requests {
-        let turn = runtime::LocalDispatch::dispatch(&mut grain, request, &mut cx, &mut replies);
-        assert_eq!(pollster::block_on(turn), Ok(()));
-    }
-    assert_eq!(replies, Replies(vec![None, Some(101)]));
+    let mut stage = Stage::with(Crate::<Apple>(0, PhantomData), ());
+    stage.deliver(runtime::activated()).replies(()).run();
+    stage.on(Add { n: 1 }).replies(101).run();
 }
 
 #[test]
@@ -1018,17 +894,11 @@ impl<C: Send> Query<Add, C> for Relay {
 
 #[test]
 fn accepted_messages_can_be_queries() {
-    let relay = Relay;
-    let mut replies = Replies::default();
-    let request: RelayApiRequest = Add { n: 4 }.into();
-    assert_eq!(
-        <Relay as runtime::Dispatch<(), Replies>>::access(&request),
-        Access::Read
-    );
-    let mut cx = ();
-    let turn = runtime::Dispatch::query(&relay, request, &mut cx, &mut replies);
-    assert_eq!(pollster::block_on(turn), Ok(Ok(())));
-    assert_eq!(replies, Replies(vec![Some(8)]));
+    Stage::<Relay>::new(())
+        .on(Add { n: 4 })
+        .replies(8)
+        .only_reads()
+        .run();
 }
 
 /// Takes the writes of its interface side by side, as a store over a remote
@@ -1089,27 +959,23 @@ impl<C> LocalHandle<Look, C> for Tallied {
 
 #[test]
 fn grains_can_take_every_message_as_a_read_or_a_write() {
-    let mut cx = ();
-    let mut replies = Replies::default();
-    let request = || -> <BasketApi<Apple> as GrainInterface>::Request { Add { n: 1 }.into() };
-    assert_eq!(
-        <Remote as runtime::Dispatch<(), Replies>>::access(&request()),
-        Access::Read
-    );
-    let shared = runtime::Dispatch::query(&Remote, request(), &mut cx, &mut replies);
-    assert!(matches!(pollster::block_on(shared), Ok(Ok(()))));
-    let local = runtime::LocalDispatch::query(&Remote, request(), &mut cx, &mut replies);
-    assert!(matches!(pollster::block_on(local), Ok(Ok(()))));
-    assert_eq!(replies, Replies(vec![Some(11), Some(21)]));
+    let mut remote = Stage::with(Remote, ());
+    remote
+        .on(Add { n: 1 })
+        .replies(11)
+        .only_reads()
+        .run::<teatro::testing::Shared>();
+    remote
+        .on(Add { n: 1 })
+        .replies(21)
+        .only_reads()
+        .run::<Local>();
 
-    let mut tallied = Tallied(0);
-    assert_eq!(
-        <Tallied as runtime::LocalDispatch<(), Replies>>::access(&Look.into()),
-        Access::Write
-    );
-    let turn = runtime::LocalDispatch::dispatch(&mut tallied, Look.into(), &mut cx, &mut replies);
-    assert_eq!(pollster::block_on(turn), Ok(()));
-    assert_eq!(replies.0.last(), Some(&Some(1)));
+    Stage::with(Tallied(0), ())
+        .on(Look)
+        .replies(1)
+        .persists(Persistence::Save)
+        .run();
 }
 
 #[teatro::interface(name = "test.handoff", version = 1, key = (), placement = Anywhere)]
@@ -1138,21 +1004,12 @@ impl<C> LocalHandle<Hand, C> for Holder {
     }
 }
 
-impl Respond<Hand> for Replies {
-    fn respond(&mut self, reply: u32) {
-        self.0.push(Some(reply));
-    }
-}
-
 #[test]
 fn interfaces_may_take_messages_that_are_not_send() {
-    let mut cx = ();
-    let mut replies = Replies::default();
-    let request = Hand { token: Rc::new(5) }.into();
-    let mut holder = Holder;
-    let turn = runtime::LocalDispatch::dispatch(&mut holder, request, &mut cx, &mut replies);
-    assert_eq!(pollster::block_on(turn), Ok(()));
-    assert_eq!(replies, Replies(vec![Some(5)]));
+    Stage::with(Holder, ())
+        .on(Hand { token: Rc::new(5) })
+        .replies(5)
+        .run();
 }
 
 /// Bound by its `Grain` impl only, as `Basket` is, on work-stealing
@@ -1189,17 +1046,10 @@ impl<F: Fruit, C: Send> Handle<Put<F>, C> for SharedBasket<F> {
 
 #[test]
 fn generic_grains_serve_shared_executors() {
-    let mut basket = SharedBasket::<Apple>(1, PhantomData);
-    let mut replies = Replies::default();
-    let mut cx = ();
-    let turn = assert_send(runtime::Dispatch::dispatch(
-        &mut basket,
-        Add { n: 2 }.into(),
-        &mut cx,
-        &mut replies,
-    ));
-    assert_eq!(pollster::block_on(turn), Ok(()));
-    assert_eq!(replies, Replies(vec![Some(3)]));
+    Stage::with(SharedBasket::<Apple>(1, PhantomData), ())
+        .on(Add { n: 2 })
+        .replies(3)
+        .run();
 }
 
 /// Shared only when what it holds is, as grains over a silo's channels are.
@@ -1225,14 +1075,14 @@ impl<T: 'static, C> LocalQuery<Look, C> for Holding<T> {
 
 #[test]
 fn grains_are_shared_only_when_what_they_hold_is() {
-    let mut cx = ();
-    let mut replies = Replies::default();
-    let shared = runtime::Dispatch::query(&Holding(0_u8), Look.into(), &mut cx, &mut replies);
-    assert!(matches!(pollster::block_on(shared), Ok(Ok(()))));
-    let local = Holding(Rc::new(0_u8));
-    let turn = runtime::LocalDispatch::query(&local, Look.into(), &mut cx, &mut replies);
-    assert!(matches!(pollster::block_on(turn), Ok(Ok(()))));
-    assert_eq!(replies, Replies(vec![Some(1), Some(2)]));
+    Stage::with(Holding(0_u8), ())
+        .on(Look)
+        .replies(1)
+        .run::<teatro::testing::Shared>();
+    Stage::with(Holding(Rc::new(0_u8)), ())
+        .on(Look)
+        .replies(2)
+        .run();
 }
 
 #[teatro::interface(name = "test.hollow", version = 1, key = (), placement = Anywhere)]
@@ -1249,7 +1099,7 @@ impl Grain for Hollow {
 #[test]
 fn generic_interfaces_without_messages_serve_their_grains() {
     assert_eq!(<HollowApi<u8> as GrainInterface>::NAME, "test.hollow");
-    assert!(<Hollow as runtime::Dispatch<(), Replies>>::activated().is_none());
+    assert!(<Hollow as runtime::Dispatch<(), Slot>>::activated().is_none());
 }
 
 /// Implements only its own interface, yet has a grain's mailbox, so that
@@ -1272,9 +1122,6 @@ impl<C> LocalQuery<Look, C> for Alone {
 #[test]
 fn grains_may_implement_their_own_interface_alone() {
     let mail: Also<LookupApiRequest, core::convert::Infallible> = Alone::mail(Look);
-    let mut cx = ();
-    let mut replies = Replies::default();
-    let turn = runtime::LocalDispatch::query(&Alone(4), mail, &mut cx, &mut replies);
-    assert!(matches!(pollster::block_on(turn), Ok(Ok(()))));
-    assert_eq!(replies, Replies(vec![Some(4)]));
+    assert!(matches!(mail, Also::Here(LookupApiRequest::Look(Look))));
+    Stage::with(Alone(4), ()).deliver(Look).replies(4).run();
 }

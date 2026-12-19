@@ -27,7 +27,6 @@ use cloud_to_things_edge::device::DeviceError;
 use cloud_to_things_edge::device::HvacBus;
 use cloud_to_things_edge::device::TEMPERATURE_REGISTER;
 use cloud_to_things_edge::device::VERIFY_TIMER;
-use cloud_to_things_edge::device::VerifyPower;
 use cloud_to_things_edge::sensor::SAMPLE_TIMER;
 use cloud_to_things_edge::sensor::Sensor;
 use embedded_hal_async::i2c::ErrorKind;
@@ -138,11 +137,11 @@ fn a_device_reading_back_restores_a_unit_that_drifted() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
     stage
         .on(SetPower { power: Power::On })
-        .accepts(|_| true)
+        .sets_timer(VERIFY_TIMER, READ_BACK, None)
         .run();
     force_unit(&mut stage, Power::Off);
 
-    stage.deliver(VerifyPower).replies(()).run();
+    stage.fire(VERIFY_TIMER).run();
 
     assert_eq!(unit(&mut stage), Ok(Ok(Power::On)));
     stage.on(GetPower).replies(Some(Power::On)).run();
@@ -167,12 +166,12 @@ fn a_device_fails_when_the_unit_reports_garbage() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
     stage
         .on(SetPower { power: Power::On })
-        .accepts(|_| true)
+        .sets_timer(VERIFY_TIMER, READ_BACK, None)
         .run();
     stage.hosts(KITCHEN, HvacBus::new(Registers([0xff; 256]), UNIT));
 
     stage
-        .deliver(VerifyPower)
+        .fire(VERIFY_TIMER)
         .fails(DeviceError::Unit(UnitFault::InvalidReading))
         .persists(Persistence::Save)
         .run();

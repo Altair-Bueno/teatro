@@ -101,7 +101,7 @@ impl fmt::Display for Kind {
 
 type Matches<A> = Box<dyn Fn(&A) -> Result<(), String> + Send>;
 
-type Answer<A, R> = Box<dyn FnOnce(A) -> R + Send>;
+type Answer<A, R> = Box<dyn FnOnce(A, &mut Timers) -> R + Send>;
 
 /// One expected request: whether a request matches it, and the answer it
 /// gets. `A` is what the grain passed, `R` what it gets back.
@@ -124,6 +124,25 @@ pub(crate) struct Script {
     expected: VecDeque<Expected>,
     accepts: Vec<Filter>,
     failures: Vec<String>,
+    pub(crate) timers: Timers,
+}
+
+/// The timers expected turns started, each with the request it delivers.
+#[derive(Default)]
+pub(crate) struct Timers(Vec<(&'static str, Box<dyn Any + Send>)>);
+
+impl Timers {
+    /// Start timer `name`, replacing any timer of that name.
+    pub(crate) fn start(&mut self, name: &'static str, request: Box<dyn Any + Send>) {
+        self.0.retain(|(started, _)| *started != name);
+        self.0.push((name, request));
+    }
+
+    /// The request timer `name` delivers, if it was started.
+    pub(crate) fn fire(&mut self, name: &str) -> Option<Box<dyn Any + Send>> {
+        let at = self.0.iter().position(|(started, _)| *started == name)?;
+        Some(self.0.remove(at).1)
+    }
 }
 
 impl fmt::Debug for Script {
@@ -132,6 +151,7 @@ impl fmt::Debug for Script {
             .field("expected", &self.expected.len())
             .field("accepts", &self.accepts.len())
             .field("failures", &self.failures)
+            .field("timers", &self.timers.0.len())
             .finish()
     }
 }
@@ -142,6 +162,16 @@ impl Script {
         description: String,
         matches: impl Fn(&A) -> Result<(), String> + Send + 'static,
         answer: impl FnOnce(A) -> R + Send + 'static,
+    ) {
+        self.expect_with_timers(description, matches, move |args, _| answer(args));
+    }
+
+    /// [`expect`](Self::expect) a request whose answer may set a timer.
+    pub(crate) fn expect_with_timers<A: 'static, R: 'static>(
+        &mut self,
+        description: String,
+        matches: impl Fn(&A) -> Result<(), String> + Send + 'static,
+        answer: impl FnOnce(A, &mut Timers) -> R + Send + 'static,
     ) {
         let rule: Rule<A, R> = Rule {
             matches: Box::new(matches),
@@ -187,7 +217,7 @@ impl Script {
                     .pop_front()
                     .map(|next| next.rule.downcast::<Rule<A, R>>())
                 {
-                    return (rule.answer)(args);
+                    return (rule.answer)(args, &mut self.timers);
                 }
                 unreachable!("the next rule was just matched")
             }

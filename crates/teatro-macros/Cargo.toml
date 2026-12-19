@@ -26,5 +26,5 @@ syn = { workspace = true, features = [
 workspace = true
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["macros"] }
+teatro = { workspace = true, features = ["macros", "testing"] }
 pollster = { workspace = true }

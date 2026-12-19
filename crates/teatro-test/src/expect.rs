@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString as _;
@@ -369,7 +370,7 @@ impl<G: Grain, T, M: Message, Req> Turn<'_, G, T, M, Req> {
     }
 
     fn timer<Q: Send + 'static>(
-        self,
+        mut self,
         name: &'static str,
         due: Duration,
         period: Option<Duration>,
@@ -378,10 +379,25 @@ impl<G: Grain, T, M: Message, Req> Turn<'_, G, T, M, Req> {
         <G::Interface as GrainInterface>::Key: Send,
     {
         let key = (self.stage.grain_id().clone(), name);
-        self.calls_local_where::<TimerApi<G::Interface, Q>, Start<G::Interface, Q>>(
-            &key,
-            move |start| start.due == due && start.period == period,
-            Ok(()),
-        )
+        let description = format!(
+            "{} {name} due after {due:?}, then every {period:?}",
+            call_local_effect::<TimerApi<G::Interface, Q>, Start<G::Interface, Q>>(&key)
+        );
+        self.cx().script.expect_with_timers::<
+            CalledLocal<TimerApi<G::Interface, Q>, Start<G::Interface, Q>>,
+            LocalAnswer<Start<G::Interface, Q>>,
+        >(
+            description,
+            move |(timer, start, PhantomData)| {
+                equal("the timer", timer, &key)?;
+                equal("the delay", &start.due, &due)?;
+                equal("the period", &start.period, &period)
+            },
+            move |(_, start, PhantomData), timers| {
+                timers.start(name, Box::new(start.request));
+                Ok(())
+            },
+        );
+        self
     }
 }

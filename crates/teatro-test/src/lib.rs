@@ -31,6 +31,7 @@ pub use context::StageCx;
 pub use script::Effect;
 pub use script::Kind;
 pub use stage::Drive;
+pub use stage::Fired;
 pub use stage::Local;
 pub use stage::Ran;
 pub use stage::Shared;
