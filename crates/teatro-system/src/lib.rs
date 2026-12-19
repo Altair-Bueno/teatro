@@ -72,6 +72,8 @@ pub use store::Save;
 pub use store::Saved;
 pub use store::StoreApi;
 pub use store::StoreRequest;
+pub use timer::LocalSetTimer;
+pub use timer::SetTimer;
 pub use timer::Start;
 pub use timer::Stop;
 pub use timer::TimerApi;
