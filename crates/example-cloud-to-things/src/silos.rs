@@ -230,13 +230,7 @@ macro_rules! silo {
             }
         }
 
-        $(
-            impl teatro_silo::Route<$interface> for $name {
-                fn host(&self) -> &teatro_silo::Host<$interface, Self> {
-                    &self.$field
-                }
-            }
-        )+
+        teatro_silo::routes!($name { $($interface => $field),+ });
     };
 }
 

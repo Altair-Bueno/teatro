@@ -1804,26 +1804,15 @@ fn a_call_reply_travels_back_through_both_routers() {
 }
 
 /// A test-only interface with a message that cannot leave the process.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(name = "test.shard", version = 1, key = u8, request = Handoff, placement = Anywhere)]
 enum ShardApi {}
-
-impl GrainInterface for ShardApi {
-    const NAME: &'static str = "test.shard";
-    const VERSION: u16 = 1;
-    type Key = u8;
-    type Request = Handoff;
-    type Placement = Anywhere;
-}
 
 /// Hands an in-process resource to another grain: neither `Send` nor
 /// encodable.
-#[derive(Debug)]
+#[derive(Debug, Message)]
+#[message(name = "test.shard.handoff", reply = ())]
 struct Handoff(Rc<()>);
-
-impl Message for Handoff {
-    const NAME: &'static str = "test.shard.handoff";
-    type Reply = ();
-}
 
 impl Accepts<Handoff> for ShardApi {}
 
@@ -1981,27 +1970,22 @@ fn locate_prefers_a_silo_at_or_above_the_callers_version() {
 }
 
 /// A test-only operator console that watches dead letters.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "test.operator",
+    version = 1,
+    key = u8,
+    request = LetterReceived,
+    placement = Anywhere,
+)]
 enum OperatorApi {}
 
-impl GrainInterface for OperatorApi {
-    const NAME: &'static str = "test.operator";
-    const VERSION: u16 = 1;
-    type Key = u8;
-    type Request = LetterReceived;
-    type Placement = Anywhere;
-}
-
 /// A dead letter, delivered with the shift the console subscribed for.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "test.operator.letter_received", reply = ())]
 struct LetterReceived {
     shift: u8,
     letter: DeviceDisconnected,
-}
-
-impl Message for LetterReceived {
-    const NAME: &'static str = "test.operator.letter_received";
-    type Reply = ();
 }
 
 impl Accepts<LetterReceived> for OperatorApi {}

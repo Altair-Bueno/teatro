@@ -12,6 +12,7 @@ use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::Virtual;
 use teatro::runtime::Access;
@@ -24,51 +25,44 @@ use teatro::system::Subscriptions;
 use teatro_tonic::Peer;
 
 use crate::climate::NotSubscribed;
-use crate::mailbox::mailbox;
 
 /// The silos of the cluster.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "hvac.fleet",
+    version = 1,
+    key = (),
+    request = FleetRequest,
+    placement = Anywhere,
+)]
 pub enum FleetApi {}
 
-impl GrainInterface for FleetApi {
-    const NAME: &'static str = "hvac.fleet";
-    const VERSION: u16 = 1;
-    type Key = ();
-    type Request = FleetRequest;
-    type Placement = Anywhere;
-}
-
-mailbox! {
-    /// Mailbox of [`FleetApi`].
-    FleetRequest of FleetApi { Watch, GetSilos, SiloSeen }
+/// Mailbox of [`FleetApi`].
+#[derive(Debug, Clone, Mailbox)]
+#[mailbox(interface = FleetApi)]
+pub enum FleetRequest {
+    /// See [`Watch`].
+    Watch(Watch),
+    /// See [`GetSilos`].
+    GetSilos(GetSilos),
+    /// See [`SiloSeen`].
+    SiloSeen(SiloSeen),
 }
 
 /// Follow the silos joining and leaving from now on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "hvac.fleet.watch", reply = ())]
 pub struct Watch;
 
-impl Message for Watch {
-    const NAME: &'static str = "hvac.fleet.watch";
-    type Reply = ();
-}
-
 /// The silos that joined since the fleet watches and did not leave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "hvac.fleet.get_silos", reply = Vec<Peer>)]
 pub struct GetSilos;
 
-impl Message for GetSilos {
-    const NAME: &'static str = "hvac.fleet.get_silos";
-    type Reply = Vec<Peer>;
-}
-
 /// A silo joined or left.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "hvac.fleet.silo_seen", reply = ())]
 pub struct SiloSeen(pub Presence<Peer>);
-
-impl Message for SiloSeen {
-    const NAME: &'static str = "hvac.fleet.silo_seen";
-    type Reply = ();
-}
 
 impl From<((), Presence<Peer>)> for SiloSeen {
     fn from(((), presence): ((), Presence<Peer>)) -> Self {

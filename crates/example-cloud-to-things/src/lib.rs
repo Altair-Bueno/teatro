@@ -33,11 +33,10 @@ extern crate alloc;
 #[cfg(feature = "silos")]
 extern crate std;
 
-pub mod api;
+pub use example_cloud_to_things_api as api;
 pub mod climate;
 pub mod cloud;
 pub mod edge;
-mod mailbox;
 pub mod sensor;
 #[cfg(feature = "silos")]
 pub mod silos;

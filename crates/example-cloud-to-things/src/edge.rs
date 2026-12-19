@@ -5,7 +5,6 @@ use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
 
-use embedded_hal_async::i2c::ErrorKind;
 use embedded_hal_async::i2c::I2c;
 use serde::Deserialize;
 use serde::Serialize;
@@ -13,6 +12,7 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Activation;
 use teatro::Grain;
+use teatro::LocalDispatch;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
 use teatro::LocalOnSilo;
@@ -21,7 +21,6 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
-use teatro::runtime;
 use teatro::runtime::Access;
 use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
@@ -111,7 +110,12 @@ pub const POWER_REGISTER: u8 = 0x10;
 pub const TEMPERATURE_REGISTER: u8 = 0x11;
 
 /// Power last applied to the unit. This is the persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[dispatch(
+    request = DeviceRequest,
+    handle(SetPower, VerifyPower, Activated),
+    query(GetPower)
+)]
 pub struct Device {
     power: Option<Power>,
 }
@@ -209,102 +213,31 @@ impl<C> LocalQuery<GetPower, C> for Device {
     }
 }
 
-impl<C, R> LocalDispatch<C, R> for Device
-where
-    C: Activation<Interface = DeviceApi>
-        + LocalForKey<HvacBusApi, ReadPower>
-        + LocalForKey<HvacBusApi, WritePower>
-        + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
-        + LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>>,
-    R: Respond<SetPower> + Respond<GetPower> + Respond<VerifyPower> + Respond<Activated>,
-{
-    fn access(request: &DeviceRequest) -> Access {
-        match request {
-            DeviceRequest::SetPower(_)
-            | DeviceRequest::VerifyPower(_)
-            | DeviceRequest::Activated(_) => Access::Write,
-            DeviceRequest::GetPower(_) => Access::Read,
-        }
-    }
-
-    fn activated() -> Option<DeviceRequest> {
-        Some(runtime::activated().into())
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: DeviceRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), DeviceError> {
-        match request {
-            DeviceRequest::SetPower(msg) => {
-                Respond::<SetPower>::respond(responder, LocalHandle::handle(self, msg, cx).await?);
-            }
-            DeviceRequest::GetPower(msg) => {
-                Respond::<GetPower>::respond(responder, LocalQuery::query(&*self, msg, cx).await?);
-            }
-            DeviceRequest::VerifyPower(msg) => {
-                Respond::<VerifyPower>::respond(
-                    responder,
-                    LocalHandle::handle(self, msg, cx).await?,
-                );
-            }
-            DeviceRequest::Activated(msg) => {
-                Respond::<Activated>::respond(responder, LocalHandle::handle(self, msg, cx).await?);
-            }
-        }
-        Ok(())
-    }
-
-    async fn query(
-        &self,
-        request: DeviceRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<Result<(), DeviceError>, DeviceRequest> {
-        match request {
-            DeviceRequest::GetPower(msg) => Ok(LocalQuery::query(self, msg, cx)
-                .await
-                .map(|reply| Respond::<GetPower>::respond(responder, reply))),
-            write @ (DeviceRequest::SetPower(_)
-            | DeviceRequest::VerifyPower(_)
-            | DeviceRequest::Activated(_)) => Err(write),
-        }
+/// The value of `power` in [`POWER_REGISTER`].
+pub(crate) const fn register(power: Power) -> u8 {
+    match power {
+        Power::Off => 0,
+        Power::On => 1,
     }
 }
 
-impl From<Power> for u8 {
-    fn from(power: Power) -> Self {
-        match power {
-            Power::Off => 0,
-            Power::On => 1,
-        }
-    }
-}
-
-impl TryFrom<u8> for Power {
-    type Error = UnitFault;
-
-    fn try_from(value: u8) -> Result<Self, UnitFault> {
-        match value {
-            0 => Ok(Self::Off),
-            1 => Ok(Self::On),
-            _ => Err(UnitFault::InvalidReading),
-        }
-    }
-}
-
-impl From<ErrorKind> for UnitFault {
-    fn from(_: ErrorKind) -> Self {
-        Self::NotResponding
+/// The power a value of [`POWER_REGISTER`] stands for.
+pub(crate) const fn power(value: u8) -> Result<Power, UnitFault> {
+    match value {
+        0 => Ok(Power::Off),
+        1 => Ok(Power::On),
+        _ => Err(UnitFault::InvalidReading),
     }
 }
 
 /// The HVAC unit behind an I2C bus: a pinned grain the edge silo creates with
 /// its bus. Hosting it gives the silo the [`HvacBusApi`] capability for one
 /// device. The bus need not be `Send`.
-#[derive(Debug)]
+#[derive(Debug, LocalDispatch)]
+#[dispatch(
+    request = HvacBusRequest,
+    handle(WritePower, ReadPower, ReadTemperature)
+)]
 pub struct HvacBus<B> {
     bus: B,
     address: u8,
@@ -332,9 +265,9 @@ impl<B: I2c + 'static, C> LocalHandle<WritePower, C> for HvacBus<B> {
     ) -> Result<Result<(), UnitFault>, Infallible> {
         let written = self
             .bus
-            .write(self.address, &[POWER_REGISTER, power.into()])
+            .write(self.address, &[POWER_REGISTER, register(power)])
             .await;
-        Ok(written.map_err(|e| embedded_hal_async::i2c::Error::kind(&e).into()))
+        Ok(written.map_err(|_| UnitFault::NotResponding))
     }
 }
 
@@ -344,7 +277,7 @@ impl<B: I2c> HvacBus<B> {
         self.bus
             .write_read(self.address, &[register], &mut value)
             .await
-            .map_err(|e| embedded_hal_async::i2c::Error::kind(&e))?;
+            .map_err(|_| UnitFault::NotResponding)?;
         let [value] = value;
         Ok(value)
     }
@@ -356,7 +289,7 @@ impl<B: I2c + 'static, C> LocalHandle<ReadPower, C> for HvacBus<B> {
         _: ReadPower,
         _cx: &mut C,
     ) -> Result<Result<Power, UnitFault>, Infallible> {
-        Ok(self.read(POWER_REGISTER).await.and_then(Power::try_from))
+        Ok(self.read(POWER_REGISTER).await.and_then(power))
     }
 }
 
@@ -367,53 +300,5 @@ impl<B: I2c + 'static, C> LocalHandle<ReadTemperature, C> for HvacBus<B> {
         _cx: &mut C,
     ) -> Result<Result<i8, UnitFault>, Infallible> {
         Ok(self.read(TEMPERATURE_REGISTER).await.map(u8::cast_signed))
-    }
-}
-
-impl<B: I2c + 'static, C, R> LocalDispatch<C, R> for HvacBus<B>
-where
-    R: Respond<WritePower> + Respond<ReadPower> + Respond<ReadTemperature>,
-{
-    fn access(request: &HvacBusRequest) -> Access {
-        match request {
-            HvacBusRequest::WritePower(_)
-            | HvacBusRequest::ReadPower(_)
-            | HvacBusRequest::ReadTemperature(_) => Access::Write,
-        }
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: HvacBusRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), Infallible> {
-        match request {
-            HvacBusRequest::WritePower(msg) => {
-                Respond::<WritePower>::respond(
-                    responder,
-                    LocalHandle::handle(self, msg, cx).await?,
-                );
-            }
-            HvacBusRequest::ReadPower(msg) => {
-                Respond::<ReadPower>::respond(responder, LocalHandle::handle(self, msg, cx).await?);
-            }
-            HvacBusRequest::ReadTemperature(msg) => {
-                Respond::<ReadTemperature>::respond(
-                    responder,
-                    LocalHandle::handle(self, msg, cx).await?,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn query(
-        &self,
-        request: HvacBusRequest,
-        _cx: &mut C,
-        _responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, HvacBusRequest>> {
-        ready(Err(request))
     }
 }

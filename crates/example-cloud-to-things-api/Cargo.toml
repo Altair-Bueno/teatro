@@ -1,0 +1,15 @@
+[package]
+name = "example-cloud-to-things-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+teatro = { workspace = true, features = ["macros", "serde"] }
+serde = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

@@ -10,6 +10,7 @@ use teatro::Activation;
 use teatro::CallInto;
 use teatro::Caller;
 use teatro::Clock;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
@@ -18,9 +19,6 @@ use teatro::NoReply;
 use teatro::Query;
 use teatro::Stateless;
 use teatro::Virtual;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::Respond;
 use teatro::system::Publish;
 use teatro::system::TopicApi;
 
@@ -43,7 +41,8 @@ use crate::api::SetPower;
 use crate::api::Timestamp;
 
 /// Stateless entry point for API requests about one installation.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Dispatch)]
+#[dispatch(request = GatewayRequest, query(PostPower))]
 pub struct Gateway;
 
 /// The installation did not confirm the change.
@@ -87,7 +86,12 @@ where
 
 /// Power last commanded to, or reported by, each device of an installation.
 /// This map is the persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[dispatch(
+    request = InstallationRequest,
+    handle(SetDevicePower, RefreshPower, PowerReported),
+    query(GetDevicePower)
+)]
 pub struct Installation {
     devices: BTreeMap<DeviceId, Power>,
 }
@@ -180,109 +184,5 @@ impl<C: Send> Handle<PowerReported, C> for Installation {
             }
         }
         ready(Ok(()))
-    }
-}
-
-impl<C, R> Dispatch<C, R> for Gateway
-where
-    C: Activation<Interface = GatewayApi>
-        + Caller<InstallationApi, SetDevicePower, Pending: Send>
-        + Send,
-    R: Respond<PostPower> + Send,
-{
-    fn access(request: &GatewayRequest) -> Access {
-        match request {
-            GatewayRequest::PostPower(_) => Access::Read,
-        }
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: GatewayRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), NotApplied> {
-        match request {
-            GatewayRequest::PostPower(msg) => {
-                Respond::<PostPower>::respond(responder, Query::query(&*self, msg, cx).await?);
-            }
-        }
-        Ok(())
-    }
-
-    async fn query(
-        &self,
-        request: GatewayRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<Result<(), NotApplied>, GatewayRequest> {
-        Ok(match request {
-            GatewayRequest::PostPower(msg) => Query::query(self, msg, cx)
-                .await
-                .map(|reply| Respond::<PostPower>::respond(responder, reply)),
-        })
-    }
-}
-
-impl<C, R> Dispatch<C, R> for Installation
-where
-    C: Activation<Interface = InstallationApi>
-        + Messenger<DeviceApi, SetPower>
-        + Messenger<TopicApi<DeadLetters>, Publish<DeadLetters>>
-        + Clock<Instant = Timestamp>
-        + CallInto<DeviceApi, GetPower, InstallationApi, PowerReported>
-        + Send,
-    R: Respond<SetDevicePower>
-        + Respond<GetDevicePower>
-        + Respond<RefreshPower>
-        + Respond<PowerReported>
-        + Send,
-{
-    fn access(request: &InstallationRequest) -> Access {
-        match request {
-            InstallationRequest::SetDevicePower(_)
-            | InstallationRequest::RefreshPower(_)
-            | InstallationRequest::PowerReported(_) => Access::Write,
-            InstallationRequest::GetDevicePower(_) => Access::Read,
-        }
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: InstallationRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), InstallationError> {
-        match request {
-            InstallationRequest::SetDevicePower(msg) => {
-                Respond::<SetDevicePower>::respond(responder, Handle::handle(self, msg, cx).await?);
-            }
-            InstallationRequest::GetDevicePower(msg) => {
-                Respond::<GetDevicePower>::respond(responder, Query::query(&*self, msg, cx).await?);
-            }
-            InstallationRequest::RefreshPower(msg) => {
-                Respond::<RefreshPower>::respond(responder, Handle::handle(self, msg, cx).await?);
-            }
-            InstallationRequest::PowerReported(msg) => {
-                Respond::<PowerReported>::respond(responder, Handle::handle(self, msg, cx).await?);
-            }
-        }
-        Ok(())
-    }
-
-    async fn query(
-        &self,
-        request: InstallationRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<Result<(), InstallationError>, InstallationRequest> {
-        match request {
-            InstallationRequest::GetDevicePower(msg) => Ok(Query::query(self, msg, cx)
-                .await
-                .map(|reply| Respond::<GetDevicePower>::respond(responder, reply))),
-            write @ (InstallationRequest::SetDevicePower(_)
-            | InstallationRequest::RefreshPower(_)
-            | InstallationRequest::PowerReported(_)) => Err(write),
-        }
     }
 }

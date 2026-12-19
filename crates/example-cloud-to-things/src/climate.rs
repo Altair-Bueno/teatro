@@ -10,88 +10,78 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Handle;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Query;
 use teatro::Virtual;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::Respond;
 use teatro::system::Delivery;
 use teatro::system::Subscriptions;
 
 use crate::api::DeviceId;
 use crate::api::InstallationId;
-use crate::mailbox::mailbox;
 use crate::telemetry::Reading;
 use crate::telemetry::Telemetry;
 
 /// The temperatures of one installation.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "hvac.climate",
+    version = 1,
+    key = InstallationId,
+    request = ClimateRequest,
+    placement = Anywhere,
+)]
 pub enum ClimateApi {}
 
-impl GrainInterface for ClimateApi {
-    const NAME: &'static str = "hvac.climate";
-    const VERSION: u16 = 1;
-    type Key = InstallationId;
-    type Request = ClimateRequest;
-    type Placement = Anywhere;
-}
-
-mailbox! {
-    /// Mailbox of [`ClimateApi`].
-    ClimateRequest of ClimateApi { Follow, Unfollow, GetClimate, TemperatureRead }
+/// Mailbox of [`ClimateApi`].
+#[derive(Debug, Clone, Mailbox)]
+#[mailbox(interface = ClimateApi)]
+pub enum ClimateRequest {
+    /// See [`Follow`].
+    Follow(Follow),
+    /// See [`Unfollow`].
+    Unfollow(Unfollow),
+    /// See [`GetClimate`].
+    GetClimate(GetClimate),
+    /// See [`TemperatureRead`].
+    TemperatureRead(TemperatureRead),
 }
 
 /// Follow the temperature of a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "hvac.climate.follow", reply = ())]
 pub struct Follow {
     /// Device to follow.
     pub device: DeviceId,
 }
 
-impl Message for Follow {
-    const NAME: &'static str = "hvac.climate.follow";
-    type Reply = ();
-}
-
 /// Stop following a device and forget its temperature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "hvac.climate.unfollow", reply = ())]
 pub struct Unfollow {
     /// Device to stop following.
     pub device: DeviceId,
 }
 
-impl Message for Unfollow {
-    const NAME: &'static str = "hvac.climate.unfollow";
-    type Reply = ();
-}
-
 /// The latest reading of every device followed that sent one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "hvac.climate.get_climate", reply = Vec<(DeviceId, Reading)>)]
 pub struct GetClimate;
 
-impl Message for GetClimate {
-    const NAME: &'static str = "hvac.climate.get_climate";
-    type Reply = Vec<(DeviceId, Reading)>;
-}
-
 /// An item of [`Telemetry`]: the subscription's context names the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "hvac.climate.temperature_read", reply = ())]
 pub struct TemperatureRead {
     /// The device that measured it.
     pub device: DeviceId,
     /// What it measured.
     pub reading: Reading,
-}
-
-impl Message for TemperatureRead {
-    const NAME: &'static str = "hvac.climate.temperature_read";
-    type Reply = ();
 }
 
 impl From<(DeviceId, Reading)> for TemperatureRead {
@@ -106,7 +96,12 @@ impl Delivery<Telemetry> for TemperatureRead {
 
 /// The devices followed and the latest reading of each. This is the
 /// persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[dispatch(
+    request = ClimateRequest,
+    handle(Follow, Unfollow, TemperatureRead),
+    query(GetClimate)
+)]
 pub struct Climate {
     devices: BTreeMap<DeviceId, Option<Reading>>,
 }
@@ -196,66 +191,5 @@ impl<C: Send> Query<GetClimate, C> for Climate {
             .iter()
             .filter_map(|(device, reading)| reading.map(|reading| (*device, reading)))
             .collect()))
-    }
-}
-
-impl<C, R> Dispatch<C, R> for Climate
-where
-    C: Persist
-        + Activation<Interface = ClimateApi>
-        + Subscriptions<Telemetry, ClimateApi, TemperatureRead>
-        + Send,
-    R: Respond<Follow> + Respond<Unfollow> + Respond<GetClimate> + Respond<TemperatureRead> + Send,
-{
-    fn access(request: &ClimateRequest) -> Access {
-        match request {
-            ClimateRequest::GetClimate(_) => Access::Read,
-            ClimateRequest::Follow(_)
-            | ClimateRequest::Unfollow(_)
-            | ClimateRequest::TemperatureRead(_) => Access::Write,
-        }
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: ClimateRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), NotSubscribed> {
-        match request {
-            ClimateRequest::Follow(msg) => {
-                self.handle(msg, cx).await?;
-                Respond::<Follow>::respond(responder, ());
-            }
-            ClimateRequest::Unfollow(msg) => {
-                self.handle(msg, cx).await?;
-                Respond::<Unfollow>::respond(responder, ());
-            }
-            ClimateRequest::TemperatureRead(msg) => {
-                self.handle(msg, cx).await?;
-                Respond::<TemperatureRead>::respond(responder, ());
-            }
-            ClimateRequest::GetClimate(msg) => {
-                let climate = Query::query(&*self, msg, cx).await?;
-                Respond::<GetClimate>::respond(responder, climate);
-            }
-        }
-        Ok(())
-    }
-
-    async fn query(
-        &self,
-        request: ClimateRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<Result<(), NotSubscribed>, ClimateRequest> {
-        match request {
-            ClimateRequest::GetClimate(msg) => Ok(Query::query(self, msg, cx)
-                .await
-                .map(|climate| Respond::<GetClimate>::respond(responder, climate))),
-            write @ (ClimateRequest::Follow(_)
-            | ClimateRequest::Unfollow(_)
-            | ClimateRequest::TemperatureRead(_)) => Err(write),
-        }
     }
 }

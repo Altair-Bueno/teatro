@@ -11,6 +11,7 @@ use embedded_hal_async::i2c::Operation;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::Power;
+use crate::edge;
 use crate::edge::POWER_REGISTER;
 use crate::edge::TEMPERATURE_REGISTER;
 
@@ -47,7 +48,7 @@ impl SimulatedUnit {
         if register != POWER_REGISTER {
             return Err(ErrorKind::Other);
         }
-        let power = Power::try_from(value).map_err(|_fault| ErrorKind::Other)?;
+        let power = edge::power(value).map_err(|_fault| ErrorKind::Other)?;
         self.power = value;
         let _nobody_watches = self.switched.send(power);
         Ok(())
@@ -57,7 +58,7 @@ impl SimulatedUnit {
         match register {
             POWER_REGISTER => Ok(self.power),
             TEMPERATURE_REGISTER => {
-                let step = if self.power == u8::from(Power::On) {
+                let step = if self.power == edge::register(Power::On) {
                     1
                 } else {
                     -1

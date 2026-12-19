@@ -37,7 +37,8 @@ silos = [
 ]
 
 [dependencies]
-teatro = { workspace = true, features = ["serde"] }
+example-cloud-to-things-api = { path = "../example-cloud-to-things-api" }
+teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-etcd = { workspace = true, optional = true }
 teatro-silo = { workspace = true, features = ["serde"], optional = true }
 teatro-tokio = { workspace = true, optional = true }
