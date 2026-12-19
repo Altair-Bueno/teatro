@@ -11,6 +11,7 @@ use teatro::system::Schedule;
 use teatro_nats::DirectoryConfig;
 use teatro_nats::ReminderConfig;
 use teatro_silo::ClusterConfig;
+use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::etcd::Etcd;
@@ -232,11 +233,12 @@ async fn session_ended(ledger: &jetstream::stream::Stream, session: &str) -> boo
 
 /// A silo whose NATS hangs, rather than being gone, stops serving its grains
 /// before its session ends, from when another silo may take them, even
-/// though its requests to NATS give up later than that. Only refusing what
-/// it is asked next waits for those.
+/// though its requests to NATS give up later than that. Refusing what it
+/// is asked next waits for those requests, and for the renewal they queue
+/// behind, so unlike etcd's silos it may refuse after its session ended.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_whose_nats_hangs_fence_before_their_claims_lapse(
+async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
     #[future(awt)] nats: Option<Server>,
 ) {
     let Some(server) = nats else { return };
@@ -278,7 +280,6 @@ async fn silos_whose_nats_hangs_fence_before_their_claims_lapse(
         panic!("the directory holds sessions {sessions:?}");
     };
     let other = Box::pin(start(&server, hasty())).await;
-    assert!(eventually(|| async { ask(other.client, 9, Read {}).await == Ok((1, 0)) }).await);
     way.stall();
     let started = Instant::now();
     let fencing = async {
@@ -295,14 +296,34 @@ async fn silos_whose_nats_hangs_fence_before_their_claims_lapse(
         }
         started.elapsed()
     };
-    let ((served, refused), lapsed) = tokio::join!(fencing, lapsing);
+    let (answers, mut answered) = mpsc::unbounded_channel();
+    let probing = async {
+        while started.elapsed() < lease * 2 {
+            let (client, answers) = (hung.client, answers.clone());
+            tokio::spawn(async move {
+                let answer = ask(client, 9, Read {}).await;
+                let _test_gone = answers.send((answer.is_ok(), started.elapsed()));
+            });
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        drop(answers);
+        let mut served = Duration::ZERO;
+        while let Some((answered, at)) = answered.recv().await {
+            if answered {
+                served = served.max(at);
+            }
+        }
+        served
+    };
+    let ((served, refused), lapsed, probed) = tokio::join!(fencing, lapsing, probing);
+    let served = served.max(probed);
     eprintln!("served until {served:?}, refused by {refused:?}, session ended after {lapsed:?}");
     assert!(served >= lease / 2, "served until {served:?} only");
     assert!(
         served < lapsed,
         "served until {served:?}, session ended after {lapsed:?}"
     );
-    assert!(eventually(|| async { ask(other.client, 9, bump(1)).await == Ok(2) }).await);
+    assert_eq!(ask(other.client, 9, bump(1)).await, Ok(2));
 }
 
 /// A drained silo hands its grains over at once, not when its session ends.
