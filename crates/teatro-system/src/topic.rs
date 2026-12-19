@@ -70,6 +70,14 @@ impl<T: Topic<Item: fmt::Debug>> fmt::Debug for Publish<T> {
     }
 }
 
+impl<T: Topic<Item: PartialEq>> PartialEq for Publish<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: Topic<Item: Eq>> Eq for Publish<T> {}
+
 impl<T: Topic> Message for Publish<T> {
     const NAME: &'static str = "teatro.topic.publish";
     type Reply = ();
