@@ -13,15 +13,15 @@ use std::sync::mpsc;
 
 use duplicate::duplicate;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::Pinned;
-use teatro::runtime::Access;
 use teatro::runtime::Also;
-use teatro::runtime::Dispatch;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -55,6 +55,7 @@ trait TickApi {
 }
 
 /// Counts the ticks it receives and reports each on a channel.
+#[derive(Dispatch, LocalDispatch)]
 struct Ticks {
     count: u32,
     ticked: mpsc::Sender<()>,
@@ -93,44 +94,17 @@ impl Grain for Ticks {
 
 impl Pinned for Ticks {}
 
-impl Ticks {
-    fn tick<R: Respond<Tick>>(&mut self, responder: &mut R) {
-        self.count += 1;
-        let _test_gone = self.ticked.send(());
-        responder.respond(self.count);
-    }
-}
-
 duplicate! {
     [
-        dispatch_trait maybe_send;
-        [LocalDispatch] [];
-        [Dispatch] [+ Send];
+        handle_trait maybe_send;
+        [LocalHandle] [];
+        [Handle] [+ Send];
     ]
-    impl<C, R: Respond<Tick>> dispatch_trait<C, R> for Ticks {
-        type Mailbox = TickApiRequest;
-
-        fn access(_: &TickApiRequest) -> Access {
-            Access::Write
-        }
-
-        fn dispatch(
-            &mut self,
-            _: TickApiRequest,
-            _: &mut C,
-            responder: &mut R,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            self.tick(responder);
-            ready(Ok(()))
-        }
-
-        fn query(
-            &self,
-            request: TickApiRequest,
-            _: &mut C,
-            _: &mut R,
-        ) -> impl Future<Output = Result<Result<(), Infallible>, TickApiRequest>> maybe_send {
-            ready(Err(request))
+    impl<C> handle_trait<Tick, C> for Ticks {
+        fn handle(&mut self, _: Tick, _: &mut C) -> impl Future<Output = Result<u32, Infallible>> maybe_send {
+            self.count += 1;
+            let _test_gone = self.ticked.send(());
+            ready(Ok(self.count))
         }
     }
 }

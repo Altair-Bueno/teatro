@@ -14,17 +14,17 @@ use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::runtime::Access;
+use teatro::Query;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
-use teatro::runtime::Respond;
 use teatro::system::Delivery;
 use teatro::system::Presence;
 use teatro::system::Publish;
@@ -116,8 +116,10 @@ trait ListenerApi {
     fn listen(stream: u32) -> bool;
     fn unlisten(stream: u32) -> bool;
     fn watch() -> bool;
+    #[query]
     fn logged() -> Log;
     fn deafen(deaf: bool);
+    #[query]
     fn missed() -> u32;
     /// An item of [`Chatter`], with the context its listener subscribed with.
     #[callback]
@@ -147,7 +149,7 @@ impl Delivery<Peers> for Seen {
     type Context = ();
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Dispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
     seen: Vec<Presence<KitPeer>>,
@@ -164,107 +166,100 @@ impl Grain for Listener {
 
 impl teatro::Virtual for Listener {}
 
-impl<R> Dispatch<Cx<Pool, ListenerApi>, R> for Listener
-where
-    R: Respond<Listen>
-        + Respond<Unlisten>
-        + Respond<Watch>
-        + Respond<Logged>
-        + Respond<Deafen>
-        + Respond<Missed>
-        + Respond<Heard>
-        + Respond<Seen>
-        + Send,
-{
-    type Mailbox = ListenerApiRequest;
+type ListenerCx = Cx<Pool, ListenerApi>;
 
-    fn access(request: &ListenerApiRequest) -> Access {
-        match request {
-            ListenerApiRequest::Logged(_) | ListenerApiRequest::Missed(_) => Access::Read,
-            ListenerApiRequest::Listen(_)
-            | ListenerApiRequest::Unlisten(_)
-            | ListenerApiRequest::Watch(_)
-            | ListenerApiRequest::Deafen(_)
-            | ListenerApiRequest::Heard(_)
-            | ListenerApiRequest::Seen(_) => Access::Write,
-        }
-    }
-
-    async fn dispatch(
+impl Handle<Listen, ListenerCx> for Listener {
+    async fn handle(
         &mut self,
-        request: ListenerApiRequest,
-        cx: &mut Cx<Pool, ListenerApi>,
-        responder: &mut R,
-    ) -> Result<(), NoReply> {
+        Listen { stream }: Listen,
+        cx: &mut ListenerCx,
+    ) -> Result<bool, NoReply> {
         let me = cx.id().clone();
-        match request {
-            ListenerApiRequest::Listen(Listen { stream }) => {
-                let context = me.key() * 10;
-                let subscribed = Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
-                    cx, &stream, &me, context,
-                )
+        let context = me.key() * 10;
+        let subscribed =
+            Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
                 .await;
-                Respond::<Listen>::respond(responder, subscribed.is_ok());
-            }
-            ListenerApiRequest::Unlisten(Unlisten { stream }) => {
-                let unsubscribed =
-                    Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me)
-                        .await;
-                Respond::<Unlisten>::respond(responder, unsubscribed.is_ok());
-            }
-            ListenerApiRequest::Watch(_) => {
-                let subscribed =
-                    Subscriptions::<Peers, ListenerApi, Seen>::subscribe(cx, &(), &me, ()).await;
-                Respond::<Watch>::respond(responder, subscribed.is_ok());
-            }
-            ListenerApiRequest::Deafen(Deafen { deaf }) => {
-                self.deaf = deaf;
-                Respond::<Deafen>::respond(responder, ());
-            }
-            ListenerApiRequest::Missed(_) => {
-                Respond::<Missed>::respond(responder, self.missed);
-            }
-            ListenerApiRequest::Heard(_) if self.deaf => {
-                self.missed += 1;
-                return Err(NoReply);
-            }
-            ListenerApiRequest::Heard(heard) => {
-                self.heard.push((heard.context, heard.item));
-                Respond::<Heard>::respond(responder, ());
-            }
-            ListenerApiRequest::Seen(Seen { presence }) => {
-                self.seen.push(presence);
-                Respond::<Seen>::respond(responder, ());
-            }
-            ListenerApiRequest::Logged(_) => {
-                Respond::<Logged>::respond(responder, (self.heard.clone(), self.seen.clone()));
-            }
-        }
-        Ok(())
+        Ok(subscribed.is_ok())
     }
+}
 
+impl Handle<Unlisten, ListenerCx> for Listener {
+    async fn handle(
+        &mut self,
+        Unlisten { stream }: Unlisten,
+        cx: &mut ListenerCx,
+    ) -> Result<bool, NoReply> {
+        let me = cx.id().clone();
+        let unsubscribed =
+            Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me).await;
+        Ok(unsubscribed.is_ok())
+    }
+}
+
+impl Handle<Watch, ListenerCx> for Listener {
+    async fn handle(&mut self, _: Watch, cx: &mut ListenerCx) -> Result<bool, NoReply> {
+        let me = cx.id().clone();
+        let subscribed =
+            Subscriptions::<Peers, ListenerApi, Seen>::subscribe(cx, &(), &me, ()).await;
+        Ok(subscribed.is_ok())
+    }
+}
+
+impl Handle<Deafen, ListenerCx> for Listener {
+    fn handle(
+        &mut self,
+        Deafen { deaf }: Deafen,
+        _: &mut ListenerCx,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.deaf = deaf;
+        ready(Ok(()))
+    }
+}
+
+impl Handle<Heard, ListenerCx> for Listener {
+    fn handle(
+        &mut self,
+        heard: Heard,
+        _: &mut ListenerCx,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        ready(if self.deaf {
+            self.missed += 1;
+            Err(NoReply)
+        } else {
+            self.heard.push((heard.context, heard.item));
+            Ok(())
+        })
+    }
+}
+
+impl Handle<Seen, ListenerCx> for Listener {
+    fn handle(
+        &mut self,
+        Seen { presence }: Seen,
+        _: &mut ListenerCx,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.seen.push(presence);
+        ready(Ok(()))
+    }
+}
+
+impl Query<Logged, ListenerCx> for Listener {
     fn query(
         &self,
-        request: ListenerApiRequest,
-        _: &mut Cx<Pool, ListenerApi>,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, ListenerApiRequest>> + Send {
-        ready(match request {
-            ListenerApiRequest::Logged(_) => {
-                Respond::<Logged>::respond(responder, (self.heard.clone(), self.seen.clone()));
-                Ok(Ok(()))
-            }
-            ListenerApiRequest::Missed(_) => {
-                Respond::<Missed>::respond(responder, self.missed);
-                Ok(Ok(()))
-            }
-            write @ (ListenerApiRequest::Listen(_)
-            | ListenerApiRequest::Unlisten(_)
-            | ListenerApiRequest::Watch(_)
-            | ListenerApiRequest::Deafen(_)
-            | ListenerApiRequest::Heard(_)
-            | ListenerApiRequest::Seen(_)) => Err(write),
-        })
+        _: Logged,
+        _: &mut ListenerCx,
+    ) -> impl Future<Output = Result<Log, NoReply>> + Send {
+        ready(Ok((self.heard.clone(), self.seen.clone())))
+    }
+}
+
+impl Query<Missed, ListenerCx> for Listener {
+    fn query(
+        &self,
+        _: Missed,
+        _: &mut ListenerCx,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(self.missed))
     }
 }
 

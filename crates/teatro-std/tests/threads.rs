@@ -15,15 +15,15 @@ use futures_util::future::join_all;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Caller;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::NoReply;
+use teatro::Query;
 use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::Respond;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_silo::Binding as _;
@@ -60,7 +60,7 @@ trait CounterApi {
     fn add(n: u32) -> Counted;
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Dispatch)]
 struct Counter {
     total: u32,
     turns: u32,
@@ -83,47 +83,31 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<C, R: Respond<Add>> Dispatch<C, R> for Counter {
-    type Mailbox = CounterApiRequest;
-
-    fn access(_: &CounterApiRequest) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+impl<C> Handle<Add, C> for Counter {
+    fn handle(
         &mut self,
-        CounterApiRequest::Add(Add { n }): CounterApiRequest,
+        Add { n }: Add,
         _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+    ) -> impl Future<Output = Result<Counted, Infallible>> + Send {
         self.total += n;
         self.turns += 1;
-        responder.respond(Counted {
+        ready(Ok(Counted {
             total: self.total,
             turns: self.turns,
-        });
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: CounterApiRequest,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, CounterApiRequest>> + Send {
-        ready(Err(request))
+        }))
     }
 }
 
 #[teatro::interface(name = "test.threads.front", version = 1, key = u32, placement = Worker)]
 trait FrontApi {
     #[accepts]
+    #[query]
     fn add(_: Add);
 }
 
 /// Passes requests on to the counter sharing its key, awaiting the reply in
 /// its turn.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Dispatch)]
 struct Front;
 
 impl Grain for Front {
@@ -133,40 +117,16 @@ impl Grain for Front {
 
 impl Stateless for Front {}
 
-impl<C, R> Dispatch<C, R> for Front
+impl<C> Query<Add, C> for Front
 where
     C: Activation<Interface = FrontApi> + Caller<CounterApi, Add> + Send,
-    R: Respond<Add> + Send,
 {
-    type Mailbox = FrontApiRequest;
-
-    fn access(_: &FrontApiRequest) -> Access {
-        Access::Read
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: FrontApiRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), NoReply> {
-        Dispatch::query(&*self, request, cx, responder)
-            .await
-            .unwrap_or(Err(NoReply))
-    }
-
-    async fn query(
-        &self,
-        FrontApiRequest::Add(add): FrontApiRequest,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<Result<(), NoReply>, FrontApiRequest> {
+    async fn query(&self, add: Add, cx: &mut C) -> Result<Counted, NoReply> {
         let counter = GrainId::new(*cx.id().key());
-        let reply = match cx.call(&counter, add).await {
+        match cx.call(&counter, add).await {
             Ok(pending) => pending.await,
             Err(_undelivered) => Err(NoReply),
-        };
-        Ok(reply.map(|counted| responder.respond(counted)))
+        }
     }
 }
 
