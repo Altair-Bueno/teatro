@@ -4,6 +4,7 @@
 use core::any::Any;
 use core::future::Future;
 use core::future::ready;
+use core::marker::PhantomData;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -11,22 +12,26 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::GrainInterface;
-use teatro_core::Accepts;
-use teatro_core::Activation;
+use teatro::LocalDispatch;
+use teatro::testing::Drive;
+use teatro::testing::Local;
+use teatro::testing::Shared;
+use teatro::testing::Slot;
+use teatro::testing::Stage;
+use teatro::testing::StageCx;
 use teatro_core::Anywhere;
 use teatro_core::Grain;
 use teatro_core::GrainId;
-use teatro_core::LocalOnSilo;
+use teatro_core::LocalHandle;
 use teatro_core::Message;
 use teatro_core::NoReply;
-use teatro_core::OnSilo;
+use teatro_core::Persistence;
+use teatro_core::Pinned;
 use teatro_core::Virtual;
 use teatro_core::runtime::Codec;
 use teatro_core::runtime::Decode;
-use teatro_core::runtime::Dispatch;
 use teatro_core::runtime::Encode;
 use teatro_core::runtime::LocalDispatch;
-use teatro_core::runtime::Respond;
 use teatro_system::Clear;
 use teatro_system::Conflict;
 use teatro_system::ETag;
@@ -104,27 +109,6 @@ impl Grain for Blob {
 
 impl Virtual for Blob {}
 
-#[derive(Default)]
-struct Replies(Vec<Box<dyn Any + Send>>);
-
-impl<M: Message<Reply: Send>> Respond<M> for Replies {
-    fn respond(&mut self, reply: M::Reply) {
-        self.0.push(Box::new(reply));
-    }
-}
-
-impl Replies {
-    #[expect(clippy::expect_used, reason = "a missing reply fails the test")]
-    fn take<T: 'static>(&mut self) -> T {
-        *self
-            .0
-            .pop()
-            .expect("a reply")
-            .downcast()
-            .expect("a reply of this type")
-    }
-}
-
 type Answer = Result<Box<dyn Any + Send>, NoReply>;
 
 type DatabaseRequest = <DatabaseApi as GrainInterface>::Request;
@@ -146,16 +130,16 @@ impl DatabaseThread {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let thread = std::thread::spawn(move || {
             for (request, reply_to) in inbox {
-                let mut replies = Replies::default();
-                let outcome = pollster::block_on(LocalDispatch::<(), Replies>::dispatch(
+                let mut slot = Slot::default();
+                let outcome = pollster::block_on(LocalDispatch::<(), Slot>::dispatch(
                     &mut database,
                     request,
                     &mut (),
-                    &mut replies,
+                    &mut slot,
                 ));
                 let answer = outcome
                     .map_err(|_| NoReply)
-                    .and_then(|()| replies.0.pop().ok_or(NoReply));
+                    .and_then(|()| slot.take_any().ok_or(NoReply));
                 let _caller_gone = reply_to.send(answer);
             }
         });
@@ -183,45 +167,25 @@ where
     answer.downcast().map(|reply| *reply).map_err(|_| NoReply)
 }
 
-/// The context of a store turn: the stored grain's id and the way to the
-/// database grain.
-struct Cx<G: Virtual> {
-    id: GrainId<StoreApi<G>>,
-    database: mpsc::Sender<Job>,
+/// The database grain as the store grains of a test reach it: a pinned
+/// grain that hands every request to the thread running the database.
+#[derive(LocalDispatch)]
+struct Remote(mpsc::Sender<Job>);
+
+impl Grain for Remote {
+    type Interface = DatabaseApi;
+    type Error = NoReply;
 }
 
-impl<G: Virtual> Activation for Cx<G> {
-    type Interface = StoreApi<G>;
-    fn id(&self) -> &GrainId<StoreApi<G>> {
-        &self.id
-    }
-}
+impl Pinned for Remote {}
 
-impl<G, M> LocalOnSilo<DatabaseApi, M> for Cx<G>
+impl<M, C> LocalHandle<M, C> for Remote
 where
-    G: Virtual,
     M: Message<Reply: Send>,
-    DatabaseApi: Accepts<M>,
     DatabaseRequest: From<M>,
 {
-    fn call_local(&mut self, (): &(), msg: M) -> impl Future<Output = Result<M::Reply, NoReply>> {
-        ready(call(&self.database, msg))
-    }
-}
-
-impl<G, M> OnSilo<DatabaseApi, M> for Cx<G>
-where
-    G: Virtual,
-    M: Message<Reply: Send>,
-    DatabaseApi: Accepts<M>,
-    DatabaseRequest: From<M>,
-{
-    fn call_local(
-        &mut self,
-        (): &(),
-        msg: M,
-    ) -> impl Future<Output = Result<M::Reply, NoReply>> + Send {
-        ready(call(&self.database, msg))
+    fn handle(&mut self, msg: M, _: &mut C) -> impl Future<Output = Result<M::Reply, NoReply>> {
+        ready(call(&self.0, msg))
     }
 }
 
@@ -264,8 +228,9 @@ impl Fixture {
 
     fn grain<G: Virtual>(&self) -> Store<G> {
         Store {
-            grain: self.store.grain(),
+            turso: self.store.clone(),
             database: self.database.jobs.clone(),
+            grain: PhantomData,
         }
     }
 
@@ -293,83 +258,78 @@ impl Fixture {
     }
 }
 
-/// A store grain and the way to the database grain it uses.
+/// The store grains of type `G` and the way to the database grain they
+/// use.
 struct Store<G> {
-    grain: StoreGrain<G, Postcard>,
+    turso: TursoStore<Postcard>,
     database: mpsc::Sender<Job>,
+    grain: PhantomData<fn() -> G>,
 }
 
-impl<G: Virtual> Store<G> {
-    fn cx(&self, key: <G::Interface as GrainInterface>::Key) -> Cx<G> {
-        Cx {
-            id: GrainId::new(GrainId::new(key)),
-            database: self.database.clone(),
-        }
-    }
-}
+type StoreOf<G> = StoreGrain<G, Postcard>;
 
 type Failure = StoreError<postcard::Error>;
 
-fn turn<G>(
-    store: &mut Store<G>,
-    key: <G::Interface as GrainInterface>::Key,
-    request: impl Into<StoreRequest<G>>,
-) -> (Result<(), Failure>, Replies)
+impl<G: Virtual<Interface: GrainInterface<Key = u32>>> Store<G> {
+    /// The store grain about grain `key`, next to the database grain.
+    fn stage(&self, key: u32) -> Stage<StoreOf<G>> {
+        let mut stage = Stage::with(self.turso.grain(), GrainId::new(key));
+        stage.hosts((), Remote(self.database.clone()));
+        stage
+    }
+}
+
+/// A store turn about grain `key`, on a local executor.
+fn turn<G, M>(store: &Store<G>, key: u32, msg: M) -> Result<M::Reply, Failure>
 where
-    G: Virtual + Serialize + DeserializeOwned + Send,
-    <G::Interface as GrainInterface>::Key: Serialize,
+    G: Virtual<Interface: GrainInterface<Key = u32>>,
+    M: Message,
+    StoreRequest<G>: From<M>,
+    StoreOf<G>: Grain<Interface = StoreApi<G>, Error = Failure>
+        + Drive<StageCx<StoreOf<G>>, Slot, Local, Mailbox: From<StoreRequest<G>>>,
 {
-    let mut replies = Replies::default();
-    let mut cx = store.cx(key);
-    let outcome = pollster::block_on(LocalDispatch::dispatch(
-        &mut store.grain,
-        request.into(),
-        &mut cx,
-        &mut replies,
-    ));
-    (outcome, replies)
+    store
+        .stage(key)
+        .on(msg)
+        .persists(Persistence::Save)
+        .run::<Local>()
+        .result
+}
+
+/// A store turn about grain `key`, on a work-stealing executor.
+fn send_turn<G, M>(store: &Store<G>, key: u32, msg: M) -> Result<M::Reply, Failure>
+where
+    G: Virtual<Interface: GrainInterface<Key = u32>>,
+    M: Message,
+    StoreRequest<G>: From<M>,
+    StoreOf<G>: Grain<Interface = StoreApi<G>, Error = Failure>
+        + Drive<StageCx<StoreOf<G>>, Slot, Shared, Mailbox: From<StoreRequest<G>>>,
+{
+    store.stage(key).on(msg).run::<Shared>().result
 }
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
-fn load<G>(store: &mut Store<G>, key: <G::Interface as GrainInterface>::Key) -> Option<(G, ETag)>
+fn load<G>(store: &Store<G>, key: u32) -> Option<(G, ETag)>
 where
-    G: Virtual + Serialize + DeserializeOwned + Send,
-    <G::Interface as GrainInterface>::Key: Serialize,
+    G: Virtual<Interface: GrainInterface<Key = u32>> + Serialize + DeserializeOwned + Send,
 {
-    let (outcome, mut replies) = turn(store, key, Load::new());
-    outcome.expect("load succeeds");
-    replies.take()
+    turn(store, key, Load::new()).expect("load succeeds")
 }
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
-fn save<G>(
-    store: &mut Store<G>,
-    key: <G::Interface as GrainInterface>::Key,
-    grain: G,
-    expected: Option<ETag>,
-) -> Saved<G>
+fn save<G>(store: &Store<G>, key: u32, grain: G, expected: Option<ETag>) -> Saved<G>
 where
-    G: Virtual + Serialize + DeserializeOwned + Send,
-    <G::Interface as GrainInterface>::Key: Serialize,
+    G: Virtual<Interface: GrainInterface<Key = u32>> + Serialize + DeserializeOwned + Send,
 {
-    let (outcome, mut replies) = turn(store, key, Save { grain, expected });
-    outcome.expect("save succeeds");
-    replies.take()
+    turn(store, key, Save { grain, expected }).expect("save succeeds")
 }
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
-fn clear<G>(
-    store: &mut Store<G>,
-    key: <G::Interface as GrainInterface>::Key,
-    expected: ETag,
-) -> Result<(), Conflict>
+fn clear<G>(store: &Store<G>, key: u32, expected: ETag) -> Result<(), Conflict>
 where
-    G: Virtual + Serialize + DeserializeOwned + Send,
-    <G::Interface as GrainInterface>::Key: Serialize,
+    G: Virtual<Interface: GrainInterface<Key = u32>> + Serialize + DeserializeOwned + Send,
 {
-    let (outcome, mut replies) = turn(store, key, Clear::new(expected));
-    outcome.expect("clear succeeds");
-    replies.take()
+    turn(store, key, Clear::new(expected)).expect("clear succeeds")
 }
 
 fn memory_with(database: &DatabaseConfig, store: &TursoConfig) -> Fixture {
@@ -381,127 +341,115 @@ fn memory() -> Fixture {
 }
 
 #[test]
-fn every_request_is_a_write_turn_and_query_hands_it_back() {
+fn every_request_is_a_write_turn() {
     let fixture = memory();
     let store = fixture.grain::<Counter>();
-    let request = StoreRequest::<Counter>::from(Load::new());
-    assert_eq!(
-        <StoreGrain<Counter, Postcard> as LocalDispatch<Cx<Counter>, Replies>>::access(&request),
-        teatro_core::runtime::Access::Write
-    );
-    let handed_back = pollster::block_on(LocalDispatch::query(
-        &store.grain,
-        request,
-        &mut store.cx(1),
-        &mut Replies::default(),
-    ));
-    assert!(matches!(handed_back, Err(StoreRequest::Load(_))));
+    for ran in [
+        store.stage(1).on(Load::new()).run::<Local>().persistence,
+        store
+            .stage(1)
+            .on(Clear::new(ETag(1)))
+            .run::<Local>()
+            .persistence,
+    ] {
+        assert_eq!(ran, Some(Persistence::Save));
+    }
 }
 
 #[test]
 fn a_grain_never_stored_loads_as_none() {
-    let mut store = memory().grain::<Counter>();
-    assert_eq!(load(&mut store, 7), None);
+    let store = memory().grain::<Counter>();
+    assert_eq!(load(&store, 7), None);
 }
 
 #[test]
 fn a_saved_grain_loads_back_with_its_tag() {
-    let mut store = memory().grain::<Counter>();
-    let saved = save(&mut store, 7, Counter(42), None);
+    let store = memory().grain::<Counter>();
+    let saved = save(&store, 7, Counter(42), None);
     assert_eq!(saved.grain, Counter(42));
     let tag = saved.outcome.expect("a new grain is saved");
-    assert_eq!(load(&mut store, 7), Some((Counter(42), tag)));
+    assert_eq!(load(&store, 7), Some((Counter(42), tag)));
 
-    let resaved = save(&mut store, 7, Counter(43), Some(tag));
+    let resaved = save(&store, 7, Counter(43), Some(tag));
     let next = resaved.outcome.expect("the current tag is accepted");
     assert_ne!(next, tag);
-    assert_eq!(load(&mut store, 7), Some((Counter(43), next)));
+    assert_eq!(load(&store, 7), Some((Counter(43), next)));
 }
 
 #[test]
 fn a_stale_tag_conflicts_and_hands_the_grain_back() {
-    let mut store = memory().grain::<Counter>();
-    let first = save(&mut store, 7, Counter(1), None)
-        .outcome
-        .expect("saved");
-    let second = save(&mut store, 7, Counter(2), Some(first))
+    let store = memory().grain::<Counter>();
+    let first = save(&store, 7, Counter(1), None).outcome.expect("saved");
+    let second = save(&store, 7, Counter(2), Some(first))
         .outcome
         .expect("saved");
 
-    let stale = save(&mut store, 7, Counter(3), Some(first));
+    let stale = save(&store, 7, Counter(3), Some(first));
     assert_eq!(stale.grain, Counter(3));
     assert_eq!(stale.outcome, Err(Conflict));
-    assert_eq!(load(&mut store, 7), Some((Counter(2), second)));
+    assert_eq!(load(&store, 7), Some((Counter(2), second)));
 }
 
 #[test]
 fn saving_a_new_grain_over_a_stored_one_conflicts() {
-    let mut store = memory().grain::<Counter>();
-    let tag = save(&mut store, 7, Counter(1), None)
-        .outcome
-        .expect("saved");
+    let store = memory().grain::<Counter>();
+    let tag = save(&store, 7, Counter(1), None).outcome.expect("saved");
 
-    let duplicate = save(&mut store, 7, Counter(9), None);
+    let duplicate = save(&store, 7, Counter(9), None);
     assert_eq!(duplicate.grain, Counter(9));
     assert_eq!(duplicate.outcome, Err(Conflict));
-    assert_eq!(load(&mut store, 7), Some((Counter(1), tag)));
+    assert_eq!(load(&store, 7), Some((Counter(1), tag)));
 }
 
 #[test]
 fn saving_with_a_tag_a_grain_never_stored_conflicts() {
-    let mut store = memory().grain::<Counter>();
-    let saved = save(&mut store, 7, Counter(1), Some(ETag(1)));
+    let store = memory().grain::<Counter>();
+    let saved = save(&store, 7, Counter(1), Some(ETag(1)));
     assert_eq!(saved.outcome, Err(Conflict));
-    assert_eq!(load(&mut store, 7), None);
+    assert_eq!(load(&store, 7), None);
 }
 
 #[test]
 fn clear_compares_the_tag() {
-    let mut store = memory().grain::<Counter>();
-    let tag = save(&mut store, 7, Counter(1), None)
-        .outcome
-        .expect("saved");
+    let store = memory().grain::<Counter>();
+    let tag = save(&store, 7, Counter(1), None).outcome.expect("saved");
 
-    assert_eq!(clear(&mut store, 7, ETag(tag.0 + 1)), Err(Conflict));
-    assert_eq!(load(&mut store, 7), Some((Counter(1), tag)));
+    assert_eq!(clear(&store, 7, ETag(tag.0 + 1)), Err(Conflict));
+    assert_eq!(load(&store, 7), Some((Counter(1), tag)));
 
-    assert_eq!(clear(&mut store, 7, tag), Ok(()));
-    assert_eq!(load(&mut store, 7), None);
-    assert_eq!(clear(&mut store, 7, tag), Err(Conflict));
+    assert_eq!(clear(&store, 7, tag), Ok(()));
+    assert_eq!(load(&store, 7), None);
+    assert_eq!(clear(&store, 7, tag), Err(Conflict));
 }
 
 #[test]
 fn clearing_a_grain_never_stored_conflicts() {
-    let mut store = memory().grain::<Counter>();
-    assert_eq!(clear(&mut store, 7, ETag(1)), Err(Conflict));
+    let store = memory().grain::<Counter>();
+    assert_eq!(clear(&store, 7, ETag(1)), Err(Conflict));
 }
 
 #[test]
 fn a_tag_from_before_a_clear_never_matches_again() {
-    let mut store = memory().grain::<Counter>();
-    let old = save(&mut store, 7, Counter(1), None)
-        .outcome
-        .expect("saved");
-    clear(&mut store, 7, old).expect("cleared");
+    let store = memory().grain::<Counter>();
+    let old = save(&store, 7, Counter(1), None).outcome.expect("saved");
+    clear(&store, 7, old).expect("cleared");
 
-    let new = save(&mut store, 7, Counter(2), None)
+    let new = save(&store, 7, Counter(2), None)
         .outcome
         .expect("a cleared grain is saved as new");
     assert_ne!(new, old);
     assert_eq!(
-        save(&mut store, 7, Counter(3), Some(old)).outcome,
+        save(&store, 7, Counter(3), Some(old)).outcome,
         Err(Conflict)
     );
-    assert_eq!(load(&mut store, 7), Some((Counter(2), new)));
+    assert_eq!(load(&store, 7), Some((Counter(2), new)));
 }
 
 #[test]
 fn the_database_grain_stores_rows_by_interface_and_encoded_key() {
     let fixture = memory();
-    let mut store = fixture.grain::<Counter>();
-    let tag = save(&mut store, 7, Counter(5), None)
-        .outcome
-        .expect("saved");
+    let store = fixture.grain::<Counter>();
+    let tag = save(&store, 7, Counter(5), None).outcome.expect("saved");
     let key = postcard::to_allocvec(&7_u32).expect("an encoded key");
 
     let row = fixture.call(LoadRow(RowId::of::<CounterApi>(key.clone())));
@@ -516,10 +464,8 @@ fn the_database_grain_stores_rows_by_interface_and_encoded_key() {
 #[test]
 fn an_unreadable_stored_value_fails_the_turn() {
     let fixture = memory();
-    let mut store = fixture.grain::<Counter>();
-    let tag = save(&mut store, 7, Counter(1), None)
-        .outcome
-        .expect("saved");
+    let store = fixture.grain::<Counter>();
+    let tag = save(&store, 7, Counter(1), None).outcome.expect("saved");
     let corrupt = SaveRow {
         row: RowId::of::<CounterApi>(postcard::to_allocvec(&7_u32).expect("an encoded key")),
         value: Vec::new(),
@@ -527,18 +473,15 @@ fn an_unreadable_stored_value_fails_the_turn() {
     };
     assert!(matches!(fixture.call(corrupt), Ok(Ok(_))), "corrupted");
 
-    let (outcome, replies) = turn(&mut store, 7, Load::new());
+    let outcome = turn(&store, 7, Load::new());
     assert!(matches!(outcome, Err(StoreError::Decode(_))));
-    assert!(replies.0.is_empty());
 }
 
 #[test]
 fn a_malformed_row_fails_the_database_turn_and_the_store_turn() {
     let fixture = memory();
-    let mut store = fixture.grain::<Counter>();
-    save(&mut store, 7, Counter(1), None)
-        .outcome
-        .expect("saved");
+    let store = fixture.grain::<Counter>();
+    save(&store, 7, Counter(1), None).outcome.expect("saved");
     assert_eq!(
         fixture
             .count("UPDATE teatro_grains SET etag = 'stale' RETURNING 0")
@@ -546,12 +489,11 @@ fn a_malformed_row_fails_the_database_turn_and_the_store_turn() {
         Some(Some(0))
     );
 
-    let (outcome, replies) = turn(&mut store, 7, Load::new());
+    let outcome = turn(&store, 7, Load::new());
     assert!(
         matches!(outcome, Err(StoreError::Database(NoReply))),
         "{outcome:?}"
     );
-    assert!(replies.0.is_empty());
 }
 
 #[test]
@@ -559,8 +501,8 @@ fn an_unreachable_database_grain_fails_the_turn() {
     let fixture = memory();
     let mut store = fixture.grain::<Counter>();
     store.database = mpsc::channel().0;
-    let (outcome, replies) = turn(
-        &mut store,
+    let outcome = turn(
+        &store,
         1,
         Save {
             grain: Counter(1),
@@ -568,43 +510,40 @@ fn an_unreachable_database_grain_fails_the_turn() {
         },
     );
     assert!(matches!(outcome, Err(StoreError::Database(NoReply))));
-    assert!(replies.0.is_empty());
 }
 
 #[test]
 fn grain_types_and_keys_do_not_collide() {
     let fixture = memory();
-    let mut counters = fixture.grain::<Counter>();
-    let mut thermostats = fixture.grain::<Thermostat>();
+    let counters = fixture.grain::<Counter>();
+    let thermostats = fixture.grain::<Thermostat>();
 
-    save(&mut counters, 1, Counter(10), None)
+    save(&counters, 1, Counter(10), None)
         .outcome
         .expect("saved");
-    save(&mut counters, 2, Counter(20), None)
+    save(&counters, 2, Counter(20), None)
         .outcome
         .expect("saved");
-    assert_eq!(load(&mut thermostats, 1), None);
+    assert_eq!(load(&thermostats, 1), None);
 
     let warm = Thermostat {
         target: "21C".to_owned(),
     };
-    save(&mut thermostats, 1, warm.clone(), None)
+    save(&thermostats, 1, warm.clone(), None)
         .outcome
         .expect("a thermostat shares no row with the counter of the same key");
 
-    assert_eq!(load(&mut counters, 1).map(|(c, _)| c), Some(Counter(10)));
-    assert_eq!(load(&mut counters, 2).map(|(c, _)| c), Some(Counter(20)));
-    assert_eq!(load(&mut thermostats, 1).map(|(t, _)| t), Some(warm));
+    assert_eq!(load(&counters, 1).map(|(c, _)| c), Some(Counter(10)));
+    assert_eq!(load(&counters, 2).map(|(c, _)| c), Some(Counter(20)));
+    assert_eq!(load(&thermostats, 1).map(|(t, _)| t), Some(warm));
 }
 
 #[test]
 fn grains_larger_than_the_first_buffer_are_stored() {
-    let mut store = memory().grain::<Blob>();
+    let store = memory().grain::<Blob>();
     let big = Blob(vec![7; 10_000]);
-    save(&mut store, 1, big.clone(), None)
-        .outcome
-        .expect("saved");
-    assert_eq!(load(&mut store, 1).map(|(b, _)| b), Some(big));
+    save(&store, 1, big.clone(), None).outcome.expect("saved");
+    assert_eq!(load(&store, 1).map(|(b, _)| b), Some(big));
 }
 
 #[test]
@@ -613,9 +552,9 @@ fn grains_beyond_the_maximum_length_fail_the_turn() {
         &DatabaseConfig::default(),
         &TursoConfig::builder().max_encoded_len(64).build(),
     );
-    let mut store = fixture.grain::<Blob>();
-    let (outcome, replies) = turn(
-        &mut store,
+    let store = fixture.grain::<Blob>();
+    let outcome = turn(
+        &store,
         1,
         Save {
             grain: Blob(vec![7; 100]),
@@ -623,43 +562,16 @@ fn grains_beyond_the_maximum_length_fail_the_turn() {
         },
     );
     assert!(matches!(outcome, Err(StoreError::Encode(_))));
-    assert!(replies.0.is_empty());
-}
-
-fn assert_send<F: Future + Send>(future: F) -> F {
-    future
-}
-
-fn send_turn<G>(
-    store: &mut Store<G>,
-    key: <G::Interface as GrainInterface>::Key,
-    request: impl Into<StoreRequest<G>>,
-) -> (Result<(), Failure>, Replies)
-where
-    G: Virtual + Serialize + DeserializeOwned + Send,
-    <G::Interface as GrainInterface>::Key: Serialize + Send,
-{
-    let mut replies = Replies::default();
-    let mut cx = store.cx(key);
-    let outcome = pollster::block_on(assert_send(Dispatch::dispatch(
-        &mut store.grain,
-        request.into(),
-        &mut cx,
-        &mut replies,
-    )));
-    (outcome, replies)
 }
 
 #[test]
 fn turns_run_on_work_stealing_executors() {
-    let mut store = memory().grain::<Counter>();
+    let store = memory().grain::<Counter>();
     let request = Save {
         grain: Counter(5),
         expected: None,
     };
-    let (outcome, mut replies) = send_turn(&mut store, 3, request);
-    outcome.expect("saved");
-    let saved: Saved<Counter> = replies.take();
+    let saved = send_turn(&store, 3, request).expect("saved");
     assert!(saved.outcome.is_ok());
 }
 
@@ -696,7 +608,7 @@ fn a_file_backed_store_survives_reopening() {
     let file = DatabaseFile::new("reopening");
 
     let fixture = file.open();
-    let tag = save(&mut fixture.grain::<Counter>(), 9, Counter(99), None)
+    let tag = save(&fixture.grain::<Counter>(), 9, Counter(99), None)
         .outcome
         .expect("saved");
     fixture.close();
@@ -709,8 +621,8 @@ fn a_file_backed_store_survives_reopening() {
     assert!(written > 0, "the grain reached the file");
 
     let fixture = file.open();
-    let mut store = fixture.grain::<Counter>();
-    assert_eq!(load(&mut store, 9), Some((Counter(99), tag)));
+    let store = fixture.grain::<Counter>();
+    assert_eq!(load(&store, 9), Some((Counter(99), tag)));
     drop(store);
     fixture.close();
 }
@@ -719,8 +631,8 @@ fn a_file_backed_store_survives_reopening() {
 fn store_grains_of_different_types_save_in_parallel() {
     const ROUNDS: u64 = 300;
     let fixture = memory();
-    let mut counters = fixture.grain::<Counter>();
-    let mut thermostats = fixture.grain::<Thermostat>();
+    let counters = fixture.grain::<Counter>();
+    let thermostats = fixture.grain::<Thermostat>();
 
     let (counted, set) = std::thread::scope(|scope| {
         let counting = scope.spawn(|| {
@@ -730,9 +642,8 @@ fn store_grains_of_different_types_save_in_parallel() {
                     grain: Counter(n),
                     expected: tag,
                 };
-                let (outcome, mut replies) = send_turn(&mut counters, 1, request);
-                outcome.expect("the turn succeeds");
-                let saved: Saved<Counter> = replies.take();
+                let saved: Saved<Counter> =
+                    send_turn(&counters, 1, request).expect("the turn succeeds");
                 tag = Some(saved.outcome.expect("no other writer"));
             }
             tag
@@ -746,9 +657,8 @@ fn store_grains_of_different_types_save_in_parallel() {
                     },
                     expected: tag,
                 };
-                let (outcome, mut replies) = send_turn(&mut thermostats, 1, request);
-                outcome.expect("the turn succeeds");
-                let saved: Saved<Thermostat> = replies.take();
+                let saved: Saved<Thermostat> =
+                    send_turn(&thermostats, 1, request).expect("the turn succeeds");
                 tag = Some(saved.outcome.expect("no other writer"));
             }
             tag
@@ -760,11 +670,11 @@ fn store_grains_of_different_types_save_in_parallel() {
     });
 
     assert_eq!(
-        load(&mut counters, 1),
+        load(&counters, 1),
         Some((Counter(ROUNDS - 1), counted.expect("saved")))
     );
     assert_eq!(
-        load(&mut thermostats, 1),
+        load(&thermostats, 1),
         Some((
             Thermostat {
                 target: (ROUNDS - 1).to_string()
@@ -777,20 +687,20 @@ fn store_grains_of_different_types_save_in_parallel() {
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
 fn racing_saves_of_one_new_grain_admit_exactly_one(fixture: &Fixture) {
     for key in 0..100 {
-        let mut left = fixture.grain::<Counter>();
-        let mut right = fixture.grain::<Counter>();
-        let race = |store: &mut Store<Counter>, n| {
+        let left = fixture.grain::<Counter>();
+        let right = fixture.grain::<Counter>();
+        let race = |store: &Store<Counter>, n| {
             let request = Save {
                 grain: Counter(n),
                 expected: None,
             };
-            let (outcome, mut replies) = send_turn(store, key, request);
-            outcome.expect("the turn succeeds");
-            replies.take::<Saved<Counter>>().outcome
+            send_turn(store, key, request)
+                .expect("the turn succeeds")
+                .outcome
         };
         let (a, b) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| race(&mut left, 1));
-            let b = scope.spawn(|| race(&mut right, 2));
+            let a = scope.spawn(|| race(&left, 1));
+            let b = scope.spawn(|| race(&right, 2));
             (a.join().expect("left"), b.join().expect("right"))
         });
         assert!(
@@ -816,41 +726,37 @@ fn racing_saves_of_one_new_grain_on_file_admit_exactly_one() {
 #[test]
 fn store_grains_of_one_store_share_the_database() {
     let fixture = memory();
-    let mut writer = fixture.grain::<Counter>();
-    let mut reader = fixture.grain::<Counter>();
-    let tag = save(&mut writer, 4, Counter(8), None)
-        .outcome
-        .expect("saved");
-    assert_eq!(load(&mut reader, 4), Some((Counter(8), tag)));
+    let writer = fixture.grain::<Counter>();
+    let reader = fixture.grain::<Counter>();
+    let tag = save(&writer, 4, Counter(8), None).outcome.expect("saved");
+    assert_eq!(load(&reader, 4), Some((Counter(8), tag)));
 }
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
 fn racing_compare_and_set_loses_no_update(fixture: &Fixture) {
     const WRITERS: u64 = 8;
     const INCREMENTS: u64 = 50;
-    let mut seed = fixture.grain::<Counter>();
-    let first = save(&mut seed, 1, Counter(0), None).outcome.expect("saved");
+    let seed = fixture.grain::<Counter>();
+    let first = save(&seed, 1, Counter(0), None).outcome.expect("saved");
 
     let conflicts: u64 = std::thread::scope(|scope| {
         let writers: Vec<_> = (0..WRITERS)
             .map(|_| {
-                let mut store = fixture.grain::<Counter>();
+                let store = fixture.grain::<Counter>();
                 scope.spawn(move || {
                     let mut conflicts = 0;
                     let mut done = 0;
                     while done < INCREMENTS {
                         let request = Load::new();
-                        let (outcome, mut replies) = send_turn(&mut store, 1, request);
-                        outcome.expect("the load succeeds");
-                        let (Counter(n), tag) =
-                            replies.take::<Option<(Counter, ETag)>>().expect("stored");
+                        let (Counter(n), tag) = send_turn(&store, 1, request)
+                            .expect("the load succeeds")
+                            .expect("stored");
                         let request = Save {
                             grain: Counter(n + 1),
                             expected: Some(tag),
                         };
-                        let (outcome, mut replies) = send_turn(&mut store, 1, request);
-                        outcome.expect("the save succeeds");
-                        match replies.take::<Saved<Counter>>().outcome {
+                        let saved = send_turn(&store, 1, request).expect("the save succeeds");
+                        match saved.outcome {
                             Ok(_) => done += 1,
                             Err(Conflict) => conflicts += 1,
                         }
@@ -865,7 +771,7 @@ fn racing_compare_and_set_loses_no_update(fixture: &Fixture) {
             .sum()
     });
 
-    let (counter, tag) = load(&mut seed, 1).expect("stored");
+    let (counter, tag) = load(&seed, 1).expect("stored");
     assert_eq!(
         counter,
         Counter(WRITERS * INCREMENTS),
@@ -890,15 +796,13 @@ fn racing_compare_and_set_on_file_loses_no_update() {
 #[test]
 fn a_database_locked_by_another_connection_fails_the_turn_at_once_and_keeps_the_row() {
     let fixture = memory();
-    let mut store = fixture.grain::<Counter>();
-    let tag = save(&mut store, 2, Counter(1), None)
-        .outcome
-        .expect("saved");
+    let store = fixture.grain::<Counter>();
+    let tag = save(&store, 2, Counter(1), None).outcome.expect("saved");
     let holder = fixture.connect().expect("a connection");
 
     pollster::block_on(holder.execute("BEGIN IMMEDIATE", ())).expect("write lock held");
-    let (outcome, replies) = turn(
-        &mut store,
+    let outcome = turn(
+        &store,
         2,
         Save {
             grain: Counter(2),
@@ -909,14 +813,13 @@ fn a_database_locked_by_another_connection_fails_the_turn_at_once_and_keeps_the_
         matches!(outcome, Err(StoreError::Database(NoReply))),
         "{outcome:?}"
     );
-    assert!(replies.0.is_empty());
     pollster::block_on(holder.execute("ROLLBACK", ())).expect("write lock released");
 
-    assert_eq!(load(&mut store, 2), Some((Counter(1), tag)));
-    let next = save(&mut store, 2, Counter(3), Some(tag))
+    assert_eq!(load(&store, 2), Some((Counter(1), tag)));
+    let next = save(&store, 2, Counter(3), Some(tag))
         .outcome
         .expect("the tag still matches");
-    assert_eq!(load(&mut store, 2), Some((Counter(3), next)));
+    assert_eq!(load(&store, 2), Some((Counter(3), next)));
 }
 
 #[test]
@@ -925,12 +828,10 @@ fn grains_are_stored_in_the_configured_table() {
         &DatabaseConfig::builder().table("custom \"grains\"").build(),
         &TursoConfig::builder().initial_buffer_len(1).build(),
     );
-    let mut store = fixture.grain::<Blob>();
+    let store = fixture.grain::<Blob>();
     let big = Blob(vec![3; 1_000]);
-    save(&mut store, 5, big.clone(), None)
-        .outcome
-        .expect("saved");
-    assert_eq!(load(&mut store, 5).map(|(b, _)| b), Some(big));
+    save(&store, 5, big.clone(), None).outcome.expect("saved");
+    assert_eq!(load(&store, 5).map(|(b, _)| b), Some(big));
 
     assert_eq!(
         fixture

@@ -316,7 +316,12 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
                     M::NAME
                 )]),
             },
-            Err(error) => Err(error),
+            Err(error) => {
+                if slot.take_any().is_some() {
+                    failures.push(format!("the turn of `{}` failed, yet replied", M::NAME));
+                }
+                Err(error)
+            }
         };
         let ran = Ran {
             result,
@@ -369,7 +374,8 @@ impl<R: fmt::Debug, E> Ran<R, E> {
     }
 }
 
-/// Keeps the reply of a turn.
+/// Keeps the reply of a turn: the responder a stage hands its grain, and
+/// one for tests that dispatch requests themselves.
 #[derive(Default)]
 pub struct Slot(Option<Box<dyn Any + Send>>);
 
@@ -380,11 +386,13 @@ impl fmt::Debug for Slot {
 }
 
 impl Slot {
-    fn take<R: 'static>(&mut self) -> Option<R> {
+    /// Take the reply kept, if it is an `R`.
+    pub fn take<R: 'static>(&mut self) -> Option<R> {
         self.take_any()?.downcast().ok().map(|reply| *reply)
     }
 
-    pub(crate) const fn take_any(&mut self) -> Option<Box<dyn Any + Send>> {
+    /// Take the reply kept, whatever its type.
+    pub const fn take_any(&mut self) -> Option<Box<dyn Any + Send>> {
         self.0.take()
     }
 }
