@@ -9,6 +9,7 @@ use async_nats::jetstream::kv;
 use async_nats::jetstream::kv::UpdateErrorKind;
 use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use bytes::Bytes;
+use duplicate::duplicate;
 use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainInterface;
@@ -371,42 +372,41 @@ where
     }
 }
 
-macro_rules! dispatch {
-    ($dispatch:ident, [$($send:tt)*], [$($bounds:tt)*]) => {
-        impl<G, D, C, R> $dispatch<C, R> for StoreGrain<G, D>
-        where
-            G: Virtual,
-            D: Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
-            C: Activation<Interface = StoreApi<G>>,
-            R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
-            $($bounds)*
-        {
-            fn access(_: &StoreRequest<G>) -> Access {
-                Access::Read
-            }
+duplicate! {
+[
+    dispatch_trait maybe_send shared_bounds;
+    [LocalDispatch] [] [];
+    [Dispatch] [+ Send] [G: Send, D: Send + Sync, C: Send, R: Send,];
+]
+impl<G, D, C, R> dispatch_trait<C, R> for StoreGrain<G, D>
+where
+    G: Virtual,
+    D: Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
+    C: Activation<Interface = StoreApi<G>>,
+    R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
+    shared_bounds
+{
+    fn access(_: &StoreRequest<G>) -> Access {
+        Access::Read
+    }
 
-            fn dispatch(
-                &mut self,
-                request: StoreRequest<G>,
-                cx: &mut C,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<(), StoreError>> $($send)* {
-                let entry = self.shared.entry::<G>(cx.id().key().key());
-                self.run(entry, request, responder)
-            }
+    fn dispatch(
+        &mut self,
+        request: StoreRequest<G>,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), StoreError>> maybe_send {
+        let entry = self.shared.entry::<G>(cx.id().key().key());
+        self.run(entry, request, responder)
+    }
 
-            fn query(
-                &self,
-                request: StoreRequest<G>,
-                cx: &mut C,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<Result<(), StoreError>, StoreRequest<G>>> $($send)* {
-                let entry = self.shared.entry::<G>(cx.id().key().key());
-                async move { Ok(self.run(entry, request, responder).await) }
-            }
-        }
-    };
-}
-
-dispatch!(LocalDispatch, [], []);
-dispatch!(Dispatch, [+ Send], [G: Send, D: Send + Sync, C: Send, R: Send,]);
+    fn query(
+        &self,
+        request: StoreRequest<G>,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), StoreError>, StoreRequest<G>>> maybe_send {
+        let entry = self.shared.entry::<G>(cx.id().key().key());
+        async move { Ok(self.run(entry, request, responder).await) }
+    }
+}}

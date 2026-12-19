@@ -3157,6 +3157,7 @@ dependencies = [
  "async-nats",
  "bon",
  "bytes",
+ "duplicate",
  "etcd-client",
  "futures-timer",
  "futures-util",

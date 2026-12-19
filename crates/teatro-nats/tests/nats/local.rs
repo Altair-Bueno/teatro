@@ -49,7 +49,6 @@ use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
-use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -170,26 +169,14 @@ impl Silo for Edge {
     }
 }
 
-macro_rules! routes {
-    ($($interface:ty => $host:ident,)*) => {
-        $(
-            impl Route<$interface> for Edge {
-                fn host(&self) -> &Host<$interface, Self> {
-                    &self.$host
-                }
-            }
-        )*
-    };
-}
-
-routes! {
+teatro_silo::routes!(Edge {
     SpawnApi<LocalTask> => spawner,
     TallyApi => tallies,
     StoreApi<Tally> => store,
     ReminderApi<TallyApi, Bytes> => reminders,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
-}
+});
 
 struct Started {
     client: Client<Edge>,

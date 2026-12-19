@@ -47,7 +47,6 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
-use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
@@ -118,19 +117,7 @@ impl Silo for Node {
     }
 }
 
-macro_rules! routes {
-    ($($interface:ty => $host:ident,)*) => {
-        $(
-            impl Route<$interface> for Node {
-                fn host(&self) -> &Host<$interface, Self> {
-                    &self.$host
-                }
-            }
-        )*
-    };
-}
-
-routes! {
+teatro_silo::routes!(Node {
     SpawnApi<SendTask> => spawner,
     TallyApi => tallies,
     StoreApi<Tally> => store,
@@ -139,7 +126,7 @@ routes! {
     LinkApi<Bytes, Peer> => links,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
-}
+});
 
 /// Tell the test of a frame the silo reports undelivered.
 fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {

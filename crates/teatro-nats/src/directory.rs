@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use async_nats::jetstream::Context as JetStream;
 use bytes::Bytes;
+use duplicate::duplicate;
 use teatro::Grain;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -529,71 +530,71 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     }
 }
 
-macro_rules! dispatch {
-    ($dispatch:ident, [$($bounds:tt)*]) => {
-        impl<P, C, X, R> $dispatch<X, R> for NatsDirectory<P, C>
-        where
-            P: 'static,
-            C: Decode<P> + 'static,
-            R: Respond<Renew>
-                + Respond<Advertise<Bytes>>
-                + Respond<Claim<Bytes, P>>
-                + Respond<Release<Bytes>>
-                + Respond<Locate<Bytes, P>>,
-            $($bounds)*
-        {
-            fn access(request: &DirectoryRequest<Bytes, P>) -> Access {
-                match request {
-                    DirectoryRequest::Renew(_) | DirectoryRequest::Advertise(_) => Access::Write,
-                    DirectoryRequest::Claim(_)
-                    | DirectoryRequest::Release(_)
-                    | DirectoryRequest::Locate(_) => Access::Read,
-                }
-            }
-
-            async fn dispatch(
-                &mut self,
-                request: DirectoryRequest<Bytes, P>,
-                _: &mut X,
-                responder: &mut R,
-            ) -> Result<(), NoReply> {
-                match self.look(request, responder).await {
-                    Ok(answered) => answered,
-                    Err(DirectoryRequest::Renew(renew)) if self.session.left && !renew.lease.is_zero() => {
-                        Err(NoReply)
-                    }
-                    Err(DirectoryRequest::Advertise(advert)) if self.session.left && !advert.lease.is_zero() => {
-                        Err(NoReply)
-                    }
-                    Err(DirectoryRequest::Renew(renew)) => {
-                        let renewal = if renew.lease.is_zero() {
-                            self.leave().await
-                        } else {
-                            self.renew().await
-                        };
-                        Respond::<Renew>::respond(responder, renewal.map_err(unconfirmed)?);
-                        Ok(())
-                    }
-                    Err(DirectoryRequest::Advertise(advert)) => {
-                        let renewal = self.advertise(advert).await.map_err(unconfirmed)?;
-                        Respond::<Advertise<Bytes>>::respond(responder, renewal);
-                        Ok(())
-                    }
-                    Err(_) => Err(NoReply),
-                }
-            }
-
-            async fn query(
-                &self,
-                request: DirectoryRequest<Bytes, P>,
-                _: &mut X,
-                responder: &mut R,
-            ) -> Result<Result<(), NoReply>, DirectoryRequest<Bytes, P>> {
-                self.look(request, responder).await
+duplicate! {
+    [
+        dispatch_trait shared_bounds;
+        [LocalDispatch] [];
+        [Dispatch] [P: Send + Sync, C: Send + Sync, X: Send, R: Send,];
+    ]
+    impl<P, C, X, R> dispatch_trait<X, R> for NatsDirectory<P, C>
+    where
+        P: 'static,
+        C: Decode<P> + 'static,
+        R: Respond<Renew>
+            + Respond<Advertise<Bytes>>
+            + Respond<Claim<Bytes, P>>
+            + Respond<Release<Bytes>>
+            + Respond<Locate<Bytes, P>>,
+        shared_bounds
+    {
+        fn access(request: &DirectoryRequest<Bytes, P>) -> Access {
+            match request {
+                DirectoryRequest::Renew(_) | DirectoryRequest::Advertise(_) => Access::Write,
+                DirectoryRequest::Claim(_)
+                | DirectoryRequest::Release(_)
+                | DirectoryRequest::Locate(_) => Access::Read,
             }
         }
-    };
-}
 
-dispatch!(LocalDispatch, []);
-dispatch!(Dispatch, [P: Send + Sync, C: Send + Sync, X: Send, R: Send,]);
+        async fn dispatch(
+            &mut self,
+            request: DirectoryRequest<Bytes, P>,
+            _: &mut X,
+            responder: &mut R,
+        ) -> Result<(), NoReply> {
+            match self.look(request, responder).await {
+                Ok(answered) => answered,
+                Err(DirectoryRequest::Renew(renew)) if self.session.left && !renew.lease.is_zero() => {
+                    Err(NoReply)
+                }
+                Err(DirectoryRequest::Advertise(advert)) if self.session.left && !advert.lease.is_zero() => {
+                    Err(NoReply)
+                }
+                Err(DirectoryRequest::Renew(renew)) => {
+                    let renewal = if renew.lease.is_zero() {
+                        self.leave().await
+                    } else {
+                        self.renew().await
+                    };
+                    Respond::<Renew>::respond(responder, renewal.map_err(unconfirmed)?);
+                    Ok(())
+                }
+                Err(DirectoryRequest::Advertise(advert)) => {
+                    let renewal = self.advertise(advert).await.map_err(unconfirmed)?;
+                    Respond::<Advertise<Bytes>>::respond(responder, renewal);
+                    Ok(())
+                }
+                Err(_) => Err(NoReply),
+            }
+        }
+
+        async fn query(
+            &self,
+            request: DirectoryRequest<Bytes, P>,
+            _: &mut X,
+            responder: &mut R,
+        ) -> Result<Result<(), NoReply>, DirectoryRequest<Bytes, P>> {
+            self.look(request, responder).await
+        }
+    }
+}

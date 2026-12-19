@@ -7,6 +7,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use async_nats::jetstream;
+use duplicate::duplicate;
 use futures_util::StreamExt as _;
 use teatro::Grain;
 use teatro::NoReply;
@@ -63,49 +64,48 @@ impl Grain for Watcher {
 
 impl Pinned for Watcher {}
 
-macro_rules! dispatch {
-    ($dispatch:ident, [$($send:tt)*]) => {
-        impl<C, R> $dispatch<C, R> for Watcher
-        where
-            R: Respond<Publish<Silos<Peer>>>,
-        {
-            fn access(_: &Publish<Silos<Peer>>) -> Access {
-                Access::Write
-            }
+duplicate! {
+[
+    dispatch_trait maybe_send;
+    [LocalDispatch] [];
+    [Dispatch] [+ Send];
+]
+impl<C, R> dispatch_trait<C, R> for Watcher
+where
+    R: Respond<Publish<Silos<Peer>>>,
+{
+    fn access(_: &Publish<Silos<Peer>>) -> Access {
+        Access::Write
+    }
 
-            fn dispatch(
-                &mut self,
-                Publish(presence): Publish<Silos<Peer>>,
-                _: &mut C,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                if let Some(seen) = &self.seen {
-                    let _test_gone = seen.send(presence);
-                }
-                ready(if let Some(left) = self.refusals.checked_sub(1) {
-                    self.refusals = left;
-                    Err(NoReply)
-                } else {
-                    responder.respond(());
-                    Ok(())
-                })
-            }
-
-            fn query(
-                &self,
-                request: Publish<Silos<Peer>>,
-                _: &mut C,
-                _: &mut R,
-            ) -> impl Future<Output = Result<Result<(), NoReply>, Publish<Silos<Peer>>>> $($send)*
-            {
-                ready(Err(request))
-            }
+    fn dispatch(
+        &mut self,
+        Publish(presence): Publish<Silos<Peer>>,
+        _: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+        if let Some(seen) = &self.seen {
+            let _test_gone = seen.send(presence);
         }
-    };
-}
+        ready(if let Some(left) = self.refusals.checked_sub(1) {
+            self.refusals = left;
+            Err(NoReply)
+        } else {
+            responder.respond(());
+            Ok(())
+        })
+    }
 
-dispatch!(LocalDispatch, []);
-dispatch!(Dispatch, [+ Send]);
+    fn query(
+        &self,
+        request: Publish<Silos<Peer>>,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), NoReply>, Publish<Silos<Peer>>>> maybe_send
+    {
+        ready(Err(request))
+    }
+}}
 
 /// What the silos of a cluster published, in the order it arrived.
 pub(crate) struct Feed {

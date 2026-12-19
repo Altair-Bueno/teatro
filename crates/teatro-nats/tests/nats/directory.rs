@@ -25,15 +25,15 @@ use teatro::system::Renew;
 use teatro_nats::Peer;
 
 /// The directory both silos share, keyed by the silo asking.
+#[derive(GrainInterface)]
+#[interface(
+    name = "nats.registry",
+    version = 1,
+    key = Peer,
+    request = DirectoryRequest<Bytes, Peer>,
+    placement = SiloOnly,
+)]
 pub(crate) enum RegistryApi {}
-
-impl GrainInterface for RegistryApi {
-    const NAME: &'static str = "nats.registry";
-    const VERSION: u16 = 1;
-    type Key = Peer;
-    type Request = DirectoryRequest<Bytes, Peer>;
-    type Placement = SiloOnly;
-}
 
 impl Accepts<Renew> for RegistryApi {}
 impl Accepts<Advertise<Bytes>> for RegistryApi {}

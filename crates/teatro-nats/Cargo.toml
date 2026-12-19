@@ -24,6 +24,7 @@ async-nats = { workspace = true, features = [
   "server_2_14",
 ] }
 bon = { workspace = true }
+duplicate = { workspace = true }
 bytes = { workspace = true, features = ["std", "serde"] }
 futures-timer = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
@@ -33,6 +34,7 @@ time = { workspace = true, features = ["formatting", "std"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-etcd = { workspace = true }
 teatro-tokio = { workspace = true }
 etcd-client = { workspace = true }

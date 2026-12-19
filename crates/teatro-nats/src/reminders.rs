@@ -18,6 +18,7 @@ use async_nats::jetstream::stream::ConsumerError;
 use async_nats::jetstream::stream::RetentionPolicy;
 use async_nats::jetstream::stream::Stream;
 use bytes::Bytes;
+use duplicate::duplicate;
 use teatro::Accepts;
 use teatro::Activation;
 use teatro::Grain;
@@ -431,60 +432,59 @@ where
     }
 }
 
-macro_rules! dispatch {
-    ($dispatch:ident, [$($bounds:tt)*]) => {
-        impl<I, S, C, R> $dispatch<C, R> for NatsReminders<I, S>
-        where
-            I: GrainInterface,
-            S: Silo,
-            CodecOf<S>: Encode<I::Key>,
-            C: Activation<Interface = ReminderApi<I, Bytes>>,
-            R: Respond<Register<Bytes>> + Respond<Unregister>,
-            $($bounds)*
-        {
-            fn access(_: &ReminderRequest<Bytes>) -> Access {
-                Access::Read
-            }
+duplicate! {
+[
+    dispatch_trait shared_bounds;
+    [LocalDispatch] [];
+    [Dispatch] [I::Key: Send + Sync, C: Send, R: Send,];
+]
+impl<I, S, C, R> dispatch_trait<C, R> for NatsReminders<I, S>
+where
+    I: GrainInterface,
+    S: Silo,
+    CodecOf<S>: Encode<I::Key>,
+    C: Activation<Interface = ReminderApi<I, Bytes>>,
+    R: Respond<Register<Bytes>> + Respond<Unregister>,
+    shared_bounds
+{
+    fn access(_: &ReminderRequest<Bytes>) -> Access {
+        Access::Read
+    }
 
-            async fn dispatch(
-                &mut self,
-                request: ReminderRequest<Bytes>,
-                cx: &mut C,
-                responder: &mut R,
-            ) -> Result<(), NoReply> {
-                $dispatch::query(&*self, request, cx, responder)
-                    .await
-                    .unwrap_or(Ok(()))
-            }
+    async fn dispatch(
+        &mut self,
+        request: ReminderRequest<Bytes>,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<(), NoReply> {
+        dispatch_trait::query(&*self, request, cx, responder)
+            .await
+            .unwrap_or(Ok(()))
+    }
 
-            async fn query(
-                &self,
-                request: ReminderRequest<Bytes>,
-                cx: &mut C,
-                responder: &mut R,
-            ) -> Result<Result<(), NoReply>, ReminderRequest<Bytes>> {
-                let (target, name) = cx.id().key();
-                let suffix = match self.suffix(target.key(), *name) {
-                    Ok(suffix) => suffix,
-                    Err(refused) => return Ok(Err(refused)),
-                };
-                Ok(match request {
-                    ReminderRequest::Register(register) => self
-                        .register(suffix, register)
-                        .await
-                        .map(|()| Respond::<Register<Bytes>>::respond(responder, ())),
-                    ReminderRequest::Unregister(Unregister) => self
-                        .unregister(suffix)
-                        .await
-                        .map(|()| Respond::<Unregister>::respond(responder, ())),
-                })
-            }
-        }
-    };
-}
-
-dispatch!(LocalDispatch, []);
-dispatch!(Dispatch, [I::Key: Send + Sync, C: Send, R: Send,]);
+    async fn query(
+        &self,
+        request: ReminderRequest<Bytes>,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<Result<(), NoReply>, ReminderRequest<Bytes>> {
+        let (target, name) = cx.id().key();
+        let suffix = match self.suffix(target.key(), *name) {
+            Ok(suffix) => suffix,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        Ok(match request {
+            ReminderRequest::Register(register) => self
+                .register(suffix, register)
+                .await
+                .map(|()| Respond::<Register<Bytes>>::respond(responder, ())),
+            ReminderRequest::Unregister(Unregister) => self
+                .unregister(suffix)
+                .await
+                .map(|()| Respond::<Unregister>::respond(responder, ())),
+        })
+    }
+}}
 
 /// A request for the reminder stream failed: tell `error`, met while
 /// `doing` something, and answer nothing.
