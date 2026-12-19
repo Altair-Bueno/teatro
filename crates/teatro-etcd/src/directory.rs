@@ -309,8 +309,9 @@ impl Revoker {
 /// behind [`DirectoryApi`].
 ///
 /// The silo holds one etcd lease, granted on [`connect`](Self::connect)
-/// and kept alive by every [`Renew`] of the silo, and revoked by the last
-/// one, as the silo finished draining. Claims, advertisements and the
+/// and kept alive by every [`Renew`] of the silo, and revoked by its
+/// [`Leave`], as the silo finished draining; the directory refuses the silo
+/// from then on. Claims, advertisements and the
 /// silo's presence key hang from it, so etcd drops them once the silo is
 /// gone. A renewal is confirmed only after etcd kept the lease alive, and
 /// the lease outlives the silo's own by a margin, so a silo cut off from
