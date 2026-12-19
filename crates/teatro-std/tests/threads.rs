@@ -222,10 +222,14 @@ teatro_silo::routes!(Counting {
 });
 
 fn counting(idle: Option<Duration>) -> &'static Counting {
+    configured(SiloConfig::default(), idle)
+}
+
+fn configured(config: SiloConfig, idle: Option<Duration>) -> &'static Counting {
     let mut boot = Boot::new();
     let silo: &'static Counting = Box::leak(Box::new(Counting {
         binding: Threads::new(ThreadPool::new().unwrap()),
-        config: SiloConfig::default(),
+        config,
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         fronts: shared::host_stateless::<Front, _>(&mut boot, HostConfig::default()),
         counters: shared::host_virtual::<Counter, _>(
@@ -269,6 +273,15 @@ fn stateless_grains_call_virtual_ones_at_once_and_lose_nothing() {
                 Ok(ROUNDS)
             );
         }
+    });
+}
+
+#[test]
+fn requests_are_offered_to_an_activation_whatever_the_attempts_configured() {
+    let config = SiloConfig::builder().resolve_attempts(0).build();
+    let client = Client::new(configured(config, None));
+    block_on(async {
+        assert_eq!(add(client, 1, 2).await, Ok(Counted { total: 2, turns: 1 }));
     });
 }
 

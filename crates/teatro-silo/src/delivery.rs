@@ -175,7 +175,7 @@ macro_rules! delivery {
                     }
                     Either::Right(activator) => activator,
                 };
-                for _attempt in 0..silo.config().resolve_attempts {
+                for _attempt in 0..silo.config().resolve_attempts.max(1) {
                     let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, fresh).await;
                     let mailbox = match resolved {
                         None => return Err(Refusal::Refused(value)),
