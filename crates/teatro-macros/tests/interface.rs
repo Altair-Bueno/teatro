@@ -1,5 +1,8 @@
 //! `#[interface]` and the dispatch it serves, used as grain authors do.
 
+extern crate alloc;
+
+use alloc::rc::Rc;
 use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
@@ -1108,4 +1111,47 @@ fn grains_can_take_every_message_as_a_read_or_a_write() {
     let turn = runtime::LocalDispatch::dispatch(&mut tallied, Look.into(), &mut cx, &mut replies);
     assert_eq!(pollster::block_on(turn), Ok(()));
     assert_eq!(replies.0.last(), Some(&Some(1)));
+}
+
+#[teatro::interface(name = "test.handoff", version = 1, key = (), placement = Anywhere)]
+trait HandoffApi {
+    #[local]
+    fn hand(token: Rc<u32>) -> u32;
+}
+
+/// A local grain whose message is not `Send`, so that only its local
+/// dispatch exists.
+#[derive(Default, LocalDispatch)]
+struct Holder;
+
+impl Grain for Holder {
+    type Interface = HandoffApi;
+    type Error = NoReply;
+}
+
+impl<C> LocalHandle<Hand, C> for Holder {
+    fn handle(
+        &mut self,
+        Hand { token }: Hand,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(*token))
+    }
+}
+
+impl Respond<Hand> for Replies {
+    fn respond(&mut self, reply: u32) {
+        self.0.push(Some(reply));
+    }
+}
+
+#[test]
+fn interfaces_may_take_messages_that_are_not_send() {
+    let mut cx = ();
+    let mut replies = Replies::default();
+    let request = Hand { token: Rc::new(5) }.into();
+    let mut holder = Holder;
+    let turn = runtime::LocalDispatch::dispatch(&mut holder, request, &mut cx, &mut replies);
+    assert_eq!(pollster::block_on(turn), Ok(()));
+    assert_eq!(replies, Replies(vec![Some(5)]));
 }

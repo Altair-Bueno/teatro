@@ -672,6 +672,8 @@ impl Serving {
             if phantom.is_some() {
                 let (_, params, _) = generics.split_for_impl();
                 predicates.push(parse_quote!(#request #params: ::core::marker::Send));
+            } else {
+                predicates.push(parse_quote!(for<'mail> #request: ::core::marker::Send));
             }
         }
         Self {
