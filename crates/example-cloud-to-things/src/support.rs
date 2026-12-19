@@ -53,7 +53,7 @@ where
 impl<C: Send> Handle<CommandLost, C> for Support {
     fn handle(
         &mut self,
-        CommandLost(letter): CommandLost,
+        CommandLost { letter }: CommandLost,
         _: &mut C,
     ) -> impl Future<Output = Result<(), NotSubscribed>> + Send {
         if !self.lost.contains(&letter) {

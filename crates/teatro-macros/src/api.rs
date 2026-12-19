@@ -4,13 +4,22 @@ use quote::format_ident;
 use quote::quote;
 use syn::Attribute;
 use syn::Expr;
-use syn::Fields;
+use syn::ExprLit;
+use syn::FnArg;
 use syn::Generics;
 use syn::Ident;
-use syn::ItemEnum;
+use syn::ItemTrait;
+use syn::Lit;
+use syn::Pat;
+use syn::PatIdent;
+use syn::PatType;
 use syn::Path;
+use syn::ReturnType;
 use syn::Token;
+use syn::TraitItem;
+use syn::TraitItemFn;
 use syn::Type;
+use syn::Visibility;
 use syn::meta::ParseNestedMeta;
 use syn::parse::Parser as _;
 use syn::parse_quote;
@@ -33,6 +42,13 @@ struct Args {
     placement: Option<Type>,
     params: Option<Expr>,
     derives: Vec<Path>,
+    mailbox: Vec<Path>,
+}
+
+fn paths(meta: &ParseNestedMeta<'_>) -> syn::Result<Punctuated<Path, Token![,]>> {
+    let content;
+    syn::parenthesized!(content in meta.input);
+    Punctuated::parse_terminated(&content)
 }
 
 impl Args {
@@ -49,13 +65,19 @@ impl Args {
         } else if meta.path.is_ident("params") {
             self.params = Some(meta.value()?.parse()?);
         } else if meta.path.is_ident("derive") {
-            let content;
-            syn::parenthesized!(content in meta.input);
-            self.derives
-                .extend(Punctuated::<Path, Token![,]>::parse_terminated(&content)?);
+            self.derives.extend(paths(meta)?);
+        } else if meta.path.is_ident("mailbox") {
+            meta.parse_nested_meta(|inner| {
+                if inner.path.is_ident("derive") {
+                    self.mailbox.extend(paths(&inner)?);
+                    Ok(())
+                } else {
+                    Err(inner.error("expected `derive(..)`"))
+                }
+            })?;
         } else {
             return Err(meta.error(
-                "expected `name`, `version`, `key`, `placement`, `params`, `derive` or `crate`",
+                "expected `name`, `version`, `key`, `placement`, `params`, `derive`, `mailbox` or `crate`",
             ));
         }
         Ok(())
@@ -68,62 +90,230 @@ struct Entry {
     read: bool,
 }
 
-/// Take the markers of `attrs` that say how the message is handled.
-fn markers(attrs: &[Attribute]) -> syn::Result<(Wire, bool)> {
-    let mut wire = Wire::Request;
-    let mut read = false;
+/// How a method of the interface declares its message.
+#[derive(Default)]
+struct Markers {
+    wire: Option<Wire>,
+    read: bool,
+    accepts: bool,
+    name: Option<Expr>,
+    ttl: Option<Expr>,
+}
+
+/// Take the markers among `attrs`, leaving its docs.
+fn markers(attrs: &[Attribute]) -> syn::Result<(Markers, Vec<&Attribute>)> {
+    let mut markers = Markers::default();
+    let mut docs = Vec::new();
     for attr in attrs {
-        if attr.path().is_ident("query") {
+        let path = attr.path();
+        if path.is_ident("doc") {
+            docs.push(attr);
+        } else if path.is_ident("query") {
             attr.meta.require_path_only()?;
-            read = true;
-        } else if attr.path().is_ident("local") {
+            markers.read = true;
+        } else if path.is_ident("accepts") {
             attr.meta.require_path_only()?;
-            wire = Wire::Local;
-        } else if attr.path().is_ident("outcome") {
-            wire = Wire::Outcome(Box::new(attr.parse_args()?));
-        } else if !attr.path().is_ident("doc") {
+            markers.accepts = true;
+        } else if path.is_ident("local") {
+            attr.meta.require_path_only()?;
+            markers.wire = Some(Wire::Local);
+        } else if path.is_ident("outcome") {
+            markers.wire = Some(Wire::Outcome(Box::new(attr.parse_args()?)));
+        } else if path.is_ident("message") {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("name") {
+                    markers.name = Some(meta.value()?.parse()?);
+                } else if meta.path.is_ident("ttl") {
+                    markers.ttl = Some(meta.value()?.parse()?);
+                } else {
+                    return Err(meta.error("expected `name` or `ttl`"));
+                }
+                Ok(())
+            })?;
+        } else {
             return Err(syn::Error::new(
                 attr.span(),
-                "expected `#[query]`, `#[local]` or `#[outcome(M)]`",
+                "expected `#[query]`, `#[accepts]`, `#[local]`, `#[outcome(M)]` or `#[message(..)]`",
             ));
         }
     }
-    Ok((wire, read))
+    Ok((markers, docs))
 }
 
-fn entries(item: &ItemEnum) -> syn::Result<Vec<Entry>> {
-    item.variants
-        .iter()
-        .map(|variant| {
-            let message: Type = match &variant.fields {
-                Fields::Unit => {
-                    let ident = &variant.ident;
-                    parse_quote!(#ident)
-                }
-                Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                    fields.unnamed[0].ty.clone()
-                }
-                Fields::Named(_) | Fields::Unnamed(_) => {
-                    return Err(syn::Error::new(
-                        variant.span(),
-                        "name a message type, `Message`, or hold one, `Name(Message<T>)`",
-                    ));
-                }
-            };
-            let (mut wire, read) = markers(&variant.attrs)?;
-            if variant.ident == "Activated" {
-                wire = Wire::Local;
-            }
-            Ok(Entry {
-                variant: Variant {
-                    ident: variant.ident.clone(),
-                    message,
-                    wire,
-                },
-                read,
+/// `snake_case` to `PascalCase`.
+fn pascal(ident: &Ident) -> Ident {
+    let name: String = ident
+        .to_string()
+        .split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
             })
         })
+        .collect();
+    Ident::new(&name, ident.span())
+}
+
+/// The arguments of `method`, each a field name and its type.
+fn fields(method: &TraitItemFn) -> syn::Result<Vec<(&Ident, &Type)>> {
+    method
+        .sig
+        .inputs
+        .iter()
+        .map(|input| match input {
+            FnArg::Typed(PatType { pat, ty, .. }) => {
+                if let Pat::Ident(PatIdent { ident, .. }) = &**pat {
+                    Ok((ident, &**ty))
+                } else {
+                    Err(syn::Error::new(
+                        pat.span(),
+                        "name each argument: `device: DeviceId`",
+                    ))
+                }
+            }
+            FnArg::Receiver(receiver) => Err(syn::Error::new(
+                receiver.span(),
+                "a message has no receiver: list its fields as arguments",
+            )),
+        })
         .collect()
+}
+
+/// What generating a message needs from the interface.
+struct Context<'a> {
+    krate: &'a Path,
+    vis: &'a Visibility,
+    name: Option<String>,
+    derives: &'a [Path],
+}
+
+/// The message struct of `method` and its `Message` impl.
+fn message(
+    cx: &Context<'_>,
+    method: &TraitItemFn,
+    markers: &Markers,
+    docs: &[&Attribute],
+) -> syn::Result<(Ident, TokenStream)> {
+    let Context {
+        krate,
+        vis,
+        name: interface,
+        derives,
+    } = cx;
+    let ident = pascal(&method.sig.ident);
+    let wire_name = match (&markers.name, interface) {
+        (Some(name), _) => quote!(#name),
+        (None, Some(interface)) => {
+            let name = format!("{interface}.{}", method.sig.ident);
+            quote!(#name)
+        }
+        (None, None) => {
+            return Err(syn::Error::new(
+                method.sig.ident.span(),
+                "name the message, `#[message(name = \"...\")]`, when the interface's name is not a literal",
+            ));
+        }
+    };
+    let reply = match &method.sig.output {
+        ReturnType::Default => quote!(()),
+        ReturnType::Type(_, ty) => quote!(#ty),
+    };
+    let ttl = markers.ttl.as_ref().map(|ttl| {
+        quote! { const TTL: ::core::option::Option<::core::time::Duration> = ::core::option::Option::Some(#ttl); }
+    });
+    let fields = fields(method)?;
+    let body = if fields.is_empty() {
+        quote!(;)
+    } else {
+        let each = fields.iter().map(|(name, ty)| {
+            let doc = format!("`{name}` of [`{ident}`].");
+            quote! {
+                #[doc = #doc]
+                pub #name: #ty
+            }
+        });
+        quote!({ #(#each,)* })
+    };
+    let derive = (!derives.is_empty()).then(|| quote!(#[derive(#(#derives),*)]));
+    Ok((
+        ident.clone(),
+        quote! {
+            #(#docs)*
+            #derive
+            #vis struct #ident #body
+
+            impl #krate::Message for #ident {
+                const NAME: &'static str = #wire_name;
+                #ttl
+                type Reply = #reply;
+            }
+        },
+    ))
+}
+
+/// The messages of `item`, generating those it declares.
+fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, TokenStream)> {
+    let mut entries = Vec::new();
+    let mut generated = TokenStream::new();
+    for trait_item in &item.items {
+        let TraitItem::Fn(method) = trait_item else {
+            return Err(syn::Error::new(
+                trait_item.span(),
+                "an interface lists its messages as `fn name(field: Type) -> Reply;`",
+            ));
+        };
+        if method.default.is_some() {
+            return Err(syn::Error::new(method.span(), "a message has no body"));
+        }
+        let (markers, docs) = markers(&method.attrs)?;
+        let (ident, message): (Ident, Type) = if markers.accepts {
+            let types: Vec<&Type> = method
+                .sig
+                .inputs
+                .iter()
+                .filter_map(|input| {
+                    if let FnArg::Typed(PatType { ty, .. }) = input {
+                        Some(&**ty)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if let ([ty], 1) = (types.as_slice(), method.sig.inputs.len()) {
+                let ident = if let Type::Path(path) = ty {
+                    path.path.segments.last().map(|s| s.ident.clone())
+                } else {
+                    None
+                }
+                .ok_or_else(|| syn::Error::new(ty.span(), "expected a message type"))?;
+                (ident, (*ty).clone())
+            } else {
+                return Err(syn::Error::new(
+                    method.sig.span(),
+                    "`#[accepts]` takes the message as the only argument: `fn activated(_: Activated);`",
+                ));
+            }
+        } else {
+            let (ident, tokens) = message(cx, method, &markers, &docs)?;
+            generated.extend(tokens);
+            (ident.clone(), parse_quote!(#ident))
+        };
+        let mut wire = markers.wire.unwrap_or(Wire::Request);
+        if ident == "Activated" {
+            wire = Wire::Local;
+        }
+        entries.push(Entry {
+            variant: Variant {
+                ident,
+                message,
+                wire,
+            },
+            read: markers.read,
+        });
+    }
+    Ok((entries, generated))
 }
 
 /// What the expansion names, gathered once.
@@ -135,7 +325,7 @@ struct Names<'a> {
     phantom: Option<TokenStream>,
 }
 
-pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemEnum) -> syn::Result<TokenStream> {
+pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Result<TokenStream> {
     let mut args = Args::default();
     syn::meta::parser(|meta| args.parse(&meta)).parse(attr)?;
     let span = item.ident.span();
@@ -143,16 +333,33 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemEnum) -> syn::Res
     let version = args::required(args.version.take(), span, "#[interface(version = N)]")?;
     let key = args::required(args.key.take(), span, "#[interface(key = K)]")?;
     let placement = args::required(args.placement.take(), span, "#[interface(placement = P)]")?;
-    let entries = entries(item)?;
+    let krate = args.krate.path();
+    let literal = if let Expr::Lit(ExprLit {
+        lit: Lit::Str(name),
+        ..
+    }) = &name
+    {
+        Some(name.value())
+    } else {
+        None
+    };
+    let (entries, messages) = entries(
+        &Context {
+            krate,
+            vis: &item.vis,
+            name: literal,
+            derives: &args.derives,
+        },
+        item,
+    )?;
 
-    let ItemEnum {
+    let ItemTrait {
         attrs,
         vis,
         ident,
         generics,
         ..
     } = item;
-    let krate = args.krate.path();
     let types: Vec<&Ident> = generics.type_params().map(|param| &param.ident).collect();
     let phantom =
         (!types.is_empty()).then(|| quote!(::core::marker::PhantomData<fn() -> (#(#types,)*)>));
@@ -177,13 +384,57 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemEnum) -> syn::Res
     let never = phantom
         .as_ref()
         .map(|phantom| quote!(__Phantom(#phantom, ::core::convert::Infallible),));
-    let derives = &args.derives;
+    let derives = &args.mailbox;
     let derive = (!derives.is_empty()).then(|| quote!(#[derive(#(#derives),*)]));
     let mailbox_doc = format!("Mailbox of [`{ident}`].");
     let params_const = args.params.as_ref().map(|params| {
         quote! { const PARAMS: &'static [#krate::InterfaceId] = #params; }
     });
     let interface = &names.interface;
+    let accepts = accepts(&names, &entries);
+    let local = serve(&names, &entries, Flavor::Local);
+    let shared = serve(&names, &entries, Flavor::Shared);
+
+    Ok(quote! {
+        #marker
+
+        #messages
+
+        #[doc = #mailbox_doc]
+        #[doc(hidden)]
+        #derive
+        #vis enum #request #generics #bounds {
+            #(#variants,)*
+            #never
+        }
+
+        impl #impl_generics #krate::GrainInterface for #interface #bounds {
+            const NAME: &'static str = #name;
+            const VERSION: u16 = #version;
+            #params_const
+            type Key = #key;
+            type Request = #request #params;
+            type Placement = #placement;
+        }
+
+        #accepts
+
+        #local
+
+        #shared
+    })
+}
+
+/// `From` and `Accepts` of every message, and the decoding of the mailbox.
+fn accepts(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
+    let Names {
+        krate,
+        interface,
+        request,
+        generics,
+        ..
+    } = names;
+    let (impl_generics, params, bounds) = generics.split_for_impl();
     let each = entries.iter().map(|Entry { variant, .. }| {
         let (ident, message) = (&variant.ident, &variant.message);
         quote! {
@@ -204,38 +455,12 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemEnum) -> syn::Res
             wire: variant.wire.clone(),
         })
         .collect();
-    let decode = mailbox::decode_request(&request, generics, krate, interface, &wire);
-    let local = serve(&names, &entries, Flavor::Local);
-    let shared = serve(&names, &entries, Flavor::Shared);
-
-    Ok(quote! {
-        #marker
-
-        #[doc = #mailbox_doc]
-        #[doc(hidden)]
-        #derive
-        #vis enum #request #generics #bounds {
-            #(#variants,)*
-            #never
-        }
-
-        impl #impl_generics #krate::GrainInterface for #interface #bounds {
-            const NAME: &'static str = #name;
-            const VERSION: u16 = #version;
-            #params_const
-            type Key = #key;
-            type Request = #request #params;
-            type Placement = #placement;
-        }
-
+    let decode = mailbox::decode_request(request, generics, krate, interface, &wire);
+    quote! {
         #(#each)*
 
         #decode
-
-        #local
-
-        #shared
-    })
+    }
 }
 
 #[derive(Clone, Copy)]

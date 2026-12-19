@@ -32,30 +32,41 @@ mod interface;
 mod mailbox;
 mod message;
 
-/// Declares a grain interface from the messages it accepts.
+/// Declares a grain interface as a trait whose methods are its messages.
 ///
 /// ```ignore
-/// #[teatro::interface(name = "hvac.support", version = 1, key = (), placement = Anywhere)]
-/// pub enum SupportApi {
-///     Attend,
-///     CommandLost,
+/// #[teatro::interface(
+///     name = "hvac.support",
+///     version = 1,
+///     key = (),
+///     placement = Anywhere,
+///     derive(Debug, Clone, Serialize, Deserialize),
+/// )]
+/// pub trait SupportApi {
+///     /// Keep the commands a device does not receive from now on.
+///     fn attend(device: DeviceId);
 ///     #[query]
-///     GetLostCommands,
+///     fn get_lost_commands() -> Vec<DeviceDisconnected>;
 /// }
 /// ```
 ///
-/// Each variant names a message type, or holds one when it is generic:
-/// `Publish(Publish<T>)`. The enum becomes an uninhabited marker, or a
-/// marker struct when it has type parameters, implementing
-/// `GrainInterface`, with a hidden mailbox, `Accepts` of every message,
-/// `DecodeRequest`, and `LocalServe` and `Serve` for every grain that
-/// handles them: `#[query]` messages as read turns, the rest as write
-/// turns. `#[local]` messages are never decoded from a frame, and
-/// `#[outcome(M)]` ones only as the outcome of a call with `M`. `derive(..)`
-/// derives traits for the mailbox, such as `Clone` for timers.
+/// The trait becomes the interface's marker type: an uninhabited enum, or a
+/// struct when it has type parameters. Each method becomes a message struct
+/// named after it (`Attend`), with one public field per argument, `derive(..)`
+/// derived, the method's return type as its reply and
+/// `"<interface name>.<method>"` as its wire name; `#[message(name = "..",
+/// ttl = ..)]` overrides the name or sets a time to live. `#[accepts] fn
+/// activated(_: Activated);` accepts a message declared elsewhere instead.
+///
+/// The interface gets `GrainInterface`, a hidden mailbox (with
+/// `mailbox(derive(..))` derived, such as `Clone` for timers), `Accepts` of
+/// every message, `DecodeRequest`, and `LocalServe` and `Serve` for every
+/// grain that handles them: `#[query]` messages as read turns, the rest as
+/// write turns. `#[local]` messages are never decoded from a frame, and
+/// `#[outcome(M)]` ones only as the outcome of a call with `M`.
 #[proc_macro_attribute]
 pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let item = parse_macro_input!(item as syn::ItemEnum);
+    let item = parse_macro_input!(item as syn::ItemTrait);
     api::expand(attr, &item)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()

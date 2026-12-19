@@ -3,6 +3,7 @@
 use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use teatro::Activated;
 use teatro::Anywhere;
@@ -26,17 +27,28 @@ use teatro::runtime::DecodeRequest as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
 
-#[derive(Debug, PartialEq, Eq, Message)]
-#[message(name = "test.counter.add", reply = u32)]
-struct Add(u32);
-
-#[derive(Debug, PartialEq, Eq, Message)]
-#[message(name = "test.counter.get", reply = u32)]
-struct Get;
-
-#[derive(Debug, PartialEq, Eq, Message)]
-#[message(name = "test.counter.got", reply = ())]
-struct Got(u8, Result<u32, NoReply>);
+#[teatro::interface(
+    name = "test.counter",
+    version = 2,
+    key = u8,
+    placement = Anywhere,
+    derive(Debug, PartialEq, Eq),
+    mailbox(derive(Debug, PartialEq)),
+)]
+trait CounterApi {
+    /// Add `n` to the count.
+    fn add(n: u32) -> u32;
+    #[query]
+    #[message(ttl = Duration::from_secs(3))]
+    fn get() -> u32;
+    #[outcome(Get)]
+    #[message(name = "test.counter.heard")]
+    fn got(from: u8, count: Result<u32, NoReply>);
+    #[local]
+    fn poke();
+    #[accepts]
+    fn activated(_: Activated);
+}
 
 impl Outcome<Get> for Got {
     type Context = u8;
@@ -44,30 +56,8 @@ impl Outcome<Get> for Got {
 
 impl From<(u8, Result<u32, NoReply>)> for Got {
     fn from((from, count): (u8, Result<u32, NoReply>)) -> Self {
-        Self(from, count)
+        Self { from, count }
     }
-}
-
-#[derive(Debug, PartialEq, Eq, Message)]
-#[message(name = "test.counter.poke", reply = ())]
-struct Poke;
-
-#[teatro::interface(
-    name = "test.counter",
-    version = 2,
-    key = u8,
-    placement = Anywhere,
-    derive(Debug, PartialEq),
-)]
-enum CounterApi {
-    Add,
-    #[query]
-    Get,
-    #[outcome(Get)]
-    Got,
-    #[local]
-    Poke,
-    Activated,
 }
 
 type Request = <CounterApi as GrainInterface>::Request;
@@ -96,7 +86,7 @@ impl Decode<u32> for Bytes {
 
 impl Decode<Add> for Bytes {
     fn decode(&self, bytes: &[u8]) -> Result<Add, ()> {
-        Decode::<u32>::decode(self, bytes).map(Add)
+        Decode::<u32>::decode(self, bytes).map(|n| Add { n })
     }
 }
 
@@ -120,7 +110,7 @@ impl Grain for Counter {
 }
 
 impl<C> LocalHandle<Add, C> for Counter {
-    fn handle(&mut self, Add(n): Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+    fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         let total = self.total.checked_add(n).ok_or(NoReply);
         if let Ok(total) = total {
             self.total = total;
@@ -185,11 +175,20 @@ fn the_interface_has_its_name_and_version() {
 }
 
 #[test]
+fn methods_become_messages_named_after_the_interface() {
+    assert_eq!(Add::NAME, "test.counter.add");
+    assert_eq!(Get::NAME, "test.counter.get");
+    assert_eq!(Got::NAME, "test.counter.heard");
+    assert_eq!(Add::TTL, None);
+    assert_eq!(Get::TTL, Some(Duration::from_secs(3)));
+}
+
+#[test]
 fn requests_are_decoded_by_fingerprint() {
     let decode = |message, payload| CounterApi::decode_request(&Bytes, message, payload);
     assert_eq!(
         decode(Fingerprint::message::<Add>(), &[5]),
-        Ok(Add(5).into())
+        Ok(Add { n: 5 }.into())
     );
     assert_eq!(decode(Fingerprint::message::<Get>(), &[]), Ok(Get.into()));
     assert_eq!(
@@ -214,15 +213,29 @@ fn local_outcome_and_activated_messages_are_not_requests() {
 fn outcomes_are_decoded_from_their_context_and_reply() {
     let decode = |message, reply| CounterApi::decode_outcome(&Bytes, message, &[7], reply);
     let got = Fingerprint::message::<Got>();
-    assert_eq!(decode(got, Some(&[3])), Ok(Got(7, Ok(3)).into()));
-    assert_eq!(decode(got, None), Ok(Got(7, Err(NoReply)).into()));
+    assert_eq!(
+        decode(got, Some(&[3])),
+        Ok(Got {
+            from: 7,
+            count: Ok(3)
+        }
+        .into())
+    );
+    assert_eq!(
+        decode(got, None),
+        Ok(Got {
+            from: 7,
+            count: Err(NoReply)
+        }
+        .into())
+    );
 }
 
 #[test]
 fn queries_are_reads_and_the_rest_writes() {
     let access = <Counter as runtime::LocalDispatch<(), Replies>>::access;
     assert_eq!(access(&Get.into()), Access::Read);
-    assert_eq!(access(&Add(1).into()), Access::Write);
+    assert_eq!(access(&Add { n: 1 }.into()), Access::Write);
     assert_eq!(access(&Poke.into()), Access::Write);
 }
 
@@ -241,10 +254,14 @@ fn write_turns_run_every_handler_and_reply() {
     let mut cx = ();
     let requests: [Request; 6] = [
         runtime::activated().into(),
-        Add(2).into(),
-        Add(3).into(),
+        Add { n: 2 }.into(),
+        Add { n: 3 }.into(),
         Get.into(),
-        Got(1, Ok(9)).into(),
+        Got {
+            from: 1,
+            count: Ok(9),
+        }
+        .into(),
         Poke.into(),
     ];
     for request in requests {
@@ -256,7 +273,13 @@ fn write_turns_run_every_handler_and_reply() {
         Replies(vec![None, Some(2), Some(5), Some(5), None, None])
     );
     assert_eq!((counter.activations, counter.pokes), (1, 1));
-    assert_eq!(counter.heard, [Got(1, Ok(9))]);
+    assert_eq!(
+        counter.heard,
+        [Got {
+            from: 1,
+            count: Ok(9)
+        }]
+    );
 }
 
 #[test]
@@ -267,7 +290,8 @@ fn failed_handlers_send_no_reply() {
     };
     let mut replies = Replies::default();
     let mut cx = ();
-    let turn = runtime::LocalDispatch::dispatch(&mut counter, Add(1).into(), &mut cx, &mut replies);
+    let turn =
+        runtime::LocalDispatch::dispatch(&mut counter, Add { n: 1 }.into(), &mut cx, &mut replies);
     assert_eq!(pollster::block_on(turn), Err(NoReply));
     assert_eq!(replies, Replies::default());
 }
@@ -289,7 +313,7 @@ fn read_turns_answer_queries_and_hand_writes_back() {
         ))
     };
     assert_eq!(query(Get.into()), Ok(Ok(())));
-    assert_eq!(query(Add(1).into()), Err(Add(1).into()));
+    assert_eq!(query(Add { n: 1 }.into()), Err(Add { n: 1 }.into()));
     assert_eq!(replies, Replies(vec![Some(4)]));
 }
 
@@ -339,11 +363,11 @@ fn shared_turns_are_send() {
     assert_eq!(pollster::block_on(turn), Ok(()));
     let turn = assert_send(runtime::Dispatch::query(
         &grain,
-        Add(1).into(),
+        Add { n: 1 }.into(),
         &mut cx,
         &mut replies,
     ));
-    assert_eq!(pollster::block_on(turn), Err(Add(1).into()));
+    assert_eq!(pollster::block_on(turn), Err(Add { n: 1 }.into()));
     assert_eq!(replies, Replies(vec![Some(6)]));
 }
 
@@ -359,9 +383,11 @@ impl Fruit for Apple {}
 struct Put<F>(PhantomData<F>);
 
 #[teatro::interface(name = "test.basket", version = 1, key = (), placement = Anywhere)]
-enum BasketApi<F: Fruit> {
-    Add,
-    Put(Put<F>),
+trait BasketApi<F: Fruit> {
+    #[accepts]
+    fn add(_: Add);
+    #[accepts]
+    fn put(_: Put<F>);
 }
 
 /// Bound by its `Grain` impl only, as grains over a bus or a pin are.
@@ -374,7 +400,7 @@ impl<F: Fruit> Grain for Basket<F> {
 }
 
 impl<F: Fruit, C> LocalHandle<Add, C> for Basket<F> {
-    fn handle(&mut self, Add(n): Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+    fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += n;
         ready(Ok(self.0))
     }
@@ -399,7 +425,7 @@ fn generic_interfaces_serve_their_grains() {
     let mut replies = Replies::default();
     let mut cx = ();
     let requests: [<BasketApi<Apple> as GrainInterface>::Request; 2] =
-        [Add(2).into(), Put(PhantomData).into()];
+        [Add { n: 2 }.into(), Put(PhantomData).into()];
     for request in requests {
         let turn = runtime::LocalDispatch::dispatch(&mut basket, request, &mut cx, &mut replies);
         assert_eq!(pollster::block_on(turn), Ok(()));

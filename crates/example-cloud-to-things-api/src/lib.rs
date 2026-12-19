@@ -285,36 +285,26 @@ pub struct DeviceDisconnected {
 }
 
 /// The commands lost across every installation.
-#[teatro::interface(name = "hvac.support", version = 1, key = (), placement = Anywhere)]
-#[derive(Debug)]
-pub enum SupportApi {
-    Attend,
-    CommandLost,
+#[teatro::interface(
+    name = "hvac.support",
+    version = 1,
+    key = (),
+    placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
+)]
+pub trait SupportApi {
+    /// Keep the commands a device does not receive from now on.
+    fn attend(device: DeviceId);
+    /// An item of [`DeadLetters`].
+    fn command_lost(letter: DeviceDisconnected);
+    /// Every command lost so far.
     #[query]
-    GetLostCommands,
+    fn get_lost_commands() -> Vec<DeviceDisconnected>;
 }
-
-/// Keep the commands a device does not receive from now on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.support.attend", reply = ())]
-pub struct Attend {
-    /// Device to attend.
-    pub device: DeviceId,
-}
-
-/// Every command lost so far.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.support.get_lost_commands", reply = Vec<DeviceDisconnected>)]
-pub struct GetLostCommands;
-
-/// An item of [`DeadLetters`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
-#[message(name = "hvac.support.command_lost", reply = ())]
-pub struct CommandLost(pub DeviceDisconnected);
 
 impl From<((), DeviceDisconnected)> for CommandLost {
     fn from(((), letter): ((), DeviceDisconnected)) -> Self {
-        Self(letter)
+        Self { letter }
     }
 }
 
