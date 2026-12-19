@@ -55,7 +55,9 @@ mod message;
 /// derived, the method's return type as its reply and
 /// `"<interface name>.<method>"` as its wire name; `#[message(name = "..",
 /// ttl = ..)]` overrides the name or sets a time to live. `#[accepts] fn
-/// activated(_: Activated);` accepts a message declared elsewhere instead.
+/// heard(_: Heard);` accepts a message declared elsewhere instead. A grain
+/// receives `Activated` by implementing `LifecycleApi` besides its interface,
+/// with `#[dispatch(also(LifecycleApi))]`, not through its interface.
 ///
 /// The interface gets `GrainInterface`, a hidden mailbox (with
 /// `mailbox(derive(..))` derived, such as `Clone` for timers), `Accepts` of
@@ -157,8 +159,10 @@ pub fn derive_mailbox(input: TokenStream) -> TokenStream {
 /// pub struct Sensor { /* ... */ }
 /// ```
 ///
-/// The interface must be declared with [`interface`](macro@interface), or
-/// implement `LocalServe` by hand. A missing handler shows as an unsatisfied
+/// `#[dispatch(also(LifecycleApi, ..))]` lists the other interfaces the grain
+/// implements: its mailbox becomes the union of theirs, each request served
+/// by the interface it belongs to. Every interface must be declared with
+/// [`interface`](macro@interface), or implement `LocalServe` by hand. A missing handler shows as an unsatisfied
 /// `LocalHandle` or `LocalQuery` bound where the grain is hosted.
 #[proc_macro_derive(LocalDispatch, attributes(dispatch))]
 pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {

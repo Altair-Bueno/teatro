@@ -292,7 +292,7 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
             } else {
                 return Err(syn::Error::new(
                     method.sig.span(),
-                    "`#[accepts]` takes the message as the only argument: `fn activated(_: Activated);`",
+                    "`#[accepts]` takes the message as the only argument: `fn heard(_: Heard);`",
                 ));
             }
         } else {

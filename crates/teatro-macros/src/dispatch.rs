@@ -82,6 +82,10 @@ impl<'a> Parts<'a> {
         for interface in &interfaces {
             predicates.push(parse_quote!(#interface: #serve<Self, #cx, #responder>));
         }
+        if let Flavor::Shared = flavor {
+            predicates.push(parse_quote!(#cx: ::core::marker::Send));
+            predicates.push(parse_quote!(#responder: ::core::marker::Send));
+        }
         let (impl_generics, _, bounds) = generics.split_for_impl();
         let (_, params, _) = input.generics.split_for_impl();
         let grain = &input.ident;

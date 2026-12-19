@@ -503,3 +503,175 @@ fn interfaces_without_messages_serve_their_grains() {
     assert_eq!(SilentApi::NAME, "test.silent");
     assert!(<Silent as runtime::LocalDispatch<(), Replies>>::activated().is_none());
 }
+
+#[teatro::interface(name = "test.pinger", version = 1, key = (), placement = Anywhere)]
+trait PingerApi {
+    fn ping() -> u32;
+    #[query]
+    fn pings() -> u32;
+}
+
+#[teatro::interface(name = "test.pinger.timers", version = 1, key = (), placement = Anywhere)]
+trait PingerTimers {
+    #[local]
+    fn tick();
+}
+
+/// A grain for work-stealing executors with its interface, the lifecycle
+/// and a private interface.
+#[derive(Default, Dispatch)]
+#[dispatch(also(LifecycleApi, PingerTimers))]
+struct Pinger {
+    pings: u32,
+    ticks: u32,
+    activations: u32,
+}
+
+impl Grain for Pinger {
+    type Interface = PingerApi;
+    type Error = NoReply;
+}
+
+impl<C: Send> Handle<Ping, C> for Pinger {
+    fn handle(
+        &mut self,
+        Ping: Ping,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        self.pings += 1;
+        ready(Ok(self.pings))
+    }
+}
+
+impl<C: Send> Query<Pings, C> for Pinger {
+    fn query(&self, Pings: Pings, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(self.pings))
+    }
+}
+
+impl<C: Send> Handle<Tick, C> for Pinger {
+    fn handle(
+        &mut self,
+        Tick: Tick,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.ticks += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<C: Send> Handle<Activated, C> for Pinger {
+    fn handle(
+        &mut self,
+        _: Activated,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.activations += 1;
+        ready(Ok(()))
+    }
+}
+
+impl Respond<Ping> for Replies {
+    fn respond(&mut self, reply: u32) {
+        self.0.push(Some(reply));
+    }
+}
+
+impl Respond<Pings> for Replies {
+    fn respond(&mut self, reply: u32) {
+        self.0.push(Some(reply));
+    }
+}
+
+type PingerMail = <Pinger as runtime::Dispatch<(), Replies>>::Mailbox;
+
+#[test]
+fn shared_grains_serve_every_interface_they_implement() {
+    let mut grain = Pinger::default();
+    let mut replies = Replies::default();
+    let mut cx = ();
+    let first = <Pinger as runtime::Dispatch<(), Replies>>::activated().unwrap();
+    let requests: [PingerMail; 4] = [
+        first,
+        Also::Here(Ping.into()),
+        Also::There(Also::There(Also::Here(Tick.into()))),
+        Also::Here(Pings.into()),
+    ];
+    for request in requests {
+        let turn = assert_send(runtime::Dispatch::dispatch(
+            &mut grain,
+            request,
+            &mut cx,
+            &mut replies,
+        ));
+        assert_eq!(pollster::block_on(turn), Ok(()));
+    }
+    let tick: PingerMail = Also::There(Also::There(Also::Here(Tick.into())));
+    assert_eq!(
+        <Pinger as runtime::Dispatch<(), Replies>>::access(&tick),
+        Access::Write
+    );
+    let handed_back = assert_send(runtime::Dispatch::query(
+        &grain,
+        tick,
+        &mut cx,
+        &mut replies,
+    ));
+    assert!(pollster::block_on(handed_back).is_err());
+    let read = assert_send(runtime::Dispatch::query(
+        &grain,
+        Also::Here(Pings.into()),
+        &mut cx,
+        &mut replies,
+    ));
+    assert!(matches!(pollster::block_on(read), Ok(Ok(()))));
+    assert_eq!((grain.pings, grain.ticks, grain.activations), (1, 1, 1));
+    assert_eq!(
+        replies,
+        Replies(vec![None, Some(1), None, Some(1), Some(1)])
+    );
+}
+
+/// A generic grain with the lifecycle besides its interface.
+#[derive(LocalDispatch)]
+#[dispatch(also(LifecycleApi))]
+struct Crate<F>(u32, PhantomData<F>);
+
+impl<F: Fruit> Grain for Crate<F> {
+    type Interface = BasketApi<F>;
+    type Error = NoReply;
+}
+
+impl<F: Fruit, C> LocalHandle<Add, C> for Crate<F> {
+    fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        self.0 += n;
+        ready(Ok(self.0))
+    }
+}
+
+impl<F: Fruit, C> LocalHandle<Put<F>, C> for Crate<F> {
+    fn handle(&mut self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(self.0))
+    }
+}
+
+impl<F: Fruit, C> LocalHandle<Activated, C> for Crate<F> {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.0 = 100;
+        ready(Ok(()))
+    }
+}
+
+#[test]
+fn generic_grains_serve_the_lifecycle_too() {
+    let mut grain = Crate::<Apple>(0, PhantomData);
+    let mut replies = Replies::default();
+    let mut cx = ();
+    let first = <Crate<Apple> as runtime::LocalDispatch<(), Replies>>::activated().unwrap();
+    let requests = [first, Also::Here(Add { n: 1 }.into())];
+    for request in requests {
+        let turn = runtime::LocalDispatch::dispatch(&mut grain, request, &mut cx, &mut replies);
+        assert_eq!(pollster::block_on(turn), Ok(()));
+    }
+    assert_eq!(replies, Replies(vec![None, Some(101)]));
+}
