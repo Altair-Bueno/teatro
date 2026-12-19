@@ -222,16 +222,78 @@ pub(crate) fn no_reply(header: Header, id: u64) -> Frame<Bytes, Peer> {
 mod tests {
     use core::num::NonZeroU64;
     use core::num::NonZeroU128;
+    use core::time::Duration;
 
     use bytes::Bytes;
+    use prost::Message as _;
     use teatro::runtime::Fingerprint;
+    use teatro::system::Continuation;
     use teatro::system::Frame;
     use teatro::system::Header;
     use teatro::system::Kind;
     use teatro::system::TraceContext;
 
+    use super::Peer;
     use super::frame;
     use super::unframe;
+    use crate::proto;
+
+    fn sent(kind: Kind, ttl: Option<Duration>) -> Frame<Bytes, Peer> {
+        Frame {
+            header: Header {
+                interface: Fingerprint::from(1),
+                version: 2,
+                message: Fingerprint::from(3),
+                kind,
+                ttl,
+                hops: 4,
+                trace: None,
+            },
+            key: Bytes::from_static(b"key"),
+            payload: Bytes::from_static(b"payload"),
+            continuation: None,
+            peer: None,
+        }
+    }
+
+    fn across_the_wire(sent: Frame<Bytes, Peer>) -> Frame<Bytes, Peer> {
+        let bytes = frame(sent).encode_to_vec();
+        unframe(proto::Frame::decode(bytes.as_slice()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn frames_keep_the_time_to_live_of_their_message() {
+        let ttls = [
+            Duration::from_nanos(1),
+            Duration::new(30, 123_456_789),
+            Duration::from_nanos(u64::MAX),
+        ];
+        for ttl in ttls.map(Some).into_iter().chain([None]) {
+            let sent = sent(Kind::Call(5), ttl);
+            assert_eq!(across_the_wire(sent.clone()), sent);
+        }
+    }
+
+    #[test]
+    fn frames_keep_where_the_outcome_of_their_call_goes() {
+        for kind in [Kind::Send, Kind::Outcome, Kind::NoOutcome] {
+            let sent = Frame {
+                continuation: Some(Continuation {
+                    interface: Fingerprint::from(11),
+                    version: 12,
+                    key: Bytes::from_static(b"reply to"),
+                    message: Fingerprint::from(13),
+                    context: Bytes::from_static(b"context"),
+                }),
+                peer: Some(Peer {
+                    endpoint: "http://127.0.0.1:7070".to_owned(),
+                    incarnation: 14,
+                }),
+                ..sent(kind, Some(Duration::from_millis(250)))
+            };
+            assert_eq!(across_the_wire(sent.clone()), sent);
+        }
+    }
 
     #[test]
     fn frames_keep_the_trace_context_of_their_message() {
