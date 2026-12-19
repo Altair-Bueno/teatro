@@ -53,8 +53,11 @@ description = "Run the workspace's tests with nextest, then its doctests"
 run = ["cargo nextest run --workspace", "cargo test --workspace --doc"]
 
 [tasks.lint]
-description = "Lint every target of the workspace with clippy"
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+description = "Lint every target of the workspace with clippy, with default features and with every feature"
+run = [
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+]
 
 [tasks.check-embedded]
 description = "Check that the embedded crates build for thumbv7em-none-eabi"
