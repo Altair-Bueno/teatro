@@ -1219,10 +1219,11 @@ async fn claims_fail_until_a_lapsed_lease_is_reported() {
         .lease(lease)
         .renew_every(Duration::from_secs(30))
         .build();
-    let Some((pair, _)) = pair(false, false, config).await else {
+    let Some((pair, _)) = pair(true, false, config).await else {
         return;
     };
     let left = pair.left.client;
+    assert!(advertised(left).await, "the left silo never renewed");
     assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
     revoke_all(&pair.endpoint, &pair.cluster).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1374,10 +1375,11 @@ async fn leases_already_gone_end_at_once() {
         .lease(Duration::from_secs(30))
         .renew_every(Duration::from_secs(10))
         .build();
-    let Some((pair, _)) = pair(false, false, config).await else {
+    let Some((pair, _)) = pair(true, false, config).await else {
         return;
     };
     let left = pair.left.client;
+    assert!(advertised(left).await, "the left silo never renewed");
     let end = Renew {
         lease: Duration::ZERO,
     };
