@@ -133,10 +133,22 @@ where
     D: Encode<T>,
     T: ?Sized,
 {
+    encode_with(limit, |buf| codec.encode(value, buf).ok())
+}
+
+/// [`encode`] with `write`, which writes into a buffer and tells how many
+/// bytes it wrote, or `None` when they do not fit.
+pub(crate) fn encode_with<B>(
+    limit: usize,
+    mut write: impl FnMut(&mut [u8]) -> Option<usize>,
+) -> Option<B>
+where
+    B: From<Vec<u8>>,
+{
     let mut size = FIRST_GUESS.min(limit);
     loop {
         let mut bytes = vec![0; size];
-        if let Ok(written) = codec.encode(value, &mut bytes) {
+        if let Some(written) = write(&mut bytes) {
             bytes.truncate(written);
             return Some(B::from(bytes));
         }

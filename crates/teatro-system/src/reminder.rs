@@ -8,10 +8,14 @@ use teatro_core::Activation;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
 use teatro_core::InterfaceId;
+use teatro_core::Interfaces;
 use teatro_core::Message;
+use teatro_core::NoReply;
 use teatro_core::SiloOnly;
 use teatro_core::Undelivered;
+use teatro_core::runtime::Embed;
 use teatro_core::runtime::Fingerprint;
+use teatro_core::runtime::Pick;
 use xxhash_rust::const_xxh64::xxh64;
 
 /// The name of a reminder, unique per grain: a 64-bit hash of its text,
@@ -60,7 +64,8 @@ pub enum Schedule {
 /// stored encoded in buffers of type `B`.
 ///
 /// One reminder is keyed by its target grain and a name. Grains register
-/// reminders on themselves through [`LocalRemind`] and [`LocalForget`]; the
+/// reminders on themselves through [`LocalRemind`], or [`LocalSetReminder`]
+/// for messages of any of their interfaces, and [`LocalForget`]; the
 /// context encodes the message with the silo's codec. The grain behind this
 /// interface is a client of storage shared by the cluster, so a reminder
 /// still fires after the silo that registered it is gone.
@@ -165,6 +170,45 @@ pub trait Remind<M: Message>: Activation<Interface: Accepts<M>> {
         schedule: Schedule,
         msg: M,
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
+}
+
+/// Capability: register durable reminders that deliver messages of grain
+/// `G`'s own interfaces to the running activation, including those of
+/// interfaces only `G` implements, which no other grain can send.
+///
+/// The context encodes the message with the silo's codec, through
+/// [`EncodeMail`](teatro_core::runtime::EncodeMail) of `G`'s interfaces,
+/// and any silo routing `G` decodes it when the reminder fires. A private
+/// message is stored only if `#[message(name)]` names it, so that it keeps
+/// its fingerprint when its module moves; the reminder of any other is
+/// refused.
+pub trait LocalSetReminder<G: Interfaces>: Activation<Interface = G::Interface> {
+    /// Deliver `msg` to this grain on `schedule`, replacing any reminder
+    /// with the same name.
+    fn remind<M, N>(
+        &mut self,
+        name: ReminderName,
+        schedule: Schedule,
+        msg: M,
+    ) -> impl Future<Output = Result<(), NoReply>>
+    where
+        G::Implements: Pick<M, N>,
+        G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>;
+}
+
+/// [`LocalSetReminder`] for work-stealing executors.
+pub trait SetReminder<G: Interfaces>: Activation<Interface = G::Interface> {
+    /// Deliver `msg` to this grain on `schedule`, replacing any reminder
+    /// with the same name.
+    fn remind<M, N>(
+        &mut self,
+        name: ReminderName,
+        schedule: Schedule,
+        msg: M,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send
+    where
+        G::Implements: Pick<M, N>,
+        G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>;
 }
 
 /// Capability: remove a reminder of the running grain.
