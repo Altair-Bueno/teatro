@@ -36,6 +36,7 @@ use teatro::Receives;
 use teatro::Remote;
 use teatro::SingleActivation;
 use teatro::Undelivered;
+use teatro::runtime::DecodeMail;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
@@ -506,7 +507,16 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     ///
     /// [`NoReply`] when the turn failed, the reply was lost or the response
     /// timeout elapsed first.
-    pub async fn reply(mut self) -> Result<T, NoReply> {
+    pub async fn reply(self) -> Result<T, NoReply> {
+        self.outcome().await.and_then(downcast::<T>)
+    }
+
+    /// Wait until the grain answered, whatever its reply.
+    pub(crate) async fn answered(self) -> Result<(), NoReply> {
+        self.outcome().await.map(drop)
+    }
+
+    async fn outcome(mut self) -> Result<Reply, NoReply> {
         let timeout = self
             .silo
             .binding()
@@ -514,7 +524,7 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
         let receiver = &mut self.receiver;
         let recv = poll_fn(|cx| ChannelsOf::<S>::poll_recv(receiver, cx));
         let reply = match select(pin!(recv), pin!(timeout)).await {
-            Either::Left((Some(outcome), _)) => outcome.and_then(downcast::<T>),
+            Either::Left((Some(outcome), _)) => outcome,
             Either::Left((None, _)) | Either::Right(((), _)) => Err(NoReply),
         };
         #[cfg(feature = "tracing")]
@@ -1039,6 +1049,69 @@ impl<S: Silo> Client<S> {
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         shared::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
+    }
+
+    /// Deliver a message stored encoded, such as a reminder's, to `to`:
+    /// the message with fingerprint `message`, encoded as `payload`. Here
+    /// it is decoded into what grains of `J` take on this silo, so it may be
+    /// a message of any interface the grain implements; the silo that holds
+    /// the grain receives it as it is. Resolves once the grain answered, as
+    /// a future that stays on the current thread.
+    ///
+    /// # Errors
+    ///
+    /// [`NoReply`] when this silo does not know the message, it reached no
+    /// grain, the turn failed or the response timeout elapsed first.
+    pub fn request_encoded_local<J>(
+        &self,
+        to: &GrainId<J>,
+        message: Fingerprint,
+        payload: BufferOf<S>,
+    ) -> impl Future<Output = Result<(), NoReply>> + use<S, J>
+    where
+        S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
+        J: GrainInterface<Key: Hash>,
+        CodecOf<S>: Encode<J::Key>,
+    {
+        let called = local::call_encoded::<S, J>(self.silo, to.key().clone(), message, payload);
+        async move { called.await.ok_or(NoReply)?.answered().await }
+    }
+
+    /// [`request_encoded_local`](Self::request_encoded_local), as a future
+    /// that moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// [`NoReply`] when this silo does not know the message, it reached no
+    /// grain, the turn failed or the response timeout elapsed first.
+    pub fn request_encoded<J>(
+        &self,
+        to: &GrainId<J>,
+        message: Fingerprint,
+        payload: BufferOf<S>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send + use<S, J>
+    where
+        S: Route<J, Implements: DecodeMail<CodecOf<S>>> + Sync,
+        J: GrainInterface<Key: Hash + Send>,
+        CodecOf<S>: Encode<J::Key>,
+        Mail<J, S>: Send,
+        ReplyReceiver<S>: Send,
+        ChannelsOf<S>: SendChannels,
+        Envelope<J, S, Mail<J, S>>: Send,
+        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Mailbox<J, S, Mail<J, S>>: Send,
+        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Resolution<J, S, Mail<J, S>>: Send,
+        Resolver<J, S, Mail<J, S>>: Send,
+        <S::Binding as Binding>::Sleep: Send,
+        ReplySender<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    {
+        let called = shared::call_encoded::<S, J>(self.silo, to.key().clone(), message, payload);
+        async move { called.await.ok_or(NoReply)?.answered().await }
     }
 }
 

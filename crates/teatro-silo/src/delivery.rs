@@ -23,15 +23,15 @@ macro_rules! delivery {
             use core::time::Duration;
 
             use futures_util::future::{Either, select};
-            use teatro::runtime::Fingerprint;
+            use teatro::runtime::{DecodeMail, Encode, Fingerprint};
             use teatro::system::{Frame, Header, Kind, Refused, Transmit};
             use teatro::{GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
-                Awaits, BufferOf, CallsApi, Decoder, Expect, Forget, PeerOf, Reach, Sends, calls, links,
-                routed,
+                Awaits, BufferOf, CallsApi, CodecOf, Decoder, Expect, Forget, PeerOf, Reach, Sends, calls,
+                encode, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
             use crate::host::{ChannelsOf, Envelope, Mail, Resolved, Sink, Target};
@@ -365,34 +365,60 @@ macro_rules! delivery {
                 M: Message,
                 $($remote)*
             {
-                let continuation = match (sink.continues(), sink.continuation()) {
-                    (false, _) => None,
-                    (true, Some(continuation)) => Some(continuation),
-                    (true, None) => return Offered::Failed(msg, sink),
-                };
                 let encoded = silo.network().and_then(|network| {
-                    let encoded = <J::Placement as Sends<S, J, M>>::request(
+                    <J::Placement as Sends<S, J, M>>::request(
                         &network.codec,
                         &key,
                         &msg,
                         network.frame_limit,
-                    )?;
-                    Some((encoded, network.entropy))
+                    )
                 });
-                let Some(((encoded_key, payload), entropy)) = encoded else {
+                let Some((key, payload)) = encoded else {
                     return Offered::Failed(msg, sink);
+                };
+                let message = Fingerprint::message::<M>();
+                match transmit_encoded::<S, J>(silo, peer, message, key, payload, sink, terms).await {
+                    Offered::Sent => Offered::Sent,
+                    Offered::Retry((), sink) => Offered::Retry(msg, sink),
+                    Offered::Failed((), sink) => Offered::Failed(msg, sink),
+                }
+            }
+
+            /// Send the message with fingerprint `message`, already encoded
+            /// with its key, to a grain of `J` on `peer`.
+            async fn transmit_encoded<S, J>(
+                silo: &'static S,
+                peer: PeerOf<S>,
+                message: Fingerprint,
+                key: BufferOf<S>,
+                payload: BufferOf<S>,
+                sink: Sink<S>,
+                terms: &Terms<S>,
+            ) -> Offered<(), S>
+            where
+                S: Silo,
+                J: GrainInterface,
+                $($remote)*
+            {
+                let continuation = match (sink.continues(), sink.continuation()) {
+                    (false, _) => None,
+                    (true, Some(continuation)) => Some(continuation),
+                    (true, None) => return Offered::Failed((), sink),
+                };
+                let Some(entropy) = silo.network().map(|network| network.entropy) else {
+                    return Offered::Failed((), sink);
                 };
                 let now = silo.binding().now();
                 let kind = match (sink.awaited(), terms.decode) {
                     (None, _) => Kind::Send,
-                    (Some(_), None) => return Offered::Failed(msg, sink),
+                    (Some(_), None) => return Offered::Failed((), sink),
                     (Some(reply), Some(decode)) => {
                         let id = entropy();
                         let expect = Expect::<S> { id, reply, decode, until: until(silo, terms.deadline) };
                         let expected =
                             to_pinned(silo, calls::<S>, (), expect, None, expected::<S>).await;
                         if expected.is_err() {
-                            return Offered::Failed(msg, sink);
+                            return Offered::Failed((), sink);
                         }
                         Kind::Call(id)
                     }
@@ -401,13 +427,13 @@ macro_rules! delivery {
                     header: Header {
                         interface: Fingerprint::interface::<J>(),
                         version: J::VERSION,
-                        message: Fingerprint::message::<M>(),
+                        message,
                         kind,
                         ttl: terms.deadline.map(|deadline| deadline.saturating_sub(now)),
                         hops: 0,
                         trace: crate::cluster::sender(silo),
                     },
-                    key: encoded_key,
+                    key,
                     payload,
                     continuation,
                     peer: None,
@@ -420,7 +446,7 @@ macro_rules! delivery {
                     let _forgotten =
                         to_pinned(silo, calls::<S>, (), Forget { id }, None, forgotten::<S>).await;
                 }
-                Offered::Retry(msg, sink)
+                Offered::Retry((), sink)
             }
 
             fn expected<S: Silo>(key: (), msg: Expect<S>) -> Envelope<CallsApi<S>, S> {
@@ -658,6 +684,71 @@ macro_rules! delivery {
                 post(silo, key, msg, Sink::then(silo, then), Terms { deadline, decode: None })
                     .await
                     .map_err(|(msg, _)| Undelivered::new(msg))
+            }
+
+            /// Send the message with fingerprint `message`, encoded as
+            /// `payload`, to the grain `key`, returning its outcome to
+            /// await: decoded into what the grain takes when it is here, so
+            /// that it may be a message of any interface the grain
+            /// implements, and handed on as it is to the silo that holds the
+            /// grain otherwise. `None` when it went nowhere.
+            pub(crate) async fn call_encoded<S, J>(
+                silo: &'static S,
+                key: J::Key,
+                message: Fingerprint,
+                payload: BufferOf<S>,
+            ) -> Option<Awaiting<S, ()>>
+            where
+                S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
+                J: GrainInterface<Key: Hash>,
+                CodecOf<S>: Encode<J::Key>,
+                $($routed)*
+                $($remote)*
+            {
+                let decoded = silo.network().map(|network| {
+                    <S as Route<J>>::Implements::decode_mail(&network.codec, message, payload.as_ref())
+                });
+                let mail = <S as Route<J>>::mail(decoded?.ok()?);
+                let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let terms = Terms { deadline: None, decode: Some(answered::<S>) };
+                let mut key = key;
+                let mut value = (mail, Sink::awaiting(sender));
+                for _attempt in 0..silo.config().resolve_attempts.max(1) {
+                    let delivered = deliver_to::<J, S, _, _>(
+                        silo,
+                        routed::<J, S>,
+                        key,
+                        value,
+                        None,
+                        false,
+                        |key, (mail, sink)| Envelope::new(key, mail, sink, None),
+                    )
+                    .await;
+                    let (peer, at, (mail, sink)) = match delivered {
+                        Ok(()) => return Some(Awaiting::called(silo, receiver)),
+                        Err(Refusal::Refused(_)) => return None,
+                        Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
+                    };
+                    let encoded = silo
+                        .network()
+                        .and_then(|network| encode(&network.codec, &at, network.frame_limit))?;
+                    let payload = payload.clone();
+                    match transmit_encoded::<S, J>(silo, peer.clone(), message, encoded, payload, sink, &terms).await {
+                        Offered::Sent => return Some(Awaiting::called(silo, receiver)),
+                        Offered::Failed((), _) => return None,
+                        Offered::Retry((), sink) => {
+                            evict::<J, S>(silo, at.clone(), peer).await;
+                            key = at;
+                            value = (mail, sink);
+                        }
+                    }
+                }
+                None
+            }
+
+            /// Reads any reply as an answer, whatever it holds.
+            fn answered<S: Silo>(_: &CodecOf<S>, _: &[u8]) -> Option<crate::host::Reply> {
+                Some(crate::host::Reply(alloc::boxed::Box::new(())))
             }
         }
     };
