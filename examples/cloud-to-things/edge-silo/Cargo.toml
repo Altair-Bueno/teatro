@@ -1,0 +1,28 @@
+[package]
+name = "cloud-to-things-edge-silo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+cloud-to-things-api = { path = "../api" }
+cloud-to-things-edge = { path = "../edge" }
+cloud-to-things-runtime = { path = "../runtime" }
+teatro = { workspace = true, features = ["macros", "serde"] }
+teatro-etcd = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-tokio = { workspace = true }
+teatro-tonic = { workspace = true }
+teatro-turso = { workspace = true, features = ["tracing"] }
+bon = { workspace = true, features = ["std"] }
+bytes = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive", "std"] }
+embedded-hal-async = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
+
+[lints]
+workspace = true

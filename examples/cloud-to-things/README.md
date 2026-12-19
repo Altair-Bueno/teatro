@@ -7,12 +7,14 @@ as it does it: each command is one trace, across every silo it crosses.
 
 ## Packages
 
-| Directory | Package                 | What it holds                                                        |
-| --------- | ----------------------- | -------------------------------------------------------------------- |
-| `api`     | `cloud-to-things-api`   | The interfaces and messages every silo and the shell share           |
-| `cloud`   | `cloud-to-things-cloud` | The cloud's grains and, with the `silo` feature, its silo and binary |
-| `edge`    | `cloud-to-things-edge`  | The edge's grains and, with the `silo` feature, its silo and binary  |
-| `silo`    | `cloud-to-things-silo`  | What both silos share: deployment, command line, shell and tracing   |
+| Directory    | Package                      | What it holds                                                      |
+| ------------ | ---------------------------- | ------------------------------------------------------------------ |
+| `api`        | `cloud-to-things-api`        | The interfaces and messages every silo and the shell share         |
+| `cloud`      | `cloud-to-things-cloud`      | The cloud's grains                                                 |
+| `edge`       | `cloud-to-things-edge`       | The edge's grains                                                  |
+| `runtime`    | `cloud-to-things-runtime`    | What both silos share: deployment, command line, shell and tracing |
+| `cloud-silo` | `cloud-to-things-cloud-silo` | The cloud silo and its `cloud` binary                              |
+| `edge-silo`  | `cloud-to-things-edge-silo`  | The edge silo and its `edge` binary                                |
 
 The grains of both sides know no silo, only the `teatro` traits and the api,
 and build without `std`. The packages are members of the workspace but not

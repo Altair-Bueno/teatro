@@ -2,8 +2,8 @@
 //! as you like, each with devices of its own:
 //!
 //! ```sh
-//! cargo run -p cloud-to-things-edge --features silo --bin edge -- --device 1
-//! cargo run -p cloud-to-things-edge --features silo --bin edge -- --device 2 --device 3
+//! cargo run -p cloud-to-things-edge-silo --bin edge -- --device 1
+//! cargo run -p cloud-to-things-edge-silo --bin edge -- --device 2 --device 3
 //! ```
 //!
 //! Add `--trace http://127.0.0.1:4317` to follow its messages in an
@@ -18,20 +18,20 @@ use std::io::stdout;
 use std::path::PathBuf;
 
 use clap::Parser;
-use cloud_to_things_edge::api::Attend;
-use cloud_to_things_edge::api::ClimateApi;
-use cloud_to_things_edge::api::DeviceId;
-use cloud_to_things_edge::api::Follow;
-use cloud_to_things_edge::api::InstallationId;
-use cloud_to_things_edge::api::SupportApi;
+use cloud_to_things_api::Attend;
+use cloud_to_things_api::ClimateApi;
+use cloud_to_things_api::DeviceId;
+use cloud_to_things_api::Follow;
+use cloud_to_things_api::InstallationId;
+use cloud_to_things_api::SupportApi;
 use cloud_to_things_edge::device::DeviceConfig;
-use cloud_to_things_edge::silo::EdgeSilo;
-use cloud_to_things_edge::silo::unit::SimulatedUnit;
-use cloud_to_things_silo::Exit;
-use cloud_to_things_silo::args::ClusterArgs;
-use cloud_to_things_silo::ask;
-use cloud_to_things_silo::shell::shell;
-use cloud_to_things_silo::trace::TraceArgs;
+use cloud_to_things_edge_silo::EdgeSilo;
+use cloud_to_things_edge_silo::unit::SimulatedUnit;
+use cloud_to_things_runtime::Exit;
+use cloud_to_things_runtime::args::ClusterArgs;
+use cloud_to_things_runtime::ask;
+use cloud_to_things_runtime::shell::shell;
+use cloud_to_things_runtime::trace::TraceArgs;
 use teatro_tokio::TokioLocal;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;

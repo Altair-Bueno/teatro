@@ -1,5 +1,7 @@
 //! The cloud silo: `Send` grains on a work-stealing tokio runtime.
 
+extern crate alloc;
+
 pub mod fleet;
 pub mod store;
 
@@ -8,13 +10,28 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
-use cloud_to_things_silo::Deployment;
-use cloud_to_things_silo::StartError;
-use cloud_to_things_silo::fleet::FleetApi;
-use cloud_to_things_silo::fleet::SiloSeen;
-use cloud_to_things_silo::fleet::Watch;
-use cloud_to_things_silo::silo;
-use cloud_to_things_silo::wire::Postcard;
+use cloud_to_things_api::ClimateApi;
+use cloud_to_things_api::CommandLost;
+use cloud_to_things_api::DeadLetters;
+use cloud_to_things_api::DeviceApi;
+use cloud_to_things_api::GatewayApi;
+use cloud_to_things_api::InstallationApi;
+use cloud_to_things_api::SensorApi;
+use cloud_to_things_api::SupportApi;
+use cloud_to_things_api::Telemetry;
+use cloud_to_things_api::TemperatureRead;
+use cloud_to_things_api::Timestamp;
+use cloud_to_things_cloud::climate::Climate;
+use cloud_to_things_cloud::installation::Gateway;
+use cloud_to_things_cloud::installation::Installation;
+use cloud_to_things_cloud::support::Support;
+use cloud_to_things_runtime::Deployment;
+use cloud_to_things_runtime::StartError;
+use cloud_to_things_runtime::fleet::FleetApi;
+use cloud_to_things_runtime::fleet::SiloSeen;
+use cloud_to_things_runtime::fleet::Watch;
+use cloud_to_things_runtime::silo;
+use cloud_to_things_runtime::wire::Postcard;
 use teatro::Clock;
 use teatro::GrainId;
 use teatro::system::Silos;
@@ -55,23 +72,8 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
-use crate::api::ClimateApi;
-use crate::api::CommandLost;
-use crate::api::DeadLetters;
-use crate::api::DeviceApi;
-use crate::api::GatewayApi;
-use crate::api::InstallationApi;
-use crate::api::SensorApi;
-use crate::api::SupportApi;
-use crate::api::Telemetry;
-use crate::api::TemperatureRead;
-use crate::api::Timestamp;
-use crate::climate::Climate;
-use crate::installation::Gateway;
-use crate::installation::Installation;
-use crate::silo::fleet::Fleet;
-use crate::silo::store::EtcdRows;
-use crate::support::Support;
+use crate::fleet::Fleet;
+use crate::store::EtcdRows;
 
 type ClimateSubscribers = SubscribersApi<Telemetry, ClimateApi, TemperatureRead>;
 type SupportSubscribers = SubscribersApi<DeadLetters, SupportApi, CommandLost>;

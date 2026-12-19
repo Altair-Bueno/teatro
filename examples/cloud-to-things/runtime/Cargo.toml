@@ -1,5 +1,5 @@
 [package]
-name = "cloud-to-things-silo"
+name = "cloud-to-things-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

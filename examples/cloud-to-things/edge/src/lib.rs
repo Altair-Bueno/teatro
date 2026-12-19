@@ -12,16 +12,12 @@
 //!   periodic timer and publishes changes on the [`Telemetry`](api::Telemetry)
 //!   topic, skipping the save of turns that changed nothing.
 //!
-//! With the `silo` feature, the `silo` module runs all of them on an edge
-//! silo of a normal computer, wired to simulated units.
+//! The `cloud-to-things-edge-silo` crate runs all of them on an edge silo of a
+//! normal computer, wired to simulated units.
 #![no_std]
 
 extern crate alloc;
-#[cfg(feature = "silo")]
-extern crate std;
 
 pub use cloud_to_things_api as api;
 pub mod device;
 pub mod sensor;
-#[cfg(feature = "silo")]
-pub mod silo;

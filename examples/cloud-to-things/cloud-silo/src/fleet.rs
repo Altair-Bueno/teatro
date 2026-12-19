@@ -6,10 +6,11 @@ use core::future::Future;
 use core::future::ready;
 use std::collections::HashMap;
 
-use cloud_to_things_silo::fleet::FleetApi;
-use cloud_to_things_silo::fleet::GetSilos;
-use cloud_to_things_silo::fleet::SiloSeen;
-use cloud_to_things_silo::fleet::Watch;
+use cloud_to_things_cloud::climate::NotSubscribed;
+use cloud_to_things_runtime::fleet::FleetApi;
+use cloud_to_things_runtime::fleet::GetSilos;
+use cloud_to_things_runtime::fleet::SiloSeen;
+use cloud_to_things_runtime::fleet::Watch;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
@@ -22,8 +23,6 @@ use teatro::system::Presence;
 use teatro::system::Silos;
 use teatro::system::Subscriptions;
 use teatro_tonic::Peer;
-
-use crate::climate::NotSubscribed;
 
 /// The latest change of one silo.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

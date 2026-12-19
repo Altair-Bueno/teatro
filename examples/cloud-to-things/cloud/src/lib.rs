@@ -16,17 +16,13 @@
 //! - [`Support`](support::Support) (virtual, `Send`) subscribes to the dead
 //!   letters.
 //!
-//! With the `silo` feature, the `silo` module runs all of them on a cloud
-//! silo of a normal computer.
+//! The `cloud-to-things-cloud-silo` crate runs all of them on a cloud silo of
+//! a normal computer.
 #![no_std]
 
 extern crate alloc;
-#[cfg(feature = "silo")]
-extern crate std;
 
 pub use cloud_to_things_api as api;
 pub mod climate;
 pub mod installation;
-#[cfg(feature = "silo")]
-pub mod silo;
 pub mod support;

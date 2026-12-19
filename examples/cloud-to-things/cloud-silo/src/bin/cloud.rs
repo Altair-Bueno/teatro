@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! etcd --data-dir /tmp/hvac-etcd
-//! cargo run -p cloud-to-things-cloud --features silo --bin cloud
+//! cargo run -p cloud-to-things-cloud-silo --bin cloud
 //! ```
 //!
 //! Add `--trace http://127.0.0.1:4317` to follow its messages in an
@@ -13,11 +13,11 @@ use std::io::Write as _;
 use std::io::stdout;
 
 use clap::Parser;
-use cloud_to_things_cloud::silo::CloudSilo;
-use cloud_to_things_silo::Exit;
-use cloud_to_things_silo::args::ClusterArgs;
-use cloud_to_things_silo::shell::shell;
-use cloud_to_things_silo::trace::TraceArgs;
+use cloud_to_things_cloud_silo::CloudSilo;
+use cloud_to_things_runtime::Exit;
+use cloud_to_things_runtime::args::ClusterArgs;
+use cloud_to_things_runtime::shell::shell;
+use cloud_to_things_runtime::trace::TraceArgs;
 use tokio::sync::mpsc::unbounded_channel;
 
 /// Run a cloud silo: it hosts the API, the installations and everything that

@@ -1,0 +1,27 @@
+[package]
+name = "cloud-to-things-cloud-silo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+cloud-to-things-api = { path = "../api" }
+cloud-to-things-cloud = { path = "../cloud" }
+cloud-to-things-runtime = { path = "../runtime" }
+teatro = { workspace = true, features = ["macros", "serde"] }
+teatro-etcd = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-tokio = { workspace = true }
+teatro-tonic = { workspace = true }
+teatro-turso = { workspace = true, features = ["tracing"] }
+bytes = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive", "std"] }
+etcd-client = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+
+[lints]
+workspace = true

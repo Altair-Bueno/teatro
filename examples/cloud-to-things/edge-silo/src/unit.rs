@@ -3,17 +3,16 @@
 use core::future::Future;
 use core::future::ready;
 
+use cloud_to_things_api::Power;
+use cloud_to_things_edge::device;
+use cloud_to_things_edge::device::POWER_REGISTER;
+use cloud_to_things_edge::device::TEMPERATURE_REGISTER;
 use embedded_hal_async::i2c::ErrorKind;
 use embedded_hal_async::i2c::ErrorType;
 use embedded_hal_async::i2c::I2c;
 use embedded_hal_async::i2c::NoAcknowledgeSource;
 use embedded_hal_async::i2c::Operation;
 use tokio::sync::mpsc::UnboundedSender;
-
-use crate::api::Power;
-use crate::device;
-use crate::device::POWER_REGISTER;
-use crate::device::TEMPERATURE_REGISTER;
 
 /// Address the simulated unit answers at on its bus.
 pub const ADDRESS: u8 = 0x42;

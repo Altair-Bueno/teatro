@@ -7,49 +7,13 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
-[features]
-silo = [
-  "dep:bytes",
-  "dep:clap",
-  "dep:cloud-to-things-silo",
-  "dep:etcd-client",
-  "dep:teatro-etcd",
-  "dep:teatro-silo",
-  "dep:teatro-tokio",
-  "dep:teatro-tonic",
-  "dep:teatro-turso",
-  "dep:tokio",
-  "serde/std",
-  "teatro-turso/tracing",
-]
-
 [dependencies]
 cloud-to-things-api = { path = "../api" }
-cloud-to-things-silo = { path = "../silo", optional = true }
 teatro = { workspace = true, features = ["macros", "serde"] }
-teatro-etcd = { workspace = true, optional = true }
-teatro-silo = { workspace = true, optional = true }
-teatro-tokio = { workspace = true, optional = true }
-teatro-tonic = { workspace = true, optional = true }
-teatro-turso = { workspace = true, optional = true }
-bytes = { workspace = true, features = ["std"], optional = true }
-clap = { workspace = true, features = ["derive", "std"], optional = true }
-etcd-client = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "alloc"] }
-tokio = { workspace = true, features = [
-  "macros",
-  "rt-multi-thread",
-  "signal",
-  "sync",
-  "time",
-], optional = true }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "serde", "testing"] }
-
-[[bin]]
-name = "cloud"
-required-features = ["silo"]
 
 [lints]
 workspace = true

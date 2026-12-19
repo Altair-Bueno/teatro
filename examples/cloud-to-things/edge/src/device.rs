@@ -199,7 +199,8 @@ impl<C> LocalQuery<GetPower, C> for Device {
 }
 
 /// The value of `power` in [`POWER_REGISTER`].
-pub(crate) const fn register(power: Power) -> u8 {
+#[must_use]
+pub const fn register(power: Power) -> u8 {
     match power {
         Power::Off => 0,
         Power::On => 1,
@@ -207,7 +208,11 @@ pub(crate) const fn register(power: Power) -> u8 {
 }
 
 /// The power a value of [`POWER_REGISTER`] stands for.
-pub(crate) const fn power(value: u8) -> Result<Power, UnitFault> {
+///
+/// # Errors
+///
+/// [`UnitFault::InvalidReading`] when `value` stands for no power.
+pub const fn power(value: u8) -> Result<Power, UnitFault> {
     match value {
         0 => Ok(Power::Off),
         1 => Ok(Power::On),

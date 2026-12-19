@@ -1,5 +1,7 @@
 //! The edge silo: grains kept on one thread, next to the units wired to it.
 
+extern crate alloc;
+
 pub mod unit;
 
 use alloc::boxed::Box;
@@ -7,12 +9,29 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use bytes::Bytes;
-use cloud_to_things_silo::Deployment;
-use cloud_to_things_silo::Exit;
-use cloud_to_things_silo::StartError;
-use cloud_to_things_silo::fleet::FleetApi;
-use cloud_to_things_silo::silo;
-use cloud_to_things_silo::wire::Postcard;
+use cloud_to_things_api::ClimateApi;
+use cloud_to_things_api::DeviceApi;
+use cloud_to_things_api::DeviceId;
+use cloud_to_things_api::DeviceSettingsApi;
+use cloud_to_things_api::GatewayApi;
+use cloud_to_things_api::HvacBusApi;
+use cloud_to_things_api::InstallationApi;
+use cloud_to_things_api::SensorApi;
+use cloud_to_things_api::StartSampling;
+use cloud_to_things_api::SupportApi;
+use cloud_to_things_api::Telemetry;
+use cloud_to_things_edge::device::ConfiguredDevices;
+use cloud_to_things_edge::device::Device;
+use cloud_to_things_edge::device::DeviceConfig;
+use cloud_to_things_edge::device::DeviceMail;
+use cloud_to_things_edge::device::HvacBus;
+use cloud_to_things_edge::sensor::Sensor;
+use cloud_to_things_runtime::Deployment;
+use cloud_to_things_runtime::Exit;
+use cloud_to_things_runtime::StartError;
+use cloud_to_things_runtime::fleet::FleetApi;
+use cloud_to_things_runtime::silo;
+use cloud_to_things_runtime::wire::Postcard;
 use teatro::GrainId;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -46,25 +65,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinHandle;
 
-use crate::api::ClimateApi;
-use crate::api::DeviceApi;
-use crate::api::DeviceId;
-use crate::api::DeviceSettingsApi;
-use crate::api::GatewayApi;
-use crate::api::HvacBusApi;
-use crate::api::InstallationApi;
-use crate::api::SensorApi;
-use crate::api::StartSampling;
-use crate::api::SupportApi;
-use crate::api::Telemetry;
-use crate::device::ConfiguredDevices;
-use crate::device::Device;
-use crate::device::DeviceConfig;
-use crate::device::DeviceMail;
-use crate::device::HvacBus;
-use crate::sensor::Sensor;
-use crate::silo::unit::ADDRESS;
-use crate::silo::unit::SimulatedUnit;
+use crate::unit::ADDRESS;
+use crate::unit::SimulatedUnit;
 
 silo! {
     /// A silo at the edge. It hosts the grains of the devices wired to it

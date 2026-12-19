@@ -562,10 +562,20 @@ dependencies = [
 name = "cloud-to-things-cloud"
 version = "0.1.0"
 dependencies = [
+ "cloud-to-things-api",
+ "serde",
+ "teatro",
+]
+
+[[package]]
+name = "cloud-to-things-cloud-silo"
+version = "0.1.0"
+dependencies = [
  "bytes",
  "clap",
  "cloud-to-things-api",
- "cloud-to-things-silo",
+ "cloud-to-things-cloud",
+ "cloud-to-things-runtime",
  "etcd-client",
  "serde",
  "teatro",
@@ -582,10 +592,22 @@ name = "cloud-to-things-edge"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "cloud-to-things-api",
+ "embedded-hal-async",
+ "serde",
+ "teatro",
+]
+
+[[package]]
+name = "cloud-to-things-edge-silo"
+version = "0.1.0"
+dependencies = [
+ "bon",
  "bytes",
  "clap",
  "cloud-to-things-api",
- "cloud-to-things-silo",
+ "cloud-to-things-edge",
+ "cloud-to-things-runtime",
  "embedded-hal-async",
  "serde",
  "teatro",
@@ -598,7 +620,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "cloud-to-things-silo"
+name = "cloud-to-things-runtime"
 version = "0.1.0"
 dependencies = [
  "bon",
