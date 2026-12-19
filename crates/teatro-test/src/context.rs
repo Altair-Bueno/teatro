@@ -1,3 +1,5 @@
+use core::any::Any;
+use core::any::TypeId;
 use core::fmt;
 use core::future::Future;
 use core::future::Ready;
@@ -44,10 +46,13 @@ use teatro_system::LocalSubscriptions;
 use teatro_system::ReminderName;
 use teatro_system::Schedule;
 use teatro_system::SetReminder;
+use teatro_system::Stop;
 use teatro_system::Subscriptions;
+use teatro_system::TimerApi;
 use teatro_system::Topic;
 
 use crate::host::Hosts;
+use crate::script::Due;
 use crate::script::Effect;
 use crate::script::Kind;
 use crate::script::Script;
@@ -191,6 +196,26 @@ impl<G: Grain, T> StageCx<G, T> {
         M: Message,
         A: 'static,
     {
+        let stopped = self.stopped_timer::<C, M>(key);
+        let answer = self.answer_capability::<C, M, A>(effect, key, args, msg);
+        if let (Some(name), Ok(_)) = (stopped, &answer) {
+            self.script.timers.forget(Due::Timer(name));
+        }
+        answer
+    }
+
+    fn answer_capability<C, M, A>(
+        &mut self,
+        effect: &Effect,
+        key: &C::Key,
+        args: A,
+        msg: impl FnOnce(A) -> M,
+    ) -> LocalAnswer<M>
+    where
+        C: Capability<Request: From<M>>,
+        M: Message,
+        A: 'static,
+    {
         if !self.script.next_matches::<A, LocalAnswer<M>>(&args) && self.hosts.hosts::<C>(key) {
             if let Some(reply) = self.hosts.ask::<C, M>(key, msg(args)) {
                 return reply;
@@ -199,6 +224,17 @@ impl<G: Grain, T> StageCx<G, T> {
         }
         self.script
             .answer(effect, args, |_| unit().ok_or(NoReply), |_| Err(NoReply))
+    }
+
+    /// The name of the grain's own timer that message `M` to capability
+    /// `C` with key `key` stops, whatever requests the timer delivers.
+    fn stopped_timer<C: Capability, M: Message>(&self, key: &C::Key) -> Option<&'static str> {
+        let key: &dyn Any = key;
+        let (grain, name) = key.downcast_ref::<(GrainId<G::Interface>, &'static str)>()?;
+        let stops = TypeId::of::<M>() == TypeId::of::<Stop>()
+            && C::NAME == TimerApi::<G::Interface>::NAME
+            && C::PARAMS == TimerApi::<G::Interface>::PARAMS;
+        (stops && *grain == self.id).then_some(*name)
     }
 }
 

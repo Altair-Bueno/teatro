@@ -136,7 +136,9 @@ impl<G: Grain, T> Stage<G, T> {
     /// Prepare the turn that a timer or a reminder runs when it is due:
     /// the request it was set with. Only what an expected turn set can
     /// fire, and each fires once: a timer by its name, a reminder by its
-    /// [`ReminderName`](teatro_system::ReminderName).
+    /// [`ReminderName`](teatro_system::ReminderName). A timer the grain
+    /// stopped since, with a [`Stop`](teatro_system::Stop) that succeeded,
+    /// is no longer set.
     ///
     /// # Panics
     ///

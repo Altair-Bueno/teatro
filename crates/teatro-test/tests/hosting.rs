@@ -9,8 +9,10 @@ use core::task::Context;
 use core::task::Poll;
 use core::time::Duration;
 
+use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Grain;
+use teatro::GrainId;
 use teatro::Interfaces;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
@@ -25,6 +27,8 @@ use teatro::system::LocalSetReminder;
 use teatro::system::LocalSetTimer;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::Stop;
+use teatro::system::TimerApi;
 use teatro_test::Stage;
 
 #[teatro::interface(
@@ -75,6 +79,8 @@ trait RoomApi {
     fn light(lamp: u8) -> bool;
     /// Dim the room in a second.
     fn arm();
+    /// Do not dim the room after all.
+    fn disarm();
     /// Answer once the executor has polled twice.
     fn wait() -> u8;
     /// Be woken every morning.
@@ -119,6 +125,19 @@ impl<C: LocalOnSilo<LampApi, Switch>> LocalHandle<Light, C> for Room {
 impl<C: LocalSetTimer<Self>> LocalHandle<Arm, C> for Room {
     async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), NoReply> {
         cx.after("dim", Duration::from_secs(1), Dim).await
+    }
+}
+
+/// The timers that deliver a room's mail.
+type RoomTimer = TimerApi<RoomApi, <Room as Interfaces>::Mailbox>;
+
+impl<C> LocalHandle<Disarm, C> for Room
+where
+    C: Activation<Interface = RoomApi> + LocalOnSilo<RoomTimer, Stop>,
+{
+    async fn handle(&mut self, Disarm: Disarm, cx: &mut C) -> Result<(), NoReply> {
+        let timer = (cx.id().clone(), "dim");
+        cx.call_local(&timer, Stop).await
     }
 }
 
@@ -258,6 +277,75 @@ fn a_timer_fires_once() {
     stage.fire("dim").run();
 
     stage.fire("dim").run();
+}
+
+#[test]
+#[should_panic(expected = "no timer `dim` was set")]
+fn a_stopped_timer_never_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage
+        .on(Arm)
+        .sets_timer("dim", Duration::from_secs(1), None)
+        .run();
+    stage
+        .on(Disarm)
+        .calls_local::<RoomTimer, _>(&(GrainId::new(1), "dim"), Stop, Ok(()))
+        .replies(())
+        .run();
+
+    stage.fire("dim").run();
+}
+
+#[test]
+#[should_panic(expected = "no timer `dim` was set")]
+fn a_timer_stopped_under_a_catch_all_never_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage
+        .on(Arm)
+        .sets_timer("dim", Duration::from_secs(1), None)
+        .run();
+    stage.on(Disarm).accepts(|_| true).replies(()).run();
+
+    stage.fire("dim").run();
+}
+
+#[test]
+fn a_timer_whose_stop_failed_still_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage
+        .on(Arm)
+        .sets_timer("dim", Duration::from_secs(1), None)
+        .run();
+    stage
+        .on(Disarm)
+        .calls_local::<RoomTimer, _>(&(GrainId::new(1), "dim"), Stop, Err(NoReply))
+        .fails(NoReply)
+        .run();
+
+    stage.fire("dim").run();
+
+    assert_eq!(stage.grain().dims, 1);
+}
+
+#[test]
+fn a_stopped_timer_set_again_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage
+        .on(Arm)
+        .sets_timer("dim", Duration::from_secs(1), None)
+        .run();
+    stage
+        .on(Disarm)
+        .calls_local::<RoomTimer, _>(&(GrainId::new(1), "dim"), Stop, Ok(()))
+        .run();
+    stage
+        .on(Arm)
+        .sets_timer("dim", Duration::from_secs(1), None)
+        .run();
+
+    stage.fire("dim").run();
+
+    assert_eq!(stage.grain().dims, 1);
 }
 
 #[test]
