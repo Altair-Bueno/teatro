@@ -35,10 +35,10 @@ pub(crate) async fn forward(socket: PathBuf) -> (u16, JoinHandle<()>) {
 }
 
 /// Forwards every connection to `127.0.0.1` on the returned port to the
-/// last address `targets` gave, refusing it until there is one, until the
+/// last address `targets` gave, refusing it while there is none, until the
 /// task is aborted, which cuts every connection it carries.
 pub(crate) async fn forward_tcp(
-    mut targets: mpsc::UnboundedReceiver<SocketAddr>,
+    mut targets: mpsc::UnboundedReceiver<Option<SocketAddr>>,
 ) -> (u16, JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -52,7 +52,7 @@ pub(crate) async fn forward_tcp(
         let mut target = None;
         while let Ok((mut inbound, _)) = listener.accept().await {
             while let Ok(latest) = targets.try_recv() {
-                target = Some(latest);
+                target = latest;
             }
             let Some(target) = target else { continue };
             carried.spawn(async move {

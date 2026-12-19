@@ -48,7 +48,7 @@ impl Default for NatsSetup {
 /// and wiped when dropped.
 pub struct Nats {
     child: Child,
-    retarget: mpsc::UnboundedSender<SocketAddr>,
+    retarget: mpsc::UnboundedSender<Option<SocketAddr>>,
     forwarder: JoinHandle<()>,
     port: u16,
     binary: PathBuf,
@@ -151,6 +151,7 @@ impl Nats {
     ///
     /// If the server cannot be killed.
     pub async fn crash(&mut self) {
+        let _forwarder_gone = self.retarget.send(None);
         self.child
             .kill()
             .await
@@ -163,6 +164,7 @@ impl Nats {
     ///
     /// If the server cannot be signalled or waited for.
     pub async fn stop(&mut self) {
+        let _forwarder_gone = self.retarget.send(None);
         let pid = self
             .child
             .id()
@@ -200,7 +202,7 @@ impl Nats {
                 panic!("nats-server exited while starting: {status}");
             }
             if !pointed && let Some(listening) = self.listening() {
-                pointed = self.retarget.send(listening).is_ok();
+                pointed = self.retarget.send(Some(listening)).is_ok();
             }
             if pointed && self.answers().await {
                 return;

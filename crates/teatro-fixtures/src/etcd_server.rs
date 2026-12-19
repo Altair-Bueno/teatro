@@ -24,7 +24,8 @@ const PEER_SOCKET: &str = "localhost:2";
 /// How to start a private etcd.
 #[derive(Debug, Clone, bon::Builder)]
 pub struct EtcdSetup {
-    /// The etcd binary; `etcd` on the `PATH` when absent.
+    /// The environment variable naming the etcd binary; `etcd` on the
+    /// `PATH` when it is not set.
     #[builder(default = OsString::from("TEATRO_ETCD"))]
     pub binary_variable: OsString,
     /// Flags passed to etcd after the ones that place it.
@@ -124,6 +125,13 @@ impl Etcd {
             std::fs::write(dir.path().join(path), contents)
                 .unwrap_or_else(|error| panic!("{} was not written: {error}", path.display()));
         }
+        let socket = dir.path().join(CLIENT_SOCKET);
+        assert!(
+            socket.as_os_str().len() < 104,
+            "the socket path {} is too long for a unix socket",
+            socket.display()
+        );
+        let (port, forwarder) = forward(socket).await;
         let scheme = if setup.tls { "unixs" } else { "unix" };
         let clients = format!("{scheme}://{CLIENT_SOCKET}");
         let peers = format!("unix://{PEER_SOCKET}");
@@ -143,13 +151,6 @@ impl Etcd {
             .stderr(Stdio::null())
             .spawn()
             .unwrap_or_else(|error| panic!("etcd did not spawn: {error}"));
-        let socket = dir.path().join(CLIENT_SOCKET);
-        assert!(
-            socket.as_os_str().len() < 104,
-            "the socket path {} is too long for a unix socket",
-            socket.display()
-        );
-        let (port, forwarder) = forward(socket).await;
         let scheme = if setup.tls { "https" } else { "http" };
         let mut etcd = Self {
             child,
