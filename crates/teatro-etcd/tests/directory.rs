@@ -89,13 +89,14 @@ impl DirectoryHarness for Cluster {
         let me = self.incarnations;
         let config = EtcdConfig::builder()
             .endpoints(vec![self.server.endpoint().to_owned()])
-            .name(format!("silo-{silo}"))
             .build();
         let directory = Box::pin(Directory::connect(
             &me,
             Postcard,
             teatro_tokio::entropy,
-            &ClusterConfig::default(),
+            &ClusterConfig::builder()
+                .name(format!("silo-{silo}"))
+                .build(),
             &config,
         ))
         .await
@@ -186,7 +187,6 @@ macro_rules! contract {
 }
 
 teatro_silo::directory_scenarios!(contract);
-teatro_silo::directory_naming_scenarios!(contract);
 
 /// Which of the silos advertising a grain a lookup picks is the backend's
 /// policy: this one spreads lookups among them at random.

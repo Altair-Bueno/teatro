@@ -217,7 +217,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .into();
         let ledger = Ledger::open(jetstream, settings).await?;
         let ttl = cluster.lease + cluster.renew_every + settings.ttl_margin + settings.coalesce;
-        let name = settings.name.clone();
+        let name = cluster.name.clone();
         let attempts = settings.claim_attempts;
         let session = start(&ledger, entropy, &me, name.as_deref(), ttl, attempts)
             .await

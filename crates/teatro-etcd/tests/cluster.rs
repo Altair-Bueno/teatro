@@ -374,12 +374,15 @@ async fn connect_as(
     let etcd = EtcdConfig::builder()
         .endpoints(vec![endpoint.to_owned()])
         .cluster(cluster.to_owned())
-        .maybe_name(name)
         .request_timeout(request_timeout)
         .connect_timeout(Duration::from_millis(500))
         .ttl_margin(Duration::from_millis(600))
         .build();
-    EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, config, &etcd)
+    let config = ClusterConfig {
+        name: name.map(String::from),
+        ..config.clone()
+    };
+    EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, &config, &etcd)
         .await
         .unwrap()
 }
@@ -486,7 +489,7 @@ enum Reach {
 }
 
 /// How [`pair_on`] sets the two silos up.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Setup {
     hosts: [bool; 2],
     config: ClusterConfig,
@@ -530,7 +533,11 @@ async fn pair(
     right_hosts: bool,
     config: ClusterConfig,
 ) -> Option<(Pair, Option<JoinHandle<()>>)> {
-    Box::pin(pair_with(etcd, Setup::new(left_hosts, right_hosts, config))).await
+    Box::pin(pair_with(
+        etcd,
+        Setup::new(left_hosts, right_hosts, config.clone()),
+    ))
+    .await
 }
 
 /// Like [`pair`], set up by `setup`.
@@ -590,7 +597,7 @@ async fn pair_on(
         None,
         peers(),
         left_etcd,
-        config,
+        config.clone(),
     );
     let (right, right_boot, right_sightings, _) = member(
         binding,
@@ -844,7 +851,7 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse(
         .build();
     let setup = Setup {
         reach: Reach::Proxied,
-        ..Setup::new(true, true, config)
+        ..Setup::new(true, true, config.clone())
     };
     let Some((pair, cut)) = pair_with(etcd, setup).await else {
         return;
@@ -908,7 +915,7 @@ async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse(
     let setup = Setup {
         reach: Reach::Stalling,
         request_timeout: Duration::from_millis(1_000),
-        ..Setup::new(true, true, config)
+        ..Setup::new(true, true, config.clone())
     };
     let Some((pair, _proxy)) = pair_with(etcd, setup).await else {
         return;
@@ -1019,7 +1026,7 @@ async fn silos_whose_lease_was_revoked_fence_at_once(#[future(awt)] etcd: Option
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_that_advertise_nothing_keep_their_lease(#[future(awt)] etcd: Option<EtcdServer>) {
     let config = fast();
-    let Some((pair, _)) = pair(etcd, false, false, config).await else {
+    let Some((pair, _)) = pair(etcd, false, false, config.clone()).await else {
         return;
     };
     let left = pair.left.client;
@@ -1134,7 +1141,7 @@ async fn restarted_silos_supersede_their_earlier_incarnation(
     assert_eq!(claims(server.endpoint(), &cluster).await, 1);
     let setup = Setup {
         left_name: Some("pod-0"),
-        ..Setup::new(true, false, config)
+        ..Setup::new(true, false, config.clone())
     };
     let (pair, _) = Box::pin(pair_on(server, cluster, setup)).await;
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 0);
@@ -1488,7 +1495,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease(#[future(awt)] etcd: Opti
         .build();
     let setup = Setup {
         fencing: true,
-        ..Setup::new(true, true, config)
+        ..Setup::new(true, true, config.clone())
     };
     let Some((pair, _)) = pair_with(etcd, setup).await else {
         return;
@@ -1516,7 +1523,7 @@ async fn drained_silos_are_not_fenced(#[future(awt)] etcd: Option<EtcdServer>) {
     let config = ClusterConfig::default();
     let setup = Setup {
         fencing: true,
-        ..Setup::new(true, true, config)
+        ..Setup::new(true, true, config.clone())
     };
     let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;

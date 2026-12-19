@@ -24,15 +24,6 @@ pub struct EtcdConfig {
     /// default.
     #[builder(into, default = String::from("default"))]
     pub cluster: String,
-    /// Stable name of the silo across restarts, such as the pod name of a
-    /// `StatefulSet` from the downward API (`POD_NAME`); none by default.
-    ///
-    /// A silo starting under a name that a previous incarnation still
-    /// holds in etcd revokes that incarnation's lease, so its claims and
-    /// advertisements go at once instead of when the lease runs out.
-    /// Without a name, a silo is known by its address alone.
-    #[builder(into)]
-    pub name: Option<String>,
     /// User and password the directory authenticates to etcd with; none by
     /// default.
     pub credentials: Option<Credentials>,

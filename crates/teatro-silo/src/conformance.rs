@@ -2493,8 +2493,9 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let Joint {
             wires,
             entropy,
-            config: cluster,
+            config: ref cluster,
         } = *joint;
+        let cluster = cluster.clone();
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let counter_store = shared_or(shared.map(|other| &other.counter_store), || {

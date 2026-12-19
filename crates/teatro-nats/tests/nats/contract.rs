@@ -64,16 +64,15 @@ impl DirectoryHarness for Cluster {
         let me = Peer {
             incarnation: self.incarnations,
         };
-        let settings = DirectoryConfig::builder()
-            .name(format!("silo-{silo}"))
-            .coalesce(Duration::ZERO)
-            .build();
+        let settings = DirectoryConfig::builder().coalesce(Duration::ZERO).build();
         let directory = NatsDirectory::open(
             jetstream::new(self.server.connect().await),
             &me,
             Postcard,
             teatro_tokio::entropy,
-            &ClusterConfig::default(),
+            &ClusterConfig::builder()
+                .name(format!("silo-{silo}"))
+                .build(),
             &settings,
         )
         .await
@@ -173,7 +172,6 @@ macro_rules! contract {
 }
 
 teatro_silo::directory_scenarios!(contract);
-teatro_silo::directory_naming_scenarios!(contract);
 
 /// Which of the silos advertising a grain a lookup picks is the backend's
 /// policy: this one spreads lookups among them at random.

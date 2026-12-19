@@ -134,14 +134,6 @@ pub struct DirectoryConfig {
     /// directory is opened with.
     #[builder(into, default = Cow::Borrowed("$JS.API"))]
     pub api_prefix: Cow<'static, str>,
-    /// Stable name of the silo across restarts, such as the pod name of a
-    /// `StatefulSet`; none by default.
-    ///
-    /// A silo starting under a name ends the session of the silo that
-    /// started under it before, so that one's grains are free at once
-    /// instead of when its session expires.
-    #[builder(into)]
-    pub name: Option<String>,
     /// How many NATS servers keep a copy of the stream, when it is created.
     #[builder(default = 1)]
     pub replicas: usize,

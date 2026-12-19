@@ -179,7 +179,7 @@ impl CloudSilo {
             me: me.clone(),
             codec: Postcard,
             entropy,
-            config: deployment.cluster,
+            config: deployment.cluster.clone(),
             links: shared::pin_all(&mut boot, config(), links),
             directory: shared::pin_all(&mut boot, config(), etcd),
         };

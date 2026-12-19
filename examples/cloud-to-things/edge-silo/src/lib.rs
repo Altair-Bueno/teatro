@@ -145,7 +145,7 @@ impl EdgeSilo {
             me: me.clone(),
             codec: Postcard,
             entropy,
-            config: deployment.cluster,
+            config: deployment.cluster.clone(),
             links: local::pin_all(&mut boot, HostConfig::default(), links),
             directory: local::pin_all(&mut boot, HostConfig::default(), etcd),
         };

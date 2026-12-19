@@ -17,12 +17,7 @@
 //! }
 //!
 //! teatro_silo::directory_scenarios!(contract);
-//! teatro_silo::directory_naming_scenarios!(contract);
 //! ```
-//!
-//! Every directory runs [`directory_scenarios!`](crate::directory_scenarios);
-//! those that know silos by a stable name also run
-//! [`directory_naming_scenarios!`](crate::directory_naming_scenarios).
 //!
 //! The scenarios ask each silo's directory directly, with no silo around
 //! it, and only assert what [`DirectoryApi`] promises: which silo a lookup
@@ -55,8 +50,9 @@ pub trait DirectoryHarness {
     type Member: DirectoryMember<Peer = Self::Peer>;
 
     /// Open the directory as silo `silo` would, starting it under that
-    /// name where the backend knows names: an earlier incarnation of the
-    /// same name is then superseded, and everything it held goes with it.
+    /// name, as [`ClusterConfig::name`](crate::ClusterConfig::name) gives
+    /// it: an earlier incarnation of the same name is superseded, and
+    /// everything it held goes with it.
     fn open(&mut self, silo: u8) -> impl Future<Output = Self::Member>;
 
     /// End the lease of every silo of the cluster behind their backs, as an
@@ -268,7 +264,7 @@ pub async fn ending_a_lease_already_gone_succeeds<H: DirectoryHarness>(mut clust
 }
 
 /// A silo started again under its name supersedes its earlier
-/// incarnation: what that one held is free.
+/// incarnation: what that one held is free, and it can claim nothing more.
 pub async fn restarted_silos_supersede_their_earlier_incarnation<H: DirectoryHarness>(
     mut cluster: H,
 ) {
@@ -283,6 +279,7 @@ pub async fn restarted_silos_supersede_their_earlier_incarnation<H: DirectoryHar
     let later = cluster.open(1).await;
     let mut other = cluster.open(2).await;
     assert_eq!(other.claim(tallies(), b"k").await, Ok(Ok(())));
+    assert_eq!(earlier.claim(tallies(), b"j").await, Err(NoReply));
     assert_eq!(other.locate(tallies(), 1, b"other").await, Ok(None));
     assert_ne!(
         earlier.peer(),
@@ -305,16 +302,8 @@ macro_rules! directory_scenarios {
             claims_fail_until_a_lapsed_lease_is_reported,
             renewals_of_a_held_lease_succeed,
             ended_leases_free_their_grains,
-            ending_a_lease_already_gone_succeeds
+            ending_a_lease_already_gone_succeeds,
+            restarted_silos_supersede_their_earlier_incarnation
         );
-    };
-}
-
-/// Expands `$tests!` with the scenarios of a directory that knows silos
-/// by a name they keep across restarts.
-#[macro_export]
-macro_rules! directory_naming_scenarios {
-    ($tests:ident) => {
-        $tests!(restarted_silos_supersede_their_earlier_incarnation);
     };
 }

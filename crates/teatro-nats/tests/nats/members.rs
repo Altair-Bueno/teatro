@@ -256,18 +256,6 @@ async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
     assert_eq!(left.renew().await, Ok(Err(Lapsed)));
 }
 
-#[rstest]
-#[tokio::test]
-async fn restarted_silos_end_the_session_under_their_name(#[future(awt)] nats: Option<Server>) {
-    let Some(server) = nats else { return };
-    let settings = DirectoryConfig::builder().name("pod-0").build();
-    let mut before = join(server.connect().await, LEFT, &settings).await;
-    assert_eq!(before.claim(b"k").await, Ok(Ok(())));
-    let mut after = join(server.connect().await, RIGHT, &settings).await;
-    assert_eq!(after.claim(b"k").await, Ok(Ok(())));
-    assert_eq!(before.claim(b"j").await, Err(NoReply));
-}
-
 /// Rather than looking among some of them only.
 #[rstest]
 #[tokio::test]

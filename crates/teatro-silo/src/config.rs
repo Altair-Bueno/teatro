@@ -1,3 +1,4 @@
+use alloc::string::String;
 use core::time::Duration;
 
 use crate::binding::Capacity;
@@ -39,8 +40,17 @@ impl Default for SiloConfig {
 
 /// Settings of a silo's part in a cluster: how it advertises itself, how
 /// large its frames may grow and how much its network grains queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct ClusterConfig {
+    /// Stable name of the silo across restarts, such as the pod name of a
+    /// `StatefulSet`; none by default.
+    ///
+    /// Every directory knows silos by it: a silo starting under a name ends
+    /// the lease of the silo that started under it before, so that one's
+    /// grains are free at once instead of when its lease runs out. Without a
+    /// name, a silo is known by its address alone.
+    #[builder(into)]
+    pub name: Option<String>,
     /// How long the directory keeps the silo's advertisements. A silo that
     /// could not renew them for that long retires its virtual activations,
     /// since another silo may have claimed their grains.

@@ -17,6 +17,10 @@ use crate::Topic;
 /// edge, or etcd or a SQL table in the cloud. Silos announce themselves with
 /// leases, so a silo whose lease lapses is gone; the backend then publishes
 /// [`Presence::Left`] on [`Silos`].
+///
+/// A silo may keep a name across restarts. A silo starting under the name
+/// of an earlier one supersedes it: everything the earlier one held is free
+/// at once, and its claims fail, instead of when its lease runs out.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "teatro.directory",

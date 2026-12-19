@@ -64,12 +64,12 @@ impl ClusterArgs {
                 EtcdConfig::builder()
                     .endpoints(vec![self.etcd.clone()])
                     .cluster(self.cluster.as_str())
-                    .maybe_name(name)
                     .ttl_margin(Duration::from_millis(self.margin_ms))
                     .build(),
             )
             .cluster(
                 ClusterConfig::builder()
+                    .maybe_name(name)
                     .lease(Duration::from_millis(self.lease_ms))
                     .renew_every(Duration::from_millis(self.renew_ms))
                     .build(),

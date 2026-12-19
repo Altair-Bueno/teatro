@@ -351,7 +351,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// its presence. `entropy` picks the lease id and spreads lookups
     /// among the silos advertising a grain.
     ///
-    /// With a [`name`](crate::EtcdConfig::name) that an earlier
+    /// With a [`name`](teatro_silo::ClusterConfig::name) that an earlier
     /// incarnation of the silo still holds, that incarnation's lease is
     /// revoked first, dropping its claims and advertisements.
     ///
@@ -382,7 +382,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         .await?;
         let keys = Keys::new(&config.prefix, &config.cluster);
         let silo = hex(&me_bytes);
-        let known_as = config
+        let known_as = cluster
             .name
             .as_deref()
             .map_or_else(|| silo.clone(), |name| hex(name.as_bytes()));
