@@ -102,16 +102,12 @@ pub trait BellApi {
 
 /// What only a bell's timers deliver to it, which no other grain can send.
 #[teatro::interface(
-    name = "kit.bell.timers",
-    version = 1,
-    key = u32,
-    placement = Anywhere,
+    private,
     derive(Debug, Clone, Copy, PartialEq, Eq),
-    mailbox(derive(Debug, Clone)),
+    mailbox(derive(Debug, Clone))
 )]
 pub trait BellTimers {
     /// Suite message `kit.bell.strike`.
-    #[local]
     #[message(name = "kit.bell.strike")]
     fn strike(n: u32);
 }
