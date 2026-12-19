@@ -89,9 +89,9 @@ run = ["cargo fmt --all --check", "oxfmt --check"]
 [tasks.example-cloud]
 description = "Run a cloud silo of the example, traced to the viewer"
 extends = "example-silo"
-run = "cargo run -q -p example-cloud-to-things --features silos --bin cloud --"
+run = "cargo run -q -p cloud-to-things-cloud --features silo --bin cloud --"
 
 [tasks.example-edge]
 description = "Run an edge silo of the example, traced to the viewer"
 extends = "example-silo"
-run = "cargo run -q -p example-cloud-to-things --features silos --bin edge --"
+run = "cargo run -q -p cloud-to-things-edge --features silo --bin edge --"

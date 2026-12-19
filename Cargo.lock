@@ -551,6 +551,79 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloud-to-things-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "teatro",
+]
+
+[[package]]
+name = "cloud-to-things-cloud"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "cloud-to-things-api",
+ "cloud-to-things-silo",
+ "etcd-client",
+ "serde",
+ "teatro",
+ "teatro-etcd",
+ "teatro-silo",
+ "teatro-tokio",
+ "teatro-tonic",
+ "teatro-turso",
+ "tokio",
+]
+
+[[package]]
+name = "cloud-to-things-edge"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "bytes",
+ "clap",
+ "cloud-to-things-api",
+ "cloud-to-things-silo",
+ "embedded-hal-async",
+ "serde",
+ "teatro",
+ "teatro-etcd",
+ "teatro-silo",
+ "teatro-tokio",
+ "teatro-tonic",
+ "teatro-turso",
+ "tokio",
+]
+
+[[package]]
+name = "cloud-to-things-silo"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "bytes",
+ "clap",
+ "cloud-to-things-api",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "postcard",
+ "rustyline",
+ "serde",
+ "teatro",
+ "teatro-etcd",
+ "teatro-silo",
+ "teatro-tonic",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "turso",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -991,44 +1064,6 @@ dependencies = [
  "tonic-prost-build",
  "tower",
  "tower-service",
-]
-
-[[package]]
-name = "example-cloud-to-things"
-version = "0.1.0"
-dependencies = [
- "bon",
- "bytes",
- "clap",
- "embedded-hal-async",
- "etcd-client",
- "example-cloud-to-things-api",
- "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "postcard",
- "rustyline",
- "serde",
- "teatro",
- "teatro-etcd",
- "teatro-silo",
- "teatro-tokio",
- "teatro-tonic",
- "teatro-turso",
- "tokio",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "turso",
-]
-
-[[package]]
-name = "example-cloud-to-things-api"
-version = "0.1.0"
-dependencies = [
- "serde",
- "teatro",
 ]
 
 [[package]]
