@@ -603,7 +603,7 @@ fn shared_grains_serve_every_interface_they_implement() {
     let requests: [PingerMail; 4] = [
         first,
         Also::Here(Ping.into()),
-        Pinger::mail::<PingerTimers, _, _>(Tick),
+        Pinger::mail(Tick),
         Also::Here(Pings.into()),
     ];
     for request in requests {
@@ -615,7 +615,7 @@ fn shared_grains_serve_every_interface_they_implement() {
         ));
         assert_eq!(pollster::block_on(turn), Ok(()));
     }
-    let tick: PingerMail = Pinger::mail::<PingerTimers, _, _>(Tick);
+    let tick: PingerMail = Pinger::mail(Tick);
     assert_eq!(
         <Pinger as runtime::Dispatch<(), Replies>>::access(&tick),
         Access::Write

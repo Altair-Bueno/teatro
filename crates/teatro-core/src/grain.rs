@@ -547,6 +547,32 @@ impl<H, T: Embed<R, N>, R, N> Embed<R, After<N>> for Also<H, T> {
     }
 }
 
+/// Picks, from an [`Also`] list of interfaces, the one that accepts message
+/// `M`, and builds its request. `N` says where that interface sits, and is
+/// always inferred.
+pub trait Pick<M, N> {
+    /// Mailbox of the interface that accepts `M`.
+    type Request;
+    /// `msg` as a request of that interface.
+    fn request(msg: M) -> Self::Request;
+}
+
+impl<J: Accepts<M>, T, M: Message> Pick<M, First> for Also<J, T> {
+    type Request = J::Request;
+
+    fn request(msg: M) -> J::Request {
+        J::Request::from(msg)
+    }
+}
+
+impl<J, T: Pick<M, N>, M, N> Pick<M, After<N>> for Also<J, T> {
+    type Request = T::Request;
+
+    fn request(msg: M) -> T::Request {
+        T::request(msg)
+    }
+}
+
 /// The interfaces a grain implements besides its own, which make its
 /// mailbox the union of theirs. Derived with `#[derive(Interfaces)]`.
 pub trait Interfaces: Grain {
@@ -554,15 +580,18 @@ pub trait Interfaces: Grain {
     /// interface and then of every other interface it implements.
     type Mailbox: From<<Self::Interface as GrainInterface>::Request> + 'static;
 
-    /// Message `msg` of interface `J`, one of those the grain implements, in
+    /// The grain's interface and then every other interface it implements,
+    /// as an [`Also`] list in the order of [`Mailbox`](Self::Mailbox).
+    type Implements;
+
+    /// Message `msg`, of whichever of the grain's interfaces accepts it, in
     /// the grain's mailbox.
-    fn mail<J, M, N>(msg: M) -> Self::Mailbox
+    fn mail<M, N>(msg: M) -> Self::Mailbox
     where
-        J: Accepts<M>,
-        M: Message,
-        Self::Mailbox: Embed<J::Request, N>,
+        Self::Implements: Pick<M, N>,
+        Self::Mailbox: Embed<<Self::Implements as Pick<M, N>>::Request, N>,
     {
-        Self::Mailbox::embed(J::Request::from(msg))
+        Self::Mailbox::embed(<Self::Implements as Pick<M, N>>::request(msg))
     }
 }
 

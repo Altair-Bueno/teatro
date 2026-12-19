@@ -187,7 +187,7 @@ where
             .await
             .map_err(|NoReply| DeviceError::Unavailable)?;
         let timer = (cx.id().clone(), VERIFY_TIMER);
-        let verify = Start::new(due, None, Self::mail::<DeviceTimers, _, _>(VerifyPower));
+        let verify = Start::new(due, None, Self::mail(VerifyPower));
         LocalOnSilo::<TimerApi<DeviceApi, DeviceMail>, _>::call_local(cx, &timer, verify)
             .await
             .map_err(|NoReply| DeviceError::Unavailable)

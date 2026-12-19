@@ -114,8 +114,32 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 /// pub struct Device { /* ... */ }
 /// ```
 ///
-/// `Interfaces::mail::<J, _, _>(msg)` puts a message of one of them in the
-/// grain's mailbox, as a timer the grain sets for itself holds it.
+/// `Interfaces::mail(msg)` puts a message of one of them in the grain's
+/// mailbox, as a timer the grain sets for itself holds it. A callback is not
+/// among them, as only the runtime delivers it:
+///
+/// ```compile_fail,E0277
+/// use teatro::Interfaces as _;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// trait LampApi {
+///     fn switch(on: bool);
+///     #[callback]
+///     fn switched(on: bool);
+/// }
+///
+/// #[derive(teatro::Interfaces)]
+/// #[interfaces(teatro::LifecycleApi)]
+/// struct Lamp;
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// let _ = Lamp::mail(Switch { on: true });
+/// let _ = Lamp::mail(Switched { on: true });
+/// ```
 #[proc_macro_derive(Interfaces, attributes(interfaces))]
 pub fn derive_interfaces(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

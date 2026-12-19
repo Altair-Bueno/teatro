@@ -56,7 +56,6 @@ use example_cloud_to_things::cloud::InstallationError;
 use example_cloud_to_things::edge::Device;
 use example_cloud_to_things::edge::DeviceError;
 use example_cloud_to_things::edge::DeviceMail;
-use example_cloud_to_things::edge::DeviceTimers;
 use example_cloud_to_things::edge::HvacBus;
 use example_cloud_to_things::edge::VERIFY_TIMER;
 use example_cloud_to_things::edge::VerifyPower;
@@ -624,7 +623,7 @@ fn device_read_back_restores_a_unit_that_drifted() {
     .unwrap();
     cx.force_unit(Power::Off).unwrap();
 
-    let verify = Device::mail::<DeviceTimers, _, _>(VerifyPower);
+    let verify = Device::mail(VerifyPower);
     run(local_turn(
         &mut device,
         &mut saves,
@@ -664,7 +663,7 @@ fn device_turn_fails_but_is_saved_when_the_unit_reports_garbage() {
     .unwrap();
     cx.hvac = HvacBus::new(Registers([0xff; 256]), 0x42);
 
-    let verify = Device::mail::<DeviceTimers, _, _>(VerifyPower);
+    let verify = Device::mail(VerifyPower);
     let result = run(local_turn(
         &mut device,
         &mut saves,

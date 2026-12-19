@@ -52,7 +52,8 @@ pub(crate) fn interfaces(input: &DeriveInput) -> syn::Result<Vec<Type>> {
 }
 
 /// `Interfaces` for a grain: its mailbox, the union of the mailboxes of its
-/// own interface and of every one `#[interfaces(..)]` lists.
+/// own interface and of every one `#[interfaces(..)]` lists, and the list
+/// of those interfaces.
 pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream> {
     let also = interfaces(input)?;
     if also.is_empty() {
@@ -66,8 +67,10 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
     let runtime = quote!(#krate::runtime);
     let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
     let mut mailbox = quote!(::core::convert::Infallible);
+    let mut implements = quote!(::core::convert::Infallible);
     for interface in core::iter::once(&own).chain(&also).rev() {
         mailbox = quote!(#runtime::Also<<#interface as #krate::GrainInterface>::Request, #mailbox>);
+        implements = quote!(#runtime::Also<#interface, #implements>);
     }
     let mut generics = input.generics.clone();
     generics
@@ -79,6 +82,7 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
     Ok(quote! {
         impl #impl_generics #krate::Interfaces for #grain #params #bounds {
             type Mailbox = #mailbox;
+            type Implements = #implements;
         }
     })
 }

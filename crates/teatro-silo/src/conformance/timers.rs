@@ -249,20 +249,12 @@ impl<B: Binding> Tower<B> {
     }
 
     async fn every(&'static self, bell: u32, name: &'static str, period: Duration, strike: u32) {
-        let start = Start::new(
-            period,
-            Some(period),
-            Bell::mail::<BellTimers, _, _>(Strike { n: strike }),
-        );
+        let start = Start::new(period, Some(period), Bell::mail(Strike { n: strike }));
         self.timer(bell, name, start).await;
     }
 
     async fn once(&'static self, bell: u32, name: &'static str, due: Duration, strike: u32) {
-        let start = Start::new(
-            due,
-            None,
-            Bell::mail::<BellTimers, _, _>(Strike { n: strike }),
-        );
+        let start = Start::new(due, None, Bell::mail(Strike { n: strike }));
         self.timer(bell, name, start).await;
     }
 

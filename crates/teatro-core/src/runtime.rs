@@ -38,6 +38,7 @@ pub use crate::grain::Embed;
 pub use crate::grain::First;
 pub use crate::grain::LocalDispatch;
 pub use crate::grain::LocalServe;
+pub use crate::grain::Pick;
 pub use crate::grain::Respond;
 pub use crate::grain::Serve;
 pub use crate::identity::Fingerprint;
