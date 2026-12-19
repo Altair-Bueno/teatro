@@ -38,14 +38,18 @@ pub use crate::grain::Embed;
 pub use crate::grain::First;
 pub use crate::grain::LocalDispatch;
 pub use crate::grain::LocalServe;
+pub use crate::grain::Mailboxes;
 pub use crate::grain::Pick;
 pub use crate::grain::Respond;
 pub use crate::grain::Serve;
 pub use crate::identity::Fingerprint;
 pub use crate::wire::Codec;
 pub use crate::wire::Decode;
+pub use crate::wire::DecodeMail;
 pub use crate::wire::DecodeRequest;
 pub use crate::wire::Encode;
+pub use crate::wire::EncodeMail;
+pub use crate::wire::EncodeRequest;
 
 /// The [`Activated`] message, delivered as the first turn of an activation
 /// of a grain whose interface accepts it.

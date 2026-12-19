@@ -1,3 +1,4 @@
+use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
@@ -573,6 +574,20 @@ impl<J, T: Pick<M, N>, M, N> Pick<M, After<N>> for Also<J, T> {
     }
 }
 
+/// An [`Also`] list of interfaces, and the union of their mailboxes.
+pub trait Mailboxes {
+    /// An [`Also`] list of the mailboxes of the interfaces, in their order.
+    type Mail;
+}
+
+impl<J: GrainInterface, T: Mailboxes> Mailboxes for Also<J, T> {
+    type Mail = Also<J::Request, T::Mail>;
+}
+
+impl Mailboxes for Infallible {
+    type Mail = Self;
+}
+
 /// The interfaces a grain implements besides its own, which make its
 /// mailbox the union of theirs. Derived with `#[derive(Interfaces)]`.
 pub trait Interfaces: Grain {
@@ -582,7 +597,7 @@ pub trait Interfaces: Grain {
 
     /// The grain's interface and then every other interface it implements,
     /// as an [`Also`] list in the order of [`Mailbox`](Self::Mailbox).
-    type Implements;
+    type Implements: Mailboxes<Mail = Self::Mailbox>;
 
     /// Message `msg`, of whichever of the grain's interfaces accepts it, in
     /// the grain's mailbox.

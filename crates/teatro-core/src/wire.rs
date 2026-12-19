@@ -1,4 +1,10 @@
+use core::convert::Infallible;
+
+use crate::Activated;
 use crate::GrainInterface;
+use crate::LifecycleApi;
+use crate::grain::Also;
+use crate::grain::Mailboxes;
 use crate::identity::Fingerprint;
 use crate::runtime::DecodeError;
 
@@ -100,5 +106,121 @@ pub trait DecodeRequest<D: Codec>: GrainInterface {
     ) -> Result<Self::Request, DecodeError<D::Error>> {
         let _ = (codec, message, context, reply);
         Err(DecodeError::UnknownMessage)
+    }
+}
+
+/// Encodes the mailbox of an interface, so that a request can be stored
+/// and decoded with [`DecodeRequest`] later, such as the message of a
+/// reminder. Generated per interface next to [`DecodeRequest`].
+pub trait EncodeRequest<D: Codec>: GrainInterface {
+    /// The fingerprint of the message in `request`, and the number of bytes
+    /// its encoding wrote into `buf`; `None` when the message is never
+    /// decoded from a frame.
+    fn encode_request(
+        codec: &D,
+        request: &Self::Request,
+        buf: &mut [u8],
+    ) -> Option<(Fingerprint, Result<usize, D::Error>)>;
+}
+
+/// Decodes the union of the mailboxes of an [`Also`] list of interfaces,
+/// such as a grain's [`Implements`](crate::Interfaces::Implements): the
+/// first interface that knows a message decodes it.
+pub trait DecodeMail<D: Codec>: Mailboxes {
+    /// Decode the message identified by `message` into the union.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no interface of the list accepts `message` or the payload
+    /// is invalid.
+    fn decode_mail(
+        codec: &D,
+        message: Fingerprint,
+        payload: &[u8],
+    ) -> Result<Self::Mail, DecodeError<D::Error>>;
+
+    /// The name of the message `message` identifies, as
+    /// [`DecodeRequest::message_name`] tells it.
+    fn message_name(message: Fingerprint) -> Option<&'static str>;
+}
+
+impl<D: Codec, J: DecodeRequest<D>, T: DecodeMail<D>> DecodeMail<D> for Also<J, T> {
+    fn decode_mail(
+        codec: &D,
+        message: Fingerprint,
+        payload: &[u8],
+    ) -> Result<Self::Mail, DecodeError<D::Error>> {
+        match J::decode_request(codec, message, payload) {
+            Err(DecodeError::UnknownMessage) => {
+                T::decode_mail(codec, message, payload).map(Also::There)
+            }
+            decoded => decoded.map(Also::Here),
+        }
+    }
+
+    fn message_name(message: Fingerprint) -> Option<&'static str> {
+        J::message_name(message).or_else(|| T::message_name(message))
+    }
+}
+
+impl<D: Codec> DecodeMail<D> for Infallible {
+    fn decode_mail(_: &D, _: Fingerprint, _: &[u8]) -> Result<Self, DecodeError<D::Error>> {
+        Err(DecodeError::UnknownMessage)
+    }
+
+    fn message_name(_: Fingerprint) -> Option<&'static str> {
+        None
+    }
+}
+
+/// Encodes the union of the mailboxes of an [`Also`] list of interfaces
+/// with [`EncodeRequest`] of the interface whose request it holds.
+pub trait EncodeMail<D: Codec>: Mailboxes {
+    /// The fingerprint of the message in `mail`, and the number of bytes
+    /// its encoding wrote into `buf`; `None` when the message is never
+    /// decoded from a frame.
+    fn encode_mail(
+        codec: &D,
+        mail: &Self::Mail,
+        buf: &mut [u8],
+    ) -> Option<(Fingerprint, Result<usize, D::Error>)>;
+}
+
+impl<D: Codec, J: EncodeRequest<D>, T: EncodeMail<D>> EncodeMail<D> for Also<J, T> {
+    fn encode_mail(
+        codec: &D,
+        mail: &Self::Mail,
+        buf: &mut [u8],
+    ) -> Option<(Fingerprint, Result<usize, D::Error>)> {
+        match mail {
+            Also::Here(request) => J::encode_request(codec, request, buf),
+            Also::There(rest) => T::encode_mail(codec, rest, buf),
+        }
+    }
+}
+
+impl<D: Codec> EncodeMail<D> for Infallible {
+    fn encode_mail(
+        _: &D,
+        mail: &Self,
+        _: &mut [u8],
+    ) -> Option<(Fingerprint, Result<usize, D::Error>)> {
+        match *mail {}
+    }
+}
+
+impl<D: Codec> DecodeRequest<D> for LifecycleApi {
+    fn decode_request(_: &D, _: Fingerprint, _: &[u8]) -> Result<Activated, DecodeError<D::Error>> {
+        Err(DecodeError::UnknownMessage)
+    }
+}
+
+impl<D: Codec> EncodeRequest<D> for LifecycleApi {
+    fn encode_request(
+        _: &D,
+        _: &Activated,
+        _: &mut [u8],
+    ) -> Option<(Fingerprint, Result<usize, D::Error>)> {
+        None
     }
 }
