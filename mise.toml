@@ -52,6 +52,10 @@ daemons = ["etcd", "otel-desktop-viewer"]
 description = "Run the workspace's tests with nextest, then its doctests"
 run = ["cargo nextest run --workspace", "cargo test --workspace --doc"]
 
+[tasks.test-failover]
+description = "Run the tests that kill servers of a NATS cluster and wait for it to recover"
+run = "cargo nextest run --workspace --profile failover"
+
 [tasks.lint]
 description = "Lint every target of the workspace with clippy, with default features and with every feature"
 run = [
