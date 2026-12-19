@@ -6,18 +6,19 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
+use teatro::Handle;
 use teatro::Interfaces;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::NoReply;
+use teatro::Query;
 use teatro::Virtual;
-use teatro::runtime::Access;
-use teatro::runtime::Also;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Forget;
 use teatro::system::LocalForget;
 use teatro::system::LocalRemind;
@@ -103,7 +104,7 @@ pub(crate) type TallyMail = <Tally as Interfaces>::Mailbox;
 
 pub(crate) const WAKE: ReminderName = ReminderName::new("wake");
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Interfaces)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Dispatch, Interfaces)]
 #[interfaces(TallyReminders)]
 pub(crate) struct Tally {
     count: u32,
@@ -131,130 +132,114 @@ impl Tally {
 
 duplicate! {
 [
-    dispatch_trait remind_trait set_reminder_trait forget_trait maybe_send;
-    [LocalDispatch] [LocalRemind] [LocalSetReminder] [LocalForget] [];
-    [Dispatch] [Remind] [SetReminder] [Forget] [+ Send];
+    handle_trait remind_trait set_reminder_trait forget_trait maybe_send any_cx;
+    [LocalHandle] [LocalRemind] [LocalSetReminder] [LocalForget] [] [C];
+    [Handle] [Remind] [SetReminder] [Forget] [+ Send] [C: Send];
 ]
-impl<C, R> dispatch_trait<C, R> for Tally
-where
-    C: remind_trait<Bump>
-        + remind_trait<Nap>
-        + remind_trait<Ballast>
-        + set_reminder_trait<Self>
-        + forget_trait
-        maybe_send,
-    R: Respond<Bump>
-        + Respond<Read>
-        + Respond<Arm>
-        + Respond<Disarm>
-        + Respond<ArmUnknown>
-        + Respond<Nap>
-        + Respond<ArmNap>
-        + Respond<Ballast>
-        + Respond<ArmChime>
-        + Respond<Chime>
-        + Respond<ArmLapse>
-        + Respond<Lapse>
-        maybe_send,
-{
-    type Mailbox = TallyMail;
-
-    fn access(request: &TallyMail) -> Access {
-        if matches!(request, Also::Here(TallyApiRequest::Read(_))) {
-            Access::Read
-        } else {
-            Access::Write
-        }
-    }
-
-    async fn dispatch(
+impl<C> handle_trait<Bump, C> for Tally {
+    fn handle(
         &mut self,
-        request: TallyMail,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), NoReply> {
-        let request = match request {
-            Also::Here(request) => request,
-            Also::There(Also::Here(TallyRemindersRequest::Chime(Chime { by, failures }))) => {
-                let count = self.count(by, failures)?;
-                Respond::<Chime>::respond(responder, count);
-                return Ok(());
-            }
-            Also::There(Also::Here(TallyRemindersRequest::Lapse(Lapse {}))) => {
-                self.count += 1;
-                Respond::<Lapse>::respond(responder, ());
-                return Ok(());
-            }
-            Also::There(Also::There(never)) => match never {},
-        };
-        match request {
-            TallyApiRequest::Bump(Bump { by, failures }) => {
-                let count = self.count(by, failures)?;
-                Respond::<Bump>::respond(responder, count);
-            }
-            TallyApiRequest::Read(Read {}) => {
-                Respond::<Read>::respond(responder, (self.count, self.failures));
-            }
-            TallyApiRequest::Arm(Arm { schedule, bump }) => {
-                let armed = remind_trait::<Bump>::remind(cx, WAKE, schedule, bump)
-                    .await
-                    .is_ok();
-                Respond::<Arm>::respond(responder, armed);
-            }
-            TallyApiRequest::Disarm(Disarm {}) => {
-                let disarmed = cx.forget(WAKE).await.is_ok();
-                Respond::<Disarm>::respond(responder, disarmed);
-            }
-            TallyApiRequest::Nap(Nap { millis }) => {
-                tokio::time::sleep(core::time::Duration::from_millis(millis)).await;
-                self.count += 1;
-                Respond::<Nap>::respond(responder, ());
-            }
-            TallyApiRequest::ArmNap(ArmNap { nap }) => {
-                let soon = Schedule::Once(core::time::Duration::ZERO);
-                let armed = remind_trait::<Nap>::remind(cx, WAKE, soon, nap).await.is_ok();
-                Respond::<ArmNap>::respond(responder, armed);
-            }
-            TallyApiRequest::ArmUnknown(ArmUnknown {}) => {
-                let soon = Schedule::Once(core::time::Duration::ZERO);
-                let unknown = Ballast { bytes: Vec::new() };
-                let armed = remind_trait::<Ballast>::remind(cx, WAKE, soon, unknown)
-                    .await
-                    .is_ok();
-                Respond::<ArmUnknown>::respond(responder, armed);
-            }
-            TallyApiRequest::Ballast(Ballast { .. }) => {
-                Respond::<Ballast>::respond(responder, ());
-            }
-            TallyApiRequest::ArmChime(ArmChime { schedule, by, failures }) => {
-                let chime = Chime { by, failures };
-                let armed = set_reminder_trait::<Self>::remind(cx, WAKE, schedule, chime)
-                    .await
-                    .is_ok();
-                Respond::<ArmChime>::respond(responder, armed);
-            }
-            TallyApiRequest::ArmLapse(ArmLapse {}) => {
-                let soon = Schedule::Once(core::time::Duration::ZERO);
-                let armed = set_reminder_trait::<Self>::remind(cx, WAKE, soon, Lapse {})
-                    .await
-                    .is_ok();
-                Respond::<ArmLapse>::respond(responder, armed);
-            }
-        }
+        Bump { by, failures }: Bump,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(self.count(by, failures))
+    }
+}
+
+impl<C> handle_trait<Chime, C> for Tally {
+    fn handle(
+        &mut self,
+        Chime { by, failures }: Chime,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(self.count(by, failures))
+    }
+}
+
+impl<C> handle_trait<Lapse, C> for Tally {
+    fn handle(&mut self, Lapse {}: Lapse, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.count += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<C: remind_trait<Bump> maybe_send> handle_trait<Arm, C> for Tally {
+    async fn handle(&mut self, Arm { schedule, bump }: Arm, cx: &mut C) -> Result<bool, NoReply> {
+        Ok(remind_trait::<Bump>::remind(cx, WAKE, schedule, bump)
+            .await
+            .is_ok())
+    }
+}
+
+impl<C: forget_trait maybe_send> handle_trait<Disarm, C> for Tally {
+    async fn handle(&mut self, Disarm {}: Disarm, cx: &mut C) -> Result<bool, NoReply> {
+        Ok(cx.forget(WAKE).await.is_ok())
+    }
+}
+
+impl<any_cx> handle_trait<Nap, C> for Tally {
+    async fn handle(&mut self, Nap { millis }: Nap, _: &mut C) -> Result<(), NoReply> {
+        tokio::time::sleep(core::time::Duration::from_millis(millis)).await;
+        self.count += 1;
         Ok(())
     }
+}
 
-    fn query(
-        &self,
-        request: TallyMail,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, TallyMail>> maybe_send {
-        ready(if matches!(request, Also::Here(TallyApiRequest::Read(_))) {
-            Respond::<Read>::respond(responder, (self.count, self.failures));
-            Ok(Ok(()))
-        } else {
-            Err(request)
-        })
+impl<C: remind_trait<Nap> maybe_send> handle_trait<ArmNap, C> for Tally {
+    async fn handle(&mut self, ArmNap { nap }: ArmNap, cx: &mut C) -> Result<bool, NoReply> {
+        let soon = Schedule::Once(core::time::Duration::ZERO);
+        Ok(remind_trait::<Nap>::remind(cx, WAKE, soon, nap).await.is_ok())
     }
-}}
+}
+
+impl<C: remind_trait<Ballast> maybe_send> handle_trait<ArmUnknown, C> for Tally {
+    async fn handle(&mut self, ArmUnknown {}: ArmUnknown, cx: &mut C) -> Result<bool, NoReply> {
+        let soon = Schedule::Once(core::time::Duration::ZERO);
+        let unknown = Ballast { bytes: Vec::new() };
+        Ok(remind_trait::<Ballast>::remind(cx, WAKE, soon, unknown)
+            .await
+            .is_ok())
+    }
+}
+
+impl<C> handle_trait<Ballast, C> for Tally {
+    fn handle(&mut self, _: Ballast, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        ready(Ok(()))
+    }
+}
+
+impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmChime, C> for Tally {
+    async fn handle(
+        &mut self,
+        ArmChime { schedule, by, failures }: ArmChime,
+        cx: &mut C,
+    ) -> Result<bool, NoReply> {
+        let chime = Chime { by, failures };
+        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, schedule, chime)
+            .await
+            .is_ok())
+    }
+}
+
+impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmLapse, C> for Tally {
+    async fn handle(&mut self, ArmLapse {}: ArmLapse, cx: &mut C) -> Result<bool, NoReply> {
+        let soon = Schedule::Once(core::time::Duration::ZERO);
+        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, soon, Lapse {})
+            .await
+            .is_ok())
+    }
+}
+}
+
+duplicate! {
+[
+    query_trait;
+    [LocalQuery];
+    [Query];
+]
+impl<C> query_trait<Read, C> for Tally {
+    fn query(&self, Read {}: Read, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
+        ready(Ok((self.count, self.failures)))
+    }
+}
+}

@@ -16,19 +16,18 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
-use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_silo::Awaiting;
@@ -89,48 +88,19 @@ impl Fruit for Pears {
     const NAME: &'static str = "test.pears";
 }
 
-struct TallyApi<F>(PhantomData<fn() -> F>);
-
-impl<F: Fruit> GrainInterface for TallyApi<F> {
-    const NAME: &'static str = F::NAME;
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = TallyRequest;
-    type Placement = Anywhere;
+#[teatro::interface(name = F::NAME, version = 1, key = u32, placement = Anywhere)]
+trait TallyApi<F: Fruit> {
+    /// Count `n` more; the reply is the new total.
+    #[local]
+    #[message(name = "test.tally.add")]
+    fn add(n: u64) -> u64;
+    /// Ask how many requests this activation has handled, this one included.
+    #[local]
+    #[message(name = "test.tally.turns")]
+    fn turns() -> u64;
 }
 
-enum TallyRequest {
-    Add(Add),
-    Turns(Turns),
-}
-
-impl From<Add> for TallyRequest {
-    fn from(msg: Add) -> Self {
-        Self::Add(msg)
-    }
-}
-
-impl<F: Fruit> Accepts<Add> for TallyApi<F> {}
-
-impl From<Turns> for TallyRequest {
-    fn from(msg: Turns) -> Self {
-        Self::Turns(msg)
-    }
-}
-
-impl<F: Fruit> Accepts<Turns> for TallyApi<F> {}
-
-/// Count `n` more; the reply is the new total.
-#[derive(Message)]
-#[message(name = "test.tally.add", reply = u64)]
-struct Add(u64);
-
-/// Ask how many requests this activation has handled, this one included.
-#[derive(Message)]
-#[message(name = "test.tally.turns", reply = u64)]
-struct Turns;
-
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, LocalDispatch, Dispatch)]
 #[serde(bound = "")]
 struct Tally<F> {
     total: u64,
@@ -157,53 +127,32 @@ impl<F: Fruit> Grain for Tally<F> {
 
 impl<F: Fruit> Virtual for Tally<F> {}
 
-impl<F> Tally<F> {
-    fn answer<R: Respond<Add> + Respond<Turns>>(
-        &mut self,
-        request: &TallyRequest,
-        responder: &mut R,
-    ) {
-        self.turns += 1;
-        match *request {
-            TallyRequest::Add(Add(n)) => {
-                self.total += n;
-                Respond::<Add>::respond(responder, self.total);
-            }
-            TallyRequest::Turns(Turns) => Respond::<Turns>::respond(responder, self.turns),
-        }
-    }
-}
-
 duplicate! {
     [
-        dispatch_trait maybe_send;
-        [LocalDispatch] [];
-        [Dispatch] [+ Send];
+        handle_trait;
+        [LocalHandle];
+        [Handle];
     ]
-    impl<F: Fruit, C, R: Respond<Add> + Respond<Turns>> dispatch_trait<C, R> for Tally<F> {
-        type Mailbox = TallyRequest;
-
-        fn access(_: &TallyRequest) -> Access {
-            Access::Write
-        }
-
-        fn dispatch(
+    impl<F: Fruit, C> handle_trait<Add, C> for Tally<F> {
+        fn handle(
             &mut self,
-            request: TallyRequest,
+            Add { n }: Add,
             _: &mut C,
-            responder: &mut R,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            self.answer(&request, responder);
-            ready(Ok(()))
+        ) -> impl Future<Output = Result<u64, Infallible>> {
+            self.turns += 1;
+            self.total += n;
+            ready(Ok(self.total))
         }
+    }
 
-        fn query(
-            &self,
-            request: TallyRequest,
+    impl<F: Fruit, C> handle_trait<Turns, C> for Tally<F> {
+        fn handle(
+            &mut self,
+            Turns: Turns,
             _: &mut C,
-            _: &mut R,
-        ) -> impl Future<Output = Result<Result<(), Infallible>, TallyRequest>> maybe_send {
-            ready(Err(request))
+        ) -> impl Future<Output = Result<u64, Infallible>> {
+            self.turns += 1;
+            ready(Ok(self.turns))
         }
     }
 }
@@ -272,7 +221,7 @@ where
     Orchard: Route<TallyApi<F>>,
     teatro_silo::Mail<TallyApi<F>, Orchard>: Send,
 {
-    let sent = client.request(&GrainId::<TallyApi<F>>::new(key), Add(n));
+    let sent = client.request(&GrainId::<TallyApi<F>>::new(key), Add { n });
     block_on(sent).map_err(|_| NoReply).expect("delivered")
 }
 
@@ -376,9 +325,9 @@ fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
     let client = Client::new(silo);
 
     pool.run_until(async {
-        assert_eq!(ask(client, Add(2)).await, Ok(2));
+        assert_eq!(ask(client, Add { n: 2 }).await, Ok(2));
         silo.binding().sleep(IDLE * 3).await;
         assert_eq!(ask(client, Turns).await, Ok(1), "a new activation");
-        assert_eq!(ask(client, Add(3)).await, Ok(5));
+        assert_eq!(ask(client, Add { n: 3 }).await, Ok(5));
     });
 }

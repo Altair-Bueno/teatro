@@ -36,15 +36,8 @@ use crate::tally::Postcard;
 macro_rules! grains {
     ($($grain:ident($state:ty), $api:ident => $name:literal;)*) => {
         $(
-            enum $api {}
-
-            impl GrainInterface for $api {
-                const NAME: &'static str = $name;
-                const VERSION: u16 = 1;
-                type Key = u32;
-                type Request = ();
-                type Placement = Anywhere;
-            }
+            #[teatro::interface(name = $name, version = 1, key = u32, placement = Anywhere)]
+            trait $api {}
 
             #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
             struct $grain($state);
