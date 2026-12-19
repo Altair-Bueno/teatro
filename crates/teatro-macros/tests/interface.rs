@@ -31,11 +31,16 @@ use teatro::runtime::Decode;
 use teatro::runtime::DecodeError;
 use teatro::runtime::DecodeMail;
 use teatro::runtime::DecodeRequest;
+use teatro::runtime::Embed;
 use teatro::runtime::Encode;
-use teatro::runtime::EncodeMail as _;
+use teatro::runtime::EncodeMail;
 use teatro::runtime::EncodeRequest as _;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Pick;
 use teatro::runtime::Respond;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
+use teatro::system::SetReminder;
 use teatro::system::SetTimer;
 use teatro::system::Start;
 use teatro::system::TimerApi;
@@ -898,4 +903,62 @@ fn unnamed_private_messages_stay_on_their_silo() {
     assert!(matches!(decoded, Err(DecodeError::UnknownMessage)));
     let name = <PingerImplements as DecodeMail<Bytes>>::message_name;
     assert_eq!(name(Fingerprint::message::<Tick>()), None);
+}
+
+/// The context of a [`Pinger`], keeping the reminders it sets as a silo
+/// stores them.
+struct RemindingCx(GrainId<PingerApi>, Vec<(ReminderName, Fingerprint)>);
+
+impl Activation for RemindingCx {
+    type Interface = PingerApi;
+
+    fn id(&self) -> &GrainId<PingerApi> {
+        &self.0
+    }
+}
+
+impl<G> SetReminder<G> for RemindingCx
+where
+    G: Interfaces<Interface = PingerApi, Implements: EncodeMail<Bytes>>,
+{
+    fn remind<M, N>(
+        &mut self,
+        name: ReminderName,
+        _: Schedule,
+        msg: M,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send
+    where
+        G::Implements: Pick<M, N>,
+        G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
+    {
+        let stored = G::Implements::encode_mail(&Bytes, &G::mail(msg), &mut [0; 4]);
+        ready(match stored {
+            Some((message, Ok(_))) => {
+                self.1.push((name, message));
+                Ok(())
+            }
+            Some((_, Err(()))) | None => Err(NoReply),
+        })
+    }
+}
+
+/// What a handler of [`Pinger`] would do: be reminded to tock, and to
+/// tick.
+async fn set_reminders<C: SetReminder<Pinger>>(cx: &mut C) -> [Result<(), NoReply>; 2] {
+    let daily = Schedule::Every(Duration::from_hours(24));
+    [
+        cx.remind(ReminderName::new("tock"), daily, Tock).await,
+        cx.remind(ReminderName::new("tick"), daily, Tick).await,
+    ]
+}
+
+#[test]
+fn grains_set_reminders_of_their_named_private_messages_only() {
+    let mut cx = RemindingCx(GrainId::new(()), Vec::new());
+    let reminded = pollster::block_on(assert_send(set_reminders(&mut cx)));
+    assert_eq!(reminded, [Ok(()), Err(NoReply)]);
+    assert_eq!(
+        cx.1,
+        [(ReminderName::new("tock"), Fingerprint::message::<Tock>())]
+    );
 }
