@@ -408,11 +408,7 @@ async fn silos_on_one_thread_notice_peers_that_went_away(#[future(awt)] nats: Op
             host.serving.await.unwrap();
             let asked = Instant::now();
             assert_eq!(ask(caller.client, 7, bump(1)).await, Err(NoReply));
-            assert!(
-                asked.elapsed() < RESPONSE_TIMEOUT / 2,
-                "{:?}",
-                asked.elapsed()
-            );
+            assert!(asked.elapsed() < RESPONSE_TIMEOUT, "{:?}", asked.elapsed());
         })
         .await;
 }

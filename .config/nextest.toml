@@ -1,8 +1,8 @@
-# Tests that kill servers of a NATS cluster and wait for it to recover
-# depend on how fast NATS elects leaders: they are slow and not fully
-# deterministic, so only the failover profile runs them.
+# Tests that stop or kill NATS servers and wait for them to recover depend
+# on how fast NATS elects leaders and catches up its schedules: they are
+# slow and not fully deterministic, so only the failover profile runs them.
 [profile.default]
-default-filter = "not (package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders)$/))"
+default-filter = "not (package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|reminders::periodic_reminders_catch_up_once_after_nats_was_down)$/))"
 
 [profile.failover]
-default-filter = "package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders)$/)"
+default-filter = "package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|reminders::periodic_reminders_catch_up_once_after_nats_was_down)$/)"

@@ -36,6 +36,7 @@ use crate::silo::Shares;
 use crate::silo::Started;
 use crate::silo::ask;
 use crate::silo::eventually;
+use crate::silo::session;
 use crate::silo::start;
 use crate::silo::start_on;
 use crate::tally::Bump;
@@ -254,7 +255,7 @@ async fn silos_are_announced_once_as_they_join_and_leave(#[future(awt)] nats: Op
     let leaving = Instant::now();
     let left = feed.left(second.me).await;
     assert!(
-        leaving.elapsed() < LEASE,
+        leaving.elapsed() < session(),
         "told after {:?}",
         leaving.elapsed()
     );
@@ -278,7 +279,7 @@ async fn the_publishing_silo_leaving_is_announced_by_another(#[future(awt)] nats
     let leaving = Instant::now();
     assert!(feed.left(first.me).await > joined);
     assert!(
-        leaving.elapsed() < LEASE,
+        leaving.elapsed() < session(),
         "told after {:?}",
         leaving.elapsed()
     );

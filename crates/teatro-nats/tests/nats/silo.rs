@@ -317,6 +317,13 @@ async fn store(
         })
 }
 
+/// How long a silo's session in NATS outlives its last renewal: what a
+/// silo that ended it at once must beat.
+pub(crate) fn session() -> Duration {
+    let (cluster, directory) = (cluster(), nats_directory(1));
+    cluster.lease + cluster.renew_every + directory.ttl_margin + directory.coalesce
+}
+
 fn cluster() -> ClusterConfig {
     ClusterConfig::builder()
         .frame_limit(4 << 20)

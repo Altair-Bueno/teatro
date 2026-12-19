@@ -25,6 +25,7 @@ use crate::silo::Shares;
 use crate::silo::Started;
 use crate::silo::ask;
 use crate::silo::eventually;
+use crate::silo::session;
 use crate::silo::start;
 use crate::silo::start_on;
 use crate::tally::Arm;
@@ -232,7 +233,7 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] nats: Option<Server
     leaving.vanish().await;
     assert!(eventually(|| async { ask(staying.client, 3, bump(1)).await == Ok(5) }).await);
     assert!(
-        started.elapsed() < LEASE,
+        started.elapsed() < session(),
         "handed over after {:?}",
         started.elapsed()
     );

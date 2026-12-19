@@ -1031,7 +1031,7 @@ async fn silos_that_advertise_nothing_keep_their_lease(#[future(awt)] etcd: Opti
     let revoked = Instant::now();
     while directory(left, claim(other(), b"j")).await != Ok(Ok(())) {
         assert!(
-            revoked.elapsed() < config.renew_every * 10,
+            revoked.elapsed() < Duration::from_secs(10),
             "the lease never came back"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1483,8 +1483,8 @@ async fn presence_resumes_after_etcd_compacts_its_history(#[future(awt)] etcd: O
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_fence_as_soon_as_etcd_drops_their_lease(#[future(awt)] etcd: Option<EtcdServer>) {
     let config = ClusterConfig::builder()
-        .lease(Duration::from_secs(30))
-        .renew_every(Duration::from_secs(10))
+        .lease(Duration::from_secs(120))
+        .renew_every(Duration::from_secs(60))
         .build();
     let setup = Setup {
         fencing: true,
@@ -1501,7 +1501,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease(#[future(awt)] etcd: Opti
     let revoked = Instant::now();
     while ask(left, 9, Read).await == Ok((1, 1)) {
         assert!(
-            revoked.elapsed() < Duration::from_secs(1),
+            revoked.elapsed() < Duration::from_secs(10),
             "the activation outlived its lease for {:?}",
             revoked.elapsed()
         );

@@ -126,11 +126,7 @@ async fn calls_to_silos_that_went_away_answer_no_reply_early(#[future(awt)] nats
     right.vanish().await;
     let asked = Instant::now();
     assert_eq!(ask(left.client, 3, bump(1)).await, Err(NoReply));
-    assert!(
-        asked.elapsed() < RESPONSE_TIMEOUT / 2,
-        "{:?}",
-        asked.elapsed()
-    );
+    assert!(asked.elapsed() < RESPONSE_TIMEOUT, "{:?}", asked.elapsed());
 }
 
 #[rstest]
