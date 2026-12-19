@@ -159,15 +159,16 @@ pub enum UnitFault {
 /// The settings of the devices on a silo: a capability of every silo hosting
 /// [`DeviceApi`] grains, which are created by the framework and so cannot
 /// be given settings directly.
-#[derive(Debug, GrainInterface)]
-#[interface(
-    name = "hvac.device.settings",
-    version = 1,
-    key = (),
-    request = GetVerifyAfter,
-    placement = SiloOnly,
-)]
+#[derive(Debug)]
 pub enum DeviceSettingsApi {}
+
+impl GrainInterface for DeviceSettingsApi {
+    const NAME: &'static str = "hvac.device.settings";
+    const VERSION: u16 = 1;
+    type Key = ();
+    type Request = GetVerifyAfter;
+    type Placement = SiloOnly;
+}
 
 /// How long after switching its unit a device reads it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
