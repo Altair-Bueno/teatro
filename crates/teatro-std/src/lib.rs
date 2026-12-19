@@ -3,9 +3,8 @@
 //!
 //! - [`Threads`] runs activations on a thread pool, for grains implementing
 //!   [`Dispatch`](teatro::runtime::Dispatch).
-//! - [`Local`] runs them on a [`LocalPool`](futures_executor::LocalPool) driven
-//!   by the caller, for grains implementing
-//!   [`LocalDispatch`](teatro::runtime::LocalDispatch).
+//! - [`Local`] runs them on a [`LocalPool`] driven by the caller, for grains
+//!   implementing [`LocalDispatch`](teatro::runtime::LocalDispatch).
 //! - [`StdChannels`] carries their messages over tokio's runtime-free `mpsc`
 //!   channels.
 //! - [`block_on`] lets synchronous code wait for a silo, such as a client
