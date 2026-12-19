@@ -286,8 +286,26 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 /// }
 ///
 /// #[derive(teatro::LocalDispatch)]
-/// #[dispatch(reads, writes(Switch))]
-/// struct Lamp;
+/// #[dispatch(writes(Switch))]
+/// struct Lamp(bool);
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// impl<C> teatro::LocalHandle<Switch, C> for Lamp {
+///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), teatro::NoReply> {
+///         self.0 = on;
+///         Ok(())
+///     }
+/// }
+///
+/// impl<C> teatro::LocalQuery<Lit, C> for Lamp {
+///     async fn query(&self, Lit: Lit, _: &mut C) -> Result<bool, teatro::NoReply> {
+///         Ok(self.0)
+///     }
+/// }
 /// ```
 #[proc_macro_derive(LocalDispatch, attributes(dispatch))]
 pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
