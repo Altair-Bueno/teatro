@@ -673,7 +673,7 @@ macro_rules! flavor {
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
                 M: teatro::Message + Send,
-                crate::ActivatorRequest<I, S, Mail<I, S>>: From<M>,
+                <crate::ActivatorApi<I, S, Mail<I, S>> as GrainInterface>::Request: From<M>,
                 $($interface)*
             {
                 let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
@@ -688,7 +688,7 @@ macro_rules! flavor {
                 });
                 Route::<SpawnApi<$task>>::host(silo)
                     .try_deliver(silo, (), telling, |key, task| {
-                        Envelope::internal(key, teatro::system::Spawn(task))
+                        Envelope::internal(key, teatro::system::Spawn(task).into())
                     })
                     .is_ok()
             }
@@ -1055,7 +1055,7 @@ flavor!(
         crate::host::Mailbox<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
         crate::host::Resolution<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
         crate::host::Resolver<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
-        crate::ActivatorRequest<Of<G>, S, Mail<Of<G>, S>>: Send,
+        <crate::ActivatorApi<Of<G>, S, Mail<Of<G>, S>> as GrainInterface>::Request: Send,
         crate::host::Mailbox<crate::ActivatorApi<Of<G>, S, Mail<Of<G>, S>>, S>: Send + Sync,
         ChannelsOf<S>: crate::binding::SendChannels,
         Envelope<crate::ActivatorApi<Of<G>, S, Mail<Of<G>, S>>, S>: Send,
@@ -1105,7 +1105,7 @@ flavor!(
         crate::host::Mailbox<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
         crate::host::Resolution<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
         crate::host::Resolver<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
-        crate::ActivatorRequest<I, S, Mail<I, S>>: Send,
+        <crate::ActivatorApi<I, S, Mail<I, S>> as GrainInterface>::Request: Send,
         crate::host::Mailbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send + Sync,
         ChannelsOf<S>: crate::binding::SendChannels,
         Envelope<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,

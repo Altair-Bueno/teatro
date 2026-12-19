@@ -161,7 +161,7 @@ where
         async move {
             if let Some(task) = task {
                 let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
-                let _refused = client.deliver_local(&spawner, Run(task)).await;
+                let _refused = client.deliver_local(&spawner, Run(task).into()).await;
             }
             Ok(())
         }

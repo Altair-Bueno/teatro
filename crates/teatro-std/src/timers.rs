@@ -189,7 +189,7 @@ where
         async move {
             if let Some(task) = task {
                 let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
-                let _refused = client.deliver_local(&spawner, Run(task)).await;
+                let _refused = client.deliver_local(&spawner, Run(task).into()).await;
             }
             Ok(())
         }
@@ -256,7 +256,7 @@ where
         };
         let client = Client::new(cx.silo());
         let spawner = GrainId::<SpawnApi<SendTask>>::new(());
-        let started = task.map(|task| client.deliver(&spawner, Run(task)));
+        let started = task.map(|task| client.deliver(&spawner, Run(task).into()));
         async move {
             if let Some(started) = started {
                 let _refused = started.await;

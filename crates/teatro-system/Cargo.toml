@@ -12,6 +12,7 @@ serde = ["dep:serde"]
 
 [dependencies]
 teatro-core = { workspace = true }
+teatro-macros = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 

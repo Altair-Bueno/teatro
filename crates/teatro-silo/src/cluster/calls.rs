@@ -2,21 +2,18 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
-use core::marker::PhantomData;
 use core::time::Duration;
 
 use hashbrown::HashMap;
-use teatro::Accepts;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::SiloOnly;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 
 use super::BufferOf;
 use super::Decoder;
@@ -24,7 +21,6 @@ use crate::binding::Binding as _;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::context::Cx;
-use crate::context::Responder;
 use crate::host::ChannelsOf;
 use crate::host::ReplySender;
 
@@ -33,64 +29,17 @@ use crate::host::ReplySender;
 ///
 /// Both go through the same mailbox, so a call is always registered before
 /// its reply arrives.
-pub struct CallsApi<S>(PhantomData<fn() -> S>);
-
-impl<S: Silo> GrainInterface for CallsApi<S> {
-    const NAME: &'static str = "teatro.calls";
-    const VERSION: u16 = 1;
-    type Key = ();
-    type Request = CallsRequest<S>;
-    type Placement = SiloOnly;
-}
-
-impl<S> fmt::Debug for CallsApi<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CallsApi")
-    }
-}
-
-/// Mailbox of [`CallsApi`].
-pub enum CallsRequest<S: Silo> {
-    /// See [`Expect`].
-    Expect(Expect<S>),
-    /// See [`Answer`].
-    Answer(Answer<BufferOf<S>>),
-    /// See [`Forget`].
-    Forget(Forget),
-}
-
-impl<S: Silo> From<Expect<S>> for CallsRequest<S> {
-    fn from(msg: Expect<S>) -> Self {
-        Self::Expect(msg)
-    }
-}
-
-impl<S: Silo> Accepts<Expect<S>> for CallsApi<S> {}
-
-impl<S: Silo> From<Answer<BufferOf<S>>> for CallsRequest<S> {
-    fn from(msg: Answer<BufferOf<S>>) -> Self {
-        Self::Answer(msg)
-    }
-}
-
-impl<S: Silo> Accepts<Answer<BufferOf<S>>> for CallsApi<S> {}
-
-impl<S: Silo> From<Forget> for CallsRequest<S> {
-    fn from(msg: Forget) -> Self {
-        Self::Forget(msg)
-    }
-}
-
-impl<S: Silo> Accepts<Forget> for CallsApi<S> {}
-
-impl<S: Silo> fmt::Debug for CallsRequest<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Expect(expect) => f.debug_tuple("Expect").field(expect).finish(),
-            Self::Answer(answer) => f.debug_tuple("Answer").field(answer).finish(),
-            Self::Forget(forget) => f.debug_tuple("Forget").field(forget).finish(),
-        }
-    }
+#[teatro::interface(name = "teatro.calls", version = 1, key = (), placement = SiloOnly)]
+pub trait CallsApi<S: Silo> {
+    #[accepts]
+    #[local]
+    fn expect(_: Expect<S>);
+    #[accepts]
+    #[local]
+    fn answer(_: Answer<BufferOf<S>>);
+    #[accepts]
+    #[local]
+    fn forget(_: Forget);
 }
 
 /// A call `id` is about to leave: its reply, decoded with `decode`, goes to
@@ -143,6 +92,7 @@ struct Pending<S: Silo> {
 }
 
 /// The grain behind [`CallsApi`].
+#[derive(LocalDispatch, Dispatch)]
 pub struct Calls<S: Silo> {
     pending: HashMap<u64, Pending<S>>,
     capacity: Option<usize>,
@@ -172,120 +122,108 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    fn handle(&mut self, silo: &'static S, request: CallsRequest<S>) {
+    fn expire(&mut self, silo: &'static S) {
         let now = silo.binding().now();
         self.pending.retain(|_, pending| pending.until > now);
-        match request {
-            CallsRequest::Expect(Expect {
+    }
+
+    fn expect(
+        &mut self,
+        silo: &'static S,
+        Expect {
+            id,
+            reply,
+            decode,
+            until,
+        }: Expect<S>,
+    ) {
+        self.expire(silo);
+        if self
+            .capacity
+            .is_none_or(|capacity| self.pending.len() < capacity)
+        {
+            self.pending.insert(
                 id,
-                reply,
-                decode,
-                until,
-            }) => {
-                if self
-                    .capacity
-                    .is_none_or(|capacity| self.pending.len() < capacity)
-                {
-                    self.pending.insert(
-                        id,
-                        Pending {
-                            reply,
-                            decode,
-                            until,
-                        },
-                    );
-                } else {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        target: crate::trace::CLUSTER,
-                        pending = self.pending.len(),
-                        "too many calls awaited from other silos: this one gets no reply"
-                    );
-                }
-            }
-            CallsRequest::Answer(Answer { id, reply }) => {
-                let Some(pending) = self.pending.remove(&id) else {
-                    return;
-                };
-                let outcome = silo
-                    .network()
-                    .zip(reply)
-                    .and_then(|(network, reply)| (pending.decode)(&network.codec, reply.as_ref()))
-                    .ok_or(NoReply);
-                let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, outcome);
-            }
-            CallsRequest::Forget(Forget { id }) => {
-                self.pending.remove(&id);
-            }
+                Pending {
+                    reply,
+                    decode,
+                    until,
+                },
+            );
+        } else {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                target: crate::trace::CLUSTER,
+                pending = self.pending.len(),
+                "too many calls awaited from other silos: this one gets no reply"
+            );
         }
     }
-}
 
-fn respond<S: Silo>(request: &CallsRequest<S>, responder: &mut Responder<S, CallsApi<S>>) {
-    match request {
-        CallsRequest::Expect(_) => Respond::<Expect<S>>::respond(responder, ()),
-        CallsRequest::Answer(_) => Respond::<Answer<BufferOf<S>>>::respond(responder, ()),
-        CallsRequest::Forget(_) => Respond::<Forget>::respond(responder, ()),
+    fn answer(&mut self, silo: &'static S, Answer { id, reply }: Answer<BufferOf<S>>) {
+        self.expire(silo);
+        let Some(pending) = self.pending.remove(&id) else {
+            return;
+        };
+        let outcome = silo
+            .network()
+            .zip(reply)
+            .and_then(|(network, reply)| (pending.decode)(&network.codec, reply.as_ref()))
+            .ok_or(NoReply);
+        let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, outcome);
+    }
+
+    fn forget(&mut self, silo: &'static S, Forget { id }: Forget) {
+        self.expire(silo);
+        self.pending.remove(&id);
     }
 }
 
-impl<S: Silo> LocalDispatch<Cx<S, CallsApi<S>>, Responder<S, CallsApi<S>>> for Calls<S> {
-    type Mailbox = CallsRequest<S>;
+macro_rules! handlers {
+    ($handle:ident, [$($send:tt)*], [$($bounds:tt)*]) => {
+        impl<S: Silo> $handle<Expect<S>, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                msg: Expect<S>,
+                cx: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.expect(cx.silo(), msg);
+                ready(Ok(()))
+            }
+        }
 
-    fn access(_: &CallsRequest<S>) -> Access {
-        Access::Write
-    }
+        impl<S: Silo> $handle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                msg: Answer<BufferOf<S>>,
+                cx: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.answer(cx.silo(), msg);
+                ready(Ok(()))
+            }
+        }
 
-    fn dispatch(
-        &mut self,
-        request: CallsRequest<S>,
-        cx: &mut Cx<S, CallsApi<S>>,
-        responder: &mut Responder<S, CallsApi<S>>,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        respond(&request, responder);
-        self.handle(cx.silo(), request);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: CallsRequest<S>,
-        _: &mut Cx<S, CallsApi<S>>,
-        _: &mut Responder<S, CallsApi<S>>,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, CallsRequest<S>>> {
-        ready(Err(request))
-    }
+        impl<S: Silo> $handle<Forget, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                msg: Forget,
+                cx: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.forget(cx.silo(), msg);
+                ready(Ok(()))
+            }
+        }
+    };
 }
 
-impl<S> Dispatch<Cx<S, CallsApi<S>>, Responder<S, CallsApi<S>>> for Calls<S>
-where
-    S: Silo + Sync,
-    Self: Send + Sync,
-    CallsRequest<S>: Send,
-{
-    type Mailbox = CallsRequest<S>;
-
-    fn access(_: &CallsRequest<S>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        request: CallsRequest<S>,
-        cx: &mut Cx<S, CallsApi<S>>,
-        responder: &mut Responder<S, CallsApi<S>>,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        respond(&request, responder);
-        self.handle(cx.silo(), request);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: CallsRequest<S>,
-        _: &mut Cx<S, CallsApi<S>>,
-        _: &mut Responder<S, CallsApi<S>>,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, CallsRequest<S>>> + Send {
-        ready(Err(request))
-    }
-}
+handlers!(LocalHandle, [], []);
+handlers!(Handle, [+ Send], [Self: Send,]);

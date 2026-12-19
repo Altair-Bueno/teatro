@@ -292,7 +292,7 @@ where
         let task = task(silo, reply_to, context, outcome, reply);
         let _spawner_full =
             Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| {
-                Envelope::internal(key, Run(task))
+                Envelope::internal(key, Run(task).into())
             });
     }
 

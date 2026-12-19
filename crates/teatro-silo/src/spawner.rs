@@ -3,12 +3,12 @@ use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
 
+use teatro::Dispatch;
 use teatro::Grain;
+use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::Pinned;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 
@@ -18,7 +18,6 @@ use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::binding::SpawnLocal;
 use crate::context::Cx;
-use crate::context::Responder;
 
 /// The executor refused a task, so it never runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +28,7 @@ pub struct Refused;
 ///
 /// `F` is [`LocalTask`] on silos running local grains and [`SendTask`] on
 /// silos running `Send` grains.
+#[derive(LocalDispatch, Dispatch)]
 pub struct Spawner<F>(PhantomData<fn(F)>);
 
 impl<F> fmt::Debug for Spawner<F> {
@@ -50,75 +50,33 @@ impl<F: Future<Output = ()> + 'static> Grain for Spawner<F> {
 
 impl<F: Future<Output = ()> + 'static> Pinned for Spawner<F> {}
 
-impl<S> LocalDispatch<Cx<S, SpawnApi<LocalTask>>, Responder<S, SpawnApi<LocalTask>>>
-    for Spawner<LocalTask>
+impl<S> LocalHandle<Run<LocalTask>, Cx<S, SpawnApi<LocalTask>>> for Spawner<LocalTask>
 where
     S: Silo<Binding: SpawnLocal>,
 {
-    type Mailbox = Run<LocalTask>;
-
-    fn access(_: &Run<LocalTask>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+    fn handle(
         &mut self,
         Run(task): Run<LocalTask>,
         cx: &mut Cx<S, SpawnApi<LocalTask>>,
-        responder: &mut Responder<S, SpawnApi<LocalTask>>,
     ) -> impl Future<Output = Result<(), Refused>> {
-        let spawned = cx.silo().binding().spawn_local(task);
-        ready(match spawned {
-            Ok(()) => {
-                Respond::<Run<LocalTask>>::respond(responder, ());
-                Ok(())
-            }
-            Err(_task) => Err(Refused),
-        })
-    }
-
-    fn query(
-        &self,
-        request: Run<LocalTask>,
-        _: &mut Cx<S, SpawnApi<LocalTask>>,
-        _: &mut Responder<S, SpawnApi<LocalTask>>,
-    ) -> impl Future<Output = Result<Result<(), Refused>, Run<LocalTask>>> {
-        ready(Err(request))
+        ready(
+            cx.silo()
+                .binding()
+                .spawn_local(task)
+                .map_err(|_task| Refused),
+        )
     }
 }
 
-impl<S> Dispatch<Cx<S, SpawnApi<SendTask>>, Responder<S, SpawnApi<SendTask>>> for Spawner<SendTask>
+impl<S> Handle<Run<SendTask>, Cx<S, SpawnApi<SendTask>>> for Spawner<SendTask>
 where
     S: Silo<Binding: Spawn> + Sync,
 {
-    type Mailbox = Run<SendTask>;
-
-    fn access(_: &Run<SendTask>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+    fn handle(
         &mut self,
         Run(task): Run<SendTask>,
         cx: &mut Cx<S, SpawnApi<SendTask>>,
-        responder: &mut Responder<S, SpawnApi<SendTask>>,
     ) -> impl Future<Output = Result<(), Refused>> + Send {
-        let spawned = cx.silo().binding().spawn(task);
-        ready(match spawned {
-            Ok(()) => {
-                Respond::<Run<SendTask>>::respond(responder, ());
-                Ok(())
-            }
-            Err(_task) => Err(Refused),
-        })
-    }
-
-    fn query(
-        &self,
-        request: Run<SendTask>,
-        _: &mut Cx<S, SpawnApi<SendTask>>,
-        _: &mut Responder<S, SpawnApi<SendTask>>,
-    ) -> impl Future<Output = Result<Result<(), Refused>, Run<SendTask>>> + Send {
-        ready(Err(request))
+        ready(cx.silo().binding().spawn(task).map_err(|_task| Refused))
     }
 }

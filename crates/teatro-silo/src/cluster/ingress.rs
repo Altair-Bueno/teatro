@@ -225,7 +225,7 @@ macro_rules! flavor {
                 S: Route<SpawnApi<$task>>,
             {
                 Route::<SpawnApi<$task>>::host(silo)
-                    .try_deliver(silo, (), task, |key, task| Envelope::internal(key, Run(task)))
+                    .try_deliver(silo, (), task, |key, task| Envelope::internal(key, Run(task).into()))
                     .is_ok()
             }
 
@@ -1047,7 +1047,7 @@ flavor!(
         Host<crate::cluster::CallsApi<S>, S>: Sync,
         Host<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Sync,
         Calls<S>: Send + Sync,
-        crate::cluster::CallsRequest<S>: Send,
+        <crate::cluster::CallsApi<S> as GrainInterface>::Request: Send,
         crate::host::ReplyReceiver<S>: Send,
     ]
 );

@@ -15,7 +15,6 @@ use core::hash::Hash;
 pub use calls::Answer;
 pub use calls::Calls;
 pub use calls::CallsApi;
-pub use calls::CallsRequest;
 pub use calls::Expect;
 pub use calls::Forget;
 pub use ingress::Exposed;

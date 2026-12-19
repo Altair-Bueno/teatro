@@ -376,7 +376,7 @@ where
 fn run<S: Route<SpawnApi<F>>, F: Future<Output = ()> + 'static>(silo: &'static S, task: F) {
     let _spawner_full =
         Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| {
-            Envelope::internal(key, Run(task))
+            Envelope::internal(key, Run(task).into())
         });
 }
 
