@@ -37,6 +37,7 @@ pub use crate::grain::Declared;
 pub use crate::grain::Dispatch;
 pub use crate::grain::Embed;
 pub use crate::grain::First;
+pub use crate::grain::Holds;
 pub use crate::grain::LocalDispatch;
 pub use crate::grain::LocalServe;
 pub use crate::grain::Mailboxes;

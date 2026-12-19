@@ -62,7 +62,9 @@ mod message;
 /// every message, `DecodeRequest`, `EncodeRequest`, and `LocalServe` and
 /// `Serve` for every grain that handles them: `#[query]` messages as read
 /// turns, the rest as write turns, or every one in the turns the grain's
-/// `#[dispatch(reads)]` or `#[dispatch(writes)]` says. `#[local]` messages are
+/// `#[dispatch(reads)]` or `#[dispatch(writes)]` says. The mailbox is `Holds`
+/// of every message, for the grains that take single ones as reads with
+/// `#[dispatch(reads(..))]`. `#[local]` messages are
 /// never decoded from a frame, and `#[outcome(M)]` ones only as the outcome of
 /// a call with `M`. `#[outcome]` and `#[callback]` messages, such as topic
 /// items, are only `Receives`: the runtime delivers them, callers cannot send
@@ -258,6 +260,34 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 /// #[derive(LocalDispatch)]
 /// #[dispatch(reads)]
 /// pub struct RemoteStore<G> { /* ... */ }
+/// ```
+///
+/// `#[dispatch(reads(Renew, Advertise<B>))]` takes the messages it lists as
+/// reads, through `LocalQuery`, and leaves the others as the interface
+/// declares them, or as writes with `#[dispatch(writes, reads(..))]`: a
+/// grain whose requests run side by side but for the few that change it.
+/// A write turn the interface still asks for answers them the same way.
+///
+/// ```ignore
+/// #[derive(LocalDispatch)]
+/// #[dispatch(reads(Renew, Advertise<B>))]
+/// pub struct RemoteDirectory<B, P> { /* ... */ }
+/// ```
+///
+/// Only reads are listed, as a query handler serves a write turn and not
+/// the other way round:
+///
+/// ```compile_fail
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// trait LampApi {
+///     fn switch(on: bool);
+///     #[query]
+///     fn lit() -> bool;
+/// }
+///
+/// #[derive(teatro::LocalDispatch)]
+/// #[dispatch(reads, writes(Switch))]
+/// struct Lamp;
 /// ```
 #[proc_macro_derive(LocalDispatch, attributes(dispatch))]
 pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {

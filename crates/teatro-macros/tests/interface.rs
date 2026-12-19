@@ -6,6 +6,10 @@ use alloc::rc::Rc;
 use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
+use core::pin::pin;
+use core::task::Context;
+use core::task::Poll;
+use core::task::Waker;
 use core::time::Duration;
 
 use teatro::Activated;
@@ -929,6 +933,203 @@ fn grains_can_take_every_message_as_a_read_or_a_write() {
     Stage::with(Tallied(0), ())
         .on(Look)
         .replies(1)
+        .persists(Persistence::Save)
+        .run();
+}
+
+/// Counts what is added in write turns, and answers what it holds side by
+/// side, whatever its interface says.
+#[derive(Dispatch, LocalDispatch)]
+#[dispatch(reads(Put<F>))]
+struct Shelf<F>(u32, PhantomData<fn() -> F>);
+
+impl<F: Fruit> Grain for Shelf<F> {
+    type Interface = BasketApi<F>;
+    type Error = NoReply;
+}
+
+impl<F: Fruit, C: Send> Handle<Add, C> for Shelf<F> {
+    fn handle(
+        &mut self,
+        Add { n }: Add,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        self.0 += n;
+        ready(Ok(self.0))
+    }
+}
+
+impl<F: Fruit, C> LocalHandle<Add, C> for Shelf<F> {
+    fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        self.0 += n * 2;
+        ready(Ok(self.0))
+    }
+}
+
+impl<F: Fruit, C: Send> Query<Put<F>, C> for Shelf<F> {
+    fn query(&self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(self.0))
+    }
+}
+
+impl<F: Fruit, C> LocalQuery<Put<F>, C> for Shelf<F> {
+    fn query(&self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(self.0 + 100))
+    }
+}
+
+#[test]
+fn grains_can_take_single_messages_as_reads() {
+    let mut shelf = Stage::with(Shelf::<Apple>(1, PhantomData), ());
+    shelf
+        .on(Put(PhantomData))
+        .replies(1)
+        .only_reads()
+        .run::<teatro::testing::Shared>();
+    shelf
+        .on(Put(PhantomData))
+        .replies(101)
+        .only_reads()
+        .run::<Local>();
+    shelf
+        .on(Add { n: 1 })
+        .replies(2)
+        .persists(Persistence::Save)
+        .run::<teatro::testing::Shared>();
+    shelf
+        .on(Add { n: 1 })
+        .replies(4)
+        .persists(Persistence::Save)
+        .run::<Local>();
+}
+
+#[test]
+fn messages_taken_as_reads_are_answered_in_write_turns_too() {
+    let mut shelf = Shelf::<Apple>(7, PhantomData);
+    let put = || Put::<Apple>(PhantomData);
+    let mut waker = Context::from_waker(Waker::noop());
+    let shared = pin!(Handle::handle(&mut shelf, put(), &mut ())).poll(&mut waker);
+    assert_eq!(shared, Poll::Ready(Ok(7)));
+    let local = pin!(LocalHandle::handle(&mut shelf, put(), &mut ())).poll(&mut waker);
+    assert_eq!(local, Poll::Ready(Ok(107)));
+}
+
+/// Takes its interface as writes, but for the one message it lists.
+#[derive(Default, LocalDispatch)]
+#[dispatch(writes, reads(Get))]
+struct Gauge(u32);
+
+impl Grain for Gauge {
+    type Interface = CounterApi;
+    type Error = NoReply;
+}
+
+impl<C> LocalHandle<Add, C> for Gauge {
+    fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        self.0 += n;
+        ready(Ok(self.0))
+    }
+}
+
+impl<C> LocalQuery<Get, C> for Gauge {
+    fn query(&self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(self.0))
+    }
+}
+
+impl<C> LocalHandle<Got, C> for Gauge {
+    fn handle(&mut self, _: Got, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalHandle<Poke, C> for Gauge {
+    fn handle(&mut self, Poke: Poke, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.0 = 0;
+        ready(Ok(()))
+    }
+}
+
+/// Answers its only message as a read, though it takes its interface as
+/// writes.
+#[derive(Default, Dispatch)]
+#[dispatch(writes, reads(Look))]
+struct Glance(u32);
+
+impl Grain for Glance {
+    type Interface = LookupApi;
+    type Error = NoReply;
+}
+
+impl<C: Send> Query<Look, C> for Glance {
+    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(self.0))
+    }
+}
+
+#[test]
+fn messages_listed_as_reads_are_reads_among_writes() {
+    let mut gauge = Stage::with(Gauge(0), 0);
+    gauge
+        .on(Add { n: 3 })
+        .replies(3)
+        .persists(Persistence::Save)
+        .run();
+    gauge.on(Get).replies(3).only_reads().run();
+    gauge.on(Poke).replies(()).persists(Persistence::Save).run();
+    gauge.on(Get).replies(0).only_reads().run();
+
+    Stage::with(Glance(5), ())
+        .on(Look)
+        .replies(5)
+        .only_reads()
+        .run();
+}
+
+/// A grain with the lifecycle besides its interface, one message of which
+/// it takes as a read.
+#[derive(LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
+#[dispatch(reads(Add))]
+struct Stall<F>(u32, PhantomData<F>);
+
+impl<F: Fruit> Grain for Stall<F> {
+    type Interface = BasketApi<F>;
+    type Error = NoReply;
+}
+
+impl<F: Fruit, C> LocalQuery<Add, C> for Stall<F> {
+    fn query(&self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(self.0 + n))
+    }
+}
+
+impl<F: Fruit, C> LocalHandle<Put<F>, C> for Stall<F> {
+    fn handle(&mut self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        self.0 += 1;
+        ready(Ok(self.0))
+    }
+}
+
+impl<F: Fruit, C> LocalHandle<Activated, C> for Stall<F> {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.0 = 10;
+        ready(Ok(()))
+    }
+}
+
+#[test]
+fn grains_with_several_interfaces_take_single_messages_as_reads() {
+    let mut stall = Stage::with(Stall::<Apple>(0, PhantomData), ());
+    stall
+        .deliver(runtime::activated())
+        .replies(())
+        .persists(Persistence::Save)
+        .run();
+    stall.on(Add { n: 1 }).replies(11).only_reads().run();
+    stall
+        .on(Put(PhantomData))
+        .replies(11)
         .persists(Persistence::Save)
         .run();
 }

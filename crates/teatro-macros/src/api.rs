@@ -470,6 +470,7 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     let mailbox_doc = format!("Mailbox of [`{ident}`].");
     let interface = &names.interface;
     let accepts = accepts(&names, &entries);
+    let holds = holds(&names, &entries);
     let wire = wire(&names, &entries);
     let serves: TokenStream = [Turns::Declared, Turns::Reads, Turns::Writes]
         .into_iter()
@@ -512,6 +513,8 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
 
         #accepts
 
+        #holds
+
         #wire
 
         #serves
@@ -549,6 +552,48 @@ fn accepts(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
             }
         },
     );
+    quote! {
+        #(#each)*
+    }
+}
+
+/// `Holds` of every message, by the mailbox.
+fn holds(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
+    let Names {
+        krate,
+        request,
+        generics,
+        phantom,
+        ..
+    } = names;
+    let runtime = quote!(#krate::runtime);
+    let (impl_generics, params, bounds) = generics.split_for_impl();
+    let alone = entries.len() == 1 && phantom.is_none();
+    let each = entries.iter().map(|Entry { variant, .. }| {
+        let (ident, message) = (&variant.ident, &variant.message);
+        let (holds, other) = if alone {
+            (quote!(true), None)
+        } else {
+            (
+                quote!(::core::matches!(self, Self::#ident(_))),
+                Some(quote!(other => ::core::result::Result::Err(other),)),
+            )
+        };
+        quote! {
+            impl #impl_generics #runtime::Holds<#message> for #request #params #bounds {
+                fn holds(&self) -> bool {
+                    #holds
+                }
+
+                fn take(self) -> ::core::result::Result<#message, Self> {
+                    match self {
+                        Self::#ident(msg) => ::core::result::Result::Ok(msg),
+                        #other
+                    }
+                }
+            }
+        }
+    });
     quote! {
         #(#each)*
     }

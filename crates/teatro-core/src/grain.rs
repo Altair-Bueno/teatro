@@ -347,6 +347,22 @@ pub enum Reads {}
 #[derive(Debug)]
 pub enum Writes {}
 
+/// A mailbox that may hold message `M`, which a grain's dispatch picks out
+/// to take in a read turn when its interface serves it in a write turn.
+///
+/// Generated with the interface, for each of its messages.
+pub trait Holds<M>: Sized {
+    /// Whether this request is an `M`.
+    fn holds(&self) -> bool;
+
+    /// The `M` this request is, or the request itself.
+    ///
+    /// # Errors
+    ///
+    /// The request, when it is another message.
+    fn take(self) -> Result<M, Self>;
+}
+
 /// Routes the mailbox of interface `Self` to the handlers of grain `G`, in
 /// the turns `T` says: [`Declared`], [`Reads`] or [`Writes`].
 ///

@@ -21,35 +21,122 @@ pub(crate) enum Flavor {
     Shared,
 }
 
-/// The teatro crate `#[dispatch(crate = path)]` names, and the turns
-/// `#[dispatch(reads)]` or `#[dispatch(writes)]` take the grain's own
-/// interface in.
-fn options(input: &DeriveInput) -> syn::Result<(Krate, Turns)> {
+/// What `#[dispatch(..)]` says.
+struct Options {
+    /// The teatro crate `crate = path` names.
+    krate: Krate,
+    /// The turns `reads` or `writes` take the grain's own interface in.
+    turns: Turns,
+    /// The messages of that interface `reads(..)` takes as reads whatever
+    /// those turns say.
+    reads: Vec<Type>,
+}
+
+fn options(input: &DeriveInput) -> syn::Result<Options> {
     let mut krate = Krate::default();
     let mut turns = Turns::Declared;
+    let mut reads = Vec::new();
     args::each(&input.attrs, "dispatch", |meta| {
+        let listed = meta.input.peek(syn::token::Paren);
         if krate.parse(&meta)? {
+        } else if meta.path.is_ident("reads") && listed {
+            let content;
+            syn::parenthesized!(content in meta.input);
+            reads.extend(Punctuated::<Type, Token![,]>::parse_terminated(&content)?);
+        } else if meta.path.is_ident("writes") && listed {
+            return Err(meta.error(
+                "a message is a write unless it is listed as a read: take every message as a write and list the reads, `#[dispatch(writes, reads(..))]`",
+            ));
         } else if meta.path.is_ident("reads") {
             turns = Turns::Reads;
         } else if meta.path.is_ident("writes") {
             turns = Turns::Writes;
         } else {
-            return Err(meta.error("expected `crate`, `reads` or `writes`"));
+            return Err(meta.error("expected `crate`, `reads`, `writes` or `reads(..)`"));
         }
         Ok(())
     })?;
-    Ok((krate, turns))
+    if let (Turns::Reads, Some(read)) = (turns, reads.first()) {
+        return Err(syn::Error::new_spanned(
+            read,
+            "`#[dispatch(reads)]` takes every message as a read already",
+        ));
+    }
+    Ok(Options {
+        krate,
+        turns,
+        reads,
+    })
 }
 
 pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenStream> {
-    let (krate, turns) = options(input)?;
+    let Options {
+        krate,
+        turns,
+        reads,
+    } = options(input)?;
     let also = interfaces(input)?;
-    let parts = Parts::new(input, flavor, krate.path(), also.as_deref(), turns);
-    Ok(if also.is_some() {
+    let parts = Parts::new(input, flavor, krate.path(), also.as_deref(), turns, reads);
+    let dispatch = if also.is_some() {
         union(&parts)
     } else {
         single(&parts)
+    };
+    let adapters = adapters(input, flavor, &parts);
+    Ok(quote! {
+        #dispatch
+
+        #adapters
     })
+}
+
+/// The write handler of every message the grain takes as a read whatever
+/// its interface says, for the write turns the interface still asks for:
+/// its query handler.
+fn adapters(input: &DeriveInput, flavor: Flavor, parts: &Parts<'_>) -> TokenStream {
+    let Parts { krate, reads, .. } = parts;
+    let (handle, query, send) = match flavor {
+        Flavor::Local => (
+            quote!(#krate::LocalHandle),
+            quote!(#krate::LocalQuery),
+            None,
+        ),
+        Flavor::Shared => (
+            quote!(#krate::Handle),
+            quote!(#krate::Query),
+            Some(quote!(+ ::core::marker::Send)),
+        ),
+    };
+    let cx = args::fresh("X", &input.generics);
+    let (_, params, _) = input.generics.split_for_impl();
+    let grain = &input.ident;
+    let each = reads.iter().map(|message| {
+        let mut generics = input.generics.clone();
+        generics.params.push(parse_quote!(#cx));
+        let predicates = &mut generics.make_where_clause().predicates;
+        predicates.push(parse_quote!(#message: #krate::Message));
+        predicates.push(parse_quote!(Self: #query<#message, #cx> #send));
+        let (impl_generics, _, bounds) = generics.split_for_impl();
+        quote! {
+            impl #impl_generics #handle<#message, #cx> for #grain #params #bounds {
+                fn handle(
+                    &mut self,
+                    msg: #message,
+                    cx: &mut #cx,
+                ) -> impl ::core::future::Future<
+                    Output = ::core::result::Result<
+                        <#message as #krate::Message>::Reply,
+                        <Self as #krate::Grain>::Error,
+                    >,
+                > #send {
+                    #query::<#message, #cx>::query(&*self, msg, cx)
+                }
+            }
+        }
+    });
+    quote! {
+        #(#each)*
+    }
 }
 
 /// The interfaces `#[interfaces(..)]` lists besides the grain's own, none
@@ -81,7 +168,7 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
             "list the other interfaces the grain implements, `#[interfaces(LifecycleApi)]`, or none, `#[interfaces]`",
         ));
     };
-    let (krate, _) = options(input)?;
+    let Options { krate, .. } = options(input)?;
     let krate = krate.path();
     let runtime = quote!(#krate::runtime);
     let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
@@ -113,6 +200,10 @@ struct Parts<'a> {
     send: Option<TokenStream>,
     error: TokenStream,
     interfaces: Vec<(Type, TokenStream)>,
+    /// The messages of the grain's own interface taken as reads whatever
+    /// its turns say, and the query trait they are taken through.
+    reads: Vec<Type>,
+    query: TokenStream,
     krate: &'a Path,
     cx: Ident,
     responder: Ident,
@@ -125,17 +216,20 @@ impl<'a> Parts<'a> {
         krate: &'a Path,
         also: Option<&[Type]>,
         turns: Turns,
+        reads: Vec<Type>,
     ) -> Self {
         let runtime = quote!(#krate::runtime);
-        let (dispatch, serve, send) = match flavor {
+        let (dispatch, serve, query, send) = match flavor {
             Flavor::Local => (
                 quote!(#runtime::LocalDispatch),
                 quote!(#runtime::LocalServe),
+                quote!(#krate::LocalQuery),
                 None,
             ),
             Flavor::Shared => (
                 quote!(#runtime::Dispatch),
                 quote!(#runtime::Serve),
+                quote!(#krate::Query),
                 Some(quote!(+ ::core::marker::Send)),
             ),
         };
@@ -159,6 +253,15 @@ impl<'a> Parts<'a> {
         for (interface, serving) in &interfaces {
             predicates.push(parse_quote!(#interface: #serving));
         }
+        for message in &reads {
+            predicates.push(parse_quote!(#message: #krate::Message));
+            predicates.push(parse_quote!(Self: #query<#message, #cx>));
+            predicates.push(parse_quote!(#responder: #runtime::Respond<#message>));
+            predicates.push(parse_quote!(
+                <<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request:
+                    #runtime::Holds<#message>
+            ));
+        }
         if let Flavor::Shared = flavor {
             predicates.push(parse_quote!(Self: ::core::marker::Send + ::core::marker::Sync));
             predicates.push(parse_quote!(#cx: ::core::marker::Send));
@@ -169,6 +272,9 @@ impl<'a> Parts<'a> {
                 parse_quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request)
             };
             predicates.push(parse_quote!(#mailbox: ::core::marker::Send));
+            for message in &reads {
+                predicates.push(parse_quote!(#message: ::core::marker::Send));
+            }
         }
         let (impl_generics, _, bounds) = generics.split_for_impl();
         let (_, params, _) = input.generics.split_for_impl();
@@ -179,6 +285,8 @@ impl<'a> Parts<'a> {
             runtime,
             send,
             interfaces,
+            reads,
+            query,
             krate,
             cx,
             responder,
@@ -189,6 +297,61 @@ impl<'a> Parts<'a> {
     fn serving(&self, depth: usize) -> TokenStream {
         let (interface, serving) = &self.interfaces[depth];
         quote!(<#interface as #serving>)
+    }
+
+    /// Whether `request`, a reference to a request of the interface at
+    /// `depth`, needs a write turn.
+    fn access(&self, depth: usize, request: &TokenStream) -> TokenStream {
+        let serving = self.serving(depth);
+        let asked = quote!(#serving::access(#request));
+        if depth > 0 || self.reads.is_empty() {
+            return asked;
+        }
+        let Self { runtime, krate, .. } = self;
+        let held = self.reads.iter().map(|message| {
+            quote! {
+                <<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request
+                    as #runtime::Holds<#message>>::holds(#request)
+            }
+        });
+        quote! {
+            if #(#held)||* {
+                #runtime::Access::Read
+            } else {
+                #asked
+            }
+        }
+    }
+
+    /// The read turn of `request`, a request of the interface at `depth`,
+    /// or the request handed back.
+    fn query(&self, depth: usize) -> TokenStream {
+        let serving = self.serving(depth);
+        let Self {
+            runtime,
+            krate,
+            query,
+            cx,
+            ..
+        } = self;
+        let asked = quote!(#serving::query(self, request, cx, responder).await);
+        if depth > 0 || self.reads.is_empty() {
+            return asked;
+        }
+        self.reads.iter().rev().fold(asked, |otherwise, message| {
+            quote! {
+                match <<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request
+                    as #runtime::Holds<#message>>::take(request)
+                {
+                    ::core::result::Result::Ok(msg) => ::core::result::Result::Ok(
+                        #query::<#message, #cx>::query(self, msg, cx)
+                            .await
+                            .map(|reply| #runtime::Respond::<#message>::respond(responder, reply)),
+                    ),
+                    ::core::result::Result::Err(request) => #otherwise,
+                }
+            }
+        })
     }
 
     /// `inner` at `depth` in the grain's mailbox: `Here(..)` wrapped in
@@ -218,12 +381,39 @@ fn single(parts: &Parts<'_>) -> TokenStream {
     } = parts;
     let own = parts.serving(0);
     let request = quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request);
+    let access = parts.access(0, &quote!(request));
+    let query = if parts.reads.is_empty() {
+        quote! {
+            fn query(
+                &self,
+                request: #request,
+                cx: &mut #cx,
+                responder: &mut #responder,
+            ) -> impl ::core::future::Future<
+                Output = ::core::result::Result<::core::result::Result<(), #error>, #request>,
+            > #send {
+                #own::query(self, request, cx, responder)
+            }
+        }
+    } else {
+        let turn = parts.query(0);
+        quote! {
+            async fn query(
+                &self,
+                request: #request,
+                cx: &mut #cx,
+                responder: &mut #responder,
+            ) -> ::core::result::Result<::core::result::Result<(), #error>, #request> {
+                #turn
+            }
+        }
+    };
     quote! {
         #head {
             type Mailbox = #request;
 
             fn access(request: &#request) -> #runtime::Access {
-                #own::access(request)
+                #access
             }
 
             fn activated() -> ::core::option::Option<#request> {
@@ -239,16 +429,7 @@ fn single(parts: &Parts<'_>) -> TokenStream {
                 #own::dispatch(self, request, cx, responder)
             }
 
-            fn query(
-                &self,
-                request: #request,
-                cx: &mut #cx,
-                responder: &mut #responder,
-            ) -> impl ::core::future::Future<
-                Output = ::core::result::Result<::core::result::Result<(), #error>, #request>,
-            > #send {
-                #own::query(self, request, cx, responder)
-            }
+            #query
         }
     }
 }
@@ -282,11 +463,17 @@ fn union(parts: &Parts<'_>) -> TokenStream {
             })
             .collect()
     };
-    let access = arms(&|serving, _| quote!(#serving::access(r)));
+    let access = arms(&|_, depth| parts.access(depth, &quote!(r)));
     let dispatch = arms(&|serving, _| quote!(#serving::dispatch(self, r, cx, responder).await));
-    let query = arms(&|serving, depth| {
-        let back = parts.place(depth, &quote!(r));
-        quote!(#serving::query(self, r, cx, responder).await.map_err(|r| #back))
+    let query = interfaces.iter().enumerate().map(|(depth, _)| {
+        let place = parts.place(depth, &quote!(request));
+        let turn = parts.query(depth);
+        let turn = if depth == 0 && !parts.reads.is_empty() {
+            quote!((#turn))
+        } else {
+            turn
+        };
+        quote!(#place => #turn.map_err(|request| #place),)
     });
     let activated = (0..interfaces.len()).map(|depth| {
         let serving = parts.serving(depth);
