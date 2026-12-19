@@ -2,6 +2,7 @@ use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
 use core::hash::Hasher;
+use core::marker::PhantomData;
 use core::time::Duration;
 
 use crate::InterfaceId;
@@ -516,6 +517,52 @@ pub enum Also<H, T> {
 impl<H, T> From<H> for Also<H, T> {
     fn from(request: H) -> Self {
         Self::Here(request)
+    }
+}
+
+/// Where a request sits in an [`Also`] list: first.
+#[derive(Debug)]
+pub enum First {}
+
+/// Where a request sits in an [`Also`] list: after the first, at `N`.
+#[derive(Debug)]
+pub struct After<N>(PhantomData<N>);
+
+/// Puts a request of one of the interfaces of an [`Also`] list into it.
+/// `N` says where that interface sits, and is always inferred.
+pub trait Embed<R, N> {
+    /// `request` in the list.
+    fn embed(request: R) -> Self;
+}
+
+impl<R, T> Embed<R, First> for Also<R, T> {
+    fn embed(request: R) -> Self {
+        Self::Here(request)
+    }
+}
+
+impl<H, T: Embed<R, N>, R, N> Embed<R, After<N>> for Also<H, T> {
+    fn embed(request: R) -> Self {
+        Self::There(T::embed(request))
+    }
+}
+
+/// The interfaces a grain implements besides its own, which make its
+/// mailbox the union of theirs. Derived with `#[derive(Interfaces)]`.
+pub trait Interfaces: Grain {
+    /// The grain's mailbox: an [`Also`] list of the mailboxes of its
+    /// interface and then of every other interface it implements.
+    type Mailbox: From<<Self::Interface as GrainInterface>::Request> + 'static;
+
+    /// Message `msg` of interface `J`, one of those the grain implements, in
+    /// the grain's mailbox.
+    fn mail<J, M, N>(msg: M) -> Self::Mailbox
+    where
+        J: Accepts<M>,
+        M: Message,
+        Self::Mailbox: Embed<J::Request, N>,
+    {
+        Self::Mailbox::embed(J::Request::from(msg))
     }
 }
 

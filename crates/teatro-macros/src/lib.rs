@@ -57,7 +57,7 @@ mod message;
 /// ttl = ..)]` overrides the name or sets a time to live. `#[accepts] fn
 /// heard(_: Heard);` accepts a message declared elsewhere instead. A grain
 /// receives `Activated` by implementing `LifecycleApi` besides its interface,
-/// with `#[dispatch(also(LifecycleApi))]`, not through its interface.
+/// with [`Interfaces`](macro@Interfaces), not through its interface.
 ///
 /// The interface gets `GrainInterface`, a hidden mailbox (with
 /// `mailbox(derive(..))` derived, such as `Clone` for timers), `Accepts` of
@@ -164,6 +164,26 @@ pub fn derive_mailbox(input: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Implements `Interfaces`: the grain implements the interfaces listed in
+/// `#[interfaces(..)]` besides its own, and its mailbox is the union of
+/// theirs.
+///
+/// ```ignore
+/// #[derive(LocalDispatch, Interfaces)]
+/// #[interfaces(LifecycleApi, DeviceTimers)]
+/// pub struct Device { /* ... */ }
+/// ```
+///
+/// `Interfaces::mail::<J, _, _>(msg)` puts a message of one of them in the
+/// grain's mailbox, as a timer the grain sets for itself holds it.
+#[proc_macro_derive(Interfaces, attributes(interfaces))]
+pub fn derive_interfaces(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    dispatch::derive_interfaces(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 /// Implements `LocalDispatch` by handing every request to the grain's
 /// interface, which routes it to the grain's `LocalHandle` and `LocalQuery`
 /// implementations.
@@ -173,10 +193,9 @@ pub fn derive_mailbox(input: TokenStream) -> TokenStream {
 /// pub struct Sensor { /* ... */ }
 /// ```
 ///
-/// `#[dispatch(also(LifecycleApi, ..))]` lists the other interfaces the grain
-/// implements: its mailbox becomes the union of theirs, each request served
-/// by the interface it belongs to. Every interface must be declared with
-/// [`interface`](macro@interface), or implement `LocalServe` by hand. A missing handler shows as an unsatisfied
+/// A grain that also derives [`Interfaces`](macro@Interfaces) serves every
+/// interface it lists, each request by the interface it belongs to. Every
+/// interface must be declared with [`interface`](macro@interface), or implement `LocalServe` by hand. A missing handler shows as an unsatisfied
 /// `LocalHandle` or `LocalQuery` bound where the grain is hosted.
 #[proc_macro_derive(LocalDispatch, attributes(dispatch))]
 pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {

@@ -11,6 +11,7 @@ use teatro::Activated;
 use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalForKey;
@@ -64,8 +65,8 @@ pub trait SensorApi {
 
 /// How often the sensor samples, and what it last published. This is the
 /// persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
-#[dispatch(also(LifecycleApi))]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
 pub struct Sensor {
     every: Option<Duration>,
     last: Option<Reading>,

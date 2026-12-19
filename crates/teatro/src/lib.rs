@@ -11,6 +11,8 @@ pub use teatro_macros::Dispatch;
 #[cfg(feature = "macros")]
 pub use teatro_macros::GrainInterface;
 #[cfg(feature = "macros")]
+pub use teatro_macros::Interfaces;
+#[cfg(feature = "macros")]
 pub use teatro_macros::LocalDispatch;
 #[cfg(feature = "macros")]
 pub use teatro_macros::Mailbox;

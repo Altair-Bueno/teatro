@@ -11,6 +11,7 @@ use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Handle;
+use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
@@ -106,8 +107,8 @@ impl Decode<Get> for Bytes {
     }
 }
 
-#[derive(Default, LocalDispatch)]
-#[dispatch(also(LifecycleApi))]
+#[derive(Default, LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
 struct Counter {
     total: u32,
     activations: u32,
@@ -519,8 +520,8 @@ trait PingerTimers {
 
 /// A grain for work-stealing executors with its interface, the lifecycle
 /// and a private interface.
-#[derive(Default, Dispatch)]
-#[dispatch(also(LifecycleApi, PingerTimers))]
+#[derive(Default, Dispatch, Interfaces)]
+#[interfaces(LifecycleApi, PingerTimers)]
 struct Pinger {
     pings: u32,
     ticks: u32,
@@ -594,7 +595,7 @@ fn shared_grains_serve_every_interface_they_implement() {
     let requests: [PingerMail; 4] = [
         first,
         Also::Here(Ping.into()),
-        Also::There(Also::There(Also::Here(Tick.into()))),
+        Pinger::mail::<PingerTimers, _, _>(Tick),
         Also::Here(Pings.into()),
     ];
     for request in requests {
@@ -606,7 +607,7 @@ fn shared_grains_serve_every_interface_they_implement() {
         ));
         assert_eq!(pollster::block_on(turn), Ok(()));
     }
-    let tick: PingerMail = Also::There(Also::There(Also::Here(Tick.into())));
+    let tick: PingerMail = Pinger::mail::<PingerTimers, _, _>(Tick);
     assert_eq!(
         <Pinger as runtime::Dispatch<(), Replies>>::access(&tick),
         Access::Write
@@ -633,8 +634,8 @@ fn shared_grains_serve_every_interface_they_implement() {
 }
 
 /// A generic grain with the lifecycle besides its interface.
-#[derive(LocalDispatch)]
-#[dispatch(also(LifecycleApi))]
+#[derive(LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
 struct Crate<F>(u32, PhantomData<F>);
 
 impl<F: Fruit> Grain for Crate<F> {

@@ -22,23 +22,64 @@ pub(crate) enum Flavor {
 
 pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenStream> {
     let mut krate = Krate::default();
-    let mut also = Vec::new();
     args::each(&input.attrs, "dispatch", |meta| {
         if krate.parse(&meta)? {
-        } else if meta.path.is_ident("also") {
-            let content;
-            syn::parenthesized!(content in meta.input);
-            also.extend(Punctuated::<Type, Token![,]>::parse_terminated(&content)?);
+            Ok(())
         } else {
-            return Err(meta.error("expected `also(..)` or `crate`"));
+            Err(meta.error("expected `crate`"))
         }
-        Ok(())
     })?;
+    let also = interfaces(input)?;
     let parts = Parts::new(input, flavor, krate.path(), &also);
     Ok(if also.is_empty() {
         single(&parts)
     } else {
         union(&parts)
+    })
+}
+
+/// The interfaces `#[interfaces(..)]` lists besides the grain's own.
+pub(crate) fn interfaces(input: &DeriveInput) -> syn::Result<Vec<Type>> {
+    let mut also = Vec::new();
+    for attr in input
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("interfaces"))
+    {
+        also.extend(attr.parse_args_with(Punctuated::<Type, Token![,]>::parse_terminated)?);
+    }
+    Ok(also)
+}
+
+/// `Interfaces` for a grain: its mailbox, the union of the mailboxes of its
+/// own interface and of every one `#[interfaces(..)]` lists.
+pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream> {
+    let also = interfaces(input)?;
+    if also.is_empty() {
+        return Err(syn::Error::new(
+            input.ident.span(),
+            "list the other interfaces the grain implements: `#[interfaces(LifecycleApi)]`",
+        ));
+    }
+    let krate = Krate::default();
+    let krate = krate.path();
+    let runtime = quote!(#krate::runtime);
+    let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
+    let mut mailbox = quote!(::core::convert::Infallible);
+    for interface in core::iter::once(&own).chain(&also).rev() {
+        mailbox = quote!(#runtime::Also<<#interface as #krate::GrainInterface>::Request, #mailbox>);
+    }
+    let mut generics = input.generics.clone();
+    generics
+        .make_where_clause()
+        .predicates
+        .push(parse_quote!(Self: #krate::Grain));
+    let (impl_generics, params, bounds) = generics.split_for_impl();
+    let grain = &input.ident;
+    Ok(quote! {
+        impl #impl_generics #krate::Interfaces for #grain #params #bounds {
+            type Mailbox = #mailbox;
+        }
     })
 }
 
@@ -189,10 +230,7 @@ fn union(parts: &Parts<'_>) -> TokenStream {
         responder,
         ..
     } = parts;
-    let mut mailbox = quote!(::core::convert::Infallible);
-    for interface in interfaces.iter().rev() {
-        mailbox = quote!(#runtime::Also<<#interface as #krate::GrainInterface>::Request, #mailbox>);
-    }
+    let mailbox = quote!(<Self as #krate::Interfaces>::Mailbox);
     let mut never = quote!(never);
     for _ in interfaces {
         never = quote!(#runtime::Also::There(#never));

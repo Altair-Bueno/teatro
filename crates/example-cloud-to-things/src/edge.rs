@@ -12,6 +12,7 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Activation;
 use teatro::Grain;
+use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalForKey;
@@ -111,8 +112,8 @@ pub const POWER_REGISTER: u8 = 0x10;
 pub const TEMPERATURE_REGISTER: u8 = 0x11;
 
 /// Power last applied to the unit. This is the persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
-#[dispatch(also(LifecycleApi))]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
 pub struct Device {
     power: Option<Power>,
 }
