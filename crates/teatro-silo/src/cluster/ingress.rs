@@ -204,7 +204,7 @@ macro_rules! flavor {
             use teatro::$handle;
             use teatro::system::{
                 Advertise, Continuation, Frame, Header, IngressApi, Kind, Lapsed,
-                Locate, Receive, Renew, Spawn as Run, SpawnApi, Transmit, Undeliverable,
+                Leave, Locate, Receive, Renew, Spawn as Run, SpawnApi, Transmit, Undeliverable,
             };
             use teatro::GrainInterface;
 
@@ -756,7 +756,7 @@ macro_rules! flavor {
                     $($bounds)*
                 {
                     let started = silo.binding().now();
-                    while ask_directory(silo, Renew { lease: Duration::ZERO }).await.is_none()
+                    while ask_directory(silo, Leave).await.is_none()
                         && silo.binding().now().saturating_sub(started) < self.lease
                     {
                         silo.binding().sleep(self.renew_every).await;

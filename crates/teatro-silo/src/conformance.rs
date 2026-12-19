@@ -80,6 +80,7 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Lapsed;
+use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Load;
 use teatro::system::LocalSubscriptions;
@@ -1971,6 +1972,9 @@ pub trait KitClaimsApi {
     fn renew(_: Renew);
     #[accepts]
     #[local]
+    fn leave(_: Leave);
+    #[accepts]
+    #[local]
     fn advertise(_: Advertise<Vec<u8>>);
     #[accepts]
     #[local]
@@ -2079,16 +2083,18 @@ impl KitClaims {
 }
 
 impl KitClaims {
-    fn renew(&mut self, asking: KitPeer, renew: &Renew) -> Result<(), Lapsed> {
-        if renew.lease.is_zero() {
-            self.claims.retain(|&(_, _, holder)| holder != asking);
-            self.advertised.retain(|&(_, _, peer, _)| peer != asking);
-        }
-        let lapsed = self.lapsed.contains(&asking) && !renew.lease.is_zero();
+    fn renew(&mut self, asking: KitPeer) -> Result<(), Lapsed> {
+        let lapsed = self.lapsed.contains(&asking);
         if lapsed {
             self.lapsed.retain(|&peer| peer != asking);
         }
         if lapsed { Err(Lapsed) } else { Ok(()) }
+    }
+
+    fn leave(&mut self, asking: KitPeer) {
+        self.claims.retain(|&(_, _, holder)| holder != asking);
+        self.advertised.retain(|&(_, _, peer, _)| peer != asking);
+        self.lapsed.retain(|&peer| peer != asking);
     }
 
     fn claim(
@@ -2116,11 +2122,27 @@ duplicate! {
     impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Renew, C> for KitClaims {
         fn handle(
             &mut self,
-            renew: Renew,
+            _: Renew,
             cx: &mut C,
         ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
             let asking = *cx.id().key();
-            ready(if self.down { Err(NoReply) } else { Ok(self.renew(asking, &renew)) })
+            ready(if self.down { Err(NoReply) } else { Ok(self.renew(asking)) })
+        }
+    }
+
+    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Leave, C> for KitClaims {
+        fn handle(
+            &mut self,
+            _: Leave,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            let asking = *cx.id().key();
+            ready(if self.down {
+                Err(NoReply)
+            } else {
+                self.leave(asking);
+                Ok(())
+            })
         }
     }
 
@@ -2284,6 +2306,20 @@ duplicate! {
                 }
                 on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await
             }
+        }
+    }
+
+    impl<C> handle_trait<Leave, C> for KitDirectory
+    where
+        C: on_silo_trait<KitClaimsApi, Leave> shared_bounds,
+    {
+        fn handle(
+            &mut self,
+            msg: Leave,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            let me = self.me;
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
         }
     }
 

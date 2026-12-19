@@ -20,6 +20,7 @@ use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
+use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
@@ -125,6 +126,10 @@ impl DirectoryMember for Member {
         self.ask(Renew { lease }).await
     }
 
+    async fn leave(&mut self) -> Result<(), NoReply> {
+        self.ask(Leave).await
+    }
+
     async fn advertise(
         &mut self,
         interface: Fingerprint,
@@ -181,7 +186,6 @@ macro_rules! contract {
 }
 
 teatro_silo::directory_scenarios!(contract);
-teatro_silo::directory_ending_scenarios!(contract);
 teatro_silo::directory_naming_scenarios!(contract);
 
 /// Which of the silos advertising a grain a lookup picks is the backend's

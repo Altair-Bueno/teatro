@@ -17,17 +17,12 @@
 //! }
 //!
 //! teatro_silo::directory_scenarios!(contract);
-//! teatro_silo::directory_ending_scenarios!(contract);
 //! teatro_silo::directory_naming_scenarios!(contract);
 //! ```
 //!
-//! Every directory runs [`directory_scenarios!`](crate::directory_scenarios).
-//! Those that end leases on a zero renewal, which [`DirectoryApi`] leaves
-//! to the backend, also run
-//! [`directory_ending_scenarios!`](crate::directory_ending_scenarios); and
-//! those that know silos by a stable name
-//! [`directory_naming_scenarios!`](crate::directory_naming_scenarios). A
-//! harness that cannot do either leaves its scenarios out.
+//! Every directory runs [`directory_scenarios!`](crate::directory_scenarios);
+//! those that know silos by a stable name also run
+//! [`directory_naming_scenarios!`](crate::directory_naming_scenarios).
 //!
 //! The scenarios ask each silo's directory directly, with no silo around
 //! it, and only assert what [`DirectoryApi`] promises: which silo a lookup
@@ -82,6 +77,9 @@ pub trait DirectoryMember {
         &mut self,
         lease: Duration,
     ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>>;
+
+    /// Ask [`Leave`](teatro::system::Leave).
+    fn leave(&mut self) -> impl Future<Output = Result<(), NoReply>>;
 
     /// Ask [`Advertise`](teatro::system::Advertise) for `eligible` grains
     /// of `interface` at `version`, for `lease`.
@@ -255,7 +253,7 @@ pub async fn ended_leases_free_their_grains<H: DirectoryHarness>(mut cluster: H)
         Ok(Ok(()))
     );
     assert_eq!(left.claim(tallies(), b"k").await, Ok(Ok(())));
-    assert_eq!(left.renew(Duration::ZERO).await, Ok(Ok(())));
+    assert_eq!(left.leave().await, Ok(()));
     assert_eq!(right.claim(tallies(), b"k").await, Ok(Ok(())));
     assert_eq!(right.locate(tallies(), 1, b"other").await, Ok(None));
 }
@@ -265,8 +263,8 @@ pub async fn ended_leases_free_their_grains<H: DirectoryHarness>(mut cluster: H)
 pub async fn ending_a_lease_already_gone_succeeds<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
     cluster.lapse().await;
-    assert_eq!(left.renew(Duration::ZERO).await, Ok(Ok(())));
-    assert_eq!(left.renew(Duration::ZERO).await, Ok(Ok(())));
+    assert_eq!(left.leave().await, Ok(()));
+    assert_eq!(left.leave().await, Ok(()));
 }
 
 /// A silo started again under its name supersedes its earlier
@@ -305,17 +303,7 @@ macro_rules! directory_scenarios {
             lookups_prefer_holders_then_current_versions,
             advertisements_honour_keys_and_withdrawals,
             claims_fail_until_a_lapsed_lease_is_reported,
-            renewals_of_a_held_lease_succeed
-        );
-    };
-}
-
-/// Expands `$tests!` with the scenarios of a directory that ends leases
-/// on a zero [`Renew`](teatro::system::Renew), as a drained silo asks.
-#[macro_export]
-macro_rules! directory_ending_scenarios {
-    ($tests:ident) => {
-        $tests!(
+            renewals_of_a_held_lease_succeed,
             ended_leases_free_their_grains,
             ending_a_lease_already_gone_succeeds
         );

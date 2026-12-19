@@ -48,6 +48,7 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Lapsed;
+use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Loss;
@@ -290,6 +291,9 @@ trait RegistryApi {
     fn renew(_: Renew);
     #[accepts]
     #[local]
+    fn leave(_: Leave);
+    #[accepts]
+    #[local]
     fn advertise(_: Advertise<Bytes>);
     #[accepts]
     #[local]
@@ -346,15 +350,22 @@ where
 {
     fn handle(
         &mut self,
-        renew: Renew,
-        cx: &mut C,
+        _: Renew,
+        _: &mut C,
     ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> + Send {
-        let asking = cx.id().key().clone();
-        if renew.lease.is_zero() {
-            self.claims.retain(|(_, _, holder)| *holder != asking);
-            self.advertised.retain(|(_, _, peer, _)| *peer != asking);
-        }
         ready(Ok(Ok(())))
+    }
+}
+
+impl<C> Handle<Leave, C> for Registry
+where
+    C: teatro::Activation<Interface = RegistryApi> + Send,
+{
+    fn handle(&mut self, _: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
+        let asking = cx.id().key().clone();
+        self.claims.retain(|(_, _, holder)| *holder != asking);
+        self.advertised.retain(|(_, _, peer, _)| *peer != asking);
+        ready(Ok(()))
     }
 }
 
@@ -453,6 +464,20 @@ where
         msg: Renew,
         cx: &mut C,
     ) -> impl Future<Output = Result<<Renew as Message>::Reply, NoReply>> + Send {
+        let me = self.me.clone();
+        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+    }
+}
+
+impl<C> Handle<Leave, C> for View
+where
+    C: OnSilo<RegistryApi, Leave> + Send,
+{
+    fn handle(
+        &mut self,
+        msg: Leave,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
         let me = self.me.clone();
         async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }

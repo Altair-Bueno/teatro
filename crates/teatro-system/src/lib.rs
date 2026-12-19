@@ -33,6 +33,7 @@ pub use directory::Claimed;
 pub use directory::DirectoryApi;
 pub use directory::Eligible;
 pub use directory::Lapsed;
+pub use directory::Leave;
 pub use directory::Locate;
 pub use directory::Presence;
 pub use directory::Release;

@@ -30,6 +30,9 @@ pub trait DirectoryApi<B: 'static, P: 'static> {
     fn renew(_: Renew);
     #[accepts]
     #[local]
+    fn leave(_: Leave);
+    #[accepts]
+    #[local]
     fn advertise(_: Advertise<B>);
     #[accepts]
     #[local]
@@ -61,8 +64,7 @@ pub enum Eligible<B> {
 /// Renew this silo's lease for `lease`: what it claimed and advertised
 /// stays its own for that long. The silo renews before its lease ends,
 /// whether it advertises anything or not, and fences its activations once
-/// it could not for a whole lease. A zero lease ends the lease for good, as
-/// a silo that finished draining does, when the directory supports it.
+/// it could not for a whole lease. A silo ends its lease with [`Leave`].
 ///
 /// The directory answers [`Lapsed`] when it finds that the lease ended
 /// since the last renewal, and grants another one, so the silo fences its
@@ -76,6 +78,17 @@ pub struct Renew {
 impl Message for Renew {
     const NAME: &'static str = "teatro.directory.renew";
     type Reply = Result<(), Lapsed>;
+}
+
+/// End this silo's lease for good, as a silo that finished draining does:
+/// what it claimed and advertised is free at once, instead of when the
+/// lease would have run out. Leaving a lease that already ended succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Leave;
+
+impl Message for Leave {
+    const NAME: &'static str = "teatro.directory.leave";
+    type Reply = ();
 }
 
 /// Announce that this silo may host `eligible` grains of `interface` at

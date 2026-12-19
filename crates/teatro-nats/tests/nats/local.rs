@@ -21,6 +21,7 @@ use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Lapsed;
+use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::ReminderApi;
@@ -103,6 +104,12 @@ impl<C> LocalHandle<Renew, C> for Everywhere {
         _: &mut C,
     ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> {
         ready(Ok(Ok(())))
+    }
+}
+
+impl<C> LocalHandle<Leave, C> for Everywhere {
+    fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        ready(Ok(()))
     }
 }
 

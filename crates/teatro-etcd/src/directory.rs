@@ -42,6 +42,7 @@ use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
+use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Presence;
@@ -519,24 +520,28 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         Ok(Ok(()))
     }
 
-    /// Keep the silo's lease alive, or grant it again if it ended, which
-    /// the silo learns as [`Lapsed`]. A zero lease revokes it.
-    async fn renew(&self, renew: Renew) -> Result<Result<(), Lapsed>, Error> {
+    /// Revoke the silo's lease for good, telling its lease watches it is
+    /// leaving; a lease already gone counts as revoked.
+    async fn leave(&self) -> Result<(), Error> {
         let mut client = self.lease.client.clone();
-        if renew.lease.is_zero() {
-            for leave in &self.leaving {
-                let _watch_gone = leave.send(());
-            }
-            return match within(self.lease.timeout, client.lease_revoke(self.lease.id)).await {
-                Ok(_revoked) => Ok(Ok(())),
-                Err(Error::Etcd(etcd_client::Error::GRpcStatus(status)))
-                    if status.message().ends_with(LEASE_GONE) =>
-                {
-                    Ok(Ok(()))
-                }
-                Err(error) => Err(error),
-            };
+        for leave in &self.leaving {
+            let _watch_gone = leave.send(());
         }
+        match within(self.lease.timeout, client.lease_revoke(self.lease.id)).await {
+            Ok(_revoked) => Ok(()),
+            Err(Error::Etcd(etcd_client::Error::GRpcStatus(status)))
+                if status.message().ends_with(LEASE_GONE) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Keep the silo's lease alive, or grant it again if it ended, which
+    /// the silo learns as [`Lapsed`].
+    async fn renew(&self) -> Result<Result<(), Lapsed>, Error> {
+        let mut client = self.lease.client.clone();
         if self.lease.alive(&mut client).await? {
             return Ok(Ok(()));
         }
@@ -667,8 +672,14 @@ duplicate! {
     [
         query_trait maybe_send message reply body;
         [LocalQuery] [] [Renew] [Result<(), Lapsed>] [
-            let renewal = self.renew(msg);
+            let Renew { lease: _ } = msg;
+            let renewal = self.renew();
             async move { renewal.await.map_err(|_unconfirmed| NoReply) }
+        ];
+        [LocalQuery] [] [Leave] [()] [
+            let Leave = msg;
+            let left = self.leave();
+            async move { left.await.map_err(|_unconfirmed| NoReply) }
         ];
         [LocalQuery] [] [Advertise<B>] [Result<(), Lapsed>] [
             let renewal = self.advertise(msg);
@@ -678,8 +689,14 @@ duplicate! {
         [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
         [LocalQuery] [] [Locate<B, P>] [Option<P>] [self.locate(msg)];
         [Query] [+ Send] [Renew] [Result<(), Lapsed>] [
-            let renewal = self.renew(msg);
+            let Renew { lease: _ } = msg;
+            let renewal = self.renew();
             async move { renewal.await.map_err(|_unconfirmed| NoReply) }
+        ];
+        [Query] [+ Send] [Leave] [()] [
+            let Leave = msg;
+            let left = self.leave();
+            async move { left.await.map_err(|_unconfirmed| NoReply) }
         ];
         [Query] [+ Send] [Advertise<B>] [Result<(), Lapsed>] [
             let renewal = self.advertise(msg);

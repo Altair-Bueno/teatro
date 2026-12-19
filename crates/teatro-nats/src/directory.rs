@@ -23,6 +23,7 @@ use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
+use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
@@ -278,10 +279,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     }
 
     /// End the session for good, as a silo that finished draining does.
-    async fn leave(&mut self) -> Result<Result<(), Lapsed>, async_nats::Error> {
+    async fn leave(&mut self) -> Result<(), async_nats::Error> {
         self.session.left = true;
-        self.ledger.end(self.session.id).await?;
-        Ok(Ok(()))
+        self.ledger.end(self.session.id).await
     }
 
     /// Renew the session, or start another one if it ended. Fails for a silo
@@ -503,16 +503,22 @@ duplicate! {
         C: 'static,
         shared_bounds
     {
-        async fn handle(&mut self, renew: Renew, _: &mut X) -> Result<Result<(), Lapsed>, NoReply> {
-            if self.session.left && !renew.lease.is_zero() {
+        async fn handle(&mut self, _: Renew, _: &mut X) -> Result<Result<(), Lapsed>, NoReply> {
+            if self.session.left {
                 return Err(NoReply);
             }
-            let renewal = if renew.lease.is_zero() {
-                self.leave().await
-            } else {
-                self.renew().await
-            };
-            renewal.map_err(unconfirmed)
+            self.renew().await.map_err(unconfirmed)
+        }
+    }
+
+    impl<P, C, X> handle_trait<Leave, X> for NatsDirectory<P, C>
+    where
+        P: 'static,
+        C: 'static,
+        shared_bounds
+    {
+        async fn handle(&mut self, _: Leave, _: &mut X) -> Result<(), NoReply> {
+            self.leave().await.map_err(unconfirmed)
         }
     }
 
