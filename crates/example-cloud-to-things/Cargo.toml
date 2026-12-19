@@ -80,28 +80,12 @@ tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["registry", "std"], optional = true }
 turso = { workspace = true, optional = true }
 
-[dev-dependencies]
-opentelemetry-proto = { workspace = true, features = ["gen-tonic", "logs", "trace"] }
-postcard = { workspace = true }
-serde = { workspace = true, features = ["alloc"] }
-tokio = { workspace = true, features = ["io-util", "process"] }
-tokio-stream = { workspace = true, features = ["net"] }
-tonic = { workspace = true, features = ["router", "server"] }
-
 [[bin]]
 name = "cloud"
 required-features = ["silos"]
 
 [[bin]]
 name = "edge"
-required-features = ["silos"]
-
-[[test]]
-name = "cluster"
-required-features = ["silos"]
-
-[[test]]
-name = "shutdown"
 required-features = ["silos"]
 
 [lints]

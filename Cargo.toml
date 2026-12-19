@@ -40,7 +40,6 @@ hex = { version = "0.4.3", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
-opentelemetry-proto = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", default-features = false }
 pollster = { version = "1.0.3", default-features = false }
 postcard = { version = "1.2.0", default-features = false }

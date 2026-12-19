@@ -1,10 +1,8 @@
 //! The edge silo: grains kept on one thread, next to the units wired to it.
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use std::thread;
 
 use bytes::Bytes;
 use teatro::GrainId;
@@ -36,11 +34,9 @@ use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
-use tokio::runtime::Builder;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::Deployment;
@@ -240,56 +236,4 @@ fn assemble(
         support: local::host_remote(boot, grains()),
         fleet: local::host_remote(boot, grains()),
     }))
-}
-
-/// An [`EdgeSilo`] on a thread of its own, for programs running it next to
-/// other silos.
-#[derive(Debug)]
-pub struct EdgeThread {
-    /// Its address among its peers.
-    pub me: Peer,
-    exit: oneshot::Sender<Exit>,
-    ended: oneshot::Receiver<()>,
-}
-
-impl EdgeThread {
-    /// [`EdgeSilo::start`] on a new thread.
-    ///
-    /// # Errors
-    ///
-    /// When the thread or the silo does not start.
-    pub async fn start(
-        deployment: Deployment,
-        database: String,
-        units: Vec<(DeviceId, SimulatedUnit)>,
-    ) -> Result<Self, StartError> {
-        let (ready, started) = oneshot::channel();
-        let (exit, exits) = oneshot::channel();
-        let (ending, ended) = oneshot::channel();
-        let runtime = Builder::new_current_thread().enable_all().build()?;
-        let _detached = thread::Builder::new().name("edge".into()).spawn(move || {
-            let binding = TokioLocal::new(runtime.handle().clone());
-            let life = Box::pin(async {
-                match EdgeSilo::start(&binding, &deployment, &database, units).await {
-                    Ok(silo) => {
-                        let _nobody_waits = ready.send(Ok(silo.me.clone()));
-                        silo.end(exits.await.unwrap_or(Exit::ShutDown)).await;
-                    }
-                    Err(error) => {
-                        let _nobody_waits = ready.send(Err(error));
-                    }
-                }
-            });
-            runtime.block_on(binding.run_until(life));
-            let _nobody_waits = ending.send(());
-        })?;
-        let me = started.await.map_err(|_ended| StartError::Ended)??;
-        Ok(Self { me, exit, ended })
-    }
-
-    /// End the silo as `exit` says, and wait until it did.
-    pub async fn end(self, exit: Exit) {
-        let _already_ended = self.exit.send(exit);
-        let _ended = self.ended.await;
-    }
 }
