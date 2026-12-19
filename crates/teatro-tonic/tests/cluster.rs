@@ -3,6 +3,7 @@
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
+use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
 use core::net::SocketAddr;
@@ -26,6 +27,7 @@ use teatro::Pinned;
 use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::runtime::Access;
+use teatro::runtime::Also;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::Dispatch;
@@ -423,6 +425,14 @@ struct Node {
 
 impl Route<LinkApi<Bytes, Peer>> for Node {
     type Mail = <LinkApi<Bytes, Peer> as GrainInterface>::Request;
+    type Implements = Also<LinkApi<Bytes, Peer>, Infallible>;
+
+    fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
+        match request {
+            Also::Here(request) => request,
+            Also::There(never) => match never {},
+        }
+    }
 
     fn host(&self) -> &Host<LinkApi<Bytes, Peer>, Self> {
         self.links.as_ref().unwrap()

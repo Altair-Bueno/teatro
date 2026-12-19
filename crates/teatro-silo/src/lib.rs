@@ -91,6 +91,7 @@ mod reminder;
 pub mod reexport {
     pub use teatro::GrainInterface;
     pub use teatro::Interfaces;
+    pub use teatro::runtime::Also;
 }
 mod spawner;
 mod topic;

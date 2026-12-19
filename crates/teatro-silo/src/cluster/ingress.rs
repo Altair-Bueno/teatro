@@ -199,7 +199,7 @@ macro_rules! flavor {
             use futures_util::future::{Either, select};
             use hashbrown::HashMap;
 
-            use teatro::runtime::{Access, Decode, DecodeRequest, Fingerprint, Respond, $dispatch};
+            use teatro::runtime::{Access, Decode, DecodeMail, DecodeRequest, Fingerprint, Respond, $dispatch};
             use teatro::system::{
                 Advertise, Continuation, Frame, Header, IngressApi, IngressRequest, Kind, Lapsed,
                 Locate, Receive, Renew, Spawn as Run, SpawnApi, Transmit, Undeliverable,
@@ -441,7 +441,7 @@ macro_rules! flavor {
             ) -> $task
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
-                S: Route<I> + Route<SpawnApi<$task>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
                 CodecOf<S>: Decode<I::Key>,
                 $($bounds)*
                 $($inbound)*
@@ -473,13 +473,16 @@ macro_rules! flavor {
                         let to = frame.continuation.as_ref();
                         let request = match (header.kind, to) {
                             (Kind::Send | Kind::Call(_) | Kind::Delivery, _) => {
-                                I::decode_request(codec, header.message, payload)
+                                <S as Route<I>>::Implements::decode_mail(codec, header.message, payload)
+                                    .map(<S as Route<I>>::mail)
                             }
                             (Kind::Outcome, Some(to)) => {
                                 I::decode_outcome(codec, header.message, to.context.as_ref(), Some(payload))
+                                    .map(crate::host::Mail::<I, S>::from)
                             }
                             (Kind::NoOutcome, Some(to)) => {
                                 I::decode_outcome(codec, header.message, to.context.as_ref(), None)
+                                    .map(crate::host::Mail::<I, S>::from)
                             }
                             (
                                 Kind::Outcome
@@ -497,7 +500,7 @@ macro_rules! flavor {
                         return;
                     };
                     #[cfg(feature = "tracing")]
-                    let name = <I as DecodeRequest<CodecOf<S>>>::message_name(header.message);
+                    let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
                     #[cfg(feature = "tracing")]
                     let cause = crate::trace::Cause::frame(&header, &origin, name);
                     let delivered = delivery::deliver_to::<I, S, _, _>(
@@ -508,10 +511,10 @@ macro_rules! flavor {
                         deadline,
                         header.hops > 0,
                         move |key, (request, sink)| {
-                            let envelope: Envelope<I, S> = Envelope::new(key, request, sink, deadline);
+                            let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, deadline);
                             #[cfg(feature = "tracing")]
                             let envelope = envelope.because(cause);
-                            envelope.into_mailbox()
+                            envelope
                         },
                     )
                     .await;
@@ -548,7 +551,7 @@ macro_rules! flavor {
             pub fn expose<I, S>(exposed: &mut Exposed<S, $task>)
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
-                S: Route<I> + Route<SpawnApi<$task>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
                 CodecOf<S>: Decode<I::Key>,
                 $($bounds)*
                 $($inbound)*
@@ -1028,7 +1031,7 @@ flavor!(
 ,
     [
         I::Key: Send,
-        I::Request: Send,
+        crate::host::Mail<I, S>: Send,
         Envelope<I, S, crate::host::Mail<I, S>>: Send,
         Envelope<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
         crate::host::Mailbox<I, S, crate::host::Mail<I, S>>: Send,

@@ -18,6 +18,7 @@ use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Pinned;
 use teatro::runtime::Access;
+use teatro::runtime::Also;
 use teatro::runtime::Dispatch;
 use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
@@ -157,6 +158,14 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
 
 impl<B: Binding, F: Future<Output = ()> + 'static> Route<SpawnApi<F>> for Clocks<B, F> {
     type Mail = <SpawnApi<F> as GrainInterface>::Request;
+    type Implements = Also<SpawnApi<F>, Infallible>;
+
+    fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
+        match request {
+            Also::Here(request) => request,
+            Also::There(never) => match never {},
+        }
+    }
 
     fn host(&self) -> &Host<SpawnApi<F>, Self> {
         &self.spawner
@@ -165,6 +174,14 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<SpawnApi<F>> for Clocks
 
 impl<B: Binding, F: Future<Output = ()> + 'static> Route<TickApi> for Clocks<B, F> {
     type Mail = <TickApi as GrainInterface>::Request;
+    type Implements = Also<TickApi, Infallible>;
+
+    fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
+        match request {
+            Also::Here(request) => request,
+            Also::There(never) => match never {},
+        }
+    }
 
     fn host(&self) -> &Host<TickApi, Self> {
         &self.ticks
@@ -173,6 +190,14 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<TickApi> for Clocks<B, 
 
 impl<B: Binding, F: Future<Output = ()> + 'static> Route<TimerApi<TickApi>> for Clocks<B, F> {
     type Mail = <TimerApi<TickApi> as GrainInterface>::Request;
+    type Implements = Also<TimerApi<TickApi>, Infallible>;
+
+    fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
+        match request {
+            Also::Here(request) => request,
+            Also::There(never) => match never {},
+        }
+    }
 
     fn host(&self) -> &Host<TimerApi<TickApi>, Self> {
         &self.timers

@@ -7,6 +7,7 @@ use core::task::Poll;
 use core::time::Duration;
 
 use teatro::GrainInterface;
+use teatro::runtime::Mailboxes;
 #[cfg(feature = "tracing")]
 use teatro::system::TraceContext;
 
@@ -212,6 +213,14 @@ pub trait Route<I: GrainInterface>: Silo {
     /// implements other interfaces too, the grain's mailbox.
     type Mail: From<I::Request> + 'static;
 
+    /// The interfaces whose messages [`Mail`](Self::Mail) carries, as an
+    /// `Also` list: `I`, or every interface of the grain hosted here.
+    /// Requests from other silos are decoded with them.
+    type Implements: Mailboxes;
+
+    /// A request of one of [`Implements`](Self::Implements), as mail.
+    fn mail(request: <Self::Implements as Mailboxes>::Mail) -> Self::Mail;
+
     /// Where requests for grains of `I` go.
     fn host(&self) -> &Host<I, Self, Self::Mail>;
 }
@@ -236,6 +245,11 @@ macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident as $grain:ty $(, $($rest:tt)*)?) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$grain as $crate::reexport::Interfaces>::Mailbox;
+            type Implements = <$grain as $crate::reexport::Interfaces>::Implements;
+
+            fn mail(request: Self::Mail) -> Self::Mail {
+                request
+            }
 
             fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
                 &self.$field
@@ -247,6 +261,16 @@ macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(, $($rest:tt)*)?) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$interface as $crate::reexport::GrainInterface>::Request;
+            type Implements = $crate::reexport::Also<$interface, ::core::convert::Infallible>;
+
+            fn mail(
+                request: $crate::reexport::Also<Self::Mail, ::core::convert::Infallible>,
+            ) -> Self::Mail {
+                match request {
+                    $crate::reexport::Also::Here(request) => request,
+                    $crate::reexport::Also::There(never) => match never {},
+                }
+            }
 
             fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
                 &self.$field

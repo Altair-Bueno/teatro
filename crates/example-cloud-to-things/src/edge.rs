@@ -112,7 +112,7 @@ pub const TEMPERATURE_REGISTER: u8 = 0x11;
 /// [`DeviceApi`], so no other grain can send it.
 #[teatro::interface(
     private,
-    derive(Debug, Clone, Copy, PartialEq, Eq),
+    derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
     mailbox(derive(Debug, Clone))
 )]
 pub trait DeviceTimers {
