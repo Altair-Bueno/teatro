@@ -1235,3 +1235,20 @@ fn grains_are_shared_only_when_what_they_hold_is() {
     assert!(matches!(pollster::block_on(turn), Ok(Ok(()))));
     assert_eq!(replies, Replies(vec![Some(1), Some(2)]));
 }
+
+#[teatro::interface(name = "test.hollow", version = 1, key = (), placement = Anywhere)]
+trait HollowApi<T: 'static> {}
+
+#[derive(Default, Dispatch, LocalDispatch)]
+struct Hollow;
+
+impl Grain for Hollow {
+    type Interface = HollowApi<u8>;
+    type Error = NoReply;
+}
+
+#[test]
+fn generic_interfaces_without_messages_serve_their_grains() {
+    assert_eq!(<HollowApi<u8> as GrainInterface>::NAME, "test.hollow");
+    assert!(<Hollow as runtime::Dispatch<(), Replies>>::activated().is_none());
+}

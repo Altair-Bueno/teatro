@@ -754,8 +754,8 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor, turns: Turns) -> 
     } else {
         quote!(request)
     };
-    let dispatch_body = if empty {
-        quote!(match request {})
+    let dispatch_body = if entries.is_empty() {
+        quote!(match request { #never })
     } else {
         quote! {
             match request {
