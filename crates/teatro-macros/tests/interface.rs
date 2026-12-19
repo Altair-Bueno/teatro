@@ -1155,3 +1155,50 @@ fn interfaces_may_take_messages_that_are_not_send() {
     assert_eq!(pollster::block_on(turn), Ok(()));
     assert_eq!(replies, Replies(vec![Some(5)]));
 }
+
+/// Bound by its `Grain` impl only, as `Basket` is, on work-stealing
+/// executors.
+#[derive(Dispatch)]
+struct SharedBasket<F>(u32, PhantomData<fn() -> F>);
+
+impl<F: Fruit> Grain for SharedBasket<F> {
+    type Interface = BasketApi<F>;
+    type Error = NoReply;
+}
+
+impl<F: Fruit, C: Send> Handle<Add, C> for SharedBasket<F> {
+    fn handle(
+        &mut self,
+        Add { n }: Add,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        self.0 += n;
+        ready(Ok(self.0))
+    }
+}
+
+impl<F: Fruit, C: Send> Handle<Put<F>, C> for SharedBasket<F> {
+    fn handle(
+        &mut self,
+        _: Put<F>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        self.0 += 1;
+        ready(Ok(self.0))
+    }
+}
+
+#[test]
+fn generic_grains_serve_shared_executors() {
+    let mut basket = SharedBasket::<Apple>(1, PhantomData);
+    let mut replies = Replies::default();
+    let mut cx = ();
+    let turn = assert_send(runtime::Dispatch::dispatch(
+        &mut basket,
+        Add { n: 2 }.into(),
+        &mut cx,
+        &mut replies,
+    ));
+    assert_eq!(pollster::block_on(turn), Ok(()));
+    assert_eq!(replies, Replies(vec![Some(3)]));
+}

@@ -156,6 +156,12 @@ impl<'a> Parts<'a> {
         if let Flavor::Shared = flavor {
             predicates.push(parse_quote!(#cx: ::core::marker::Send));
             predicates.push(parse_quote!(#responder: ::core::marker::Send));
+            let mailbox: Type = if also.is_empty() {
+                parse_quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request)
+            } else {
+                parse_quote!(<Self as #krate::Interfaces>::Mailbox)
+            };
+            predicates.push(parse_quote!(#mailbox: ::core::marker::Send));
         }
         let (impl_generics, _, bounds) = generics.split_for_impl();
         let (_, params, _) = input.generics.split_for_impl();
