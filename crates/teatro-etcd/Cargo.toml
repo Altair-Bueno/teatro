@@ -22,6 +22,8 @@ tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+rstest = { workspace = true }
+teatro-fixtures = { workspace = true }
 teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-silo = { workspace = true, features = ["conformance"] }
 teatro-tokio = { workspace = true }
