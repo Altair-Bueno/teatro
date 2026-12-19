@@ -10,7 +10,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Accepts;
 use teatro::Activated;
-use teatro::Activation;
 use teatro::Grain;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
@@ -27,8 +26,7 @@ use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::runtime::LocalDispatch;
 use teatro::runtime::Respond;
-use teatro::system::Start;
-use teatro::system::TimerApi;
+use teatro::system::LocalSetTimer;
 
 use crate::api::DeviceApi;
 use crate::api::DeviceId;
@@ -171,10 +169,9 @@ where
 
 impl<C> LocalHandle<SetPower, C> for Device
 where
-    C: Activation<Interface = DeviceApi>
-        + LocalForKey<HvacBusApi, WritePower>
+    C: LocalForKey<HvacBusApi, WritePower>
         + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
-        + LocalOnSilo<TimerApi<DeviceApi, DeviceMail>, Start<DeviceApi, DeviceMail>>,
+        + LocalSetTimer<Self>,
 {
     async fn handle(
         &mut self,
@@ -186,9 +183,7 @@ where
         let due = LocalOnSilo::<DeviceSettingsApi, _>::call_local(cx, &(), GetVerifyAfter)
             .await
             .map_err(|NoReply| DeviceError::Unavailable)?;
-        let timer = (cx.id().clone(), VERIFY_TIMER);
-        let verify = Start::new(due, None, Self::mail(VerifyPower));
-        LocalOnSilo::<TimerApi<DeviceApi, DeviceMail>, _>::call_local(cx, &timer, verify)
+        cx.after(VERIFY_TIMER, due, VerifyPower)
             .await
             .map_err(|NoReply| DeviceError::Unavailable)
     }
