@@ -1,6 +1,4 @@
-use core::fmt;
 use core::future::Future;
-use core::marker::PhantomData;
 use core::time::Duration;
 
 use teatro_core::Accepts;
@@ -73,30 +71,21 @@ pub enum Schedule {
 /// A message is delivered at least once: it is sent again until the target
 /// answers it, so a grain may see one twice. Firings that come due while
 /// nobody can deliver them may collapse into a single late one.
-pub struct ReminderApi<I, B>(PhantomData<fn() -> (I, B)>);
-
-impl<I, B> fmt::Debug for ReminderApi<I, B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ReminderApi")
-    }
-}
-
-impl<I: GrainInterface, B: 'static> GrainInterface for ReminderApi<I, B> {
-    const NAME: &'static str = "teatro.reminder";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<I>()];
-    type Key = (GrainId<I>, ReminderName);
-    type Request = ReminderRequest<B>;
-    type Placement = SiloOnly;
-}
-
-/// Mailbox of [`ReminderApi`].
-#[derive(Debug)]
-pub enum ReminderRequest<B> {
-    /// See [`Register`].
-    Register(Register<B>),
-    /// See [`Unregister`].
-    Unregister(Unregister),
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.reminder",
+    version = 1,
+    key = (GrainId<I>, ReminderName),
+    placement = SiloOnly,
+    params = &[InterfaceId::of::<I>()],
+)]
+pub trait ReminderApi<I: GrainInterface, B: 'static> {
+    #[accepts]
+    #[local]
+    fn register(_: Register<B>);
+    #[accepts]
+    #[local]
+    fn unregister(_: Unregister);
 }
 
 /// Register or replace the reminder: deliver the encoded message on
@@ -117,14 +106,6 @@ impl<B: 'static> Message for Register<B> {
     type Reply = ();
 }
 
-impl<B> From<Register<B>> for ReminderRequest<B> {
-    fn from(msg: Register<B>) -> Self {
-        Self::Register(msg)
-    }
-}
-
-impl<I: GrainInterface, B: 'static> Accepts<Register<B>> for ReminderApi<I, B> {}
-
 /// Remove the reminder, if it exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unregister;
@@ -133,14 +114,6 @@ impl Message for Unregister {
     const NAME: &'static str = "teatro.reminder.unregister";
     type Reply = ();
 }
-
-impl<B> From<Unregister> for ReminderRequest<B> {
-    fn from(msg: Unregister) -> Self {
-        Self::Unregister(msg)
-    }
-}
-
-impl<I: GrainInterface, B: 'static> Accepts<Unregister> for ReminderApi<I, B> {}
 
 /// Capability: register a durable reminder that delivers message `M` to the
 /// running grain.

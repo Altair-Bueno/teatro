@@ -60,7 +60,6 @@ pub use reminder::Register;
 pub use reminder::Remind;
 pub use reminder::ReminderApi;
 pub use reminder::ReminderName;
-pub use reminder::ReminderRequest;
 pub use reminder::Schedule;
 pub use reminder::SetReminder;
 pub use reminder::Unregister;

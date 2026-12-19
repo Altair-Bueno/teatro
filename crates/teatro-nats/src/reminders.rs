@@ -23,22 +23,19 @@ use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::runtime::Access;
+use teatro::Query;
 use teatro::runtime::DecodeMail;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::LocalDispatch;
 use teatro::runtime::Pick;
-use teatro::runtime::Respond;
 use teatro::system::LinkApi;
 use teatro::system::Register;
 use teatro::system::ReminderApi;
 use teatro::system::ReminderName;
-use teatro::system::ReminderRequest;
 use teatro::system::Schedule;
 use teatro::system::Unregister;
 use teatro_silo::ActivatorApi;
@@ -345,6 +342,8 @@ fn expression(schedule: Schedule, now: SystemTime) -> Option<String> {
 ///
 /// A registration that fails may have reached `JetStream` nevertheless;
 /// registering again is safe.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[dispatch(reads)]
 pub struct NatsReminders<I: GrainInterface, S: Silo> {
     jetstream: JetStream,
     stream: Stream,
@@ -427,57 +426,31 @@ where
 
 duplicate! {
 [
-    dispatch_trait shared_bounds;
-    [LocalDispatch] [];
-    [Dispatch] [I::Key: Send + Sync, C: Send, R: Send,];
+    query_trait maybe_send shared_bounds message binding method;
+    [LocalQuery] [] [] [Register<Bytes>] [register] [register(suffix, register)];
+    [LocalQuery] [] [] [Unregister] [Unregister] [unregister(suffix)];
+    [Query] [+ Send] [I::Key: Send + Sync, C: Send,] [Register<Bytes>] [register] [register(suffix, register)];
+    [Query] [+ Send] [I::Key: Send + Sync, C: Send,] [Unregister] [Unregister] [unregister(suffix)];
 ]
-impl<I, S, C, R> dispatch_trait<C, R> for NatsReminders<I, S>
+impl<I, S, C> query_trait<message, C> for NatsReminders<I, S>
 where
     I: GrainInterface,
     S: Silo,
     CodecOf<S>: Encode<I::Key>,
     C: Activation<Interface = ReminderApi<I, Bytes>>,
-    R: Respond<Register<Bytes>> + Respond<Unregister>,
     shared_bounds
 {
-    type Mailbox = ReminderRequest<Bytes>;
-
-    fn access(_: &ReminderRequest<Bytes>) -> Access {
-        Access::Read
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: ReminderRequest<Bytes>,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> Result<(), NoReply> {
-        dispatch_trait::query(&*self, request, cx, responder)
-            .await
-            .unwrap_or(Ok(()))
-    }
-
-    async fn query(
+    fn query(
         &self,
-        request: ReminderRequest<Bytes>,
+        binding: message,
         cx: &mut C,
-        responder: &mut R,
-    ) -> Result<Result<(), NoReply>, ReminderRequest<Bytes>> {
+    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
         let (target, name) = cx.id().key();
-        let suffix = match self.suffix(target.key(), *name) {
-            Ok(suffix) => suffix,
-            Err(refused) => return Ok(Err(refused)),
-        };
-        Ok(match request {
-            ReminderRequest::Register(register) => self
-                .register(suffix, register)
-                .await
-                .map(|()| Respond::<Register<Bytes>>::respond(responder, ())),
-            ReminderRequest::Unregister(Unregister) => self
-                .unregister(suffix)
-                .await
-                .map(|()| Respond::<Unregister>::respond(responder, ())),
-        })
+        let suffix = self.suffix(target.key(), *name);
+        async move {
+            let suffix = suffix?;
+            self.method.await
+        }
     }
 }}
 
