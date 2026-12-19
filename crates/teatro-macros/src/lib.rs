@@ -10,7 +10,8 @@
 //!   outside an interface, such as one several interfaces accept.
 //!
 //! Every macro names the teatro crate it expands to with `crate = path`,
-//! `::teatro` by default, for crates that depend on `teatro-core` directly.
+//! `::teatro` by default, for crates that depend on `teatro-core` directly;
+//! the grain derives take it as `#[dispatch(crate = path)]`.
 
 #![expect(
     clippy::redundant_pub_crate,
@@ -160,7 +161,7 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 /// let _ = Lamp::mail(Switch { on: true });
 /// let _ = Lamp::mail(Switched { on: true });
 /// ```
-#[proc_macro_derive(Interfaces, attributes(interfaces))]
+#[proc_macro_derive(Interfaces, attributes(interfaces, dispatch))]
 pub fn derive_interfaces(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     dispatch::derive_interfaces(&input)

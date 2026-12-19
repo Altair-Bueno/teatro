@@ -20,7 +20,8 @@ pub(crate) enum Flavor {
     Shared,
 }
 
-pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenStream> {
+/// The teatro crate `#[dispatch(crate = path)]` names.
+fn krate(input: &DeriveInput) -> syn::Result<Krate> {
     let mut krate = Krate::default();
     args::each(&input.attrs, "dispatch", |meta| {
         if krate.parse(&meta)? {
@@ -29,6 +30,11 @@ pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenSt
             Err(meta.error("expected `crate`"))
         }
     })?;
+    Ok(krate)
+}
+
+pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenStream> {
+    let krate = krate(input)?;
     let also = interfaces(input)?;
     let parts = Parts::new(input, flavor, krate.path(), &also);
     Ok(if also.is_empty() {
@@ -62,7 +68,7 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
             "list the other interfaces the grain implements: `#[interfaces(LifecycleApi)]`",
         ));
     }
-    let krate = Krate::default();
+    let krate = krate(input)?;
     let krate = krate.path();
     let runtime = quote!(#krate::runtime);
     let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
