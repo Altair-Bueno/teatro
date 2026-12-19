@@ -3263,6 +3263,7 @@ name = "teatro-test"
 version = "0.1.0"
 dependencies = [
  "duplicate",
+ "pollster",
  "teatro",
  "teatro-core",
  "teatro-system",

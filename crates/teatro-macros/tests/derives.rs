@@ -69,15 +69,9 @@ impl<C> renamed::LocalHandle<renamed::Activated, C> for RenamedGrain {
     }
 }
 
-/// Takes the replies of [`RenamedGrain`].
-struct Ack;
-
-impl renamed::runtime::Respond<renamed::Activated> for Ack {
-    fn respond(&mut self, (): ()) {}
-}
-
 #[test]
 fn grain_derives_name_the_crate_through_dispatch() {
-    let activated = <RenamedGrain as renamed::runtime::LocalDispatch<(), Ack>>::activated();
+    let activated =
+        <RenamedGrain as renamed::runtime::LocalDispatch<(), renamed::testing::Slot>>::activated();
     assert!(matches!(activated, Some(renamed::runtime::Also::There(_))));
 }
