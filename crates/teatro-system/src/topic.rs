@@ -1,8 +1,6 @@
 use core::fmt;
 use core::future::Future;
-use core::marker::PhantomData;
 
-use teatro_core::Accepts;
 use teatro_core::Anywhere;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
@@ -12,9 +10,6 @@ use teatro_core::Receives;
 use teatro_core::Remote;
 use teatro_core::SiloOnly;
 use teatro_core::Undelivered;
-use teatro_core::runtime::Decode;
-use teatro_core::runtime::DecodeError;
-use teatro_core::runtime::DecodeRequest;
 use teatro_core::runtime::Fingerprint;
 
 /// A typed stream namespace, such as dead letters of devices.
@@ -42,20 +37,17 @@ pub trait Topic: 'static {
 /// an item again when the subscriber failed it or did not reply in time.
 /// Subscribers that must not handle an item twice tell repeats apart the
 /// same way.
-pub struct TopicApi<T>(PhantomData<fn() -> T>);
-
-impl<T> fmt::Debug for TopicApi<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("TopicApi")
-    }
-}
-
-impl<T: Topic> GrainInterface for TopicApi<T> {
-    const NAME: &'static str = T::NAMESPACE;
-    const VERSION: u16 = 1;
-    type Key = T::Key;
-    type Request = Publish<T>;
-    type Placement = Anywhere;
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = T::NAMESPACE,
+    version = 1,
+    key = T::Key,
+    placement = Anywhere,
+)]
+pub trait TopicApi<T: Topic> {
+    #[accepts]
+    #[query]
+    fn publish(_: Publish<T>);
 }
 
 /// Publish an item on the stream.
@@ -83,106 +75,26 @@ impl<T: Topic> Message for Publish<T> {
     type Reply = ();
 }
 
-impl<T: Topic> Accepts<Publish<T>> for TopicApi<T> {}
-
-impl<T: Topic, D: Decode<Publish<T>>> DecodeRequest<D> for TopicApi<T> {
-    fn decode_request(
-        codec: &D,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<Publish<T>, DecodeError<D::Error>> {
-        if message == Fingerprint::message::<Publish<T>>() {
-            codec.decode(payload).map_err(DecodeError::Codec)
-        } else {
-            Err(DecodeError::UnknownMessage)
-        }
-    }
-
-    fn message_name(message: Fingerprint) -> Option<&'static str> {
-        message.name_of::<Publish<T>>()
-    }
-}
-
 /// The streams of topic `T` inside the cluster, one virtual grain per key.
 ///
 /// A stream knows which types of subscriber it has, not who they are: each
 /// type keeps its own subscribers in the [`SubscribersApi`] grain of the same
 /// key, and the stream hands it every item. Types are erased to their
 /// [`SubscriberType`], so a stream runs on silos built without some of them.
-pub struct StreamApi<T>(PhantomData<fn() -> T>);
-
-impl<T> fmt::Debug for StreamApi<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("StreamApi")
-    }
-}
-
-impl<T: Topic> GrainInterface for StreamApi<T> {
-    const NAME: &'static str = "teatro.stream";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<TopicApi<T>>()];
-    type Key = T::Key;
-    type Request = StreamRequest<T>;
-    type Placement = Anywhere;
-}
-
-/// Mailbox of [`StreamApi`].
-pub enum StreamRequest<T: Topic> {
-    /// See [`Publish`].
-    Publish(Publish<T>),
-    /// See [`Enlist`].
-    Enlist(Enlist),
-}
-
-impl<T: Topic> fmt::Debug for StreamRequest<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Publish(_) => f.debug_tuple("Publish").finish_non_exhaustive(),
-            Self::Enlist(msg) => f.debug_tuple("Enlist").field(msg).finish(),
-        }
-    }
-}
-
-impl<T: Topic> From<Publish<T>> for StreamRequest<T> {
-    fn from(msg: Publish<T>) -> Self {
-        Self::Publish(msg)
-    }
-}
-
-impl<T: Topic> From<Enlist> for StreamRequest<T> {
-    fn from(msg: Enlist) -> Self {
-        Self::Enlist(msg)
-    }
-}
-
-impl<T: Topic> Accepts<Publish<T>> for StreamApi<T> {}
-impl<T: Topic> Accepts<Enlist> for StreamApi<T> {}
-
-impl<T, D> DecodeRequest<D> for StreamApi<T>
-where
-    T: Topic,
-    D: Decode<Publish<T>> + Decode<Enlist>,
-{
-    fn decode_request(
-        codec: &D,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<StreamRequest<T>, DecodeError<D::Error>> {
-        if message == Fingerprint::message::<Publish<T>>() {
-            Decode::<Publish<T>>::decode(codec, payload).map(StreamRequest::from)
-        } else if message == Fingerprint::message::<Enlist>() {
-            Decode::<Enlist>::decode(codec, payload).map(StreamRequest::from)
-        } else {
-            return Err(DecodeError::UnknownMessage);
-        }
-        .map_err(DecodeError::Codec)
-    }
-
-    fn message_name(message: Fingerprint) -> Option<&'static str> {
-        message
-            .name_of::<Publish<T>>()
-            .or_else(|| message.name_of::<Enlist>())
-    }
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.stream",
+    version = 1,
+    key = T::Key,
+    placement = Anywhere,
+    params = &[InterfaceId::of::<TopicApi<T>>()],
+)]
+pub trait StreamApi<T: Topic> {
+    #[accepts]
+    #[query]
+    fn publish(_: Publish<T>);
+    #[accepts]
+    fn enlist(_: Enlist);
 }
 
 /// A type of subscriber, erased to the identity of the [`SubscribersApi`]
@@ -230,70 +142,37 @@ impl Message for Enlist {
 ///
 /// Subscribers and their contexts are the grain's plain state, saved like any
 /// other grain's, so they last as long as the silo's store keeps them.
-pub struct SubscribersApi<T, J, R> {
-    topic: PhantomData<fn() -> T>,
-    subscriber: PhantomData<fn() -> J>,
-    message: PhantomData<fn() -> R>,
-}
-
-impl<T, J, R> fmt::Debug for SubscribersApi<T, J, R> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SubscribersApi")
-    }
-}
-
-/// Names message `R` among the parameters of an interface.
-struct Carrying<R>(PhantomData<fn() -> R>);
-
-impl<R: Message> GrainInterface for Carrying<R> {
-    const NAME: &'static str = R::NAME;
-    const VERSION: u16 = 1;
-    type Key = ();
-    type Request = ();
-    type Placement = SiloOnly;
-}
-
-impl<T, J, R> GrainInterface for SubscribersApi<T, J, R>
-where
-    T: Topic,
-    J: Receives<R>,
-    R: Delivery<T>,
-{
-    const NAME: &'static str = "teatro.subscribers";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.subscribers",
+    version = 1,
+    key = T::Key,
+    placement = Anywhere,
+    params = &[
         InterfaceId::of::<TopicApi<T>>(),
         InterfaceId::of::<J>(),
         InterfaceId::of::<Carrying<R>>(),
-    ];
-    type Key = T::Key;
-    type Request = SubscribersRequest<T, J::Key, R::Context>;
-    type Placement = Anywhere;
+    ],
+)]
+pub trait SubscribersApi<T: Topic, J: Receives<R>, R: Delivery<T>> {
+    #[accepts]
+    fn subscribe(_: Subscribe<J::Key, R::Context>);
+    #[accepts]
+    fn unsubscribe(_: Unsubscribe<J::Key>);
+    #[accepts]
+    #[query]
+    fn publish(_: Publish<T>);
 }
 
-/// Mailbox of [`SubscribersApi`], for subscribers with keys `K` and contexts
-/// `C`.
-pub enum SubscribersRequest<T: Topic, K, C> {
-    /// See [`Subscribe`].
-    Subscribe(Subscribe<K, C>),
-    /// See [`Unsubscribe`].
-    Unsubscribe(Unsubscribe<K>),
-    /// See [`Publish`].
-    Publish(Publish<T>),
-}
-
-impl<T: Topic, K: fmt::Debug, C> fmt::Debug for SubscribersRequest<T, K, C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Subscribe(msg) => f
-                .debug_tuple("Subscribe")
-                .field(&msg.subscriber)
-                .finish_non_exhaustive(),
-            Self::Unsubscribe(msg) => f.debug_tuple("Unsubscribe").field(msg).finish(),
-            Self::Publish(_) => f.debug_tuple("Publish").finish_non_exhaustive(),
-        }
-    }
-}
+/// Names message `R` among the parameters of an interface.
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = R::NAME,
+    version = 1,
+    key = (),
+    placement = SiloOnly,
+)]
+trait Carrying<R: Message> {}
 
 /// Deliver every later item to grain `subscriber`, with `context`. A
 /// subscriber already there gets its context replaced.
@@ -311,12 +190,6 @@ impl<K: 'static, C: 'static> Message for Subscribe<K, C> {
     type Reply = ();
 }
 
-impl<T: Topic, K, C> From<Subscribe<K, C>> for SubscribersRequest<T, K, C> {
-    fn from(msg: Subscribe<K, C>) -> Self {
-        Self::Subscribe(msg)
-    }
-}
-
 /// Deliver nothing more to grain `subscriber`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -328,74 +201,6 @@ pub struct Unsubscribe<K> {
 impl<K: 'static> Message for Unsubscribe<K> {
     const NAME: &'static str = "teatro.subscribers.unsubscribe";
     type Reply = ();
-}
-
-impl<T: Topic, K, C> From<Unsubscribe<K>> for SubscribersRequest<T, K, C> {
-    fn from(msg: Unsubscribe<K>) -> Self {
-        Self::Unsubscribe(msg)
-    }
-}
-
-impl<T: Topic, K, C> From<Publish<T>> for SubscribersRequest<T, K, C> {
-    fn from(msg: Publish<T>) -> Self {
-        Self::Publish(msg)
-    }
-}
-
-impl<T, J, R> Accepts<Subscribe<J::Key, R::Context>> for SubscribersApi<T, J, R>
-where
-    T: Topic,
-    J: Receives<R>,
-    R: Delivery<T>,
-{
-}
-
-impl<T, J, R> Accepts<Unsubscribe<J::Key>> for SubscribersApi<T, J, R>
-where
-    T: Topic,
-    J: Receives<R>,
-    R: Delivery<T>,
-{
-}
-
-impl<T, J, R> Accepts<Publish<T>> for SubscribersApi<T, J, R>
-where
-    T: Topic,
-    J: Receives<R>,
-    R: Delivery<T>,
-{
-}
-
-impl<T, J, R, D> DecodeRequest<D> for SubscribersApi<T, J, R>
-where
-    T: Topic,
-    J: Receives<R>,
-    R: Delivery<T>,
-    D: Decode<Subscribe<J::Key, R::Context>> + Decode<Unsubscribe<J::Key>> + Decode<Publish<T>>,
-{
-    fn decode_request(
-        codec: &D,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<Self::Request, DecodeError<D::Error>> {
-        if message == Fingerprint::message::<Subscribe<J::Key, R::Context>>() {
-            Decode::<Subscribe<J::Key, R::Context>>::decode(codec, payload).map(Into::into)
-        } else if message == Fingerprint::message::<Unsubscribe<J::Key>>() {
-            Decode::<Unsubscribe<J::Key>>::decode(codec, payload).map(Into::into)
-        } else if message == Fingerprint::message::<Publish<T>>() {
-            Decode::<Publish<T>>::decode(codec, payload).map(Into::into)
-        } else {
-            return Err(DecodeError::UnknownMessage);
-        }
-        .map_err(DecodeError::Codec)
-    }
-
-    fn message_name(message: Fingerprint) -> Option<&'static str> {
-        message
-            .name_of::<Subscribe<J::Key, R::Context>>()
-            .or_else(|| message.name_of::<Unsubscribe<J::Key>>())
-            .or_else(|| message.name_of::<Publish<T>>())
-    }
 }
 
 /// A message that carries one item of topic `T`, together with the context

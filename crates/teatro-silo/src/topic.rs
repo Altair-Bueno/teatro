@@ -35,33 +35,34 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
-use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::Caller;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
 use teatro::InterfaceId;
 use teatro::LocalCaller;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Messenger;
 use teatro::NoReply;
 use teatro::OnSilo;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Receives;
 use teatro::Remote;
 use teatro::SiloOnly;
 use teatro::Undelivered;
 use teatro::Virtual;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Delivery;
 use teatro::system::Enlist;
 use teatro::system::Frame;
@@ -72,11 +73,9 @@ use teatro::system::Publish;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
-use teatro::system::StreamRequest;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
 use teatro::system::SubscribersApi;
-use teatro::system::SubscribersRequest;
 use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
@@ -102,6 +101,7 @@ use crate::host::Mail;
 /// virtual grain behind [`StreamApi`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(bound = ""))]
+#[derive(LocalDispatch, Dispatch)]
 pub struct Stream<T> {
     types: Vec<SubscriberType>,
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -165,6 +165,7 @@ impl<T: Topic> Virtual for Stream<T> {}
         deserialize = "J::Key: serde::Deserialize<'de>, R::Context: serde::Deserialize<'de>"
     ))
 )]
+#[derive(LocalDispatch, Dispatch)]
 pub struct Subscribers<T: Topic, J: GrainInterface, R: Delivery<T>> {
     subscribers: Vec<(J::Key, R::Context)>,
 }
@@ -219,54 +220,22 @@ impl<T: Topic, J: Receives<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> 
 
 /// The way from this silo to the subscribers of the streams of topic `T`,
 /// whatever their type: one pinned grain per silo, serving every stream.
-pub struct FanoutApi<T>(PhantomData<fn() -> T>);
-
-impl<T: Topic> GrainInterface for FanoutApi<T> {
-    const NAME: &'static str = "teatro.stream.fanout";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<TopicApi<T>>()];
-    type Key = T::Key;
-    type Request = FanoutRequest<T>;
-    type Placement = SiloOnly;
-}
-
-impl<T> fmt::Debug for FanoutApi<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FanoutApi")
-    }
-}
-
-/// Mailbox of [`FanoutApi`].
-pub enum FanoutRequest<T: Topic> {
-    /// See [`Spread`].
-    Spread(Spread<T>),
-    /// See [`Reaches`].
-    Reaches(Reaches),
-}
-
-impl<T: Topic> From<Spread<T>> for FanoutRequest<T> {
-    fn from(msg: Spread<T>) -> Self {
-        Self::Spread(msg)
-    }
-}
-
-impl<T: Topic> Accepts<Spread<T>> for FanoutApi<T> {}
-
-impl<T: Topic> From<Reaches> for FanoutRequest<T> {
-    fn from(msg: Reaches) -> Self {
-        Self::Reaches(msg)
-    }
-}
-
-impl<T: Topic> Accepts<Reaches> for FanoutApi<T> {}
-
-impl<T: Topic> fmt::Debug for FanoutRequest<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Spread(msg) => f.debug_tuple("Spread").field(msg).finish(),
-            Self::Reaches(msg) => f.debug_tuple("Reaches").field(msg).finish(),
-        }
-    }
+#[teatro::interface(
+    name = "teatro.stream.fanout",
+    version = 1,
+    key = T::Key,
+    placement = SiloOnly,
+    params = &[InterfaceId::of::<TopicApi<T>>()],
+)]
+pub trait FanoutApi<T: Topic> {
+    #[accepts]
+    #[local]
+    #[query]
+    fn spread(_: Spread<T>);
+    #[accepts]
+    #[local]
+    #[query]
+    fn reaches(_: Reaches);
 }
 
 /// Pass `item` on to the subscribers of every type in `types`.
@@ -301,6 +270,7 @@ type Forward<T, S, F> = fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) ->
 ///
 /// A silo without a network refuses subscribers of types its fanout does not
 /// know, as their items would go nowhere.
+#[derive(LocalDispatch, Dispatch)]
 pub struct Fanout<T: Topic, S: Silo, F> {
     types: HashMap<Fingerprint, Forward<T, S, F>>,
 }
@@ -405,6 +375,7 @@ async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl
 /// The silo's client of the cluster's topic backend for publishers: hands
 /// every item published on a stream of `T` to that stream's [`Stream`].
 /// Pin one on each silo, serving every key.
+#[derive(LocalDispatch, Dispatch)]
 pub struct Publisher<T>(PhantomData<fn() -> T>);
 
 impl<T> Default for Publisher<T> {
@@ -428,7 +399,8 @@ impl<T: Topic> Pinned for Publisher<T> {}
 
 macro_rules! flavor {
     (
-        $dispatch:ident,
+        $handle:ident,
+        $query:ident,
         $messenger:ident,
         $caller:ident,
         $on_silo:ident,
@@ -491,105 +463,67 @@ macro_rules! flavor {
             }
         }
 
-        impl<T, S, R> $dispatch<Cx<S, TopicApi<T>>, R> for Publisher<T>
+        impl<T, S> $query<Publish<T>, Cx<S, TopicApi<T>>> for Publisher<T>
         where
             T: Topic,
             S: Silo,
-            R: Respond<Publish<T>> $($send)*,
             Cx<S, TopicApi<T>>: $messenger<StreamApi<T>, Publish<T>>,
             $($common)*
         {
-            type Mailbox = Publish<T>;
-
-            fn access(_: &Publish<T>) -> Access {
-                Access::Read
-            }
-
-            async fn dispatch(
-                &mut self,
-                request: Publish<T>,
-                cx: &mut Cx<S, TopicApi<T>>,
-                responder: &mut R,
-            ) -> Result<(), NoReply> {
-                $dispatch::query(&*self, request, cx, responder)
-                    .await
-                    .unwrap_or(Ok(()))
-            }
-
             async fn query(
                 &self,
                 request: Publish<T>,
                 cx: &mut Cx<S, TopicApi<T>>,
-                responder: &mut R,
-            ) -> Result<Result<(), NoReply>, Publish<T>> {
+            ) -> Result<(), NoReply> {
                 let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
                 if $messenger::send(cx, &stream, request).await.is_err() {
-                    return Ok(Err(NoReply));
+                    return Err(NoReply);
                 }
-                Respond::<Publish<T>>::respond(responder, ());
-                Ok(Ok(()))
+                Ok(())
             }
         }
 
-        impl<T, S, R> $dispatch<Cx<S, StreamApi<T>>, R> for Stream<T>
+        impl<T, S> $handle<Enlist, Cx<S, StreamApi<T>>> for Stream<T>
         where
             T: Topic,
             S: Silo,
-            R: Respond<Publish<T>> + Respond<Enlist> $($send)*,
             Cx<S, StreamApi<T>>: $on_silo<FanoutApi<T>, Spread<T>> + $on_silo<FanoutApi<T>, Reaches>,
             $($common)*
         {
-            type Mailbox = StreamRequest<T>;
-
-            fn access(request: &StreamRequest<T>) -> Access {
-                match request {
-                    StreamRequest::Publish(_) => Access::Read,
-                    StreamRequest::Enlist(_) => Access::Write,
-                }
-            }
-
-            async fn dispatch(
+            async fn handle(
                 &mut self,
-                request: StreamRequest<T>,
+                Enlist(subscribers): Enlist,
                 cx: &mut Cx<S, StreamApi<T>>,
-                responder: &mut R,
             ) -> Result<(), NoReply> {
-                match request {
-                    StreamRequest::Enlist(Enlist(subscribers)) => {
-                        let stream = cx.id().key().clone();
-                        let reached = $on_silo::<FanoutApi<T>, Reaches>::call_local(
-                            cx,
-                            &stream,
-                            Reaches(subscribers),
-                        )
-                        .await?;
-                        if !reached {
-                            return Err(NoReply);
-                        }
-                        self.enlist(subscribers);
-                        Respond::<Enlist>::respond(responder, ());
-                        Ok(())
-                    }
-                    publish @ StreamRequest::Publish(_) => {
-                        $dispatch::query(&*self, publish, cx, responder)
-                            .await
-                            .unwrap_or(Ok(()))
-                    }
+                let stream = cx.id().key().clone();
+                let reached = $on_silo::<FanoutApi<T>, Reaches>::call_local(
+                    cx,
+                    &stream,
+                    Reaches(subscribers),
+                )
+                .await?;
+                if !reached {
+                    return Err(NoReply);
                 }
+                self.enlist(subscribers);
+                Ok(())
             }
+        }
 
+        impl<T, S> $query<Publish<T>, Cx<S, StreamApi<T>>> for Stream<T>
+        where
+            T: Topic,
+            S: Silo,
+            Cx<S, StreamApi<T>>: $on_silo<FanoutApi<T>, Spread<T>> + $on_silo<FanoutApi<T>, Reaches>,
+            $($common)*
+        {
             async fn query(
                 &self,
-                request: StreamRequest<T>,
+                Publish(item): Publish<T>,
                 cx: &mut Cx<S, StreamApi<T>>,
-                responder: &mut R,
-            ) -> Result<Result<(), NoReply>, StreamRequest<T>> {
-                let StreamRequest::Publish(Publish(item)) = request else {
-                    return Err(request);
-                };
-                Respond::<Publish<T>>::respond(responder, ());
+            ) -> Result<(), NoReply> {
                 if self.types.is_empty() {
-                    return Ok(Ok(()));
+                    return Ok(());
                 }
                 let stream = cx.id().key().clone();
                 let spread = Spread {
@@ -598,53 +532,43 @@ macro_rules! flavor {
                 };
                 let _fanout_gone =
                     $on_silo::<FanoutApi<T>, Spread<T>>::call_local(cx, &stream, spread).await;
-                Ok(Ok(()))
+                Ok(())
             }
         }
 
-        impl<T, S, R> $dispatch<Cx<S, FanoutApi<T>>, R> for Fanout<T, S, $task>
+        impl<T, S> $query<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, $task>
         where
             T: Topic<Item: Clone>,
             S: Route<SpawnApi<$task>>,
-            R: Respond<Spread<T>> + Respond<Reaches> $($send)*,
             CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
             $($common)*
             $($frames)*
         {
-            type Mailbox = FanoutRequest<T>;
-
-            fn access(_: &FanoutRequest<T>) -> Access {
-                Access::Read
-            }
-
-            async fn dispatch(
-                &mut self,
-                request: FanoutRequest<T>,
+            fn query(
+                &self,
+                Reaches(subscribers): Reaches,
                 cx: &mut Cx<S, FanoutApi<T>>,
-                responder: &mut R,
-            ) -> Result<(), NoReply> {
-                $dispatch::query(&*self, request, cx, responder)
-                    .await
-                    .unwrap_or(Ok(()))
+            ) -> impl Future<Output = Result<bool, NoReply>> $($send)* {
+                let reached = cx.silo().network().is_some()
+                    || self.types.contains_key(&subscribers.interface);
+                ready(Ok(reached))
             }
+        }
 
+        impl<T, S> $query<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, $task>
+        where
+            T: Topic<Item: Clone>,
+            S: Route<SpawnApi<$task>>,
+            CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+            $($common)*
+            $($frames)*
+        {
             async fn query(
                 &self,
-                request: FanoutRequest<T>,
+                Spread { item, types }: Spread<T>,
                 cx: &mut Cx<S, FanoutApi<T>>,
-                responder: &mut R,
-            ) -> Result<Result<(), NoReply>, FanoutRequest<T>> {
+            ) -> Result<(), NoReply> {
                 let silo = cx.silo();
-                let Spread { item, types } = match request {
-                    FanoutRequest::Spread(spread) => spread,
-                    FanoutRequest::Reaches(Reaches(subscribers)) => {
-                        let reached = silo.network().is_some()
-                            || self.types.contains_key(&subscribers.interface);
-                        Respond::<Reaches>::respond(responder, reached);
-                        return Ok(Ok(()));
-                    }
-                };
-                Respond::<Spread<T>>::respond(responder, ());
                 let stream = cx.id().key().clone();
                 let mut unknown = Vec::new();
                 for subscribers in types {
@@ -654,7 +578,7 @@ macro_rules! flavor {
                     }
                 }
                 let Some(me) = silo.network().map(|network| network.me.clone()) else {
-                    return Ok(Ok(()));
+                    return Ok(());
                 };
                 let item = Publish(item);
                 let frames: Vec<_> = unknown
@@ -665,77 +589,73 @@ macro_rules! flavor {
                 for frame in frames {
                     let _ingress_gone = client.$receive(me.clone(), frame).await;
                 }
-                Ok(Ok(()))
+                Ok(())
             }
         }
 
-        impl<T, S, J, M, R> $dispatch<Cx<S, SubscribersApi<T, J, M>>, R> for Subscribers<T, J, M>
+        impl<T, S, J, M> $handle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+            for Subscribers<T, J, M>
         where
             T: Topic<Item: Clone>,
             S: Route<J> + Route<SpawnApi<$task>>,
             J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
             M: Delivery<T> + Message<Reply: Send>,
-            R: Respond<Subscribe<J::Key, M::Context>>
-                + Respond<Unsubscribe<J::Key>>
-                + Respond<Publish<T>>
-                $($send)*,
             Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
             $($common)*
             $($deliver)*
         {
-            type Mailbox = SubscribersRequest<T, J::Key, M::Context>;
-
-            fn access(request: &SubscribersRequest<T, J::Key, M::Context>) -> Access {
-                match request {
-                    SubscribersRequest::Publish(_) => Access::Read,
-                    SubscribersRequest::Subscribe(_) | SubscribersRequest::Unsubscribe(_) => {
-                        Access::Write
-                    }
-                }
-            }
-
-            async fn dispatch(
+            async fn handle(
                 &mut self,
-                request: SubscribersRequest<T, J::Key, M::Context>,
+                Subscribe { subscriber, context }: Subscribe<J::Key, M::Context>,
                 cx: &mut Cx<S, SubscribersApi<T, J, M>>,
-                responder: &mut R,
             ) -> Result<(), NoReply> {
-                match request {
-                    SubscribersRequest::Subscribe(Subscribe { subscriber, context }) => {
-                        let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
-                        let enlist = Enlist(SubscriberType::of::<T, J, M>());
-                        $caller::call(cx, &stream, enlist)
-                            .await
-                            .map_err(|_| NoReply)?
-                            .await?;
-                        self.subscribe(subscriber, context);
-                        Respond::<Subscribe<J::Key, M::Context>>::respond(responder, ());
-                        Ok(())
-                    }
-                    SubscribersRequest::Unsubscribe(Unsubscribe { subscriber }) => {
-                        self.unsubscribe(&subscriber);
-                        Respond::<Unsubscribe<J::Key>>::respond(responder, ());
-                        Ok(())
-                    }
-                    publish @ SubscribersRequest::Publish(_) => {
-                        $dispatch::query(&*self, publish, cx, responder)
-                            .await
-                            .unwrap_or(Ok(()))
-                    }
-                }
+                let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
+                let enlist = Enlist(SubscriberType::of::<T, J, M>());
+                $caller::call(cx, &stream, enlist)
+                    .await
+                    .map_err(|_| NoReply)?
+                    .await?;
+                self.subscribe(subscriber, context);
+                Ok(())
             }
+        }
 
+        impl<T, S, J, M> $handle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
+            for Subscribers<T, J, M>
+        where
+            T: Topic<Item: Clone>,
+            S: Route<J> + Route<SpawnApi<$task>>,
+            J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
+            M: Delivery<T> + Message<Reply: Send>,
+            Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
+            $($common)*
+            $($deliver)*
+        {
+            fn handle(
+                &mut self,
+                Unsubscribe { subscriber }: Unsubscribe<J::Key>,
+                _: &mut Cx<S, SubscribersApi<T, J, M>>,
+            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
+                self.unsubscribe(&subscriber);
+                ready(Ok(()))
+            }
+        }
+
+        impl<T, S, J, M> $query<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M>
+        where
+            T: Topic<Item: Clone>,
+            S: Route<J> + Route<SpawnApi<$task>>,
+            J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
+            M: Delivery<T> + Message<Reply: Send>,
+            Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
+            $($common)*
+            $($deliver)*
+        {
             fn query(
                 &self,
-                request: SubscribersRequest<T, J::Key, M::Context>,
+                Publish(item): Publish<T>,
                 cx: &mut Cx<S, SubscribersApi<T, J, M>>,
-                responder: &mut R,
-            ) -> impl Future<
-                Output = Result<Result<(), NoReply>, SubscribersRequest<T, J::Key, M::Context>>,
-            > $($send)* {
-                let SubscribersRequest::Publish(Publish(item)) = request else {
-                    return ready(Err(request));
-                };
+            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
                 let silo = cx.silo();
                 for (subscriber, context) in &self.subscribers {
                     let subscriber = GrainId::<J>::new(subscriber.clone());
@@ -760,8 +680,7 @@ macro_rules! flavor {
                     let task: $task = Box::pin(delivering);
                     run(silo, task);
                 }
-                Respond::<Publish<T>>::respond(responder, ());
-                ready(Ok(Ok(())))
+                ready(Ok(()))
             }
         }
 
@@ -818,7 +737,8 @@ macro_rules! flavor {
 }
 
 flavor!(
-    LocalDispatch,
+    LocalHandle,
+    LocalQuery,
     LocalMessenger,
     LocalCaller,
     LocalOnSilo,
@@ -835,7 +755,8 @@ flavor!(
 );
 
 flavor!(
-    Dispatch,
+    Handle,
+    Query,
     Messenger,
     Caller,
     OnSilo,

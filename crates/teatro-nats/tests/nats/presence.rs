@@ -10,12 +10,10 @@ use async_nats::jetstream;
 use duplicate::duplicate;
 use futures_util::StreamExt as _;
 use teatro::Grain;
+use teatro::Handle;
+use teatro::LocalHandle;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Silos;
@@ -42,7 +40,8 @@ use crate::tally::Bump;
 
 /// A silo's stream of silo presence: hands every item to the test, and
 /// refuses the first few.
-#[derive(Default)]
+#[derive(Default, teatro::LocalDispatch, teatro::Dispatch)]
+#[dispatch(writes)]
 pub(crate) struct Watcher {
     pub(crate) seen: Option<UnboundedSender<Presence<Peer>>>,
     pub(crate) refusals: usize,
@@ -66,25 +65,15 @@ impl Pinned for Watcher {}
 
 duplicate! {
 [
-    dispatch_trait maybe_send;
-    [LocalDispatch] [];
-    [Dispatch] [+ Send];
+    handle_trait maybe_send;
+    [LocalHandle] [];
+    [Handle] [+ Send];
 ]
-impl<C, R> dispatch_trait<C, R> for Watcher
-where
-    R: Respond<Publish<Silos<Peer>>>,
-{
-    type Mailbox = Publish<Silos<Peer>>;
-
-    fn access(_: &Publish<Silos<Peer>>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+impl<C> handle_trait<Publish<Silos<Peer>>, C> for Watcher {
+    fn handle(
         &mut self,
         Publish(presence): Publish<Silos<Peer>>,
         _: &mut C,
-        responder: &mut R,
     ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
         if let Some(seen) = &self.seen {
             let _test_gone = seen.send(presence);
@@ -93,19 +82,8 @@ where
             self.refusals = left;
             Err(NoReply)
         } else {
-            responder.respond(());
             Ok(())
         })
-    }
-
-    fn query(
-        &self,
-        request: Publish<Silos<Peer>>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, Publish<Silos<Peer>>>> maybe_send
-    {
-        ready(Err(request))
     }
 }}
 

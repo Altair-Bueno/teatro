@@ -1518,6 +1518,7 @@ fn a_device_no_silo_is_known_to_host_is_undelivered() {
 
 #[test]
 fn an_offline_device_yields_a_dead_letter_received_by_the_topic_silo() {
+    type Letters = <TopicApi<DeadLetters> as GrainInterface>::Request;
     let to_edge = Wire::default();
     let to_topics = Wire::default();
     let mut cloud = InstallationCx::new(cloud_silo(&to_edge, &to_topics));
@@ -1537,7 +1538,7 @@ fn an_offline_device_yields_a_dead_letter_received_by_the_topic_silo() {
 
     assert_eq!(result, Err(InstallationError::DeviceUnreachable));
     assert!(to_edge.pop().is_none());
-    let Publish(letter) = router.inbox.pop_front().unwrap().request;
+    let Letters::Publish(Publish(letter)) = router.inbox.pop_front().unwrap().request;
     assert_eq!(letter.message, SetPower { power: Power::On });
     assert_eq!(letter.device, DeviceId(9));
 }

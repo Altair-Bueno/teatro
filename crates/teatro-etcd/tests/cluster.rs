@@ -29,19 +29,16 @@ use teatro::GrainId;
 use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
+use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::Virtual;
-use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -182,6 +179,8 @@ type Gated = <StdChannels as Channels>::Receiver<NoReply>;
 /// The silo's stream of silo presence, handing every item to the test once
 /// its gate lets it: every error sent through the gate fails one item, and
 /// the rest pass once it closes.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[dispatch(writes)]
 struct Watcher {
     seen: Seen,
     gated: Gated,
@@ -196,25 +195,15 @@ impl Pinned for Watcher {}
 
 duplicate! {
 [
-    dispatch_trait maybe_send;
-    [LocalDispatch] [];
-    [Dispatch] [+ Send];
+    handle_trait maybe_send;
+    [LocalHandle] [];
+    [Handle] [+ Send];
 ]
-impl<C, R> dispatch_trait<C, R> for Watcher
-where
-    R: Respond<Publish<Silos<KitPeer>>> maybe_send,
-{
-    type Mailbox = Publish<Silos<KitPeer>>;
-
-    fn access(_: &Publish<Silos<KitPeer>>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+impl<C> handle_trait<Publish<Silos<KitPeer>>, C> for Watcher {
+    fn handle(
         &mut self,
         Publish(presence): Publish<Silos<KitPeer>>,
         _: &mut C,
-        responder: &mut R,
     ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
         let Self { seen, gated } = self;
         async move {
@@ -222,18 +211,8 @@ where
                 return Err(failure);
             }
             let _gone = StdChannels::try_send(seen, presence);
-            Respond::<Publish<Silos<KitPeer>>>::respond(responder, ());
             Ok(())
         }
-    }
-
-    fn query(
-        &self,
-        request: Publish<Silos<KitPeer>>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, Publish<Silos<KitPeer>>>> maybe_send {
-        ready(Err(request))
     }
 }}
 
