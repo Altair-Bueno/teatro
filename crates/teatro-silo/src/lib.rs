@@ -92,6 +92,7 @@ pub mod reexport {
     pub use teatro::GrainInterface;
     pub use teatro::Interfaces;
     pub use teatro::runtime::Also;
+    pub use teatro::system::TimerApi;
 }
 mod spawner;
 mod topic;

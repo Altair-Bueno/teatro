@@ -23,7 +23,6 @@ use cloud_to_things_api::Telemetry;
 use cloud_to_things_edge::device::ConfiguredDevices;
 use cloud_to_things_edge::device::Device;
 use cloud_to_things_edge::device::DeviceConfig;
-use cloud_to_things_edge::device::DeviceMail;
 use cloud_to_things_edge::device::HvacBus;
 use cloud_to_things_edge::sensor::Sensor;
 use cloud_to_things_runtime::Deployment;
@@ -78,7 +77,7 @@ silo! {
         devices: DeviceApi as Device,
         device_settings: DeviceSettingsApi,
         device_store: StoreApi<Device>,
-        device_timers: TimerApi<DeviceApi, DeviceMail>,
+        device_timers: TimerApi<DeviceApi, _>,
         sensors: SensorApi as Sensor,
         sensor_store: StoreApi<Sensor>,
         sensor_timers: TimerApi<SensorApi>,

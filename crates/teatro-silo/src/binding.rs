@@ -227,13 +227,17 @@ pub trait Route<I: GrainInterface>: Silo {
 
 /// Implements [`Route`] for a silo, one interface per field that holds its
 /// [`Host`]. `as Grain` names the grain hosted there when it implements
-/// other interfaces too, with `Interfaces`.
+/// other interfaces too, with `Interfaces`. `TimerApi<Api, _>` routes the
+/// timers of `Api`, which hold what the silo's route of `Api` carries: the
+/// macro matches `TimerApi` by that name, and a timer route under any other
+/// spells its mail, `Mail<Api, Self>`.
 ///
 /// ```ignore
 /// routes!(Node {
 ///     CounterApi => counters,
 ///     SpawnApi<SendTask> => spawner,
 ///     DeviceApi => devices as Device,
+///     TimerApi<DeviceApi, _> => device_timers,
 /// });
 /// routes!(impl<B: Binding> Kit<B> {
 ///     CounterApi => counters,
@@ -375,6 +379,13 @@ pub trait Route<I: GrainInterface>: Silo {
 #[macro_export]
 macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
+    (@each [$($generics:tt)*] $silo:ty; TimerApi<$target:ty, _> => $field:ident $(, $($rest:tt)*)?) => {
+        $crate::routes!(
+            @each [$($generics)*] $silo;
+            $crate::reexport::TimerApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field
+        );
+        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    };
     (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident as $grain:ty $(, $($rest:tt)*)?) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$grain as $crate::reexport::Interfaces>::Mailbox;

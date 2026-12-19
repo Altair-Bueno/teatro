@@ -166,19 +166,60 @@ where
 /// Declares a silo: its struct, with one host per interface besides its
 /// `binding`, `config` and `network`, and the routes to those hosts.
 /// `as Grain` after an interface names the grain hosted there when it
-/// implements other interfaces too.
+/// implements other interfaces too, and `TimerApi<Api, _>` hosts the timers
+/// of `Api`, which hold what the silo's route of `Api` carries.
 #[macro_export]
 macro_rules! silo {
-    (@host $interface:ty) => {
-        $crate::reexports::teatro_silo::Host<$interface, Self>
+    (
+        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
+        $field:ident: TimerApi<$target:ty, _> $(, $($rest:tt)*)?
+    ) => {
+        $crate::silo!(
+            @fields $head
+            [$($hosts)* $field: $crate::reexports::teatro_silo::Host<
+                $crate::reexports::teatro::system::TimerApi<
+                    $target,
+                    $crate::reexports::teatro_silo::Mail<$target, Self>,
+                >,
+                Self,
+            >,]
+            [$($routes)* TimerApi<$target, _> => $field,]
+            $($($rest)*)?
+        );
     };
-    (@host $interface:ty as $grain:ty) => {
-        $crate::reexports::teatro_silo::Host<$interface, Self, <$grain as $crate::reexports::teatro::Interfaces>::Mailbox>
+    (
+        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
+        $field:ident: $interface:ty as $grain:ty $(, $($rest:tt)*)?
+    ) => {
+        $crate::silo!(
+            @fields $head
+            [$($hosts)* $field: $crate::reexports::teatro_silo::Host<
+                $interface,
+                Self,
+                <$grain as $crate::reexports::teatro::Interfaces>::Mailbox,
+            >,]
+            [$($routes)* $interface => $field as $grain,]
+            $($($rest)*)?
+        );
+    };
+    (
+        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
+        $field:ident: $interface:ty $(, $($rest:tt)*)?
+    ) => {
+        $crate::silo!(
+            @fields $head
+            [$($hosts)* $field: $crate::reexports::teatro_silo::Host<$interface, Self>,]
+            [$($routes)* $interface => $field,]
+            $($($rest)*)?
+        );
     };
     (
         $(#[$meta:meta])*
-        $name:ident on $binding:ty { $($field:ident: $interface:ty $(as $grain:ty)?),+ $(,)? }
+        $name:ident on $binding:ty { $($fields:tt)+ }
     ) => {
+        $crate::silo!(@fields [$(#[$meta])* $name $binding] [] [] $($fields)+);
+    };
+    (@fields [$(#[$meta:meta])* $name:ident $binding:ty] [$($hosts:tt)*] [$($routes:tt)*]) => {
         $(#[$meta])*
         pub struct $name {
             binding: $binding,
@@ -187,7 +228,7 @@ macro_rules! silo {
             undelivered: $crate::reexports::tokio::sync::mpsc::UnboundedSender<
                 $crate::reexports::teatro_silo::Undeliverable<$crate::reexports::teatro_tonic::Peer>,
             >,
-            $($field: $crate::silo!(@host $interface $(as $grain)?),)+
+            $($hosts)*
         }
 
         impl core::fmt::Debug for $name {
@@ -241,6 +282,6 @@ macro_rules! silo {
             }
         }
 
-        $crate::reexports::teatro_silo::routes!($name { $($interface => $field $(as $grain)?),+ });
+        $crate::reexports::teatro_silo::routes!($name { $($routes)* });
     };
 }

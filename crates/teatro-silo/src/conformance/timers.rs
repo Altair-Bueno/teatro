@@ -207,7 +207,7 @@ crate::routes!(impl<B: Binding> Tower<B> {
     SpawnApi<LocalTask> => spawner,
     BellApi => bells as Bell,
     StoreApi<Bell> => store,
-    TimerApi<BellApi, BellMail> => timers,
+    TimerApi<BellApi, _> => timers,
 });
 
 /// Time between deliveries of the periodic timers.
