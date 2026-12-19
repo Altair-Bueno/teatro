@@ -210,3 +210,35 @@ pub trait Route<I: GrainInterface>: Silo {
     /// Where requests for grains of `I` go.
     fn host(&self) -> &Host<I, Self>;
 }
+
+/// Implements [`Route`] for a silo, one interface per field that holds its
+/// [`Host`].
+///
+/// ```ignore
+/// routes!(Node {
+///     CounterApi => counters,
+///     SpawnApi<SendTask> => spawner,
+/// });
+/// routes!(impl<B: Binding> Kit<B> {
+///     CounterApi => counters,
+/// });
+/// ```
+#[macro_export]
+macro_rules! routes {
+    (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
+    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(, $($rest:tt)*)?) => {
+        impl<$($generics)*> $crate::Route<$interface> for $silo {
+            fn host(&self) -> &$crate::Host<$interface, Self> {
+                &self.$field
+            }
+        }
+
+        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    };
+    (impl<$($param:ident $(: $bound:path)?),* $(,)?> $silo:ty { $($routes:tt)* }) => {
+        $crate::routes!(@each [$($param $(: $bound)?),*] $silo; $($routes)*);
+    };
+    ($silo:ty { $($routes:tt)* }) => {
+        $crate::routes!(@each [] $silo; $($routes)*);
+    };
+}
