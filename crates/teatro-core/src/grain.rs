@@ -432,7 +432,7 @@ impl Activated {
 }
 
 impl Message for Activated {
-    const NAME: &'static str = "teatro.activated";
+    const NAME: &'static str = "_teatro.activated";
     type Reply = ();
 }
 
@@ -444,7 +444,7 @@ impl Message for Activated {
 pub enum LifecycleApi {}
 
 impl GrainInterface for LifecycleApi {
-    const NAME: &'static str = "teatro.lifecycle";
+    const NAME: &'static str = "_teatro.lifecycle";
     const VERSION: u16 = 1;
     type Key = ();
     type Request = Activated;

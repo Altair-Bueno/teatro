@@ -208,7 +208,7 @@ enum Request<Q> {
 pub struct Fired;
 
 impl Message for Fired {
-    const NAME: &'static str = "teatro.test.fired";
+    const NAME: &'static str = "_teatro.test.fired";
     type Reply = ();
 }
 

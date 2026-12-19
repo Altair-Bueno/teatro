@@ -8,7 +8,7 @@ use teatro_core::SiloOnly;
 /// pool when `F: Send`, the current thread otherwise.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.spawn",
+    name = "_teatro.spawn",
     version = 1,
     key = (),
     placement = SiloOnly,
@@ -29,6 +29,6 @@ impl<F> fmt::Debug for Spawn<F> {
 }
 
 impl<F: Future<Output = ()> + 'static> Message for Spawn<F> {
-    const NAME: &'static str = "teatro.spawn.spawn";
+    const NAME: &'static str = "_teatro.spawn.spawn";
     type Reply = ();
 }

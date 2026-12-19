@@ -79,7 +79,7 @@ impl<T: Topic<Item: PartialEq>> PartialEq for Publish<T> {
 impl<T: Topic<Item: Eq>> Eq for Publish<T> {}
 
 impl<T: Topic> Message for Publish<T> {
-    const NAME: &'static str = "teatro.topic.publish";
+    const NAME: &'static str = "_teatro.topic.publish";
     type Reply = ();
 }
 
@@ -91,7 +91,7 @@ impl<T: Topic> Message for Publish<T> {
 /// [`SubscriberType`], so a stream runs on silos built without some of them.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.stream",
+    name = "_teatro.stream",
     version = 1,
     key = T::Key,
     placement = Anywhere,
@@ -141,7 +141,7 @@ impl SubscriberType {
 pub struct Enlist(pub SubscriberType);
 
 impl Message for Enlist {
-    const NAME: &'static str = "teatro.stream.enlist";
+    const NAME: &'static str = "_teatro.stream.enlist";
     type Reply = ();
 }
 
@@ -152,7 +152,7 @@ impl Message for Enlist {
 /// other grain's, so they last as long as the silo's store keeps them.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.subscribers",
+    name = "_teatro.subscribers",
     version = 1,
     key = T::Key,
     placement = Anywhere,
@@ -194,7 +194,7 @@ pub struct Subscribe<K, C> {
 }
 
 impl<K: 'static, C: 'static> Message for Subscribe<K, C> {
-    const NAME: &'static str = "teatro.subscribers.subscribe";
+    const NAME: &'static str = "_teatro.subscribers.subscribe";
     type Reply = ();
 }
 
@@ -207,7 +207,7 @@ pub struct Unsubscribe<K> {
 }
 
 impl<K: 'static> Message for Unsubscribe<K> {
-    const NAME: &'static str = "teatro.subscribers.unsubscribe";
+    const NAME: &'static str = "_teatro.subscribers.unsubscribe";
     type Reply = ();
 }
 

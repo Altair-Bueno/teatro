@@ -156,7 +156,7 @@ pub struct Frame<B, P> {
 /// a stale delivery.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.link",
+    name = "_teatro.link",
     version = 1,
     key = P,
     placement = SiloOnly,
@@ -178,7 +178,7 @@ pub struct Transmit<B, P>(pub Frame<B, P>);
 pub struct Refused;
 
 impl<B: 'static, P: 'static> Message for Transmit<B, P> {
-    const NAME: &'static str = "teatro.link.transmit";
+    const NAME: &'static str = "_teatro.link.transmit";
     type Reply = Result<(), Refused>;
 }
 
@@ -192,7 +192,7 @@ impl<B: 'static, P: 'static> Message for Transmit<B, P> {
 /// task of its own, and sends each frame here.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.ingress",
+    name = "_teatro.ingress",
     version = 1,
     key = (),
     placement = SiloOnly,
@@ -241,7 +241,7 @@ pub struct Undeliverable<P> {
 }
 
 impl<P: 'static> Message for Undeliverable<P> {
-    const NAME: &'static str = "teatro.ingress.undelivered";
+    const NAME: &'static str = "_teatro.ingress.undelivered";
     type Reply = ();
 }
 
@@ -255,6 +255,6 @@ pub struct Receive<B, P> {
 }
 
 impl<B: 'static, P: 'static> Message for Receive<B, P> {
-    const NAME: &'static str = "teatro.ingress.receive";
+    const NAME: &'static str = "_teatro.ingress.receive";
     type Reply = ();
 }

@@ -73,7 +73,7 @@ use crate::host::Stopper;
 /// activation ends; when another silo holds the grain, or the grain cannot
 /// live here, it sends senders to that silo and remembers it.
 #[teatro::interface(
-    name = "teatro.activator",
+    name = "_teatro.activator",
     version = 1,
     key = (),
     placement = SiloOnly,
@@ -107,7 +107,7 @@ pub trait ActivatorApi<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInter
 /// started if there is none or its mailbox closed, or the silo holding it.
 /// `reply` is dropped unanswered when the message can go nowhere.
 #[derive(Message)]
-#[message(name = "teatro.activator.resolve", reply = ())]
+#[message(name = "_teatro.activator.resolve", reply = ())]
 pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
     /// The grain to reach.
     pub key: I::Key,
@@ -131,7 +131,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
 /// The activation `generation` of `key` ended: the activator forgets it
 /// unless a newer one replaced it.
 #[derive(Message)]
-#[message(name = "teatro.activator.retired", reply = ())]
+#[message(name = "_teatro.activator.retired", reply = ())]
 pub struct Retired<I: GrainInterface> {
     /// The grain of the activation.
     pub key: I::Key,
@@ -152,7 +152,7 @@ impl<I: GrainInterface> fmt::Debug for Retired<I> {
 /// clone of `done` until it ends, and every later [`Resolve`] is dropped
 /// unanswered.
 #[derive(Message)]
-#[message(name = "teatro.activator.drain", reply = ())]
+#[message(name = "_teatro.activator.drain", reply = ())]
 pub struct Drain<S: Silo> {
     /// Dropped by the activator, and by every activation once it ends.
     pub done: Done<S>,
@@ -179,7 +179,7 @@ pub enum Settlement<P> {
 
 /// The directory answered a claim or a lookup of `key`.
 #[derive(Message)]
-#[message(name = "teatro.activator.settled", reply = ())]
+#[message(name = "_teatro.activator.settled", reply = ())]
 pub struct Settled<I: GrainInterface, S: Silo> {
     /// The grain asked about.
     pub key: I::Key,
@@ -199,7 +199,7 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Settled<I, S> {
 /// The link to `peer` refused a message to `key`: forget that `peer` holds
 /// it.
 #[derive(Message)]
-#[message(name = "teatro.activator.evict", reply = ())]
+#[message(name = "_teatro.activator.evict", reply = ())]
 pub struct Evict<I: GrainInterface, S: Silo> {
     /// The grain.
     pub key: I::Key,
@@ -219,7 +219,7 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Evict<I, S> {
 /// Another silo found that `peer` holds `key`: remember it, unless the
 /// grain runs or is being placed here.
 #[derive(Message)]
-#[message(name = "teatro.activator.relocated", reply = ())]
+#[message(name = "_teatro.activator.relocated", reply = ())]
 pub struct Relocated<I: GrainInterface, S: Silo> {
     /// The grain.
     pub key: I::Key,
@@ -240,7 +240,7 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Relocated<I, S> {
 /// grains: retire every activation, and forget where other silos hold
 /// grains. The next request claims its grain again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
-#[message(name = "teatro.activator.fence", reply = ())]
+#[message(name = "_teatro.activator.fence", reply = ())]
 pub struct Fence;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

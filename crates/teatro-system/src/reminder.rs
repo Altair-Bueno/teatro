@@ -73,7 +73,7 @@ pub enum Schedule {
 /// nobody can deliver them may collapse into a single late one.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.reminder",
+    name = "_teatro.reminder",
     version = 1,
     key = (GrainId<I>, ReminderName),
     placement = SiloOnly,
@@ -102,7 +102,7 @@ pub struct Register<B> {
 }
 
 impl<B: 'static> Message for Register<B> {
-    const NAME: &'static str = "teatro.reminder.register";
+    const NAME: &'static str = "_teatro.reminder.register";
     type Reply = ();
 }
 
@@ -111,7 +111,7 @@ impl<B: 'static> Message for Register<B> {
 pub struct Unregister;
 
 impl Message for Unregister {
-    const NAME: &'static str = "teatro.reminder.unregister";
+    const NAME: &'static str = "_teatro.reminder.unregister";
     type Reply = ();
 }
 

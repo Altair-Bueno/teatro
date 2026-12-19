@@ -23,7 +23,7 @@ use crate::Topic;
 /// at once, and its claims fail, instead of when its lease runs out.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.directory",
+    name = "_teatro.directory",
     version = 1,
     key = (),
     placement = SiloOnly,
@@ -80,7 +80,7 @@ pub struct Renew {
 }
 
 impl Message for Renew {
-    const NAME: &'static str = "teatro.directory.renew";
+    const NAME: &'static str = "_teatro.directory.renew";
     type Reply = Result<(), Lapsed>;
 }
 
@@ -91,7 +91,7 @@ impl Message for Renew {
 pub struct Leave;
 
 impl Message for Leave {
-    const NAME: &'static str = "teatro.directory.leave";
+    const NAME: &'static str = "_teatro.directory.leave";
     type Reply = ();
 }
 
@@ -115,7 +115,7 @@ pub struct Advertise<B> {
 }
 
 impl<B: 'static> Message for Advertise<B> {
-    const NAME: &'static str = "teatro.directory.advertise";
+    const NAME: &'static str = "_teatro.directory.advertise";
     type Reply = Result<(), Lapsed>;
 }
 
@@ -168,7 +168,7 @@ impl<B: fmt::Debug, P> fmt::Debug for Claim<B, P> {
 }
 
 impl<B: 'static, P: 'static> Message for Claim<B, P> {
-    const NAME: &'static str = "teatro.directory.claim";
+    const NAME: &'static str = "_teatro.directory.claim";
     type Reply = Result<(), Claimed<P>>;
 }
 
@@ -182,7 +182,7 @@ pub struct Release<B> {
 }
 
 impl<B: 'static> Message for Release<B> {
-    const NAME: &'static str = "teatro.directory.release";
+    const NAME: &'static str = "_teatro.directory.release";
     type Reply = ();
 }
 
@@ -225,7 +225,7 @@ impl<B: fmt::Debug, P> fmt::Debug for Locate<B, P> {
 }
 
 impl<B: 'static, P: 'static> Message for Locate<B, P> {
-    const NAME: &'static str = "teatro.directory.locate";
+    const NAME: &'static str = "_teatro.directory.locate";
     type Reply = Option<P>;
 }
 
@@ -288,7 +288,7 @@ impl<P> fmt::Debug for Silos<P> {
 }
 
 impl<P: 'static> Topic for Silos<P> {
-    const NAMESPACE: &'static str = "teatro.silos";
+    const NAMESPACE: &'static str = "_teatro.silos";
     type Key = ();
     type Item = Presence<P>;
 }

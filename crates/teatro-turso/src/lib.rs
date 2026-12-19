@@ -146,7 +146,7 @@ impl DatabaseConfig {
 /// contending for SQLite's write lock.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.turso.database",
+    name = "_teatro.turso.database",
     version = 1,
     key = (),
     placement = SiloOnly,
@@ -190,7 +190,7 @@ impl RowId {
 pub struct LoadRow(pub RowId);
 
 impl Message for LoadRow {
-    const NAME: &'static str = "teatro.turso.database.load";
+    const NAME: &'static str = "_teatro.turso.database.load";
     type Reply = Option<(Vec<u8>, ETag)>;
 }
 
@@ -208,7 +208,7 @@ pub struct SaveRow {
 }
 
 impl Message for SaveRow {
-    const NAME: &'static str = "teatro.turso.database.save";
+    const NAME: &'static str = "_teatro.turso.database.save";
     type Reply = Result<ETag, Conflict>;
 }
 
@@ -223,7 +223,7 @@ pub struct ClearRow {
 }
 
 impl Message for ClearRow {
-    const NAME: &'static str = "teatro.turso.database.clear";
+    const NAME: &'static str = "_teatro.turso.database.clear";
     type Reply = Result<(), Conflict>;
 }
 

@@ -232,7 +232,7 @@ fn awaited_calls_hold_the_turns_they_cause() {
 fn turns_hold_the_saves_they_wait_for() {
     let trace = Trace::of(kit::virtual_grains_start_from_default_and_keep_writes);
     assert!(trace.spans.iter().any(|span| {
-        span.is("store", "teatro.store.save")
+        span.is("store", "_teatro.store.save")
             && span.get("grain") == Some("kit.counter")
             && trace.leads_back(span, |span| span.is("receive", "kit.counter.add"))
     }));
@@ -296,8 +296,8 @@ fn renewed_advertisements_open_no_turn() {
     let renewed: Vec<_> = trace
         .spans
         .iter()
-        .filter(|span| span.get("grain") == Some("teatro.directory"))
-        .filter(|span| span.get("request") == Some("teatro.directory.advertise"))
+        .filter(|span| span.get("grain") == Some("_teatro.directory"))
+        .filter(|span| span.get("request") == Some("_teatro.directory.advertise"))
         .collect();
     assert!(renewed.is_empty(), "{renewed:?}");
 }
@@ -305,7 +305,7 @@ fn renewed_advertisements_open_no_turn() {
 #[test]
 fn activations_name_the_turn_they_start_with() {
     let trace = Trace::of(kit::virtual_grains_start_from_default_and_keep_writes);
-    let first = trace.find("receive", "teatro.activated");
+    let first = trace.find("receive", "_teatro.activated");
     assert_eq!(first.get("grain"), Some("kit.counter"));
 }
 
@@ -313,11 +313,11 @@ fn activations_name_the_turn_they_start_with() {
 fn the_engines_own_messages_open_no_turn() {
     let trace = Trace::of(kit::calls_reach_grains_on_other_silos::<Harness>);
     let engine = [
-        "teatro.activator",
-        "teatro.spawn",
-        "teatro.calls",
-        "teatro.ingress",
-        "teatro.link",
+        "_teatro.activator",
+        "_teatro.spawn",
+        "_teatro.calls",
+        "_teatro.ingress",
+        "_teatro.link",
     ];
     let opened: Vec<_> = trace
         .spans

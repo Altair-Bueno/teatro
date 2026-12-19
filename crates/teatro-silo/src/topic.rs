@@ -221,7 +221,7 @@ impl<T: Topic, J: Receives<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> 
 /// The way from this silo to the subscribers of the streams of topic `T`,
 /// whatever their type: one pinned grain per silo, serving every stream.
 #[teatro::interface(
-    name = "teatro.stream.fanout",
+    name = "_teatro.stream.fanout",
     version = 1,
     key = T::Key,
     placement = SiloOnly,
@@ -240,7 +240,7 @@ pub trait FanoutApi<T: Topic> {
 
 /// Pass `item` on to the subscribers of every type in `types`.
 #[derive(Message)]
-#[message(name = "teatro.stream.fanout.spread", reply = ())]
+#[message(name = "_teatro.stream.fanout.spread", reply = ())]
 pub struct Spread<T: Topic> {
     item: T::Item,
     types: Vec<SubscriberType>,
@@ -257,7 +257,7 @@ impl<T: Topic> fmt::Debug for Spread<T> {
 /// Whether items can get from this silo to subscribers of this type: the silo
 /// knows the type, or has peers that may.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "teatro.stream.fanout.reaches", reply = bool)]
+#[message(name = "_teatro.stream.fanout.reaches", reply = bool)]
 pub struct Reaches(SubscriberType);
 
 /// Builds the task handing an item of a stream to the subscribers of one

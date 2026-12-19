@@ -22,7 +22,7 @@ use teatro_core::Virtual;
 /// next save.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.store",
+    name = "_teatro.store",
     version = 1,
     key = GrainId<G::Interface>,
     placement = SiloOnly,
@@ -73,7 +73,7 @@ impl<G> fmt::Debug for Load<G> {
 }
 
 impl<G: Virtual> Message for Load<G> {
-    const NAME: &'static str = "teatro.store.load";
+    const NAME: &'static str = "_teatro.store.load";
     type Reply = Option<(G, ETag)>;
 }
 
@@ -99,7 +99,7 @@ pub struct Saved<G> {
 }
 
 impl<G: Virtual> Message for Save<G> {
-    const NAME: &'static str = "teatro.store.save";
+    const NAME: &'static str = "_teatro.store.save";
     type Reply = Saved<G>;
 }
 
@@ -130,6 +130,6 @@ impl<G> fmt::Debug for Clear<G> {
 }
 
 impl<G: Virtual> Message for Clear<G> {
-    const NAME: &'static str = "teatro.store.clear";
+    const NAME: &'static str = "_teatro.store.clear";
     type Reply = Result<(), Conflict>;
 }

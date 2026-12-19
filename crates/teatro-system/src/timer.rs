@@ -25,7 +25,7 @@ use teatro_core::runtime::Pick;
 /// deliveries that must survive restarts.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "teatro.timer",
+    name = "_teatro.timer",
     version = 1,
     key = (GrainId<I>, &'static str),
     placement = SiloOnly,
@@ -74,7 +74,7 @@ impl<I: GrainInterface, Q> fmt::Debug for Start<I, Q> {
 }
 
 impl<I: GrainInterface, Q: 'static> Message for Start<I, Q> {
-    const NAME: &'static str = "teatro.timer.start";
+    const NAME: &'static str = "_teatro.timer.start";
     type Reply = ();
 }
 
@@ -83,7 +83,7 @@ impl<I: GrainInterface, Q: 'static> Message for Start<I, Q> {
 pub struct Stop;
 
 impl Message for Stop {
-    const NAME: &'static str = "teatro.timer.stop";
+    const NAME: &'static str = "_teatro.timer.stop";
     type Reply = ();
 }
 

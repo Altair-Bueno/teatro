@@ -29,7 +29,7 @@ use crate::host::ReplySender;
 ///
 /// Both go through the same mailbox, so a call is always registered before
 /// its reply arrives.
-#[teatro::interface(name = "teatro.calls", version = 1, key = (), placement = SiloOnly)]
+#[teatro::interface(name = "_teatro.calls", version = 1, key = (), placement = SiloOnly)]
 pub trait CallsApi<S: Silo> {
     #[accepts]
     #[local]
@@ -45,7 +45,7 @@ pub trait CallsApi<S: Silo> {
 /// A call `id` is about to leave: its reply, decoded with `decode`, goes to
 /// `reply`, unless it arrives after `until`.
 #[derive(Message)]
-#[message(name = "teatro.calls.expect", reply = ())]
+#[message(name = "_teatro.calls.expect", reply = ())]
 pub struct Expect<S: Silo> {
     /// Correlation id of the call.
     pub id: u64,
@@ -69,7 +69,7 @@ impl<S: Silo> fmt::Debug for Expect<S> {
 /// The reply to call `id` arrived: its encoding, or `None` when the call
 /// produced none.
 #[derive(Debug, Message)]
-#[message(name = "teatro.calls.answer", reply = (), bounds(B: 'static))]
+#[message(name = "_teatro.calls.answer", reply = (), bounds(B: 'static))]
 pub struct Answer<B> {
     /// Correlation id of the call.
     pub id: u64,
@@ -79,7 +79,7 @@ pub struct Answer<B> {
 
 /// Call `id` never left: stop waiting for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
-#[message(name = "teatro.calls.forget", reply = ())]
+#[message(name = "_teatro.calls.forget", reply = ())]
 pub struct Forget {
     /// Correlation id of the call.
     pub id: u64,
