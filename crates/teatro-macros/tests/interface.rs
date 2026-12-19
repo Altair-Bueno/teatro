@@ -6,9 +6,11 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use teatro::Activated;
+use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Dispatch;
 use teatro::Grain;
+use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::Interfaces;
@@ -18,6 +20,7 @@ use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Query;
 use teatro::runtime;
@@ -29,6 +32,9 @@ use teatro::runtime::DecodeError;
 use teatro::runtime::DecodeRequest;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
+use teatro::system::SetTimer;
+use teatro::system::Start;
+use teatro::system::TimerApi;
 
 #[teatro::interface(
     name = "test.counter",
@@ -523,6 +529,8 @@ trait PingerApi {
 #[teatro::interface(private)]
 trait PingerTimers {
     fn tick();
+    #[message(name = "test.pinger.tock")]
+    fn tock();
 }
 
 /// A grain for work-stealing executors with its interface, the lifecycle
@@ -564,6 +572,17 @@ impl<C: Send> Handle<Tick, C> for Pinger {
         _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         self.ticks += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<C: Send> Handle<Tock, C> for Pinger {
+    fn handle(
+        &mut self,
+        Tock: Tock,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.ticks += 10;
         ready(Ok(()))
     }
 }
@@ -674,6 +693,63 @@ impl<F: Fruit, C> LocalHandle<Activated, C> for Crate<F> {
 fn private_interfaces_are_named_after_their_module() {
     assert_eq!(PingerTimers::NAME, "interface::PingerTimers");
     assert_eq!(Tick::NAME, "interface::PingerTimers.tick");
+    assert_eq!(Tock::NAME, "test.pinger.tock");
+}
+
+/// The context of a [`Pinger`], keeping the timers it starts.
+struct PingerCx(
+    GrainId<PingerApi>,
+    Vec<(&'static str, Start<PingerApi, PingerMail>)>,
+);
+
+impl Activation for PingerCx {
+    type Interface = PingerApi;
+
+    fn id(&self) -> &GrainId<PingerApi> {
+        &self.0
+    }
+}
+
+impl OnSilo<TimerApi<PingerApi, PingerMail>, Start<PingerApi, PingerMail>> for PingerCx {
+    fn call_local(
+        &mut self,
+        (_, name): &(GrainId<PingerApi>, &'static str),
+        start: Start<PingerApi, PingerMail>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.1.push((name, start));
+        ready(Ok(()))
+    }
+}
+
+/// What a handler of [`Pinger`] would do: tick once, and tock every two
+/// seconds.
+async fn start_timers<C: SetTimer<Pinger>>(cx: &mut C) -> Result<(), NoReply> {
+    cx.after("tick", Duration::from_secs(1), Tick).await?;
+    cx.every("tock", Duration::ZERO, Duration::from_secs(2), Tock)
+        .await
+}
+
+#[test]
+fn shared_grains_set_timers_for_their_private_messages() {
+    let mut cx = PingerCx(GrainId::new(()), Vec::new());
+    assert_eq!(
+        pollster::block_on(assert_send(start_timers(&mut cx))),
+        Ok(())
+    );
+    let mut grain = Pinger::default();
+    let mut replies = Replies::default();
+    let mut unit = ();
+    assert_eq!(
+        cx.1.iter()
+            .map(|(name, start)| (*name, start.period))
+            .collect::<Vec<_>>(),
+        [("tick", None), ("tock", Some(Duration::from_secs(2)))]
+    );
+    for (_, start) in cx.1 {
+        let turn = runtime::Dispatch::dispatch(&mut grain, start.request, &mut unit, &mut replies);
+        assert_eq!(pollster::block_on(turn), Ok(()));
+    }
+    assert_eq!(grain.ticks, 11);
 }
 
 #[test]
