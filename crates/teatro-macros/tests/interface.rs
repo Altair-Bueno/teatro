@@ -29,7 +29,11 @@ use teatro::runtime::Also;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeMail;
 use teatro::runtime::DecodeRequest;
+use teatro::runtime::Encode;
+use teatro::runtime::EncodeMail as _;
+use teatro::runtime::EncodeRequest as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
 use teatro::system::SetTimer;
@@ -247,6 +251,54 @@ fn outcomes_are_decoded_from_their_context_and_reply() {
         }
         .into())
     );
+}
+
+impl Encode<u32> for Bytes {
+    fn encode(&self, value: &u32, buf: &mut [u8]) -> Result<usize, ()> {
+        let byte = u8::try_from(*value).map_err(drop)?;
+        *buf.first_mut().ok_or(())? = byte;
+        Ok(1)
+    }
+}
+
+impl Encode<Add> for Bytes {
+    fn encode(&self, value: &Add, buf: &mut [u8]) -> Result<usize, ()> {
+        Encode::<u32>::encode(self, &value.n, buf)
+    }
+}
+
+impl Encode<Get> for Bytes {
+    fn encode(&self, Get: &Get, _: &mut [u8]) -> Result<usize, ()> {
+        Ok(0)
+    }
+}
+
+#[test]
+fn requests_are_encoded_with_their_fingerprint() {
+    let mut buf = [0; 4];
+    let request = Add { n: 5 }.into();
+    assert_eq!(
+        CounterApi::encode_request(&Bytes, &request, &mut buf),
+        Some((Fingerprint::message::<Add>(), Ok(1)))
+    );
+    assert_eq!(
+        CounterApi::decode_request(&Bytes, Fingerprint::message::<Add>(), &buf[..1]),
+        Ok(request)
+    );
+}
+
+#[test]
+fn local_and_outcome_messages_are_not_encoded() {
+    let got = Got {
+        from: 1,
+        count: Ok(2),
+    };
+    for request in [Poke.into(), got.into()] {
+        assert_eq!(
+            CounterApi::encode_request(&Bytes, &request, &mut [0; 4]),
+            None
+        );
+    }
 }
 
 #[test]
@@ -773,4 +825,77 @@ fn outcomes_reach_the_mailbox_but_callers_cannot_send_them() {
     accepts::<CounterApi, Add>();
     receives::<CounterApi, Add>();
     receives::<CounterApi, Got>();
+}
+
+impl Encode<Tock> for Bytes {
+    fn encode(&self, Tock: &Tock, _: &mut [u8]) -> Result<usize, ()> {
+        Ok(0)
+    }
+}
+
+impl Decode<Tock> for Bytes {
+    fn decode(&self, bytes: &[u8]) -> Result<Tock, ()> {
+        bytes.is_empty().then_some(Tock).ok_or(())
+    }
+}
+
+impl Encode<Ping> for Bytes {
+    fn encode(&self, Ping: &Ping, _: &mut [u8]) -> Result<usize, ()> {
+        Ok(0)
+    }
+}
+
+impl Decode<Ping> for Bytes {
+    fn decode(&self, bytes: &[u8]) -> Result<Ping, ()> {
+        bytes.is_empty().then_some(Ping).ok_or(())
+    }
+}
+
+impl Encode<Pings> for Bytes {
+    fn encode(&self, Pings: &Pings, _: &mut [u8]) -> Result<usize, ()> {
+        Ok(0)
+    }
+}
+
+impl Decode<Pings> for Bytes {
+    fn decode(&self, bytes: &[u8]) -> Result<Pings, ()> {
+        bytes.is_empty().then_some(Pings).ok_or(())
+    }
+}
+
+type PingerImplements = <Pinger as Interfaces>::Implements;
+
+/// A named private message is stored like any request, and found again in
+/// the grain's mailbox.
+#[test]
+fn named_private_messages_cross_silos_in_the_grains_mailbox() {
+    let (message, written) =
+        PingerImplements::encode_mail(&Bytes, &Pinger::mail(Tock), &mut []).unwrap();
+    assert_eq!((message, written), (Fingerprint::message::<Tock>(), Ok(0)));
+    let decoded = PingerImplements::decode_mail(&Bytes, message, &[]);
+    assert!(matches!(
+        decoded,
+        Ok(Also::There(Also::There(Also::Here(
+            PingerTimersRequest::Tock(Tock)
+        ))))
+    ));
+    let name = <PingerImplements as DecodeMail<Bytes>>::message_name;
+    assert_eq!(name(message), Some(Tock::NAME));
+    let ping = PingerImplements::decode_mail(&Bytes, Fingerprint::message::<Ping>(), &[]);
+    assert!(matches!(ping, Ok(Also::Here(PingerApiRequest::Ping(Ping)))));
+}
+
+/// A private message named after its module would be lost when the module
+/// moves: it never leaves its silo.
+#[test]
+fn unnamed_private_messages_stay_on_their_silo() {
+    let tick = Pinger::mail(Tick);
+    assert_eq!(
+        PingerImplements::encode_mail(&Bytes, &tick, &mut []).map(|(message, _)| message),
+        None
+    );
+    let decoded = PingerImplements::decode_mail(&Bytes, Fingerprint::message::<Tick>(), &[]);
+    assert!(matches!(decoded, Err(DecodeError::UnknownMessage)));
+    let name = <PingerImplements as DecodeMail<Bytes>>::message_name;
+    assert_eq!(name(Fingerprint::message::<Tick>()), None);
 }

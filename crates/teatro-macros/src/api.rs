@@ -322,7 +322,11 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
             generated.extend(tokens);
             (ident.clone(), parse_quote!(#ident))
         };
-        let wire = markers.wire.unwrap_or(Wire::Request);
+        let named = markers.accepts || markers.name.is_some();
+        let wire = markers.wire.unwrap_or(match cx.naming {
+            Naming::Private(_) if !named => Wire::Local,
+            Naming::Literal(_) | Naming::Private(_) | Naming::Explicit => Wire::Request,
+        });
         let callback = markers.callback || matches!(wire, Wire::Outcome(_));
         entries.push(Entry {
             variant: Variant {
@@ -463,7 +467,8 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     let derive = (!derives.is_empty()).then(|| quote!(#[derive(#(#derives),*)]));
     let mailbox_doc = format!("Mailbox of [`{ident}`].");
     let interface = &names.interface;
-    let accepts = accepts(&names, &entries, !args.private);
+    let accepts = accepts(&names, &entries);
+    let wire = wire(&names, &entries);
     let local = serve(&names, &entries, Flavor::Local);
     let shared = serve(&names, &entries, Flavor::Shared);
 
@@ -487,15 +492,16 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
 
         #accepts
 
+        #wire
+
         #local
 
         #shared
     })
 }
 
-/// `From` and `Accepts` of every message, and, unless the interface is
-/// private, the decoding of the mailbox.
-fn accepts(names: &Names<'_>, entries: &[Entry], decoded: bool) -> TokenStream {
+/// `From` and `Accepts` of every message.
+fn accepts(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
     let Names {
         krate,
         interface,
@@ -525,6 +531,20 @@ fn accepts(names: &Names<'_>, entries: &[Entry], decoded: bool) -> TokenStream {
             }
         },
     );
+    quote! {
+        #(#each)*
+    }
+}
+
+/// The encoding and decoding of the mailbox.
+fn wire(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
+    let Names {
+        krate,
+        interface,
+        request,
+        generics,
+        ..
+    } = names;
     let wire: Vec<Variant> = entries
         .iter()
         .map(|Entry { variant, .. }| Variant {
@@ -533,12 +553,14 @@ fn accepts(names: &Names<'_>, entries: &[Entry], decoded: bool) -> TokenStream {
             wire: variant.wire.clone(),
         })
         .collect();
-    let decode =
-        decoded.then(|| mailbox::decode_request(request, generics, krate, interface, &wire));
+    let decode = mailbox::decode_request(request, generics, krate, interface, &wire);
+    let never = never(names, true);
+    let encode =
+        mailbox::encode_request(request, generics, krate, interface, &wire, never.as_ref());
     quote! {
-        #(#each)*
-
         #decode
+
+        #encode
     }
 }
 

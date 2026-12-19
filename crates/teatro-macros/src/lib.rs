@@ -57,12 +57,12 @@ mod message;
 ///
 /// The interface gets `GrainInterface`, a hidden mailbox (with
 /// `mailbox(derive(..))` derived, such as `Clone` for timers), `Accepts` of
-/// every message, `DecodeRequest`, and `LocalServe` and `Serve` for every
-/// grain that handles them: `#[query]` messages as read turns, the rest as
-/// write turns. `#[local]` messages are never decoded from a frame, and
-/// `#[outcome(M)]` ones only as the outcome of a call with `M`. `#[outcome]`
-/// and `#[callback]` messages, such as topic items, are only `Receives`:
-/// the runtime delivers them, callers cannot send them:
+/// every message, `DecodeRequest`, `EncodeRequest`, and `LocalServe` and
+/// `Serve` for every grain that handles them: `#[query]` messages as read
+/// turns, the rest as write turns. `#[local]` messages are never decoded from a
+/// frame, and `#[outcome(M)]` ones only as the outcome of a call with `M`.
+/// `#[outcome]` and `#[callback]` messages, such as topic items, are only
+/// `Receives`: the runtime delivers them, callers cannot send them:
 ///
 /// ```compile_fail,E0277
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
@@ -81,8 +81,10 @@ mod message;
 /// as the messages its timers deliver to it. It takes no `name`, `version`,
 /// `key`, `placement` or `params`: it is named after its module and trait,
 /// its messages, unless `#[message(name = "..")]` names them, after its
-/// methods, none of them is decoded from a frame, and its key is
-/// uninhabited, so no grain id of it exists:
+/// methods, and its key is uninhabited, so no grain id of it exists. Only
+/// the messages `#[message(name = "..")]` names are decoded from a frame,
+/// such as those a reminder delivers on another silo: a stored message must
+/// keep its name when its module moves:
 ///
 /// ```compile_fail,E0308
 /// #[teatro::interface(private)]

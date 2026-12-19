@@ -110,6 +110,76 @@ pub(crate) fn decode_request(
     }
 }
 
+/// `EncodeRequest` for `interface`, encoding every variant that crosses
+/// silos as a request; `never` matches the uninhabited variant of a generic
+/// mailbox.
+pub(crate) fn encode_request(
+    request: &Ident,
+    generics: &Generics,
+    krate: &syn::Path,
+    interface: &Type,
+    variants: &[Variant],
+    never: Option<&TokenStream>,
+) -> TokenStream {
+    let mut encoding = generics.clone();
+    let codec = args::fresh("D", &encoding);
+    encoding.params.push(parse_quote!(#codec));
+    let predicates = &mut encoding.make_where_clause().predicates;
+    predicates.push(parse_quote!(#codec: #krate::runtime::Codec));
+    let runtime = quote!(#krate::runtime);
+    let arms: Vec<TokenStream> = variants
+        .iter()
+        .map(
+            |Variant {
+                 ident,
+                 message,
+                 wire,
+             }| match wire {
+                Wire::Request => {
+                    predicates.push(parse_quote!(#codec: #runtime::Encode<#message>));
+                    quote! {
+                        #request::#ident(msg) => ::core::option::Option::Some((
+                            #runtime::Fingerprint::message::<#message>(),
+                            #runtime::Encode::<#message>::encode(codec, msg, buf),
+                        )),
+                    }
+                }
+                Wire::Local | Wire::Outcome(_) => {
+                    quote!(#request::#ident(_) => ::core::option::Option::None,)
+                }
+            },
+        )
+        .collect();
+    let unused = variants
+        .iter()
+        .all(|variant| !matches!(variant.wire, Wire::Request))
+        .then(|| quote!(let _ = (codec, buf);));
+    let matched = if variants.is_empty() && never.is_none() {
+        quote!(*request)
+    } else {
+        quote!(request)
+    };
+    let (encoding_generics, _, encoding_bounds) = encoding.split_for_impl();
+    quote! {
+        impl #encoding_generics #runtime::EncodeRequest<#codec> for #interface #encoding_bounds {
+            fn encode_request(
+                codec: &#codec,
+                request: &Self::Request,
+                buf: &mut [u8],
+            ) -> ::core::option::Option<(
+                #runtime::Fingerprint,
+                ::core::result::Result<usize, #codec::Error>,
+            )> {
+                #unused
+                match #matched {
+                    #(#arms)*
+                    #never
+                }
+            }
+        }
+    }
+}
+
 /// Decoding the outcome variant `ident`, holding `message`, of a call with
 /// message `call`.
 fn outcome(
