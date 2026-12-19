@@ -21,9 +21,7 @@ use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::system::Forget;
 use teatro::system::LocalForget;
-use teatro::system::LocalRemind;
 use teatro::system::LocalSetReminder;
-use teatro::system::Remind;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
@@ -132,9 +130,9 @@ impl Tally {
 
 duplicate! {
 [
-    handle_trait remind_trait set_reminder_trait forget_trait maybe_send any_cx;
-    [LocalHandle] [LocalRemind] [LocalSetReminder] [LocalForget] [] [C];
-    [Handle] [Remind] [SetReminder] [Forget] [+ Send] [C: Send];
+    handle_trait set_reminder_trait forget_trait maybe_send any_cx;
+    [LocalHandle] [LocalSetReminder] [LocalForget] [] [C];
+    [Handle] [SetReminder] [Forget] [+ Send] [C: Send];
 ]
 impl<C> handle_trait<Bump, C> for Tally {
     fn handle(
@@ -163,9 +161,9 @@ impl<C> handle_trait<Lapse, C> for Tally {
     }
 }
 
-impl<C: remind_trait<Bump> maybe_send> handle_trait<Arm, C> for Tally {
+impl<C: set_reminder_trait<Self> maybe_send> handle_trait<Arm, C> for Tally {
     async fn handle(&mut self, Arm { schedule, bump }: Arm, cx: &mut C) -> Result<bool, NoReply> {
-        Ok(remind_trait::<Bump>::remind(cx, WAKE, schedule, bump)
+        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, schedule, bump)
             .await
             .is_ok())
     }
@@ -185,18 +183,20 @@ impl<any_cx> handle_trait<Nap, C> for Tally {
     }
 }
 
-impl<C: remind_trait<Nap> maybe_send> handle_trait<ArmNap, C> for Tally {
+impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmNap, C> for Tally {
     async fn handle(&mut self, ArmNap { nap }: ArmNap, cx: &mut C) -> Result<bool, NoReply> {
         let soon = Schedule::Once(core::time::Duration::ZERO);
-        Ok(remind_trait::<Nap>::remind(cx, WAKE, soon, nap).await.is_ok())
+        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, soon, nap)
+            .await
+            .is_ok())
     }
 }
 
-impl<C: remind_trait<Ballast> maybe_send> handle_trait<ArmUnknown, C> for Tally {
+impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmUnknown, C> for Tally {
     async fn handle(&mut self, ArmUnknown {}: ArmUnknown, cx: &mut C) -> Result<bool, NoReply> {
         let soon = Schedule::Once(core::time::Duration::ZERO);
         let unknown = Ballast { bytes: Vec::new() };
-        Ok(remind_trait::<Ballast>::remind(cx, WAKE, soon, unknown)
+        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, soon, unknown)
             .await
             .is_ok())
     }

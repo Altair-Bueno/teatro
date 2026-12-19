@@ -119,7 +119,6 @@ use teatro::system::IngressApi;
 use teatro::system::Kind;
 use teatro::system::LinkApi;
 use teatro::system::LocalForget;
-use teatro::system::LocalRemind;
 use teatro::system::LocalSetReminder;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Locate;
@@ -2179,31 +2178,6 @@ impl Activation for ReminderCx {
     }
 }
 
-impl<M> LocalRemind<M> for ReminderCx
-where
-    DeviceApi: Accepts<M>,
-    M: Message + Serialize,
-{
-    fn remind(
-        &mut self,
-        name: ReminderName,
-        schedule: Schedule,
-        msg: M,
-    ) -> impl Future<Output = Result<(), Undelivered<M>>> {
-        let Some(payload) = encoded(&msg) else {
-            return ready(Err(Undelivered::new(msg)));
-        };
-        self.reminders.retain(|(at, _)| *at != name);
-        let register = Register {
-            schedule,
-            message: Fingerprint::message::<M>(),
-            payload,
-        };
-        self.reminders.push((name, register));
-        ready(Ok(()))
-    }
-}
-
 impl LocalForget for ReminderCx {
     fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), Undelivered<()>>> {
         self.reminders.retain(|(at, _)| *at != name);
@@ -2252,7 +2226,10 @@ fn a_stored_reminder_fires_as_the_message_it_was_registered_with() {
     };
     let hourly = Schedule::Every(Duration::from_secs(3600));
     let on = SetPower { power: Power::On };
-    run(LocalRemind::<SetPower>::remind(&mut cx, WAKE, hourly, on)).unwrap();
+    run(LocalSetReminder::<Device>::remind(
+        &mut cx, WAKE, hourly, on,
+    ))
+    .unwrap();
 
     // After a restart, the reminder grain fires what it stored.
     let (_, stored) = cx.reminders.first().unwrap();

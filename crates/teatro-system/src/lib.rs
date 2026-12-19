@@ -9,7 +9,7 @@
 //! that host them.
 //!
 //! Some capabilities are reached through context traits of their own, such
-//! as [`LocalRemind`] and [`LocalSubscriptions`]: the context encodes the
+//! as [`LocalSetReminder`] and [`LocalSubscriptions`]: the context encodes the
 //! typed message for the system grain, so business code never handles bytes.
 //!
 //! Every message travels like any other: asynchronously, and failing only as
@@ -52,10 +52,8 @@ pub use link::Transmit;
 pub use link::Undeliverable;
 pub use reminder::Forget;
 pub use reminder::LocalForget;
-pub use reminder::LocalRemind;
 pub use reminder::LocalSetReminder;
 pub use reminder::Register;
-pub use reminder::Remind;
 pub use reminder::ReminderApi;
 pub use reminder::ReminderName;
 pub use reminder::Schedule;

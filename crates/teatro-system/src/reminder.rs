@@ -1,7 +1,6 @@
 use core::future::Future;
 use core::time::Duration;
 
-use teatro_core::Accepts;
 use teatro_core::Activation;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
@@ -62,9 +61,9 @@ pub enum Schedule {
 /// stored encoded in buffers of type `B`.
 ///
 /// One reminder is keyed by its target grain and a name. Grains register
-/// reminders on themselves through [`LocalRemind`], or [`LocalSetReminder`]
-/// for messages of any of their interfaces, and [`LocalForget`]; the
-/// context encodes the message with the silo's codec. The grain behind this
+/// reminders on themselves through [`LocalSetReminder`], for messages of
+/// any of their interfaces, and [`LocalForget`]; the context encodes the
+/// message with the silo's codec. The grain behind this
 /// interface is a client of storage shared by the cluster, so a reminder
 /// still fires after the silo that registered it is gone.
 ///
@@ -115,36 +114,6 @@ impl Message for Unregister {
     type Reply = ();
 }
 
-/// Capability: register a durable reminder that delivers message `M` to the
-/// running grain.
-///
-/// The context encodes `M` for [`ReminderApi`], so a silo whose codec cannot
-/// encode `M` cannot host a grain that asks for this, as with remote sends.
-/// A silo without a network has no codec to encode with and hands every
-/// message back.
-pub trait LocalRemind<M: Message>: Activation<Interface: Accepts<M>> {
-    /// Deliver `msg` to this grain on `schedule`, replacing any reminder
-    /// with the same name.
-    fn remind(
-        &mut self,
-        name: ReminderName,
-        schedule: Schedule,
-        msg: M,
-    ) -> impl Future<Output = Result<(), Undelivered<M>>>;
-}
-
-/// [`LocalRemind`] for work-stealing executors.
-pub trait Remind<M: Message>: Activation<Interface: Accepts<M>> {
-    /// Deliver `msg` to this grain on `schedule`, replacing any reminder
-    /// with the same name.
-    fn remind(
-        &mut self,
-        name: ReminderName,
-        schedule: Schedule,
-        msg: M,
-    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
-}
-
 /// Capability: register durable reminders that deliver messages of grain
 /// `G`'s own interfaces to the running activation, including those of
 /// interfaces only `G` implements, which no other grain can send.
@@ -154,7 +123,10 @@ pub trait Remind<M: Message>: Activation<Interface: Accepts<M>> {
 /// and any silo routing `G` decodes it when the reminder fires. A private
 /// message is stored only if `#[message(name)]` names it, so that it keeps
 /// its fingerprint when its module moves; the reminder of any other is
-/// refused.
+/// refused. A silo whose codec cannot encode the grain's messages cannot
+/// host a grain that asks for this, as with remote sends, and a silo
+/// without a network has no codec to encode with and refuses every
+/// reminder.
 pub trait LocalSetReminder<G: Interfaces>: Activation<Interface = G::Interface> {
     /// Deliver `msg` to this grain on `schedule`, replacing any reminder
     /// with the same name.
