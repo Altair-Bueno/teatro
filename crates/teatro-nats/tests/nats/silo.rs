@@ -151,6 +151,13 @@ pub(crate) struct Plan {
     pub(crate) shares: Shares,
     /// Takes its turn at publishing the presence of silos to this.
     pub(crate) watcher: Option<Watcher>,
+    /// How the silo keeps its place in the cluster, rather than for
+    /// [`LEASE`].
+    pub(crate) cluster: Option<ClusterConfig>,
+    /// How the silo keeps a directory in NATS, rather than as
+    /// [`nats_directory`] says and giving up on a request after half a
+    /// [`LEASE`].
+    pub(crate) directory: Option<(DirectoryConfig, Duration)>,
 }
 
 /// What the silos of a cluster share besides NATS links and reminders.
@@ -227,6 +234,7 @@ async fn directory(
     nats: &async_nats::Client,
     shares: Shares,
     cluster: &ClusterConfig,
+    settings: Option<(DirectoryConfig, Duration)>,
 ) -> (Host<DirectoryApi<Bytes, Peer>, Node>, Option<Chores>) {
     let host = HostConfig::default();
     match shares {
@@ -243,7 +251,9 @@ async fn directory(
             (shared::pin_all(boot, host, directory), None)
         }
         Shares::Nats(replicas) => {
-            let directory = open_directory(nats, me, cluster, replicas).await;
+            let (settings, timeout) =
+                settings.unwrap_or_else(|| (nats_directory(replicas), LEASE / 2));
+            let directory = open_directory(nats, me, cluster, &settings, timeout).await;
             let chores = (directory.upkeep(), directory.publisher());
             (shared::pin_all(boot, host, directory), Some(chores))
         }
@@ -251,15 +261,16 @@ async fn directory(
 }
 
 /// Open the directory in NATS, again while a cluster has no leader yet. It
-/// gives up on servers that died well before its session expires.
+/// gives up on a request after `timeout`.
 async fn open_directory(
     nats: &async_nats::Client,
     me: Peer,
     cluster: &ClusterConfig,
-    replicas: usize,
+    settings: &DirectoryConfig,
+    timeout: Duration,
 ) -> NatsDirectory<Peer, Postcard> {
     let mut jetstream = async_nats::jetstream::new(nats.clone());
-    jetstream.set_timeout(LEASE / 2);
+    jetstream.set_timeout(timeout);
     for _ in 0..100 {
         let opened = NatsDirectory::open(
             jetstream.clone(),
@@ -267,7 +278,7 @@ async fn open_directory(
             Postcard,
             teatro_tokio::entropy,
             cluster,
-            &nats_directory(replicas),
+            settings,
         )
         .await;
         match opened {
@@ -365,6 +376,8 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         lost,
         shares,
         watcher,
+        cluster: joins,
+        directory: settings,
     } = plan;
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
         .await
@@ -393,8 +406,8 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     );
     let link_host = links.share().unwrap();
     let in_memory = matches!(shares, Shares::Memory);
-    let cluster = cluster();
-    let (directory, chores) = directory(&mut boot, me, &nats, shares, &cluster).await;
+    let cluster = joins.unwrap_or_else(cluster);
+    let (directory, chores) = directory(&mut boot, me, &nats, shares, &cluster, settings).await;
     let directory_host = directory.share().unwrap();
     let publishes = watcher.is_some();
     let feed = shared::pin_all(&mut boot, config(), watcher.unwrap_or_default());

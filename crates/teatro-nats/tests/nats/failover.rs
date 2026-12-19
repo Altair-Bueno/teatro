@@ -8,7 +8,9 @@ use async_nats::jetstream;
 use futures_util::StreamExt as _;
 use rstest::rstest;
 use teatro::system::Schedule;
+use teatro_nats::DirectoryConfig;
 use teatro_nats::ReminderConfig;
+use teatro_silo::ClusterConfig;
 use tokio::sync::oneshot;
 
 use crate::etcd::Etcd;
@@ -218,6 +220,89 @@ async fn silos_cut_off_from_nats_fence_before_their_claims_lapse(
         "let go after {let_go:?}, taken after {taken:?}"
     );
     assert_eq!(ask(other.client, 9, bump(1)).await, Ok(2));
+}
+
+/// Whether the only session in the directory ended.
+async fn session_ended(ledger: &jetstream::stream::Stream, session: &str) -> bool {
+    match ledger.get_last_raw_message_by_subject(session).await {
+        Ok(last) => last.headers.get("Nats-Marker-Reason").is_some(),
+        Err(_) => true,
+    }
+}
+
+/// A silo whose NATS hangs, rather than being gone, stops serving its grains
+/// before its session ends, from when another silo may take them, even
+/// though its requests to NATS give up later than that. Only refusing what
+/// it is asked next waits for those.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_whose_nats_hangs_fence_before_their_claims_lapse(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let lease = Duration::from_millis(3_000);
+    let hasty = || Plan {
+        cluster: Some(
+            ClusterConfig::builder()
+                .frame_limit(4 << 20)
+                .lease(lease)
+                .renew_every(Duration::from_millis(100))
+                .build(),
+        ),
+        directory: Some((
+            DirectoryConfig::builder()
+                .ttl_margin(Duration::from_millis(600))
+                .coalesce(Duration::from_millis(50))
+                .marker_ttl(Duration::from_secs(1))
+                .sweep_every(Duration::from_secs(1))
+                .build(),
+            Duration::from_millis(2_000),
+        )),
+        ..plan(Shares::Nats(1))
+    };
+    let way = server.detour().await;
+    let hung = Box::pin(start_on(connect(way.address()).await, hasty())).await;
+    assert!(eventually(|| async { ask(hung.client, 9, bump(1)).await.is_ok() }).await);
+    let ledger = jetstream::new(server.connect().await)
+        .get_stream("teatro-directory")
+        .await
+        .unwrap();
+    let sessions: Vec<String> = ledger
+        .info_with_subjects("teatro.directory.session.>")
+        .await
+        .unwrap()
+        .map(|found| found.unwrap().0)
+        .collect()
+        .await;
+    let [session] = sessions.as_slice() else {
+        panic!("the directory holds sessions {sessions:?}");
+    };
+    let other = Box::pin(start(&server, hasty())).await;
+    assert!(eventually(|| async { ask(other.client, 9, Read {}).await == Ok((1, 0)) }).await);
+    way.stall();
+    let started = Instant::now();
+    let fencing = async {
+        let mut served = Duration::ZERO;
+        while ask(hung.client, 9, Read {}).await == Ok((1, 0)) {
+            served = started.elapsed();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (served, started.elapsed())
+    };
+    let lapsing = async {
+        while !session_ended(&ledger, session).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        started.elapsed()
+    };
+    let ((served, refused), lapsed) = tokio::join!(fencing, lapsing);
+    eprintln!("served until {served:?}, refused by {refused:?}, session ended after {lapsed:?}");
+    assert!(served >= lease / 2, "served until {served:?} only");
+    assert!(
+        served < lapsed,
+        "served until {served:?}, session ended after {lapsed:?}"
+    );
+    assert!(eventually(|| async { ask(other.client, 9, bump(1)).await == Ok(2) }).await);
 }
 
 /// A drained silo hands its grains over at once, not when its session ends.
