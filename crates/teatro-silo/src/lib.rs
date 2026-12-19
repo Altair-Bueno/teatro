@@ -87,6 +87,11 @@ mod driver;
 mod host;
 mod placement;
 mod reminder;
+#[doc(hidden)]
+pub mod reexport {
+    pub use teatro::GrainInterface;
+    pub use teatro::Interfaces;
+}
 mod spawner;
 mod topic;
 #[cfg(feature = "tracing")]
@@ -159,6 +164,7 @@ pub use host::Fencer;
 pub use host::Finished;
 pub use host::Host;
 pub use host::Inbox;
+pub use host::Mail;
 pub use host::Mailbox;
 pub use host::Reply;
 pub use host::ReplyReceiver;

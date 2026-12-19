@@ -306,7 +306,8 @@ impl<S: Silo> Network<S> {
 
 /// Finds the host of `J` on silo `S`, if the silo has one, so futures that
 /// move between threads hold a function rather than a reference.
-pub(crate) type Reach<J, S> = fn(&'static S) -> Option<&'static Host<J, S>>;
+pub(crate) type Reach<J, S, R = <J as GrainInterface>::Request> =
+    fn(&'static S) -> Option<&'static Host<J, S, R>>;
 
 /// The host the silo routes `J` to.
 #[expect(
@@ -315,7 +316,7 @@ pub(crate) type Reach<J, S> = fn(&'static S) -> Option<&'static Host<J, S>>;
 )]
 pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
     silo: &'static S,
-) -> Option<&'static Host<J, S>> {
+) -> Option<&'static Host<J, S, crate::host::Mail<J, S>>> {
     Some(crate::binding::Route::<J>::host(silo))
 }
 

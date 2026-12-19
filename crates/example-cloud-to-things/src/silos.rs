@@ -163,10 +163,18 @@ where
 
 /// Declares a silo: its struct, with one host per interface besides its
 /// `binding`, `config` and `network`, and the routes to those hosts.
+/// `as Grain` after an interface names the grain hosted there when it
+/// implements other interfaces too.
 macro_rules! silo {
+    (@host $interface:ty) => {
+        teatro_silo::Host<$interface, Self>
+    };
+    (@host $interface:ty as $grain:ty) => {
+        teatro_silo::Host<$interface, Self, <$grain as teatro::Interfaces>::Mailbox>
+    };
     (
         $(#[$meta:meta])*
-        $name:ident on $binding:ty { $($field:ident: $interface:ty),+ $(,)? }
+        $name:ident on $binding:ty { $($field:ident: $interface:ty $(as $grain:ty)?),+ $(,)? }
     ) => {
         $(#[$meta])*
         pub struct $name {
@@ -176,7 +184,7 @@ macro_rules! silo {
             undelivered: tokio::sync::mpsc::UnboundedSender<
                 teatro_silo::Undeliverable<teatro_tonic::Peer>,
             >,
-            $($field: teatro_silo::Host<$interface, Self>,)+
+            $($field: crate::silos::silo!(@host $interface $(as $grain)?),)+
         }
 
         impl core::fmt::Debug for $name {
@@ -230,7 +238,7 @@ macro_rules! silo {
             }
         }
 
-        teatro_silo::routes!($name { $($interface => $field),+ });
+        teatro_silo::routes!($name { $($interface => $field $(as $grain)?),+ });
     };
 }
 

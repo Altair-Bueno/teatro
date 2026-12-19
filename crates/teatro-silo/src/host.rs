@@ -19,6 +19,7 @@ use teatro::system::Continuation;
 use crate::activator::ActivatorApi;
 use crate::binding::Binding;
 use crate::binding::Channels;
+use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::OnUndelivered;
@@ -45,11 +46,16 @@ pub type ReplySender<S> = <ChannelsOf<S> as Channels>::Sender<Result<Reply, NoRe
 /// Receiving end of the channel carrying a reply back to its caller.
 pub type ReplyReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Result<Reply, NoReply>>;
 
-/// Sending end of a grain's mailbox.
-pub type Mailbox<I, S> = <ChannelsOf<S> as Channels>::Sender<Envelope<I, S>>;
+/// Sending end of a grain's mailbox, carrying requests `R`.
+pub type Mailbox<I, S, R = <I as GrainInterface>::Request> =
+    <ChannelsOf<S> as Channels>::Sender<Envelope<I, S, R>>;
 
-/// Receiving end of a grain's mailbox.
-pub type Inbox<I, S> = <ChannelsOf<S> as Channels>::Receiver<Envelope<I, S>>;
+/// Receiving end of a grain's mailbox, carrying requests `R`.
+pub type Inbox<I, S, R = <I as GrainInterface>::Request> =
+    <ChannelsOf<S> as Channels>::Receiver<Envelope<I, S, R>>;
+
+/// What the mailboxes of grains of `I` carry on silo `S`.
+pub type Mail<I, S> = <S as Route<I>>::Mail;
 
 /// What becomes of the outcome of a request whose caller does not await
 /// it: a message to another grain, or a frame back to another silo.
@@ -318,14 +324,14 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
 
 /// Where an activator sends a sender: to the mailbox of an activation on
 /// this silo, or to the peer that holds the grain.
-pub enum Resolved<I: GrainInterface, S: Silo> {
+pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>::Request> {
     /// The mailbox of an activation on this silo.
-    Local(Mailbox<I, S>),
+    Local(Mailbox<I, S, R>),
     /// The silo holding the grain.
     Remote(PeerOf<S>),
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for Resolved<I, S> {
+impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local(_) => f.write_str("Local"),
@@ -336,11 +342,13 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Resolved<I, S> {
 
 /// Sending end of the channel on which the activator answers a sender
 /// with where its message goes.
-pub type Resolver<I, S> = <ChannelsOf<S> as Channels>::Sender<Resolved<I, S>>;
+pub type Resolver<I, S, R = <I as GrainInterface>::Request> =
+    <ChannelsOf<S> as Channels>::Sender<Resolved<I, S, R>>;
 
 /// Receiving end of the channel on which a sender awaits where its message
 /// goes.
-pub type Resolution<I, S> = <ChannelsOf<S> as Channels>::Receiver<Resolved<I, S>>;
+pub type Resolution<I, S, R = <I as GrainInterface>::Request> =
+    <ChannelsOf<S> as Channels>::Receiver<Resolved<I, S, R>>;
 
 /// Held by an activation until it ends.
 pub type Done<S> = <ChannelsOf<S> as Channels>::Sender<()>;
@@ -377,8 +385,8 @@ pub(crate) async fn finished<S: Silo>(mut finished: Finished<S>) {
 pub(crate) type Allows<I, S> = fn(&'static S, &<I as GrainInterface>::Key) -> bool;
 
 /// Builds the task of an activation of the grain `key` reading `inbox`.
-pub(crate) type Activate<I, S, F> =
-    fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S>, Lineage<S>) -> F;
+pub(crate) type Activate<I, S, F, Q> =
+    fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S, Q>, Lineage<S>) -> F;
 
 /// Work deferred until the silo is shared: starting the loops of its pinned
 /// grains, activators included, and learning how to drain them.
@@ -636,14 +644,14 @@ impl<S: Silo> Fencer<S> {
     }
 }
 
-enum Hosting<I: GrainInterface, S: Silo> {
+enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
     Nothing,
     Pinned {
-        keys: HashMap<I::Key, Mailbox<I, S>>,
-        any: Option<Mailbox<I, S>>,
+        keys: HashMap<I::Key, Mailbox<I, S, R>>,
+        any: Option<Mailbox<I, S, R>>,
     },
     Activated {
-        activator: Mailbox<ActivatorApi<I, S>, S>,
+        activator: Mailbox<ActivatorApi<I, S, R>, S>,
         allows: Allows<I, S>,
         idle: Option<Duration>,
         deferral: Deferral,
@@ -653,11 +661,11 @@ enum Hosting<I: GrainInterface, S: Silo> {
 /// How silo `S` serves grains of interface `I`: through the fixed mailboxes
 /// of pinned grains, or through the activator grain that starts activations
 /// on demand. A host never changes once built.
-pub struct Host<I: GrainInterface, S: Silo> {
-    hosting: Hosting<I, S>,
+pub struct Host<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>::Request> {
+    hosting: Hosting<I, S, R>,
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for Host<I, S> {
+impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Host<I, S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match &self.hosting {
             Hosting::Nothing => "nothing",
@@ -671,13 +679,13 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Host<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> Default for Host<I, S> {
+impl<I: GrainInterface, S: Silo, R: 'static> Default for Host<I, S, R> {
     fn default() -> Self {
         Self::nothing()
     }
 }
 
-impl<I: GrainInterface, S: Silo> Host<I, S> {
+impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     /// A host serving no grain: every message is handed back.
     #[must_use]
     pub const fn nothing() -> Self {
@@ -687,8 +695,8 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
     }
 
     pub(crate) const fn pinned(
-        keys: HashMap<I::Key, Mailbox<I, S>>,
-        any: Option<Mailbox<I, S>>,
+        keys: HashMap<I::Key, Mailbox<I, S, R>>,
+        any: Option<Mailbox<I, S, R>>,
     ) -> Self {
         Self {
             hosting: Hosting::Pinned { keys, any },
@@ -696,7 +704,7 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
     }
 
     pub(crate) const fn activated(
-        activator: Mailbox<ActivatorApi<I, S>, S>,
+        activator: Mailbox<ActivatorApi<I, S, R>, S>,
         allows: Allows<I, S>,
         idle: Option<Duration>,
         deferral: Deferral,
@@ -738,7 +746,7 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
         }
     }
 
-    pub(crate) const fn activator(&self) -> Option<&Mailbox<ActivatorApi<I, S>, S>> {
+    pub(crate) const fn activator(&self) -> Option<&Mailbox<ActivatorApi<I, S, R>, S>> {
         match &self.hosting {
             Hosting::Activated { activator, .. } => Some(activator),
             Hosting::Nothing | Hosting::Pinned { .. } => None,
@@ -746,7 +754,7 @@ impl<I: GrainInterface, S: Silo> Host<I, S> {
     }
 }
 
-impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
+impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<I, S, R> {
     /// The keys pinned grains serve, and whether one serves every key.
     pub(crate) fn pinned_keys(&self) -> (impl Iterator<Item = &I::Key>, bool) {
         match &self.hosting {
@@ -767,7 +775,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
 
     /// Where a request for the grain `key` goes, as decided without
     /// waiting.
-    pub(crate) fn target(&self, silo: &'static S, key: &I::Key) -> Target<'_, I, S> {
+    pub(crate) fn target(&self, silo: &'static S, key: &I::Key) -> Target<'_, I, S, R> {
         match &self.hosting {
             Hosting::Nothing => Target::Refused,
             Hosting::Pinned { keys, any } => keys
@@ -802,7 +810,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
                 if matches!(ChannelsOf::<S>::room(mailbox), None | Some(0)) {
                     return Err(value);
                 }
-                let _answered_on_drop = ChannelsOf::<S>::try_send(mailbox, wrap(key, value));
+                let _answered_on_drop =
+                    ChannelsOf::<S>::try_send(mailbox, wrap(key, value).into_mailbox());
                 Ok(())
             }
         }
@@ -811,8 +820,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo> Host<I, S> {
 
 /// Where a request goes: nowhere, straight into a grain's mailbox, or
 /// through the activator of its interface.
-pub(crate) enum Target<'a, I: GrainInterface, S: Silo> {
+pub(crate) enum Target<'a, I: GrainInterface, S: Silo, R: 'static> {
     Refused,
-    Grain(&'a Mailbox<I, S>),
-    Activator(&'a Mailbox<ActivatorApi<I, S>, S>),
+    Grain(&'a Mailbox<I, S, R>),
+    Activator(&'a Mailbox<ActivatorApi<I, S, R>, S>),
 }

@@ -500,7 +500,7 @@ macro_rules! flavor {
                     let name = <I as DecodeRequest<CodecOf<S>>>::message_name(header.message);
                     #[cfg(feature = "tracing")]
                     let cause = crate::trace::Cause::frame(&header, &origin, name);
-                    let delivered = delivery::deliver_to::<I, S, _>(
+                    let delivered = delivery::deliver_to::<I, S, _, _>(
                         silo,
                         crate::cluster::routed::<I, S>,
                         key,
@@ -1029,12 +1029,12 @@ flavor!(
     [
         I::Key: Send,
         I::Request: Send,
-        Envelope<I, S>: Send,
-        Envelope<crate::ActivatorApi<I, S>, S>: Send,
-        crate::host::Mailbox<I, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<I, S>, S>: Send,
-        crate::host::Resolution<I, S>: Send,
-        crate::host::Resolver<I, S>: Send,
+        Envelope<I, S, crate::host::Mail<I, S>>: Send,
+        Envelope<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
+        crate::host::Mailbox<I, S, crate::host::Mail<I, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
+        crate::host::Resolution<I, S, crate::host::Mail<I, S>>: Send,
+        crate::host::Resolver<I, S, crate::host::Mail<I, S>>: Send,
     ]
 ,
     [

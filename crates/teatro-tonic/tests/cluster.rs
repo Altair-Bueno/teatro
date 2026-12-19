@@ -422,6 +422,8 @@ struct Node {
 }
 
 impl Route<LinkApi<Bytes, Peer>> for Node {
+    type Mail = <LinkApi<Bytes, Peer> as GrainInterface>::Request;
+
     fn host(&self) -> &Host<LinkApi<Bytes, Peer>, Self> {
         self.links.as_ref().unwrap()
     }

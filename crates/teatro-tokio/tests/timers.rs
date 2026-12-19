@@ -15,6 +15,7 @@ use duplicate::duplicate;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::GrainInterface;
 use teatro::Pinned;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
@@ -155,18 +156,24 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
 }
 
 impl<B: Binding, F: Future<Output = ()> + 'static> Route<SpawnApi<F>> for Clocks<B, F> {
+    type Mail = <SpawnApi<F> as GrainInterface>::Request;
+
     fn host(&self) -> &Host<SpawnApi<F>, Self> {
         &self.spawner
     }
 }
 
 impl<B: Binding, F: Future<Output = ()> + 'static> Route<TickApi> for Clocks<B, F> {
+    type Mail = <TickApi as GrainInterface>::Request;
+
     fn host(&self) -> &Host<TickApi, Self> {
         &self.ticks
     }
 }
 
 impl<B: Binding, F: Future<Output = ()> + 'static> Route<TimerApi<TickApi>> for Clocks<B, F> {
+    type Mail = <TimerApi<TickApi> as GrainInterface>::Request;
+
     fn host(&self) -> &Host<TimerApi<TickApi>, Self> {
         &self.timers
     }

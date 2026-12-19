@@ -52,6 +52,7 @@ use crate::host::Done;
 use crate::host::Envelope;
 use crate::host::Finished;
 use crate::host::Lineage;
+use crate::host::Mail;
 use crate::host::Mailbox;
 use crate::host::Reply;
 use crate::host::Resolved;
@@ -80,13 +81,16 @@ use crate::host::Stopper;
     version = 1,
     params = &[InterfaceId::of::<I>()],
     key = (),
-    request = ActivatorRequest<I, S>,
+    request = ActivatorRequest<I, S, Q>,
     placement = SiloOnly,
-    bounds(I: GrainInterface, S: Silo),
+    bounds(I: GrainInterface, S: Silo, Q: 'static),
 )]
-pub struct ActivatorApi<I, S>(PhantomData<fn() -> (I, S)>);
+pub struct ActivatorApi<I: GrainInterface, S, Q = <I as GrainInterface>::Request>(
+    PhantomData<fn() -> (I, S)>,
+    PhantomData<fn() -> Q>,
+);
 
-impl<I, S> fmt::Debug for ActivatorApi<I, S> {
+impl<I: GrainInterface, S, Q> fmt::Debug for ActivatorApi<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ActivatorApi")
     }
@@ -94,10 +98,10 @@ impl<I, S> fmt::Debug for ActivatorApi<I, S> {
 
 /// Mailbox of [`ActivatorApi`].
 #[derive(Mailbox)]
-#[mailbox(interface = ActivatorApi<I, S>, local)]
-pub enum ActivatorRequest<I: GrainInterface, S: Silo> {
+#[mailbox(interface = ActivatorApi<I, S, Q>, local)]
+pub enum ActivatorRequest<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
     /// See [`Resolve`].
-    Resolve(Resolve<I, S>),
+    Resolve(Resolve<I, S, Q>),
     /// See [`Retired`].
     Retired(Retired<I>),
     /// See [`Drain`].
@@ -112,7 +116,7 @@ pub enum ActivatorRequest<I: GrainInterface, S: Silo> {
     Fence(Fence),
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for ActivatorRequest<I, S> {
+impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for ActivatorRequest<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Resolve(resolve) => f.debug_tuple("Resolve").field(resolve).finish(),
@@ -131,18 +135,18 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for ActivatorRequest<I, S> {
 /// `reply` is dropped unanswered when the message can go nowhere.
 #[derive(Message)]
 #[message(name = "teatro.activator.resolve", reply = ())]
-pub struct Resolve<I: GrainInterface, S: Silo> {
+pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
     /// The grain to reach.
     pub key: I::Key,
     /// Where the answer goes.
-    pub reply: Resolver<I, S>,
+    pub reply: Resolver<I, S, Q>,
     /// Whether to distrust where the activator remembers the grain lives,
     /// as for a request another silo forwarded here because its directory
     /// named this silo.
     pub fresh: bool,
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for Resolve<I, S> {
+impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resolve")
             .field("key", &self.key)
@@ -278,21 +282,21 @@ pub(crate) enum Mode {
 
 /// The latest activation of a key: its mailbox, the channel that ends when
 /// it does, and the one that asks it to retire.
-struct Active<I: GrainInterface, S: Silo> {
-    mailbox: Mailbox<I, S>,
+struct Active<I: GrainInterface, S: Silo, Q: 'static> {
+    mailbox: Mailbox<I, S, Q>,
     finished: Finished<S>,
     generation: u64,
     stopper: Stopper<S>,
 }
 
 /// What the activator knows about a key.
-enum Slot<I: GrainInterface, S: Silo> {
+enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
     /// An activation runs here.
-    Active(Active<I, S>),
+    Active(Active<I, S, Q>),
     /// The directory was asked about the key at `since`; `parked` senders
     /// wait for its answer.
     Pending {
-        parked: Vec<Resolver<I, S>>,
+        parked: Vec<Resolver<I, S, Q>>,
         since: Duration,
     },
     /// The silo `peer` holds the grain, as learnt at `since`.
@@ -301,9 +305,9 @@ enum Slot<I: GrainInterface, S: Silo> {
 
 /// What an activation is started from, handed back when the spawner grain
 /// could not take it.
-struct Seed<I: GrainInterface, S: Silo> {
+struct Seed<I: GrainInterface, S: Silo, Q: 'static> {
     key: I::Key,
-    inbox: crate::host::Inbox<I, S>,
+    inbox: crate::host::Inbox<I, S, Q>,
     lineage: Lineage<S>,
     /// Asks the activation it follows to retire, kept while that one may
     /// still be running.
@@ -312,9 +316,9 @@ struct Seed<I: GrainInterface, S: Silo> {
 
 /// The grain behind [`ActivatorApi`], starting activations as tasks of type
 /// `F` through the silo's spawner grain.
-pub struct Activator<I: GrainInterface, S: Silo, F> {
-    slots: HashMap<I::Key, Slot<I, S>>,
-    activate: Activate<I, S, F>,
+pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInterface>::Request> {
+    slots: HashMap<I::Key, Slot<I, S, Q>>,
+    activate: Activate<I, S, F, Q>,
     allows: Allows<I, S>,
     mode: Mode,
     mailbox: Capacity,
@@ -327,7 +331,7 @@ pub struct Activator<I: GrainInterface, S: Silo, F> {
     drained: Option<Done<S>>,
 }
 
-impl<I: GrainInterface, S: Silo, F> fmt::Debug for Activator<I, S, F> {
+impl<I: GrainInterface, S: Silo, F, Q: 'static> fmt::Debug for Activator<I, S, F, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Activator")
             .field("interface", &I::NAME)
@@ -338,31 +342,31 @@ impl<I: GrainInterface, S: Silo, F> fmt::Debug for Activator<I, S, F> {
     }
 }
 
-impl<I: GrainInterface, S: Silo, F: 'static> Grain for Activator<I, S, F> {
-    type Interface = ActivatorApi<I, S>;
+impl<I: GrainInterface, S: Silo, F: 'static, Q: 'static> Grain for Activator<I, S, F, Q> {
+    type Interface = ActivatorApi<I, S, Q>;
     type Error = Infallible;
 }
 
-impl<I: GrainInterface, S: Silo, F: 'static> Pinned for Activator<I, S, F> {}
+impl<I: GrainInterface, S: Silo, F: 'static, Q: 'static> Pinned for Activator<I, S, F, Q> {}
 
 /// What a turn does once it decided, without waiting.
-enum Plan<I: GrainInterface, S: Silo> {
+enum Plan<I: GrainInterface, S: Silo, Q: 'static> {
     Done,
     Start(
-        Seed<I, S>,
-        Mailbox<I, S>,
+        Seed<I, S, Q>,
+        Mailbox<I, S, Q>,
         Finished<S>,
         Stopper<S>,
-        Vec<Resolver<I, S>>,
+        Vec<Resolver<I, S, Q>>,
     ),
     Claim(I::Key),
     Locate(I::Key),
     Release(I::Key),
 }
 
-impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
+impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
     pub(crate) fn new(
-        activate: Activate<I, S, F>,
+        activate: Activate<I, S, F, Q>,
         allows: Allows<I, S>,
         mode: Mode,
         mailbox: Capacity,
@@ -391,8 +395,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
     fn plan(
         &mut self,
         silo: &'static S,
-        Resolve { key, reply, fresh }: Resolve<I, S>,
-    ) -> Plan<I, S> {
+        Resolve { key, reply, fresh }: Resolve<I, S, Q>,
+    ) -> Plan<I, S, Q> {
         if self.draining {
             return Plan::Done;
         }
@@ -435,9 +439,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
         &mut self,
         silo: &'static S,
         key: I::Key,
-        reply: Resolver<I, S>,
+        reply: Resolver<I, S, Q>,
         now: Duration,
-    ) -> Plan<I, S> {
+    ) -> Plan<I, S, Q> {
         let local = self.local(silo, &key);
         if silo.network().is_none() || (local && self.mode == Mode::PerRequest) {
             return if local {
@@ -466,8 +470,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
         &mut self,
         key: I::Key,
         previous: Option<(Finished<S>, Stopper<S>)>,
-        replies: Vec<Resolver<I, S>>,
-    ) -> Plan<I, S> {
+        replies: Vec<Resolver<I, S, Q>>,
+    ) -> Plan<I, S, Q> {
         let (after, previous) = previous.unzip();
         let (mailbox, inbox) = ChannelsOf::<S>::channel(self.mailbox);
         let (done, finished): (Done<S>, Finished<S>) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -492,10 +496,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
     fn started(
         &mut self,
         key: I::Key,
-        mailbox: Mailbox<I, S>,
+        mailbox: Mailbox<I, S, Q>,
         finished: Finished<S>,
         stopper: Stopper<S>,
-        replies: &[Resolver<I, S>],
+        replies: &[Resolver<I, S, Q>],
     ) {
         for reply in replies {
             let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Local(mailbox.clone()));
@@ -516,7 +520,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
     /// The activation in `seed` was never started: keep waiting on the one
     /// it would have followed. Returns the key when nothing runs for it
     /// and the claim made for it must be released.
-    fn unstarted(&mut self, silo: &'static S, seed: Seed<I, S>) -> Option<I::Key> {
+    fn unstarted(&mut self, silo: &'static S, seed: Seed<I, S, Q>) -> Option<I::Key> {
         let Seed {
             key,
             lineage,
@@ -570,7 +574,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
         &mut self,
         silo: &'static S,
         Settled { key, settlement }: Settled<I, S>,
-    ) -> Plan<I, S> {
+    ) -> Plan<I, S, Q> {
         let parked = match self.slots.get(&key) {
             Some(Slot::Pending { .. }) => match self.slots.remove(&key) {
                 Some(Slot::Pending { parked, .. }) => parked,
@@ -638,7 +642,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
         }
     }
 
-    fn retired(&mut self, silo: &'static S, Retired { key, generation }: Retired<I>) -> Plan<I, S> {
+    fn retired(
+        &mut self,
+        silo: &'static S,
+        Retired { key, generation }: Retired<I>,
+    ) -> Plan<I, S, Q> {
         let ended = matches!(
             self.slots.get(&key),
             Some(Slot::Active(active)) if active.generation == generation
@@ -686,11 +694,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
     fn decide<R>(
         &mut self,
         silo: &'static S,
-        request: ActivatorRequest<I, S>,
+        request: ActivatorRequest<I, S, Q>,
         responder: &mut R,
-    ) -> Plan<I, S>
+    ) -> Plan<I, S, Q>
     where
-        R: Respond<Resolve<I, S>>
+        R: Respond<Resolve<I, S, Q>>
             + Respond<Retired<I>>
             + Respond<Drain<S>>
             + Respond<Settled<I, S>>
@@ -700,7 +708,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F> Activator<I, S, F> {
     {
         match request {
             ActivatorRequest::Resolve(resolve) => {
-                Respond::<Resolve<I, S>>::respond(responder, ());
+                Respond::<Resolve<I, S, Q>>::respond(responder, ());
                 self.plan(silo, resolve)
             }
             ActivatorRequest::Retired(retired) => {
@@ -782,18 +790,20 @@ where
 }
 
 macro_rules! dispatch {
-    ($dispatch:ident, $task:ty, $delivery:ident, [$($send:tt)*], [$($bounds:tt)*]) => {
+    ($dispatch:ident, $task:ty, $delivery:ident, [$($send:tt)*], [$($bounds:tt)*], [$($mail:tt)*]) => {
         /// `future` as a task of this flavor.
         fn boxed<W: Future<Output = ()> $($send)* + 'static>(future: core::pin::Pin<Box<W>>) -> $task {
             future
         }
 
         /// A task telling the activator of `I` the directory's answer.
-        fn settled_task<I, S>(silo: &'static S, settled: Settled<I, S>) -> $task
+        fn settled_task<I, S, Q>(silo: &'static S, settled: Settled<I, S>) -> $task
         where
             I: GrainInterface<Key: Hash>,
-            S: Route<I> + Route<SpawnApi<$task>>,
+            Q: 'static,
+            S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             $($bounds)*
+            $($mail)*
         {
             Box::pin(async move {
                 let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
@@ -820,24 +830,26 @@ macro_rules! dispatch {
             skip_all,
             fields(grain = I::NAME, key = ?key, request = M::NAME),
         ))]
-        async fn ask_directory<I, S, M>(
+        async fn ask_directory<I, S, Q, M>(
             silo: &'static S,
             key: I::Key,
             msg: M,
             settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
         ) where
             I: GrainInterface<Key: Hash>,
-            S: Route<I> + Route<SpawnApi<$task>>,
+            Q: 'static,
+            S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             M: Message $($send)*,
             teatro::system::DirectoryRequest<BufferOf<S>, PeerOf<S>>: From<M>,
             $($bounds)*
+            $($mail)*
         {
             if silo.network().is_none() {
                 return;
             }
             let next: crate::host::Continue<S> = Box::new(move |silo, outcome| {
                 let settled = Settled::<I, S> { key, settlement: settle(silo, outcome) };
-                let task = settled_task::<I, S>(silo, settled);
+                let task = settled_task::<I, S, Q>(silo, settled);
                 let _spawner_full = Route::<SpawnApi<$task>>::host(silo).try_deliver(
                     silo,
                     (),
@@ -867,7 +879,7 @@ macro_rules! dispatch {
         async fn release<I, S>(silo: &'static S, key: I::Key)
         where
             I: GrainInterface<Key: Hash>,
-            S: Silo,
+            S: Route<SpawnApi<$task>>,
             CodecOf<S>: Encode<I::Key>,
             $($bounds)*
         {
@@ -886,30 +898,32 @@ macro_rules! dispatch {
             .await;
         }
 
-        impl<I, S> $dispatch<Cx<S, ActivatorApi<I, S>>, Responder<S, ActivatorApi<I, S>>>
-            for Activator<I, S, $task>
+        impl<I, S, Q> $dispatch<Cx<S, ActivatorApi<I, S, Q>>, Responder<S, ActivatorApi<I, S, Q>>>
+            for Activator<I, S, $task, Q>
         where
             I: GrainInterface<Key: Hash>,
-            S: Route<I> + Route<SpawnApi<$task>>,
+            Q: 'static,
+            S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             CodecOf<S>: Encode<I::Key>,
             $($bounds)*
+            $($mail)*
         {
-            type Mailbox = ActivatorRequest<I, S>;
+            type Mailbox = ActivatorRequest<I, S, Q>;
 
-            fn access(_: &ActivatorRequest<I, S>) -> Access {
+            fn access(_: &ActivatorRequest<I, S, Q>) -> Access {
                 Access::Write
             }
 
             fn dispatch(
                 &mut self,
-                request: ActivatorRequest<I, S>,
-                cx: &mut Cx<S, ActivatorApi<I, S>>,
-                responder: &mut Responder<S, ActivatorApi<I, S>>,
+                request: ActivatorRequest<I, S, Q>,
+                cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
+                responder: &mut Responder<S, ActivatorApi<I, S, Q>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 let silo = cx.silo();
                 let plan = self.decide(silo, request, responder);
                 let activate = self.activate;
-                let step: Step<I, S, _, $task> = match plan {
+                let step: Step<I, S, Q, _, $task> = match plan {
                     Plan::Done => Step::Done,
                     Plan::Start(seed, mailbox, finished, stopper, replies) => {
                         let key = seed.key.clone();
@@ -918,7 +932,7 @@ macro_rules! dispatch {
                             (),
                             seed,
                             None,
-                            move |key, seed: Seed<I, S>| {
+                            move |key, seed: Seed<I, S, Q>| {
                                 let Seed { key: of, inbox, lineage, .. } = seed;
                                 Envelope::internal(key, Run(activate(silo, of, inbox, lineage)))
                             },
@@ -926,7 +940,7 @@ macro_rules! dispatch {
                         Step::Start(spawning, key, mailbox, finished, stopper, replies)
                     }
                     Plan::Claim(key) => match encoded_key::<I, S>(silo, &key) {
-                        Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, _>(
+                        Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, Q, _>(
                             silo,
                             key,
                             Claim::<BufferOf<S>, PeerOf<S>>::new(
@@ -941,7 +955,7 @@ macro_rules! dispatch {
                         }
                     },
                     Plan::Locate(key) => match encoded_key::<I, S>(silo, &key) {
-                        Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, _>(
+                        Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, Q, _>(
                             silo,
                             key,
                             Locate::<BufferOf<S>, PeerOf<S>>::new(
@@ -980,10 +994,10 @@ macro_rules! dispatch {
 
             fn query(
                 &self,
-                request: ActivatorRequest<I, S>,
-                _: &mut Cx<S, ActivatorApi<I, S>>,
-                _: &mut Responder<S, ActivatorApi<I, S>>,
-            ) -> impl Future<Output = Result<Result<(), Infallible>, ActivatorRequest<I, S>>> $($send)* {
+                request: ActivatorRequest<I, S, Q>,
+                _: &mut Cx<S, ActivatorApi<I, S, Q>>,
+                _: &mut Responder<S, ActivatorApi<I, S, Q>>,
+            ) -> impl Future<Output = Result<Result<(), Infallible>, ActivatorRequest<I, S, Q>>> $($send)* {
                 core::future::ready(Err(request))
             }
         }
@@ -991,15 +1005,15 @@ macro_rules! dispatch {
 }
 
 /// What a turn awaits once it planned.
-enum Step<I: GrainInterface, S: Silo, W, A> {
+enum Step<I: GrainInterface, S: Silo, Q: 'static, W, A> {
     Done,
     Start(
         W,
         I::Key,
-        Mailbox<I, S>,
+        Mailbox<I, S, Q>,
         Finished<S>,
         Stopper<S>,
-        Vec<Resolver<I, S>>,
+        Vec<Resolver<I, S, Q>>,
     ),
     Ask(A),
 }
@@ -1036,7 +1050,6 @@ mod local_flavor {
     use super::Seed;
     use super::Settled;
     use super::Settlement;
-    use super::Silo;
     use super::Sink;
     use super::SpawnApi;
     use super::Step;
@@ -1044,7 +1057,7 @@ mod local_flavor {
     use super::encoded_key;
     use super::located;
 
-    dispatch!(LocalDispatch, LocalTask, local, [], [I::Key: Send,]);
+    dispatch!(LocalDispatch, LocalTask, local, [], [I::Key: Send,], []);
 }
 
 mod shared_flavor {
@@ -1069,6 +1082,7 @@ mod shared_flavor {
     use super::Hash;
     use super::Infallible;
     use super::Locate;
+    use super::Mail;
     use super::Mailbox;
     use super::Message;
     use super::NoReply;
@@ -1084,7 +1098,6 @@ mod shared_flavor {
     use super::SendTask;
     use super::Settled;
     use super::Settlement;
-    use super::Silo;
     use super::Sink;
     use super::SpawnApi;
     use super::Step;
@@ -1100,29 +1113,31 @@ mod shared_flavor {
         [+ Send],
         [
             S: Sync,
-            Activator<I, S, SendTask>: Send + Sync,
-            ActivatorRequest<I, S>: Send,
             I::Key: Send,
-            crate::host::Inbox<I, S>: Send,
             Done<S>: Send,
             crate::host::Stop<S>: Send,
             Stopper<S>: Send,
-            Mailbox<I, S>: Send,
             Finished<S>: Send,
-            Resolver<I, S>: Send,
             ChannelsOf<S>: crate::binding::SendChannels,
             <S::Binding as crate::binding::Binding>::Sleep: Send,
-            Envelope<SpawnApi<SendTask>, S>: Send,
-            Envelope<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
-            Mailbox<SpawnApi<SendTask>, S>: Send,
-            Mailbox<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
-            crate::host::Resolution<SpawnApi<SendTask>, S>: Send,
-            Resolver<SpawnApi<SendTask>, S>: Send,
+            Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+            Envelope<ActivatorApi<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>, S>: Send,
+            Mailbox<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+            Mailbox<ActivatorApi<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>, S>: Send,
+            crate::host::Resolution<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+            Resolver<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
             crate::host::ReplySender<S>: Send,
-            Envelope<ActivatorApi<I, S>, S>: Send,
-            Mailbox<ActivatorApi<I, S>, S>: Send,
             Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
             Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        ],
+        [
+            Activator<I, S, SendTask, Q>: Send + Sync,
+            ActivatorRequest<I, S, Q>: Send,
+            crate::host::Inbox<I, S, Q>: Send,
+            Mailbox<I, S, Q>: Send,
+            Resolver<I, S, Q>: Send,
+            Envelope<ActivatorApi<I, S, Q>, S>: Send,
+            Mailbox<ActivatorApi<I, S, Q>, S>: Send,
         ]
     );
 }

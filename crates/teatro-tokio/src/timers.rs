@@ -24,6 +24,7 @@ use teatro::system::TimerRequest;
 use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::LocalTask;
+use teatro_silo::Mail;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
@@ -129,6 +130,7 @@ run!(run_local, deliver_local, []);
 run!(run_shared, deliver, [
     S: Silo<Binding = Tokio> + Sync,
     I: GrainInterface<Key: Send + Sync, Request: Send + Sync>,
+    Mail<I, S>: Send,
 ]);
 
 impl<I: GrainInterface<Key: Hash>> Timers<I> {
@@ -220,6 +222,8 @@ where
     S: Route<I> + Route<SpawnApi<SendTask>> + Silo<Binding = Tokio> + Sync,
     I: GrainInterface<Key: Hash + Send + Sync, Request: Clone + Send + Sync>,
     R: Respond<Start<I>> + Respond<Stop>,
+    Mail<I, S>: Send,
+    Mail<SpawnApi<SendTask>, S>: Send,
 {
     type Mailbox = TimerRequest<I>;
 

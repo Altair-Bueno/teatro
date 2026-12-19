@@ -58,8 +58,8 @@ macro_rules! flavor {
             use crate::context::{Awaiting, Cx, Responder};
             use crate::delivery::$flavor as delivery;
             use crate::host::{
-                Activate, Boot, ChannelsOf, Done, Envelope, Finished, Host, Inbox, Lineage, Sink,
-                Stop,
+                Activate, Boot, ChannelsOf, Done, Envelope, Finished, Host, Inbox, Lineage, Mail,
+                Sink, Stop,
             };
             pub use crate::cluster::$flavor::{expose, network};
             use crate::placement::Placed;
@@ -68,9 +68,9 @@ macro_rules! flavor {
             type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;
             type Of<G> = <G as teatro::Grain>::Interface;
 
-            async fn recv<I: GrainInterface, S: Silo>(
-                inbox: &mut Inbox<I, S>,
-            ) -> Option<Envelope<I, S>> {
+            async fn recv<I: GrainInterface, S: Silo, R: 'static>(
+                inbox: &mut Inbox<I, S, R>,
+            ) -> Option<Envelope<I, S, R>> {
                 poll_fn(|cx| ChannelsOf::<S>::poll_recv(inbox, cx)).await
             }
 
@@ -135,7 +135,7 @@ macro_rules! flavor {
             async fn end<I, S>(
                 silo: &'static S,
                 key: I::Key,
-                mut inbox: Inbox<I, S>,
+                mut inbox: Inbox<I, S, Mail<I, S>>,
                 done: Done<S>,
                 generation: u64,
             )
@@ -188,13 +188,13 @@ macro_rules! flavor {
             }
 
             /// A request in the mailbox of grain `G`.
-            type Mail<G, S> =
+            type Turn<G, S> =
                 Envelope<Of<G>, S, <G as $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>>::Mailbox>;
 
             async fn query_turn<G, S>(
                 silo: &'static S,
                 grain: &G,
-                envelope: Mail<G, S>,
+                envelope: Turn<G, S>,
             ) where
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
@@ -213,15 +213,17 @@ macro_rules! flavor {
             /// Run every read request that arrives while reads are running,
             /// alongside each other. Returns the write request that ended
             /// the batch, if any.
-            async fn read_batch<G, S>(
+            async fn read_batch<G, S, R>(
                 silo: &'static S,
                 grain: &G,
-                first: Mail<G, S>,
-                inbox: &mut Inbox<Of<G>, S>,
-            ) -> Option<Mail<G, S>>
+                first: Turn<G, S>,
+                inbox: &mut Inbox<Of<G>, S, R>,
+            ) -> Option<Turn<G, S>>
             where
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                G::Mailbox: From<R>,
                 S: Silo,
+                R: 'static,
             {
                 let mut running = FuturesUnordered::new();
                 running.push(turn!(silo, first, query_turn(silo, grain, first)));
@@ -241,7 +243,7 @@ macro_rules! flavor {
                         }
                         Either::Left(None) => return None,
                         Either::Right(Some(envelope)) => {
-                            let envelope: Mail<G, S> = envelope.into_mailbox();
+                            let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
                                 envelope.sink.fail();
                             } else if G::access(&envelope.request) == Access::Write {
@@ -339,7 +341,7 @@ macro_rules! flavor {
                 mut grain: G,
                 expected: Option<ETag>,
                 unsaved: &mut Unsaved,
-                envelope: Mail<G, S>,
+                envelope: Turn<G, S>,
             ) -> Option<(G, Option<ETag>)>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
@@ -414,8 +416,8 @@ macro_rules! flavor {
             }
 
             /// What woke an activation waiting for its next request.
-            enum Woke<I: GrainInterface, S: Silo> {
-                Arrived(Option<Envelope<I, S>>),
+            enum Woke<I: GrainInterface, S: Silo, R> {
+                Arrived(Option<Envelope<I, S, R>>),
                 Asked(Option<Done<S>>),
                 Elapsed,
             }
@@ -435,11 +437,11 @@ macro_rules! flavor {
             /// then [`Next::Ended`].
             async fn next_request<I, S>(
                 silo: &'static S,
-                inbox: &mut Inbox<I, S>,
+                inbox: &mut Inbox<I, S, Mail<I, S>>,
                 closed: &mut bool,
                 flush_at: Option<Duration>,
                 retiring: &mut Retiring<S>,
-            ) -> Next<I, S>
+            ) -> Next<I, S, Mail<I, S>>
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
@@ -493,11 +495,12 @@ macro_rules! flavor {
             async fn run_virtual<G, S>(
                 silo: &'static S,
                 key: Key<G>,
-                mut inbox: Inbox<Of<G>, S>,
+                mut inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
                 lineage: Lineage<S>,
             ) where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
-                S: Route<Of<G>> + Route<StoreApi<G>>,
+                G::Mailbox: From<Mail<Of<G>, S>>,
+                S: Route<Of<G>> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
                 $($stored)*
@@ -604,12 +607,13 @@ macro_rules! flavor {
             fn activate_virtual<G, S>(
                 silo: &'static S,
                 key: Key<G>,
-                inbox: Inbox<Of<G>, S>,
+                inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
                 lineage: Lineage<S>,
             ) -> $task
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
-                S: Route<Of<G>> + Route<StoreApi<G>>,
+                G::Mailbox: From<Mail<Of<G>, S>>,
+                S: Route<Of<G>> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
                 $($extra)*
@@ -632,11 +636,11 @@ macro_rules! flavor {
             /// the host that reaches it.
             fn activator_host<I, S>(
                 boot: &mut Boot<S>,
-                activate: Activate<I, S, $task>,
+                activate: Activate<I, S, $task, Mail<I, S>>,
                 allows: crate::host::Allows<I, S>,
                 mode: Mode,
                 config: &HostConfig,
-            ) -> Host<I, S>
+            ) -> Host<I, S, Mail<I, S>>
             where
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
@@ -649,7 +653,7 @@ macro_rules! flavor {
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
                 boot.defer(move |silo| {
                     silo.binding()
-                        .$method(Box::pin(run_pinned::<Activator<I, S, $task>, S>(
+                        .$method(Box::pin(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
                             silo, None, activator, inbox,
                         )))
                         .map_err(|_task| Refused)
@@ -669,7 +673,7 @@ macro_rules! flavor {
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
                 M: teatro::Message + Send,
-                crate::ActivatorRequest<I, S>: From<M>,
+                crate::ActivatorRequest<I, S, Mail<I, S>>: From<M>,
                 $($interface)*
             {
                 let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
@@ -731,10 +735,10 @@ macro_rules! flavor {
             /// shared, and build the host that reaches it.
             fn activated<G, S>(
                 boot: &mut Boot<S>,
-                activate: Activate<Of<G>, S, $task>,
+                activate: Activate<Of<G>, S, $task, Mail<Of<G>, S>>,
                 mode: Mode,
                 config: &HostConfig,
-            ) -> Host<Of<G>, S>
+            ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: teatro::Grain,
                 S: Route<Of<G>>,
@@ -750,10 +754,10 @@ macro_rules! flavor {
             }
 
             /// An activation of a grain this silo never runs.
-            fn never<I: GrainInterface, S: Silo>(
+            fn never<I: GrainInterface, S: Route<I>>(
                 _: &'static S,
                 _: I::Key,
-                _: Inbox<I, S>,
+                _: Inbox<I, S, Mail<I, S>>,
                 _: Lineage<S>,
             ) -> $task {
                 Box::pin(async {})
@@ -768,7 +772,7 @@ macro_rules! flavor {
             /// none of them, and sends every message to the silo the
             /// directory names. Without a network, messages to them are
             /// handed back undelivered.
-            pub fn host_remote<I, S>(boot: &mut Boot<S>, config: HostConfig) -> Host<I, S>
+            pub fn host_remote<I, S>(boot: &mut Boot<S>, config: HostConfig) -> Host<I, S, Mail<I, S>>
             where
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
@@ -790,9 +794,10 @@ macro_rules! flavor {
             pub fn host_virtual<G, S>(
                 boot: &mut Boot<S>,
                 config: HostConfig,
-            ) -> Host<Of<G>, S>
+            ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
+                G::Mailbox: From<Mail<Of<G>, S>>,
                 S: Route<Of<G>> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
@@ -806,15 +811,16 @@ macro_rules! flavor {
                 activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config)
             }
 
-            async fn run_stateless<G, S>(silo: &'static S, mut inbox: Inbox<Of<G>, S>)
+            async fn run_stateless<G, S>(silo: &'static S, mut inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>)
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
-                S: Silo,
+                G::Mailbox: From<Mail<Of<G>, S>>,
+                S: Route<Of<G>>,
             {
                 let Some(envelope) = recv(&mut inbox).await else {
                     return;
                 };
-                let envelope: Mail<G, S> = envelope.into_mailbox();
+                let envelope: Turn<G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
                     envelope.sink.fail();
                     return;
@@ -826,12 +832,13 @@ macro_rules! flavor {
             fn activate_stateless<G, S>(
                 silo: &'static S,
                 _key: Key<G>,
-                inbox: Inbox<Of<G>, S>,
+                inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
                 _first: Lineage<S>,
             ) -> $task
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
-                S: Silo,
+                G::Mailbox: From<Mail<Of<G>, S>>,
+                S: Route<Of<G>> + Route<SpawnApi<$task>>,
                 $($extra)*
                 $($activated)*
             {
@@ -844,9 +851,10 @@ macro_rules! flavor {
             pub fn host_stateless<G, S>(
                 boot: &mut Boot<S>,
                 config: HostConfig,
-            ) -> Host<Of<G>, S>
+            ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                G::Mailbox: From<Mail<Of<G>, S>>,
                 S: Route<Of<G>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
@@ -1030,23 +1038,27 @@ flavor!(
         crate::host::Mailbox<Of<G>, S>: Send,
     ],
     [
-        Inbox<crate::ActivatorApi<Of<G>, S>, S>: Send,
-        Activator<Of<G>, S, crate::binding::SendTask>: Send + Sync,
+        Mail<Of<G>, S>: Send,
+        Inbox<Of<G>, S, Mail<Of<G>, S>>: Send,
+        Host<Of<G>, S, Mail<Of<G>, S>>: Sync,
+        crate::host::Mailbox<Of<G>, S, Mail<Of<G>, S>>: Send,
+        Inbox<crate::ActivatorApi<Of<G>, S, Mail<Of<G>, S>>, S>: Send,
+        Activator<Of<G>, S, crate::binding::SendTask, Mail<Of<G>, S>>: Send + Sync,
         Done<S>: Send,
         Stop<S>: Send,
         crate::host::Stopper<S>: Send,
         Finished<S>: Send,
-        crate::host::Resolver<Of<G>, S>: Send,
-        Envelope<SpawnApi<crate::binding::SendTask>, S>: Send,
-        Envelope<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S>, S>: Send,
-        crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S>, S>: Send,
-        crate::host::Resolution<SpawnApi<crate::binding::SendTask>, S>: Send,
-        crate::host::Resolver<SpawnApi<crate::binding::SendTask>, S>: Send,
-        crate::ActivatorRequest<Of<G>, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<Of<G>, S>, S>: Send + Sync,
+        crate::host::Resolver<Of<G>, S, Mail<Of<G>, S>>: Send,
+        Envelope<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
+        Envelope<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
+        crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
+        crate::host::Resolution<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
+        crate::host::Resolver<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
+        crate::ActivatorRequest<Of<G>, S, Mail<Of<G>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<Of<G>, S, Mail<Of<G>, S>>, S>: Send + Sync,
         ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<crate::ActivatorApi<Of<G>, S>, S>: Send,
+        Envelope<crate::ActivatorApi<Of<G>, S, Mail<Of<G>, S>>, S>: Send,
         Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
     ],
@@ -1058,45 +1070,45 @@ flavor!(
     ],
     [
         ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<crate::ActivatorApi<I, S>, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<I, S>, S>: Send,
+        Envelope<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
         I::Key: Send,
     ],
     [
         ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<StoreApi<G>, S>: Send,
-        Envelope<crate::ActivatorApi<StoreApi<G>, S>, S>: Send,
-        crate::host::Mailbox<StoreApi<G>, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<StoreApi<G>, S>, S>: Send,
-        crate::host::Resolution<StoreApi<G>, S>: Send,
-        crate::host::Resolver<StoreApi<G>, S>: Send,
+        Envelope<StoreApi<G>, S, Mail<StoreApi<G>, S>>: Send,
+        Envelope<crate::ActivatorApi<StoreApi<G>, S, Mail<StoreApi<G>, S>>, S>: Send,
+        crate::host::Mailbox<StoreApi<G>, S, Mail<StoreApi<G>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<StoreApi<G>, S, Mail<StoreApi<G>, S>>, S>: Send,
+        crate::host::Resolution<StoreApi<G>, S, Mail<StoreApi<G>, S>>: Send,
+        crate::host::Resolver<StoreApi<G>, S, Mail<StoreApi<G>, S>>: Send,
         Key<G>: Send,
-    ]
-,
+    ],
     [
         S: Sync,
         <S::Binding as Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
         crate::host::ReplyReceiver<S>: Send,
-        Inbox<crate::ActivatorApi<I, S>, S>: Send,
-        Inbox<I, S>: Send,
-        Activator<I, S, crate::binding::SendTask>: Send + Sync,
+        Mail<I, S>: Send,
+        Inbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+        Inbox<I, S, Mail<I, S>>: Send,
+        Activator<I, S, crate::binding::SendTask, Mail<I, S>>: Send + Sync,
         Done<S>: Send,
         Stop<S>: Send,
         crate::host::Stopper<S>: Send,
         Finished<S>: Send,
-        crate::host::Resolver<I, S>: Send,
-        crate::host::Mailbox<I, S>: Send,
-        Envelope<SpawnApi<crate::binding::SendTask>, S>: Send,
-        Envelope<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S>, S>: Send,
-        crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S>, S>: Send,
-        crate::host::Resolution<SpawnApi<crate::binding::SendTask>, S>: Send,
-        crate::host::Resolver<SpawnApi<crate::binding::SendTask>, S>: Send,
-        crate::ActivatorRequest<I, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<I, S>, S>: Send + Sync,
+        crate::host::Resolver<I, S, Mail<I, S>>: Send,
+        crate::host::Mailbox<I, S, Mail<I, S>>: Send,
+        Envelope<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
+        Envelope<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
+        crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
+        crate::host::Resolution<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
+        crate::host::Resolver<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
+        crate::ActivatorRequest<I, S, Mail<I, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send + Sync,
         ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<crate::ActivatorApi<I, S>, S>: Send,
+        Envelope<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
         Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
     ]

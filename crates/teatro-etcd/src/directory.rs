@@ -61,6 +61,7 @@ use teatro_silo::CallsApi;
 use teatro_silo::Client as SiloClient;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Envelope;
+use teatro_silo::Mail;
 use teatro_silo::Mailbox;
 use teatro_silo::PeerOf;
 use teatro_silo::ReplyReceiver;
@@ -1169,12 +1170,12 @@ impl<P, C: Decode<P>> Publisher<P, C> {
         Anywhere: Sends<S, TopicApi<Silos<P>>, Publish<Silos<P>>>
             + Awaits<S, TopicApi<Silos<P>>, Publish<Silos<P>>>,
         <S::Binding as Binding>::Channels: SendChannels,
-        Envelope<TopicApi<Silos<P>>, S>: Send,
-        Envelope<ActivatorApi<TopicApi<Silos<P>>, S>, S>: Send,
-        Mailbox<TopicApi<Silos<P>>, S>: Send,
-        Mailbox<ActivatorApi<TopicApi<Silos<P>>, S>, S>: Send,
-        Resolution<TopicApi<Silos<P>>, S>: Send,
-        Resolver<TopicApi<Silos<P>>, S>: Send,
+        Envelope<TopicApi<Silos<P>>, S, Mail<TopicApi<Silos<P>>, S>>: Send,
+        Envelope<ActivatorApi<TopicApi<Silos<P>>, S, Mail<TopicApi<Silos<P>>, S>>, S>: Send,
+        Mailbox<TopicApi<Silos<P>>, S, Mail<TopicApi<Silos<P>>, S>>: Send,
+        Mailbox<ActivatorApi<TopicApi<Silos<P>>, S, Mail<TopicApi<Silos<P>>, S>>, S>: Send,
+        Resolution<TopicApi<Silos<P>>, S, Mail<TopicApi<Silos<P>>, S>>: Send,
+        Resolver<TopicApi<Silos<P>>, S, Mail<TopicApi<Silos<P>>, S>>: Send,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,
         ReplyReceiver<S>: Send,

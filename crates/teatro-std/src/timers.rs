@@ -29,6 +29,7 @@ use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Envelope;
 use teatro_silo::LocalTask;
+use teatro_silo::Mail;
 use teatro_silo::Mailbox;
 use teatro_silo::Resolution;
 use teatro_silo::Resolver;
@@ -102,12 +103,12 @@ fire!(fire_shared, deliver, [
     I::Request: Send,
     <S::Binding as Binding>::Channels: SendChannels,
     <S::Binding as Binding>::Sleep: Send,
-    Envelope<I, S>: Send,
-    Envelope<ActivatorApi<I, S>, S>: Send,
-    Mailbox<I, S>: Send,
-    Mailbox<ActivatorApi<I, S>, S>: Send,
-    Resolution<I, S>: Send,
-    Resolver<I, S>: Send,
+    Envelope<I, S, Mail<I, S>>: Send,
+    Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+    Mailbox<I, S, Mail<I, S>>: Send,
+    Mailbox<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+    Resolution<I, S, Mail<I, S>>: Send,
+    Resolver<I, S, Mail<I, S>>: Send,
 ]);
 
 impl<I: GrainInterface<Key: Hash>> Timers<I> {
@@ -201,18 +202,18 @@ where
     <S::Binding as Binding>::Sleep: Send,
     I: GrainInterface<Key: Hash + Send + Sync, Request: Clone + Send + Sync>,
     R: Respond<Start<I>> + Respond<Stop>,
-    Envelope<I, S>: Send,
-    Envelope<ActivatorApi<I, S>, S>: Send,
-    Mailbox<I, S>: Send,
-    Mailbox<ActivatorApi<I, S>, S>: Send,
-    Envelope<SpawnApi<SendTask>, S>: Send,
-    Envelope<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
-    Mailbox<SpawnApi<SendTask>, S>: Send,
-    Mailbox<ActivatorApi<SpawnApi<SendTask>, S>, S>: Send,
-    Resolution<I, S>: Send,
-    Resolver<I, S>: Send,
-    Resolution<SpawnApi<SendTask>, S>: Send,
-    Resolver<SpawnApi<SendTask>, S>: Send,
+    Envelope<I, S, Mail<I, S>>: Send,
+    Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+    Mailbox<I, S, Mail<I, S>>: Send,
+    Mailbox<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+    Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+    Envelope<ActivatorApi<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>, S>: Send,
+    Mailbox<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+    Mailbox<ActivatorApi<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>, S>: Send,
+    Resolution<I, S, Mail<I, S>>: Send,
+    Resolver<I, S, Mail<I, S>>: Send,
+    Resolution<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+    Resolver<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
 {
     type Mailbox = TimerRequest<I>;
 

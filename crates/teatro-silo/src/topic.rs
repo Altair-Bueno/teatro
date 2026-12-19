@@ -96,6 +96,7 @@ use crate::cluster::encode;
 use crate::context::Client;
 use crate::context::Cx;
 use crate::host::Envelope;
+use crate::host::Mail;
 
 /// The types of subscriber one stream of topic `T` has: the state of the
 /// virtual grain behind [`StreamApi`].
@@ -844,12 +845,12 @@ flavor!(
     [
         T::Item: Sync,
         crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<SubscribersApi<T, J, R>, S>: Send,
-        Envelope<crate::ActivatorApi<SubscribersApi<T, J, R>, S>, S>: Send,
-        crate::host::Mailbox<SubscribersApi<T, J, R>, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<SubscribersApi<T, J, R>, S>, S>: Send,
-        crate::host::Resolution<SubscribersApi<T, J, R>, S>: Send,
-        crate::host::Resolver<SubscribersApi<T, J, R>, S>: Send,
+        Envelope<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>: Send,
+        Envelope<crate::ActivatorApi<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>, S>: Send,
+        crate::host::Mailbox<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>, S>: Send,
+        crate::host::Resolution<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>: Send,
+        crate::host::Resolver<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
         crate::host::ReplyReceiver<S>: Send,
@@ -864,12 +865,12 @@ flavor!(
         M: Send,
         M::Context: Send + Sync,
         crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<J, S>: Send,
-        Envelope<crate::ActivatorApi<J, S>, S>: Send,
-        crate::host::Mailbox<J, S>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<J, S>, S>: Send,
-        crate::host::Resolution<J, S>: Send,
-        crate::host::Resolver<J, S>: Send,
+        Envelope<J, S, Mail<J, S>>: Send,
+        Envelope<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        crate::host::Mailbox<J, S, Mail<J, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        crate::host::Resolution<J, S, Mail<J, S>>: Send,
+        crate::host::Resolver<J, S, Mail<J, S>>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
         crate::host::ReplyReceiver<S>: Send,

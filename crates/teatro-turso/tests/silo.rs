@@ -257,6 +257,7 @@ fn orchard(idle: Option<Duration>) -> Client<Orchard> {
 fn add<F: Fruit>(client: Client<Orchard>, key: u32, n: u64) -> Awaiting<Orchard, u64>
 where
     Orchard: Route<TallyApi<F>>,
+    teatro_silo::Mail<TallyApi<F>, Orchard>: Send,
 {
     let sent = client.request(&GrainId::<TallyApi<F>>::new(key), Add(n));
     block_on(sent).map_err(|_| NoReply).expect("delivered")

@@ -207,17 +207,24 @@ pub trait Silo: Sized + 'static {
 /// Grain contexts implement messaging and capability traits for `I` only
 /// when their silo implements `Route<I>`.
 pub trait Route<I: GrainInterface>: Silo {
+    /// What the mailboxes of grains of `I` carry on this silo: the
+    /// interface's requests, or, where the silo hosts a grain that
+    /// implements other interfaces too, the grain's mailbox.
+    type Mail: From<I::Request> + 'static;
+
     /// Where requests for grains of `I` go.
-    fn host(&self) -> &Host<I, Self>;
+    fn host(&self) -> &Host<I, Self, Self::Mail>;
 }
 
 /// Implements [`Route`] for a silo, one interface per field that holds its
-/// [`Host`].
+/// [`Host`]. `as Grain` names the grain hosted there when it implements
+/// other interfaces too, with `Interfaces`.
 ///
 /// ```ignore
 /// routes!(Node {
 ///     CounterApi => counters,
 ///     SpawnApi<SendTask> => spawner,
+///     DeviceApi => devices as Device,
 /// });
 /// routes!(impl<B: Binding> Kit<B> {
 ///     CounterApi => counters,
@@ -226,9 +233,22 @@ pub trait Route<I: GrainInterface>: Silo {
 #[macro_export]
 macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
+    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident as $grain:ty $(, $($rest:tt)*)?) => {
+        impl<$($generics)*> $crate::Route<$interface> for $silo {
+            type Mail = <$grain as $crate::reexport::Interfaces>::Mailbox;
+
+            fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
+                &self.$field
+            }
+        }
+
+        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    };
     (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(, $($rest:tt)*)?) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
-            fn host(&self) -> &$crate::Host<$interface, Self> {
+            type Mail = <$interface as $crate::reexport::GrainInterface>::Request;
+
+            fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
                 &self.$field
             }
         }

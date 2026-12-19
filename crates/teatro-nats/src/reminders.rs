@@ -49,6 +49,7 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::CodecOf;
 use teatro_silo::Envelope;
+use teatro_silo::Mail;
 use teatro_silo::Mailbox;
 use teatro_silo::PeerOf;
 use teatro_silo::ReplyReceiver;
@@ -117,12 +118,12 @@ impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
         S: Route<I> + Sync,
         <S::Binding as Binding>::Channels: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
-        Envelope<I, S>: Send,
-        Envelope<ActivatorApi<I, S>, S>: Send,
-        Mailbox<I, S>: Send,
-        Mailbox<ActivatorApi<I, S>, S>: Send,
-        Resolution<I, S>: Send,
-        Resolver<I, S>: Send,
+        Envelope<I, S, Mail<I, S>>: Send,
+        Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+        Mailbox<I, S, Mail<I, S>>: Send,
+        Mailbox<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+        Resolution<I, S, Mail<I, S>>: Send,
+        Resolver<I, S, Mail<I, S>>: Send,
         ReplySender<S>: Send,
         ReplyReceiver<S>: Send,
         Mailbox<CallsApi<S>, S>: Send,
