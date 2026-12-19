@@ -2,6 +2,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use rstest::rstest;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
 use teatro::NoReply;
@@ -17,7 +18,7 @@ use teatro_nats::Peer;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::server::Server;
-use crate::server::server;
+use crate::server::nats;
 use crate::silo::Plan;
 use crate::silo::RESPONSE_TIMEOUT;
 use crate::silo::Started;
@@ -57,18 +58,20 @@ async fn pair(server: &Server, left_hosts: bool) -> (Started, Started) {
     (left, right)
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn calls_reach_grains_on_other_silos() {
-    let Some(server) = server().await else { return };
+async fn calls_reach_grains_on_other_silos(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (left, right) = pair(&server, false).await;
     assert_eq!(ask(left.client, 7, bump(2)).await, Ok(2));
     assert_eq!(ask(left.client, 7, bump(3)).await, Ok(5));
     assert_eq!(ask(right.client, 7, Read {}).await, Ok((5, 0)));
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_way_messages_reach_other_silos() {
-    let Some(server) = server().await else { return };
+async fn one_way_messages_reach_other_silos(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (left, right) = pair(&server, false).await;
     let sent = left
         .client
@@ -78,9 +81,10 @@ async fn one_way_messages_reach_other_silos() {
     assert!(eventually(|| async { ask(right.client, 8, Read {}).await == Ok((3, 0)) }).await);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grains_have_one_activation_across_silos() {
-    let Some(server) = server().await else { return };
+async fn grains_have_one_activation_across_silos(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (left, right) = pair(&server, true).await;
     for key in 0..16 {
         let (from_left, from_right) = tokio::join!(
@@ -96,9 +100,10 @@ async fn grains_have_one_activation_across_silos() {
     }
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_way_messages_follow_grains_whose_silo_went_away() {
-    let Some(server) = server().await else { return };
+async fn one_way_messages_follow_grains_whose_silo_went_away(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (left, right) = pair(&server, true).await;
     assert_eq!(ask(right.client, 4, bump(1)).await, Ok(1));
     assert_eq!(ask(left.client, 4, Read {}).await, Ok((1, 0)));
@@ -113,9 +118,10 @@ async fn one_way_messages_follow_grains_whose_silo_went_away() {
     assert!(eventually(|| async { ask(left.client, 4, Read {}).await == Ok((4, 0)) }).await);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn calls_to_silos_that_went_away_answer_no_reply_early() {
-    let Some(server) = server().await else { return };
+async fn calls_to_silos_that_went_away_answer_no_reply_early(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (left, right) = pair(&server, false).await;
     right.vanish().await;
     let asked = Instant::now();
@@ -127,9 +133,10 @@ async fn calls_to_silos_that_went_away_answer_no_reply_early() {
     );
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn frames_links_could_not_carry_are_reported() {
-    let Some(server) = server().await else { return };
+async fn frames_links_could_not_carry_are_reported(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (tx, mut rx) = unbounded_channel();
     let only = start(
         &server,
@@ -178,9 +185,10 @@ async fn frames_links_could_not_carry_are_reported() {
     assert_eq!(lost.origin, only.me);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn messages_too_large_for_the_link_are_handed_back() {
-    let Some(server) = server().await else { return };
+async fn messages_too_large_for_the_link_are_handed_back(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let left = start(
         &server,
         Plan {
@@ -206,9 +214,10 @@ async fn messages_too_large_for_the_link_are_handed_back() {
     assert!(left.client.post(&to, ballast(2_048)).await.is_err());
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn links_recover_from_losing_nats() {
-    let Some(mut server) = server().await else {
+async fn links_recover_from_losing_nats(#[future(awt)] nats: Option<Server>) {
+    let Some(mut server) = nats else {
         return;
     };
     let (left, right) = pair(&server, false).await;

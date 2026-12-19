@@ -2,6 +2,7 @@ use core::time::Duration;
 
 use async_nats::jetstream;
 use async_nats::jetstream::kv;
+use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
@@ -30,7 +31,7 @@ use teatro_nats::StoreError;
 use teatro_nats::StoreGrain;
 
 use crate::server::Server;
-use crate::server::server;
+use crate::server::nats;
 use crate::tally::Postcard;
 
 macro_rules! grains {
@@ -118,9 +119,10 @@ async fn counters(server: &Server) -> NatsStore<Postcard> {
     open(server, &StoreConfig::default()).await
 }
 
+#[rstest]
 #[tokio::test]
-async fn saved_grains_load_back_from_another_silo() {
-    let Some(server) = server().await else { return };
+async fn saved_grains_load_back_from_another_silo(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (one, other) = (counters(&server).await, counters(&server).await);
     assert_eq!(load(&one, 1).await, None);
     let first = save(&one, 1, 5, None).await.unwrap();
@@ -130,9 +132,10 @@ async fn saved_grains_load_back_from_another_silo() {
     assert_eq!(load(&one, 2).await, None);
 }
 
+#[rstest]
 #[tokio::test]
-async fn stale_tags_conflict_and_change_nothing() {
-    let Some(server) = server().await else { return };
+async fn stale_tags_conflict_and_change_nothing(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let store = counters(&server).await;
     let stale = save(&store, 1, 1, None).await.unwrap();
     let tag = save(&store, 1, 2, Some(stale)).await.unwrap();
@@ -144,9 +147,12 @@ async fn stale_tags_conflict_and_change_nothing() {
     assert_eq!(load(&store, 1).await, Some((Counter(2), tag)));
 }
 
+#[rstest]
 #[tokio::test]
-async fn cleared_grains_start_over_under_tags_never_used_before() {
-    let Some(server) = server().await else { return };
+async fn cleared_grains_start_over_under_tags_never_used_before(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let store = counters(&server).await;
     let before = save(&store, 1, 1, None).await.unwrap();
     assert_eq!(clear(&store, 1, before).await, Ok(()));
@@ -158,9 +164,10 @@ async fn cleared_grains_start_over_under_tags_never_used_before() {
     assert_eq!(load(&store, 1).await, Some((Counter(3), after)));
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn racing_saves_lose_no_update() {
-    let Some(server) = server().await else { return };
+async fn racing_saves_lose_no_update(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let racers = (0..4).map(|_| async {
         let store = counters(&server).await;
         for _ in 0..25 {
@@ -180,9 +187,10 @@ async fn racing_saves_lose_no_update() {
     assert_eq!(total, Counter(100));
 }
 
+#[rstest]
 #[tokio::test]
-async fn grain_types_with_equal_keys_do_not_collide() {
-    let Some(server) = server().await else { return };
+async fn grain_types_with_equal_keys_do_not_collide(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let store = open(&server, &StoreConfig::default()).await;
     save(&store, 1, 5, None).await.unwrap();
     assert_eq!(turn(&store, 1, Load::<Blob>::new()).await.unwrap(), None);
@@ -190,9 +198,10 @@ async fn grain_types_with_equal_keys_do_not_collide() {
 
 /// Under the bound of the store, over that of the server, and back to
 /// normal after both.
+#[rstest]
 #[tokio::test]
-async fn grains_too_large_fail_their_turn() {
-    let Some(server) = server().await else { return };
+async fn grains_too_large_fail_their_turn(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let settings = StoreConfig::builder().max_encoded_len(2 << 20).build();
     let store = open(&server, &settings).await;
     for (len, fits) in [(700_000, true), (1_500_000, false), (3_000_000, false)] {
@@ -208,9 +217,10 @@ async fn grains_too_large_fail_their_turn() {
 }
 
 #[cfg(feature = "tracing")]
+#[rstest]
 #[tokio::test]
-async fn store_requests_nats_refuses_tell_why() {
-    let Some(server) = server().await else { return };
+async fn store_requests_nats_refuses_tell_why(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let settings = StoreConfig::builder().max_encoded_len(2 << 20).build();
     let store = open(&server, &settings).await;
     let (_recording, events) = crate::told::record();
@@ -229,9 +239,10 @@ async fn store_requests_nats_refuses_tell_why() {
     );
 }
 
+#[rstest]
 #[tokio::test]
-async fn values_the_codec_cannot_read_fail_the_turn() {
-    let Some(server) = server().await else { return };
+async fn values_the_codec_cannot_read_fail_the_turn(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let store = counters(&server).await;
     save(&store, 1, 5, None).await.unwrap();
     let bucket = jetstream::new(server.connect().await)
@@ -247,9 +258,10 @@ async fn values_the_codec_cannot_read_fail_the_turn() {
     assert!(matches!(loaded, Err(StoreError::Decode)), "{loaded:?}");
 }
 
+#[rstest]
 #[tokio::test]
-async fn saved_grains_survive_nats_crashing() {
-    let Some(mut server) = server().await else {
+async fn saved_grains_survive_nats_crashing(#[future(awt)] nats: Option<Server>) {
+    let Some(mut server) = nats else {
         return;
     };
     let tag = save(&counters(&server).await, 1, 5, None).await.unwrap();
@@ -259,9 +271,10 @@ async fn saved_grains_survive_nats_crashing() {
     assert_eq!(load(&store, 1).await, Some((Counter(5), tag)));
 }
 
+#[rstest]
 #[tokio::test]
-async fn buckets_that_forget_are_refused() {
-    let Some(server) = server().await else { return };
+async fn buckets_that_forget_are_refused(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let jetstream = jetstream::new(server.connect().await);
     jetstream
         .create_key_value(kv::Config {

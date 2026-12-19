@@ -8,6 +8,7 @@ use async_nats::jetstream;
 use async_nats::jetstream::stream;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
+use rstest::rstest;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
@@ -30,7 +31,7 @@ use teatro_silo::ClusterConfig;
 use tokio::sync::mpsc;
 
 use crate::server::Server;
-use crate::server::server;
+use crate::server::nats;
 use crate::server::trio;
 use crate::tally::Postcard;
 
@@ -177,9 +178,10 @@ async fn end_sessions(server: &Server) {
         .unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn claims_are_exclusive_until_released() {
-    let Some(server) = server().await else { return };
+async fn claims_are_exclusive_until_released(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, mut right) = pair(&server).await;
     let key = b"a.b\0*";
     assert_eq!(left.claim(key).await, Ok(Ok(())));
@@ -193,9 +195,10 @@ async fn claims_are_exclusive_until_released() {
     assert_eq!(left.claim(b"").await, Ok(Ok(())));
 }
 
+#[rstest]
 #[tokio::test]
-async fn lookups_prefer_holders_then_current_versions() {
-    let Some(server) = server().await else { return };
+async fn lookups_prefer_holders_then_current_versions(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, mut right) = pair(&server).await;
     assert_eq!(left.locate(1, b"k").await, Ok(None));
     let any = Eligible::AnyKey;
@@ -215,9 +218,10 @@ async fn lookups_prefer_holders_then_current_versions() {
     }
 }
 
+#[rstest]
 #[tokio::test]
-async fn advertisements_honour_keys_and_withdrawals() {
-    let Some(server) = server().await else { return };
+async fn advertisements_honour_keys_and_withdrawals(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     let only = Eligible::Key(Bytes::from_static(b"mine"));
     assert_eq!(left.advertise(1, only.clone(), LEASE).await, Ok(Ok(())));
@@ -227,9 +231,10 @@ async fn advertisements_honour_keys_and_withdrawals() {
     assert_eq!(left.locate(1, b"mine").await, Ok(None));
 }
 
+#[rstest]
 #[tokio::test]
-async fn claims_outlive_their_silo_by_its_session_only() {
-    let Some(server) = server().await else { return };
+async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, mut right) = pair(&server).await;
     assert_eq!(left.advertise(1, Eligible::AnyKey, LEASE).await, Ok(Ok(())));
     let started = Instant::now();
@@ -253,9 +258,10 @@ async fn claims_outlive_their_silo_by_its_session_only() {
     assert_eq!(left.locate(1, b"other").await, Ok(Some(RIGHT)));
 }
 
+#[rstest]
 #[tokio::test]
-async fn claims_fail_until_a_lapsed_session_is_reported() {
-    let Some(server) = server().await else { return };
+async fn claims_fail_until_a_lapsed_session_is_reported(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, mut right) = pair(&server).await;
     assert_eq!(left.claim(b"k").await, Ok(Ok(())));
     end_sessions(&server).await;
@@ -272,9 +278,12 @@ async fn claims_fail_until_a_lapsed_session_is_reported() {
 
 /// Claims made before a lapse belong to nobody, the silo that made them
 /// included: it has to win them again.
+#[rstest]
 #[tokio::test]
-async fn claims_of_an_earlier_session_are_taken_over_by_writing() {
-    let Some(server) = server().await else { return };
+async fn claims_of_an_earlier_session_are_taken_over_by_writing(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     assert_eq!(left.claim(b"k").await, Ok(Ok(())));
     let claim = "teatro.directory.claim.0000000000000007.k6b";
@@ -289,9 +298,10 @@ async fn claims_of_an_earlier_session_are_taken_over_by_writing() {
 }
 
 /// As when NATS lost what it had confirmed.
+#[rstest]
 #[tokio::test]
-async fn sessions_nats_lost_lapse() {
-    let Some(server) = server().await else { return };
+async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     assert_eq!(left.renew().await, Ok(Ok(())));
     let ledger = ledger(&server).await;
@@ -316,9 +326,10 @@ async fn sessions_nats_lost_lapse() {
     assert_eq!(left.renew().await, Ok(Err(Lapsed)));
 }
 
+#[rstest]
 #[tokio::test]
-async fn restarted_silos_end_the_session_under_their_name() {
-    let Some(server) = server().await else { return };
+async fn restarted_silos_end_the_session_under_their_name(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let settings = DirectoryConfig::builder().name("pod-0").build();
     let mut before = join(server.connect().await, LEFT, &settings).await;
     assert_eq!(before.claim(b"k").await, Ok(Ok(())));
@@ -328,9 +339,10 @@ async fn restarted_silos_end_the_session_under_their_name() {
 }
 
 /// Rather than looking among some of them only.
+#[rstest]
 #[tokio::test]
-async fn lookups_fail_among_more_silos_than_nats_hands_out() {
-    let Some(server) = server().await else { return };
+async fn lookups_fail_among_more_silos_than_nats_hands_out(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     let any = Eligible::AnyKey;
     assert_eq!(left.advertise(1, any, LEASE).await, Ok(Ok(())));
@@ -345,17 +357,19 @@ async fn lookups_fail_among_more_silos_than_nats_hands_out() {
     }
 }
 
+#[rstest]
 #[tokio::test]
-async fn keys_too_long_for_subjects_are_refused() {
-    let Some(server) = server().await else { return };
+async fn keys_too_long_for_subjects_are_refused(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     assert_eq!(left.claim(&[7; 256]).await, Ok(Ok(())));
     assert_eq!(left.claim(&[7; 257]).await, Err(NoReply));
 }
 
+#[rstest]
 #[tokio::test]
-async fn streams_that_could_lose_claims_are_refused() {
-    let Some(server) = server().await else { return };
+async fn streams_that_could_lose_claims_are_refused(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let jetstream = jetstream::new(server.connect().await);
     for (at, flaw) in [
         stream::Config {

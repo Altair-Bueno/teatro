@@ -109,7 +109,7 @@ impl Etcd {
     ///
     /// If etcd exits or `ready` does not hold within `setup.ready_within`.
     pub async fn start_with(setup: EtcdSetup, ready: impl AsyncFn(&Self) -> bool) -> Option<Self> {
-        let Some(binary) = binary(&setup.binary_variable) else {
+        let Some(binary) = crate::binary(&setup.binary_variable, "etcd") else {
             eprintln!(
                 "skipped: no etcd binary; install etcd or set {}",
                 setup.binary_variable.display()
@@ -202,13 +202,4 @@ impl Etcd {
             .await
             .ok()
     }
-}
-
-fn binary(variable: &OsString) -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(variable) {
-        return Some(PathBuf::from(path));
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("etcd"))
-        .find(|candidate| candidate.is_file())
 }

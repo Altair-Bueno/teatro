@@ -3221,6 +3221,7 @@ dependencies = [
 name = "teatro-fixtures"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "bon",
  "etcd-client",
  "hyper-util",
@@ -3255,9 +3256,11 @@ dependencies = [
  "futures-util",
  "hex",
  "postcard",
+ "rstest",
  "serde",
  "teatro",
  "teatro-etcd",
+ "teatro-fixtures",
  "teatro-silo",
  "teatro-tokio",
  "time",

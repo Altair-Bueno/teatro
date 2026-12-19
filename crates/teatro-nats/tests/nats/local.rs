@@ -6,6 +6,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use rstest::rstest;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Accepts;
@@ -59,7 +60,7 @@ use tokio::task::JoinHandle;
 use crate::presence::Feed;
 use crate::presence::Watcher;
 use crate::server::Server;
-use crate::server::server;
+use crate::server::nats;
 use crate::silo::LEASE;
 use crate::silo::OverNats;
 use crate::silo::Plan;
@@ -336,9 +337,10 @@ const fn bump(by: u32) -> Bump {
     Bump { by, failures: 0 }
 }
 
+#[rstest]
 #[tokio::test]
-async fn silos_on_one_thread_reach_each_other() {
-    let Some(server) = server().await else { return };
+async fn silos_on_one_thread_reach_each_other(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
@@ -354,9 +356,10 @@ async fn silos_on_one_thread_reach_each_other() {
         .await;
 }
 
+#[rstest]
 #[tokio::test]
-async fn silos_on_one_thread_announce_who_joins_and_leaves() {
-    let Some(server) = server().await else { return };
+async fn silos_on_one_thread_announce_who_joins_and_leaves(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
@@ -369,9 +372,10 @@ async fn silos_on_one_thread_announce_who_joins_and_leaves() {
         .await;
 }
 
+#[rstest]
 #[tokio::test]
-async fn silos_on_one_thread_reach_those_on_many() {
-    let Some(server) = server().await else { return };
+async fn silos_on_one_thread_reach_those_on_many(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let many = start(
         &server,
         Plan {
@@ -390,9 +394,10 @@ async fn silos_on_one_thread_reach_those_on_many() {
         .await;
 }
 
+#[rstest]
 #[tokio::test]
-async fn silos_on_one_thread_notice_peers_that_went_away() {
-    let Some(server) = server().await else { return };
+async fn silos_on_one_thread_notice_peers_that_went_away(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
@@ -412,9 +417,10 @@ async fn silos_on_one_thread_notice_peers_that_went_away() {
         .await;
 }
 
+#[rstest]
 #[tokio::test]
-async fn silos_on_one_thread_are_reminded_until_they_forget() {
-    let Some(server) = server().await else { return };
+async fn silos_on_one_thread_are_reminded_until_they_forget(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
@@ -432,9 +438,12 @@ async fn silos_on_one_thread_are_reminded_until_they_forget() {
         .await;
 }
 
+#[rstest]
 #[tokio::test]
-async fn silos_on_one_thread_deliver_messages_only_their_grain_takes() {
-    let Some(server) = server().await else { return };
+async fn silos_on_one_thread_deliver_messages_only_their_grain_takes(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
@@ -450,9 +459,10 @@ async fn silos_on_one_thread_deliver_messages_only_their_grain_takes() {
         .await;
 }
 
+#[rstest]
 #[tokio::test]
-async fn slow_turns_on_one_thread_are_not_delivered_again() {
-    let Some(server) = server().await else { return };
+async fn slow_turns_on_one_thread_are_not_delivered_again(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {

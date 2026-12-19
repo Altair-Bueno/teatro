@@ -18,7 +18,22 @@
 
 mod etcd_server;
 mod forward;
+mod nats_server;
 
 pub use etcd_server::Etcd;
 pub use etcd_server::EtcdSetup;
 pub use etcd_server::etcd;
+pub use nats_server::Nats;
+pub use nats_server::NatsSetup;
+pub use nats_server::nats;
+
+/// The binary `name`, from the environment variable `variable` when it is
+/// set, else from the `PATH`.
+fn binary(variable: &std::ffi::OsStr, name: &str) -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os(variable) {
+        return Some(std::path::PathBuf::from(path));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
