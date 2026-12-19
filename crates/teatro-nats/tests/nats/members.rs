@@ -181,59 +181,6 @@ async fn end_sessions(server: &Server) {
 
 #[rstest]
 #[tokio::test]
-async fn claims_are_exclusive_until_released(#[future(awt)] nats: Option<Server>) {
-    let Some(server) = nats else { return };
-    let (mut left, mut right) = pair(&server).await;
-    let key = b"a.b\0*";
-    assert_eq!(left.claim(key).await, Ok(Ok(())));
-    assert_eq!(right.claim(key).await, Ok(Err(Claimed(LEFT))));
-    assert_eq!(left.claim(key).await, Ok(Ok(())));
-    assert_eq!(right.release(key).await, Ok(()));
-    assert_eq!(right.claim(key).await, Ok(Err(Claimed(LEFT))));
-    assert_eq!(left.release(key).await, Ok(()));
-    assert_eq!(right.claim(key).await, Ok(Ok(())));
-    assert_eq!(left.locate(1, key).await, Ok(Some(RIGHT)));
-    assert_eq!(left.claim(b"").await, Ok(Ok(())));
-}
-
-#[rstest]
-#[tokio::test]
-async fn lookups_prefer_holders_then_current_versions(#[future(awt)] nats: Option<Server>) {
-    let Some(server) = nats else { return };
-    let (mut left, mut right) = pair(&server).await;
-    assert_eq!(left.locate(1, b"k").await, Ok(None));
-    let any = Eligible::AnyKey;
-    assert_eq!(left.advertise(2, any.clone(), LEASE).await, Ok(Ok(())));
-    assert_eq!(right.advertise(1, any, LEASE).await, Ok(Ok(())));
-    for _ in 0..16 {
-        assert_eq!(right.locate(2, b"k").await, Ok(Some(LEFT)));
-    }
-    let mut seen = Vec::new();
-    for _ in 0..64 {
-        seen.push(left.locate(1, b"k").await.unwrap().unwrap());
-    }
-    assert!(seen.contains(&LEFT) && seen.contains(&RIGHT), "{seen:?}");
-    assert_eq!(right.claim(b"k").await, Ok(Ok(())));
-    for _ in 0..16 {
-        assert_eq!(left.locate(2, b"k").await, Ok(Some(RIGHT)));
-    }
-}
-
-#[rstest]
-#[tokio::test]
-async fn advertisements_honour_keys_and_withdrawals(#[future(awt)] nats: Option<Server>) {
-    let Some(server) = nats else { return };
-    let (mut left, _right) = pair(&server).await;
-    let only = Eligible::Key(Bytes::from_static(b"mine"));
-    assert_eq!(left.advertise(1, only.clone(), LEASE).await, Ok(Ok(())));
-    assert_eq!(left.locate(1, b"mine").await, Ok(Some(LEFT)));
-    assert_eq!(left.locate(1, b"yours").await, Ok(None));
-    assert_eq!(left.advertise(1, only, Duration::ZERO).await, Ok(Ok(())));
-    assert_eq!(left.locate(1, b"mine").await, Ok(None));
-}
-
-#[rstest]
-#[tokio::test]
 async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (mut left, mut right) = pair(&server).await;
@@ -257,24 +204,6 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
     );
     assert_eq!(left.locate(1, b"k").await, Ok(Some(RIGHT)));
     assert_eq!(left.locate(1, b"other").await, Ok(Some(RIGHT)));
-}
-
-#[rstest]
-#[tokio::test]
-async fn claims_fail_until_a_lapsed_session_is_reported(#[future(awt)] nats: Option<Server>) {
-    let Some(server) = nats else { return };
-    let (mut left, mut right) = pair(&server).await;
-    assert_eq!(left.claim(b"k").await, Ok(Ok(())));
-    end_sessions(&server).await;
-    assert_eq!(left.claim(b"j").await, Err(NoReply));
-    assert_eq!(left.claim(b"k").await, Err(NoReply));
-    assert_eq!(left.renew().await, Ok(Err(Lapsed)));
-    assert_eq!(left.renew().await, Ok(Ok(())));
-    assert_eq!(left.claim(b"j").await, Ok(Ok(())));
-    assert_eq!(left.locate(1, b"none").await, Ok(Some(LEFT)));
-    assert_eq!(right.renew().await, Ok(Err(Lapsed)));
-    assert_eq!(right.claim(b"k").await, Ok(Ok(())), "the old claim holds");
-    assert_eq!(left.claim(b"k").await, Ok(Err(Claimed(RIGHT))));
 }
 
 /// Claims made before a lapse belong to nobody, the silo that made them

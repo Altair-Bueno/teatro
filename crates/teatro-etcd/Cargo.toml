@@ -24,7 +24,7 @@ tracing = { workspace = true, optional = true }
 [dev-dependencies]
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["macros", "serde", "testing"] }
 teatro-silo = { workspace = true, features = ["conformance"] }
 teatro-tokio = { workspace = true }
 teatro-tonic = { workspace = true }
