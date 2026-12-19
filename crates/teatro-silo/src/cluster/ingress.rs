@@ -269,21 +269,6 @@ macro_rules! flavor {
                 }
             }
 
-            /// The notice telling `to` that the grain `frame` names lives on
-            /// `holder`.
-            fn moved_frame<S: Silo>(
-                frame: &Frame<BufferOf<S>, PeerOf<S>>,
-                holder: PeerOf<S>,
-            ) -> Frame<BufferOf<S>, PeerOf<S>> {
-                Frame {
-                    header: Header { kind: Kind::Moved, ttl: None, hops: 0, ..frame.header },
-                    key: frame.key.clone(),
-                    payload: BufferOf::<S>::from(Vec::new()),
-                    continuation: None,
-                    peer: Some(holder),
-                }
-            }
-
             /// Hand `frame` to the link to `peer` and wait until it took or
             /// refused it.
             async fn transmit<S>(
@@ -342,7 +327,12 @@ macro_rules! flavor {
                     ?holder,
                     "frame forwarded"
                 );
-                let notice = moved_frame::<S>(&frame, holder.clone());
+                let notice = Frame::moved(
+                    frame.header,
+                    frame.key.clone(),
+                    BufferOf::<S>::from(Vec::new()),
+                    holder.clone(),
+                );
                 let _spawner_full = spawn(silo, send_frame(silo, origin.clone(), notice));
                 frame.header.hops += 1;
                 frame.peer = Some(origin.clone());

@@ -12,14 +12,13 @@ use teatro::Grain;
 use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Pinned;
+use teatro::system::Aftermath;
+use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
-use teatro::system::Kind;
 use teatro::system::LinkApi;
-use teatro::system::Loss;
 use teatro::system::Refused;
 use teatro::system::Transmit;
-use teatro::system::Undeliverable;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
@@ -226,15 +225,6 @@ struct Departure {
     reporter: UnboundedSender<Report>,
 }
 
-/// What this silo must hear of a frame that did not arrive: frames to
-/// receive, each with its sender, then the loss to report.
-#[derive(Default)]
-struct Aftermath {
-    forget: Option<(Peer, Frame<Bytes, Peer>)>,
-    redeliver: Option<(Peer, Frame<Bytes, Peer>)>,
-    lost: Option<Undeliverable<Peer>>,
-}
-
 impl Departure {
     /// Deliver the frame, report how it fared, and tell what the failure
     /// means for the frame's call and grain: a call learns it has no reply,
@@ -251,7 +241,7 @@ impl Departure {
             trace = self.frame.header.trace.map(tracing::field::display),
         ),
     ))]
-    async fn deliver(self) -> Aftermath {
+    async fn deliver(self) -> Aftermath<Bytes, Peer> {
         let Self {
             mut client,
             me,
@@ -260,10 +250,8 @@ impl Departure {
             reporter,
         } = self;
         let header = frame.header;
-        let key = frame.key.clone();
-        let origin = frame.peer.clone();
         let started = Instant::now();
-        let resend = matches!(header.kind, Kind::Send).then(|| frame.clone());
+        let kept = frame.clone();
         let mut request = Request::new(Delivery {
             frame: Some(wire::frame(frame)),
             from: Some(me.clone().into()),
@@ -283,40 +271,38 @@ impl Departure {
             endpoint: to.endpoint.clone(),
             unreachable: code == Some(Code::Unavailable),
         });
-        let mut aftermath = Aftermath::default();
-        let Some(code) = code else {
-            return aftermath;
+        let fate = match code {
+            None => Fate::Arrived,
+            Some(code) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    target: "teatro::cluster",
+                    to = %to.endpoint,
+                    ?code,
+                    "peer did not take a frame"
+                );
+                match code {
+                    Code::Unavailable => Fate::Unreachable,
+                    Code::FailedPrecondition => Fate::Gone,
+                    Code::ResourceExhausted => Fate::Declined,
+                    Code::Ok
+                    | Code::Cancelled
+                    | Code::Unknown
+                    | Code::InvalidArgument
+                    | Code::DeadlineExceeded
+                    | Code::NotFound
+                    | Code::AlreadyExists
+                    | Code::PermissionDenied
+                    | Code::Aborted
+                    | Code::OutOfRange
+                    | Code::Unimplemented
+                    | Code::Internal
+                    | Code::DataLoss
+                    | Code::Unauthenticated => Fate::Unknown,
+                }
+            }
         };
-        #[cfg(feature = "tracing")]
-        tracing::warn!(
-            target: "teatro::cluster",
-            to = %to.endpoint,
-            ?code,
-            "peer did not take a frame"
-        );
-        if code == Code::FailedPrecondition {
-            aftermath.forget = Some((to.clone(), wire::forget(header, key, me.clone())));
-        }
-        if let Kind::Call(id) = header.kind {
-            aftermath.redeliver = Some((to, wire::no_reply(header, id)));
-            return aftermath;
-        }
-        let undelivered = matches!(
-            code,
-            Code::Unavailable | Code::FailedPrecondition | Code::ResourceExhausted
-        );
-        if let Some(frame) = resend.filter(|_| undelivered)
-            && let Some(frame) = wire::resend(frame, started.elapsed())
-        {
-            aftermath.redeliver = Some((me, frame));
-            return aftermath;
-        }
-        aftermath.lost = Some(Undeliverable {
-            header,
-            origin: origin.unwrap_or(me),
-            loss: Loss::Lost,
-        });
-        aftermath
+        fate.aftermath(me, to, kept, Bytes::new(), started.elapsed())
     }
 }
 

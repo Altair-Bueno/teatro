@@ -170,54 +170,6 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
     })
 }
 
-/// The notice that the grain `frame` named is not held by the silo it was
-/// sent to, which the sender learns as its location being `here`.
-pub(crate) fn forget(header: Header, key: Bytes, here: Peer) -> Frame<Bytes, Peer> {
-    Frame {
-        header: Header {
-            kind: Kind::Moved,
-            ttl: None,
-            hops: 0,
-            ..header
-        },
-        key,
-        payload: Bytes::new(),
-        continuation: None,
-        peer: Some(here),
-    }
-}
-
-/// The one-way `frame` that did not reach its peer, `elapsed` after it was
-/// sent, as this silo delivers it again: one hop further, so that its grain
-/// is looked up afresh, with what is left of its time; `None` once it
-/// expired.
-pub(crate) fn resend(
-    mut frame: Frame<Bytes, Peer>,
-    elapsed: Duration,
-) -> Option<Frame<Bytes, Peer>> {
-    frame.header.hops = frame.header.hops.checked_add(1)?;
-    if let Some(ttl) = frame.header.ttl {
-        frame.header.ttl = Some(ttl.checked_sub(elapsed).filter(|left| !left.is_zero())?);
-    }
-    Some(frame)
-}
-
-/// The answer to call `id` that no reply will come.
-pub(crate) fn no_reply(header: Header, id: u64) -> Frame<Bytes, Peer> {
-    Frame {
-        header: Header {
-            kind: Kind::NoReply(id),
-            ttl: None,
-            hops: 0,
-            ..header
-        },
-        key: Bytes::new(),
-        payload: Bytes::new(),
-        continuation: None,
-        peer: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU64;

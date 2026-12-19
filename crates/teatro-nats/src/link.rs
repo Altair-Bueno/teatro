@@ -19,14 +19,13 @@ use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::runtime::Encode;
+use teatro::system::Aftermath;
+use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
-use teatro::system::Kind;
 use teatro::system::LinkApi;
-use teatro::system::Loss;
 use teatro::system::Refused;
 use teatro::system::Transmit;
-use teatro::system::Undeliverable;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -45,9 +44,6 @@ use crate::wire::Parcel;
 use crate::wire::Peer;
 use crate::wire::Receipt;
 use crate::wire::encode;
-use crate::wire::forget;
-use crate::wire::no_reply;
-use crate::wire::resend;
 
 /// The links of a silo to its peers over NATS: one pinned grain serving
 /// every peer.
@@ -99,19 +95,6 @@ impl<D: 'static, C: Channels> Grain for NatsLink<D, C> {
 }
 
 impl<D: 'static, C: Channels> Pinned for NatsLink<D, C> {}
-
-/// How a frame fared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fate {
-    /// The peer took it.
-    Arrived,
-    /// The peer is there, and has no room for it.
-    Declined,
-    /// Nobody listens for the peer.
-    Gone,
-    /// It may have arrived, or can never arrive.
-    Unknown,
-}
 
 /// A frame on its way to the peer `to`, already encoded.
 struct Shipment {
@@ -231,49 +214,15 @@ impl<D, C: Channels> NatsLink<D, C> {
     }
 }
 
-/// What this silo must hear of a frame that did not arrive: frames to
-/// receive, each with its sender, then the loss to report.
-#[derive(Default)]
-struct Aftermath {
-    forget: Option<(Peer, Frame<Bytes, Peer>)>,
-    redeliver: Option<(Peer, Frame<Bytes, Peer>)>,
-    lost: Option<Undeliverable<Peer>>,
-}
-
 impl Shipment {
     /// Deliver the frame, and tell what a failure means for its call and
     /// grain: a call learns it has no reply, and a one-way message comes
     /// back to this silo, to be delivered wherever its grain lives now.
-    async fn deliver(self) -> Aftermath {
+    async fn deliver(self) -> Aftermath<Bytes, Peer> {
         let started = Instant::now();
         let fate = self.send().await;
         let Self { me, to, frame, .. } = self;
-        let header = frame.header;
-        let mut aftermath = Aftermath::default();
-        if fate == Fate::Arrived {
-            return aftermath;
-        }
-        if fate == Fate::Gone {
-            aftermath.forget = Some((to, forget(header, frame.key.clone(), me)));
-        }
-        if let Kind::Call(id) = header.kind {
-            aftermath.redeliver = Some((to, no_reply(header, id)));
-            return aftermath;
-        }
-        let origin = frame.peer.unwrap_or(me);
-        if matches!(header.kind, Kind::Send)
-            && matches!(fate, Fate::Gone | Fate::Declined)
-            && let Some(frame) = resend(frame, started.elapsed())
-        {
-            aftermath.redeliver = Some((me, frame));
-            return aftermath;
-        }
-        aftermath.lost = Some(Undeliverable {
-            header,
-            origin,
-            loss: Loss::Lost,
-        });
-        aftermath
+        fate.aftermath(me, to, frame, Bytes::new(), started.elapsed())
     }
 }
 

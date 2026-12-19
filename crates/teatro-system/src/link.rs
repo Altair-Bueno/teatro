@@ -137,6 +137,147 @@ pub struct Frame<B, P> {
     pub peer: Option<P>,
 }
 
+impl<B, P> Frame<B, P> {
+    /// The notice that the grain a frame with `header` and `key` named is
+    /// not held by the silo it was sent to, which the receiver learns as its
+    /// location being `holder`. `empty` is an empty buffer.
+    #[must_use]
+    pub fn moved(header: Header, key: B, empty: B, holder: P) -> Self {
+        Self {
+            header: Header {
+                kind: Kind::Moved,
+                ttl: None,
+                hops: 0,
+                ..header
+            },
+            key,
+            payload: empty,
+            continuation: None,
+            peer: Some(holder),
+        }
+    }
+
+    /// The answer to the call `id` made with `header` that no reply will
+    /// come. `empty` is an empty buffer.
+    #[must_use]
+    pub fn no_reply(header: Header, id: u64, empty: B) -> Self
+    where
+        B: Clone,
+    {
+        Self {
+            header: Header {
+                kind: Kind::NoReply(id),
+                ttl: None,
+                hops: 0,
+                ..header
+            },
+            key: empty.clone(),
+            payload: empty,
+            continuation: None,
+            peer: None,
+        }
+    }
+
+    /// The one-way frame that did not reach its peer, `elapsed` after it was
+    /// sent, as its silo delivers it again: one hop further, so that its
+    /// grain is looked up afresh, with what is left of its time; `None` once
+    /// it expired.
+    #[must_use]
+    pub fn resend(mut self, elapsed: Duration) -> Option<Self> {
+        self.header.hops = self.header.hops.checked_add(1)?;
+        if let Some(ttl) = self.header.ttl {
+            self.header.ttl = Some(ttl.checked_sub(elapsed).filter(|left| !left.is_zero())?);
+        }
+        Some(self)
+    }
+}
+
+/// How a frame handed to a peer fared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fate {
+    /// The peer took it.
+    Arrived,
+    /// The peer is there, and has no room for it.
+    Declined,
+    /// The peer cannot be reached right now.
+    Unreachable,
+    /// The peer does not hold what the frame names, or nobody listens for
+    /// it any more.
+    Gone,
+    /// It may have arrived, or can never arrive.
+    Unknown,
+}
+
+/// What a silo must hear of a frame that did not arrive: frames to receive,
+/// each with its sender, then the loss to report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aftermath<B, P> {
+    /// The notice that the grain moved on, from this silo.
+    pub forget: Option<(P, Frame<B, P>)>,
+    /// A frame to receive again: the no reply of a call, or a one-way
+    /// message to deliver wherever its grain lives now.
+    pub redeliver: Option<(P, Frame<B, P>)>,
+    /// What to report when nothing else can be done.
+    pub lost: Option<Undeliverable<P>>,
+}
+
+impl<B, P> Default for Aftermath<B, P> {
+    fn default() -> Self {
+        Self {
+            forget: None,
+            redeliver: None,
+            lost: None,
+        }
+    }
+}
+
+impl Fate {
+    /// What a silo `me` must hear of `frame`, sent to `to` `elapsed` ago,
+    /// given this fate: a call learns it has no reply, a peer that no longer
+    /// holds the grain is forgotten, and a one-way message comes back to
+    /// this silo when it certainly did not arrive. `empty` is an empty
+    /// buffer.
+    #[must_use]
+    pub fn aftermath<B: Clone, P: Clone>(
+        self,
+        me: P,
+        to: P,
+        frame: Frame<B, P>,
+        empty: B,
+        elapsed: Duration,
+    ) -> Aftermath<B, P> {
+        let mut aftermath = Aftermath::default();
+        if self == Self::Arrived {
+            return aftermath;
+        }
+        let header = frame.header;
+        if self == Self::Gone {
+            aftermath.forget = Some((
+                to.clone(),
+                Frame::moved(header, frame.key.clone(), empty.clone(), me.clone()),
+            ));
+        }
+        if let Kind::Call(id) = header.kind {
+            aftermath.redeliver = Some((to, Frame::no_reply(header, id, empty)));
+            return aftermath;
+        }
+        let origin = frame.peer.clone().unwrap_or_else(|| me.clone());
+        if matches!(header.kind, Kind::Send)
+            && matches!(self, Self::Gone | Self::Declined | Self::Unreachable)
+            && let Some(frame) = frame.resend(elapsed)
+        {
+            aftermath.redeliver = Some((me, frame));
+            return aftermath;
+        }
+        aftermath.lost = Some(Undeliverable {
+            header,
+            origin,
+            loss: Loss::Lost,
+        });
+        aftermath
+    }
+}
+
 /// Links from this silo to peers of address type `P`, moving frames in
 /// buffers of type `B`: MQTT, TCP, a Kafka topic, a serial line.
 ///
