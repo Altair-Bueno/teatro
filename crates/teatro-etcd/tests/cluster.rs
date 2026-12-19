@@ -553,6 +553,7 @@ struct Side {
     running: Running<Pool>,
     publishing: Option<JoinHandle<()>>,
     fencing: Option<JoinHandle<()>>,
+    fences: Option<mpsc::UnboundedReceiver<()>>,
     sightings: Sightings,
     gate: Option<Gate>,
     revoker: Revoker,
@@ -636,7 +637,7 @@ async fn pair_with(setup: Setup) -> Option<(Pair, Option<JoinHandle<()>>)> {
 /// as `reach` says; with `publishing`, either silo takes its
 /// turn at publishing presence on [`Silos`]; with `gated`, the left silo's
 /// [`Silos`] stream waits for its gate; with `fencing`, the left silo fences as
-/// soon as its lease goes.
+/// soon as its lease goes, and tells [`Side::fences`] each time.
 async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option<JoinHandle<()>>) {
     let config = setup.config;
     let (left_endpoint, cut, stall) = match setup.reach {
@@ -690,10 +691,18 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
     let right_running = right_boot.start(right).unwrap();
     read(left, left_frames);
     read(right, right_frames);
-    let fencing = setup.fencing.then(|| {
-        let fencer = left_running.fencer();
-        tokio::spawn(left_watch.run(move || fencer.fence()))
-    });
+    let (fencing, fences) = setup
+        .fencing
+        .then(|| {
+            let fencer = left_running.fencer();
+            let (told, heard) = mpsc::unbounded_channel();
+            let watching = tokio::spawn(left_watch.run(move || {
+                let _test_gone = told.send(());
+                fencer.fence();
+            }));
+            (watching, heard)
+        })
+        .unzip();
     let publishing = |publisher: Option<Publisher<KitPeer, Postcard>>, silo| {
         publisher.map(|publisher| tokio::spawn(publisher.publish(Client::new(silo))))
     };
@@ -705,6 +714,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
                 revoker: left_revoker,
                 publishing: publishing(left_publisher, left),
                 fencing,
+                fences,
                 sightings: left_sightings,
                 gate: setup.gated.then_some(left_gate),
             },
@@ -714,6 +724,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
                 revoker: right_revoker,
                 publishing: publishing(right_publisher, right),
                 fencing: None,
+                fences: None,
                 sightings: right_sightings,
                 gate: None,
             },
@@ -1724,6 +1735,25 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(ask(right, 9, Bump { by: 1 }).await, Ok(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drained_silos_are_not_fenced() {
+    let config = ClusterConfig::default();
+    let setup = Setup {
+        fencing: true,
+        ..Setup::new(true, true, config)
+    };
+    let Some((mut pair, _)) = pair_with(setup).await else {
+        return;
+    };
+    let left = pair.left.client;
+    assert!(advertised(left).await, "no silo advertised tallies");
+    assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
+    pair.left.running.drain().await;
+    let mut fences = pair.left.fences.take().unwrap();
+    let watched = tokio::time::timeout(config.lease, fences.recv()).await;
+    assert_eq!(watched, Ok(None), "the drained silo was fenced");
 }
 
 async fn sighting(sightings: &mut Sightings) -> Presence<KitPeer> {
