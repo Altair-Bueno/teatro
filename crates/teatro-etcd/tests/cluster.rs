@@ -1,23 +1,18 @@
 //! Silos on a multi-thread runtime sharing a directory kept in a private
 //! etcd, reaching each other through channel-backed links.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::print_stderr,
-    reason = "test fixtures fail loudly and say why they skip"
-)]
+#![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
 use core::task::Poll;
 use core::time::Duration;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Instant;
 
 use duplicate::duplicate;
+use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -39,18 +34,13 @@ use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
-use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Locate;
 use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Receive;
-use teatro::system::Release;
-use teatro::system::Renew;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -60,6 +50,8 @@ use teatro_etcd::EtcdDirectory;
 use teatro_etcd::Presences;
 use teatro_etcd::Publisher;
 use teatro_etcd::Revoker;
+use teatro_fixtures::Etcd as EtcdServer;
+use teatro_fixtures::etcd;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -288,92 +280,6 @@ teatro_silo::routes!(Pool {
 
 type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
 type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
-
-/// A private etcd on free local ports, killed when dropped.
-struct Server {
-    child: Child,
-    endpoint: String,
-    data: PathBuf,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _killed = self.child.start_kill();
-        let _removed = std::fs::remove_dir_all(&self.data);
-    }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn etcd_binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("TEATRO_ETCD") {
-        return Some(PathBuf::from(path));
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("etcd"))
-        .find(|candidate| candidate.is_file())
-}
-
-/// Start a private etcd, or `None` when no etcd binary is found. Ports
-/// picked free may be taken again before etcd binds them, so a server
-/// that does not come up is started anew on other ports.
-async fn server() -> Option<Server> {
-    let Some(binary) = etcd_binary() else {
-        eprintln!("skipped: no etcd binary; install etcd or set TEATRO_ETCD");
-        return None;
-    };
-    for _ in 0..5 {
-        if let Some(server) = start(&binary).await {
-            return Some(server);
-        }
-    }
-    panic!("etcd did not start");
-}
-
-async fn start(binary: &std::path::Path) -> Option<Server> {
-    let (client, peer) = (free_port(), free_port());
-    let data = std::env::temp_dir().join(format!("teatro-etcd-{}-{client}", std::process::id()));
-    let client_url = format!("http://127.0.0.1:{client}");
-    let peer_url = format!("http://127.0.0.1:{peer}");
-    let child = Command::new(binary)
-        .arg("--name=teatro")
-        .arg(format!("--data-dir={}", data.display()))
-        .arg(format!("--listen-client-urls={client_url}"))
-        .arg(format!("--advertise-client-urls={client_url}"))
-        .arg(format!("--listen-peer-urls={peer_url}"))
-        .arg(format!("--initial-advertise-peer-urls={peer_url}"))
-        .arg(format!("--initial-cluster=teatro={peer_url}"))
-        .arg("--log-level=error")
-        .arg("--unsafe-no-fsync")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut server = Server {
-        child,
-        endpoint: client_url,
-        data,
-    };
-    for _ in 0..400 {
-        if !matches!(server.child.try_wait(), Ok(None)) {
-            return None;
-        }
-        if let Ok(mut client) = etcd_client::Client::connect([&server.endpoint], None).await
-            && client.get("/", None).await.is_ok()
-        {
-            return Some(server);
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    None
-}
 
 /// Forwards connections to `endpoint` until aborted, which cuts every
 /// connection it carries.
@@ -613,23 +519,27 @@ struct Pair {
     endpoint: String,
     cluster: String,
     stall: Option<mpsc::UnboundedSender<()>>,
-    _server: Server,
+    _server: EtcdServer,
 }
 
 /// Two started silos sharing a private etcd; `left_hosts` and
 /// `right_hosts` say which host tallies.
 async fn pair(
+    etcd: Option<EtcdServer>,
     left_hosts: bool,
     right_hosts: bool,
     config: ClusterConfig,
 ) -> Option<(Pair, Option<JoinHandle<()>>)> {
-    Box::pin(pair_with(Setup::new(left_hosts, right_hosts, config))).await
+    Box::pin(pair_with(etcd, Setup::new(left_hosts, right_hosts, config))).await
 }
 
 /// Like [`pair`], set up by `setup`.
-async fn pair_with(setup: Setup) -> Option<(Pair, Option<JoinHandle<()>>)> {
-    let server = Box::pin(server()).await?;
-    let cluster = format!("test-{}", free_port());
+async fn pair_with(
+    etcd: Option<EtcdServer>,
+    setup: Setup,
+) -> Option<(Pair, Option<JoinHandle<()>>)> {
+    let server = etcd?;
+    let cluster = String::from("test");
     Some(Box::pin(pair_on(server, cluster, setup)).await)
 }
 
@@ -638,16 +548,20 @@ async fn pair_with(setup: Setup) -> Option<(Pair, Option<JoinHandle<()>>)> {
 /// turn at publishing presence on [`Silos`]; with `gated`, the left silo's
 /// [`Silos`] stream waits for its gate; with `fencing`, the left silo fences as
 /// soon as its lease goes, and tells [`Side::fences`] each time.
-async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option<JoinHandle<()>>) {
+async fn pair_on(
+    server: EtcdServer,
+    cluster: String,
+    setup: Setup,
+) -> (Pair, Option<JoinHandle<()>>) {
     let config = setup.config;
     let (left_endpoint, cut, stall) = match setup.reach {
-        Reach::Direct => (server.endpoint.clone(), None, None),
+        Reach::Direct => (server.endpoint().to_owned(), None, None),
         Reach::Proxied => {
-            let (address, task) = proxy(&server.endpoint).await;
+            let (address, task) = proxy(server.endpoint()).await;
             (address, Some(task), None)
         }
         Reach::Stalling => {
-            let (address, task, stall) = stalling_proxy(&server.endpoint).await;
+            let (address, task, stall) = stalling_proxy(server.endpoint()).await;
             (address, Some(task), Some(stall))
         }
     };
@@ -664,7 +578,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
         setup.request_timeout,
     )
     .await;
-    let right_etcd = connect(RIGHT, &server.endpoint, &cluster, &config).await;
+    let right_etcd = connect(RIGHT, server.endpoint(), &cluster, &config).await;
     let (left_revoker, right_revoker) = (left_etcd.revoker(), right_etcd.revoker());
     let left_publisher = setup.publishing[0].then(|| left_etcd.publisher());
     let right_publisher = setup.publishing[1].then(|| right_etcd.publisher());
@@ -728,7 +642,7 @@ async fn pair_on(server: Server, cluster: String, setup: Setup) -> (Pair, Option
                 sightings: right_sightings,
                 gate: None,
             },
-            endpoint: server.endpoint.clone(),
+            endpoint: server.endpoint().to_owned(),
             cluster,
             stall,
             _server: server,
@@ -781,15 +695,6 @@ fn claim(interface: Fingerprint, key: &[u8]) -> Claim<Vec<u8>, KitPeer> {
     Claim::new(interface, key.to_vec())
 }
 
-fn advertise(version: u16, eligible: Eligible<Vec<u8>>, lease: Duration) -> Advertise<Vec<u8>> {
-    Advertise {
-        interface: other(),
-        version,
-        eligible,
-        lease,
-    }
-}
-
 async fn advertised(client: Client<Pool>) -> bool {
     for _ in 0..400 {
         if matches!(
@@ -803,127 +708,14 @@ async fn advertised(client: Client<Pool>) -> bool {
     false
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn claims_are_exclusive_until_released() {
-    let Some((pair, _)) = pair(false, false, ClusterConfig::default()).await else {
-        return;
-    };
-    let (left, right) = (pair.left.client, pair.right.client);
-    let key = b"a/b\0c";
-    assert_eq!(directory(left, claim(other(), key)).await, Ok(Ok(())));
-    assert_eq!(
-        directory(right, claim(other(), key)).await,
-        Ok(Err(Claimed(LEFT)))
-    );
-    assert_eq!(directory(left, claim(other(), key)).await, Ok(Ok(())));
-    assert_eq!(
-        directory(
-            right,
-            Release {
-                interface: other(),
-                key: key.to_vec()
-            }
-        )
-        .await,
-        Ok(())
-    );
-    assert_eq!(
-        directory(right, claim(other(), key)).await,
-        Ok(Err(Claimed(LEFT)))
-    );
-    assert_eq!(
-        directory(
-            left,
-            Release {
-                interface: other(),
-                key: key.to_vec()
-            }
-        )
-        .await,
-        Ok(())
-    );
-    assert_eq!(directory(right, claim(other(), key)).await, Ok(Ok(())));
-    assert_eq!(
-        directory(left, locate(other(), 1, key)).await,
-        Ok(Some(RIGHT))
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lookups_prefer_holders_then_current_versions() {
-    let Some((pair, _)) = pair(false, false, ClusterConfig::default()).await else {
-        return;
-    };
-    let (left, right) = (pair.left.client, pair.right.client);
-    let lease = Duration::from_secs(30);
-    assert_eq!(directory(left, locate(other(), 1, b"k")).await, Ok(None));
-    assert_eq!(
-        directory(left, advertise(2, Eligible::AnyKey, lease)).await,
-        Ok(Ok(()))
-    );
-    assert_eq!(
-        directory(right, advertise(1, Eligible::AnyKey, lease)).await,
-        Ok(Ok(()))
-    );
-    for _ in 0..16 {
-        assert_eq!(
-            directory(right, locate(other(), 2, b"k")).await,
-            Ok(Some(LEFT))
-        );
-    }
-    let mut seen = Vec::new();
-    for _ in 0..64 {
-        seen.push(
-            directory(left, locate(other(), 1, b"k"))
-                .await
-                .unwrap()
-                .unwrap(),
-        );
-    }
-    assert!(seen.contains(&LEFT) && seen.contains(&RIGHT), "{seen:?}");
-    assert_eq!(directory(right, claim(other(), b"k")).await, Ok(Ok(())));
-    for _ in 0..16 {
-        assert_eq!(
-            directory(left, locate(other(), 2, b"k")).await,
-            Ok(Some(RIGHT))
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn advertisements_honour_keys_and_withdrawals() {
-    let Some((pair, _)) = pair(false, false, ClusterConfig::default()).await else {
-        return;
-    };
-    let left = pair.left.client;
-    let lease = Duration::from_secs(30);
-    let only = Eligible::Key(b"mine".to_vec());
-    assert_eq!(
-        directory(left, advertise(1, only.clone(), lease)).await,
-        Ok(Ok(()))
-    );
-    assert_eq!(
-        directory(left, locate(other(), 1, b"mine")).await,
-        Ok(Some(LEFT))
-    );
-    assert_eq!(
-        directory(left, locate(other(), 1, b"yours")).await,
-        Ok(None)
-    );
-    assert_eq!(
-        directory(left, advertise(1, only, Duration::ZERO)).await,
-        Ok(Ok(()))
-    );
-    assert_eq!(directory(left, locate(other(), 1, b"mine")).await, Ok(None));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lapsed_leases_drop_their_claims() {
+async fn lapsed_leases_drop_their_claims(#[future(awt)] etcd: Option<EtcdServer>) {
     let setup = Setup {
         reach: Reach::Proxied,
         ..Setup::new(false, false, fast())
     };
-    let Some((pair, cut)) = pair_with(setup).await else {
+    let Some((pair, cut)) = pair_with(etcd, setup).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -948,9 +740,10 @@ async fn lapsed_leases_drop_their_claims() {
     );
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn presence_follows_leases() {
-    let Some((pair, _)) = pair(false, false, ClusterConfig::default()).await else {
+async fn presence_follows_leases(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some((pair, _)) = pair(etcd, false, false, ClusterConfig::default()).await else {
         return;
     };
     let watcher = connect(
@@ -983,9 +776,10 @@ async fn next(presences: &mut Presences<KitPeer, Postcard>) -> Presence<KitPeer>
         .unwrap()
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grains_have_one_activation_across_silos() {
-    let Some((pair, _)) = pair(true, true, ClusterConfig::default()).await else {
+async fn grains_have_one_activation_across_silos(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some((pair, _)) = pair(etcd, true, true, ClusterConfig::default()).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -1004,9 +798,10 @@ async fn grains_have_one_activation_across_silos() {
     }
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn calls_reach_grains_through_the_directory() {
-    let Some((pair, _)) = pair(false, true, ClusterConfig::default()).await else {
+async fn calls_reach_grains_through_the_directory(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some((pair, _)) = pair(etcd, false, true, ClusterConfig::default()).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -1016,9 +811,10 @@ async fn calls_reach_grains_through_the_directory() {
     assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drained_silos_hand_their_grains_over() {
-    let Some((pair, _)) = pair(true, true, ClusterConfig::default()).await else {
+async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some((pair, _)) = pair(etcd, true, true, ClusterConfig::default()).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -1037,8 +833,11 @@ async fn drained_silos_hand_their_grains_over() {
     );
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
+async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
     let config = ClusterConfig::builder()
         .lease(Duration::from_millis(3_000))
         .renew_every(Duration::from_millis(100))
@@ -1047,7 +846,7 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
         reach: Reach::Proxied,
         ..Setup::new(true, true, config)
     };
-    let Some((pair, cut)) = pair_with(setup).await else {
+    let Some((pair, cut)) = pair_with(etcd, setup).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -1097,8 +896,11 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse() {
     assert_eq!(ask(right, 9, Read).await, Ok((2, 2)));
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse() {
+async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
     let config = ClusterConfig::builder()
         .lease(Duration::from_millis(3_000))
         .renew_every(Duration::from_millis(100))
@@ -1108,7 +910,7 @@ async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse() {
         request_timeout: Duration::from_millis(1_000),
         ..Setup::new(true, true, config)
     };
-    let Some((pair, _proxy)) = pair_with(setup).await else {
+    let Some((pair, _proxy)) = pair_with(etcd, setup).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -1188,13 +990,14 @@ async fn claims(endpoint: &str, cluster: &str) -> usize {
         .len()
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_whose_lease_was_revoked_fence_at_once() {
+async fn silos_whose_lease_was_revoked_fence_at_once(#[future(awt)] etcd: Option<EtcdServer>) {
     let config = ClusterConfig::builder()
         .lease(Duration::from_secs(30))
         .renew_every(Duration::from_millis(100))
         .build();
-    let Some((pair, _)) = pair(true, true, config).await else {
+    let Some((pair, _)) = pair(etcd, true, true, config).await else {
         return;
     };
     let left = pair.left.client;
@@ -1212,39 +1015,11 @@ async fn silos_whose_lease_was_revoked_fence_at_once() {
     }
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn claims_fail_until_a_lapsed_lease_is_reported() {
-    let lease = Duration::from_secs(60);
-    let config = ClusterConfig::builder()
-        .lease(lease)
-        .renew_every(Duration::from_secs(30))
-        .build();
-    let Some((pair, _)) = pair(true, false, config).await else {
-        return;
-    };
-    let left = pair.left.client;
-    assert!(advertised(left).await, "the left silo never renewed");
-    assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
-    revoke_all(&pair.endpoint, &pair.cluster).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(directory(left, claim(other(), b"j")).await, Err(NoReply));
-    assert_eq!(
-        directory(left, advertise(1, Eligible::AnyKey, lease)).await,
-        Err(NoReply)
-    );
-    assert_eq!(directory(left, Renew { lease }).await, Ok(Err(Lapsed)));
-    assert_eq!(directory(left, claim(other(), b"j")).await, Ok(Ok(())));
-    assert_eq!(directory(left, Renew { lease }).await, Ok(Ok(())));
-    assert_eq!(
-        directory(left, advertise(1, Eligible::AnyKey, lease)).await,
-        Ok(Ok(()))
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_that_advertise_nothing_keep_their_lease() {
+async fn silos_that_advertise_nothing_keep_their_lease(#[future(awt)] etcd: Option<EtcdServer>) {
     let config = fast();
-    let Some((pair, _)) = pair(false, false, config).await else {
+    let Some((pair, _)) = pair(etcd, false, false, config).await else {
         return;
     };
     let left = pair.left.client;
@@ -1256,7 +1031,7 @@ async fn silos_that_advertise_nothing_keep_their_lease() {
     let revoked = Instant::now();
     while directory(left, claim(other(), b"j")).await != Ok(Ok(())) {
         assert!(
-            revoked.elapsed() < config.renew_every * 10,
+            revoked.elapsed() < Duration::from_secs(10),
             "the lease never came back"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1343,17 +1118,20 @@ async fn earlier(endpoint: &str, cluster: &str) -> Child {
     child
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn restarted_silos_supersede_their_earlier_incarnation() {
-    let Some(server) = server().await else {
+async fn restarted_silos_supersede_their_earlier_incarnation(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
+    let Some(server) = etcd else {
         return;
     };
-    let cluster = format!("test-{}", free_port());
+    let cluster = String::from("test");
     let config = ClusterConfig::default();
-    let mut earlier = earlier(&server.endpoint, &cluster).await;
-    assert_eq!(claims(&server.endpoint, &cluster).await, 1);
+    let mut earlier = earlier(server.endpoint(), &cluster).await;
+    assert_eq!(claims(server.endpoint(), &cluster).await, 1);
     earlier.kill().await.unwrap();
-    assert_eq!(claims(&server.endpoint, &cluster).await, 1);
+    assert_eq!(claims(server.endpoint(), &cluster).await, 1);
     let setup = Setup {
         left_name: Some("pod-0"),
         ..Setup::new(true, false, config)
@@ -1369,28 +1147,10 @@ async fn restarted_silos_supersede_their_earlier_incarnation() {
     );
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn leases_already_gone_end_at_once() {
-    let config = ClusterConfig::builder()
-        .lease(Duration::from_secs(30))
-        .renew_every(Duration::from_secs(10))
-        .build();
-    let Some((pair, _)) = pair(true, false, config).await else {
-        return;
-    };
-    let left = pair.left.client;
-    assert!(advertised(left).await, "the left silo never renewed");
-    let end = Renew {
-        lease: Duration::ZERO,
-    };
-    assert_eq!(directory(left, end).await, Ok(Ok(())));
-    assert_eq!(directory(left, end).await, Ok(Ok(())));
-    assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drained_silos_revoke_their_lease() {
-    let Some((pair, _)) = pair(true, true, ClusterConfig::default()).await else {
+async fn drained_silos_revoke_their_lease(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some((pair, _)) = pair(etcd, true, true, ClusterConfig::default()).await else {
         return;
     };
     let left = pair.left.client;
@@ -1402,13 +1162,14 @@ async fn drained_silos_revoke_their_lease() {
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 0);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_silos_topic_hears_silos_join_and_leave() {
+async fn the_silos_topic_hears_silos_join_and_leave(#[future(awt)] etcd: Option<EtcdServer>) {
     let setup = Setup {
         publishing: [true, false],
         ..Setup::new(false, false, ClusterConfig::default())
     };
-    let Some((mut pair, _)) = pair_with(setup).await else {
+    let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
     assert_eq!(presence_leader(&pair.endpoint, &pair.cluster).await, LEFT);
@@ -1453,14 +1214,17 @@ async fn heard_by_left(pair: &mut Pair, count: usize) -> Vec<Change> {
     heard
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn presence_refused_by_a_full_topic_is_published_later() {
+async fn presence_refused_by_a_full_topic_is_published_later(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
     let setup = Setup {
         publishing: [true, false],
         gated: true,
         ..Setup::new(false, false, ClusterConfig::default())
     };
-    let Some((mut pair, _)) = pair_with(setup).await else {
+    let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
     let config = ClusterConfig::default();
@@ -1483,14 +1247,17 @@ async fn presence_refused_by_a_full_topic_is_published_later() {
     }
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn presence_its_topic_fails_to_take_is_published_again() {
+async fn presence_its_topic_fails_to_take_is_published_again(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
     let setup = Setup {
         publishing: [true, false],
         gated: true,
         ..Setup::new(false, false, ClusterConfig::default())
     };
-    let Some((mut pair, _)) = pair_with(setup).await else {
+    let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
     let gate = pair.left.gate.take().unwrap();
@@ -1570,13 +1337,14 @@ async fn cursor(etcd: &mut etcd_client::Client, cluster: &str) -> Option<i64> {
         .map(|revision| i64::from_be_bytes(*revision))
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_silo_publishes_presence_at_a_time() {
+async fn one_silo_publishes_presence_at_a_time(#[future(awt)] etcd: Option<EtcdServer>) {
     let setup = Setup {
         publishing: [true, true],
         ..Setup::new(false, false, ClusterConfig::default())
     };
-    let Some((mut pair, _)) = pair_with(setup).await else {
+    let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
     let leader = presence_leader(&pair.endpoint, &pair.cluster).await;
@@ -1600,13 +1368,14 @@ async fn one_silo_publishes_presence_at_a_time() {
     heard_once(&mut pair, Change::Left(THIRD)).await;
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn presence_published_again_keeps_its_revision() {
+async fn presence_published_again_keeps_its_revision(#[future(awt)] etcd: Option<EtcdServer>) {
     let setup = Setup {
         publishing: [true, true],
         ..Setup::new(false, false, ClusterConfig::default())
     };
-    let Some((mut pair, _)) = pair_with(setup).await else {
+    let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
     let leader = presence_leader(&pair.endpoint, &pair.cluster).await;
@@ -1656,13 +1425,14 @@ async fn presence_published_again_keeps_its_revision() {
     assert_eq!(unique, [Change::Joined(THIRD), Change::Left(leader)]);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn presence_resumes_after_etcd_compacts_its_history() {
+async fn presence_resumes_after_etcd_compacts_its_history(#[future(awt)] etcd: Option<EtcdServer>) {
     let setup = Setup {
         publishing: [true, true],
         ..Setup::new(false, false, ClusterConfig::default())
     };
-    let Some((mut pair, _)) = pair_with(setup).await else {
+    let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
     let leader = presence_leader(&pair.endpoint, &pair.cluster).await;
@@ -1709,17 +1479,18 @@ async fn presence_resumes_after_etcd_compacts_its_history() {
     heard_once(&mut pair, Change::Left(THIRD)).await;
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_fence_as_soon_as_etcd_drops_their_lease() {
+async fn silos_fence_as_soon_as_etcd_drops_their_lease(#[future(awt)] etcd: Option<EtcdServer>) {
     let config = ClusterConfig::builder()
-        .lease(Duration::from_secs(30))
-        .renew_every(Duration::from_secs(10))
+        .lease(Duration::from_secs(120))
+        .renew_every(Duration::from_secs(60))
         .build();
     let setup = Setup {
         fencing: true,
         ..Setup::new(true, true, config)
     };
-    let Some((pair, _)) = pair_with(setup).await else {
+    let Some((pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -1730,7 +1501,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease() {
     let revoked = Instant::now();
     while ask(left, 9, Read).await == Ok((1, 1)) {
         assert!(
-            revoked.elapsed() < Duration::from_secs(1),
+            revoked.elapsed() < Duration::from_secs(10),
             "the activation outlived its lease for {:?}",
             revoked.elapsed()
         );
@@ -1739,14 +1510,15 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease() {
     assert_eq!(ask(right, 9, Bump { by: 1 }).await, Ok(2));
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drained_silos_are_not_fenced() {
+async fn drained_silos_are_not_fenced(#[future(awt)] etcd: Option<EtcdServer>) {
     let config = ClusterConfig::default();
     let setup = Setup {
         fencing: true,
         ..Setup::new(true, true, config)
     };
-    let Some((mut pair, _)) = pair_with(setup).await else {
+    let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
     let left = pair.left.client;

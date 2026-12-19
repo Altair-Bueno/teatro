@@ -387,7 +387,9 @@ impl Ledger {
 }
 
 fn seconds(ttl: Duration) -> String {
-    let whole = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
+    let whole = ttl
+        .as_secs()
+        .saturating_add(u64::from(ttl.subsec_nanos() > 0));
     whole.max(1).to_string()
 }
 
@@ -396,5 +398,37 @@ pub(crate) fn record(sequence: u64, headers: &HeaderMap, payload: Bytes) -> Reco
     Record {
         sequence,
         value: (!gone).then_some(payload),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use super::SessionId;
+    use super::seconds;
+    use super::signature;
+    use super::signed;
+
+    #[test]
+    fn signatures_read_back_what_was_signed() {
+        for peer in [&b""[..], b"\0silo"] {
+            let value = signed(SessionId(u64::MAX - 1), peer);
+            assert_eq!(signature(&value), Some((SessionId(u64::MAX - 1), peer)));
+        }
+    }
+
+    #[test]
+    fn values_too_short_carry_no_signature() {
+        assert_eq!(signature(b"1234567"), None);
+    }
+
+    #[test]
+    fn time_to_live_rounds_up_to_whole_seconds_of_at_least_one() {
+        assert_eq!(seconds(Duration::ZERO), "1");
+        assert_eq!(seconds(Duration::from_millis(1)), "1");
+        assert_eq!(seconds(Duration::from_millis(1_001)), "2");
+        assert_eq!(seconds(Duration::from_secs(3)), "3");
+        assert_eq!(seconds(Duration::MAX), u64::MAX.to_string());
     }
 }

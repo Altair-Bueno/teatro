@@ -15,6 +15,7 @@ teatro = { path = "crates/teatro", default-features = false }
 teatro-core = { path = "crates/teatro-core", default-features = false }
 teatro-macros = { path = "crates/teatro-macros", default-features = false }
 teatro-etcd = { path = "crates/teatro-etcd", default-features = false }
+teatro-fixtures = { path = "crates/teatro-fixtures" }
 teatro-silo = { path = "crates/teatro-silo", default-features = false }
 teatro-std = { path = "crates/teatro-std", default-features = false }
 teatro-system = { path = "crates/teatro-system", default-features = false }
@@ -39,6 +40,7 @@ futures-util = { version = "0.3.34", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher"] }
 hex = { version = "0.4.3", default-features = false }
+hyper-util = { version = "0.1.22", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
@@ -50,9 +52,11 @@ prost = { version = "0.14.6", default-features = false }
 protoc-bin-vendored = { version = "3.3.0", default-features = false }
 quote = { version = "1.0.47", default-features = false }
 rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "pem", "ring"] }
+rstest = { version = "0.29.1", default-features = false }
 rustyline = { version = "19.0.0", default-features = false }
 serde = { version = "1.0.230", default-features = false }
 syn = { version = "3.0.10", default-features = false }
+tempfile = { version = "3.27.0", default-features = false }
 time = { version = "0.3", default-features = false }
 tokio = { version = "1.54.2", default-features = false }
 tokio-stream = { version = "0.1.17", default-features = false }
@@ -60,6 +64,7 @@ tonic = { version = "0.14.10", default-features = false }
 tonic-health = { version = "0.14.10", default-features = false }
 tonic-prost = { version = "0.14.10", default-features = false }
 tonic-prost-build = { version = "0.14.10", default-features = false }
+tower = { version = "0.5.3", default-features = false }
 tracing = { version = "0.1.44", default-features = false }
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false }

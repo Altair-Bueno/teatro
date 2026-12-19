@@ -162,6 +162,7 @@ pub const CONFLICTING: u32 = 14;
 /// Key of the only bus the suite pins.
 pub const BUS: u32 = 1;
 
+pub mod directory;
 pub mod timers;
 
 /// Suite message `kit.counter.add`.

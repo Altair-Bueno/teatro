@@ -9,6 +9,7 @@ use std::time::Instant;
 use async_nats::jetstream;
 use duplicate::duplicate;
 use futures_util::StreamExt as _;
+use rstest::rstest;
 use teatro::Grain;
 use teatro::Handle;
 use teatro::LocalHandle;
@@ -25,15 +26,17 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
 use crate::server::Server;
+use crate::server::Trio;
 use crate::server::connect;
-use crate::server::server;
-use crate::server::trio;
+use crate::server::nats;
+use crate::server::nats_cluster;
 use crate::silo::LEASE;
 use crate::silo::Plan;
 use crate::silo::Shares;
 use crate::silo::Started;
 use crate::silo::ask;
 use crate::silo::eventually;
+use crate::silo::session;
 use crate::silo::start;
 use crate::silo::start_on;
 use crate::tally::Bump;
@@ -194,9 +197,10 @@ async fn standing(server: &Server, kind: &str) -> usize {
 
 /// On one thread, so that the test hears everything the silo tells.
 #[cfg(feature = "tracing")]
+#[rstest]
 #[tokio::test]
-async fn silos_that_left_tell_no_failure() {
-    let Some(server) = server().await else { return };
+async fn silos_that_left_tell_no_failure(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (_recording, events) = crate::told::record();
     let leaving = Box::pin(start(&server, plan(1, None))).await;
     let _staying = Box::pin(start(&server, plan(1, None))).await;
@@ -213,9 +217,10 @@ async fn silos_that_left_tell_no_failure() {
 }
 
 /// The silo keeps running, upkeep included, and must not come back.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_that_leave_end_their_session_at_once() {
-    let Some(server) = server().await else { return };
+async fn silos_that_leave_end_their_session_at_once(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let leaving = Box::pin(start(&server, plan(1, None))).await;
     let _staying = Box::pin(start(&server, plan(1, None))).await;
     let bump = || Bump { by: 1, failures: 0 };
@@ -237,9 +242,10 @@ async fn silos_that_leave_end_their_session_at_once() {
     assert_eq!(standing(&server, "session").await, 1);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_are_announced_once_as_they_join_and_leave() {
-    let Some(server) = server().await else { return };
+async fn silos_are_announced_once_as_they_join_and_leave(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (seen, mut feed) = Feed::new();
     let first = Box::pin(start(&server, plan(1, Some(&seen)))).await;
     feed.joined(first.me).await;
@@ -249,7 +255,7 @@ async fn silos_are_announced_once_as_they_join_and_leave() {
     let leaving = Instant::now();
     let left = feed.left(second.me).await;
     assert!(
-        leaving.elapsed() < LEASE,
+        leaving.elapsed() < session(),
         "told after {:?}",
         leaving.elapsed()
     );
@@ -260,9 +266,10 @@ async fn silos_are_announced_once_as_they_join_and_leave() {
 }
 
 /// The silo publishing presence leaves, so another one has to tell.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_publishing_silo_leaving_is_announced_by_another() {
-    let Some(server) = server().await else { return };
+async fn the_publishing_silo_leaving_is_announced_by_another(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (seen, mut feed) = Feed::new();
     let first = Box::pin(start(&server, plan(1, Some(&seen)))).await;
     let joined = feed.joined(first.me).await;
@@ -272,7 +279,7 @@ async fn the_publishing_silo_leaving_is_announced_by_another() {
     let leaving = Instant::now();
     assert!(feed.left(first.me).await > joined);
     assert!(
-        leaving.elapsed() < LEASE,
+        leaving.elapsed() < session(),
         "told after {:?}",
         leaving.elapsed()
     );
@@ -293,9 +300,12 @@ fn doomed(nats: String, plan: Plan, ready: oneshot::Sender<Peer>, die: oneshot::
     runtime.shutdown_background();
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_that_died_are_announced_even_if_they_were_publishing() {
-    let Some(server) = server().await else { return };
+async fn silos_that_died_are_announced_even_if_they_were_publishing(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let (seen, mut feed) = Feed::new();
     let (ready, set_up) = oneshot::channel();
     let (kill, die) = oneshot::channel();
@@ -314,9 +324,10 @@ async fn silos_that_died_are_announced_even_if_they_were_publishing() {
 
 /// Nobody publishes while silos come and go, for longer than the traces of
 /// their sessions last.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn changes_nobody_was_publishing_are_made_up_for() {
-    let Some(server) = server().await else { return };
+async fn changes_nobody_was_publishing_are_made_up_for(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (seen, mut feed) = Feed::new();
     let first = Box::pin(start(&server, plan(1, Some(&seen)))).await;
     let leaving = Box::pin(start(&server, plan(1, None))).await;
@@ -334,9 +345,12 @@ async fn changes_nobody_was_publishing_are_made_up_for() {
 }
 
 /// Its session lapses, so it leaves and joins again, in that order.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_whose_session_lapsed_leave_before_they_join_again() {
-    let Some(server) = server().await else { return };
+async fn silos_whose_session_lapsed_leave_before_they_join_again(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let (seen, mut feed) = Feed::new();
     let silo = Box::pin(start(&server, plan(1, Some(&seen)))).await;
     let joined = feed.joined(silo.me).await;
@@ -359,9 +373,12 @@ async fn silos_whose_session_lapsed_leave_before_they_join_again() {
     assert!(joins(heard.last().unwrap()), "{heard:?}");
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn events_the_topic_refused_come_again_under_their_revision() {
-    let Some(server) = server().await else { return };
+async fn events_the_topic_refused_come_again_under_their_revision(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let (seen, mut feed) = Feed::new();
     let refusing = Plan {
         watcher: Some(Watcher {
@@ -378,9 +395,10 @@ async fn events_the_topic_refused_come_again_under_their_revision() {
 }
 
 /// The directory remembers no silo for good when nobody publishes.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_nobody_announced_are_forgotten() {
-    let Some(server) = server().await else { return };
+async fn silos_nobody_announced_are_forgotten(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let _staying = Box::pin(start(&server, plan(1, None))).await;
     let leaving = Box::pin(start(&server, plan(1, None))).await;
     assert_eq!(standing(&server, "member").await, 2);
@@ -395,9 +413,10 @@ async fn silos_nobody_announced_are_forgotten() {
 /// Every silo publishes, and the server leading the stream dies over and
 /// over: whoever hears it all must end up knowing who is there. A session may
 /// lapse on the way, so the silo staying may leave and join again.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn presence_survives_nats_losing_its_leaders() {
-    let Some(mut trio) = trio().await else { return };
+async fn presence_survives_nats_losing_its_leaders(#[future(awt)] nats_cluster: Option<Trio>) {
+    let Some(mut trio) = nats_cluster else { return };
     let (seen, mut feed) = Feed::new();
     let mut silos: Vec<Started> = Vec::new();
     for _ in 0..3 {

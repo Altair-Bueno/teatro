@@ -4,13 +4,14 @@ use std::time::Instant;
 use async_nats::jetstream;
 use async_nats::jetstream::consumer::PullConsumer;
 use futures_util::StreamExt as _;
+use rstest::rstest;
 use teatro::runtime::Fingerprint;
 use teatro::system::Schedule;
 use teatro_nats::ReminderConfig;
 use teatro_silo::Capacity;
 
 use crate::server::Server;
-use crate::server::server;
+use crate::server::nats;
 use crate::silo::Plan;
 use crate::silo::Started;
 use crate::silo::ask;
@@ -100,9 +101,10 @@ const fn millis(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_shots_fire_once() {
-    let Some(server) = server().await else { return };
+async fn one_shots_fire_once(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut silo = alone(&server).await;
     let _reminding = silo.remind();
     let armed = Instant::now();
@@ -114,9 +116,10 @@ async fn one_shots_fire_once() {
     assert_eq!(stored(&server).await, 0);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn periodic_reminders_fire_until_forgotten() {
-    let Some(server) = server().await else { return };
+async fn periodic_reminders_fire_until_forgotten(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut silo = alone(&server).await;
     let _reminding = silo.remind();
     arm(&silo, Schedule::Every(Duration::from_secs(1)), 1, 0).await;
@@ -129,9 +132,10 @@ async fn periodic_reminders_fire_until_forgotten() {
     assert_eq!(stored(&server).await, 0);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn registering_again_replaces_the_reminder() {
-    let Some(server) = server().await else { return };
+async fn registering_again_replaces_the_reminder(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut silo = alone(&server).await;
     arm(&silo, Schedule::Once(Duration::ZERO), 100, 0).await;
     assert!(eventually(|| async { stored(&server).await == 1 }).await);
@@ -142,9 +146,10 @@ async fn registering_again_replaces_the_reminder() {
     assert_eq!(stored(&server).await, 0);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reminders_schedules_cannot_express_are_refused() {
-    let Some(server) = server().await else { return };
+async fn reminders_schedules_cannot_express_are_refused(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let silo = alone(&server).await;
     for schedule in [
         Schedule::Every(millis(1_500)),
@@ -161,9 +166,12 @@ async fn reminders_schedules_cannot_express_are_refused() {
     assert_eq!(stored(&server).await, 0);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reminders_are_delivered_again_until_the_grain_answers() {
-    let Some(server) = server().await else { return };
+async fn reminders_are_delivered_again_until_the_grain_answers(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let mut silo = alone(&server).await;
     let _reminding = silo.remind();
     arm(&silo, Schedule::Once(Duration::ZERO), 1, 3).await;
@@ -171,9 +179,10 @@ async fn reminders_are_delivered_again_until_the_grain_answers() {
     assert_eq!(ask(silo.client, KEY, Read {}).await, Ok((1, 3)));
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reminders_are_given_up_after_the_last_attempt() {
-    let Some(server) = server().await else { return };
+async fn reminders_are_given_up_after_the_last_attempt(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut silo = start(
         &server,
         Plan {
@@ -197,9 +206,10 @@ async fn reminders_are_given_up_after_the_last_attempt() {
 
 /// Another silo, and the grain reactivated there, take over what a silo
 /// that went away had registered.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reminders_outlive_the_silo_that_registered_them() {
-    let Some(server) = server().await else { return };
+async fn reminders_outlive_the_silo_that_registered_them(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut survivor = alone(&server).await;
     let registrar = start(
         &server,
@@ -220,9 +230,10 @@ async fn reminders_outlive_the_silo_that_registered_them() {
 }
 
 /// The test takes the firing as a silo would, and never settles it.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn firings_held_by_a_silo_that_died_go_to_another() {
-    let Some(server) = server().await else { return };
+async fn firings_held_by_a_silo_that_died_go_to_another(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut silo = alone(&server).await;
     arm(&silo, Schedule::Once(Duration::ZERO), 1, 0).await;
     let consumer: PullConsumer = stream(&server)
@@ -246,9 +257,10 @@ async fn firings_held_by_a_silo_that_died_go_to_another() {
 }
 
 /// The turn takes longer than a silo may keep a firing without a word.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn slow_turns_are_not_delivered_again() {
-    let Some(server) = server().await else { return };
+async fn slow_turns_are_not_delivered_again(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut silo = alone(&server).await;
     let _reminding = silo.remind();
     let nap = Nap { millis: 2_500 };
@@ -258,18 +270,20 @@ async fn slow_turns_are_not_delivered_again() {
     assert_eq!(count(&silo).await, 1);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn firings_nobody_delivers_collapse_into_one() {
-    let Some(server) = server().await else { return };
+async fn firings_nobody_delivers_collapse_into_one(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let silo = alone(&server).await;
     arm(&silo, Schedule::Every(Duration::from_secs(1)), 1, 0).await;
     tokio::time::sleep(millis(3_500)).await;
     assert_eq!(stored(&server).await, 2, "the schedule and one firing");
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_shots_survive_nats_crashing() {
-    let Some(mut server) = server().await else {
+async fn one_shots_survive_nats_crashing(#[future(awt)] nats: Option<Server>) {
+    let Some(mut server) = nats else {
         return;
     };
     let mut silo = alone(&server).await;
@@ -285,9 +299,10 @@ async fn one_shots_survive_nats_crashing() {
 /// What a missed period turns into: one late delivery, and then the pace
 /// again. NATS must have stopped cleanly: a lone server that crashed may
 /// skip the missed period instead.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn periodic_reminders_catch_up_once_after_nats_was_down() {
-    let Some(mut server) = server().await else {
+async fn periodic_reminders_catch_up_once_after_nats_was_down(#[future(awt)] nats: Option<Server>) {
+    let Some(mut server) = nats else {
         return;
     };
     let mut silo = alone(&server).await;
@@ -311,9 +326,10 @@ async fn periodic_reminders_catch_up_once_after_nats_was_down() {
 /// A grain reminds itself of a message of an interface only it implements:
 /// the silo decodes it into the grain's mailbox when it fires, and delivers
 /// it again until the grain answers.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reminders_deliver_messages_only_their_grain_takes() {
-    let Some(server) = server().await else { return };
+async fn reminders_deliver_messages_only_their_grain_takes(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut silo = alone(&server).await;
     let _reminding = silo.remind();
     arm_chime(&silo, Schedule::Once(Duration::ZERO), 3, 1).await;
@@ -323,9 +339,12 @@ async fn reminders_deliver_messages_only_their_grain_takes() {
 
 /// The silo that delivers the firing does not hold the grain: it sends the
 /// stored message on as it is, and the silo that holds the grain decodes it.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reminders_of_messages_only_their_grain_takes_reach_it_on_another_silo() {
-    let Some(server) = server().await else { return };
+async fn reminders_of_messages_only_their_grain_takes_reach_it_on_another_silo(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let holder = alone(&server).await;
     let mut courier = start(
         &server,
@@ -344,9 +363,10 @@ async fn reminders_of_messages_only_their_grain_takes_reach_it_on_another_silo()
 
 /// A reminder's message keeps its time to live: one that expired before
 /// its turn is never handled, however often it is delivered.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reminders_of_expired_messages_are_not_handled() {
-    let Some(server) = server().await else { return };
+async fn reminders_of_expired_messages_are_not_handled(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let mut silo = start(
         &server,
         Plan {

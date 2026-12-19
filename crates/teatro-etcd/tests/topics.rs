@@ -2,20 +2,14 @@
 //! subscribed to the [`Silos`] topic through the cluster's own topic
 //! backend hearing silos join and leave as etcd tells.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::print_stderr,
-    reason = "test fixtures fail loudly and say why they skip"
-)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly")]
 
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
 use core::time::Duration;
-use std::path::PathBuf;
-use std::process::Stdio;
 
+use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -46,6 +40,8 @@ use teatro::system::Subscriptions;
 use teatro::system::TopicApi;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
+use teatro_fixtures::Etcd as EtcdServer;
+use teatro_fixtures::etcd;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -73,8 +69,6 @@ use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
-use tokio::process::Child;
-use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 /// Encodes with postcard whatever serde can.
@@ -237,93 +231,6 @@ teatro_silo::routes!(Pool {
 type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
 type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
 
-/// A private etcd on free local ports, killed when dropped.
-struct Server {
-    child: Child,
-    endpoint: String,
-    data: PathBuf,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _killed = self.child.start_kill();
-        let _removed = std::fs::remove_dir_all(&self.data);
-    }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn etcd_binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("TEATRO_ETCD") {
-        return Some(PathBuf::from(path));
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("etcd"))
-        .find(|candidate| candidate.is_file())
-}
-
-/// Start a private etcd, or `None` when no etcd binary is found.
-async fn server() -> Option<Server> {
-    let Some(binary) = etcd_binary() else {
-        eprintln!("skipped: no etcd binary; install etcd or set TEATRO_ETCD");
-        return None;
-    };
-    for _ in 0..5 {
-        if let Some(server) = start(&binary).await {
-            return Some(server);
-        }
-    }
-    panic!("etcd did not start");
-}
-
-async fn start(binary: &std::path::Path) -> Option<Server> {
-    let (client, peer) = (free_port(), free_port());
-    let data = std::env::temp_dir().join(format!(
-        "teatro-etcd-topics-{}-{client}",
-        std::process::id()
-    ));
-    let client_url = format!("http://127.0.0.1:{client}");
-    let peer_url = format!("http://127.0.0.1:{peer}");
-    let child = Command::new(binary)
-        .arg("--name=teatro")
-        .arg(format!("--data-dir={}", data.display()))
-        .arg(format!("--listen-client-urls={client_url}"))
-        .arg(format!("--advertise-client-urls={client_url}"))
-        .arg(format!("--listen-peer-urls={peer_url}"))
-        .arg(format!("--initial-advertise-peer-urls={peer_url}"))
-        .arg(format!("--initial-cluster=teatro={peer_url}"))
-        .arg("--log-level=error")
-        .arg("--unsafe-no-fsync")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut server = Server {
-        child,
-        endpoint: client_url,
-        data,
-    };
-    for _ in 0..400 {
-        if !matches!(server.child.try_wait(), Ok(None)) {
-            return None;
-        }
-        if let Ok(mut client) = etcd_client::Client::connect([&server.endpoint], None).await
-            && client.get("/", None).await.is_ok()
-        {
-            return Some(server);
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    None
-}
-
 async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
     let etcd = EtcdConfig::builder()
         .endpoints(vec![endpoint.to_owned()])
@@ -482,18 +389,19 @@ async fn heard(client: Client<Pool>, count: usize) -> Vec<Presence<KitPeer>> {
     seen
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subscribers_hear_every_silo_join_and_leave_once() {
-    let Some(server) = server().await else {
+async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some(server) = etcd else {
         return;
     };
-    let cluster = format!("topics-{}", free_port());
+    let cluster = String::from("topics");
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
     let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
-    let left_etcd = connect(LEFT, &server.endpoint, &cluster).await;
-    let right_etcd = connect(RIGHT, &server.endpoint, &cluster).await;
+    let left_etcd = connect(LEFT, server.endpoint(), &cluster).await;
+    let right_etcd = connect(RIGHT, server.endpoint(), &cluster).await;
     let mut tasks = Tasks(Vec::new());
     let publishers = [left_etcd.publisher(), right_etcd.publisher()];
     let (left, left_boot) = member(binding.clone(), LEFT, None, peers(), left_etcd);
@@ -515,7 +423,7 @@ async fn subscribers_hear_every_silo_join_and_leave_once() {
     for (publisher, client) in publishers.into_iter().zip([left, right]) {
         tasks.0.push(tokio::spawn(publisher.publish(client)));
     }
-    let third = connect(THIRD, &server.endpoint, &cluster).await;
+    let third = connect(THIRD, server.endpoint(), &cluster).await;
     let joined = heard(left, 3).await;
     assert_eq!(
         joined.iter().map(Change::from).collect::<Vec<_>>(),

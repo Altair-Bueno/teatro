@@ -317,6 +317,13 @@ async fn store(
         })
 }
 
+/// Less than a silo's session in NATS outlives its last renewal, whenever
+/// that was: what a silo that ended its session at once must beat.
+pub(crate) fn session() -> Duration {
+    let (cluster, directory) = (cluster(), nats_directory(1));
+    cluster.lease + directory.ttl_margin
+}
+
 fn cluster() -> ClusterConfig {
     ClusterConfig::builder()
         .frame_limit(4 << 20)

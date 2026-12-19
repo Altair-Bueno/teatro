@@ -1,0 +1,197 @@
+//! The directory kept in NATS, held to the contract of every directory.
+
+use core::time::Duration;
+
+use async_nats::jetstream;
+use bytes::Bytes;
+use rstest::rstest;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::runtime::Fingerprint;
+use teatro::system::Advertise;
+use teatro::system::Claim;
+use teatro::system::Claimed;
+use teatro::system::DirectoryApi;
+use teatro::system::Eligible;
+use teatro::system::Lapsed;
+use teatro::system::Locate;
+use teatro::system::Release;
+use teatro::system::Renew;
+use teatro::testing::Shared;
+use teatro::testing::Stage;
+use teatro_nats::DirectoryConfig;
+use teatro_nats::NatsDirectory;
+use teatro_nats::Peer;
+use teatro_silo::ClusterConfig;
+use teatro_silo::conformance::directory::DirectoryHarness;
+use teatro_silo::conformance::directory::DirectoryMember;
+use teatro_silo::conformance::directory::LEASE;
+
+use crate::server::Server;
+use crate::server::nats;
+use crate::tally::Postcard;
+
+/// Silos sharing a directory on a private nats-server.
+struct Cluster {
+    server: Server,
+    incarnations: u64,
+}
+
+/// One silo's directory, asked without a silo around it.
+struct Member {
+    me: Peer,
+    directory: Stage<NatsDirectory<Peer, Postcard>>,
+}
+
+impl Member {
+    async fn ask<M>(&mut self, msg: M) -> Result<M::Reply, NoReply>
+    where
+        M: Message,
+        <DirectoryApi<Bytes, Peer> as GrainInterface>::Request: From<M>,
+    {
+        self.directory.on(msg).run_async::<Shared>().await.result
+    }
+}
+
+impl DirectoryHarness for Cluster {
+    type Peer = Peer;
+    type Member = Member;
+
+    async fn open(&mut self, silo: u8) -> Member {
+        self.incarnations += 1;
+        let me = Peer {
+            incarnation: self.incarnations,
+        };
+        let settings = DirectoryConfig::builder()
+            .name(format!("silo-{silo}"))
+            .coalesce(Duration::ZERO)
+            .build();
+        let directory = NatsDirectory::open(
+            jetstream::new(self.server.connect().await),
+            &me,
+            Postcard,
+            teatro_tokio::entropy,
+            &ClusterConfig::default(),
+            &settings,
+        )
+        .await
+        .unwrap();
+        Member {
+            me,
+            directory: Stage::with(directory, ()),
+        }
+    }
+
+    /// End every session, as an operator purging them would.
+    async fn lapse(&mut self) {
+        jetstream::new(self.server.connect().await)
+            .get_stream("teatro-directory")
+            .await
+            .unwrap()
+            .purge()
+            .filter("teatro.directory.session.>")
+            .await
+            .unwrap();
+    }
+}
+
+impl DirectoryMember for Member {
+    type Peer = Peer;
+
+    fn peer(&self) -> Peer {
+        self.me
+    }
+
+    async fn renew(&mut self, lease: Duration) -> Result<Result<(), Lapsed>, NoReply> {
+        self.ask(Renew { lease }).await
+    }
+
+    async fn advertise(
+        &mut self,
+        interface: Fingerprint,
+        version: u16,
+        eligible: Eligible<Vec<u8>>,
+        lease: Duration,
+    ) -> Result<Result<(), Lapsed>, NoReply> {
+        let eligible = match eligible {
+            Eligible::AnyKey => Eligible::AnyKey,
+            Eligible::Key(key) => Eligible::Key(Bytes::from(key)),
+        };
+        self.ask(Advertise {
+            interface,
+            version,
+            eligible,
+            lease,
+        })
+        .await
+    }
+
+    async fn claim(
+        &mut self,
+        interface: Fingerprint,
+        key: &[u8],
+    ) -> Result<Result<(), Claimed<Peer>>, NoReply> {
+        self.ask(Claim::new(interface, Bytes::copy_from_slice(key)))
+            .await
+    }
+
+    async fn release(&mut self, interface: Fingerprint, key: &[u8]) -> Result<(), NoReply> {
+        let key = Bytes::copy_from_slice(key);
+        self.ask(Release { interface, key }).await
+    }
+
+    async fn locate(
+        &mut self,
+        interface: Fingerprint,
+        version: u16,
+        key: &[u8],
+    ) -> Result<Option<Peer>, NoReply> {
+        self.ask(Locate::new(interface, version, Bytes::copy_from_slice(key)))
+            .await
+    }
+}
+
+macro_rules! contract {
+    ($($scenario:ident),* $(,)?) => {$(
+        #[rstest]
+        #[tokio::test]
+        async fn $scenario(#[future(awt)] nats: Option<Server>) {
+            let Some(server) = nats else { return };
+            let cluster = Cluster {
+                server,
+                incarnations: 0,
+            };
+            teatro_silo::conformance::directory::$scenario(cluster).await;
+        }
+    )*};
+}
+
+teatro_silo::directory_scenarios!(contract);
+
+/// Which of the silos advertising a grain a lookup picks is the backend's
+/// policy: this one spreads lookups among them at random.
+#[rstest]
+#[tokio::test]
+async fn lookups_spread_among_advertisers(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let mut cluster = Cluster {
+        server,
+        incarnations: 0,
+    };
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let tallies = Fingerprint::from(7);
+    for member in [&mut left, &mut right] {
+        let advertised = member.advertise(tallies, 1, Eligible::AnyKey, LEASE).await;
+        assert_eq!(advertised, Ok(Ok(())));
+    }
+    let mut seen = Vec::new();
+    for _ in 0..64 {
+        seen.push(left.locate(tallies, 1, b"k").await.unwrap().unwrap());
+    }
+    assert!(
+        seen.contains(&left.peer()) && seen.contains(&right.peer()),
+        "{seen:?}"
+    );
+}

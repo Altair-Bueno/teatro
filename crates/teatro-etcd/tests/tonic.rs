@@ -1,21 +1,15 @@
 //! Silos on a multi-thread runtime linked over gRPC, sharing a directory
 //! kept in a private etcd.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::print_stderr,
-    reason = "test fixtures fail loudly and say why they skip"
-)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly")]
 
 use core::future::Future;
 use core::future::ready;
 use core::net::SocketAddr;
 use core::time::Duration;
-use std::path::PathBuf;
-use std::process::Stdio;
 
 use bytes::Bytes;
+use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -42,6 +36,8 @@ use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
+use teatro_fixtures::Etcd as EtcdServer;
+use teatro_fixtures::etcd;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -62,8 +58,6 @@ use teatro_tonic::Listener;
 use teatro_tonic::Peer;
 use teatro_tonic::TonicConfig;
 use teatro_tonic::TonicLink;
-use tokio::process::Child;
-use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -190,92 +184,6 @@ teatro_silo::routes!(Node {
     Dir => directory,
 });
 
-/// A private etcd on free local ports, killed when dropped.
-struct Server {
-    child: Child,
-    endpoint: String,
-    data: PathBuf,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _killed = self.child.start_kill();
-        let _removed = std::fs::remove_dir_all(&self.data);
-    }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn etcd_binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("TEATRO_ETCD") {
-        return Some(PathBuf::from(path));
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("etcd"))
-        .find(|candidate| candidate.is_file())
-}
-
-/// Start a private etcd, or `None` when no etcd binary is found. Ports
-/// picked free may be taken again before etcd binds them, so a server
-/// that does not come up is started anew on other ports.
-async fn server() -> Option<Server> {
-    let Some(binary) = etcd_binary() else {
-        eprintln!("skipped: no etcd binary; install etcd or set TEATRO_ETCD");
-        return None;
-    };
-    for _ in 0..5 {
-        if let Some(server) = start(&binary).await {
-            return Some(server);
-        }
-    }
-    panic!("etcd did not start");
-}
-
-async fn start(binary: &std::path::Path) -> Option<Server> {
-    let (client, peer) = (free_port(), free_port());
-    let data = std::env::temp_dir().join(format!("teatro-etcd-{}-{client}", std::process::id()));
-    let client_url = format!("http://127.0.0.1:{client}");
-    let peer_url = format!("http://127.0.0.1:{peer}");
-    let child = Command::new(binary)
-        .arg("--name=teatro")
-        .arg(format!("--data-dir={}", data.display()))
-        .arg(format!("--listen-client-urls={client_url}"))
-        .arg(format!("--advertise-client-urls={client_url}"))
-        .arg(format!("--listen-peer-urls={peer_url}"))
-        .arg(format!("--initial-advertise-peer-urls={peer_url}"))
-        .arg(format!("--initial-cluster=teatro={peer_url}"))
-        .arg("--log-level=error")
-        .arg("--unsafe-no-fsync")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut server = Server {
-        child,
-        endpoint: client_url,
-        data,
-    };
-    for _ in 0..400 {
-        if !matches!(server.child.try_wait(), Ok(None)) {
-            return None;
-        }
-        if let Ok(mut client) = etcd_client::Client::connect([&server.endpoint], None).await
-            && client.get("/", None).await.is_ok()
-        {
-            return Some(server);
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    None
-}
-
 fn tonic_config() -> TonicConfig {
     TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -367,7 +275,7 @@ impl Drop for Side {
 struct Pair {
     left: Side,
     right: Side,
-    _server: Server,
+    _server: EtcdServer,
 }
 
 async fn side(
@@ -397,11 +305,11 @@ async fn side(
 
 /// Two silos serving each other over gRPC and sharing a private etcd;
 /// `left_hosts` and `right_hosts` say which host tallies.
-async fn pair(left_hosts: bool, right_hosts: bool) -> Option<Pair> {
-    let server = server().await?;
-    let cluster = format!("grpc-{}", free_port());
-    let (left_silo, left) = side(&server.endpoint, &cluster, left_hosts, None).await;
-    let (_, right) = side(&server.endpoint, &cluster, right_hosts, Some(left_silo)).await;
+async fn pair(etcd: Option<EtcdServer>, left_hosts: bool, right_hosts: bool) -> Option<Pair> {
+    let server = etcd?;
+    let cluster = String::from("grpc");
+    let (left_silo, left) = side(server.endpoint(), &cluster, left_hosts, None).await;
+    let (_, right) = side(server.endpoint(), &cluster, right_hosts, Some(left_silo)).await;
     Some(Pair {
         left,
         right,
@@ -441,9 +349,10 @@ async fn advertised(client: Client<Node>) -> bool {
     false
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn calls_reach_grains_on_other_silos() {
-    let Some(pair) = pair(false, true).await else {
+async fn calls_reach_grains_on_other_silos(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some(pair) = pair(etcd, false, true).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -454,9 +363,10 @@ async fn calls_reach_grains_on_other_silos() {
     assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grains_have_one_activation_across_silos() {
-    let Some(pair) = pair(true, true).await else {
+async fn grains_have_one_activation_across_silos(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some(pair) = pair(etcd, true, true).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
@@ -475,9 +385,10 @@ async fn grains_have_one_activation_across_silos() {
     }
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drained_silos_hand_their_grains_over() {
-    let Some(pair) = pair(true, true).await else {
+async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdServer>) {
+    let Some(pair) = pair(etcd, true, true).await else {
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);

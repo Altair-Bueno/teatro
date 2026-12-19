@@ -27,6 +27,7 @@ use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro_silo::ClusterConfig;
+use teatro_silo::pick_advertiser;
 
 use crate::config::DirectoryConfig;
 use crate::ledger::DirectoryError;
@@ -484,21 +485,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .filter(|&&(_, session, _)| lives(session))
             .map(|&(version, _, peer)| (version, peer))
             .collect();
-        let current = eligible
-            .iter()
-            .filter(|&&(version, _)| version >= locate.version)
-            .map(|&(_, peer)| peer)
-            .collect::<Vec<_>>();
-        let pool = if current.is_empty() {
-            eligible.iter().map(|&(_, peer)| peer).collect()
-        } else {
-            current
-        };
-        let Some(count) = u64::try_from(pool.len()).ok().filter(|&count| count > 0) else {
-            return Ok(None);
-        };
-        let pick = usize::try_from((self.entropy)() % count).unwrap_or(0);
-        pool.get(pick).map(|peer| self.decode(peer)).transpose()
+        pick_advertiser(eligible, locate.version, (self.entropy)())
+            .map(|peer| self.decode(peer))
+            .transpose()
     }
 }
 

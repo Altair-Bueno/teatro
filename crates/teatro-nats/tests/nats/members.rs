@@ -8,6 +8,7 @@ use async_nats::jetstream;
 use async_nats::jetstream::stream;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
+use rstest::rstest;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
@@ -30,8 +31,9 @@ use teatro_silo::ClusterConfig;
 use tokio::sync::mpsc;
 
 use crate::server::Server;
-use crate::server::server;
-use crate::server::trio;
+use crate::server::Trio;
+use crate::server::nats;
+use crate::server::nats_cluster;
 use crate::tally::Postcard;
 
 const LEFT: Peer = Peer { incarnation: 1 };
@@ -177,59 +179,10 @@ async fn end_sessions(server: &Server) {
         .unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn claims_are_exclusive_until_released() {
-    let Some(server) = server().await else { return };
-    let (mut left, mut right) = pair(&server).await;
-    let key = b"a.b\0*";
-    assert_eq!(left.claim(key).await, Ok(Ok(())));
-    assert_eq!(right.claim(key).await, Ok(Err(Claimed(LEFT))));
-    assert_eq!(left.claim(key).await, Ok(Ok(())));
-    assert_eq!(right.release(key).await, Ok(()));
-    assert_eq!(right.claim(key).await, Ok(Err(Claimed(LEFT))));
-    assert_eq!(left.release(key).await, Ok(()));
-    assert_eq!(right.claim(key).await, Ok(Ok(())));
-    assert_eq!(left.locate(1, key).await, Ok(Some(RIGHT)));
-    assert_eq!(left.claim(b"").await, Ok(Ok(())));
-}
-
-#[tokio::test]
-async fn lookups_prefer_holders_then_current_versions() {
-    let Some(server) = server().await else { return };
-    let (mut left, mut right) = pair(&server).await;
-    assert_eq!(left.locate(1, b"k").await, Ok(None));
-    let any = Eligible::AnyKey;
-    assert_eq!(left.advertise(2, any.clone(), LEASE).await, Ok(Ok(())));
-    assert_eq!(right.advertise(1, any, LEASE).await, Ok(Ok(())));
-    for _ in 0..16 {
-        assert_eq!(right.locate(2, b"k").await, Ok(Some(LEFT)));
-    }
-    let mut seen = Vec::new();
-    for _ in 0..64 {
-        seen.push(left.locate(1, b"k").await.unwrap().unwrap());
-    }
-    assert!(seen.contains(&LEFT) && seen.contains(&RIGHT), "{seen:?}");
-    assert_eq!(right.claim(b"k").await, Ok(Ok(())));
-    for _ in 0..16 {
-        assert_eq!(left.locate(2, b"k").await, Ok(Some(RIGHT)));
-    }
-}
-
-#[tokio::test]
-async fn advertisements_honour_keys_and_withdrawals() {
-    let Some(server) = server().await else { return };
-    let (mut left, _right) = pair(&server).await;
-    let only = Eligible::Key(Bytes::from_static(b"mine"));
-    assert_eq!(left.advertise(1, only.clone(), LEASE).await, Ok(Ok(())));
-    assert_eq!(left.locate(1, b"mine").await, Ok(Some(LEFT)));
-    assert_eq!(left.locate(1, b"yours").await, Ok(None));
-    assert_eq!(left.advertise(1, only, Duration::ZERO).await, Ok(Ok(())));
-    assert_eq!(left.locate(1, b"mine").await, Ok(None));
-}
-
-#[tokio::test]
-async fn claims_outlive_their_silo_by_its_session_only() {
-    let Some(server) = server().await else { return };
+async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, mut right) = pair(&server).await;
     assert_eq!(left.advertise(1, Eligible::AnyKey, LEASE).await, Ok(Ok(())));
     let started = Instant::now();
@@ -253,28 +206,14 @@ async fn claims_outlive_their_silo_by_its_session_only() {
     assert_eq!(left.locate(1, b"other").await, Ok(Some(RIGHT)));
 }
 
-#[tokio::test]
-async fn claims_fail_until_a_lapsed_session_is_reported() {
-    let Some(server) = server().await else { return };
-    let (mut left, mut right) = pair(&server).await;
-    assert_eq!(left.claim(b"k").await, Ok(Ok(())));
-    end_sessions(&server).await;
-    assert_eq!(left.claim(b"j").await, Err(NoReply));
-    assert_eq!(left.claim(b"k").await, Err(NoReply));
-    assert_eq!(left.renew().await, Ok(Err(Lapsed)));
-    assert_eq!(left.renew().await, Ok(Ok(())));
-    assert_eq!(left.claim(b"j").await, Ok(Ok(())));
-    assert_eq!(left.locate(1, b"none").await, Ok(Some(LEFT)));
-    assert_eq!(right.renew().await, Ok(Err(Lapsed)));
-    assert_eq!(right.claim(b"k").await, Ok(Ok(())), "the old claim holds");
-    assert_eq!(left.claim(b"k").await, Ok(Err(Claimed(RIGHT))));
-}
-
 /// Claims made before a lapse belong to nobody, the silo that made them
 /// included: it has to win them again.
+#[rstest]
 #[tokio::test]
-async fn claims_of_an_earlier_session_are_taken_over_by_writing() {
-    let Some(server) = server().await else { return };
+async fn claims_of_an_earlier_session_are_taken_over_by_writing(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     assert_eq!(left.claim(b"k").await, Ok(Ok(())));
     let claim = "teatro.directory.claim.0000000000000007.k6b";
@@ -289,9 +228,10 @@ async fn claims_of_an_earlier_session_are_taken_over_by_writing() {
 }
 
 /// As when NATS lost what it had confirmed.
+#[rstest]
 #[tokio::test]
-async fn sessions_nats_lost_lapse() {
-    let Some(server) = server().await else { return };
+async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     assert_eq!(left.renew().await, Ok(Ok(())));
     let ledger = ledger(&server).await;
@@ -316,9 +256,10 @@ async fn sessions_nats_lost_lapse() {
     assert_eq!(left.renew().await, Ok(Err(Lapsed)));
 }
 
+#[rstest]
 #[tokio::test]
-async fn restarted_silos_end_the_session_under_their_name() {
-    let Some(server) = server().await else { return };
+async fn restarted_silos_end_the_session_under_their_name(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let settings = DirectoryConfig::builder().name("pod-0").build();
     let mut before = join(server.connect().await, LEFT, &settings).await;
     assert_eq!(before.claim(b"k").await, Ok(Ok(())));
@@ -328,9 +269,10 @@ async fn restarted_silos_end_the_session_under_their_name() {
 }
 
 /// Rather than looking among some of them only.
+#[rstest]
 #[tokio::test]
-async fn lookups_fail_among_more_silos_than_nats_hands_out() {
-    let Some(server) = server().await else { return };
+async fn lookups_fail_among_more_silos_than_nats_hands_out(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     let any = Eligible::AnyKey;
     assert_eq!(left.advertise(1, any, LEASE).await, Ok(Ok(())));
@@ -345,17 +287,19 @@ async fn lookups_fail_among_more_silos_than_nats_hands_out() {
     }
 }
 
+#[rstest]
 #[tokio::test]
-async fn keys_too_long_for_subjects_are_refused() {
-    let Some(server) = server().await else { return };
+async fn keys_too_long_for_subjects_are_refused(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
     assert_eq!(left.claim(&[7; 256]).await, Ok(Ok(())));
     assert_eq!(left.claim(&[7; 257]).await, Err(NoReply));
 }
 
+#[rstest]
 #[tokio::test]
-async fn streams_that_could_lose_claims_are_refused() {
-    let Some(server) = server().await else { return };
+async fn streams_that_could_lose_claims_are_refused(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let jetstream = jetstream::new(server.connect().await);
     for (at, flaw) in [
         stream::Config {
@@ -413,8 +357,8 @@ enum Belief {
 /// Six silos claim three grains over and over for `lasting`, while the
 /// server leading the stream is killed and started again. Now and then a
 /// silo dies with its claims. No grain may ever have two holders.
-async fn contend(lasting: Duration) -> usize {
-    let Some(mut trio) = trio().await else {
+async fn contend(nats_cluster: Option<Trio>, lasting: Duration) -> usize {
+    let Some(mut trio) = nats_cluster else {
         return usize::MAX;
     };
     let (tell, mut told) = mpsc::unbounded_channel();
@@ -481,25 +425,30 @@ async fn contend(lasting: Duration) -> usize {
     checking.await.unwrap()
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grains_have_one_holder_while_nats_loses_its_leaders() {
-    let held = contend(Duration::from_secs(15)).await;
+async fn grains_have_one_holder_while_nats_loses_its_leaders(
+    #[future(awt)] nats_cluster: Option<Trio>,
+) {
+    let held = contend(nats_cluster, Duration::from_secs(15)).await;
     eprintln!("grains were held {held} times");
     assert!(held > 20, "only {held} claims succeeded");
 }
 
 /// The same for as many seconds as `TEATRO_SOAK` says.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "takes as long as it is told to"]
-async fn grains_have_one_holder_for_long() {
+async fn grains_have_one_holder_for_long(#[future(awt)] nats_cluster: Option<Trio>) {
     let seconds = std::env::var("TEATRO_SOAK").unwrap().parse().unwrap();
-    let held = contend(Duration::from_secs(seconds)).await;
+    let held = contend(nats_cluster, Duration::from_secs(seconds)).await;
     eprintln!("grains were held {held} times");
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn clusters_remember_claims_after_losing_a_server() {
-    let Some(mut trio) = trio().await else { return };
+async fn clusters_remember_claims_after_losing_a_server(#[future(awt)] nats_cluster: Option<Trio>) {
+    let Some(mut trio) = nats_cluster else { return };
     let settings = DirectoryConfig::builder().replicas(3).build();
     let mut left = join(trio.connect().await, LEFT, &settings).await;
     let mut right = join(trio.connect().await, RIGHT, &settings).await;

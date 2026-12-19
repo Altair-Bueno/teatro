@@ -1,0 +1,23 @@
+[package]
+name = "teatro-fixtures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Private etcd and NATS servers for teatro's integration tests, one per test."
+
+[dependencies]
+async-nats = { workspace = true, features = ["jetstream", "ring"] }
+bon = { workspace = true }
+etcd-client = { workspace = true, features = ["raw-channel"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rstest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "sync", "time"] }
+tonic = { workspace = true, features = ["transport"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

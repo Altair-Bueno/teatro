@@ -6,22 +6,26 @@ use std::time::Instant;
 
 use async_nats::jetstream;
 use futures_util::StreamExt as _;
+use rstest::rstest;
 use teatro::system::Schedule;
 use teatro_nats::ReminderConfig;
 use tokio::sync::oneshot;
 
+use crate::etcd::Etcd;
 use crate::etcd::etcd;
 use crate::server::Server;
+use crate::server::Trio;
 use crate::server::connect;
+use crate::server::nats;
+use crate::server::nats_cluster;
 use crate::server::proxy;
-use crate::server::server;
-use crate::server::trio;
 use crate::silo::LEASE;
 use crate::silo::Plan;
 use crate::silo::Shares;
 use crate::silo::Started;
 use crate::silo::ask;
 use crate::silo::eventually;
+use crate::silo::session;
 use crate::silo::start;
 use crate::silo::start_on;
 use crate::tally::Arm;
@@ -69,16 +73,21 @@ async fn silos_share_grains(server: &Server, shares: impl Fn() -> Shares) {
     }
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_share_grains_through_etcd_and_nats() {
-    let Some(server) = server().await else { return };
-    let Some(etcd) = etcd().await else { return };
-    silos_share_grains(&server, || Shares::Etcd(etcd.endpoint.clone())).await;
+async fn silos_share_grains_through_etcd_and_nats(
+    #[future(awt)] nats: Option<Server>,
+    #[future(awt)] etcd: Option<Etcd>,
+) {
+    let Some(server) = nats else { return };
+    let Some(etcd) = etcd else { return };
+    silos_share_grains(&server, || Shares::Etcd(etcd.endpoint().to_owned())).await;
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_share_grains_through_nats_alone() {
-    let Some(server) = server().await else { return };
+async fn silos_share_grains_through_nats_alone(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     silos_share_grains(&server, || Shares::Nats(1)).await;
 }
 
@@ -134,11 +143,15 @@ async fn survives(server: &Server, shares: impl Fn() -> Shares) -> Started {
     survivor
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grains_of_a_silo_that_died_go_on_elsewhere_with_etcd() {
-    let Some(server) = server().await else { return };
-    let Some(etcd) = etcd().await else { return };
-    survives(&server, || Shares::Etcd(etcd.endpoint.clone())).await;
+async fn grains_of_a_silo_that_died_go_on_elsewhere_with_etcd(
+    #[future(awt)] nats: Option<Server>,
+    #[future(awt)] etcd: Option<Etcd>,
+) {
+    let Some(server) = nats else { return };
+    let Some(etcd) = etcd else { return };
+    survives(&server, || Shares::Etcd(etcd.endpoint().to_owned())).await;
 }
 
 /// How many claims are in the directory, standing or not.
@@ -154,9 +167,12 @@ async fn claims(server: &Server) -> usize {
         .await
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grains_of_a_silo_that_died_go_on_elsewhere_with_nats_alone() {
-    let Some(server) = server().await else { return };
+async fn grains_of_a_silo_that_died_go_on_elsewhere_with_nats_alone(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let _survivor = survives(&server, || Shares::Nats(1)).await;
     assert!(
         eventually(|| async { claims(&server).await == 1 }).await,
@@ -167,9 +183,12 @@ async fn grains_of_a_silo_that_died_go_on_elsewhere_with_nats_alone() {
 
 /// A silo that cannot reach NATS any more lets go of its grains before
 /// another one may take them.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn silos_cut_off_from_nats_fence_before_their_claims_lapse() {
-    let Some(server) = server().await else { return };
+async fn silos_cut_off_from_nats_fence_before_their_claims_lapse(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
     let (way, wire) = proxy(&server.address()).await;
     let cut_off = Box::pin(start_on(connect(way).await, plan(Shares::Nats(1)))).await;
     assert!(eventually(|| async { ask(cut_off.client, 9, bump(1)).await.is_ok() }).await);
@@ -202,9 +221,10 @@ async fn silos_cut_off_from_nats_fence_before_their_claims_lapse() {
 }
 
 /// A drained silo hands its grains over at once, not when its session ends.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drained_silos_hand_their_grains_over() {
-    let Some(server) = server().await else { return };
+async fn drained_silos_hand_their_grains_over(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
     let leaving = Box::pin(start(&server, plan(Shares::Nats(1)))).await;
     assert!(eventually(|| async { ask(leaving.client, 3, bump(4)).await.is_ok() }).await);
     let staying = Box::pin(start(&server, plan(Shares::Nats(1)))).await;
@@ -213,7 +233,7 @@ async fn drained_silos_hand_their_grains_over() {
     leaving.vanish().await;
     assert!(eventually(|| async { ask(staying.client, 3, bump(1)).await == Ok(5) }).await);
     assert!(
-        started.elapsed() < LEASE,
+        started.elapsed() < session(),
         "handed over after {:?}",
         started.elapsed()
     );
@@ -221,9 +241,12 @@ async fn drained_silos_hand_their_grains_over() {
 
 /// Two silos count while the servers leading their streams are killed. What
 /// was confirmed must be there in the end, whoever held the grain.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn confirmed_turns_survive_nats_losing_its_leaders() {
-    let Some(mut trio) = trio().await else { return };
+async fn confirmed_turns_survive_nats_losing_its_leaders(
+    #[future(awt)] nats_cluster: Option<Trio>,
+) {
+    let Some(mut trio) = nats_cluster else { return };
     let left = Box::pin(start_on(trio.connect().await, plan(Shares::Nats(3)))).await;
     let right = Box::pin(start_on(trio.connect().await, plan(Shares::Nats(3)))).await;
     let until = Instant::now() + Duration::from_secs(14);
