@@ -358,10 +358,10 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         async_nats::jetstream::new(nats.clone()),
         Postcard,
         Known::<_, _, SendDelivery>::default()
-            .knowing::<Bump>()
-            .knowing::<Nap>()
-            .knowing::<Chime>()
-            .knowing::<Lapse>(),
+            .knowing::<Bump, _>()
+            .knowing::<Nap, _>()
+            .knowing::<Chime, _>()
+            .knowing::<Lapse, _>(),
         &reminders,
     )
     .await

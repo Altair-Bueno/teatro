@@ -224,10 +224,10 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         async_nats::jetstream::new(nats.clone()),
         Postcard,
         Known::<_, _, LocalDelivery>::default()
-            .knowing::<Bump>()
-            .knowing::<Nap>()
-            .knowing::<Chime>()
-            .knowing::<Lapse>(),
+            .knowing::<Bump, _>()
+            .knowing::<Nap, _>()
+            .knowing::<Chime, _>()
+            .knowing::<Lapse, _>(),
         &ReminderConfig::builder()
             .ack_wait(Duration::from_secs(1))
             .retry_every(Duration::from_millis(100))

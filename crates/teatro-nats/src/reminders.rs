@@ -32,6 +32,7 @@ use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::LocalDispatch;
+use teatro::runtime::Pick;
 use teatro::runtime::Respond;
 use teatro::system::LinkApi;
 use teatro::system::Register;
@@ -105,10 +106,11 @@ impl<I: GrainInterface, S: Silo, F> fmt::Debug for Known<I, S, F> {
 
 impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
     /// Also deliver message `M`, of any interface the grains of `I` this
-    /// silo routes implement.
+    /// silo routes implement. `N` says which, and is always inferred.
     #[must_use]
-    pub fn knowing<M>(mut self) -> Self
+    pub fn knowing<M, N>(mut self) -> Self
     where
+        <S as Route<I>>::Implements: Pick<M, N>,
         I: GrainInterface<Key: Hash + Send>,
         M: Message,
         CodecOf<S>: Encode<I::Key>,
@@ -141,10 +143,11 @@ impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
 
 impl<I: GrainInterface, S: Silo> Known<I, S, LocalDelivery> {
     /// Also deliver message `M`, of any interface the grains of `I` this
-    /// silo routes implement.
+    /// silo routes implement. `N` says which, and is always inferred.
     #[must_use]
-    pub fn knowing<M>(mut self) -> Self
+    pub fn knowing<M, N>(mut self) -> Self
     where
+        <S as Route<I>>::Implements: Pick<M, N>,
         I: GrainInterface<Key: Hash>,
         M: Message,
         CodecOf<S>: Encode<I::Key>,
