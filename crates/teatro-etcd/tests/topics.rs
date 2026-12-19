@@ -105,7 +105,8 @@ type Peers = Silos<KitPeer>;
 trait WatcherApi {
     /// Subscribe to [`Silos`].
     fn watch() -> bool;
-    /// Every silo joining or leaving heard so far.
+    /// Every silo joining or leaving heard so far, each once: repeats of a
+    /// change, published again under its revision, are dropped.
     #[query]
     fn logged() -> Vec<Presence<KitPeer>>;
     /// A silo joining or leaving.
@@ -150,7 +151,13 @@ impl Handle<Seen, Cx<Pool, WatcherApi>> for Watcher {
         Seen { presence }: Seen,
         _: &mut Cx<Pool, WatcherApi>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.seen.push(presence);
+        let handled = self
+            .seen
+            .iter()
+            .any(|seen| seen.silo() == presence.silo() && seen.revision() >= presence.revision());
+        if !handled {
+            self.seen.push(presence);
+        }
         ready(Ok(()))
     }
 }
@@ -358,7 +365,7 @@ where
 }
 
 /// A silo joining or leaving, whatever revision it came with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Change {
     Joined(KitPeer),
     Left(KitPeer),
@@ -376,6 +383,14 @@ impl From<&Presence<KitPeer>> for Change {
 /// What the watcher heard once it heard `count` changes, or after five
 /// seconds, plus anything arriving shortly after, by revision: topics do
 /// not keep the order of their items.
+/// The changes in `heard`, in a fixed order: silos' changes may arrive in
+/// any order relative to each other's.
+fn changes(heard: &[Presence<KitPeer>]) -> Vec<Change> {
+    let mut changes: Vec<Change> = heard.iter().map(Change::from).collect();
+    changes.sort_unstable();
+    changes
+}
+
 async fn heard(client: Client<Pool>, count: usize) -> Vec<Presence<KitPeer>> {
     for _ in 0..1000 {
         if ask(client, 3, Logged).await.unwrap().len() >= count {
@@ -426,7 +441,7 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
     let third = connect(THIRD, server.endpoint(), &cluster).await;
     let joined = heard(left, 3).await;
     assert_eq!(
-        joined.iter().map(Change::from).collect::<Vec<_>>(),
+        changes(&joined),
         [
             Change::Joined(LEFT),
             Change::Joined(RIGHT),
@@ -436,7 +451,7 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
     third.revoke().await.unwrap();
     let all = heard(left, 4).await;
     assert_eq!(
-        all.iter().map(Change::from).collect::<Vec<_>>(),
+        changes(&all),
         [
             Change::Joined(LEFT),
             Change::Joined(RIGHT),
@@ -448,5 +463,14 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
         all.windows(2)
             .all(|pair| pair[0].revision() < pair[1].revision()),
         "changes sharing a revision: {all:?}"
+    );
+    let revision = |change| {
+        all.iter()
+            .find(|presence| Change::from(*presence) == change)
+            .map(Presence::revision)
+    };
+    assert!(
+        revision(Change::Joined(THIRD)) < revision(Change::Left(THIRD)),
+        "the third silo left before it joined: {all:?}"
     );
 }
