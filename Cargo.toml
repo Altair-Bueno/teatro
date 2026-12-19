@@ -26,6 +26,7 @@ teatro-turso = { path = "crates/teatro-turso", default-features = false }
 async-nats = { version = "0.53.0", default-features = false }
 bon = { version = "3.10.3", default-features = false }
 bytes = { version = "1.12.2", default-features = false }
+cargo_metadata = { version = "0.23.1", default-features = false }
 clap = { version = "4.6.10", default-features = false }
 critical-section = { version = "1.2.0", default-features = false }
 duplicate = { version = "2.0.1", default-features = false }
@@ -45,6 +46,7 @@ opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", default-features = false }
+pathdiff = { version = "0.2.3", default-features = false }
 pollster = { version = "1.0.3", default-features = false }
 postcard = { version = "1.2.0", default-features = false }
 proc-macro2 = { version = "1.0.107", default-features = false }

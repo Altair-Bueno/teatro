@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use rstest::fixture;
-use tempfile::TempDir;
 use tokio::process::Child;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::forward::forward_tcp;
+use crate::scratch::Scratch;
+use crate::scratch::ScratchSetup;
 
 /// How to start a private nats-server.
 #[derive(Debug, Clone, bon::Builder)]
@@ -34,6 +35,9 @@ pub struct NatsSetup {
     /// How long a client waits before it reconnects.
     #[builder(default = Duration::from_millis(50))]
     pub reconnect_every: Duration,
+    /// Where nats-server keeps its files.
+    #[builder(default)]
+    pub scratch: ScratchSetup,
 }
 
 impl Default for NatsSetup {
@@ -53,7 +57,7 @@ pub struct Nats {
     port: u16,
     binary: PathBuf,
     setup: NatsSetup,
-    dir: TempDir,
+    dir: Scratch,
 }
 
 impl fmt::Debug for Nats {
@@ -98,9 +102,7 @@ impl Nats {
             );
             return None;
         };
-        let dir = tempfile::Builder::new()
-            .prefix("nats")
-            .tempdir()
+        let dir = Scratch::new("nats", &setup.scratch)
             .unwrap_or_else(|error| panic!("no directory for nats-server: {error}"));
         let child = launch(&binary, &setup, dir.path());
         let (retarget, targets) = mpsc::unbounded_channel();

@@ -1,9 +1,11 @@
 //! Private etcd and NATS servers for teatro's integration tests.
 //!
 //! Every test starts its own server through an [`rstest`] fixture and gets
-//! a clean one: the server lives in a temporary directory of its own,
+//! a clean one: the server lives in a [`Scratch`] directory of its own,
 //! listens where no other test can, and is killed, waited for and wiped
-//! when the fixture's value drops. A fixture yields `None` when the
+//! when the fixture's value drops. The directories are made in cargo's
+//! target directory, so `cargo clean` removes those of tests that were
+//! killed before they could wipe them. A fixture yields `None` when the
 //! server's binary is not installed, so the test can skip.
 
 #![expect(
@@ -20,6 +22,7 @@ mod cluster;
 mod etcd_server;
 mod forward;
 mod nats_server;
+mod scratch;
 
 pub use cluster::NatsCluster;
 pub use cluster::NatsClusterSetup;
@@ -30,6 +33,8 @@ pub use etcd_server::etcd;
 pub use nats_server::Nats;
 pub use nats_server::NatsSetup;
 pub use nats_server::nats;
+pub use scratch::Scratch;
+pub use scratch::ScratchSetup;
 
 /// The binary `name`, from the environment variable `variable` when it is
 /// set, else from the `PATH`.

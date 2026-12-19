@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use rstest::fixture;
-use tempfile::TempDir;
 use tokio::process::Child;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -15,6 +14,8 @@ use tokio::task::JoinHandle;
 
 use crate::forward::forward_tcp;
 use crate::nats_server::reported;
+use crate::scratch::Scratch;
+use crate::scratch::ScratchSetup;
 
 /// How to start a private cluster of nats-servers.
 #[derive(Debug, Clone, bon::Builder)]
@@ -36,6 +37,9 @@ pub struct NatsClusterSetup {
     /// How long a client waits before it reconnects.
     #[builder(default = Duration::from_millis(50))]
     pub reconnect_every: Duration,
+    /// Where the servers keep their files.
+    #[builder(default)]
+    pub scratch: ScratchSetup,
 }
 
 impl Default for NatsClusterSetup {
@@ -83,7 +87,7 @@ pub struct NatsCluster {
     members: Vec<Member>,
     binary: PathBuf,
     setup: NatsClusterSetup,
-    dir: TempDir,
+    dir: Scratch,
 }
 
 impl fmt::Debug for NatsCluster {
@@ -133,9 +137,7 @@ impl NatsCluster {
             );
             return None;
         };
-        let dir = tempfile::Builder::new()
-            .prefix("nats")
-            .tempdir()
+        let dir = Scratch::new("nats", &setup.scratch)
             .unwrap_or_else(|error| panic!("no directory for the cluster: {error}"));
         let mut ports = Vec::with_capacity(setup.members);
         for _ in 0..setup.members {
@@ -162,6 +164,13 @@ impl NatsCluster {
         }
         cluster.ready().await;
         Some(cluster)
+    }
+
+    /// The directory the servers run in, each in a directory of its own
+    /// there.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
     }
 
     /// Where clients reach each server, as `nats://127.0.0.1:{port}`.

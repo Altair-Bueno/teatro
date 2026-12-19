@@ -9,11 +9,12 @@ use std::process::Stdio;
 
 use hyper_util::rt::TokioIo;
 use rstest::fixture;
-use tempfile::TempDir;
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
 
 use crate::forward::forward;
+use crate::scratch::Scratch;
+use crate::scratch::ScratchSetup;
 
 /// The name etcd gives the socket it serves clients on, in its directory.
 const CLIENT_SOCKET: &str = "localhost:1";
@@ -44,6 +45,9 @@ pub struct EtcdSetup {
     /// How often etcd is asked whether it answers while it starts.
     #[builder(default = Duration::from_millis(25))]
     pub poll_every: Duration,
+    /// Where etcd keeps its files.
+    #[builder(default)]
+    pub scratch: ScratchSetup,
 }
 
 impl Default for EtcdSetup {
@@ -61,7 +65,8 @@ pub struct Etcd {
     child: Child,
     forwarder: JoinHandle<()>,
     endpoint: String,
-    dir: TempDir,
+    socket: PathBuf,
+    dir: Scratch,
 }
 
 impl fmt::Debug for Etcd {
@@ -117,21 +122,12 @@ impl Etcd {
             );
             return None;
         };
-        let dir = tempfile::Builder::new()
-            .prefix("etcd")
-            .tempdir()
-            .unwrap_or_else(|error| panic!("no directory for etcd: {error}"));
+        let (dir, socket) = place(&setup.scratch);
         for (path, contents) in &setup.files {
             std::fs::write(dir.path().join(path), contents)
                 .unwrap_or_else(|error| panic!("{} was not written: {error}", path.display()));
         }
-        let socket = dir.path().join(CLIENT_SOCKET);
-        assert!(
-            socket.as_os_str().len() < 104,
-            "the socket path {} is too long for a unix socket",
-            socket.display()
-        );
-        let (port, forwarder) = forward(socket).await;
+        let (port, forwarder) = forward(socket.clone()).await;
         let scheme = if setup.tls { "unixs" } else { "unix" };
         let clients = format!("{scheme}://{CLIENT_SOCKET}");
         let peers = format!("unix://{PEER_SOCKET}");
@@ -156,6 +152,7 @@ impl Etcd {
             child,
             forwarder,
             endpoint: format!("{scheme}://127.0.0.1:{port}"),
+            socket,
             dir,
         };
         let started = tokio::time::Instant::now();
@@ -191,7 +188,7 @@ impl Etcd {
     /// A plain client reaching etcd straight over its unix socket; `None`
     /// while it does not accept connections.
     pub async fn client(&self) -> Option<etcd_client::Client> {
-        let socket = self.dir.path().join(CLIENT_SOCKET);
+        let socket = self.socket.clone();
         let channel = tonic::transport::Endpoint::from_static("http://etcd")
             .connect_with_connector(tower::service_fn(move |_| {
                 let socket = socket.clone();
@@ -203,4 +200,43 @@ impl Etcd {
             .await
             .ok()
     }
+}
+
+/// A directory for etcd and the path of its client socket there, short
+/// enough for the address of a unix socket: where `setup` says, or else in
+/// the system's temporary directory, which `cargo clean` does not reach.
+fn place(setup: &ScratchSetup) -> (Scratch, PathBuf) {
+    let elsewhere = ScratchSetup {
+        root: std::env::temp_dir(),
+        ..setup.clone()
+    };
+    for setup in [setup, &elsewhere] {
+        let dir = Scratch::new("etcd", setup)
+            .unwrap_or_else(|error| panic!("no directory for etcd: {error}"));
+        let socket = reachable(dir.path()).join(CLIENT_SOCKET);
+        if socket.as_os_str().len() < 104 {
+            return (dir, socket);
+        }
+        eprintln!(
+            "the socket path {} is too long for a unix socket",
+            socket.display()
+        );
+    }
+    panic!("no directory is short enough for etcd's unix socket")
+}
+
+/// The shorter way to `dir` for this process, from the root or from where
+/// it runs: a unix socket's address has little room for its path.
+fn reachable(dir: &Path) -> PathBuf {
+    std::env::current_dir()
+        .ok()
+        .and_then(|from| pathdiff::diff_paths(dir, from))
+        .filter(|relative| {
+            relative.as_os_str().len() < dir.as_os_str().len()
+                && matches!(
+                    (std::fs::canonicalize(relative), std::fs::canonicalize(dir)),
+                    (Ok(there), Ok(here)) if there == here
+                )
+        })
+        .unwrap_or_else(|| dir.to_path_buf())
 }

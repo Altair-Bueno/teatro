@@ -13,11 +13,18 @@ async-nats = { workspace = true, features = ["jetstream", "ring"] }
 bon = { workspace = true }
 etcd-client = { workspace = true, features = ["raw-channel"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+pathdiff = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "sync", "time"] }
 tonic = { workspace = true, features = ["transport"] }
 tower = { workspace = true, features = ["util"] }
+
+[build-dependencies]
+cargo_metadata = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
