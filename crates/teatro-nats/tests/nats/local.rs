@@ -210,6 +210,15 @@ async fn open_directory(
     .unwrap()
 }
 
+/// The messages tallies remind themselves of.
+fn known() -> Known<TallyApi, Edge, LocalDelivery> {
+    Known::<_, _, LocalDelivery>::default()
+        .knowing::<Bump, _>()
+        .knowing::<Nap, _>()
+        .knowing::<Chime, _>()
+        .knowing::<Lapse, _>()
+}
+
 /// Start a silo on `binding`, delivering reminders, which hosts tallies or
 /// finds them all on `holder`. A silo hosting them keeps its directory in
 /// NATS, and publishes presence.
@@ -223,11 +232,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     let (reminders, firings) = teatro_nats::reminders(
         async_nats::jetstream::new(nats.clone()),
         Postcard,
-        Known::<_, _, LocalDelivery>::default()
-            .knowing::<Bump, _>()
-            .knowing::<Nap, _>()
-            .knowing::<Chime, _>()
-            .knowing::<Lapse, _>(),
+        known(),
         &ReminderConfig::builder()
             .ack_wait(Duration::from_secs(1))
             .retry_every(Duration::from_millis(100))

@@ -335,6 +335,15 @@ fn work(
     announces.then(|| tokio::spawn(publisher.publish(Client::new(silo))))
 }
 
+/// The messages tallies remind themselves of.
+fn known() -> Known<TallyApi, Node, SendDelivery> {
+    Known::<_, _, SendDelivery>::default()
+        .knowing::<Bump, _>()
+        .knowing::<Nap, _>()
+        .knowing::<Chime, _>()
+        .knowing::<Lapse, _>()
+}
+
 pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
     start_on(server.connect().await, plan).await
 }
@@ -357,11 +366,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let (reminders, firings) = teatro_nats::reminders(
         async_nats::jetstream::new(nats.clone()),
         Postcard,
-        Known::<_, _, SendDelivery>::default()
-            .knowing::<Bump, _>()
-            .knowing::<Nap, _>()
-            .knowing::<Chime, _>()
-            .knowing::<Lapse, _>(),
+        known(),
         &reminders,
     )
     .await
