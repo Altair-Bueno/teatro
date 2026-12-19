@@ -96,7 +96,6 @@ use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
-use teatro::system::StoreRequest;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
@@ -451,6 +450,7 @@ impl<C> LocalQuery<LastReport, C> for Counter {
 /// Stores grains of type `G` in memory; loads of [`UNREADABLE`] fail and
 /// the second save of [`CONFLICTING`] conflicts: the first write turn after
 /// the `Activated` turn of its first activation.
+#[derive(teatro::LocalDispatch)]
 pub struct KitStore<G> {
     grains: BTreeMap<u32, (G, ETag)>,
     issued: u64,
@@ -480,69 +480,72 @@ impl<G: Virtual> Grain for KitStore<G> {
 
 impl<G: Virtual> Pinned for KitStore<G> {}
 
-impl<G, C, R> LocalDispatch<C, R> for KitStore<G>
+impl<G, C> LocalHandle<Load<G>, C> for KitStore<G>
 where
     G: Virtual<Interface: GrainInterface<Key = u32>> + Clone,
     C: teatro::Activation<Interface = StoreApi<G>>,
-    R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
 {
-    type Mailbox = StoreRequest<G>;
-
-    fn access(_: &StoreRequest<G>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+    fn handle(
         &mut self,
-        request: StoreRequest<G>,
+        _: Load<G>,
         cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), ()>> {
+    ) -> impl Future<Output = Result<Option<(G, ETag)>, ()>> {
         let key = *cx.id().key().key();
-        let current = self.grains.get(&key).map(|(_, tag)| *tag);
-        ready(match request {
-            StoreRequest::Load(_) if key == UNREADABLE => Err(()),
-            StoreRequest::Load(_) => {
-                let loaded = self.grains.get(&key).map(|(g, tag)| (g.clone(), *tag));
-                Respond::<Load<G>>::respond(responder, loaded);
-                Ok(())
-            }
-            StoreRequest::Save(Save { grain, expected }) => {
-                if key == CONFLICTING {
-                    self.conflicting_saves += 1;
-                }
-                let conflict = key == CONFLICTING && self.conflicting_saves == 2;
-                let outcome = if !conflict && current == expected {
-                    self.issued += 1;
-                    let tag = ETag(self.issued);
-                    self.grains.insert(key, (grain.clone(), tag));
-                    Ok(tag)
-                } else {
-                    Err(Conflict)
-                };
-                Respond::<Save<G>>::respond(responder, Saved { grain, outcome });
-                Ok(())
-            }
-            StoreRequest::Clear(clear) => {
-                let outcome = if current == Some(clear.expected) {
-                    self.grains.remove(&key);
-                    Ok(())
-                } else {
-                    Err(Conflict)
-                };
-                Respond::<Clear<G>>::respond(responder, outcome);
-                Ok(())
-            }
+        ready(if key == UNREADABLE {
+            Err(())
+        } else {
+            Ok(self.grains.get(&key).map(|(g, tag)| (g.clone(), *tag)))
         })
     }
+}
 
-    fn query(
-        &self,
-        request: StoreRequest<G>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), ()>, StoreRequest<G>>> {
-        ready(Err(request))
+impl<G, C> LocalHandle<Save<G>, C> for KitStore<G>
+where
+    G: Virtual<Interface: GrainInterface<Key = u32>> + Clone,
+    C: teatro::Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        Save { grain, expected }: Save<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Saved<G>, ()>> {
+        let key = *cx.id().key().key();
+        let current = self.grains.get(&key).map(|(_, tag)| *tag);
+        if key == CONFLICTING {
+            self.conflicting_saves += 1;
+        }
+        let conflict = key == CONFLICTING && self.conflicting_saves == 2;
+        let outcome = if !conflict && current == expected {
+            self.issued += 1;
+            let tag = ETag(self.issued);
+            self.grains.insert(key, (grain.clone(), tag));
+            Ok(tag)
+        } else {
+            Err(Conflict)
+        };
+        ready(Ok(Saved { grain, outcome }))
+    }
+}
+
+impl<G, C> LocalHandle<Clear<G>, C> for KitStore<G>
+where
+    G: Virtual<Interface: GrainInterface<Key = u32>> + Clone,
+    C: teatro::Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        clear: Clear<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, ()>> {
+        let key = *cx.id().key().key();
+        let current = self.grains.get(&key).map(|(_, tag)| *tag);
+        let outcome = if current == Some(clear.expected) {
+            self.grains.remove(&key);
+            Ok(())
+        } else {
+            Err(Conflict)
+        };
+        ready(Ok(outcome))
     }
 }
 

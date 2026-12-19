@@ -166,7 +166,7 @@ macro_rules! flavor {
             where
                 G: Virtual,
                 S: Route<StoreApi<G>>,
-                teatro::system::StoreRequest<G>: From<M>,
+                <StoreApi<G> as GrainInterface>::Request: From<M>,
                 M: teatro::Message,
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,

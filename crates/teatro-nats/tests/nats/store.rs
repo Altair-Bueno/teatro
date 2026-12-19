@@ -22,7 +22,6 @@ use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::StoreApi;
-use teatro::system::StoreRequest;
 use teatro_nats::BucketError;
 use teatro_nats::NatsStore;
 use teatro_nats::StoreConfig;
@@ -86,7 +85,7 @@ where
         + Serialize
         + serde::de::DeserializeOwned
         + Send,
-    M: Message<Reply: 'static> + Into<StoreRequest<G>>,
+    M: Message<Reply: 'static> + Into<<StoreApi<G> as GrainInterface>::Request>,
 {
     let mut about = About(GrainId::new(GrainId::new(key)));
     let mut kept = Kept::default();

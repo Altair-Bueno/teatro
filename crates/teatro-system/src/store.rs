@@ -1,9 +1,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use teatro_core::Accepts;
 use teatro_core::GrainId;
-use teatro_core::GrainInterface;
 use teatro_core::InterfaceId;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
@@ -22,21 +20,24 @@ use teatro_core::Virtual;
 /// sees [`NoReply`](teatro_core::NoReply) and never activates the grain:
 /// activating it from [`Default`] would overwrite the stored value at the
 /// next save.
-pub struct StoreApi<G>(PhantomData<fn() -> G>);
-
-impl<G> fmt::Debug for StoreApi<G> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("StoreApi")
-    }
-}
-
-impl<G: Virtual> GrainInterface for StoreApi<G> {
-    const NAME: &'static str = "teatro.store";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<G::Interface>()];
-    type Key = GrainId<G::Interface>;
-    type Request = StoreRequest<G>;
-    type Placement = SiloOnly;
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.store",
+    version = 1,
+    key = GrainId<G::Interface>,
+    placement = SiloOnly,
+    params = &[InterfaceId::of::<G::Interface>()],
+)]
+pub trait StoreApi<G: Virtual> {
+    #[accepts]
+    #[local]
+    fn load(_: Load<G>);
+    #[accepts]
+    #[local]
+    fn save(_: Save<G>);
+    #[accepts]
+    #[local]
+    fn clear(_: Clear<G>);
 }
 
 /// Version marker of a stored grain.
@@ -47,26 +48,6 @@ pub struct ETag(pub u64);
 /// wrote in between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Conflict;
-
-/// Mailbox of [`StoreApi`].
-pub enum StoreRequest<G> {
-    /// See [`Load`].
-    Load(Load<G>),
-    /// See [`Save`].
-    Save(Save<G>),
-    /// See [`Clear`].
-    Clear(Clear<G>),
-}
-
-impl<G> fmt::Debug for StoreRequest<G> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Load(_) => "Load",
-            Self::Save(_) => "Save",
-            Self::Clear(_) => "Clear",
-        })
-    }
-}
 
 /// Load the grain; the reply is `None` if it was never saved.
 pub struct Load<G>(PhantomData<fn() -> G>);
@@ -96,14 +77,6 @@ impl<G: Virtual> Message for Load<G> {
     type Reply = Option<(G, ETag)>;
 }
 
-impl<G> From<Load<G>> for StoreRequest<G> {
-    fn from(msg: Load<G>) -> Self {
-        Self::Load(msg)
-    }
-}
-
-impl<G: Virtual> Accepts<Load<G>> for StoreApi<G> {}
-
 /// Save `grain` if the stored tag still equals `expected`.
 ///
 /// The grain moves to the store and comes back in the reply, so saving never
@@ -129,14 +102,6 @@ impl<G: Virtual> Message for Save<G> {
     const NAME: &'static str = "teatro.store.save";
     type Reply = Saved<G>;
 }
-
-impl<G> From<Save<G>> for StoreRequest<G> {
-    fn from(msg: Save<G>) -> Self {
-        Self::Save(msg)
-    }
-}
-
-impl<G: Virtual> Accepts<Save<G>> for StoreApi<G> {}
 
 /// Delete the grain if the stored tag still equals `expected`.
 pub struct Clear<G> {
@@ -168,11 +133,3 @@ impl<G: Virtual> Message for Clear<G> {
     const NAME: &'static str = "teatro.store.clear";
     type Reply = Result<(), Conflict>;
 }
-
-impl<G> From<Clear<G>> for StoreRequest<G> {
-    fn from(msg: Clear<G>) -> Self {
-        Self::Clear(msg)
-    }
-}
-
-impl<G: Virtual> Accepts<Clear<G>> for StoreApi<G> {}

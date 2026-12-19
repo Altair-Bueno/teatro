@@ -73,7 +73,6 @@ pub use store::Load;
 pub use store::Save;
 pub use store::Saved;
 pub use store::StoreApi;
-pub use store::StoreRequest;
 pub use timer::LocalSetTimer;
 pub use timer::SetTimer;
 pub use timer::Start;

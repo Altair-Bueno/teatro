@@ -61,14 +61,14 @@ use alloc::vec::Vec;
 use core::error::Error;
 use core::fmt;
 use core::future::Future;
-use core::future::ready;
 use core::marker::PhantomData;
 
 use duplicate::duplicate;
-use teatro_core::Accepts;
 use teatro_core::Activation;
 use teatro_core::Grain;
 use teatro_core::GrainInterface;
+use teatro_core::Handle;
+use teatro_core::LocalHandle;
 use teatro_core::LocalOnSilo;
 use teatro_core::Message;
 use teatro_core::NoReply;
@@ -76,14 +76,10 @@ use teatro_core::OnSilo;
 use teatro_core::Pinned;
 use teatro_core::SiloOnly;
 use teatro_core::Virtual;
-use teatro_core::runtime::Access;
 use teatro_core::runtime::Codec;
 use teatro_core::runtime::Decode;
-use teatro_core::runtime::Dispatch;
 use teatro_core::runtime::Encode;
 use teatro_core::runtime::Fingerprint;
-use teatro_core::runtime::LocalDispatch;
-use teatro_core::runtime::Respond;
 use teatro_system::Clear;
 use teatro_system::Conflict;
 use teatro_system::ETag;
@@ -91,7 +87,6 @@ use teatro_system::Load;
 use teatro_system::Save;
 use teatro_system::Saved;
 use teatro_system::StoreApi;
-use teatro_system::StoreRequest;
 use turso::Builder;
 use turso::Connection;
 use turso::IntoParams;
@@ -149,15 +144,23 @@ impl DatabaseConfig {
 /// [`Database`] grain a silo hosts. Its only key is `()`: a silo has one
 /// database grain, because one connection is what keeps its writes from
 /// contending for SQLite's write lock.
-#[derive(Debug)]
-pub enum DatabaseApi {}
-
-impl GrainInterface for DatabaseApi {
-    const NAME: &'static str = "teatro.turso.database";
-    const VERSION: u16 = 1;
-    type Key = ();
-    type Request = DatabaseRequest;
-    type Placement = SiloOnly;
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.turso.database",
+    version = 1,
+    key = (),
+    placement = SiloOnly,
+)]
+pub trait DatabaseApi {
+    #[accepts]
+    #[local]
+    fn load(_: LoadRow);
+    #[accepts]
+    #[local]
+    fn save(_: SaveRow);
+    #[accepts]
+    #[local]
+    fn clear(_: ClearRow);
 }
 
 /// Address of a stored row: the interface of the stored grain and its
@@ -181,17 +184,6 @@ impl RowId {
     }
 }
 
-/// Mailbox of [`DatabaseApi`].
-#[derive(Debug)]
-pub enum DatabaseRequest {
-    /// See [`LoadRow`].
-    Load(LoadRow),
-    /// See [`SaveRow`].
-    Save(SaveRow),
-    /// See [`ClearRow`].
-    Clear(ClearRow),
-}
-
 /// Read a row; the reply is its value and tag, or `None` if it was never
 /// saved or was cleared.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,14 +193,6 @@ impl Message for LoadRow {
     const NAME: &'static str = "teatro.turso.database.load";
     type Reply = Option<(Vec<u8>, ETag)>;
 }
-
-impl From<LoadRow> for DatabaseRequest {
-    fn from(msg: LoadRow) -> Self {
-        Self::Load(msg)
-    }
-}
-
-impl Accepts<LoadRow> for DatabaseApi {}
 
 /// Write `value` to a row if its tag still equals `expected`; the reply is
 /// the row's new tag.
@@ -228,14 +212,6 @@ impl Message for SaveRow {
     type Reply = Result<ETag, Conflict>;
 }
 
-impl From<SaveRow> for DatabaseRequest {
-    fn from(msg: SaveRow) -> Self {
-        Self::Save(msg)
-    }
-}
-
-impl Accepts<SaveRow> for DatabaseApi {}
-
 /// Clear a row if its tag still equals `expected`, leaving a tombstone
 /// whose tag keeps counting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,14 +226,6 @@ impl Message for ClearRow {
     const NAME: &'static str = "teatro.turso.database.clear";
     type Reply = Result<(), Conflict>;
 }
-
-impl From<ClearRow> for DatabaseRequest {
-    fn from(msg: ClearRow) -> Self {
-        Self::Clear(msg)
-    }
-}
-
-impl Accepts<ClearRow> for DatabaseApi {}
 
 struct Statements {
     load: String,
@@ -345,6 +313,8 @@ impl From<turso::Error> for DatabaseError {
 /// The [`DatabaseApi`] grain: a [`Pinned`] grain owning the one connection
 /// through which a silo reads and writes stored rows. A silo hosts it once,
 /// serving the key `()`. Every request runs as a write turn.
+#[derive(teatro_macros::LocalDispatch, teatro_macros::Dispatch)]
+#[dispatch(crate = ::teatro_core)]
 pub struct Database {
     connection: Connection,
     statements: Statements,
@@ -413,6 +383,16 @@ impl Database {
         Ok(first)
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            target = "teatro::grain",
+            level = "debug",
+            name = "database",
+            skip_all,
+            err,
+        )
+    )]
     async fn load(&mut self, LoadRow(row): LoadRow) -> Result<LoadReply, DatabaseError> {
         let Some(found) = self
             .query_one(|s| &s.load, (column(row.interface), row.key))
@@ -430,6 +410,16 @@ impl Database {
         Ok(Some((value, etag_of(&found.get_value(1)?)?)))
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            target = "teatro::grain",
+            level = "debug",
+            name = "database",
+            skip_all,
+            err,
+        )
+    )]
     async fn save(&mut self, save: SaveRow) -> Result<Result<ETag, Conflict>, DatabaseError> {
         let SaveRow {
             row,
@@ -456,17 +446,6 @@ impl Database {
         }
     }
 
-    async fn clear(&mut self, clear: ClearRow) -> Result<Result<(), Conflict>, DatabaseError> {
-        let ClearRow { row, expected } = clear;
-        let Ok(tag) = i64::try_from(expected.0) else {
-            return Ok(Err(Conflict));
-        };
-        let found = self
-            .query_one(|s| &s.clear, (column(row.interface), row.key, tag))
-            .await?;
-        Ok(found.map(|_| ()).ok_or(Conflict))
-    }
-
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -477,31 +456,19 @@ impl Database {
             err,
         )
     )]
-    async fn run<R>(&mut self, request: DatabaseRequest, responder: &mut R) -> DatabaseTurn
-    where
-        R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow>,
-    {
-        match request {
-            DatabaseRequest::Load(msg) => {
-                let reply = self.load(msg).await?;
-                Respond::<LoadRow>::respond(responder, reply);
-            }
-            DatabaseRequest::Save(msg) => {
-                let reply = self.save(msg).await?;
-                Respond::<SaveRow>::respond(responder, reply);
-            }
-            DatabaseRequest::Clear(msg) => {
-                let reply = self.clear(msg).await?;
-                Respond::<ClearRow>::respond(responder, reply);
-            }
-        }
-        Ok(())
+    async fn clear(&mut self, clear: ClearRow) -> Result<Result<(), Conflict>, DatabaseError> {
+        let ClearRow { row, expected } = clear;
+        let Ok(tag) = i64::try_from(expected.0) else {
+            return Ok(Err(Conflict));
+        };
+        let found = self
+            .query_one(|s| &s.clear, (column(row.interface), row.key, tag))
+            .await?;
+        Ok(found.map(|_| ()).ok_or(Conflict))
     }
 }
 
 type LoadReply = <LoadRow as Message>::Reply;
-
-type DatabaseTurn = Result<(), DatabaseError>;
 
 const fn column(interface: Fingerprint) -> i64 {
     interface.get().cast_signed()
@@ -527,36 +494,21 @@ impl Pinned for Database {}
 
 duplicate! {
     [
-        dispatch_trait maybe_send;
-        [LocalDispatch] [];
-        [Dispatch] [+ Send];
+        handle_trait maybe_send message method;
+        [LocalHandle] [] [LoadRow] [load];
+        [LocalHandle] [] [SaveRow] [save];
+        [LocalHandle] [] [ClearRow] [clear];
+        [Handle] [+ Send] [LoadRow] [load];
+        [Handle] [+ Send] [SaveRow] [save];
+        [Handle] [+ Send] [ClearRow] [clear];
     ]
-    impl<C, R> dispatch_trait<C, R> for Database
-    where
-        R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow> maybe_send,
-    {
-        type Mailbox = DatabaseRequest;
-
-        fn access(_: &DatabaseRequest) -> Access {
-            Access::Write
-        }
-
-        fn dispatch(
+    impl<C> handle_trait<message, C> for Database {
+        fn handle(
             &mut self,
-            request: DatabaseRequest,
+            msg: message,
             _: &mut C,
-            responder: &mut R,
-        ) -> impl Future<Output = DatabaseTurn> maybe_send {
-            self.run(request, responder)
-        }
-
-        fn query(
-            &self,
-            request: DatabaseRequest,
-            _: &mut C,
-            _: &mut R,
-        ) -> impl Future<Output = Result<DatabaseTurn, DatabaseRequest>> maybe_send {
-            ready(Err(request))
+        ) -> impl Future<Output = Result<<message as Message>::Reply, DatabaseError>> maybe_send {
+            self.method(msg)
         }
     }
 }
@@ -689,6 +641,8 @@ impl<D> TursoStore<D> {
 /// is the id of the grain to load, save or clear, and [`LocalOnSilo`] or
 /// [`OnSilo`] for [`DatabaseApi`] and its messages, through which it reaches
 /// the silo's [`Database`] grain. Every request runs as a write turn.
+#[derive(teatro_macros::LocalDispatch, teatro_macros::Dispatch)]
+#[dispatch(crate = ::teatro_core)]
 pub struct StoreGrain<G, D> {
     shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,
@@ -742,75 +696,79 @@ where
 
 duplicate! {
     [
-        dispatch_trait on_silo_trait codec_trait maybe_send shared_bounds;
-        [LocalDispatch] [LocalOnSilo] [Codec] [] [];
-        [Dispatch] [OnSilo] [Codec<Error: Send>] [+ Send] [+ Send + Sync];
+        handle_trait on_silo_trait codec_trait maybe_send shared_bounds;
+        [LocalHandle] [LocalOnSilo] [Codec] [] [];
+        [Handle] [OnSilo] [Codec<Error: Send>] [+ Send] [+ Send + Sync];
     ]
-    impl<G, D, C, R> dispatch_trait<C, R> for StoreGrain<G, D>
+    impl<G, D, C> handle_trait<Load<G>, C> for StoreGrain<G, D>
     where
         G: Virtual maybe_send,
-        D: codec_trait + Encode<G> + Decode<G> + Encode<KeyOf<G>> shared_bounds + 'static,
-        C: Activation<Interface = StoreApi<G>>
-            + on_silo_trait<DatabaseApi, LoadRow>
-            + on_silo_trait<DatabaseApi, SaveRow>
-            + on_silo_trait<DatabaseApi, ClearRow>
-            maybe_send,
-        R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>> maybe_send,
+        D: codec_trait + Decode<G> + Encode<KeyOf<G>> shared_bounds + 'static,
+        C: Activation<Interface = StoreApi<G>> + on_silo_trait<DatabaseApi, LoadRow> maybe_send,
     {
-        type Mailbox = StoreRequest<G>;
-
-        fn access(_: &StoreRequest<G>) -> Access {
-            Access::Write
-        }
-
-        fn dispatch(
+        fn handle(
             &mut self,
-            request: StoreRequest<G>,
+            _: Load<G>,
             cx: &mut C,
-            responder: &mut R,
-        ) -> impl Future<Output = Result<(), Self::Error>> maybe_send {
+        ) -> impl Future<Output = Result<Option<(G, ETag)>, Self::Error>> maybe_send {
             let store = &*self;
             async move {
                 let row = store.row(cx)?;
-                match request {
-                    StoreRequest::Load(_) => {
-                        let stored =
-                            on_silo_trait::<DatabaseApi, LoadRow>::call_local(cx, &(), LoadRow(row))
-                                .await
-                                .map_err(StoreError::Database)?;
-                        Respond::<Load<G>>::respond(responder, store.decode(stored)?);
-                    }
-                    StoreRequest::Save(Save { grain, expected }) => {
-                        let value = store.shared.encode(&grain)?;
-                        let save = SaveRow {
-                            row,
-                            value,
-                            expected,
-                        };
-                        let outcome = on_silo_trait::<DatabaseApi, SaveRow>::call_local(cx, &(), save)
-                            .await
-                            .map_err(StoreError::Database)?;
-                        Respond::<Save<G>>::respond(responder, Saved { grain, outcome });
-                    }
-                    StoreRequest::Clear(Clear { expected, .. }) => {
-                        let clear = ClearRow { row, expected };
-                        let outcome = on_silo_trait::<DatabaseApi, ClearRow>::call_local(cx, &(), clear)
-                            .await
-                            .map_err(StoreError::Database)?;
-                        Respond::<Clear<G>>::respond(responder, outcome);
-                    }
-                }
-                Ok(())
+                let stored = on_silo_trait::<DatabaseApi, LoadRow>::call_local(cx, &(), LoadRow(row))
+                    .await
+                    .map_err(StoreError::Database)?;
+                store.decode(stored)
             }
         }
+    }
 
-        fn query(
-            &self,
-            request: StoreRequest<G>,
-            _: &mut C,
-            _: &mut R,
-        ) -> impl Future<Output = Result<Result<(), Self::Error>, StoreRequest<G>>> maybe_send {
-            ready(Err(request))
+    impl<G, D, C> handle_trait<Save<G>, C> for StoreGrain<G, D>
+    where
+        G: Virtual maybe_send,
+        D: codec_trait + Encode<G> + Decode<G> + Encode<KeyOf<G>> shared_bounds + 'static,
+        C: Activation<Interface = StoreApi<G>> + on_silo_trait<DatabaseApi, SaveRow> maybe_send,
+    {
+        fn handle(
+            &mut self,
+            Save { grain, expected }: Save<G>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Saved<G>, Self::Error>> maybe_send {
+            let store = &*self;
+            async move {
+                let row = store.row(cx)?;
+                let value = store.shared.encode(&grain)?;
+                let save = SaveRow {
+                    row,
+                    value,
+                    expected,
+                };
+                let outcome = on_silo_trait::<DatabaseApi, SaveRow>::call_local(cx, &(), save)
+                    .await
+                    .map_err(StoreError::Database)?;
+                Ok(Saved { grain, outcome })
+            }
+        }
+    }
+
+    impl<G, D, C> handle_trait<Clear<G>, C> for StoreGrain<G, D>
+    where
+        G: Virtual maybe_send,
+        D: codec_trait + Decode<G> + Encode<KeyOf<G>> shared_bounds + 'static,
+        C: Activation<Interface = StoreApi<G>> + on_silo_trait<DatabaseApi, ClearRow> maybe_send,
+    {
+        fn handle(
+            &mut self,
+            Clear { expected, .. }: Clear<G>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Conflict>, Self::Error>> maybe_send {
+            let store = &*self;
+            async move {
+                let row = store.row(cx)?;
+                let clear = ClearRow { row, expected };
+                on_silo_trait::<DatabaseApi, ClearRow>::call_local(cx, &(), clear)
+                    .await
+                    .map_err(StoreError::Database)
+            }
         }
     }
 }

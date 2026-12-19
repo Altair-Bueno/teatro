@@ -34,11 +34,9 @@ use teatro_system::Load;
 use teatro_system::Save;
 use teatro_system::Saved;
 use teatro_system::StoreApi;
-use teatro_system::StoreRequest;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
-use teatro_turso::DatabaseRequest;
 use teatro_turso::LoadRow;
 use teatro_turso::RowId;
 use teatro_turso::SaveRow;
@@ -128,6 +126,10 @@ impl Replies {
 }
 
 type Answer = Result<Box<dyn Any + Send>, NoReply>;
+
+type DatabaseRequest = <DatabaseApi as GrainInterface>::Request;
+
+type StoreRequest<G> = <StoreApi<G> as GrainInterface>::Request;
 
 /// A request to the database grain and where its reply goes.
 type Job = (DatabaseRequest, mpsc::Sender<Answer>);
@@ -382,7 +384,7 @@ fn memory() -> Fixture {
 fn every_request_is_a_write_turn_and_query_hands_it_back() {
     let fixture = memory();
     let store = fixture.grain::<Counter>();
-    let request = StoreRequest::Load(Load::new());
+    let request = StoreRequest::<Counter>::from(Load::new());
     assert_eq!(
         <StoreGrain<Counter, Postcard> as LocalDispatch<Cx<Counter>, Replies>>::access(&request),
         teatro_core::runtime::Access::Write
@@ -393,7 +395,7 @@ fn every_request_is_a_write_turn_and_query_hands_it_back() {
         &mut store.cx(1),
         &mut Replies::default(),
     ));
-    assert!(matches!(handed_back, Err(StoreRequest::Load(_))));
+    assert!(handed_back.is_err());
 }
 
 #[test]
@@ -631,7 +633,7 @@ fn assert_send<F: Future + Send>(future: F) -> F {
 fn send_turn<G>(
     store: &mut Store<G>,
     key: <G::Interface as GrainInterface>::Key,
-    request: StoreRequest<G>,
+    request: impl Into<StoreRequest<G>>,
 ) -> (Result<(), Failure>, Replies)
 where
     G: Virtual + Serialize + DeserializeOwned + Send,
@@ -641,7 +643,7 @@ where
     let mut cx = store.cx(key);
     let outcome = pollster::block_on(assert_send(Dispatch::dispatch(
         &mut store.grain,
-        request,
+        request.into(),
         &mut cx,
         &mut replies,
     )));
@@ -651,10 +653,10 @@ where
 #[test]
 fn turns_run_on_work_stealing_executors() {
     let mut store = memory().grain::<Counter>();
-    let request = StoreRequest::Save(Save {
+    let request = Save {
         grain: Counter(5),
         expected: None,
-    });
+    };
     let (outcome, mut replies) = send_turn(&mut store, 3, request);
     outcome.expect("saved");
     let saved: Saved<Counter> = replies.take();
@@ -724,10 +726,10 @@ fn store_grains_of_different_types_save_in_parallel() {
         let counting = scope.spawn(|| {
             let mut tag = None;
             for n in 0..ROUNDS {
-                let request = StoreRequest::Save(Save {
+                let request = Save {
                     grain: Counter(n),
                     expected: tag,
-                });
+                };
                 let (outcome, mut replies) = send_turn(&mut counters, 1, request);
                 outcome.expect("the turn succeeds");
                 let saved: Saved<Counter> = replies.take();
@@ -738,12 +740,12 @@ fn store_grains_of_different_types_save_in_parallel() {
         let setting = scope.spawn(|| {
             let mut tag = None;
             for n in 0..ROUNDS {
-                let request = StoreRequest::Save(Save {
+                let request = Save {
                     grain: Thermostat {
                         target: n.to_string(),
                     },
                     expected: tag,
-                });
+                };
                 let (outcome, mut replies) = send_turn(&mut thermostats, 1, request);
                 outcome.expect("the turn succeeds");
                 let saved: Saved<Thermostat> = replies.take();
@@ -778,10 +780,10 @@ fn racing_saves_of_one_new_grain_admit_exactly_one(fixture: &Fixture) {
         let mut left = fixture.grain::<Counter>();
         let mut right = fixture.grain::<Counter>();
         let race = |store: &mut Store<Counter>, n| {
-            let request = StoreRequest::Save(Save {
+            let request = Save {
                 grain: Counter(n),
                 expected: None,
-            });
+            };
             let (outcome, mut replies) = send_turn(store, key, request);
             outcome.expect("the turn succeeds");
             replies.take::<Saved<Counter>>().outcome
@@ -837,15 +839,15 @@ fn racing_compare_and_set_loses_no_update(fixture: &Fixture) {
                     let mut conflicts = 0;
                     let mut done = 0;
                     while done < INCREMENTS {
-                        let request = StoreRequest::Load(Load::new());
+                        let request = Load::new();
                         let (outcome, mut replies) = send_turn(&mut store, 1, request);
                         outcome.expect("the load succeeds");
                         let (Counter(n), tag) =
                             replies.take::<Option<(Counter, ETag)>>().expect("stored");
-                        let request = StoreRequest::Save(Save {
+                        let request = Save {
                             grain: Counter(n + 1),
                             expected: Some(tag),
-                        });
+                        };
                         let (outcome, mut replies) = send_turn(&mut store, 1, request);
                         outcome.expect("the save succeeds");
                         match replies.take::<Saved<Counter>>().outcome {

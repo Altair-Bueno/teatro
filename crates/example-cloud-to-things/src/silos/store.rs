@@ -17,18 +17,16 @@ use etcd_client::CompareOp;
 use etcd_client::ConnectOptions;
 use etcd_client::Txn;
 use etcd_client::TxnOp;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
-use teatro::runtime::Respond;
+use teatro::Query;
 use teatro::system::Conflict;
 use teatro::system::ETag;
 use teatro_etcd::EtcdConfig;
 use teatro_turso::ClearRow;
 use teatro_turso::DatabaseApi;
-use teatro_turso::DatabaseRequest;
 use teatro_turso::LoadRow;
 use teatro_turso::RowId;
 use teatro_turso::SaveRow;
@@ -36,7 +34,11 @@ use tokio::time::timeout;
 
 /// The rows of a cluster, in the etcd holding its directory. A row's tag is
 /// the revision etcd last changed it at, which no later row repeats.
-#[derive(Clone)]
+///
+/// Every request runs as a read turn, because etcd orders the changes: rows
+/// are loaded and saved alongside each other.
+#[derive(Clone, Dispatch)]
+#[dispatch(reads)]
 pub struct EtcdRows {
     client: Client,
     base: String,
@@ -117,33 +119,25 @@ impl EtcdRows {
         tag(done.header().ok_or(NoReply)?.revision()).map(Ok)
     }
 
-    async fn run<R>(&self, request: DatabaseRequest, responder: &mut R) -> Result<(), NoReply>
-    where
-        R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow>,
-    {
-        match request {
-            DatabaseRequest::Load(load) => {
-                let row = self.load(load).await?;
-                Respond::<LoadRow>::respond(responder, row);
-            }
-            DatabaseRequest::Save(SaveRow {
-                row,
-                value,
-                expected,
-            }) => {
-                let key = self.key(&row);
-                let put = TxnOp::put(key.clone(), value, None);
-                let saved = self.change(key, expected, put).await?;
-                Respond::<SaveRow>::respond(responder, saved);
-            }
-            DatabaseRequest::Clear(ClearRow { row, expected }) => {
-                let key = self.key(&row);
-                let delete = TxnOp::delete(key.clone(), None);
-                let cleared = self.change(key, Some(expected), delete).await?;
-                Respond::<ClearRow>::respond(responder, cleared.map(|_revision| ()));
-            }
-        }
-        Ok(())
+    async fn save(&self, save: SaveRow) -> Result<Result<ETag, Conflict>, NoReply> {
+        let SaveRow {
+            row,
+            value,
+            expected,
+        } = save;
+        let key = self.key(&row);
+        let put = TxnOp::put(key.clone(), value, None);
+        self.change(key, expected, put).await
+    }
+
+    async fn clear(
+        &self,
+        ClearRow { row, expected }: ClearRow,
+    ) -> Result<Result<(), Conflict>, NoReply> {
+        let key = self.key(&row);
+        let delete = TxnOp::delete(key.clone(), None);
+        let cleared = self.change(key, Some(expected), delete).await?;
+        Ok(cleared.map(|_revision| ()))
     }
 }
 
@@ -160,34 +154,32 @@ impl Grain for EtcdRows {
 
 impl Pinned for EtcdRows {}
 
-/// Every request runs as a read turn, because etcd orders the changes: rows
-/// are loaded and saved alongside each other.
-impl<C, R> Dispatch<C, R> for EtcdRows
-where
-    C: Send,
-    R: Respond<LoadRow> + Respond<SaveRow> + Respond<ClearRow> + Send,
-{
-    type Mailbox = DatabaseRequest;
-
-    fn access(_: &DatabaseRequest) -> Access {
-        Access::Read
-    }
-
-    fn dispatch(
-        &mut self,
-        request: DatabaseRequest,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.run(request, responder)
-    }
-
-    async fn query(
+impl<C> Query<LoadRow, C> for EtcdRows {
+    fn query(
         &self,
-        request: DatabaseRequest,
+        load: LoadRow,
         _: &mut C,
-        responder: &mut R,
-    ) -> Result<Result<(), NoReply>, DatabaseRequest> {
-        Ok(self.run(request, responder).await)
+    ) -> impl Future<Output = Result<Option<(Vec<u8>, ETag)>, NoReply>> + Send {
+        self.load(load)
+    }
+}
+
+impl<C> Query<SaveRow, C> for EtcdRows {
+    fn query(
+        &self,
+        save: SaveRow,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<ETag, Conflict>, NoReply>> + Send {
+        self.save(save)
+    }
+}
+
+impl<C> Query<ClearRow, C> for EtcdRows {
+    fn query(
+        &self,
+        clear: ClearRow,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, NoReply>> + Send {
+        self.clear(clear)
     }
 }

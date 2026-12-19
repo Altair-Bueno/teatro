@@ -13,6 +13,7 @@ tracing = ["dep:tracing"]
 
 [dependencies]
 teatro-core = { workspace = true }
+teatro-macros = { workspace = true }
 teatro-system = { workspace = true }
 bon = { workspace = true }
 duplicate = { workspace = true }

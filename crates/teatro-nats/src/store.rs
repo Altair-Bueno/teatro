@@ -11,17 +11,18 @@ use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use bytes::Bytes;
 use duplicate::duplicate;
 use teatro::Activation;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
+use teatro::Message;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Virtual;
-use teatro::runtime::Access;
 use teatro::runtime::Decode;
-use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -29,7 +30,6 @@ use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::StoreApi;
-use teatro::system::StoreRequest;
 
 use crate::config::StoreConfig;
 use crate::trace;
@@ -207,6 +207,8 @@ impl<D> NatsStore<D> {
 
 /// The [`StoreApi<G>`] grain of a [`NatsStore`]: one pinned instance per
 /// silo serves every grain of type `G`, several at once.
+#[derive(LocalDispatch, Dispatch)]
+#[dispatch(reads)]
 pub struct StoreGrain<G, D> {
     shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,
@@ -330,85 +332,72 @@ where
     G: Virtual,
     D: Encode<G> + Decode<G> + Encode<KeyOf<G>>,
 {
-    async fn run<R>(
+    async fn load(
         &self,
         entry: Result<String, StoreError>,
-        request: StoreRequest<G>,
-        responder: &mut R,
-    ) -> Result<(), StoreError>
-    where
-        R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
-    {
+    ) -> Result<Option<(G, ETag)>, StoreError> {
         let entry = entry?;
         let shared = &*self.shared;
-        match request {
-            StoreRequest::Load(_) => {
-                let loaded = match shared.read(&entry).await? {
-                    Held::Nothing | Held::Cleared(_) => None,
-                    Held::Value(value, tag) => {
-                        let grain = shared.codec.decode(&value);
-                        Some((grain.map_err(|_error| StoreError::Decode)?, tag))
-                    }
-                };
-                Respond::<Load<G>>::respond(responder, loaded);
-            }
-            StoreRequest::Save(Save { grain, expected }) => {
-                let value = encode(
-                    &shared.codec,
-                    &grain,
-                    shared.initial_buffer_len,
-                    shared.max_encoded_len,
-                )
-                .ok_or(StoreError::Encode)?;
-                let outcome = shared.save(&entry, value.into(), expected).await?;
-                Respond::<Save<G>>::respond(responder, Saved { grain, outcome });
-            }
-            StoreRequest::Clear(Clear { expected, .. }) => {
-                let outcome = shared.clear(&entry, expected).await?;
-                Respond::<Clear<G>>::respond(responder, outcome);
+        match shared.read(&entry).await? {
+            Held::Nothing | Held::Cleared(_) => Ok(None),
+            Held::Value(value, tag) => {
+                let grain = shared.codec.decode(&value);
+                Ok(Some((grain.map_err(|_error| StoreError::Decode)?, tag)))
             }
         }
-        Ok(())
+    }
+
+    async fn save(
+        &self,
+        entry: Result<String, StoreError>,
+        Save { grain, expected }: Save<G>,
+    ) -> Result<Saved<G>, StoreError> {
+        let entry = entry?;
+        let shared = &*self.shared;
+        let value = encode(
+            &shared.codec,
+            &grain,
+            shared.initial_buffer_len,
+            shared.max_encoded_len,
+        )
+        .ok_or(StoreError::Encode)?;
+        let outcome = shared.save(&entry, value.into(), expected).await?;
+        Ok(Saved { grain, outcome })
+    }
+
+    async fn clear(
+        &self,
+        entry: Result<String, StoreError>,
+        Clear { expected, .. }: Clear<G>,
+    ) -> Result<Result<(), Conflict>, StoreError> {
+        let entry = entry?;
+        self.shared.clear(&entry, expected).await
     }
 }
 
 duplicate! {
 [
-    dispatch_trait maybe_send shared_bounds;
-    [LocalDispatch] [] [];
-    [Dispatch] [+ Send] [G: Send, D: Send + Sync, C: Send, R: Send,];
+    query_trait maybe_send shared_bounds message binding method;
+    [LocalQuery] [] [] [Load<G>] [_] [load(entry)];
+    [LocalQuery] [] [] [Save<G>] [msg] [save(entry, msg)];
+    [LocalQuery] [] [] [Clear<G>] [msg] [clear(entry, msg)];
+    [Query] [+ Send] [G: Send, D: Send + Sync, C: Send,] [Load<G>] [_] [load(entry)];
+    [Query] [+ Send] [G: Send, D: Send + Sync, C: Send,] [Save<G>] [msg] [save(entry, msg)];
+    [Query] [+ Send] [G: Send, D: Send + Sync, C: Send,] [Clear<G>] [msg] [clear(entry, msg)];
 ]
-impl<G, D, C, R> dispatch_trait<C, R> for StoreGrain<G, D>
+impl<G, D, C> query_trait<message, C> for StoreGrain<G, D>
 where
     G: Virtual,
     D: Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
     C: Activation<Interface = StoreApi<G>>,
-    R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
     shared_bounds
 {
-    type Mailbox = StoreRequest<G>;
-
-    fn access(_: &StoreRequest<G>) -> Access {
-        Access::Read
-    }
-
-    fn dispatch(
-        &mut self,
-        request: StoreRequest<G>,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), StoreError>> maybe_send {
-        let entry = self.shared.entry::<G>(cx.id().key().key());
-        self.run(entry, request, responder)
-    }
-
     fn query(
         &self,
-        request: StoreRequest<G>,
+        binding: message,
         cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), StoreError>, StoreRequest<G>>> maybe_send {
+    ) -> impl Future<Output = Result<<message as Message>::Reply, StoreError>> maybe_send {
         let entry = self.shared.entry::<G>(cx.id().key().key());
-        async move { Ok(self.run(entry, request, responder).await) }
+        self.method
     }
 }}

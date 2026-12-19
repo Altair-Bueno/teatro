@@ -3274,6 +3274,7 @@ dependencies = [
  "serde",
  "teatro",
  "teatro-core",
+ "teatro-macros",
  "teatro-silo",
  "teatro-std",
  "teatro-system",

@@ -9,11 +9,10 @@ use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::Virtual;
-use teatro::runtime::Access;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -21,7 +20,6 @@ use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::StoreApi;
-use teatro::system::StoreRequest;
 
 type Key<G> = GrainId<<G as Grain>::Interface>;
 
@@ -35,6 +33,7 @@ type Key<G> = GrainId<<G as Grain>::Interface>;
 ///
 /// One instance serves every grain of type `G` on its silo: pin it for all
 /// keys.
+#[derive(LocalDispatch)]
 pub struct MemoryStore<G: Virtual> {
     grains: HashMap<Key<G>, (G, ETag)>,
     issued: u64,
@@ -69,72 +68,79 @@ where
     G: Virtual + Clone,
     <G::Interface as GrainInterface>::Key: Hash,
 {
-    fn apply<R>(&mut self, key: &Key<G>, request: StoreRequest<G>, responder: &mut R)
-    where
-        R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
-    {
-        let current = self.grains.get(key).map(|(_, tag)| *tag);
-        match request {
-            StoreRequest::Load(_) => {
-                let loaded = self
-                    .grains
-                    .get(key)
-                    .map(|(grain, tag)| (grain.clone(), *tag));
-                Respond::<Load<G>>::respond(responder, loaded);
-            }
-            StoreRequest::Save(Save { grain, expected }) => {
-                let outcome = if current == expected {
-                    self.issued += 1;
-                    let tag = ETag(self.issued);
-                    self.grains.insert(key.clone(), (grain.clone(), tag));
-                    Ok(tag)
-                } else {
-                    Err(Conflict)
-                };
-                Respond::<Save<G>>::respond(responder, Saved { grain, outcome });
-            }
-            StoreRequest::Clear(clear) => {
-                let outcome = if current == Some(clear.expected) {
-                    self.grains.remove(key);
-                    Ok(())
-                } else {
-                    Err(Conflict)
-                };
-                Respond::<Clear<G>>::respond(responder, outcome);
-            }
+    fn current(&self, key: &Key<G>) -> Option<ETag> {
+        self.grains.get(key).map(|(_, tag)| *tag)
+    }
+
+    fn load(&self, key: &Key<G>) -> Option<(G, ETag)> {
+        self.grains
+            .get(key)
+            .map(|(grain, tag)| (grain.clone(), *tag))
+    }
+
+    fn save(&mut self, key: &Key<G>, Save { grain, expected }: Save<G>) -> Saved<G> {
+        let outcome = if self.current(key) == expected {
+            self.issued += 1;
+            let tag = ETag(self.issued);
+            self.grains.insert(key.clone(), (grain.clone(), tag));
+            Ok(tag)
+        } else {
+            Err(Conflict)
+        };
+        Saved { grain, outcome }
+    }
+
+    fn clear(&mut self, key: &Key<G>, clear: &Clear<G>) -> Result<(), Conflict> {
+        if self.current(key) == Some(clear.expected) {
+            self.grains.remove(key);
+            Ok(())
+        } else {
+            Err(Conflict)
         }
     }
 }
 
-impl<G, C, R> LocalDispatch<C, R> for MemoryStore<G>
+impl<G, C> LocalHandle<Load<G>, C> for MemoryStore<G>
 where
     G: Virtual + Clone,
     <G::Interface as GrainInterface>::Key: Hash,
     C: Activation<Interface = StoreApi<G>>,
-    R: Respond<Load<G>> + Respond<Save<G>> + Respond<Clear<G>>,
 {
-    type Mailbox = StoreRequest<G>;
-
-    fn access(_: &StoreRequest<G>) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+    fn handle(
         &mut self,
-        request: StoreRequest<G>,
+        _: Load<G>,
         cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        self.apply(cx.id().key(), request, responder);
-        ready(Ok(()))
+    ) -> impl Future<Output = Result<Option<(G, ETag)>, Infallible>> {
+        ready(Ok(self.load(cx.id().key())))
     }
+}
 
-    fn query(
-        &self,
-        request: StoreRequest<G>,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, StoreRequest<G>>> {
-        ready(Err(request))
+impl<G, C> LocalHandle<Save<G>, C> for MemoryStore<G>
+where
+    G: Virtual + Clone,
+    <G::Interface as GrainInterface>::Key: Hash,
+    C: Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        save: Save<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Saved<G>, Infallible>> {
+        ready(Ok(self.save(cx.id().key(), save)))
+    }
+}
+
+impl<G, C> LocalHandle<Clear<G>, C> for MemoryStore<G>
+where
+    G: Virtual + Clone,
+    <G::Interface as GrainInterface>::Key: Hash,
+    C: Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        clear: Clear<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> {
+        ready(Ok(self.clear(cx.id().key(), &clear)))
     }
 }
