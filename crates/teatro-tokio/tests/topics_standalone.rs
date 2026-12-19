@@ -13,6 +13,7 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Access;
@@ -35,7 +36,6 @@ use teatro_silo::FanoutApi;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Publisher;
-use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -55,38 +55,22 @@ impl Topic for Chatter {
     type Item = u32;
 }
 
-macro_rules! message {
-    ($name:ident $(($field:ty))?, $id:literal, $reply:ty) => {
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        struct $name $(($field))?;
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "lone.listener.listen", reply = bool)]
+struct Listen(u32);
 
-        impl Message for $name {
-            const NAME: &'static str = $id;
-            type Reply = $reply;
-        }
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "lone.listener.unlisten", reply = bool)]
+struct Unlisten(u32);
 
-        impl Accepts<$name> for ListenerApi {}
-
-        impl From<$name> for ListenerRequest {
-            fn from(msg: $name) -> Self {
-                Self::$name(msg)
-            }
-        }
-    };
-}
-
-message!(Listen(u32), "lone.listener.listen", bool);
-message!(Unlisten(u32), "lone.listener.unlisten", bool);
-message!(Logged, "lone.listener.logged", Vec<(u32, u32)>);
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "lone.listener.logged", reply = Vec<(u32, u32)>)]
+struct Logged;
 
 /// An item of [`Chatter`], with the context its listener subscribed with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "lone.listener.heard", reply = ())]
 struct Heard(u32, u32);
-
-impl Message for Heard {
-    const NAME: &'static str = "lone.listener.heard";
-    type Reply = ();
-}
 
 impl From<(u32, u32)> for Heard {
     fn from((context, item): (u32, u32)) -> Self {
@@ -98,26 +82,19 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-impl Accepts<Heard> for ListenerApi {}
-
-impl From<Heard> for ListenerRequest {
-    fn from(msg: Heard) -> Self {
-        Self::Heard(msg)
-    }
-}
-
 /// A grain listening to [`Chatter`].
+#[derive(GrainInterface)]
+#[interface(
+    name = "lone.listener",
+    version = 1,
+    key = u32,
+    request = ListenerRequest,
+    placement = Anywhere,
+)]
 enum ListenerApi {}
 
-impl GrainInterface for ListenerApi {
-    const NAME: &'static str = "lone.listener";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = ListenerRequest;
-    type Placement = Anywhere;
-}
-
-#[derive(Debug)]
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = ListenerApi)]
 enum ListenerRequest {
     Listen(Listen),
     Unlisten(Unlisten),
@@ -229,19 +206,7 @@ impl Silo for Lone {
     }
 }
 
-macro_rules! routes {
-    ($($interface:ty => $field:ident),* $(,)?) => {
-        $(
-            impl Route<$interface> for Lone {
-                fn host(&self) -> &Host<$interface, Self> {
-                    &self.$field
-                }
-            }
-        )*
-    };
-}
-
-routes! {
+teatro_silo::routes!(Lone {
     SpawnApi<SendTask> => spawner,
     ListenerApi => listeners,
     StoreApi<Listener> => listener_store,
@@ -251,7 +216,7 @@ routes! {
     FanoutApi<Chatter> => chatter_fanout,
     SubscribersApi<Chatter, ListenerApi, Heard> => chatter_subscribers,
     StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => chatter_subscriber_store,
-}
+});
 
 /// A host of pinned grains `before` already started, or new ones.
 fn keep<I: GrainInterface>(

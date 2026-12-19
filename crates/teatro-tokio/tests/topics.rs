@@ -17,16 +17,14 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::DecodeError;
-use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
-use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
 use teatro::system::Delivery;
 use teatro::system::Presence;
@@ -55,7 +53,6 @@ use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
-use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -103,45 +100,38 @@ impl Topic for Chatter {
 
 type Peers = Silos<KitPeer>;
 
-macro_rules! message {
-    ($name:ident $(($field:ty))?, $id:literal, $reply:ty) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        struct $name $(($field))?;
-
-        impl Message for $name {
-            const NAME: &'static str = $id;
-            type Reply = $reply;
-        }
-
-        impl Accepts<$name> for ListenerApi {}
-
-        impl From<$name> for ListenerRequest {
-            fn from(msg: $name) -> Self {
-                Self::$name(msg)
-            }
-        }
-    };
-}
-
 /// What a listener heard: items, with the context it subscribed with, and
 /// silos joining or leaving.
 type Log = (Vec<(u32, u32)>, Vec<Presence<KitPeer>>);
 
-message!(Listen(u32), "pool.listener.listen", bool);
-message!(Unlisten(u32), "pool.listener.unlisten", bool);
-message!(Watch, "pool.listener.watch", bool);
-message!(Logged, "pool.listener.logged", Log);
-message!(Deafen(bool), "pool.listener.deafen", ());
-message!(Missed, "pool.listener.missed", u32);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.listener.listen", reply = bool)]
+struct Listen(u32);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.listener.unlisten", reply = bool)]
+struct Unlisten(u32);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.listener.watch", reply = bool)]
+struct Watch;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.listener.logged", reply = Log)]
+struct Logged;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.listener.deafen", reply = ())]
+struct Deafen(bool);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.listener.missed", reply = u32)]
+struct Missed;
 
 /// An item of [`Chatter`], with the context its listener subscribed with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.listener.heard", reply = ())]
 struct Heard(u32, u32);
-
-impl Message for Heard {
-    const NAME: &'static str = "pool.listener.heard";
-    type Reply = ();
-}
 
 impl From<(u32, u32)> for Heard {
     fn from((context, item): (u32, u32)) -> Self {
@@ -153,22 +143,10 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-impl Accepts<Heard> for ListenerApi {}
-
-impl From<Heard> for ListenerRequest {
-    fn from(msg: Heard) -> Self {
-        Self::Heard(msg)
-    }
-}
-
 /// A silo joining or leaving.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.listener.seen", reply = ())]
 struct Seen(Presence<KitPeer>);
-
-impl Message for Seen {
-    const NAME: &'static str = "pool.listener.seen";
-    type Reply = ();
-}
 
 impl From<((), Presence<KitPeer>)> for Seen {
     fn from(((), presence): ((), Presence<KitPeer>)) -> Self {
@@ -180,26 +158,19 @@ impl Delivery<Peers> for Seen {
     type Context = ();
 }
 
-impl Accepts<Seen> for ListenerApi {}
-
-impl From<Seen> for ListenerRequest {
-    fn from(msg: Seen) -> Self {
-        Self::Seen(msg)
-    }
-}
-
 /// A grain listening to [`Chatter`] and to silos joining and leaving.
+#[derive(GrainInterface)]
+#[interface(
+    name = "pool.listener",
+    version = 1,
+    key = u32,
+    request = ListenerRequest,
+    placement = Anywhere,
+)]
 enum ListenerApi {}
 
-impl GrainInterface for ListenerApi {
-    const NAME: &'static str = "pool.listener";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = ListenerRequest;
-    type Placement = Anywhere;
-}
-
-#[derive(Debug)]
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = ListenerApi)]
 enum ListenerRequest {
     Listen(Listen),
     Unlisten(Unlisten),
@@ -209,34 +180,6 @@ enum ListenerRequest {
     Missed(Missed),
     Heard(Heard),
     Seen(Seen),
-}
-
-fn decode<M: DeserializeOwned + Into<ListenerRequest>>(
-    payload: &[u8],
-) -> Result<ListenerRequest, DecodeError<postcard::Error>> {
-    Decode::<M>::decode(&Postcard, payload)
-        .map(Into::into)
-        .map_err(DecodeError::Codec)
-}
-
-impl DecodeRequest<Postcard> for ListenerApi {
-    fn decode_request(
-        _: &Postcard,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<ListenerRequest, DecodeError<postcard::Error>> {
-        match message {
-            m if m == Fingerprint::message::<Listen>() => decode::<Listen>(payload),
-            m if m == Fingerprint::message::<Unlisten>() => decode::<Unlisten>(payload),
-            m if m == Fingerprint::message::<Watch>() => decode::<Watch>(payload),
-            m if m == Fingerprint::message::<Logged>() => decode::<Logged>(payload),
-            m if m == Fingerprint::message::<Deafen>() => decode::<Deafen>(payload),
-            m if m == Fingerprint::message::<Missed>() => decode::<Missed>(payload),
-            m if m == Fingerprint::message::<Heard>() => decode::<Heard>(payload),
-            m if m == Fingerprint::message::<Seen>() => decode::<Seen>(payload),
-            _ => Err(DecodeError::UnknownMessage),
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -414,19 +357,7 @@ impl Silo for Pool {
     }
 }
 
-macro_rules! routes {
-    ($($interface:ty => $field:ident),* $(,)?) => {
-        $(
-            impl Route<$interface> for Pool {
-                fn host(&self) -> &Host<$interface, Self> {
-                    &self.$field
-                }
-            }
-        )*
-    };
-}
-
-routes! {
+teatro_silo::routes!(Pool {
     SpawnApi<SendTask> => spawner,
     ListenerApi => listeners,
     StoreApi<Listener> => listener_store,
@@ -443,7 +374,7 @@ routes! {
     SubscribersApi<Peers, ListenerApi, Seen> => peer_subscribers,
     StoreApi<Subscribers<Peers, ListenerApi, Seen>> => peer_subscriber_store,
     KitClaimsApi => claims,
-}
+});
 
 type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
 type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;

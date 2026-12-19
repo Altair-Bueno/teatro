@@ -11,6 +11,7 @@ use core::future::ready;
 use core::time::Duration;
 use std::sync::mpsc;
 
+use duplicate::duplicate;
 use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::Grain;
@@ -42,24 +43,19 @@ use teatro_tokio::Timers;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "test.ticks.tick", reply = u32)]
 struct Tick;
 
-impl Message for Tick {
-    const NAME: &'static str = "test.ticks.tick";
-    type Reply = u32;
-}
-
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "test.ticks",
+    version = 1,
+    key = u32,
+    request = Tick,
+    placement = Anywhere,
+)]
 enum TickApi {}
-
-impl GrainInterface for TickApi {
-    const NAME: &'static str = "test.ticks";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = Tick;
-    type Placement = Anywhere;
-}
 
 impl Accepts<Tick> for TickApi {}
 
@@ -110,53 +106,35 @@ impl Ticks {
     }
 }
 
-impl<C, R: Respond<Tick>> LocalDispatch<C, R> for Ticks {
-    fn access(_: &Tick) -> Access {
-        Access::Write
-    }
+duplicate! {
+    [
+        dispatch_trait maybe_send;
+        [LocalDispatch] [];
+        [Dispatch] [+ Send];
+    ]
+    impl<C, R: Respond<Tick>> dispatch_trait<C, R> for Ticks {
+        fn access(_: &Tick) -> Access {
+            Access::Write
+        }
 
-    fn dispatch(
-        &mut self,
-        _: Tick,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        self.tick(responder);
-        ready(Ok(()))
-    }
+        fn dispatch(
+            &mut self,
+            _: Tick,
+            _: &mut C,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+            self.tick(responder);
+            ready(Ok(()))
+        }
 
-    fn query(
-        &self,
-        request: Tick,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, Tick>> {
-        ready(Err(request))
-    }
-}
-
-impl<C, R: Respond<Tick>> Dispatch<C, R> for Ticks {
-    fn access(_: &Tick) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
-        &mut self,
-        _: Tick,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.tick(responder);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: Tick,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, Tick>> + Send {
-        ready(Err(request))
+        fn query(
+            &self,
+            request: Tick,
+            _: &mut C,
+            _: &mut R,
+        ) -> impl Future<Output = Result<Result<(), Infallible>, Tick>> maybe_send {
+            ready(Err(request))
+        }
     }
 }
 

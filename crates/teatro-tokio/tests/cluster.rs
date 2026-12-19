@@ -19,14 +19,13 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::DecodeError;
-use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -50,7 +49,6 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
-use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -84,81 +82,33 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.tally.bump", reply = u32)]
 struct Bump(u32);
 
-impl Message for Bump {
-    const NAME: &'static str = "pool.tally.bump";
-    type Reply = u32;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "pool.tally.read", reply = (u32, u32))]
 struct Read;
-
-impl Message for Read {
-    const NAME: &'static str = "pool.tally.read";
-    type Reply = (u32, u32);
-}
 
 /// A counter that also counts its activations, which it learns of from
 /// [`Activated`]: a message no codec encodes.
+#[derive(GrainInterface)]
+#[interface(
+    name = "pool.tally",
+    version = 1,
+    key = u32,
+    request = TallyRequest,
+    placement = Anywhere,
+)]
 enum TallyApi {}
 
-impl GrainInterface for TallyApi {
-    const NAME: &'static str = "pool.tally";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = TallyRequest;
-    type Placement = Anywhere;
-}
-
-#[derive(Debug)]
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = TallyApi)]
 enum TallyRequest {
     Bump(Bump),
     Read(Read),
+    #[mailbox(local)]
     Activated(Activated),
-}
-
-impl From<Bump> for TallyRequest {
-    fn from(msg: Bump) -> Self {
-        Self::Bump(msg)
-    }
-}
-
-impl From<Read> for TallyRequest {
-    fn from(msg: Read) -> Self {
-        Self::Read(msg)
-    }
-}
-
-impl From<Activated> for TallyRequest {
-    fn from(msg: Activated) -> Self {
-        Self::Activated(msg)
-    }
-}
-
-impl Accepts<Bump> for TallyApi {}
-impl Accepts<Read> for TallyApi {}
-impl Accepts<Activated> for TallyApi {}
-
-impl DecodeRequest<Postcard> for TallyApi {
-    fn decode_request(
-        codec: &Postcard,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<TallyRequest, DecodeError<postcard::Error>> {
-        if message == Fingerprint::message::<Bump>() {
-            return Decode::<Bump>::decode(codec, payload)
-                .map(TallyRequest::from)
-                .map_err(DecodeError::Codec);
-        }
-        if message == Fingerprint::message::<Read>() {
-            return Decode::<Read>::decode(codec, payload)
-                .map(TallyRequest::from)
-                .map_err(DecodeError::Codec);
-        }
-        Err(DecodeError::UnknownMessage)
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -268,29 +218,12 @@ impl Silo for Pool {
     }
 }
 
-impl Route<SpawnApi<SendTask>> for Pool {
-    fn host(&self) -> &Host<SpawnApi<SendTask>, Self> {
-        &self.spawner
-    }
-}
-
-impl Route<TallyApi> for Pool {
-    fn host(&self) -> &Host<TallyApi, Self> {
-        &self.tallies
-    }
-}
-
-impl Route<StoreApi<Tally>> for Pool {
-    fn host(&self) -> &Host<StoreApi<Tally>, Self> {
-        &self.store
-    }
-}
-
-impl Route<KitClaimsApi> for Pool {
-    fn host(&self) -> &Host<KitClaimsApi, Self> {
-        &self.claims
-    }
-}
+teatro_silo::routes!(Pool {
+    SpawnApi<SendTask> => spawner,
+    TallyApi => tallies,
+    StoreApi<Tally> => store,
+    KitClaimsApi => claims,
+});
 
 type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
 type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
