@@ -51,7 +51,6 @@ use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
-use teatro_silo::Route;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::local;
@@ -84,23 +83,19 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "grpc.local.doubler.double", reply = u32)]
 struct Double(u32);
 
-impl Message for Double {
-    const NAME: &'static str = "grpc.local.doubler.double";
-    type Reply = u32;
-}
-
+#[derive(GrainInterface)]
+#[interface(
+    name = "grpc.local.doubler",
+    version = 1,
+    key = u32,
+    request = Double,
+    placement = Worker,
+)]
 enum DoublerApi {}
-
-impl GrainInterface for DoublerApi {
-    const NAME: &'static str = "grpc.local.doubler";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = Double;
-    type Placement = Worker;
-}
 
 impl Accepts<Double> for DoublerApi {}
 
@@ -245,17 +240,10 @@ impl Silo for Node {
     }
 }
 
-impl Route<SpawnApi<LocalTask>> for Node {
-    fn host(&self) -> &Host<SpawnApi<LocalTask>, Self> {
-        &self.spawner
-    }
-}
-
-impl Route<DoublerApi> for Node {
-    fn host(&self) -> &Host<DoublerApi, Self> {
-        &self.doublers
-    }
-}
+teatro_silo::routes!(Node {
+    SpawnApi<LocalTask> => spawner,
+    DoublerApi => doublers,
+});
 
 fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
     let _test_gone = silo.lost.send(undeliverable.clone());

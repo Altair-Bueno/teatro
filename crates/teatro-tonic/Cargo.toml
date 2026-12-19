@@ -17,6 +17,7 @@ teatro = { workspace = true }
 teatro-silo = { workspace = true }
 bon = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
+duplicate = { workspace = true }
 prost = { workspace = true, features = ["std", "derive"] }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
@@ -31,6 +32,7 @@ protoc-bin-vendored = { workspace = true }
 tonic-prost-build = { workspace = true, features = ["transport"] }
 
 [dev-dependencies]
+teatro = { workspace = true, features = ["macros"] }
 teatro-tokio = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }

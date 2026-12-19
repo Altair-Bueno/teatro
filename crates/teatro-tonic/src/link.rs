@@ -6,6 +6,7 @@ use core::time::Duration;
 use std::collections::HashMap;
 
 use bytes::Bytes;
+use duplicate::duplicate;
 use teatro::Activation as _;
 use teatro::Grain;
 use teatro::Pinned;
@@ -321,77 +322,59 @@ impl Departure {
     }
 }
 
-macro_rules! dispatch {
-    (
-        $dispatch:ident, $spawn:ident :: $method:ident, $receive:ident, $undelivered:ident,
-        [$($send:tt)*], [$($bounds:tt)*]
-    ) => {
-        impl<S> $dispatch<Cx<S, LinkApi<Bytes, Peer>>, Responder<S, LinkApi<Bytes, Peer>>> for TonicLink
-        where
-            S: Silo<Binding: $spawn, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
-            $($bounds)*
-        {
-            fn access(_: &Transmit<Bytes, Peer>) -> Access {
-                Access::Write
-            }
-
-            fn dispatch(
-                &mut self,
-                Transmit(frame): Transmit<Bytes, Peer>,
-                cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
-                responder: &mut Responder<S, LinkApi<Bytes, Peer>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                let silo = cx.silo();
-                let to = cx.id().key().clone();
-                let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
-                    let task = Box::pin(async move {
-                        let here = Client::new(silo);
-                        let Aftermath { forget, redeliver, lost } = departure.deliver().await;
-                        for (from, frame) in forget.into_iter().chain(redeliver) {
-                            let _ingress_full = here.$receive(from, frame).await;
-                        }
-                        if let Some(lost) = lost {
-                            let _ingress_full = here.$undelivered(lost).await;
-                        }
-                    });
-                    silo.binding().$method(task).is_ok()
-                });
-                Respond::<Transmit<Bytes, Peer>>::respond(responder, sent);
-                ready(Ok(()))
-            }
-
-            fn query(
-                &self,
-                request: Transmit<Bytes, Peer>,
-                _: &mut Cx<S, LinkApi<Bytes, Peer>>,
-                _: &mut Responder<S, LinkApi<Bytes, Peer>>,
-            ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Bytes, Peer>>> $($send)* {
-                ready(Err(request))
-            }
-        }
-    };
-}
-
-dispatch!(
-    LocalDispatch,
-    SpawnLocal::spawn_local,
-    receive_local,
-    undelivered_local,
-    [],
-    []
-);
-dispatch!(
-    Dispatch,
-    Spawn::spawn,
-    receive,
-    undelivered,
-    [+ Send],
-    [
+duplicate! {
+[
+    dispatch_trait spawn_trait spawn_method receive_method undelivered_method maybe_send shared_bounds;
+    [LocalDispatch] [SpawnLocal] [spawn_local] [receive_local] [undelivered_local] [] [];
+    [Dispatch] [Spawn] [spawn] [receive] [undelivered] [+ Send] [
         S: Sync,
         <S::Binding as Binding>::Channels: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
         Responder<S, LinkApi<Bytes, Peer>>: Send,
-    ]
-);
+    ];
+]
+impl<S> dispatch_trait<Cx<S, LinkApi<Bytes, Peer>>, Responder<S, LinkApi<Bytes, Peer>>> for TonicLink
+where
+    S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    shared_bounds
+{
+    fn access(_: &Transmit<Bytes, Peer>) -> Access {
+        Access::Write
+    }
+
+    fn dispatch(
+        &mut self,
+        Transmit(frame): Transmit<Bytes, Peer>,
+        cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
+        responder: &mut Responder<S, LinkApi<Bytes, Peer>>,
+    ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+        let silo = cx.silo();
+        let to = cx.id().key().clone();
+        let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
+            let task = Box::pin(async move {
+                let here = Client::new(silo);
+                let Aftermath { forget, redeliver, lost } = departure.deliver().await;
+                for (from, frame) in forget.into_iter().chain(redeliver) {
+                    let _ingress_full = here.receive_method(from, frame).await;
+                }
+                if let Some(lost) = lost {
+                    let _ingress_full = here.undelivered_method(lost).await;
+                }
+            });
+            silo.binding().spawn_method(task).is_ok()
+        });
+        Respond::<Transmit<Bytes, Peer>>::respond(responder, sent);
+        ready(Ok(()))
+    }
+
+    fn query(
+        &self,
+        request: Transmit<Bytes, Peer>,
+        _: &mut Cx<S, LinkApi<Bytes, Peer>>,
+        _: &mut Responder<S, LinkApi<Bytes, Peer>>,
+    ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Bytes, Peer>>> maybe_send {
+        ready(Err(request))
+    }
+}}
