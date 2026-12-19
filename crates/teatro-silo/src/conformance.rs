@@ -77,6 +77,8 @@ use teatro::system::ETag;
 use teatro::system::Eligible;
 use teatro::system::Enlist;
 use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
 use teatro::system::Lapsed;
 use teatro::system::LinkApi;
 use teatro::system::Load;
@@ -2552,15 +2554,27 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
 /// having been forwarded too often.
 pub const LOST: u32 = 99;
 
-/// Count, in counter [`LOST`], every frame dropped for having been
-/// forwarded too often.
+/// The counter that counts the frames the suite's silos dropped for
+/// failing to decode them.
+pub const UNDECODABLE: u32 = 98;
+
+/// The counter that counts the frames the suite's silos dropped for being
+/// of an interface they do not serve to other silos.
+pub const UNSERVED: u32 = 97;
+
+/// Count every frame dropped for having been forwarded too often in counter
+/// [`LOST`], for failing to decode in [`UNDECODABLE`], and for an interface
+/// the silo does not serve in [`UNSERVED`].
 fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undeliverable<KitPeer>) {
-    if undeliverable.loss != Loss::Forwarded {
-        return;
-    }
+    let tally = match undeliverable.loss {
+        Loss::Forwarded => LOST,
+        Loss::Undecodable => UNDECODABLE,
+        Loss::Unserved => UNSERVED,
+        Loss::Refused | Loss::Unreachable | Loss::Lost => return,
+    };
     let counted: LocalTask = Box::pin(async move {
         let _uncounted = Client::new(silo)
-            .post_local(&GrainId::<CounterApi>::new(LOST), Add(1))
+            .post_local(&GrainId::<CounterApi>::new(tally), Add(1))
             .await;
     });
     let _refused = silo.binding().spawn_local(counted);
@@ -2998,6 +3012,123 @@ pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Bindin
     );
 }
 
+/// Frames on their way from a silo of the suite's cluster to another.
+type KitInbox<B> = <<B as Binding>::Channels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+
+/// The suite's [`LEFT`] silo, hosting counters and started, and the
+/// frames it sends to [`RIGHT`], which no silo reads.
+fn lone<H: Harness>(binding: H::Binding) -> (&'static Kit<H::Binding>, KitInbox<H::Binding>) {
+    let (to_left, left_frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let (to_right, right_frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let wires = Wires {
+        left: to_left,
+        right: to_right,
+    };
+    let joint = Joint {
+        wires: &wires,
+        entropy: H::entropy,
+        config: ClusterConfig::default(),
+    };
+    let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint);
+    assert!(
+        boot.start(left).is_ok(),
+        "the binding refused a suite grain"
+    );
+    Kit::read(left, left_frames);
+    (left, right_frames)
+}
+
+/// A frame from [`RIGHT`] of `kind` for counter `key`, as interface `I`
+/// with message `message`, carrying `payload`.
+fn raw<I: GrainInterface>(
+    key: u32,
+    message: Fingerprint,
+    kind: Kind,
+    payload: Vec<u8>,
+) -> Frame<Vec<u8>, KitPeer> {
+    Frame {
+        header: Header {
+            interface: Fingerprint::interface::<I>(),
+            version: I::VERSION,
+            message,
+            kind,
+            ttl: None,
+            hops: 0,
+            trace: None,
+        },
+        key: counter_key(key),
+        payload,
+        continuation: None,
+        peer: None,
+    }
+}
+
+/// Hand `frame` to `silo` as if [`RIGHT`] had sent it.
+async fn from_right<B: Binding>(silo: &'static Kit<B>, frame: Frame<Vec<u8>, KitPeer>) {
+    let received = Client::new(silo).receive_local(RIGHT, frame).await;
+    assert!(received.is_ok(), "the ingress refused the frame");
+}
+
+/// A call whose message a silo cannot decode is answered with no reply,
+/// and reported undecodable.
+pub async fn undecodable_calls_answer_no_reply<H: Harness>(binding: H::Binding) {
+    let (left, mut to_right) = lone::<H>(binding.clone());
+    let client = Client::new(left);
+    let add = Fingerprint::message::<Add>();
+    from_right(left, raw::<CounterApi>(31, add, Kind::Call(7), Vec::new())).await;
+    let mut answers = Vec::new();
+    let answered = eventually(&binding, || {
+        while let Some(Receive { from, frame }) =
+            <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut to_right)
+        {
+            answers.push((from, frame.header.kind));
+        }
+        ready(!answers.is_empty())
+    })
+    .await;
+    assert!(answered, "the call was never answered");
+    assert_eq!(answers, [(LEFT, Kind::NoReply(7))]);
+    assert!(
+        eventually(&binding, || async {
+            count(client, UNDECODABLE).await == Ok(1)
+        })
+        .await
+    );
+    assert_eq!(count(client, 31).await, Ok(0));
+}
+
+/// One-way frames a silo cannot decode, or of an interface it does not
+/// serve to other silos, are dropped and reported, and nothing answers
+/// them.
+pub async fn undecodable_one_way_frames_are_dropped<H: Harness>(binding: H::Binding) {
+    let (left, mut to_right) = lone::<H>(binding.clone());
+    let client = Client::new(left);
+    let add = Fingerprint::message::<Add>();
+    from_right(left, raw::<CounterApi>(32, add, Kind::Send, Vec::new())).await;
+    let total = Fingerprint::message::<Total>();
+    from_right(left, raw::<CounterApi>(32, total, Kind::Send, Vec::new())).await;
+    let measure = Fingerprint::message::<Measure>();
+    from_right(left, raw::<MeterApi>(32, measure, Kind::Send, Vec::new())).await;
+    let counted = || async {
+        (
+            count(client, UNDECODABLE).await,
+            count(client, UNSERVED).await,
+        )
+    };
+    assert!(
+        eventually(&binding, || async { counted().await == (Ok(2), Ok(1)) }).await,
+        "{:?}",
+        counted().await
+    );
+    assert_eq!(count(client, 32).await, Ok(0));
+    assert!(
+        <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut to_right).is_none(),
+        "a one-way frame was answered"
+    );
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -3062,6 +3193,8 @@ macro_rules! conformance_tests {
             failed_turns_on_other_silos_answer_no_outcome,
             outcomes_reach_grains_on_other_silos,
             subscribers_hear_items_from_other_silos,
+            undecodable_calls_answer_no_reply,
+            undecodable_one_way_frames_are_dropped,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
