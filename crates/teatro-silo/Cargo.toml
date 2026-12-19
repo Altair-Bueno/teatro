@@ -9,13 +9,14 @@ publish = false
 description = "Executor-agnostic silo engine for teatro: activations, turns and routing."
 
 [features]
-conformance = []
+conformance = ["dep:duplicate"]
 serde = ["dep:serde", "teatro/serde"]
 tracing = ["dep:tracing"]
 
 [dependencies]
-teatro = { workspace = true }
+teatro = { workspace = true, features = ["macros"] }
 bon = { workspace = true }
+duplicate = { workspace = true, optional = true }
 futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 serde = { workspace = true, features = ["alloc", "derive"], optional = true }

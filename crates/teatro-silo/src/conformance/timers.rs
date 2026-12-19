@@ -30,6 +30,7 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -53,7 +54,6 @@ use crate::Host;
 use crate::HostConfig;
 use crate::LocalTask;
 use crate::Responder;
-use crate::Route;
 use crate::Silo;
 use crate::SiloConfig;
 use crate::SpawnLocal;
@@ -71,8 +71,15 @@ pub trait TimerHarness: Harness {
         >;
 }
 
-message!(Strike(u32), "kit.bell.strike", ());
-message!(Listen, "kit.bell.listen", Struck);
+/// Suite message `kit.bell.strike`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.bell.strike", reply = ())]
+pub struct Strike(pub u32);
+
+/// Suite message `kit.bell.listen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.bell.listen", reply = Struck)]
+pub struct Listen;
 
 /// What a bell was struck with so far.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -84,19 +91,19 @@ pub struct Struck {
 }
 
 /// A virtual grain timers deliver to.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "kit.bell",
+    version = 1,
+    key = u32,
+    request = BellRequest,
+    placement = Anywhere,
+)]
 pub enum BellApi {}
 
-impl GrainInterface for BellApi {
-    const NAME: &'static str = "kit.bell";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = BellRequest;
-    type Placement = Anywhere;
-}
-
 /// Mailbox of [`BellApi`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Mailbox)]
+#[mailbox(interface = BellApi, local)]
 pub enum BellRequest {
     /// See [`Strike`].
     Strike(Strike),
@@ -105,30 +112,6 @@ pub enum BellRequest {
     /// See [`Activated`].
     Activated(Activated),
 }
-
-impl From<Strike> for BellRequest {
-    fn from(msg: Strike) -> Self {
-        Self::Strike(msg)
-    }
-}
-
-impl From<Listen> for BellRequest {
-    fn from(msg: Listen) -> Self {
-        Self::Listen(msg)
-    }
-}
-
-impl From<Activated> for BellRequest {
-    fn from(msg: Activated) -> Self {
-        Self::Activated(msg)
-    }
-}
-
-impl Accepts<Strike> for BellApi {}
-
-impl Accepts<Listen> for BellApi {}
-
-impl Accepts<Activated> for BellApi {}
 
 /// Adds up its strikes.
 #[derive(Debug, Default, Clone)]
@@ -216,24 +199,12 @@ impl<B: Binding> Silo for Tower<B> {
     }
 }
 
-macro_rules! routes {
-    ($($interface:ty => $field:ident),* $(,)?) => {
-        $(
-            impl<B: Binding> Route<$interface> for Tower<B> {
-                fn host(&self) -> &Host<$interface, Self> {
-                    &self.$field
-                }
-            }
-        )*
-    };
-}
-
-routes! {
+crate::routes!(impl<B: Binding> Tower<B> {
     SpawnApi<LocalTask> => spawner,
     BellApi => bells,
     StoreApi<Bell> => store,
     TimerApi<BellApi> => timers,
-}
+});
 
 /// Time between deliveries of the periodic timers.
 const PERIOD: Duration = Duration::from_millis(10);

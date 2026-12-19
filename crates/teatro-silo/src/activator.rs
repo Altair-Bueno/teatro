@@ -9,10 +9,10 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use hashbrown::HashMap;
-use teatro::Accepts;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::InterfaceId;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -74,6 +74,16 @@ use crate::host::Stopper;
 /// grain it claims the grain in the directory, and releases it once the
 /// activation ends; when another silo holds the grain, or the grain cannot
 /// live here, it sends senders to that silo and remembers it.
+#[derive(GrainInterface)]
+#[interface(
+    name = "teatro.activator",
+    version = 1,
+    params = &[InterfaceId::of::<I>()],
+    key = (),
+    request = ActivatorRequest<I, S>,
+    placement = SiloOnly,
+    bounds(I: GrainInterface, S: Silo),
+)]
 pub struct ActivatorApi<I, S>(PhantomData<fn() -> (I, S)>);
 
 impl<I, S> fmt::Debug for ActivatorApi<I, S> {
@@ -82,16 +92,9 @@ impl<I, S> fmt::Debug for ActivatorApi<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> GrainInterface for ActivatorApi<I, S> {
-    const NAME: &'static str = "teatro.activator";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<I>()];
-    type Key = ();
-    type Request = ActivatorRequest<I, S>;
-    type Placement = SiloOnly;
-}
-
 /// Mailbox of [`ActivatorApi`].
+#[derive(Mailbox)]
+#[mailbox(interface = ActivatorApi<I, S>, local)]
 pub enum ActivatorRequest<I: GrainInterface, S: Silo> {
     /// See [`Resolve`].
     Resolve(Resolve<I, S>),
@@ -126,6 +129,8 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for ActivatorRequest<I, S> {
 /// Send `reply` where messages to `key` go: the mailbox of its activation,
 /// started if there is none or its mailbox closed, or the silo holding it.
 /// `reply` is dropped unanswered when the message can go nowhere.
+#[derive(Message)]
+#[message(name = "teatro.activator.resolve", reply = ())]
 pub struct Resolve<I: GrainInterface, S: Silo> {
     /// The grain to reach.
     pub key: I::Key,
@@ -146,21 +151,10 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Resolve<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> Message for Resolve<I, S> {
-    const NAME: &'static str = "teatro.activator.resolve";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Resolve<I, S>> for ActivatorRequest<I, S> {
-    fn from(msg: Resolve<I, S>) -> Self {
-        Self::Resolve(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Resolve<I, S>> for ActivatorApi<I, S> {}
-
 /// The activation `generation` of `key` ended: the activator forgets it
 /// unless a newer one replaced it.
+#[derive(Message)]
+#[message(name = "teatro.activator.retired", reply = ())]
 pub struct Retired<I: GrainInterface> {
     /// The grain of the activation.
     pub key: I::Key,
@@ -177,22 +171,11 @@ impl<I: GrainInterface> fmt::Debug for Retired<I> {
     }
 }
 
-impl<I: GrainInterface> Message for Retired<I> {
-    const NAME: &'static str = "teatro.activator.retired";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Retired<I>> for ActivatorRequest<I, S> {
-    fn from(msg: Retired<I>) -> Self {
-        Self::Retired(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Retired<I>> for ActivatorApi<I, S> {}
-
 /// Retire every activation and start no more: each activation holds a
 /// clone of `done` until it ends, and every later [`Resolve`] is dropped
 /// unanswered.
+#[derive(Message)]
+#[message(name = "teatro.activator.drain", reply = ())]
 pub struct Drain<S: Silo> {
     /// Dropped by the activator, and by every activation once it ends.
     pub done: Done<S>,
@@ -203,19 +186,6 @@ impl<S: Silo> fmt::Debug for Drain<S> {
         f.write_str("Drain")
     }
 }
-
-impl<S: Silo> Message for Drain<S> {
-    const NAME: &'static str = "teatro.activator.drain";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Drain<S>> for ActivatorRequest<I, S> {
-    fn from(msg: Drain<S>) -> Self {
-        Self::Drain(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Drain<S>> for ActivatorApi<I, S> {}
 
 /// What the directory answered about a grain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +201,8 @@ pub enum Settlement<P> {
 }
 
 /// The directory answered a claim or a lookup of `key`.
+#[derive(Message)]
+#[message(name = "teatro.activator.settled", reply = ())]
 pub struct Settled<I: GrainInterface, S: Silo> {
     /// The grain asked about.
     pub key: I::Key,
@@ -247,21 +219,10 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Settled<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> Message for Settled<I, S> {
-    const NAME: &'static str = "teatro.activator.settled";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Settled<I, S>> for ActivatorRequest<I, S> {
-    fn from(msg: Settled<I, S>) -> Self {
-        Self::Settled(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Settled<I, S>> for ActivatorApi<I, S> {}
-
 /// The link to `peer` refused a message to `key`: forget that `peer` holds
 /// it.
+#[derive(Message)]
+#[message(name = "teatro.activator.evict", reply = ())]
 pub struct Evict<I: GrainInterface, S: Silo> {
     /// The grain.
     pub key: I::Key,
@@ -278,21 +239,10 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Evict<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> Message for Evict<I, S> {
-    const NAME: &'static str = "teatro.activator.evict";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Evict<I, S>> for ActivatorRequest<I, S> {
-    fn from(msg: Evict<I, S>) -> Self {
-        Self::Evict(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Evict<I, S>> for ActivatorApi<I, S> {}
-
 /// Another silo found that `peer` holds `key`: remember it, unless the
 /// grain runs or is being placed here.
+#[derive(Message)]
+#[message(name = "teatro.activator.relocated", reply = ())]
 pub struct Relocated<I: GrainInterface, S: Silo> {
     /// The grain.
     pub key: I::Key,
@@ -309,37 +259,12 @@ impl<I: GrainInterface, S: Silo> fmt::Debug for Relocated<I, S> {
     }
 }
 
-impl<I: GrainInterface, S: Silo> Message for Relocated<I, S> {
-    const NAME: &'static str = "teatro.activator.relocated";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Relocated<I, S>> for ActivatorRequest<I, S> {
-    fn from(msg: Relocated<I, S>) -> Self {
-        Self::Relocated(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Relocated<I, S>> for ActivatorApi<I, S> {}
-
 /// The silo could not renew its lease, so another silo may claim its
 /// grains: retire every activation, and forget where other silos hold
 /// grains. The next request claims its grain again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
+#[message(name = "teatro.activator.fence", reply = ())]
 pub struct Fence;
-
-impl Message for Fence {
-    const NAME: &'static str = "teatro.activator.fence";
-    type Reply = ();
-}
-
-impl<I: GrainInterface, S: Silo> From<Fence> for ActivatorRequest<I, S> {
-    fn from(msg: Fence) -> Self {
-        Self::Fence(msg)
-    }
-}
-
-impl<I: GrainInterface, S: Silo> Accepts<Fence> for ActivatorApi<I, S> {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {

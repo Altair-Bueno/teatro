@@ -6,9 +6,9 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use hashbrown::HashMap;
-use teatro::Accepts;
 use teatro::Grain;
 use teatro::GrainInterface;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -33,6 +33,15 @@ use crate::host::ReplySender;
 ///
 /// Both go through the same mailbox, so a call is always registered before
 /// its reply arrives.
+#[derive(GrainInterface)]
+#[interface(
+    name = "teatro.calls",
+    version = 1,
+    key = (),
+    request = CallsRequest<S>,
+    placement = SiloOnly,
+    bounds(S: Silo),
+)]
 pub struct CallsApi<S>(PhantomData<fn() -> S>);
 
 impl<S> fmt::Debug for CallsApi<S> {
@@ -41,15 +50,9 @@ impl<S> fmt::Debug for CallsApi<S> {
     }
 }
 
-impl<S: Silo> GrainInterface for CallsApi<S> {
-    const NAME: &'static str = "teatro.calls";
-    const VERSION: u16 = 1;
-    type Key = ();
-    type Request = CallsRequest<S>;
-    type Placement = SiloOnly;
-}
-
 /// Mailbox of [`CallsApi`].
+#[derive(Mailbox)]
+#[mailbox(interface = CallsApi<S>, local)]
 pub enum CallsRequest<S: Silo> {
     /// See [`Expect`].
     Expect(Expect<S>),
@@ -71,6 +74,8 @@ impl<S: Silo> fmt::Debug for CallsRequest<S> {
 
 /// A call `id` is about to leave: its reply, decoded with `decode`, goes to
 /// `reply`, unless it arrives after `until`.
+#[derive(Message)]
+#[message(name = "teatro.calls.expect", reply = ())]
 pub struct Expect<S: Silo> {
     /// Correlation id of the call.
     pub id: u64,
@@ -91,22 +96,10 @@ impl<S: Silo> fmt::Debug for Expect<S> {
     }
 }
 
-impl<S: Silo> Message for Expect<S> {
-    const NAME: &'static str = "teatro.calls.expect";
-    type Reply = ();
-}
-
-impl<S: Silo> From<Expect<S>> for CallsRequest<S> {
-    fn from(msg: Expect<S>) -> Self {
-        Self::Expect(msg)
-    }
-}
-
-impl<S: Silo> Accepts<Expect<S>> for CallsApi<S> {}
-
 /// The reply to call `id` arrived: its encoding, or `None` when the call
 /// produced none.
-#[derive(Debug)]
+#[derive(Debug, Message)]
+#[message(name = "teatro.calls.answer", reply = (), bounds(B: 'static))]
 pub struct Answer<B> {
     /// Correlation id of the call.
     pub id: u64,
@@ -114,38 +107,13 @@ pub struct Answer<B> {
     pub reply: Option<B>,
 }
 
-impl<B: 'static> Message for Answer<B> {
-    const NAME: &'static str = "teatro.calls.answer";
-    type Reply = ();
-}
-
-impl<S: Silo> From<Answer<BufferOf<S>>> for CallsRequest<S> {
-    fn from(msg: Answer<BufferOf<S>>) -> Self {
-        Self::Answer(msg)
-    }
-}
-
-impl<S: Silo> Accepts<Answer<BufferOf<S>>> for CallsApi<S> {}
-
 /// Call `id` never left: stop waiting for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
+#[message(name = "teatro.calls.forget", reply = ())]
 pub struct Forget {
     /// Correlation id of the call.
     pub id: u64,
 }
-
-impl Message for Forget {
-    const NAME: &'static str = "teatro.calls.forget";
-    type Reply = ();
-}
-
-impl<S: Silo> From<Forget> for CallsRequest<S> {
-    fn from(msg: Forget) -> Self {
-        Self::Forget(msg)
-    }
-}
-
-impl<S: Silo> Accepts<Forget> for CallsApi<S> {}
 
 struct Pending<S: Silo> {
     reply: ReplySender<S>,

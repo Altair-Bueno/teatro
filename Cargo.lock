@@ -1002,7 +1002,6 @@ dependencies = [
  "clap",
  "embedded-hal-async",
  "etcd-client",
- "example-cloud-to-things-api",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
@@ -1024,14 +1023,6 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "turso",
-]
-
-[[package]]
-name = "example-cloud-to-things-api"
-version = "0.1.0"
-dependencies = [
- "serde",
- "teatro",
 ]
 
 [[package]]
@@ -3136,7 +3127,6 @@ version = "0.1.0"
 dependencies = [
  "bon",
  "bytes",
- "duplicate",
  "etcd-client",
  "postcard",
  "rcgen",
@@ -3167,7 +3157,6 @@ dependencies = [
  "async-nats",
  "bon",
  "bytes",
- "duplicate",
  "etcd-client",
  "futures-timer",
  "futures-util",
@@ -3204,7 +3193,6 @@ dependencies = [
 name = "teatro-std"
 version = "0.1.0"
 dependencies = [
- "duplicate",
  "futures-executor",
  "futures-timer",
  "futures-util",
@@ -3227,7 +3215,6 @@ dependencies = [
 name = "teatro-tokio"
 version = "0.1.0"
 dependencies = [
- "duplicate",
  "futures-executor",
  "postcard",
  "serde",
@@ -3243,7 +3230,6 @@ version = "0.1.0"
 dependencies = [
  "bon",
  "bytes",
- "duplicate",
  "postcard",
  "prost",
  "protoc-bin-vendored",
@@ -3266,7 +3252,6 @@ name = "teatro-turso"
 version = "0.1.0"
 dependencies = [
  "bon",
- "duplicate",
  "futures-executor",
  "pollster",
  "postcard",

@@ -46,6 +46,7 @@ use teatro::InterfaceId;
 use teatro::LocalCaller;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::Messenger;
 use teatro::NoReply;
@@ -217,6 +218,16 @@ impl<T: Topic, J: Accepts<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> {
 
 /// The way from this silo to the subscribers of the streams of topic `T`,
 /// whatever their type: one pinned grain per silo, serving every stream.
+#[derive(GrainInterface)]
+#[interface(
+    name = "teatro.stream.fanout",
+    version = 1,
+    params = &[InterfaceId::of::<TopicApi<T>>()],
+    key = T::Key,
+    request = FanoutRequest<T>,
+    placement = SiloOnly,
+    bounds(T: Topic),
+)]
 pub struct FanoutApi<T>(PhantomData<fn() -> T>);
 
 impl<T> fmt::Debug for FanoutApi<T> {
@@ -225,16 +236,9 @@ impl<T> fmt::Debug for FanoutApi<T> {
     }
 }
 
-impl<T: Topic> GrainInterface for FanoutApi<T> {
-    const NAME: &'static str = "teatro.stream.fanout";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<TopicApi<T>>()];
-    type Key = T::Key;
-    type Request = FanoutRequest<T>;
-    type Placement = SiloOnly;
-}
-
 /// Mailbox of [`FanoutApi`].
+#[derive(Mailbox)]
+#[mailbox(interface = FanoutApi<T>, local)]
 pub enum FanoutRequest<T: Topic> {
     /// See [`Spread`].
     Spread(Spread<T>),
@@ -252,6 +256,8 @@ impl<T: Topic> fmt::Debug for FanoutRequest<T> {
 }
 
 /// Pass `item` on to the subscribers of every type in `types`.
+#[derive(Message)]
+#[message(name = "teatro.stream.fanout.spread", reply = ())]
 pub struct Spread<T: Topic> {
     item: T::Item,
     types: Vec<SubscriberType>,
@@ -265,36 +271,11 @@ impl<T: Topic> fmt::Debug for Spread<T> {
     }
 }
 
-impl<T: Topic> Message for Spread<T> {
-    const NAME: &'static str = "teatro.stream.fanout.spread";
-    type Reply = ();
-}
-
-impl<T: Topic> From<Spread<T>> for FanoutRequest<T> {
-    fn from(msg: Spread<T>) -> Self {
-        Self::Spread(msg)
-    }
-}
-
-impl<T: Topic> Accepts<Spread<T>> for FanoutApi<T> {}
-
 /// Whether items can get from this silo to subscribers of this type: the silo
 /// knows the type, or has peers that may.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "teatro.stream.fanout.reaches", reply = bool)]
 pub struct Reaches(SubscriberType);
-
-impl Message for Reaches {
-    const NAME: &'static str = "teatro.stream.fanout.reaches";
-    type Reply = bool;
-}
-
-impl<T: Topic> From<Reaches> for FanoutRequest<T> {
-    fn from(msg: Reaches) -> Self {
-        Self::Reaches(msg)
-    }
-}
-
-impl<T: Topic> Accepts<Reaches> for FanoutApi<T> {}
 
 /// Builds the task handing an item of a stream to the subscribers of one
 /// type.

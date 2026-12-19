@@ -29,6 +29,7 @@ use core::num::NonZeroU128;
 use core::pin::pin;
 use core::time::Duration;
 
+use duplicate::duplicate;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
@@ -44,6 +45,7 @@ use teatro::LocalCaller;
 use teatro::LocalForKey;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
+use teatro::Mailbox;
 use teatro::Message;
 use teatro::NextTo;
 use teatro::NoReply;
@@ -59,8 +61,6 @@ use teatro::Worker;
 use teatro::runtime::Access;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::DecodeError;
-use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -163,75 +163,72 @@ pub const CONFLICTING: u32 = 14;
 /// Key of the only bus the suite pins.
 pub const BUS: u32 = 1;
 
-macro_rules! message {
-    ($name:ident $(($($field:ty),*))?, $wire:literal, $reply:ty $(, ttl = $ttl:expr)?) => {
-        #[doc = concat!("Suite message `", $wire, "`.")]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct $name $(($(pub $field),*))?;
-
-        impl Message for $name {
-            const NAME: &'static str = $wire;
-            $(const TTL: Option<Duration> = Some($ttl);)?
-            type Reply = $reply;
-        }
-    };
-}
-
 pub mod timers;
 
-macro_rules! mailbox {
-    ($interface:ident, $request:ident { $($message:ident),* $(,)? }) => {
-        #[doc = concat!("Mailbox of [`", stringify!($interface), "`].")]
-        #[derive(Debug)]
-        pub enum $request {
-            $(
-                #[doc = concat!("See [`", stringify!($message), "`].")]
-                $message($message),
-            )*
-        }
+/// Suite message `kit.counter.add`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.add", reply = u32)]
+pub struct Add(pub u32);
 
-        $(
-            impl From<$message> for $request {
-                fn from(msg: $message) -> Self {
-                    Self::$message(msg)
-                }
-            }
+/// Suite message `kit.counter.get`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.get", reply = u32)]
+pub struct Get;
 
-            impl Accepts<$message> for $interface {}
-        )*
-    };
-}
+/// Suite message `kit.counter.fail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.fail", reply = ())]
+pub struct Fail;
 
-message!(Add(u32), "kit.counter.add", u32);
-message!(Get, "kit.counter.get", u32);
-message!(Fail, "kit.counter.fail", ());
-message!(Stash(u32), "kit.counter.stash", u32);
-message!(Note(u32), "kit.counter.note", u32);
-message!(Slow(Duration), "kit.counter.slow", u32);
-message!(Busy(Duration), "kit.counter.busy", ());
-message!(
-    Expiring,
-    "kit.counter.expiring",
-    (),
-    ttl = Duration::from_millis(50)
-);
-message!(Activations, "kit.counter.activations", u32);
-message!(Poke(u32), "kit.counter.poke", ());
-message!(Survey(u32), "kit.counter.survey", ());
-message!(
-    LastReport,
-    "kit.counter.last_report",
-    Option<Result<u32, NoReply>>
-);
+/// Suite message `kit.counter.stash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.stash", reply = u32)]
+pub struct Stash(pub u32);
+
+/// Suite message `kit.counter.note`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.note", reply = u32)]
+pub struct Note(pub u32);
+
+/// Suite message `kit.counter.slow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.slow", reply = u32)]
+pub struct Slow(pub Duration);
+
+/// Suite message `kit.counter.busy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.busy", reply = ())]
+pub struct Busy(pub Duration);
+
+/// Suite message `kit.counter.expiring`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.expiring", reply = (), ttl = Duration::from_millis(50))]
+pub struct Expiring;
+
+/// Suite message `kit.counter.activations`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.activations", reply = u32)]
+pub struct Activations;
+
+/// Suite message `kit.counter.poke`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.poke", reply = ())]
+pub struct Poke(pub u32);
+
+/// Suite message `kit.counter.survey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.survey", reply = ())]
+pub struct Survey(pub u32);
+
+/// Suite message `kit.counter.last_report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.last_report", reply = Option<Result<u32, NoReply>>)]
+pub struct LastReport;
 
 /// Outcome of a [`Survey`]: the count of the surveyed counter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.reported", reply = ())]
 pub struct Reported(pub u32, pub Result<u32, NoReply>);
-
-impl Message for Reported {
-    const NAME: &'static str = "kit.counter.reported";
-    type Reply = ();
-}
 
 impl Outcome<Get> for Reported {
     type Context = u32;
@@ -243,8 +240,15 @@ impl From<(u32, Result<u32, NoReply>)> for Reported {
     }
 }
 
-message!(Listen(u32), "kit.counter.listen", bool);
-message!(Unlisten(u32), "kit.counter.unlisten", bool);
+/// Suite message `kit.counter.listen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.listen", reply = bool)]
+pub struct Listen(pub u32);
+
+/// Suite message `kit.counter.unlisten`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.unlisten", reply = bool)]
+pub struct Unlisten(pub u32);
 
 /// Numbers ticked on streams keyed by number.
 #[derive(Debug)]
@@ -258,13 +262,9 @@ impl Topic for Ticks {
 
 /// An item of [`Ticks`] a counter listens to, added to its count; the
 /// context is the counter's own key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.counter.heard", reply = ())]
 pub struct Heard(pub u32, pub u32);
-
-impl Message for Heard {
-    const NAME: &'static str = "kit.counter.heard";
-    type Reply = ();
-}
 
 impl Delivery<Ticks> for Heard {
     type Context = u32;
@@ -277,39 +277,62 @@ impl From<(u32, u32)> for Heard {
 }
 
 /// A virtual counter.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "kit.counter",
+    version = 1,
+    key = u32,
+    request = CounterRequest,
+    placement = Anywhere,
+)]
 pub enum CounterApi {}
 
-impl GrainInterface for CounterApi {
-    const NAME: &'static str = "kit.counter";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = CounterRequest;
-    type Placement = Anywhere;
+/// Mailbox of [`CounterApi`].
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = CounterApi)]
+pub enum CounterRequest {
+    /// See [`Add`].
+    Add(Add),
+    /// See [`Get`].
+    Get(Get),
+    /// See [`Fail`].
+    Fail(Fail),
+    /// See [`Stash`].
+    #[mailbox(local)]
+    Stash(Stash),
+    /// See [`Note`].
+    #[mailbox(local)]
+    Note(Note),
+    /// See [`Slow`].
+    #[mailbox(local)]
+    Slow(Slow),
+    /// See [`Busy`].
+    #[mailbox(local)]
+    Busy(Busy),
+    /// See [`Expiring`].
+    #[mailbox(local)]
+    Expiring(Expiring),
+    /// See [`Activations`].
+    Activations(Activations),
+    /// See [`Poke`].
+    Poke(Poke),
+    /// See [`Survey`].
+    Survey(Survey),
+    /// See [`Reported`].
+    #[mailbox(outcome = Get)]
+    Reported(Reported),
+    /// See [`LastReport`].
+    LastReport(LastReport),
+    /// See [`Listen`].
+    Listen(Listen),
+    /// See [`Unlisten`].
+    Unlisten(Unlisten),
+    /// See [`Heard`].
+    Heard(Heard),
+    /// See [`Activated`].
+    #[mailbox(local)]
+    Activated(Activated),
 }
-
-mailbox!(
-    CounterApi,
-    CounterRequest {
-        Add,
-        Get,
-        Fail,
-        Stash,
-        Note,
-        Slow,
-        Busy,
-        Expiring,
-        Activations,
-        Poke,
-        Survey,
-        Reported,
-        LastReport,
-        Listen,
-        Unlisten,
-        Heard,
-        Activated,
-    }
-);
 
 /// State of a counter.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -579,22 +602,36 @@ where
     }
 }
 
-message!(Total, "kit.worker.total", u32);
-message!(Mutate, "kit.worker.mutate", ());
+/// Suite message `kit.worker.total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.worker.total", reply = u32)]
+pub struct Total;
+
+/// Suite message `kit.worker.mutate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.worker.mutate", reply = ())]
+pub struct Mutate;
 
 /// A stateless worker reading counters.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "kit.worker",
+    version = 1,
+    key = u32,
+    request = WorkerRequest,
+    placement = Worker,
+)]
 pub enum WorkerApi {}
 
-impl GrainInterface for WorkerApi {
-    const NAME: &'static str = "kit.worker";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = WorkerRequest;
-    type Placement = Worker;
+/// Mailbox of [`WorkerApi`].
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = WorkerApi, local)]
+pub enum WorkerRequest {
+    /// See [`Total`].
+    Total(Total),
+    /// See [`Mutate`].
+    Mutate(Mutate),
 }
-
-mailbox!(WorkerApi, WorkerRequest { Total, Mutate });
 
 /// Reads the counter sharing its key, awaiting the reply in its turn.
 #[derive(Debug, Default)]
@@ -651,21 +688,29 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder<Kit
     }
 }
 
-message!(Sense, "kit.bus.sense", u32);
+/// Suite message `kit.bus.sense`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.bus.sense", reply = u32)]
+pub struct Sense;
 
 /// A capability pinned per key.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "kit.bus",
+    version = 1,
+    key = u32,
+    request = BusRequest,
+    placement = SiloOnly,
+)]
 pub enum BusApi {}
 
-impl GrainInterface for BusApi {
-    const NAME: &'static str = "kit.bus";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = BusRequest;
-    type Placement = SiloOnly;
+/// Mailbox of [`BusApi`].
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = BusApi, local)]
+pub enum BusRequest {
+    /// See [`Sense`].
+    Sense(Sense),
 }
-
-mailbox!(BusApi, BusRequest { Sense });
 
 /// Answers [`Sense`] with ten times its key.
 #[derive(Debug)]
@@ -703,21 +748,29 @@ impl<C: teatro::Activation<Interface = BusApi>, R: Respond<Sense>> LocalDispatch
     }
 }
 
-message!(Name(Duration), "kit.echo.name", u32);
+/// Suite message `kit.echo.name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.echo.name", reply = u32)]
+pub struct Name(pub Duration);
 
 /// A capability one pinned grain serves for every key.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "kit.echo",
+    version = 1,
+    key = u32,
+    request = EchoRequest,
+    placement = SiloOnly,
+)]
 pub enum EchoApi {}
 
-impl GrainInterface for EchoApi {
-    const NAME: &'static str = "kit.echo";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = EchoRequest;
-    type Placement = SiloOnly;
+/// Mailbox of [`EchoApi`].
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = EchoApi, local)]
+pub enum EchoRequest {
+    /// See [`Name`].
+    Name(Name),
 }
-
-mailbox!(EchoApi, EchoRequest { Name });
 
 /// Answers [`Name`] with its key, after a while, in read turns.
 #[derive(Debug)]
@@ -758,22 +811,36 @@ impl<B: Binding> LocalDispatch<Cx<Kit<B>, EchoApi>, Responder<Kit<B>, EchoApi>> 
     }
 }
 
-message!(Measure, "kit.meter.measure", u32);
-message!(Peek, "kit.meter.peek", u32);
+/// Suite message `kit.meter.measure`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.meter.measure", reply = u32)]
+pub struct Measure;
+
+/// Suite message `kit.meter.peek`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.meter.peek", reply = u32)]
+pub struct Peek;
 
 /// A virtual grain placed next to its bus.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "kit.meter",
+    version = 1,
+    key = u32,
+    request = MeterRequest,
+    placement = NextTo<BusApi>,
+)]
 pub enum MeterApi {}
 
-impl GrainInterface for MeterApi {
-    const NAME: &'static str = "kit.meter";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = MeterRequest;
-    type Placement = NextTo<BusApi>;
+/// Mailbox of [`MeterApi`].
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = MeterApi, local)]
+pub enum MeterRequest {
+    /// See [`Measure`].
+    Measure(Measure),
+    /// See [`Peek`].
+    Peek(Peek),
 }
-
-mailbox!(MeterApi, MeterRequest { Measure, Peek });
 
 /// Reads its bus and keeps the last reading.
 #[derive(Debug, Default, Clone)]
@@ -825,18 +892,23 @@ impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder<Kit<
 }
 
 /// An interface no grain is registered for.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "kit.nobody",
+    version = 1,
+    key = u32,
+    request = NobodyRequest,
+    placement = Anywhere,
+)]
 pub enum NobodyApi {}
 
-impl GrainInterface for NobodyApi {
-    const NAME: &'static str = "kit.nobody";
-    const VERSION: u16 = 1;
-    type Key = u32;
-    type Request = NobodyRequest;
-    type Placement = Anywhere;
+/// Mailbox of [`NobodyApi`].
+#[derive(Debug, Mailbox)]
+#[mailbox(interface = NobodyApi, local)]
+pub enum NobodyRequest {
+    /// See [`Get`].
+    Get(Get),
 }
-
-mailbox!(NobodyApi, NobodyRequest { Get });
 
 /// The silo the suite runs.
 pub struct Kit<B: Binding> {
@@ -930,19 +1002,7 @@ impl<B: Binding> Silo for Kit<B> {
     }
 }
 
-macro_rules! routes {
-    ($($interface:ty => $field:ident),* $(,)?) => {
-        $(
-            impl<B: Binding> Route<$interface> for Kit<B> {
-                fn host(&self) -> &Host<$interface, Self> {
-                    &self.$field
-                }
-            }
-        )*
-    };
-}
-
-routes! {
+crate::routes!(impl<B: Binding> Kit<B> {
     SpawnApi<LocalTask> => spawner,
     CounterApi => counters,
     StoreApi<Counter> => counter_store,
@@ -959,7 +1019,7 @@ routes! {
     FanoutApi<Ticks> => tick_fanout,
     TickCounters => tick_counters,
     StoreApi<Subscribers<Ticks, CounterApi, Heard>> => tick_counter_store,
-}
+});
 
 /// Capacities of the suite silo, to run scenarios against small mailboxes.
 #[derive(Debug, Clone, Copy)]
@@ -1959,80 +2019,6 @@ impl<T: KitWire> Decode<T> for KitCodec {
     }
 }
 
-/// Decode message `M` into the mailbox `R` when `message` names it.
-fn decode_as<M, R>(
-    message: Fingerprint,
-    payload: &[u8],
-) -> Option<Result<R, DecodeError<Unreadable>>>
-where
-    M: Message + KitWire,
-    R: From<M>,
-{
-    (message == Fingerprint::message::<M>()).then(|| {
-        KitCodec
-            .decode(payload)
-            .map(R::from)
-            .map_err(DecodeError::Codec)
-    })
-}
-
-impl DecodeRequest<KitCodec> for CounterApi {
-    fn decode_request(
-        _: &KitCodec,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<CounterRequest, DecodeError<Unreadable>> {
-        decode_as::<Add, _>(message, payload)
-            .or_else(|| decode_as::<Get, _>(message, payload))
-            .or_else(|| decode_as::<Fail, _>(message, payload))
-            .or_else(|| decode_as::<Activations, _>(message, payload))
-            .or_else(|| decode_as::<Poke, _>(message, payload))
-            .or_else(|| decode_as::<Survey, _>(message, payload))
-            .or_else(|| decode_as::<LastReport, _>(message, payload))
-            .or_else(|| decode_as::<Listen, _>(message, payload))
-            .or_else(|| decode_as::<Unlisten, _>(message, payload))
-            .or_else(|| decode_as::<Heard, _>(message, payload))
-            .unwrap_or(Err(DecodeError::UnknownMessage))
-    }
-
-    fn message_name(message: Fingerprint) -> Option<&'static str> {
-        [
-            message.name_of::<Add>(),
-            message.name_of::<Get>(),
-            message.name_of::<Fail>(),
-            message.name_of::<Activations>(),
-            message.name_of::<Poke>(),
-            message.name_of::<Survey>(),
-            message.name_of::<LastReport>(),
-            message.name_of::<Listen>(),
-            message.name_of::<Unlisten>(),
-            message.name_of::<Heard>(),
-            message.name_of::<Reported>(),
-        ]
-        .into_iter()
-        .flatten()
-        .next()
-    }
-
-    fn decode_outcome(
-        _: &KitCodec,
-        message: Fingerprint,
-        context: &[u8],
-        reply: Option<&[u8]>,
-    ) -> Result<CounterRequest, DecodeError<Unreadable>> {
-        if message != Fingerprint::message::<Reported>() {
-            return Err(DecodeError::UnknownMessage);
-        }
-        let unreadable = DecodeError::Codec(Unreadable);
-        let from = u32::read(context).ok_or(unreadable)?;
-        let count = match reply {
-            Some(reply) => Ok(u32::read(reply).ok_or(unreadable)?),
-            None => Err(NoReply),
-        };
-        Ok(Reported(from, count).into())
-    }
-}
-
 /// Address of a silo of the suite's cluster.
 pub type KitPeer = u8;
 
@@ -2055,26 +2041,21 @@ impl Cluster for KitCluster {
 
 /// The directory of the suite's cluster, shared by its silos and keyed by
 /// the silo asking.
-#[derive(Debug)]
+#[derive(Debug, GrainInterface)]
+#[interface(
+    name = "kit.claims",
+    version = 1,
+    key = KitPeer,
+    request = KitClaimsRequest,
+    placement = SiloOnly,
+)]
 pub enum KitClaimsApi {}
-
-impl GrainInterface for KitClaimsApi {
-    const NAME: &'static str = "kit.claims";
-    const VERSION: u16 = 1;
-    type Key = KitPeer;
-    type Request = KitClaimsRequest;
-    type Placement = SiloOnly;
-}
 
 /// Take the suite's directory down, or bring it back: while down, every
 /// directory request fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.claims.outage", reply = ())]
 pub struct Outage(pub bool);
-
-impl Message for Outage {
-    const NAME: &'static str = "kit.claims.outage";
-    type Reply = ();
-}
 
 /// End the lease of the silo `0`, as an operator revoking it would: its
 /// claims and advertisements are dropped, and its next renewal is answered
@@ -2286,75 +2267,75 @@ impl KitClaims {
     }
 }
 
-macro_rules! claims_dispatch {
-    ($dispatch:ident, [$($send:tt)*]) => {
-        impl<C, R> $dispatch<C, R> for KitClaims
-        where
-            C: teatro::Activation<Interface = KitClaimsApi>,
-            R: Respond<Renew>
-                + Respond<Advertise<Vec<u8>>>
-                + Respond<Claim<Vec<u8>, KitPeer>>
-                + Respond<Release<Vec<u8>>>
-                + Respond<Locate<Vec<u8>, KitPeer>>
-                + Respond<Outage>
-                + Respond<Lapse>
-                + Respond<Hang>
-                + Respond<Hung>,
-        {
-            fn access(_: &KitClaimsRequest) -> Access {
-                Access::Write
-            }
-
-            fn dispatch(
-                &mut self,
-                request: KitClaimsRequest,
-                cx: &mut C,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                ready(match request {
-                    KitClaimsRequest::Outage(Outage(down)) => {
-                        self.down = down;
-                        Respond::<Outage>::respond(responder, ());
-                        Ok(())
-                    }
-                    KitClaimsRequest::Lapse(Lapse(asking)) => {
-                        self.claims.retain(|&(_, _, holder)| holder != asking);
-                        self.advertised.retain(|&(_, _, peer, _)| peer != asking);
-                        self.lapsed.push(asking);
-                        Respond::<Lapse>::respond(responder, ());
-                        Ok(())
-                    }
-                    KitClaimsRequest::Hang(Hang(asking)) => {
-                        self.hung.push(asking);
-                        Respond::<Hang>::respond(responder, ());
-                        Ok(())
-                    }
-                    KitClaimsRequest::Hung(Hung(asking)) => {
-                        Respond::<Hung>::respond(responder, self.hung.contains(&asking));
-                        Ok(())
-                    }
-                    KitClaimsRequest::Directory(_) if self.down => Err(NoReply),
-                    KitClaimsRequest::Directory(request) => {
-                        self.handle(*cx.id().key(), request, responder);
-                        Ok(())
-                    }
-                })
-            }
-
-            fn query(
-                &self,
-                request: KitClaimsRequest,
-                _: &mut C,
-                _: &mut R,
-            ) -> impl Future<Output = Result<Result<(), NoReply>, KitClaimsRequest>> $($send)* {
-                ready(Err(request))
-            }
+duplicate! {
+    [
+        dispatch_trait maybe_send;
+        [LocalDispatch] [];
+        [Dispatch] [+ Send];
+    ]
+    impl<C, R> dispatch_trait<C, R> for KitClaims
+    where
+        C: teatro::Activation<Interface = KitClaimsApi>,
+        R: Respond<Renew>
+            + Respond<Advertise<Vec<u8>>>
+            + Respond<Claim<Vec<u8>, KitPeer>>
+            + Respond<Release<Vec<u8>>>
+            + Respond<Locate<Vec<u8>, KitPeer>>
+            + Respond<Outage>
+            + Respond<Lapse>
+            + Respond<Hang>
+            + Respond<Hung>,
+    {
+        fn access(_: &KitClaimsRequest) -> Access {
+            Access::Write
         }
-    };
-}
 
-claims_dispatch!(LocalDispatch, []);
-claims_dispatch!(Dispatch, [+ Send]);
+        fn dispatch(
+            &mut self,
+            request: KitClaimsRequest,
+            cx: &mut C,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            ready(match request {
+                KitClaimsRequest::Outage(Outage(down)) => {
+                    self.down = down;
+                    Respond::<Outage>::respond(responder, ());
+                    Ok(())
+                }
+                KitClaimsRequest::Lapse(Lapse(asking)) => {
+                    self.claims.retain(|&(_, _, holder)| holder != asking);
+                    self.advertised.retain(|&(_, _, peer, _)| peer != asking);
+                    self.lapsed.push(asking);
+                    Respond::<Lapse>::respond(responder, ());
+                    Ok(())
+                }
+                KitClaimsRequest::Hang(Hang(asking)) => {
+                    self.hung.push(asking);
+                    Respond::<Hang>::respond(responder, ());
+                    Ok(())
+                }
+                KitClaimsRequest::Hung(Hung(asking)) => {
+                    Respond::<Hung>::respond(responder, self.hung.contains(&asking));
+                    Ok(())
+                }
+                KitClaimsRequest::Directory(_) if self.down => Err(NoReply),
+                KitClaimsRequest::Directory(request) => {
+                    self.handle(*cx.id().key(), request, responder);
+                    Ok(())
+                }
+            })
+        }
+
+        fn query(
+            &self,
+            request: KitClaimsRequest,
+            _: &mut C,
+            _: &mut R,
+        ) -> impl Future<Output = Result<Result<(), NoReply>, KitClaimsRequest>> maybe_send {
+            ready(Err(request))
+        }
+    }
+}
 
 /// A silo's view of the suite's directory: it asks [`KitClaims`] as the
 /// silo `me`.
@@ -2378,84 +2359,84 @@ impl KitDirectory {
     }
 }
 
-macro_rules! directory_dispatch {
-    ($dispatch:ident, $on_silo:ident, [$($send:tt)*], [$($bounds:tt)*]) => {
-        impl<C, R> $dispatch<C, R> for KitDirectory
-        where
-            C: $on_silo<KitClaimsApi, Renew>
-                + $on_silo<KitClaimsApi, Hung>
-                + $on_silo<KitClaimsApi, Advertise<Vec<u8>>>
-                + $on_silo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>
-                + $on_silo<KitClaimsApi, Release<Vec<u8>>>
-                + $on_silo<KitClaimsApi, Locate<Vec<u8>, KitPeer>>
-                $($bounds)*,
-            R: Respond<Renew>
-                + Respond<Advertise<Vec<u8>>>
-                + Respond<Claim<Vec<u8>, KitPeer>>
-                + Respond<Release<Vec<u8>>>
-                + Respond<Locate<Vec<u8>, KitPeer>>
-                $($bounds)*,
-        {
-            fn access(_: &DirectoryRequest<Vec<u8>, KitPeer>) -> Access {
-                Access::Write
-            }
+duplicate! {
+    [
+        dispatch_trait on_silo_trait maybe_send shared_bounds;
+        [LocalDispatch] [LocalOnSilo] [] [];
+        [Dispatch] [OnSilo] [+ Send] [+ Send];
+    ]
+    impl<C, R> dispatch_trait<C, R> for KitDirectory
+    where
+        C: on_silo_trait<KitClaimsApi, Renew>
+            + on_silo_trait<KitClaimsApi, Hung>
+            + on_silo_trait<KitClaimsApi, Advertise<Vec<u8>>>
+            + on_silo_trait<KitClaimsApi, Claim<Vec<u8>, KitPeer>>
+            + on_silo_trait<KitClaimsApi, Release<Vec<u8>>>
+            + on_silo_trait<KitClaimsApi, Locate<Vec<u8>, KitPeer>>
+            shared_bounds,
+        R: Respond<Renew>
+            + Respond<Advertise<Vec<u8>>>
+            + Respond<Claim<Vec<u8>, KitPeer>>
+            + Respond<Release<Vec<u8>>>
+            + Respond<Locate<Vec<u8>, KitPeer>>
+            shared_bounds,
+    {
+        fn access(_: &DirectoryRequest<Vec<u8>, KitPeer>) -> Access {
+            Access::Write
+        }
 
-            fn dispatch(
-                &mut self,
-                request: DirectoryRequest<Vec<u8>, KitPeer>,
-                cx: &mut C,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                let me = self.me;
-                async move {
-                    match request {
-                        DirectoryRequest::Renew(msg) => {
-                            if $on_silo::<KitClaimsApi, _>::call_local(cx, &me, Hung(me)).await? {
-                                pending::<()>().await;
-                            }
-                            let renewal =
-                                $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                            Respond::<Renew>::respond(responder, renewal);
+        fn dispatch(
+            &mut self,
+            request: DirectoryRequest<Vec<u8>, KitPeer>,
+            cx: &mut C,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            let me = self.me;
+            async move {
+                match request {
+                    DirectoryRequest::Renew(msg) => {
+                        if on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me)).await? {
+                            pending::<()>().await;
                         }
-                        DirectoryRequest::Advertise(msg) => {
-                            let renewal =
-                                $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                            Respond::<Advertise<Vec<u8>>>::respond(responder, renewal);
-                        }
-                        DirectoryRequest::Claim(msg) => {
-                            let outcome =
-                                $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                            Respond::<Claim<Vec<u8>, KitPeer>>::respond(responder, outcome);
-                        }
-                        DirectoryRequest::Release(msg) => {
-                            $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                            Respond::<Release<Vec<u8>>>::respond(responder, ());
-                        }
-                        DirectoryRequest::Locate(msg) => {
-                            let found =
-                                $on_silo::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
-                            Respond::<Locate<Vec<u8>, KitPeer>>::respond(responder, found);
-                        }
+                        let renewal =
+                            on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                        Respond::<Renew>::respond(responder, renewal);
                     }
-                    Ok(())
+                    DirectoryRequest::Advertise(msg) => {
+                        let renewal =
+                            on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                        Respond::<Advertise<Vec<u8>>>::respond(responder, renewal);
+                    }
+                    DirectoryRequest::Claim(msg) => {
+                        let outcome =
+                            on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                        Respond::<Claim<Vec<u8>, KitPeer>>::respond(responder, outcome);
+                    }
+                    DirectoryRequest::Release(msg) => {
+                        on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                        Respond::<Release<Vec<u8>>>::respond(responder, ());
+                    }
+                    DirectoryRequest::Locate(msg) => {
+                        let found =
+                            on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await?;
+                        Respond::<Locate<Vec<u8>, KitPeer>>::respond(responder, found);
+                    }
                 }
-            }
-
-            fn query(
-                &self,
-                request: DirectoryRequest<Vec<u8>, KitPeer>,
-                _: &mut C,
-                _: &mut R,
-            ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<Vec<u8>, KitPeer>>>
-                   $($send)* {
-                ready(Err(request))
+                Ok(())
             }
         }
-    };
-}
 
-directory_dispatch!(LocalDispatch, LocalOnSilo, [], []);
-directory_dispatch!(Dispatch, OnSilo, [+ Send], [+ Send]);
+        fn query(
+            &self,
+            request: DirectoryRequest<Vec<u8>, KitPeer>,
+            _: &mut C,
+            _: &mut R,
+        ) -> impl Future<Output = Result<Result<(), NoReply>, DirectoryRequest<Vec<u8>, KitPeer>>>
+               maybe_send {
+            ready(Err(request))
+        }
+    }
+}
 
 /// Frames on their way to one silo of the suite's cluster.
 pub type KitFrames<B> = <<B as Binding>::Channels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
@@ -2501,44 +2482,44 @@ impl<B: Binding> KitLink<B> {
     }
 }
 
-macro_rules! link_dispatch {
-    ($dispatch:ident, [$($send:tt)*], [$($bounds:tt)*]) => {
-        impl<B, C, R> $dispatch<C, R> for KitLink<B>
-        where
-            B: Binding,
-            C: teatro::Activation<Interface = LinkApi<Vec<u8>, KitPeer>>,
-            R: Respond<Transmit<Vec<u8>, KitPeer>>,
-            $($bounds)*
-        {
-            fn access(_: &Transmit<Vec<u8>, KitPeer>) -> Access {
-                Access::Write
-            }
-
-            fn dispatch(
-                &mut self,
-                Transmit(frame): Transmit<Vec<u8>, KitPeer>,
-                cx: &mut C,
-                responder: &mut R,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                let sent = self.transmit(*cx.id().key(), frame);
-                Respond::<Transmit<Vec<u8>, KitPeer>>::respond(responder, sent);
-                ready(Ok(()))
-            }
-
-            fn query(
-                &self,
-                request: Transmit<Vec<u8>, KitPeer>,
-                _: &mut C,
-                _: &mut R,
-            ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Vec<u8>, KitPeer>>> $($send)* {
-                ready(Err(request))
-            }
+duplicate! {
+    [
+        dispatch_trait maybe_send shared_bounds;
+        [LocalDispatch] [] [];
+        [Dispatch] [+ Send] [KitFrames<B>: Send + Sync,];
+    ]
+    impl<B, C, R> dispatch_trait<C, R> for KitLink<B>
+    where
+        B: Binding,
+        C: teatro::Activation<Interface = LinkApi<Vec<u8>, KitPeer>>,
+        R: Respond<Transmit<Vec<u8>, KitPeer>>,
+        shared_bounds
+    {
+        fn access(_: &Transmit<Vec<u8>, KitPeer>) -> Access {
+            Access::Write
         }
-    };
-}
 
-link_dispatch!(LocalDispatch, [], []);
-link_dispatch!(Dispatch, [+ Send], [KitFrames<B>: Send + Sync,]);
+        fn dispatch(
+            &mut self,
+            Transmit(frame): Transmit<Vec<u8>, KitPeer>,
+            cx: &mut C,
+            responder: &mut R,
+        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+            let sent = self.transmit(*cx.id().key(), frame);
+            Respond::<Transmit<Vec<u8>, KitPeer>>::respond(responder, sent);
+            ready(Ok(()))
+        }
+
+        fn query(
+            &self,
+            request: Transmit<Vec<u8>, KitPeer>,
+            _: &mut C,
+            _: &mut R,
+        ) -> impl Future<Output = Result<Result<(), Infallible>, Transmit<Vec<u8>, KitPeer>>> maybe_send {
+            ready(Err(request))
+        }
+    }
+}
 
 /// Whether a silo of the suite's cluster runs counters or reaches them on
 /// the other silo.
