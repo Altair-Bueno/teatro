@@ -22,9 +22,6 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
-use teatro::runtime::Access;
-use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::LocalSetTimer;
 
 use crate::api::DeviceApi;
@@ -57,7 +54,7 @@ impl Default for DeviceConfig {
 }
 
 /// The pinned grain telling the devices of its silo their settings.
-#[derive(Debug)]
+#[derive(Debug, LocalDispatch)]
 pub struct ConfiguredDevices(pub DeviceConfig);
 
 impl Grain for ConfiguredDevices {
@@ -67,34 +64,13 @@ impl Grain for ConfiguredDevices {
 
 impl Pinned for ConfiguredDevices {}
 
-impl<C, R> LocalDispatch<C, R> for ConfiguredDevices
-where
-    R: Respond<GetVerifyAfter>,
-{
-    type Mailbox = GetVerifyAfter;
-
-    fn access(_: &GetVerifyAfter) -> Access {
-        Access::Read
-    }
-
-    fn dispatch(
-        &mut self,
-        _: GetVerifyAfter,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        responder.respond(self.0.verify_after);
-        ready(Ok(()))
-    }
-
+impl<C> LocalQuery<GetVerifyAfter, C> for ConfiguredDevices {
     fn query(
         &self,
         _: GetVerifyAfter,
-        _: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, GetVerifyAfter>> {
-        responder.respond(self.0.verify_after);
-        ready(Ok(Ok(())))
+        _cx: &mut C,
+    ) -> impl Future<Output = Result<Duration, Infallible>> {
+        ready(Ok(self.0.verify_after))
     }
 }
 

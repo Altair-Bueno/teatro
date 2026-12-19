@@ -8,9 +8,7 @@ use core::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Accepts;
 use teatro::Anywhere;
-use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NextTo;
 use teatro::NoReply;
@@ -159,23 +157,20 @@ pub enum UnitFault {
 /// The settings of the devices on a silo: a capability of every silo hosting
 /// [`DeviceApi`] grains, which are created by the framework and so cannot
 /// be given settings directly.
-#[derive(Debug)]
-pub enum DeviceSettingsApi {}
-
-impl GrainInterface for DeviceSettingsApi {
-    const NAME: &'static str = "hvac.device.settings";
-    const VERSION: u16 = 1;
-    type Key = ();
-    type Request = GetVerifyAfter;
-    type Placement = SiloOnly;
+#[teatro::interface(
+    name = "hvac.device.settings",
+    version = 1,
+    key = (),
+    placement = SiloOnly,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
+)]
+pub trait DeviceSettingsApi {
+    /// How long after switching its unit a device reads it back.
+    #[query]
+    #[local]
+    fn get_verify_after() -> Duration;
 }
-
-/// How long after switching its unit a device reads it back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "hvac.device.settings.get_verify_after", reply = Duration)]
-pub struct GetVerifyAfter;
-
-impl Accepts<GetVerifyAfter> for DeviceSettingsApi {}
 
 /// Commands that never reached their device, keyed by device.
 #[derive(Debug)]

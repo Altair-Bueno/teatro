@@ -98,7 +98,6 @@ use teatro::runtime::Also;
 use teatro::runtime::Capabilities;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
-use teatro::runtime::DecodeError;
 use teatro::runtime::DecodeMail as _;
 use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
@@ -1807,15 +1806,11 @@ fn a_call_reply_travels_back_through_both_routers() {
 }
 
 /// A test-only interface with a message that cannot leave the process.
-#[derive(Debug)]
-enum ShardApi {}
-
-impl GrainInterface for ShardApi {
-    const NAME: &'static str = "test.shard";
-    const VERSION: u16 = 1;
-    type Key = u8;
-    type Request = Handoff;
-    type Placement = Anywhere;
+#[teatro::interface(name = "test.shard", version = 1, key = u8, placement = Anywhere)]
+trait ShardApi {
+    #[accepts]
+    #[local]
+    fn handoff(_: Handoff);
 }
 
 /// Hands an in-process resource to another grain: neither `Send` nor
@@ -1823,8 +1818,6 @@ impl GrainInterface for ShardApi {
 #[derive(Debug, Message)]
 #[message(name = "test.shard.handoff", reply = ())]
 struct Handoff(Rc<()>);
-
-impl Accepts<Handoff> for ShardApi {}
 
 /// A context delivering to grains in the same process: it moves the typed
 /// request and asks nothing of a codec.
@@ -1852,7 +1845,7 @@ fn in_process_delivery_moves_messages_that_are_neither_send_nor_encodable() {
 
     run(cx.send(&GrainId::new(1), Handoff(Rc::clone(&resource)))).unwrap();
 
-    let Some(Handoff(moved)) = cx.mailbox.pop_front() else {
+    let Some(ShardApiRequest::Handoff(Handoff(moved))) = cx.mailbox.pop_front() else {
         unreachable!("the message was just queued");
     };
     assert!(Rc::ptr_eq(&moved, &resource));
@@ -1980,15 +1973,16 @@ fn locate_prefers_a_silo_at_or_above_the_callers_version() {
 }
 
 /// A test-only operator console that watches dead letters.
-#[derive(Debug)]
-enum OperatorApi {}
-
-impl GrainInterface for OperatorApi {
-    const NAME: &'static str = "test.operator";
-    const VERSION: u16 = 1;
-    type Key = u8;
-    type Request = LetterReceived;
-    type Placement = Anywhere;
+#[teatro::interface(
+    name = "test.operator",
+    version = 1,
+    key = u8,
+    placement = Anywhere,
+    mailbox(derive(Debug, PartialEq, Eq)),
+)]
+trait OperatorApi {
+    #[accepts]
+    fn letter_received(_: LetterReceived);
 }
 
 /// A dead letter, delivered with the shift the console subscribed for.
@@ -1999,8 +1993,6 @@ struct LetterReceived {
     letter: DeviceDisconnected,
 }
 
-impl Accepts<LetterReceived> for OperatorApi {}
-
 impl Delivery<DeadLetters> for LetterReceived {
     type Context = u8;
 }
@@ -2008,19 +2000,6 @@ impl Delivery<DeadLetters> for LetterReceived {
 impl From<(u8, DeviceDisconnected)> for LetterReceived {
     fn from((shift, letter): (u8, DeviceDisconnected)) -> Self {
         Self { shift, letter }
-    }
-}
-
-impl DecodeRequest<Postcard> for OperatorApi {
-    fn decode_request(
-        codec: &Postcard,
-        message: Fingerprint,
-        payload: &[u8],
-    ) -> Result<LetterReceived, DecodeError<postcard::Error>> {
-        if message != Fingerprint::message::<LetterReceived>() {
-            return Err(DecodeError::UnknownMessage);
-        }
-        codec.decode(payload).map_err(DecodeError::Codec)
     }
 }
 
@@ -2147,7 +2126,10 @@ fn a_dead_letter_reaches_a_subscribed_operator_as_its_own_message() {
         shift: 7,
         letter: a_dead_letter(),
     };
-    assert_eq!(inbound.request, expected);
+    assert_eq!(
+        inbound.request,
+        OperatorApiRequest::LetterReceived(expected)
+    );
     assert!(matches!(inbound.answer, Answer::Nothing));
     assert!(to_operator.pop().is_none(), "nobody watches device 8");
 }
