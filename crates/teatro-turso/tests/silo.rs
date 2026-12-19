@@ -19,7 +19,6 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Mailbox;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
@@ -100,12 +99,26 @@ impl<F: Fruit> GrainInterface for TallyApi<F> {
     type Placement = Anywhere;
 }
 
-#[derive(Mailbox)]
-#[mailbox(interface = TallyApi<F>, params(F: Fruit))]
 enum TallyRequest {
     Add(Add),
     Turns(Turns),
 }
+
+impl From<Add> for TallyRequest {
+    fn from(msg: Add) -> Self {
+        Self::Add(msg)
+    }
+}
+
+impl<F: Fruit> Accepts<Add> for TallyApi<F> {}
+
+impl From<Turns> for TallyRequest {
+    fn from(msg: Turns) -> Self {
+        Self::Turns(msg)
+    }
+}
+
+impl<F: Fruit> Accepts<Turns> for TallyApi<F> {}
 
 /// Count `n` more; the reply is the new total.
 #[derive(Message)]

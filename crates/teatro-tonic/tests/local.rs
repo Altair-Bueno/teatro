@@ -87,15 +87,15 @@ impl<T: DeserializeOwned> Decode<T> for Postcard {
 #[message(name = "grpc.local.doubler.double", reply = u32)]
 struct Double(u32);
 
-#[derive(GrainInterface)]
-#[interface(
-    name = "grpc.local.doubler",
-    version = 1,
-    key = u32,
-    request = Double,
-    placement = Worker,
-)]
 enum DoublerApi {}
+
+impl GrainInterface for DoublerApi {
+    const NAME: &'static str = "grpc.local.doubler";
+    const VERSION: u16 = 1;
+    type Key = u32;
+    type Request = Double;
+    type Placement = Worker;
+}
 
 impl Accepts<Double> for DoublerApi {}
 
