@@ -46,7 +46,8 @@ mod message;
 /// ```
 ///
 /// The trait becomes the interface's marker type: an uninhabited enum, or a
-/// struct when it has type parameters. Each method becomes a message struct
+/// struct when it has type parameters, which may have defaults; it is
+/// `Debug` whatever its parameters are. Each method becomes a message struct
 /// named after it (`Attend`), with one public field per argument, `derive(..)`
 /// derived, the method's return type as its reply and
 /// `"<interface name>.<method>"` as its wire name; `#[message(name = "..",

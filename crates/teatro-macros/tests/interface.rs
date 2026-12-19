@@ -23,6 +23,7 @@ use teatro::NoReply;
 use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Query;
+use teatro::Worker;
 use teatro::runtime;
 use teatro::runtime::Access;
 use teatro::runtime::Also;
@@ -961,4 +962,69 @@ fn grains_set_reminders_of_their_named_private_messages_only() {
         cx.1,
         [(ReminderName::new("tock"), Fingerprint::message::<Tock>())]
     );
+}
+
+/// Neither `Debug` nor `Default`: the interface over it needs neither.
+struct Plain;
+
+#[teatro::interface(name = "test.shelf", version = 1, key = (), placement = Anywhere)]
+trait ShelfApi<T: 'static, U: 'static = T> {
+    fn stock(count: u32);
+}
+
+#[test]
+fn generic_interfaces_are_debug_and_take_defaults() {
+    let shelf: Option<ShelfApi<Plain>> = None;
+    assert_eq!(format!("{shelf:?}"), "None");
+    let marker: ShelfApi<Plain, u8> = ShelfApi(PhantomData);
+    assert_eq!(format!("{marker:?}"), "ShelfApi");
+    assert_eq!(<ShelfApi<Plain> as GrainInterface>::NAME, "test.shelf");
+    assert_eq!(Stock::NAME, "test.shelf.stock");
+}
+
+#[teatro::interface(
+    name = "test.relay",
+    version = 1,
+    key = (),
+    placement = Worker,
+    mailbox(derive(Debug, PartialEq)),
+)]
+trait RelayApi {
+    #[accepts]
+    #[query]
+    fn add(_: Add);
+}
+
+/// Stateless: what it accepts from another interface it takes as a read.
+#[derive(Default, Dispatch)]
+struct Relay;
+
+impl Grain for Relay {
+    type Interface = RelayApi;
+    type Error = NoReply;
+}
+
+impl<C: Send> Query<Add, C> for Relay {
+    fn query(
+        &self,
+        Add { n }: Add,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(n * 2))
+    }
+}
+
+#[test]
+fn accepted_messages_can_be_queries() {
+    let relay = Relay;
+    let mut replies = Replies::default();
+    let request: RelayApiRequest = Add { n: 4 }.into();
+    assert_eq!(
+        <Relay as runtime::Dispatch<(), Replies>>::access(&request),
+        Access::Read
+    );
+    let mut cx = ();
+    let turn = runtime::Dispatch::query(&relay, request, &mut cx, &mut replies);
+    assert_eq!(pollster::block_on(turn), Ok(Ok(())));
+    assert_eq!(replies, Replies(vec![Some(8)]));
 }

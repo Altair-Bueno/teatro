@@ -456,6 +456,7 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
         || quote!(#(#attrs)* #vis enum #ident {}),
         |phantom| quote!(#(#attrs)* #vis struct #ident #generics (#phantom) #bounds;),
     );
+    let marker_name = ident.to_string();
     let variants = entries.iter().map(|Entry { variant, .. }| {
         let (ident, message) = (&variant.ident, &variant.message);
         quote!(#ident(#message))
@@ -474,6 +475,12 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
 
     Ok(quote! {
         #marker
+
+        impl #impl_generics ::core::fmt::Debug for #interface #bounds {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.write_str(#marker_name)
+            }
+        }
 
         #messages
 
