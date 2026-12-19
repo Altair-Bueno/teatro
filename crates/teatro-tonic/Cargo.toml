@@ -33,9 +33,13 @@ tonic-prost-build = { workspace = true, features = ["transport"] }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "serde"] }
+teatro-etcd = { workspace = true }
+teatro-fixtures = { workspace = true }
 teatro-tokio = { workspace = true }
+teatro-turso = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }
+rstest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

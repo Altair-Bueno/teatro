@@ -146,6 +146,12 @@ trait TallyApi {
     fn reported(_: Reported);
     #[query]
     fn last_report() -> Option<Result<(u32, u32), ()>>;
+    /// Count one more, then fail the turn.
+    fn trip() -> (u32, u32);
+    fn probe(other: u32);
+    #[accepts]
+    #[outcome(Trip)]
+    fn tripped(_: Tripped);
     fn listen(stream: u32) -> bool;
     #[callback]
     fn heard(tally: u32, item: u32);
@@ -163,6 +169,23 @@ impl Outcome<Read> for Reported {
 }
 
 impl From<(u32, Result<(u32, u32), NoReply>)> for Reported {
+    fn from((_, tally): (u32, Result<(u32, u32), NoReply>)) -> Self {
+        Self { tally }
+    }
+}
+
+/// The outcome of the [`Trip`] a [`Probe`] made of another tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "grpc.tally.tripped", reply = ())]
+struct Tripped {
+    tally: Result<(u32, u32), NoReply>,
+}
+
+impl Outcome<Trip> for Tripped {
+    type Context = u32;
+}
+
+impl From<(u32, Result<(u32, u32), NoReply>)> for Tripped {
     fn from((_, tally): (u32, Result<(u32, u32), NoReply>)) -> Self {
         Self { tally }
     }
@@ -255,6 +278,38 @@ impl<C: Send> Query<LastReport, C> for Tally {
         _: &mut C,
     ) -> impl Future<Output = Result<Option<Result<(u32, u32), ()>>, NoReply>> + Send {
         ready(Ok(self.report))
+    }
+}
+
+impl<C: Send> Handle<Trip, C> for Tally {
+    fn handle(
+        &mut self,
+        _: Trip,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(u32, u32), NoReply>> + Send {
+        self.count += 1;
+        ready(Err(NoReply))
+    }
+}
+
+impl Handle<Probe, TallyCx> for Tally {
+    async fn handle(&mut self, Probe { other }: Probe, cx: &mut TallyCx) -> Result<(), NoReply> {
+        let me = cx.id().clone();
+        let to = GrainId::<TallyApi>::new(other);
+        CallInto::<TallyApi, Trip, TallyApi, Tripped>::call_into(cx, &to, Trip, &me, other)
+            .await
+            .map_err(|_| NoReply)
+    }
+}
+
+impl<C: Send> Handle<Tripped, C> for Tally {
+    fn handle(
+        &mut self,
+        Tripped { tally }: Tripped,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.report = Some(tally.map_err(|NoReply| ()));
+        ready(Ok(()))
     }
 }
 
@@ -894,6 +949,48 @@ async fn outcomes_cross_silos() {
     );
     assert_eq!(ask(left, 21, Read).await, Ok((1, 1)));
     assert_eq!(ask(right, 22, Read).await, Ok((5, 1)));
+}
+
+/// The silo the registry says holds tally `key`.
+async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
+    let mut buf = [0; 8];
+    let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
+    let key = Bytes::copy_from_slice(&buf[..written]);
+    let locate = Locate::new(Fingerprint::interface::<TallyApi>(), TallyApi::VERSION, key);
+    let found = client
+        .request(&GrainId::<RegistryApi>::new(anyone()), locate)
+        .await
+        .ok()?;
+    found.reply().await.ok()?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_outcomes_cross_silos() {
+    let (left_ear, right_ear) = (listener(), listener());
+    let (here, there) = (left_ear.me().clone(), right_ear.me().clone());
+    let (left, left_boot) = node(here.clone(), true, None);
+    let (right, right_boot) = node(there.clone(), true, Some(left));
+    let _left = serve(left, left_boot, left_ear);
+    let _right = serve(right, right_boot, right_ear);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask(left, 23, Bump { by: 1 }).await, Ok(1));
+    assert_eq!(ask(right, 24, Bump { by: 5 }).await, Ok(5));
+    assert_eq!(holder(left, 23).await, Some(here));
+    assert_eq!(holder(left, 24).await, Some(there));
+    let asked = Instant::now();
+    assert_eq!(ask(left, 23, Probe { other: 24 }).await, Ok(()));
+    assert!(
+        eventually(|| async { ask(left, 23, LastReport).await == Ok(Some(Err(()))) }).await,
+        "{:?}",
+        ask(left, 23, LastReport).await
+    );
+    assert!(
+        asked.elapsed() < RESPONSE_TIMEOUT / 2,
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(ask(right, 24, Read).await, Ok((6, 1)));
+    assert_eq!(ask(left, 23, Read).await, Ok((1, 1)));
 }
 
 async fn say(client: Client<Node>, stream: u32, item: u32) {
