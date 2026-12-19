@@ -259,9 +259,21 @@ impl Trio {
         None
     }
 
-    /// Whether the cluster can keep a stream on every server.
+    /// Whether the cluster can keep a stream on every server, waiting for
+    /// its servers to listen.
     async fn ready(&self) -> bool {
-        let jetstream = async_nats::jetstream::new(self.connect().await);
+        let addresses: Vec<async_nats::ServerAddr> = self
+            .members
+            .iter()
+            .map(|member| address(member.port).parse().unwrap())
+            .collect();
+        let nats = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .reconnect_delay_callback(|_attempts| Duration::from_millis(50))
+            .connect(addresses)
+            .await
+            .unwrap();
+        let jetstream = async_nats::jetstream::new(nats);
         for _ in 0..300 {
             let made = jetstream
                 .create_stream(async_nats::jetstream::stream::Config {
