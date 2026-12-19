@@ -154,6 +154,7 @@ impl<'a> Parts<'a> {
             predicates.push(parse_quote!(#interface: #serving));
         }
         if let Flavor::Shared = flavor {
+            predicates.push(parse_quote!(Self: ::core::marker::Send + ::core::marker::Sync));
             predicates.push(parse_quote!(#cx: ::core::marker::Send));
             predicates.push(parse_quote!(#responder: ::core::marker::Send));
             let mailbox: Type = if also.is_empty() {

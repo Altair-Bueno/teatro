@@ -1202,3 +1202,36 @@ fn generic_grains_serve_shared_executors() {
     assert_eq!(pollster::block_on(turn), Ok(()));
     assert_eq!(replies, Replies(vec![Some(3)]));
 }
+
+/// Shared only when what it holds is, as grains over a silo's channels are.
+#[derive(Dispatch, LocalDispatch)]
+struct Holding<T>(T);
+
+impl<T: 'static> Grain for Holding<T> {
+    type Interface = LookupApi;
+    type Error = NoReply;
+}
+
+impl<T: Send + Sync + 'static, C: Send> Query<Look, C> for Holding<T> {
+    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(1))
+    }
+}
+
+impl<T: 'static, C> LocalQuery<Look, C> for Holding<T> {
+    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(2))
+    }
+}
+
+#[test]
+fn grains_are_shared_only_when_what_they_hold_is() {
+    let mut cx = ();
+    let mut replies = Replies::default();
+    let shared = runtime::Dispatch::query(&Holding(0_u8), Look.into(), &mut cx, &mut replies);
+    assert!(matches!(pollster::block_on(shared), Ok(Ok(()))));
+    let local = Holding(Rc::new(0_u8));
+    let turn = runtime::LocalDispatch::query(&local, Look.into(), &mut cx, &mut replies);
+    assert!(matches!(pollster::block_on(turn), Ok(Ok(()))));
+    assert_eq!(replies, Replies(vec![Some(1), Some(2)]));
+}
