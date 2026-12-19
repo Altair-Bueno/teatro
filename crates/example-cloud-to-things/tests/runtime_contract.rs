@@ -56,6 +56,7 @@ use example_cloud_to_things::cloud::InstallationError;
 use example_cloud_to_things::edge::Device;
 use example_cloud_to_things::edge::DeviceError;
 use example_cloud_to_things::edge::DeviceMail;
+use example_cloud_to_things::edge::DeviceTimersRequest;
 use example_cloud_to_things::edge::HvacBus;
 use example_cloud_to_things::edge::VERIFY_TIMER;
 use example_cloud_to_things::edge::VerifyPower;
@@ -74,7 +75,7 @@ use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::InterfaceId;
-use teatro::Interfaces as _;
+use teatro::Interfaces;
 use teatro::LocalCallInto;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
@@ -93,15 +94,20 @@ use teatro::Stateless;
 use teatro::Undelivered;
 use teatro::Virtual;
 use teatro::runtime::Access;
+use teatro::runtime::Also;
 use teatro::runtime::Capabilities;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::DecodeError;
+use teatro::runtime::DecodeMail as _;
 use teatro::runtime::DecodeRequest;
 use teatro::runtime::Dispatch;
+use teatro::runtime::Embed;
 use teatro::runtime::Encode;
+use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::LocalDispatch;
+use teatro::runtime::Pick;
 use teatro::runtime::Respond;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -115,6 +121,7 @@ use teatro::system::Kind;
 use teatro::system::LinkApi;
 use teatro::system::LocalForget;
 use teatro::system::LocalRemind;
+use teatro::system::LocalSetReminder;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Locate;
 use teatro::system::Publish;
@@ -2221,6 +2228,37 @@ impl LocalForget for ReminderCx {
     }
 }
 
+impl<G> LocalSetReminder<G> for ReminderCx
+where
+    G: Interfaces<Interface = DeviceApi, Implements: EncodeMail<Postcard>>,
+{
+    fn remind<M, N>(
+        &mut self,
+        name: ReminderName,
+        schedule: Schedule,
+        msg: M,
+    ) -> impl Future<Output = Result<(), NoReply>>
+    where
+        G::Implements: Pick<M, N>,
+        G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
+    {
+        let mut buf = [0; 512];
+        let mail = G::mail(msg);
+        let Some((message, Ok(len))) = G::Implements::encode_mail(&Postcard, &mail, &mut buf)
+        else {
+            return ready(Err(NoReply));
+        };
+        self.reminders.retain(|(at, _)| *at != name);
+        let register = Register {
+            schedule,
+            message,
+            payload: buf[..len].to_vec(),
+        };
+        self.reminders.push((name, register));
+        ready(Ok(()))
+    }
+}
+
 const WAKE: ReminderName = ReminderName::new("wake");
 
 #[test]
@@ -2231,7 +2269,7 @@ fn a_stored_reminder_fires_as_the_message_it_was_registered_with() {
     };
     let hourly = Schedule::Every(Duration::from_secs(3600));
     let on = SetPower { power: Power::On };
-    run(cx.remind(WAKE, hourly, on)).unwrap();
+    run(LocalRemind::<SetPower>::remind(&mut cx, WAKE, hourly, on)).unwrap();
 
     // After a restart, the reminder grain fires what it stored.
     let (_, stored) = cx.reminders.first().unwrap();
@@ -2240,4 +2278,34 @@ fn a_stored_reminder_fires_as_the_message_it_was_registered_with() {
 
     run(cx.forget(WAKE)).unwrap();
     assert_eq!(cx.reminders, []);
+}
+
+/// A device reminds itself of what only its timers send: the reminder
+/// stores it by its wire name, and any silo hosting devices finds it again
+/// in their mailbox.
+#[test]
+fn a_reminder_stores_what_only_the_device_takes() {
+    let mut cx = ReminderCx {
+        id: GrainId::new(DeviceId(9)),
+        reminders: Vec::new(),
+    };
+    let daily = Schedule::Every(Duration::from_hours(24));
+    run(LocalSetReminder::<Device>::remind(
+        &mut cx,
+        WAKE,
+        daily,
+        VerifyPower,
+    ))
+    .unwrap();
+
+    let (_, stored) = cx.reminders.first().unwrap();
+    assert_eq!(stored.message, Fingerprint::message::<VerifyPower>());
+    let fired =
+        <Device as Interfaces>::Implements::decode_mail(&Postcard, stored.message, &stored.payload);
+    assert!(matches!(
+        fired,
+        Ok(Also::There(Also::There(Also::Here(
+            DeviceTimersRequest::VerifyPower(VerifyPower)
+        ))))
+    ));
 }
