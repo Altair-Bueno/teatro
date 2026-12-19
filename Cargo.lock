@@ -790,6 +790,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "duplicate"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e92f10a49176cbffacaedabfaa11d51db1ea0f80a83c26e1873b43cd1742c24"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -996,6 +1002,7 @@ dependencies = [
  "clap",
  "embedded-hal-async",
  "etcd-client",
+ "example-cloud-to-things-api",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
@@ -1017,6 +1024,14 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "turso",
+]
+
+[[package]]
+name = "example-cloud-to-things-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "teatro",
 ]
 
 [[package]]
@@ -3088,6 +3103,7 @@ name = "teatro"
 version = "0.1.0"
 dependencies = [
  "teatro-core",
+ "teatro-macros",
  "teatro-system",
 ]
 
@@ -3120,6 +3136,7 @@ version = "0.1.0"
 dependencies = [
  "bon",
  "bytes",
+ "duplicate",
  "etcd-client",
  "postcard",
  "rcgen",
@@ -3133,12 +3150,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "teatro-macros"
+version = "0.1.0"
+dependencies = [
+ "pollster",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "teatro",
+]
+
+[[package]]
 name = "teatro-nats"
 version = "0.1.0"
 dependencies = [
  "async-nats",
  "bon",
  "bytes",
+ "duplicate",
  "etcd-client",
  "futures-timer",
  "futures-util",
@@ -3160,6 +3189,7 @@ name = "teatro-silo"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "duplicate",
  "futures-util",
  "hashbrown 0.17.2",
  "serde",
@@ -3174,6 +3204,7 @@ dependencies = [
 name = "teatro-std"
 version = "0.1.0"
 dependencies = [
+ "duplicate",
  "futures-executor",
  "futures-timer",
  "futures-util",
@@ -3196,6 +3227,7 @@ dependencies = [
 name = "teatro-tokio"
 version = "0.1.0"
 dependencies = [
+ "duplicate",
  "futures-executor",
  "postcard",
  "serde",
@@ -3211,6 +3243,7 @@ version = "0.1.0"
 dependencies = [
  "bon",
  "bytes",
+ "duplicate",
  "postcard",
  "prost",
  "protoc-bin-vendored",
@@ -3233,6 +3266,7 @@ name = "teatro-turso"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "duplicate",
  "futures-executor",
  "pollster",
  "postcard",

@@ -315,6 +315,70 @@ pub trait Dispatch<C, R>: Grain + Send + Sync {
     > + Send;
 }
 
+/// Routes the mailbox of interface `Self` to the handlers of grain `G`.
+///
+/// Generated with the interface, next to its mailbox, so that whoever
+/// implements it only writes handlers; a grain forwards its
+/// [`LocalDispatch`] here.
+pub trait LocalServe<G: Grain, C, R>: GrainInterface {
+    /// Whether `request` needs a write turn.
+    fn access(request: &Self::Request) -> Access;
+
+    /// The request delivered as the first turn of every activation.
+    #[must_use]
+    fn activated() -> Option<Self::Request> {
+        None
+    }
+
+    /// Run the handler of `grain` for `request` and send its reply to
+    /// `responder`.
+    fn dispatch(
+        grain: &mut G,
+        request: Self::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), G::Error>>;
+
+    /// Run the query handler of `grain` for a read `request` and send its
+    /// reply to `responder`. A write request is handed back as `Err`.
+    fn query(
+        grain: &G,
+        request: Self::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Request>>;
+}
+
+/// [`LocalServe`] for work-stealing executors.
+pub trait Serve<G: Grain, C, R>: GrainInterface {
+    /// Whether `request` needs a write turn.
+    fn access(request: &Self::Request) -> Access;
+
+    /// The request delivered as the first turn of every activation.
+    #[must_use]
+    fn activated() -> Option<Self::Request> {
+        None
+    }
+
+    /// Run the handler of `grain` for `request` and send its reply to
+    /// `responder`.
+    fn dispatch(
+        grain: &mut G,
+        request: Self::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), G::Error>> + Send;
+
+    /// Run the query handler of `grain` for a read `request` and send its
+    /// reply to `responder`. A write request is handed back as `Err`.
+    fn query(
+        grain: &G,
+        request: Self::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Request>> + Send;
+}
+
 /// Delivered by the runtime as the first turn of every activation of a grain
 /// whose interface accepts it, before any queued request.
 ///

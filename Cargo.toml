@@ -12,6 +12,7 @@ authors = ["Altair Bueno"]
 [workspace.dependencies]
 teatro = { path = "crates/teatro", default-features = false }
 teatro-core = { path = "crates/teatro-core", default-features = false }
+teatro-macros = { path = "crates/teatro-macros", default-features = false }
 teatro-etcd = { path = "crates/teatro-etcd", default-features = false }
 teatro-silo = { path = "crates/teatro-silo", default-features = false }
 teatro-std = { path = "crates/teatro-std", default-features = false }
@@ -24,6 +25,7 @@ bon = { version = "3.10.3", default-features = false }
 bytes = { version = "1.12.2", default-features = false }
 clap = { version = "4.6.10", default-features = false }
 critical-section = { version = "1.2.0", default-features = false }
+duplicate = { version = "2.0.1", default-features = false }
 embassy-executor = { version = "0.10.0", default-features = false }
 embassy-sync = { version = "0.9.0", default-features = false }
 embassy-time = { version = "0.5.2", default-features = false }
@@ -42,11 +44,14 @@ opentelemetry-proto = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", default-features = false }
 pollster = { version = "1.0.3", default-features = false }
 postcard = { version = "1.2.0", default-features = false }
+proc-macro2 = { version = "1.0.107", default-features = false }
 prost = { version = "0.14.6", default-features = false }
 protoc-bin-vendored = { version = "3.3.0", default-features = false }
+quote = { version = "1.0.47", default-features = false }
 rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "pem", "ring"] }
 rustyline = { version = "19.0.0", default-features = false }
 serde = { version = "1.0.230", default-features = false }
+syn = { version = "3.0.10", default-features = false }
 time = { version = "0.3", default-features = false }
 tokio = { version = "1.54.2", default-features = false }
 tokio-stream = { version = "0.1.17", default-features = false }
