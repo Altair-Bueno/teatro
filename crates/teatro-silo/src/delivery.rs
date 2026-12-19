@@ -686,31 +686,56 @@ macro_rules! delivery {
                     .map_err(|(msg, _)| Undelivered::new(msg))
             }
 
-            /// Send the message with fingerprint `message`, encoded as
-            /// `payload`, to the grain `key`, returning its outcome to
-            /// await: decoded into what the grain takes when it is here, so
-            /// that it may be a message of any interface the grain
-            /// implements, and handed on as it is to the silo that holds the
-            /// grain otherwise. `None` when it went nowhere.
-            pub(crate) async fn call_encoded<S, J>(
+            /// Send message `M`, encoded as `payload`, to the grain `key`,
+            /// returning its outcome to await: decoded into what the grain
+            /// takes when it is here, so that `M` may belong to any interface
+            /// the grain implements, and handed on as it is to the silo that
+            /// holds the grain otherwise. `None` when it went nowhere.
+            pub(crate) async fn call_encoded<S, J, M>(
                 silo: &'static S,
                 key: J::Key,
-                message: Fingerprint,
                 payload: BufferOf<S>,
             ) -> Option<Awaiting<S, ()>>
             where
                 S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
                 J: GrainInterface<Key: Hash>,
+                M: Message,
                 CodecOf<S>: Encode<J::Key>,
                 $($routed)*
                 $($remote)*
             {
+                #[cfg(feature = "tracing")]
+                let to = key.clone();
+                let called = reach_encoded::<S, J, M>(silo, key, payload).await;
+                #[cfg(feature = "tracing")]
+                if called.is_none() {
+                    crate::trace::undelivered::<J>(&to, Some(M::NAME));
+                }
+                called
+            }
+
+            /// [`call_encoded`], without telling where it went nowhere.
+            async fn reach_encoded<S, J, M>(
+                silo: &'static S,
+                key: J::Key,
+                payload: BufferOf<S>,
+            ) -> Option<Awaiting<S, ()>>
+            where
+                S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
+                J: GrainInterface<Key: Hash>,
+                M: Message,
+                CodecOf<S>: Encode<J::Key>,
+                $($routed)*
+                $($remote)*
+            {
+                let message = Fingerprint::message::<M>();
                 let decoded = silo.network().map(|network| {
                     <S as Route<J>>::Implements::decode_mail(&network.codec, message, payload.as_ref())
                 });
                 let mail = <S as Route<J>>::mail(decoded?.ok()?);
+                let deadline = deadline_of::<S, M>(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let terms = Terms { deadline: None, decode: Some(answered::<S>) };
+                let terms = Terms { deadline, decode: Some(answered::<S>) };
                 let mut key = key;
                 let mut value = (mail, Sink::awaiting(sender));
                 for _attempt in 0..silo.config().resolve_attempts.max(1) {
@@ -719,9 +744,9 @@ macro_rules! delivery {
                         routed::<J, S>,
                         key,
                         value,
-                        None,
+                        deadline,
                         false,
-                        |key, (mail, sink)| Envelope::new(key, mail, sink, None),
+                        |key, (mail, sink)| Envelope::new(key, mail, sink, deadline).caused(Some(M::NAME)),
                     )
                     .await;
                     let (peer, at, (mail, sink)) = match delivered {

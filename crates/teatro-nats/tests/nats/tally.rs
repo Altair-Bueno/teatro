@@ -78,6 +78,8 @@ pub(crate) trait TallyApi {
     fn ballast(bytes: Vec<u8>);
     /// Be reminded of `chime`, and tell whether the silo took the reminder.
     fn arm_chime(schedule: Schedule, by: u32, failures: u32) -> bool;
+    /// Be reminded at once of `lapse`.
+    fn arm_lapse() -> bool;
 }
 
 /// What only a tally reminds itself of.
@@ -90,6 +92,9 @@ pub(crate) trait TallyReminders {
     /// Count by `by`, after failing as often as `failures` says in total.
     #[message(name = "nats.tally.chime")]
     fn chime(by: u32, failures: u32) -> u32;
+    /// Count one, unless it expired first, which it always does.
+    #[message(name = "nats.tally.lapse", ttl = core::time::Duration::from_nanos(1))]
+    fn lapse();
 }
 
 /// What a tally takes: the requests of [`TallyApi`] and those of
@@ -148,6 +153,8 @@ where
         + Respond<Ballast>
         + Respond<ArmChime>
         + Respond<Chime>
+        + Respond<ArmLapse>
+        + Respond<Lapse>
         maybe_send,
 {
     type Mailbox = TallyMail;
@@ -171,6 +178,11 @@ where
             Also::There(Also::Here(TallyRemindersRequest::Chime(Chime { by, failures }))) => {
                 let count = self.count(by, failures)?;
                 Respond::<Chime>::respond(responder, count);
+                return Ok(());
+            }
+            Also::There(Also::Here(TallyRemindersRequest::Lapse(Lapse {}))) => {
+                self.count += 1;
+                Respond::<Lapse>::respond(responder, ());
                 return Ok(());
             }
             Also::There(Also::There(never)) => match never {},
@@ -220,6 +232,13 @@ where
                     .await
                     .is_ok();
                 Respond::<ArmChime>::respond(responder, armed);
+            }
+            TallyApiRequest::ArmLapse(ArmLapse {}) => {
+                let soon = Schedule::Once(core::time::Duration::ZERO);
+                let armed = set_reminder_trait::<Self>::remind(cx, WAKE, soon, Lapse {})
+                    .await
+                    .is_ok();
+                Respond::<ArmLapse>::respond(responder, armed);
             }
         }
         Ok(())

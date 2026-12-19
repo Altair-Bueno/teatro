@@ -71,8 +71,7 @@ pub(crate) const MESSAGE: &str = "Teatro-Message";
 
 /// Delivers a message stored encoded to a grain, telling whether the grain
 /// answered it.
-pub(crate) type Deliver<I, S, F> =
-    fn(&'static S, <I as GrainInterface>::Key, Fingerprint, BufferOf<S>) -> F;
+pub(crate) type Deliver<I, S, F> = fn(&'static S, <I as GrainInterface>::Key, BufferOf<S>) -> F;
 
 /// A delivery under way on the current thread, telling whether the grain
 /// answered.
@@ -130,14 +129,12 @@ impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
         Mailbox<LinkApi<<S::Cluster as Cluster>::Buffer, PeerOf<S>>, S>: Send,
         Envelope<LinkApi<<S::Cluster as Cluster>::Buffer, PeerOf<S>>, S>: Send,
     {
-        self.messages.insert(
-            Fingerprint::message::<M>(),
-            |silo, key, message, payload| {
+        self.messages
+            .insert(Fingerprint::message::<M>(), |silo, key, payload| {
                 let to = GrainId::<I>::new(key);
-                let answered = Client::new(silo).request_encoded(&to, message, payload);
+                let answered = Client::new(silo).request_encoded::<I, M>(&to, payload);
                 Box::pin(async move { answered.await.is_ok() })
-            },
-        );
+            });
         self
     }
 }
@@ -153,14 +150,12 @@ impl<I: GrainInterface, S: Silo> Known<I, S, LocalDelivery> {
         CodecOf<S>: Encode<I::Key>,
         S: Route<I, Implements: DecodeMail<CodecOf<S>>>,
     {
-        self.messages.insert(
-            Fingerprint::message::<M>(),
-            |silo, key, message, payload| {
+        self.messages
+            .insert(Fingerprint::message::<M>(), |silo, key, payload| {
                 let to = GrainId::<I>::new(key);
-                let answered = Client::new(silo).request_encoded_local(&to, message, payload);
+                let answered = Client::new(silo).request_encoded_local::<I, M>(&to, payload);
                 Box::pin(async move { answered.await.is_ok() })
-            },
-        );
+            });
         self
     }
 }

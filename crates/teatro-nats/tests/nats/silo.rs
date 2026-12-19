@@ -65,6 +65,7 @@ use crate::presence::Watcher;
 use crate::server::Server;
 use crate::tally::Bump;
 use crate::tally::Chime;
+use crate::tally::Lapse;
 use crate::tally::Nap;
 use crate::tally::Postcard;
 use crate::tally::Tally;
@@ -359,7 +360,8 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         Known::<_, _, SendDelivery>::default()
             .knowing::<Bump>()
             .knowing::<Nap>()
-            .knowing::<Chime>(),
+            .knowing::<Chime>()
+            .knowing::<Lapse>(),
         &reminders,
     )
     .await

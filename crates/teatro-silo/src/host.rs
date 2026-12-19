@@ -278,13 +278,17 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
         }
     }
 
+    /// This request, sent for message `message` by the span that is current
+    /// now.
     #[cfg(not(feature = "tracing"))]
-    const fn caused(self, _: Option<&'static str>) -> Self {
+    pub(crate) const fn caused(self, _: Option<&'static str>) -> Self {
         self
     }
 
+    /// This request, sent for message `message` by the span that is current
+    /// now.
     #[cfg(feature = "tracing")]
-    fn caused(self, message: Option<&'static str>) -> Self {
+    pub(crate) fn caused(self, message: Option<&'static str>) -> Self {
         let cause = Cause::here(self.sink.awaits(), message);
         self.because(cause)
     }

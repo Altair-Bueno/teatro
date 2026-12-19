@@ -1051,29 +1051,30 @@ impl<S: Silo> Client<S> {
         shared::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
 
-    /// Deliver a message stored encoded, such as a reminder's, to `to`:
-    /// the message with fingerprint `message`, encoded as `payload`. Here
-    /// it is decoded into what grains of `J` take on this silo, so it may be
-    /// a message of any interface the grain implements; the silo that holds
-    /// the grain receives it as it is. Resolves once the grain answered, as
-    /// a future that stays on the current thread.
+    /// Deliver message `M`, stored encoded as `payload`, such as a
+    /// reminder's, to `to`. A silo routing `J` to a grain that implements
+    /// other interfaces too decodes it into what the grain takes, so `M` may
+    /// belong to any of them; the silo that holds the grain receives it as
+    /// stored. Resolves once the grain answered, as a future that stays on
+    /// the current thread.
     ///
     /// # Errors
     ///
-    /// [`NoReply`] when this silo does not know the message, it reached no
-    /// grain, the turn failed or the response timeout elapsed first.
-    pub fn request_encoded_local<J>(
+    /// [`NoReply`] when this silo's route of `J` does not decode `M`, it
+    /// reached no grain, the turn failed or the response timeout elapsed
+    /// first.
+    pub fn request_encoded_local<J, M>(
         &self,
         to: &GrainId<J>,
-        message: Fingerprint,
         payload: BufferOf<S>,
-    ) -> impl Future<Output = Result<(), NoReply>> + use<S, J>
+    ) -> impl Future<Output = Result<(), NoReply>> + use<S, J, M>
     where
         S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
         J: GrainInterface<Key: Hash>,
+        M: Message,
         CodecOf<S>: Encode<J::Key>,
     {
-        let called = local::call_encoded::<S, J>(self.silo, to.key().clone(), message, payload);
+        let called = local::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
         async move { called.await.ok_or(NoReply)?.answered().await }
     }
 
@@ -1082,17 +1083,18 @@ impl<S: Silo> Client<S> {
     ///
     /// # Errors
     ///
-    /// [`NoReply`] when this silo does not know the message, it reached no
-    /// grain, the turn failed or the response timeout elapsed first.
-    pub fn request_encoded<J>(
+    /// [`NoReply`] when this silo's route of `J` does not decode `M`, it
+    /// reached no grain, the turn failed or the response timeout elapsed
+    /// first.
+    pub fn request_encoded<J, M>(
         &self,
         to: &GrainId<J>,
-        message: Fingerprint,
         payload: BufferOf<S>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send + use<S, J>
+    ) -> impl Future<Output = Result<(), NoReply>> + Send + use<S, J, M>
     where
         S: Route<J, Implements: DecodeMail<CodecOf<S>>> + Sync,
         J: GrainInterface<Key: Hash + Send>,
+        M: Message,
         CodecOf<S>: Encode<J::Key>,
         Mail<J, S>: Send,
         ReplyReceiver<S>: Send,
@@ -1110,7 +1112,7 @@ impl<S: Silo> Client<S> {
         Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
-        let called = shared::call_encoded::<S, J>(self.silo, to.key().clone(), message, payload);
+        let called = shared::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
         async move { called.await.ok_or(NoReply)?.answered().await }
     }
 }

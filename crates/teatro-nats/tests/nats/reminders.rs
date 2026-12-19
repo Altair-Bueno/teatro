@@ -18,6 +18,7 @@ use crate::silo::eventually;
 use crate::silo::start;
 use crate::tally::Arm;
 use crate::tally::ArmChime;
+use crate::tally::ArmLapse;
 use crate::tally::ArmNap;
 use crate::tally::ArmUnknown;
 use crate::tally::Bump;
@@ -335,7 +336,32 @@ async fn reminders_of_messages_only_their_grain_takes_reach_it_on_another_silo()
         },
     )
     .await;
-    arm_chime(&holder, Schedule::Once(Duration::ZERO), 2, 0).await;
+    arm_chime(&holder, Schedule::Once(Duration::ZERO), 2, 1).await;
     let _reminding = courier.remind();
     assert!(counts(&holder, 2).await);
+    assert_eq!(ask(holder.client, KEY, Read {}).await, Ok((2, 1)));
+}
+
+/// A reminder's message keeps its time to live: one that expired before
+/// its turn is never handled, however often it is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_of_expired_messages_are_not_handled() {
+    let Some(server) = server().await else { return };
+    let mut silo = start(
+        &server,
+        Plan {
+            hosts: true,
+            reminders: ReminderConfig::builder()
+                .retry_every(millis(50))
+                .delivery_attempts(Capacity::from_const(2))
+                .build(),
+            ..Plan::default()
+        },
+    )
+    .await;
+    let _reminding = silo.remind();
+    assert_eq!(ask(silo.client, KEY, ArmLapse {}).await, Ok(true));
+    assert!(eventually(|| async { stored(&server).await == 0 }).await);
+    tokio::time::sleep(millis(300)).await;
+    assert_eq!(count(&silo).await, 0, "handled after it expired");
 }

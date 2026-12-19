@@ -74,6 +74,7 @@ use crate::tally::ArmNap;
 use crate::tally::Bump;
 use crate::tally::Chime;
 use crate::tally::Disarm;
+use crate::tally::Lapse;
 use crate::tally::Nap;
 use crate::tally::Postcard;
 use crate::tally::Read;
@@ -225,7 +226,8 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         Known::<_, _, LocalDelivery>::default()
             .knowing::<Bump>()
             .knowing::<Nap>()
-            .knowing::<Chime>(),
+            .knowing::<Chime>()
+            .knowing::<Lapse>(),
         &ReminderConfig::builder()
             .ack_wait(Duration::from_secs(1))
             .retry_every(Duration::from_millis(100))

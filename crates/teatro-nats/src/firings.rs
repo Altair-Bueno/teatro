@@ -156,7 +156,7 @@ where
         let deliver = self.known.deliver(message)?;
         let suffix = firing.subject.strip_prefix(&self.due)?.strip_prefix('.')?;
         let key: I::Key = self.codec.decode(&key_of(suffix)?).ok()?;
-        Some(deliver(silo, key, message, firing.payload.to_vec().into()))
+        Some(deliver(silo, key, firing.payload.to_vec().into()))
     }
 
     fn is_last_attempt(&self, firing: &Message) -> bool {
