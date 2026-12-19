@@ -21,7 +21,6 @@ use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::runtime::LocalDispatch;
@@ -29,7 +28,6 @@ use teatro::runtime::Respond;
 use teatro::system::LocalSetTimer;
 
 use crate::api::DeviceApi;
-use crate::api::DeviceId;
 use crate::api::DeviceSettingsApi;
 use crate::api::GetPower;
 use crate::api::GetVerifyAfter;
@@ -113,16 +111,12 @@ pub const TEMPERATURE_REGISTER: u8 = 0x11;
 /// What only a device sends itself, through its timers: not part of
 /// [`DeviceApi`], so no other grain can send it.
 #[teatro::interface(
-    name = "hvac.device.timers",
-    version = 1,
-    key = DeviceId,
-    placement = SiloOnly,
+    private,
     derive(Debug, Clone, Copy, PartialEq, Eq),
-    mailbox(derive(Debug, Clone)),
+    mailbox(derive(Debug, Clone))
 )]
 pub trait DeviceTimers {
     /// Timer tick: read the unit back and re-apply the expected power on drift.
-    #[local]
     #[message(name = "hvac.device.verify_power")]
     fn verify_power();
 }
