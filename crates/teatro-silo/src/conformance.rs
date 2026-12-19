@@ -40,17 +40,22 @@ use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::Interfaces;
+use teatro::LifecycleApi;
 use teatro::LocalCallInto;
 use teatro::LocalCaller;
 use teatro::LocalForKey;
+use teatro::LocalHandle;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NextTo;
 use teatro::NoReply;
 use teatro::OnSilo;
 use teatro::Outcome;
-use teatro::Persist as _;
+use teatro::Persist;
 use teatro::Persistence;
 use teatro::Pinned;
 use teatro::SiloOnly;
@@ -122,7 +127,6 @@ use crate::LocalTask;
 use crate::Loss;
 use crate::Network;
 use crate::Publisher;
-use crate::Responder;
 use crate::Route;
 use crate::Running;
 use crate::Sends;
@@ -257,13 +261,14 @@ pub trait CounterApi {
     /// context is the counter's own key.
     #[callback]
     fn heard(counter: u32, item: u32);
-    #[accepts]
-    #[local]
-    fn activated(_: Activated);
 }
 
+/// What a counter takes: the requests of [`CounterApi`] and [`Activated`].
+pub type CounterMail = <Counter as Interfaces>::Mailbox;
+
 /// State of a counter.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, teatro::LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
 pub struct Counter {
     count: u32,
     activations: u32,
@@ -277,162 +282,169 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, CounterApi>, Responder<Kit<B>, CounterApi>>
-    for Counter
-{
-    type Mailbox = CounterApiRequest;
-
-    fn access(request: &CounterApiRequest) -> Access {
-        match request {
-            CounterApiRequest::Get(_)
-            | CounterApiRequest::Slow(_)
-            | CounterApiRequest::Activations(_)
-            | CounterApiRequest::LastReport(_) => Access::Read,
-            CounterApiRequest::Add(_)
-            | CounterApiRequest::Fail(_)
-            | CounterApiRequest::Stash(_)
-            | CounterApiRequest::Note(_)
-            | CounterApiRequest::Busy(_)
-            | CounterApiRequest::Expiring(_)
-            | CounterApiRequest::Poke(_)
-            | CounterApiRequest::Survey(_)
-            | CounterApiRequest::Reported(_)
-            | CounterApiRequest::Listen(_)
-            | CounterApiRequest::Unlisten(_)
-            | CounterApiRequest::Heard(_)
-            | CounterApiRequest::Activated(_) => Access::Write,
-        }
+impl<C> LocalHandle<Add, C> for Counter {
+    fn handle(&mut self, Add(n): Add, _: &mut C) -> impl Future<Output = Result<u32, ()>> {
+        self.count += n;
+        ready(Ok(self.count))
     }
+}
 
-    fn activated() -> Option<CounterApiRequest> {
-        Some(crate::activated().into())
+impl<C: Persist> LocalHandle<Fail, C> for Counter {
+    fn handle(&mut self, Fail: Fail, cx: &mut C) -> impl Future<Output = Result<(), ()>> {
+        self.count += 1000;
+        cx.persist(Persistence::Skip);
+        ready(Err(()))
     }
+}
 
-    async fn dispatch(
+impl<C: Persist> LocalHandle<Stash, C> for Counter {
+    fn handle(&mut self, Stash { n }: Stash, cx: &mut C) -> impl Future<Output = Result<u32, ()>> {
+        self.count += n;
+        cx.persist(Persistence::Skip);
+        ready(Ok(self.count))
+    }
+}
+
+impl<C: Persist> LocalHandle<Note, C> for Counter {
+    fn handle(&mut self, Note { n }: Note, cx: &mut C) -> impl Future<Output = Result<u32, ()>> {
+        self.count += n;
+        cx.persist(Persistence::Defer);
+        ready(Ok(self.count))
+    }
+}
+
+impl<B: Binding> LocalHandle<Busy, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
         &mut self,
-        request: CounterApiRequest,
+        Busy { duration }: Busy,
         cx: &mut Cx<Kit<B>, CounterApi>,
-        responder: &mut Responder<Kit<B>, CounterApi>,
     ) -> Result<(), ()> {
-        match request {
-            CounterApiRequest::Add(Add(n)) => {
-                self.count += n;
-                Respond::<Add>::respond(responder, self.count);
-            }
-            CounterApiRequest::Fail(_) => {
-                self.count += 1000;
-                cx.persist(Persistence::Skip);
-                return Err(());
-            }
-            CounterApiRequest::Stash(Stash { n }) => {
-                self.count += n;
-                cx.persist(Persistence::Skip);
-                Respond::<Stash>::respond(responder, self.count);
-            }
-            CounterApiRequest::Note(Note { n }) => {
-                self.count += n;
-                cx.persist(Persistence::Defer);
-                Respond::<Note>::respond(responder, self.count);
-            }
-            CounterApiRequest::Busy(Busy { duration }) => {
-                cx.silo().binding().sleep(duration).await;
-                Respond::<Busy>::respond(responder, ());
-            }
-            CounterApiRequest::Expiring(_) => {
-                self.count += 1;
-                Respond::<Expiring>::respond(responder, ());
-            }
-            CounterApiRequest::Poke(Poke { other }) => {
-                LocalMessenger::send(cx, &GrainId::<CounterApi>::new(other), Add(1))
-                    .await
-                    .map_err(|_| ())?;
-                Respond::<Poke>::respond(responder, ());
-            }
-            CounterApiRequest::Survey(Survey { other }) => {
-                let me = cx.id().clone();
-                let to = GrainId::<CounterApi>::new(other);
-                LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
-                    cx, &to, Get, &me, other,
-                )
-                .await
-                .map_err(|_| ())?;
-                Respond::<Survey>::respond(responder, ());
-            }
-            CounterApiRequest::Reported(Reported { count, .. }) => {
-                self.report = Some(count);
-                Respond::<Reported>::respond(responder, ());
-            }
-            CounterApiRequest::Listen(Listen { stream }) => {
-                let me = cx.id().clone();
-                let key = *me.key();
-                let subscribed = LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(
-                    cx, &stream, &me, key,
-                )
-                .await;
-                cx.persist(Persistence::Skip);
-                Respond::<Listen>::respond(responder, subscribed.is_ok());
-            }
-            CounterApiRequest::Unlisten(Unlisten { stream }) => {
-                let me = cx.id().clone();
-                let unsubscribed =
-                    LocalSubscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &stream, &me)
-                        .await;
-                cx.persist(Persistence::Skip);
-                Respond::<Unlisten>::respond(responder, unsubscribed.is_ok());
-            }
-            CounterApiRequest::Heard(Heard { item, .. }) => {
-                self.count += item;
-                Respond::<Heard>::respond(responder, ());
-            }
-            CounterApiRequest::Activated(_) => {
-                self.activations += 1;
-                Respond::<Activated>::respond(responder, ());
-            }
-            read @ (CounterApiRequest::Get(_)
-            | CounterApiRequest::Slow(_)
-            | CounterApiRequest::Activations(_)
-            | CounterApiRequest::LastReport(_)) => {
-                return LocalDispatch::query(&*self, read, cx, responder)
-                    .await
-                    .unwrap_or(Err(()));
-            }
-        }
+        cx.silo().binding().sleep(duration).await;
         Ok(())
     }
+}
 
+impl<C> LocalHandle<Expiring, C> for Counter {
+    fn handle(&mut self, Expiring: Expiring, _: &mut C) -> impl Future<Output = Result<(), ()>> {
+        self.count += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Poke, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
+        &mut self,
+        Poke { other }: Poke,
+        cx: &mut Cx<Kit<B>, CounterApi>,
+    ) -> Result<(), ()> {
+        LocalMessenger::send(cx, &GrainId::<CounterApi>::new(other), Add(1))
+            .await
+            .map_err(|_| ())
+    }
+}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Survey, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
+        &mut self,
+        Survey { other }: Survey,
+        cx: &mut Cx<Kit<B>, CounterApi>,
+    ) -> Result<(), ()> {
+        let me = cx.id().clone();
+        let to = GrainId::<CounterApi>::new(other);
+        LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(cx, &to, Get, &me, other)
+            .await
+            .map_err(|_| ())
+    }
+}
+
+impl<C> LocalHandle<Reported, C> for Counter {
+    fn handle(
+        &mut self,
+        Reported { count, .. }: Reported,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), ()>> {
+        self.report = Some(count);
+        ready(Ok(()))
+    }
+}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Listen, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
+        &mut self,
+        Listen { stream }: Listen,
+        cx: &mut Cx<Kit<B>, CounterApi>,
+    ) -> Result<bool, ()> {
+        let me = cx.id().clone();
+        let key = *me.key();
+        let subscribed =
+            LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(cx, &stream, &me, key).await;
+        cx.persist(Persistence::Skip);
+        Ok(subscribed.is_ok())
+    }
+}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Unlisten, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
+        &mut self,
+        Unlisten { stream }: Unlisten,
+        cx: &mut Cx<Kit<B>, CounterApi>,
+    ) -> Result<bool, ()> {
+        let me = cx.id().clone();
+        let unsubscribed =
+            LocalSubscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &stream, &me).await;
+        cx.persist(Persistence::Skip);
+        Ok(unsubscribed.is_ok())
+    }
+}
+
+impl<C> LocalHandle<Heard, C> for Counter {
+    fn handle(
+        &mut self,
+        Heard { item, .. }: Heard,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), ()>> {
+        self.count += item;
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalHandle<Activated, C> for Counter {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), ()>> {
+        self.activations += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalQuery<Get, C> for Counter {
+    fn query(&self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, ()>> {
+        ready(Ok(self.count))
+    }
+}
+
+impl<B: Binding> LocalQuery<Slow, Cx<Kit<B>, CounterApi>> for Counter {
     async fn query(
         &self,
-        request: CounterApiRequest,
+        Slow { duration }: Slow,
         cx: &mut Cx<Kit<B>, CounterApi>,
-        responder: &mut Responder<Kit<B>, CounterApi>,
-    ) -> Result<Result<(), ()>, CounterApiRequest> {
-        match request {
-            CounterApiRequest::Get(_) => Respond::<Get>::respond(responder, self.count),
-            CounterApiRequest::Slow(Slow { duration }) => {
-                cx.silo().binding().sleep(duration).await;
-                Respond::<Slow>::respond(responder, self.count);
-            }
-            CounterApiRequest::Activations(_) => {
-                Respond::<Activations>::respond(responder, self.activations);
-            }
-            CounterApiRequest::LastReport(_) => {
-                Respond::<LastReport>::respond(responder, self.report);
-            }
-            write @ (CounterApiRequest::Add(_)
-            | CounterApiRequest::Fail(_)
-            | CounterApiRequest::Stash(_)
-            | CounterApiRequest::Note(_)
-            | CounterApiRequest::Busy(_)
-            | CounterApiRequest::Expiring(_)
-            | CounterApiRequest::Poke(_)
-            | CounterApiRequest::Survey(_)
-            | CounterApiRequest::Reported(_)
-            | CounterApiRequest::Listen(_)
-            | CounterApiRequest::Unlisten(_)
-            | CounterApiRequest::Heard(_)
-            | CounterApiRequest::Activated(_)) => return Err(write),
-        }
-        Ok(Ok(()))
+    ) -> Result<u32, ()> {
+        cx.silo().binding().sleep(duration).await;
+        Ok(self.count)
+    }
+}
+
+impl<C> LocalQuery<Activations, C> for Counter {
+    fn query(&self, Activations: Activations, _: &mut C) -> impl Future<Output = Result<u32, ()>> {
+        ready(Ok(self.activations))
+    }
+}
+
+impl<C> LocalQuery<LastReport, C> for Counter {
+    fn query(
+        &self,
+        LastReport: LastReport,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<Result<u32, NoReply>>, ()>> {
+        ready(Ok(self.report))
     }
 }
 
@@ -554,7 +566,7 @@ pub trait WorkerApi {
 }
 
 /// Reads the counter sharing its key, awaiting the reply in its turn.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, teatro::LocalDispatch)]
 pub struct Reader;
 
 impl Grain for Reader {
@@ -564,49 +576,19 @@ impl Grain for Reader {
 
 impl Stateless for Reader {}
 
-impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, WorkerApi>, Responder<Kit<B>, WorkerApi>>
-    for Reader
-{
-    type Mailbox = WorkerApiRequest;
-
-    fn access(request: &WorkerApiRequest) -> Access {
-        match request {
-            WorkerApiRequest::Total(_) => Access::Read,
-            WorkerApiRequest::Mutate(_) => Access::Write,
-        }
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: WorkerApiRequest,
-        cx: &mut Cx<Kit<B>, WorkerApi>,
-        responder: &mut Responder<Kit<B>, WorkerApi>,
-    ) -> Result<(), NoReply> {
-        LocalDispatch::query(&*self, request, cx, responder)
+impl<B: Binding + SpawnLocal> LocalQuery<Total, Cx<Kit<B>, WorkerApi>> for Reader {
+    async fn query(&self, Total: Total, cx: &mut Cx<Kit<B>, WorkerApi>) -> Result<u32, NoReply> {
+        let counter = GrainId::<CounterApi>::new(*cx.id().key());
+        let pending = LocalCaller::call(cx, &counter, Get)
             .await
-            .unwrap_or(Ok(()))
+            .map_err(|_| NoReply)?;
+        pending.await
     }
+}
 
-    async fn query(
-        &self,
-        request: WorkerApiRequest,
-        cx: &mut Cx<Kit<B>, WorkerApi>,
-        responder: &mut Responder<Kit<B>, WorkerApi>,
-    ) -> Result<Result<(), NoReply>, WorkerApiRequest> {
-        match request {
-            WorkerApiRequest::Total(_) => {
-                let counter = GrainId::<CounterApi>::new(*cx.id().key());
-                let total = async {
-                    let pending = LocalCaller::call(cx, &counter, Get)
-                        .await
-                        .map_err(|_| NoReply)?;
-                    pending.await
-                }
-                .await;
-                Ok(total.map(|total| Respond::<Total>::respond(responder, total)))
-            }
-            write @ WorkerApiRequest::Mutate(_) => Err(write),
-        }
+impl<C> LocalHandle<Mutate, C> for Reader {
+    fn handle(&mut self, Mutate: Mutate, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        ready(Err(NoReply))
     }
 }
 
@@ -626,7 +608,7 @@ pub trait BusApi {
 }
 
 /// Answers [`Sense`] with ten times its key.
-#[derive(Debug)]
+#[derive(Debug, teatro::LocalDispatch)]
 pub struct Bus;
 
 impl Grain for Bus {
@@ -636,30 +618,13 @@ impl Grain for Bus {
 
 impl Pinned for Bus {}
 
-impl<C: teatro::Activation<Interface = BusApi>, R: Respond<Sense>> LocalDispatch<C, R> for Bus {
-    type Mailbox = BusApiRequest;
-
-    fn access(_: &BusApiRequest) -> Access {
-        Access::Write
-    }
-
-    fn dispatch(
+impl<C: teatro::Activation<Interface = BusApi>> LocalHandle<Sense, C> for Bus {
+    fn handle(
         &mut self,
-        BusApiRequest::Sense(_): BusApiRequest,
+        Sense: Sense,
         cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        Respond::<Sense>::respond(responder, cx.id().key() * 10);
-        ready(Ok(()))
-    }
-
-    fn query(
-        &self,
-        request: BusApiRequest,
-        _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, BusApiRequest>> {
-        ready(Err(request))
+    ) -> impl Future<Output = Result<u32, Infallible>> {
+        ready(Ok(cx.id().key() * 10))
     }
 }
 
@@ -680,7 +645,7 @@ pub trait EchoApi {
 }
 
 /// Answers [`Name`] with its key, after a while, in read turns.
-#[derive(Debug)]
+#[derive(Debug, teatro::LocalDispatch)]
 pub struct Echo;
 
 impl Grain for Echo {
@@ -690,33 +655,14 @@ impl Grain for Echo {
 
 impl Pinned for Echo {}
 
-impl<B: Binding> LocalDispatch<Cx<Kit<B>, EchoApi>, Responder<Kit<B>, EchoApi>> for Echo {
-    type Mailbox = EchoApiRequest;
-
-    fn access(_: &EchoApiRequest) -> Access {
-        Access::Read
-    }
-
-    async fn dispatch(
-        &mut self,
-        request: EchoApiRequest,
-        cx: &mut Cx<Kit<B>, EchoApi>,
-        responder: &mut Responder<Kit<B>, EchoApi>,
-    ) -> Result<(), Infallible> {
-        LocalDispatch::query(&*self, request, cx, responder)
-            .await
-            .unwrap_or(Ok(()))
-    }
-
+impl<B: Binding> LocalQuery<Name, Cx<Kit<B>, EchoApi>> for Echo {
     async fn query(
         &self,
-        EchoApiRequest::Name(Name { after }): EchoApiRequest,
+        Name { after }: Name,
         cx: &mut Cx<Kit<B>, EchoApi>,
-        responder: &mut Responder<Kit<B>, EchoApi>,
-    ) -> Result<Result<(), Infallible>, EchoApiRequest> {
+    ) -> Result<u32, Infallible> {
         cx.silo().binding().sleep(after).await;
-        Respond::<Name>::respond(responder, *cx.id().key());
-        Ok(Ok(()))
+        Ok(*cx.id().key())
     }
 }
 
@@ -739,7 +685,7 @@ pub trait MeterApi {
 }
 
 /// Reads its bus and keeps the last reading.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
 pub struct Meter {
     last: u32,
 }
@@ -751,41 +697,21 @@ impl Grain for Meter {
 
 impl Virtual for Meter {}
 
-impl<B: Binding + SpawnLocal> LocalDispatch<Cx<Kit<B>, MeterApi>, Responder<Kit<B>, MeterApi>>
-    for Meter
-{
-    type Mailbox = MeterApiRequest;
-
-    fn access(_: &MeterApiRequest) -> Access {
-        Access::Write
-    }
-
-    async fn dispatch(
+impl<B: Binding + SpawnLocal> LocalHandle<Measure, Cx<Kit<B>, MeterApi>> for Meter {
+    async fn handle(
         &mut self,
-        request: MeterApiRequest,
+        Measure: Measure,
         cx: &mut Cx<Kit<B>, MeterApi>,
-        responder: &mut Responder<Kit<B>, MeterApi>,
-    ) -> Result<(), NoReply> {
-        match request {
-            MeterApiRequest::Measure(_) => {
-                self.last = LocalForKey::<BusApi, Sense>::call_colocated(cx, Sense).await?;
-                Respond::<Measure>::respond(responder, self.last);
-            }
-            MeterApiRequest::Peek(_) => {
-                cx.persist(Persistence::Skip);
-                Respond::<Peek>::respond(responder, self.last);
-            }
-        }
-        Ok(())
+    ) -> Result<u32, NoReply> {
+        self.last = LocalForKey::<BusApi, Sense>::call_colocated(cx, Sense).await?;
+        Ok(self.last)
     }
+}
 
-    fn query(
-        &self,
-        request: MeterApiRequest,
-        _: &mut Cx<Kit<B>, MeterApi>,
-        _: &mut Responder<Kit<B>, MeterApi>,
-    ) -> impl Future<Output = Result<Result<(), NoReply>, MeterApiRequest>> {
-        ready(Err(request))
+impl<C: Persist> LocalHandle<Peek, C> for Meter {
+    fn handle(&mut self, Peek: Peek, cx: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        cx.persist(Persistence::Skip);
+        ready(Ok(self.last))
     }
 }
 
@@ -808,7 +734,7 @@ pub struct Kit<B: Binding> {
     binding: B,
     config: SiloConfig,
     spawner: Host<SpawnApi<LocalTask>, Self>,
-    counters: Host<CounterApi, Self>,
+    counters: Host<CounterApi, Self, CounterMail>,
     counter_store: Host<StoreApi<Counter>, Self>,
     workers: Host<WorkerApi, Self>,
     buses: Host<BusApi, Self>,
@@ -897,7 +823,7 @@ impl<B: Binding> Silo for Kit<B> {
 
 crate::routes!(impl<B: Binding> Kit<B> {
     SpawnApi<LocalTask> => spawner,
-    CounterApi => counters,
+    CounterApi => counters as Counter,
     StoreApi<Counter> => counter_store,
     WorkerApi => workers,
     BusApi => buses,
@@ -2031,15 +1957,41 @@ impl Cluster for KitCluster {
 
 /// The directory of the suite's cluster, shared by its silos and keyed by
 /// the silo asking.
-#[derive(Debug)]
-pub enum KitClaimsApi {}
-
-impl GrainInterface for KitClaimsApi {
-    const NAME: &'static str = "kit.claims";
-    const VERSION: u16 = 1;
-    type Key = KitPeer;
-    type Request = KitClaimsRequest;
-    type Placement = SiloOnly;
+#[teatro::interface(
+    name = "kit.claims",
+    version = 1,
+    key = KitPeer,
+    placement = SiloOnly,
+    mailbox(derive(Debug)),
+)]
+pub trait KitClaimsApi {
+    #[accepts]
+    #[local]
+    fn renew(_: Renew);
+    #[accepts]
+    #[local]
+    fn advertise(_: Advertise<Vec<u8>>);
+    #[accepts]
+    #[local]
+    fn claim(_: Claim<Vec<u8>, KitPeer>);
+    #[accepts]
+    #[local]
+    fn release(_: Release<Vec<u8>>);
+    #[accepts]
+    #[local]
+    fn locate(_: Locate<Vec<u8>, KitPeer>);
+    #[accepts]
+    #[local]
+    fn outage(_: Outage);
+    #[accepts]
+    #[local]
+    fn lapse(_: Lapse);
+    #[accepts]
+    #[local]
+    fn hang(_: Hang);
+    #[accepts]
+    #[local]
+    fn hung(_: Hung);
 }
 
 /// Take the suite's directory down, or bring it back: while down, every
@@ -2080,77 +2032,8 @@ impl Message for Hung {
     type Reply = bool;
 }
 
-/// Mailbox of [`KitClaimsApi`].
-#[derive(Debug)]
-pub enum KitClaimsRequest {
-    /// A request of the directory protocol.
-    Directory(DirectoryRequest<Vec<u8>, KitPeer>),
-    /// See [`Outage`].
-    Outage(Outage),
-    /// See [`Lapse`].
-    Lapse(Lapse),
-    /// See [`Hang`].
-    Hang(Hang),
-    /// See [`Hung`].
-    Hung(Hung),
-}
-
-macro_rules! claims_request {
-    ($($message:ty),*) => {
-        $(
-            impl From<$message> for KitClaimsRequest {
-                fn from(msg: $message) -> Self {
-                    Self::Directory(msg.into())
-                }
-            }
-
-            impl Accepts<$message> for KitClaimsApi {}
-        )*
-    };
-}
-
-claims_request!(
-    Renew,
-    Advertise<Vec<u8>>,
-    Claim<Vec<u8>, KitPeer>,
-    Release<Vec<u8>>,
-    Locate<Vec<u8>, KitPeer>
-);
-
-impl From<Outage> for KitClaimsRequest {
-    fn from(msg: Outage) -> Self {
-        Self::Outage(msg)
-    }
-}
-
-impl Accepts<Outage> for KitClaimsApi {}
-
-impl From<Lapse> for KitClaimsRequest {
-    fn from(msg: Lapse) -> Self {
-        Self::Lapse(msg)
-    }
-}
-
-impl Accepts<Lapse> for KitClaimsApi {}
-
-impl From<Hang> for KitClaimsRequest {
-    fn from(msg: Hang) -> Self {
-        Self::Hang(msg)
-    }
-}
-
-impl Accepts<Hang> for KitClaimsApi {}
-
-impl From<Hung> for KitClaimsRequest {
-    fn from(msg: Hung) -> Self {
-        Self::Hung(msg)
-    }
-}
-
-impl Accepts<Hung> for KitClaimsApi {}
-
 /// The grains each silo advertises and the activations each holds.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, teatro::LocalDispatch, teatro::Dispatch)]
 pub struct KitClaims {
     advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
@@ -2195,64 +2078,29 @@ impl KitClaims {
 }
 
 impl KitClaims {
-    fn handle<R>(
+    fn renew(&mut self, asking: KitPeer, renew: &Renew) -> Result<(), Lapsed> {
+        if renew.lease.is_zero() {
+            self.claims.retain(|&(_, _, holder)| holder != asking);
+            self.advertised.retain(|&(_, _, peer, _)| peer != asking);
+        }
+        let lapsed = self.lapsed.contains(&asking) && !renew.lease.is_zero();
+        if lapsed {
+            self.lapsed.retain(|&peer| peer != asking);
+        }
+        if lapsed { Err(Lapsed) } else { Ok(()) }
+    }
+
+    fn claim(
         &mut self,
         asking: KitPeer,
-        request: DirectoryRequest<Vec<u8>, KitPeer>,
-        responder: &mut R,
-    ) where
-        R: Respond<Renew>
-            + Respond<Advertise<Vec<u8>>>
-            + Respond<Claim<Vec<u8>, KitPeer>>
-            + Respond<Release<Vec<u8>>>
-            + Respond<Locate<Vec<u8>, KitPeer>>,
-    {
-        match request {
-            DirectoryRequest::Renew(renew) => {
-                if renew.lease.is_zero() {
-                    self.claims.retain(|&(_, _, holder)| holder != asking);
-                    self.advertised.retain(|&(_, _, peer, _)| peer != asking);
-                }
-                let lapsed = self.lapsed.contains(&asking) && !renew.lease.is_zero();
-                if lapsed {
-                    self.lapsed.retain(|&peer| peer != asking);
-                }
-                let renewal = if lapsed { Err(Lapsed) } else { Ok(()) };
-                Respond::<Renew>::respond(responder, renewal);
-            }
-            DirectoryRequest::Advertise(advert) => {
-                self.advertised
-                    .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
-                if !advert.lease.is_zero() {
-                    self.advertised.push((
-                        advert.interface,
-                        advert.eligible,
-                        asking,
-                        advert.version,
-                    ));
-                }
-                Respond::<Advertise<Vec<u8>>>::respond(responder, Ok(()));
-            }
-            DirectoryRequest::Claim(claim) => {
-                let outcome = match self.holder(claim.interface, &claim.key) {
-                    Some(holder) if holder != asking => Err(Claimed(holder)),
-                    Some(_) => Ok(()),
-                    None => {
-                        self.claims.push((claim.interface, claim.key, asking));
-                        Ok(())
-                    }
-                };
-                Respond::<Claim<Vec<u8>, KitPeer>>::respond(responder, outcome);
-            }
-            DirectoryRequest::Release(release) => {
-                self.claims.retain(|(at, key, holder)| {
-                    !(*at == release.interface && *key == release.key && *holder == asking)
-                });
-                Respond::<Release<Vec<u8>>>::respond(responder, ());
-            }
-            DirectoryRequest::Locate(locate) => {
-                let found = self.locate(locate.interface, locate.version, &locate.key);
-                Respond::<Locate<Vec<u8>, KitPeer>>::respond(responder, found);
+        claim: Claim<Vec<u8>, KitPeer>,
+    ) -> Result<(), Claimed<KitPeer>> {
+        match self.holder(claim.interface, &claim.key) {
+            Some(holder) if holder != asking => Err(Claimed(holder)),
+            Some(_) => Ok(()),
+            None => {
+                self.claims.push((claim.interface, claim.key, asking));
+                Ok(())
             }
         }
     }
@@ -2260,72 +2108,132 @@ impl KitClaims {
 
 duplicate! {
     [
-        dispatch_trait maybe_send;
-        [LocalDispatch] [];
-        [Dispatch] [+ Send];
+        handle_trait maybe_send;
+        [LocalHandle] [];
+        [Handle] [+ Send];
     ]
-    impl<C, R> dispatch_trait<C, R> for KitClaims
-    where
-        C: teatro::Activation<Interface = KitClaimsApi>,
-        R: Respond<Renew>
-            + Respond<Advertise<Vec<u8>>>
-            + Respond<Claim<Vec<u8>, KitPeer>>
-            + Respond<Release<Vec<u8>>>
-            + Respond<Locate<Vec<u8>, KitPeer>>
-            + Respond<Outage>
-            + Respond<Lapse>
-            + Respond<Hang>
-            + Respond<Hung>,
-    {
-        type Mailbox = KitClaimsRequest;
-
-        fn access(_: &KitClaimsRequest) -> Access {
-            Access::Write
-        }
-
-        fn dispatch(
+    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Renew, C> for KitClaims {
+        fn handle(
             &mut self,
-            request: KitClaimsRequest,
+            renew: Renew,
             cx: &mut C,
-            responder: &mut R,
+        ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
+            let asking = *cx.id().key();
+            ready(if self.down { Err(NoReply) } else { Ok(self.renew(asking, &renew)) })
+        }
+    }
+
+    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Advertise<Vec<u8>>, C>
+        for KitClaims
+    {
+        fn handle(
+            &mut self,
+            advert: Advertise<Vec<u8>>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
+            if self.down {
+                return ready(Err(NoReply));
+            }
+            let asking = *cx.id().key();
+            self.advertised
+                .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
+            if !advert.lease.is_zero() {
+                self.advertised.push((advert.interface, advert.eligible, asking, advert.version));
+            }
+            ready(Ok(Ok(())))
+        }
+    }
+
+    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Claim<Vec<u8>, KitPeer>, C>
+        for KitClaims
+    {
+        fn handle(
+            &mut self,
+            claim: Claim<Vec<u8>, KitPeer>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
+            let asking = *cx.id().key();
+            ready(if self.down { Err(NoReply) } else { Ok(self.claim(asking, claim)) })
+        }
+    }
+
+    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Release<Vec<u8>>, C>
+        for KitClaims
+    {
+        fn handle(
+            &mut self,
+            release: Release<Vec<u8>>,
+            cx: &mut C,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            ready(match request {
-                KitClaimsRequest::Outage(Outage(down)) => {
-                    self.down = down;
-                    Respond::<Outage>::respond(responder, ());
-                    Ok(())
-                }
-                KitClaimsRequest::Lapse(Lapse(asking)) => {
-                    self.claims.retain(|&(_, _, holder)| holder != asking);
-                    self.advertised.retain(|&(_, _, peer, _)| peer != asking);
-                    self.lapsed.push(asking);
-                    Respond::<Lapse>::respond(responder, ());
-                    Ok(())
-                }
-                KitClaimsRequest::Hang(Hang(asking)) => {
-                    self.hung.push(asking);
-                    Respond::<Hang>::respond(responder, ());
-                    Ok(())
-                }
-                KitClaimsRequest::Hung(Hung(asking)) => {
-                    Respond::<Hung>::respond(responder, self.hung.contains(&asking));
-                    Ok(())
-                }
-                KitClaimsRequest::Directory(_) if self.down => Err(NoReply),
-                KitClaimsRequest::Directory(request) => {
-                    self.handle(*cx.id().key(), request, responder);
-                    Ok(())
-                }
+            if self.down {
+                return ready(Err(NoReply));
+            }
+            let asking = *cx.id().key();
+            self.claims.retain(|(at, key, holder)| {
+                !(*at == release.interface && *key == release.key && *holder == asking)
+            });
+            ready(Ok(()))
+        }
+    }
+
+    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Locate<Vec<u8>, KitPeer>, C>
+        for KitClaims
+    {
+        fn handle(
+            &mut self,
+            locate: Locate<Vec<u8>, KitPeer>,
+            _: &mut C,
+        ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> maybe_send {
+            ready(if self.down {
+                Err(NoReply)
+            } else {
+                Ok(self.locate(locate.interface, locate.version, &locate.key))
             })
         }
+    }
 
-        fn query(
-            &self,
-            request: KitClaimsRequest,
+    impl<C> handle_trait<Outage, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Outage(down): Outage,
             _: &mut C,
-            _: &mut R,
-        ) -> impl Future<Output = Result<Result<(), NoReply>, KitClaimsRequest>> maybe_send {
-            ready(Err(request))
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            self.down = down;
+            ready(Ok(()))
+        }
+    }
+
+    impl<C> handle_trait<Lapse, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Lapse(asking): Lapse,
+            _: &mut C,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            self.claims.retain(|&(_, _, holder)| holder != asking);
+            self.advertised.retain(|&(_, _, peer, _)| peer != asking);
+            self.lapsed.push(asking);
+            ready(Ok(()))
+        }
+    }
+
+    impl<C> handle_trait<Hang, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Hang(asking): Hang,
+            _: &mut C,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            self.hung.push(asking);
+            ready(Ok(()))
+        }
+    }
+
+    impl<C> handle_trait<Hung, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Hung(asking): Hung,
+            _: &mut C,
+        ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
+            ready(Ok(self.hung.contains(&asking)))
         }
     }
 }
