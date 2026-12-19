@@ -794,14 +794,17 @@ macro_rules! flavor {
             /// A grain placed [`NextTo`](teatro::NextTo) a capability is only
             /// activated for keys the silo pins that capability for;
             /// messages to other keys are handed back undelivered.
+            ///
+            /// The silo's route of `G`'s interface carries `G`'s mailbox:
+            /// a grain deriving `Interfaces` is routed `as Grain`, so that
+            /// the silo decodes every message the grain stores for itself.
             pub fn host_virtual<G, S>(
                 boot: &mut Boot<S>,
                 config: HostConfig,
             ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
-                G::Mailbox: From<Mail<Of<G>, S>>,
-                S: Route<Of<G>> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
+                S: Route<Of<G>, Mail = G::Mailbox> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash + Send,
@@ -851,14 +854,17 @@ macro_rules! flavor {
             /// Host stateless grains of type `G`: a fresh activation for
             /// every request, started through the silo's spawner grain,
             /// never stored.
+            ///
+            /// The silo's route of `G`'s interface carries `G`'s mailbox:
+            /// a grain deriving `Interfaces` is routed `as Grain`, so that
+            /// the silo decodes every message the grain stores for itself.
             pub fn host_stateless<G, S>(
                 boot: &mut Boot<S>,
                 config: HostConfig,
             ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
-                G::Mailbox: From<Mail<Of<G>, S>>,
-                S: Route<Of<G>> + Route<SpawnApi<$task>>,
+                S: Route<Of<G>, Mail = G::Mailbox> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash + Send,

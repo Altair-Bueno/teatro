@@ -239,6 +239,139 @@ pub trait Route<I: GrainInterface>: Silo {
 ///     CounterApi => counters,
 /// });
 /// ```
+///
+/// A silo hosts a grain through a route whose mail is the grain's mailbox,
+/// so a grain deriving `Interfaces`, such as one that implements a private
+/// interface, is routed `as Grain`: the silo then decodes every message
+/// the grain may have stored for itself, such as a reminder's.
+///
+/// ```
+/// use teatro::system::{SpawnApi, StoreApi};
+/// use teatro_silo::{Boot, Host, HostConfig, LocalTask, Silo, SiloConfig, Standalone, local};
+/// use teatro_tokio::TokioLocal;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// trait LampApi {}
+///
+/// #[teatro::interface(private)]
+/// trait LampTimers {
+///     #[message(name = "doc.lamp.dim")]
+///     fn dim();
+/// }
+///
+/// #[derive(Default, teatro::LocalDispatch, teatro::Interfaces)]
+/// #[interfaces(LampTimers)]
+/// struct Lamp;
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// impl teatro::Virtual for Lamp {}
+///
+/// impl<C> teatro::LocalHandle<Dim, C> for Lamp {
+///     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), teatro::NoReply> {
+///         Ok(())
+///     }
+/// }
+///
+/// struct Node {
+///     binding: TokioLocal,
+///     config: SiloConfig,
+///     spawner: Host<SpawnApi<LocalTask>, Self>,
+///     lamps: Host<LampApi, Self, <Lamp as teatro::Interfaces>::Mailbox>,
+///     lamp_store: Host<StoreApi<Lamp>, Self>,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = TokioLocal;
+///     type Cluster = Standalone;
+///
+///     fn binding(&self) -> &TokioLocal {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+/// }
+///
+/// teatro_silo::routes!(Node {
+///     SpawnApi<LocalTask> => spawner,
+///     LampApi => lamps as Lamp,
+///     StoreApi<Lamp> => lamp_store,
+/// });
+///
+/// fn lamps(boot: &mut Boot<Node>) {
+///     let _ = local::host_virtual::<Lamp, Node>(boot, HostConfig::default());
+/// }
+/// ```
+///
+/// Routed without `as Lamp`, the silo cannot host the grain:
+///
+/// ```compile_fail,E0271
+/// use teatro::system::{SpawnApi, StoreApi};
+/// use teatro_silo::{Boot, Host, HostConfig, LocalTask, Silo, SiloConfig, Standalone, local};
+/// use teatro_tokio::TokioLocal;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// trait LampApi {}
+///
+/// #[teatro::interface(private)]
+/// trait LampTimers {
+///     #[message(name = "doc.lamp.dim")]
+///     fn dim();
+/// }
+///
+/// #[derive(Default, teatro::LocalDispatch, teatro::Interfaces)]
+/// #[interfaces(LampTimers)]
+/// struct Lamp;
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// impl teatro::Virtual for Lamp {}
+///
+/// impl<C> teatro::LocalHandle<Dim, C> for Lamp {
+///     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), teatro::NoReply> {
+///         Ok(())
+///     }
+/// }
+///
+/// struct Node {
+///     binding: TokioLocal,
+///     config: SiloConfig,
+///     spawner: Host<SpawnApi<LocalTask>, Self>,
+///     lamps: Host<LampApi, Self>,
+///     lamp_store: Host<StoreApi<Lamp>, Self>,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = TokioLocal;
+///     type Cluster = Standalone;
+///
+///     fn binding(&self) -> &TokioLocal {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+/// }
+///
+/// teatro_silo::routes!(Node {
+///     SpawnApi<LocalTask> => spawner,
+///     LampApi => lamps,
+///     StoreApi<Lamp> => lamp_store,
+/// });
+///
+/// fn lamps(boot: &mut Boot<Node>) {
+///     let _ = local::host_virtual::<Lamp, Node>(boot, HostConfig::default());
+/// }
+/// ```
 #[macro_export]
 macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
