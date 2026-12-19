@@ -262,6 +262,24 @@ mod tests {
     }
 
     #[test]
+    fn frames_keep_their_kind() {
+        let kinds = [
+            Kind::Send,
+            Kind::Call(u64::MAX),
+            Kind::Reply(6),
+            Kind::NoReply(7),
+            Kind::Outcome,
+            Kind::NoOutcome,
+            Kind::Delivery,
+            Kind::Moved,
+        ];
+        for kind in kinds {
+            let sent = sent(kind, None);
+            assert_eq!(across_the_wire(sent.clone()), sent);
+        }
+    }
+
+    #[test]
     fn frames_keep_the_time_to_live_of_their_message() {
         let ttls = [
             Duration::from_nanos(1),
