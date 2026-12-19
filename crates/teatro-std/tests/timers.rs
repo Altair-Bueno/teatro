@@ -176,11 +176,7 @@ const PERIOD: Duration = Duration::from_millis(10);
 const SETTLED: Duration = Duration::from_millis(100);
 
 fn start(due: Duration, period: Option<Duration>) -> Start<TickApi> {
-    Start {
-        due,
-        period,
-        request: Tick.into(),
-    }
+    Start::new(due, period, Tick.into())
 }
 
 async fn ask<M>(silo: &'static Clocks, msg: M)

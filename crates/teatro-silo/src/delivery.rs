@@ -34,7 +34,7 @@ macro_rules! delivery {
                 routed,
             };
             use crate::context::{Awaiting, deadline_of};
-            use crate::host::{ChannelsOf, Envelope, Resolved, Sink, Target};
+            use crate::host::{ChannelsOf, Envelope, Mail, Resolved, Sink, Target};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
 
@@ -143,7 +143,7 @@ macro_rules! delivery {
                 value: T,
                 deadline: Option<Duration>,
                 fresh: bool,
-                wrap: impl FnOnce(J::Key, T) -> Envelope<J, S>,
+                wrap: impl FnOnce(J::Key, T) -> Envelope<J, S, R>,
             ) -> Result<(), Refusal<J, S, T>>
             where
                 J: GrainInterface<Key: Hash>,
@@ -168,7 +168,7 @@ macro_rules! delivery {
                 let activator = match target {
                     Either::Left(mailbox) => {
                         return offer(silo, mailbox, until, (key, value), |(key, value)| {
-                            wrap(key, value).into_mailbox()
+                            wrap(key, value)
                         })
                         .await
                         .map_err(|(_, value)| Refusal::Refused(value));
@@ -192,7 +192,7 @@ macro_rules! delivery {
                         }
                     };
                     if let Some(permit) = reserved {
-                        ChannelsOf::<S>::send(permit, wrap(key, value).into_mailbox());
+                        ChannelsOf::<S>::send(permit, wrap(key, value));
                         return Ok(());
                     }
                     if silo.binding().now() >= until {
@@ -222,8 +222,49 @@ macro_rules! delivery {
             {
                 #[cfg(feature = "tracing")]
                 let to = key.clone();
-                let delivered =
-                    deliver_to(silo, routed::<J, S>, key, value, deadline, false, wrap).await;
+                let delivered = deliver_to(
+                    silo,
+                    routed::<J, S>,
+                    key,
+                    value,
+                    deadline,
+                    false,
+                    move |key, value| wrap(key, value).into_mailbox(),
+                )
+                .await;
+                #[cfg(feature = "tracing")]
+                if delivered.is_err() {
+                    crate::trace::undelivered::<J>(&to, None);
+                }
+                delivered.map_err(Refusal::into_value)
+            }
+
+            /// [`deliver`], for a request already in what the mailboxes of
+            /// grains of `J` carry on this silo, such as a message of one of
+            /// the other interfaces the grain implements.
+            pub(crate) async fn deliver_mail<J, S>(
+                silo: &'static S,
+                key: J::Key,
+                request: Mail<J, S>,
+                deadline: Option<Duration>,
+            ) -> Result<(), Mail<J, S>>
+            where
+                J: GrainInterface<Key: Hash>,
+                S: Route<J>,
+                $($routed)*
+            {
+                #[cfg(feature = "tracing")]
+                let to = key.clone();
+                let delivered = deliver_to(
+                    silo,
+                    routed::<J, S>,
+                    key,
+                    request,
+                    deadline,
+                    false,
+                    |key, request| Envelope::<J, S, Mail<J, S>>::request(key, request, None),
+                )
+                .await;
                 #[cfg(feature = "tracing")]
                 if delivered.is_err() {
                     crate::trace::undelivered::<J>(&to, None);
@@ -444,7 +485,9 @@ macro_rules! delivery {
                 $($routed)*
                 $($forward)*
             {
-                deliver_to(silo, routed::<J, S>, key, value, deadline, false, wrap)
+                deliver_to(silo, routed::<J, S>, key, value, deadline, false, move |key, value| {
+                    wrap(key, value).into_mailbox()
+                })
             }
 
 
@@ -476,7 +519,7 @@ macro_rules! delivery {
                         terms.deadline,
                         false,
                         |key, (msg, sink)| {
-                            Envelope::message(key, msg, sink, terms.deadline)
+                            Envelope::message(key, msg, sink, terms.deadline).into_mailbox()
                         },
                     )
                     .await;
@@ -653,15 +696,15 @@ delivery!(
     [
         ChannelsOf<S>: crate::binding::SendChannels,
         J::Key: Send,
-        Envelope<J, S, crate::host::Mail<J, S>>: Send,
-        Envelope<crate::ActivatorApi<J, S, crate::host::Mail<J, S>>, S>: Send,
-        crate::host::Resolution<J, S, crate::host::Mail<J, S>>: Send,
-        crate::host::Resolver<J, S, crate::host::Mail<J, S>>: Send,
+        Envelope<J, S, Mail<J, S>>: Send,
+        Envelope<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        crate::host::Resolution<J, S, Mail<J, S>>: Send,
+        crate::host::Resolver<J, S, Mail<J, S>>: Send,
     ],
     [
         S: Sync,
-        crate::host::Mailbox<J, S, crate::host::Mail<J, S>>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<J, S, crate::host::Mail<J, S>>, S>: Send,
+        crate::host::Mailbox<J, S, Mail<J, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
     ],

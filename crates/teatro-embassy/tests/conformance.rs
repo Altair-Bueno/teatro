@@ -42,7 +42,10 @@ impl teatro_silo::conformance::Harness for Harness {
 }
 
 impl teatro_silo::conformance::timers::TimerHarness for Harness {
-    type Timers = teatro_embassy::Timers<teatro_silo::conformance::timers::BellApi>;
+    type Timers = teatro_embassy::Timers<
+        teatro_silo::conformance::timers::BellApi,
+        teatro_silo::conformance::timers::BellMail,
+    >;
 }
 
 teatro_silo::conformance_tests!(Harness);

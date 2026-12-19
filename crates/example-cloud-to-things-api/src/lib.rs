@@ -122,8 +122,6 @@ pub trait DeviceApi {
     /// Last power the device applied, if any.
     #[query]
     fn get_power() -> Option<Power>;
-    /// Timer tick: read the unit back and re-apply the expected power on drift.
-    fn verify_power();
 }
 
 /// The link to one HVAC unit, keyed by the device it belongs to. A

@@ -231,11 +231,11 @@ fn timer(name: &'static str) -> GrainId<TimerApi<TickApi>> {
 }
 
 fn every(due: u64, period: Option<u64>) -> Start<TickApi> {
-    Start {
-        due: Duration::from_secs(due),
-        period: period.map(Duration::from_secs),
-        request: Tick.into(),
-    }
+    Start::new(
+        Duration::from_secs(due),
+        period.map(Duration::from_secs),
+        Tick.into(),
+    )
 }
 
 async fn start<B: Binding, F: Future<Output = ()> + 'static>(
@@ -302,11 +302,11 @@ async fn shared_timers_fire_until_stopped() {
 async fn shared_timers_fire_on_a_multi_thread_runtime() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
     let client = Client::new(silo);
-    let fast = Start {
-        due: Duration::from_millis(10),
-        period: Some(Duration::from_millis(10)),
-        request: Tick.into(),
-    };
+    let fast = Start::new(
+        Duration::from_millis(10),
+        Some(Duration::from_millis(10)),
+        Tick.into(),
+    );
     start(client, "beat", fast).await;
     let mut waited = 0;
     while seen.now() < 3 && waited < 200 {

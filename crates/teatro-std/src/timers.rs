@@ -3,6 +3,7 @@ use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
 use core::hash::Hash;
+use core::marker::PhantomData;
 use core::time::Duration;
 use std::collections::HashMap;
 
@@ -38,16 +39,17 @@ use teatro_silo::SendChannels;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 
-/// Timers delivering requests to grains of interface `I`, running as tasks
+/// Timers delivering requests `Q` to grains of interface `I`, running as tasks
 /// started by the silo's spawner grain. Requests are cloned for each
 /// delivery.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
-pub struct Timers<I: GrainInterface> {
+pub struct Timers<I: GrainInterface, Q = <I as GrainInterface>::Request> {
     running: HashMap<(GrainId<I>, &'static str), AbortHandle>,
+    requests: PhantomData<fn() -> Q>,
 }
 
-impl<I: GrainInterface> fmt::Debug for Timers<I> {
+impl<I: GrainInterface, Q> fmt::Debug for Timers<I, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Timers")
             .field("running", &self.running.len())
@@ -55,52 +57,57 @@ impl<I: GrainInterface> fmt::Debug for Timers<I> {
     }
 }
 
-impl<I: GrainInterface> Default for Timers<I> {
+impl<I: GrainInterface, Q> Default for Timers<I, Q> {
     fn default() -> Self {
         Self {
             running: HashMap::new(),
+            requests: PhantomData,
         }
     }
 }
 
-impl<I: GrainInterface> Grain for Timers<I> {
-    type Interface = TimerApi<I>;
+impl<I: GrainInterface, Q: 'static> Grain for Timers<I, Q> {
+    type Interface = TimerApi<I, Q>;
     type Error = Infallible;
 }
 
-impl<I: GrainInterface> Pinned for Timers<I> {}
+impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
 
 macro_rules! fire {
     ($name:ident, $deliver:ident, [$($bounds:tt)*]) => {
-        async fn $name<S, I>(
+        async fn $name<S, I, Q>(
             silo: &'static S,
             target: GrainId<I>,
             due: Duration,
             period: Option<Duration>,
-            request: I::Request,
+            request: Q,
         ) where
             S: Route<I>,
-            I: GrainInterface<Key: Hash, Request: Clone>,
+            I: GrainInterface<Key: Hash>,
+            Q: Clone,
+            Mail<I, S>: From<Q>,
             $($bounds)*
         {
             let client = Client::new(silo);
+            let mail = || <Mail<I, S> as From<Q>>::from(request.clone());
             silo.binding().sleep(due).await;
-            let _gone = client.$deliver(&target, request.clone()).await;
+            let _gone = client.$deliver(&target, mail()).await;
             if let Some(period) = period {
                 loop {
                     silo.binding().sleep(period).await;
-                    let _gone = client.$deliver(&target, request.clone()).await;
+                    let _gone = client.$deliver(&target, mail()).await;
                 }
             }
         }
     };
 }
 
-fire!(fire_local, deliver_local, []);
-fire!(fire_shared, deliver, [
+fire!(fire_local, deliver_mail_local, []);
+fire!(fire_shared, deliver_mail, [
     S: Sync,
     I::Key: Send,
-    I::Request: Send,
+    Q: Send + Sync,
+    Mail<I, S>: Send,
     <S::Binding as Binding>::Channels: SendChannels,
     <S::Binding as Binding>::Sleep: Send,
     Envelope<I, S, Mail<I, S>>: Send,
@@ -111,7 +118,7 @@ fire!(fire_shared, deliver, [
     Resolver<I, S, Mail<I, S>>: Send,
 ]);
 
-impl<I: GrainInterface<Key: Hash>> Timers<I> {
+impl<I: GrainInterface<Key: Hash>, Q> Timers<I, Q> {
     fn stop(&mut self, key: &(GrainId<I>, &'static str)) {
         if let Some(handle) = self.running.remove(key) {
             handle.abort();
@@ -120,12 +127,13 @@ impl<I: GrainInterface<Key: Hash>> Timers<I> {
 
     fn start<S, T>(
         &mut self,
-        cx: &Cx<S, TimerApi<I>>,
-        start: Start<I>,
-        task: impl FnOnce(&'static S, GrainId<I>, Duration, Option<Duration>, I::Request) -> T,
+        cx: &Cx<S, TimerApi<I, Q>>,
+        start: Start<I, Q>,
+        task: impl FnOnce(&'static S, GrainId<I>, Duration, Option<Duration>, Q) -> T,
     ) -> Abortable<T>
     where
         S: Silo,
+        Q: 'static,
     {
         let key = cx.id().key().clone();
         self.stop(&key);
@@ -142,28 +150,30 @@ impl<I: GrainInterface<Key: Hash>> Timers<I> {
     }
 }
 
-impl<S, I, R> LocalDispatch<Cx<S, TimerApi<I>>, R> for Timers<I>
+impl<S, I, Q, R> LocalDispatch<Cx<S, TimerApi<I, Q>>, R> for Timers<I, Q>
 where
     S: Route<I> + Route<SpawnApi<LocalTask>>,
-    I: GrainInterface<Key: Hash, Request: Clone>,
-    R: Respond<Start<I>> + Respond<Stop>,
+    I: GrainInterface<Key: Hash>,
+    Q: Clone + 'static,
+    Mail<I, S>: From<Q>,
+    R: Respond<Start<I, Q>> + Respond<Stop>,
 {
-    type Mailbox = TimerRequest<I>;
+    type Mailbox = TimerRequest<I, Q>;
 
-    fn access(_: &TimerRequest<I>) -> Access {
+    fn access(_: &TimerRequest<I, Q>) -> Access {
         Access::Write
     }
 
     fn dispatch(
         &mut self,
-        request: TimerRequest<I>,
-        cx: &mut Cx<S, TimerApi<I>>,
+        request: TimerRequest<I, Q>,
+        cx: &mut Cx<S, TimerApi<I, Q>>,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
         let task = match request {
             TimerRequest::Start(start) => {
-                let fired = self.start(cx, start, fire_local::<S, I>);
-                Respond::<Start<I>>::respond(responder, ());
+                let fired = self.start(cx, start, fire_local::<S, I, Q>);
+                Respond::<Start<I, Q>>::respond(responder, ());
                 let task: LocalTask = Box::pin(async move {
                     let _aborted = fired.await;
                 });
@@ -187,21 +197,23 @@ where
 
     fn query(
         &self,
-        request: TimerRequest<I>,
-        _: &mut Cx<S, TimerApi<I>>,
+        request: TimerRequest<I, Q>,
+        _: &mut Cx<S, TimerApi<I, Q>>,
         _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, TimerRequest<I>>> {
+    ) -> impl Future<Output = Result<Result<(), Infallible>, TimerRequest<I, Q>>> {
         ready(Err(request))
     }
 }
 
-impl<S, I, R> Dispatch<Cx<S, TimerApi<I>>, R> for Timers<I>
+impl<S, I, Q, R> Dispatch<Cx<S, TimerApi<I, Q>>, R> for Timers<I, Q>
 where
     S: Route<I> + Route<SpawnApi<SendTask>> + Sync,
     <S::Binding as Binding>::Channels: SendChannels,
     <S::Binding as Binding>::Sleep: Send,
-    I: GrainInterface<Key: Hash + Send + Sync, Request: Clone + Send + Sync>,
-    R: Respond<Start<I>> + Respond<Stop>,
+    I: GrainInterface<Key: Hash + Send + Sync>,
+    Q: Clone + Send + Sync + 'static,
+    Mail<I, S>: From<Q> + Send,
+    R: Respond<Start<I, Q>> + Respond<Stop>,
     Envelope<I, S, Mail<I, S>>: Send,
     Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
     Mailbox<I, S, Mail<I, S>>: Send,
@@ -215,22 +227,22 @@ where
     Resolution<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
     Resolver<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
 {
-    type Mailbox = TimerRequest<I>;
+    type Mailbox = TimerRequest<I, Q>;
 
-    fn access(_: &TimerRequest<I>) -> Access {
+    fn access(_: &TimerRequest<I, Q>) -> Access {
         Access::Write
     }
 
     fn dispatch(
         &mut self,
-        request: TimerRequest<I>,
-        cx: &mut Cx<S, TimerApi<I>>,
+        request: TimerRequest<I, Q>,
+        cx: &mut Cx<S, TimerApi<I, Q>>,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
         let task = match request {
             TimerRequest::Start(start) => {
-                let fired = self.start(cx, start, fire_shared::<S, I>);
-                Respond::<Start<I>>::respond(responder, ());
+                let fired = self.start(cx, start, fire_shared::<S, I, Q>);
+                Respond::<Start<I, Q>>::respond(responder, ());
                 let task: SendTask = Box::pin(async move {
                     let _aborted = fired.await;
                 });
@@ -255,10 +267,10 @@ where
 
     fn query(
         &self,
-        request: TimerRequest<I>,
-        _: &mut Cx<S, TimerApi<I>>,
+        request: TimerRequest<I, Q>,
+        _: &mut Cx<S, TimerApi<I, Q>>,
         _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, TimerRequest<I>>> + Send {
+    ) -> impl Future<Output = Result<Result<(), Infallible>, TimerRequest<I, Q>>> + Send {
         ready(Err(request))
     }
 }

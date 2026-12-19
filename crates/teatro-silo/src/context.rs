@@ -880,6 +880,25 @@ impl<S: Silo> Client<S> {
         local::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
     }
 
+    /// [`deliver_local`](Self::deliver_local), for a request already in
+    /// what grains of `J` take on this silo, such as a message of another
+    /// interface the grain implements.
+    ///
+    /// # Errors
+    ///
+    /// Hands `request` back when the silo cannot take it.
+    pub fn deliver_mail_local<J>(
+        &self,
+        to: &GrainId<J>,
+        request: Mail<J, S>,
+    ) -> impl Future<Output = Result<(), Mail<J, S>>> + use<S, J>
+    where
+        S: Route<J>,
+        J: GrainInterface<Key: Hash>,
+    {
+        local::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
+    }
+
     /// Call `to` with `msg`, also reaching capabilities and other interfaces
     /// grains cannot message directly, waiting while its mailbox is full, as
     /// a future that stays on the current thread.
@@ -959,6 +978,33 @@ impl<S: Silo> Client<S> {
         <S::Binding as Binding>::Sleep: Send,
     {
         shared::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
+    }
+
+    /// [`deliver_mail_local`](Self::deliver_mail_local), as a future that
+    /// moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `request` back when the silo cannot take it.
+    pub fn deliver_mail<J>(
+        &self,
+        to: &GrainId<J>,
+        request: Mail<J, S>,
+    ) -> impl Future<Output = Result<(), Mail<J, S>>> + Send + use<S, J>
+    where
+        Mail<J, S>: Send,
+        S: Route<J> + Sync,
+        J: GrainInterface<Key: Hash + Send>,
+        ChannelsOf<S>: SendChannels,
+        Envelope<J, S, Mail<J, S>>: Send,
+        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Mailbox<J, S, Mail<J, S>>: Send,
+        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Resolution<J, S, Mail<J, S>>: Send,
+        Resolver<J, S, Mail<J, S>>: Send,
+        <S::Binding as Binding>::Sleep: Send,
+    {
+        shared::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
     }
 
     /// [`request_local`](Self::request_local), as a future that moves

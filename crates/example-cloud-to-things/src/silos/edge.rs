@@ -60,6 +60,7 @@ use crate::api::InstallationApi;
 use crate::climate::ClimateApi;
 use crate::edge::ConfiguredDevices;
 use crate::edge::Device;
+use crate::edge::DeviceMail;
 use crate::edge::HvacBus;
 use crate::sensor::Sensor;
 use crate::sensor::SensorApi;
@@ -77,7 +78,7 @@ silo! {
         devices: DeviceApi as Device,
         device_settings: DeviceSettingsApi,
         device_store: StoreApi<Device>,
-        device_timers: TimerApi<DeviceApi>,
+        device_timers: TimerApi<DeviceApi, DeviceMail>,
         sensors: SensorApi as Sensor,
         sensor_store: StoreApi<Sensor>,
         sensor_timers: TimerApi<SensorApi>,

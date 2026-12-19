@@ -5,6 +5,7 @@ use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
 use core::hash::Hash;
+use core::marker::PhantomData;
 use core::pin::pin;
 use core::time::Duration;
 
@@ -31,6 +32,7 @@ use teatro_silo::Channels as _;
 use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::LocalTask;
+use teatro_silo::Mail;
 use teatro_silo::Route;
 
 use crate::channel::EmbassyChannels;
@@ -39,7 +41,7 @@ use crate::deadline;
 
 type Halt = EmbassyChannels<1>;
 
-/// Timers delivering requests to grains of interface `I`, each running as a
+/// Timers delivering requests `Q` to grains of interface `I`, each running as a
 /// task started by the silo's spawner grain and waiting on
 /// [`embassy_time::Timer`].
 ///
@@ -54,11 +56,12 @@ type Halt = EmbassyChannels<1>;
 /// listens on a channel whose only sender the grain drops to stop it.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
-pub struct Timers<I: GrainInterface> {
+pub struct Timers<I: GrainInterface, Q = <I as GrainInterface>::Request> {
     running: HashMap<(GrainId<I>, &'static str), EmbassySender<Infallible, 1>>,
+    requests: PhantomData<fn() -> Q>,
 }
 
-impl<I: GrainInterface> fmt::Debug for Timers<I> {
+impl<I: GrainInterface, Q> fmt::Debug for Timers<I, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Timers")
             .field("running", &self.running.len())
@@ -66,64 +69,70 @@ impl<I: GrainInterface> fmt::Debug for Timers<I> {
     }
 }
 
-impl<I: GrainInterface> Default for Timers<I> {
+impl<I: GrainInterface, Q> Default for Timers<I, Q> {
     fn default() -> Self {
         Self {
             running: HashMap::new(),
+            requests: PhantomData,
         }
     }
 }
 
-impl<I: GrainInterface> Grain for Timers<I> {
-    type Interface = TimerApi<I>;
+impl<I: GrainInterface, Q: 'static> Grain for Timers<I, Q> {
+    type Interface = TimerApi<I, Q>;
     type Error = Infallible;
 }
 
-impl<I: GrainInterface> Pinned for Timers<I> {}
+impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
 
-async fn fire<S, I>(
+async fn fire<S, I, Q>(
     silo: &'static S,
     target: GrainId<I>,
     due: Duration,
     period: Option<Duration>,
-    request: I::Request,
+    request: Q,
 ) where
     S: Route<I>,
-    I: GrainInterface<Key: Hash, Request: Clone>,
+    I: GrainInterface<Key: Hash>,
+    Q: Clone,
+    Mail<I, S>: From<Q>,
 {
     let client = Client::new(silo);
+    let mail = || <Mail<I, S> as From<Q>>::from(request.clone());
     Timer::at(deadline(Instant::now(), due)).await;
-    let _gone = client.deliver_local(&target, request.clone()).await;
+    let _gone = client.deliver_mail_local(&target, mail()).await;
     if let Some(period) = period {
         loop {
             Timer::at(deadline(Instant::now(), period)).await;
-            let _gone = client.deliver_local(&target, request.clone()).await;
+            let _gone = client.deliver_mail_local(&target, mail()).await;
         }
     }
 }
 
-impl<I: GrainInterface<Key: Hash>> Timers<I> {
+impl<I: GrainInterface<Key: Hash>, Q> Timers<I, Q> {
     fn stop(&mut self, key: &(GrainId<I>, &'static str)) {
         self.running.remove(key);
     }
 }
 
-impl<S, I, R> LocalDispatch<Cx<S, TimerApi<I>>, R> for Timers<I>
+impl<S, I, Q, R> LocalDispatch<Cx<S, TimerApi<I, Q>>, R> for Timers<I, Q>
 where
     S: Route<I> + Route<SpawnApi<LocalTask>>,
-    I: GrainInterface<Key: Hash, Request: Clone>,
-    R: Respond<Start<I>> + Respond<Stop>,
+    I: GrainInterface<Key: Hash>,
+    Q: Clone + 'static,
+    Mail<I, S>: From<Q>,
+    R: Respond<Start<I, Q>> + Respond<Stop>,
 {
-    type Mailbox = TimerRequest<I>;
+    type Mailbox = TimerRequest<I, Q>;
 
-    fn access(_: &TimerRequest<I>) -> Access {
+    fn access(_: &TimerRequest<I, Q>) -> Access {
         Access::Write
     }
 
     fn dispatch(
         &mut self,
-        request: TimerRequest<I>,
-        cx: &mut Cx<S, TimerApi<I>>,
+        request: TimerRequest<I, Q>,
+        cx: &mut Cx<S, TimerApi<I, Q>>,
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
         let task = match request {
@@ -133,13 +142,13 @@ where
                 let (halt, mut halted) = Halt::channel::<Infallible>(Capacity::ONE);
                 let silo = cx.silo();
                 let fired =
-                    fire::<S, I>(silo, key.0.clone(), start.due, start.period, start.request);
+                    fire::<S, I, Q>(silo, key.0.clone(), start.due, start.period, start.request);
                 let task: LocalTask = Box::pin(async move {
                     let halted = poll_fn(|cx| Halt::poll_recv(&mut halted, cx));
                     let _stopped = select(pin!(fired), pin!(halted)).await;
                 });
                 self.running.insert(key, halt);
-                Respond::<Start<I>>::respond(responder, ());
+                Respond::<Start<I, Q>>::respond(responder, ());
                 Some(task)
             }
             TimerRequest::Stop(Stop) => {
@@ -160,10 +169,10 @@ where
 
     fn query(
         &self,
-        request: TimerRequest<I>,
-        _: &mut Cx<S, TimerApi<I>>,
+        request: TimerRequest<I, Q>,
+        _: &mut Cx<S, TimerApi<I, Q>>,
         _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, TimerRequest<I>>> {
+    ) -> impl Future<Output = Result<Result<(), Infallible>, TimerRequest<I, Q>>> {
         ready(Err(request))
     }
 }

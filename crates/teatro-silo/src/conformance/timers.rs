@@ -6,7 +6,7 @@
 //!
 //! ```ignore
 //! impl TimerHarness for Harness {
-//!     type Timers = my_binding::Timers<BellApi>;
+//!     type Timers = my_binding::Timers<BellApi, BellMail>;
 //! }
 //!
 //! teatro_silo::timer_tests!(Harness);
@@ -29,13 +29,15 @@ use teatro::Activated;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Interfaces;
+use teatro::LifecycleApi;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
-use teatro::runtime::Access;
 use teatro::runtime::LocalDispatch;
-use teatro::runtime::Respond;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -61,11 +63,11 @@ use crate::local;
 /// Runs the timer scenarios on a binding.
 pub trait TimerHarness: Harness {
     /// The timer grain under test, pinned for every key.
-    type Timers: Pinned<Interface = TimerApi<BellApi>>
+    type Timers: Pinned<Interface = TimerApi<BellApi, BellMail>>
         + Default
         + LocalDispatch<
-            Cx<Tower<Self::Binding>, TimerApi<BellApi>>,
-            Responder<Tower<Self::Binding>, TimerApi<BellApi>>,
+            Cx<Tower<Self::Binding>, TimerApi<BellApi, BellMail>>,
+            Responder<Tower<Self::Binding>, TimerApi<BellApi, BellMail>>,
         >;
 }
 
@@ -88,19 +90,34 @@ pub struct Struck {
     mailbox(derive(Debug, Clone)),
 )]
 pub trait BellApi {
-    /// Suite message `kit.bell.strike`.
-    #[local]
-    fn strike(n: u32);
     /// Suite message `kit.bell.listen`.
     #[local]
     fn listen() -> Struck;
-    #[accepts]
-    #[local]
-    fn activated(_: Activated);
 }
 
+/// What only a bell's timers deliver to it, which no other grain can send.
+#[teatro::interface(
+    name = "kit.bell.timers",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait BellTimers {
+    /// Suite message `kit.bell.strike`.
+    #[local]
+    #[message(name = "kit.bell.strike")]
+    fn strike(n: u32);
+}
+
+/// What a bell takes: the requests of [`BellApi`], [`Activated`] and those of
+/// [`BellTimers`].
+pub type BellMail = <Bell as Interfaces>::Mailbox;
+
 /// Adds up its strikes.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi, BellTimers)]
 pub struct Bell {
     struck: Struck,
     activations: u32,
@@ -113,48 +130,32 @@ impl Grain for Bell {
 
 impl Virtual for Bell {}
 
-impl<C, R> LocalDispatch<C, R> for Bell
-where
-    R: Respond<Strike> + Respond<Listen> + Respond<Activated>,
-{
-    type Mailbox = BellApiRequest;
-
-    fn access(_: &BellApiRequest) -> Access {
-        Access::Write
-    }
-
-    fn activated() -> Option<BellApiRequest> {
-        Some(crate::activated().into())
-    }
-
-    fn dispatch(
+impl<C> LocalHandle<Strike, C> for Bell {
+    fn handle(
         &mut self,
-        request: BellApiRequest,
+        Strike { n }: Strike,
         _: &mut C,
-        responder: &mut R,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        match request {
-            BellApiRequest::Strike(Strike { n }) => {
-                self.struck.total += n;
-                self.struck.activation = self.activations;
-                Respond::<Strike>::respond(responder, ());
-            }
-            BellApiRequest::Listen(_) => Respond::<Listen>::respond(responder, self.struck),
-            BellApiRequest::Activated(_) => {
-                self.activations += 1;
-                Respond::<Activated>::respond(responder, ());
-            }
-        }
+        self.struck.total += n;
+        self.struck.activation = self.activations;
         ready(Ok(()))
     }
+}
 
-    fn query(
-        &self,
-        request: BellApiRequest,
+impl<C> LocalHandle<Listen, C> for Bell {
+    fn handle(
+        &mut self,
+        Listen: Listen,
         _: &mut C,
-        _: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Infallible>, BellApiRequest>> {
-        ready(Err(request))
+    ) -> impl Future<Output = Result<Struck, Infallible>> {
+        ready(Ok(self.struck))
+    }
+}
+
+impl<C> LocalHandle<Activated, C> for Bell {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
+        self.activations += 1;
+        ready(Ok(()))
     }
 }
 
@@ -163,9 +164,9 @@ pub struct Tower<B: Binding> {
     binding: B,
     config: SiloConfig,
     spawner: Host<SpawnApi<LocalTask>, Self>,
-    bells: Host<BellApi, Self>,
+    bells: Host<BellApi, Self, BellMail>,
     store: Host<StoreApi<Bell>, Self>,
-    timers: Host<TimerApi<BellApi>, Self>,
+    timers: Host<TimerApi<BellApi, BellMail>, Self>,
 }
 
 impl<B: Binding> fmt::Debug for Tower<B> {
@@ -189,9 +190,9 @@ impl<B: Binding> Silo for Tower<B> {
 
 crate::routes!(impl<B: Binding> Tower<B> {
     SpawnApi<LocalTask> => spawner,
-    BellApi => bells,
+    BellApi => bells as Bell,
     StoreApi<Bell> => store,
-    TimerApi<BellApi> => timers,
+    TimerApi<BellApi, BellMail> => timers,
 });
 
 /// Time between deliveries of the periodic timers.
@@ -237,9 +238,9 @@ impl<B: Binding> Tower<B> {
     async fn timer<M>(&'static self, bell: u32, name: &'static str, msg: M)
     where
         M: Message<Reply = ()>,
-        TimerApi<BellApi>: Accepts<M>,
+        TimerApi<BellApi, BellMail>: Accepts<M>,
     {
-        let timer = GrainId::<TimerApi<BellApi>>::new((GrainId::new(bell), name));
+        let timer = GrainId::<TimerApi<BellApi, BellMail>>::new((GrainId::new(bell), name));
         let reply = match Client::new(self).request_local(&timer, msg).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(NoReply),
@@ -248,20 +249,20 @@ impl<B: Binding> Tower<B> {
     }
 
     async fn every(&'static self, bell: u32, name: &'static str, period: Duration, strike: u32) {
-        let start = Start {
-            due: period,
-            period: Some(period),
-            request: Strike { n: strike }.into(),
-        };
+        let start = Start::new(
+            period,
+            Some(period),
+            Bell::mail::<BellTimers, _, _>(Strike { n: strike }),
+        );
         self.timer(bell, name, start).await;
     }
 
     async fn once(&'static self, bell: u32, name: &'static str, due: Duration, strike: u32) {
-        let start = Start {
+        let start = Start::new(
             due,
-            period: None,
-            request: Strike { n: strike }.into(),
-        };
+            None,
+            Bell::mail::<BellTimers, _, _>(Strike { n: strike }),
+        );
         self.timer(bell, name, start).await;
     }
 
@@ -405,7 +406,8 @@ pub async fn timers_are_told_apart_by_grain_and_name<H: TimerHarness>(binding: H
 pub async fn timers_wake_retired_grains<H: TimerHarness>(binding: H::Binding) {
     let idle = Duration::from_millis(50);
     let silo = Tower::start::<H>(binding, Some(idle));
-    assert_eq!(silo.ask(BELL, Strike { n: 1 }).await, Ok(()));
+    silo.once(BELL, "first", Duration::ZERO, 1).await;
+    silo.reaches(BELL, 1).await;
     silo.once(BELL, "wake", idle * 8, 1).await;
     silo.binding.sleep(idle * 12).await;
     assert_eq!(

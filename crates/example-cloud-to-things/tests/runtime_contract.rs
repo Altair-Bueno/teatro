@@ -49,15 +49,17 @@ use example_cloud_to_things::api::SetDevicePower;
 use example_cloud_to_things::api::SetPower;
 use example_cloud_to_things::api::Timestamp;
 use example_cloud_to_things::api::UnitFault;
-use example_cloud_to_things::api::VerifyPower;
 use example_cloud_to_things::api::WritePower;
 use example_cloud_to_things::cloud::Gateway;
 use example_cloud_to_things::cloud::Installation;
 use example_cloud_to_things::cloud::InstallationError;
 use example_cloud_to_things::edge::Device;
 use example_cloud_to_things::edge::DeviceError;
+use example_cloud_to_things::edge::DeviceMail;
+use example_cloud_to_things::edge::DeviceTimers;
 use example_cloud_to_things::edge::HvacBus;
 use example_cloud_to_things::edge::VERIFY_TIMER;
+use example_cloud_to_things::edge::VerifyPower;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -73,6 +75,7 @@ use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::InterfaceId;
+use teatro::Interfaces as _;
 use teatro::LocalCallInto;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
@@ -417,11 +420,11 @@ impl LocalOnSilo<DeviceSettingsApi, GetVerifyAfter> for EdgeCx {
     }
 }
 
-impl LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>> for EdgeCx {
+impl LocalOnSilo<TimerApi<DeviceApi, DeviceMail>, Start<DeviceApi, DeviceMail>> for EdgeCx {
     fn call_local(
         &mut self,
         (_, name): &(GrainId<DeviceApi>, &'static str),
-        msg: Start<DeviceApi>,
+        msg: Start<DeviceApi, DeviceMail>,
     ) -> impl Future<Output = Result<(), NoReply>> {
         self.timers.push((name, msg.due));
         ready(Ok(()))
@@ -621,7 +624,7 @@ fn device_read_back_restores_a_unit_that_drifted() {
     .unwrap();
     cx.force_unit(Power::Off).unwrap();
 
-    let verify = DeviceRequest::from(VerifyPower);
+    let verify = Device::mail::<DeviceTimers, _, _>(VerifyPower);
     run(local_turn(
         &mut device,
         &mut saves,
@@ -661,7 +664,7 @@ fn device_turn_fails_but_is_saved_when_the_unit_reports_garbage() {
     .unwrap();
     cx.hvac = HvacBus::new(Registers([0xff; 256]), 0x42);
 
-    let verify = DeviceRequest::from(VerifyPower);
+    let verify = Device::mail::<DeviceTimers, _, _>(VerifyPower);
     let result = run(local_turn(
         &mut device,
         &mut saves,
@@ -2228,12 +2231,13 @@ fn a_stored_reminder_fires_as_the_message_it_was_registered_with() {
         reminders: Vec::new(),
     };
     let hourly = Schedule::Every(Duration::from_secs(3600));
-    run(cx.remind(WAKE, hourly, VerifyPower)).unwrap();
+    let on = SetPower { power: Power::On };
+    run(cx.remind(WAKE, hourly, on)).unwrap();
 
     // After a restart, the reminder grain fires what it stored.
     let (_, stored) = cx.reminders.first().unwrap();
     let fired = DeviceApi::decode_request(&Postcard, stored.message, &stored.payload).unwrap();
-    assert!(matches!(fired, DeviceRequest::VerifyPower(VerifyPower)));
+    assert!(matches!(fired, DeviceRequest::SetPower(fired) if fired == on));
 
     run(cx.forget(WAKE)).unwrap();
     assert_eq!(cx.reminders, []);

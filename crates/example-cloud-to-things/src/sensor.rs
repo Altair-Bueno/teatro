@@ -84,11 +84,7 @@ where
     C: Activation<Interface = SensorApi> + LocalOnSilo<TimerApi<SensorApi>, Start<SensorApi>>,
 {
     let timer = (cx.id().clone(), SAMPLE_TIMER);
-    let start = Start {
-        due: Duration::ZERO,
-        period: Some(every),
-        request: Sample.into(),
-    };
+    let start = Start::new(Duration::ZERO, Some(every), Sample.into());
     cx.call_local(&timer, start)
         .await
         .map_err(|NoReply| DeviceError::Unavailable)

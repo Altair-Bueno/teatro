@@ -22,6 +22,7 @@ use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::runtime::LocalDispatch;
@@ -30,6 +31,7 @@ use teatro::system::Start;
 use teatro::system::TimerApi;
 
 use crate::api::DeviceApi;
+use crate::api::DeviceId;
 use crate::api::DeviceSettingsApi;
 use crate::api::GetPower;
 use crate::api::GetVerifyAfter;
@@ -39,7 +41,6 @@ use crate::api::ReadPower;
 use crate::api::ReadTemperature;
 use crate::api::SetPower;
 use crate::api::UnitFault;
-use crate::api::VerifyPower;
 use crate::api::WritePower;
 
 /// Settings of the devices on a silo.
@@ -111,9 +112,30 @@ pub const POWER_REGISTER: u8 = 0x10;
 /// of degrees Celsius.
 pub const TEMPERATURE_REGISTER: u8 = 0x11;
 
+/// What only a device sends itself, through its timers: not part of
+/// [`DeviceApi`], so no other grain can send it.
+#[teatro::interface(
+    name = "hvac.device.timers",
+    version = 1,
+    key = DeviceId,
+    placement = SiloOnly,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait DeviceTimers {
+    /// Timer tick: read the unit back and re-apply the expected power on drift.
+    #[local]
+    #[message(name = "hvac.device.verify_power")]
+    fn verify_power();
+}
+
+/// What a device takes: the requests of [`DeviceApi`], [`Activated`] and
+/// those of [`DeviceTimers`].
+pub type DeviceMail = <Device as Interfaces>::Mailbox;
+
 /// Power last applied to the unit. This is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
-#[interfaces(LifecycleApi)]
+#[interfaces(LifecycleApi, DeviceTimers)]
 pub struct Device {
     power: Option<Power>,
 }
@@ -152,7 +174,7 @@ where
     C: Activation<Interface = DeviceApi>
         + LocalForKey<HvacBusApi, WritePower>
         + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
-        + LocalOnSilo<TimerApi<DeviceApi>, Start<DeviceApi>>,
+        + LocalOnSilo<TimerApi<DeviceApi, DeviceMail>, Start<DeviceApi, DeviceMail>>,
 {
     async fn handle(
         &mut self,
@@ -165,12 +187,8 @@ where
             .await
             .map_err(|NoReply| DeviceError::Unavailable)?;
         let timer = (cx.id().clone(), VERIFY_TIMER);
-        let verify = Start {
-            due,
-            period: None,
-            request: VerifyPower.into(),
-        };
-        LocalOnSilo::<TimerApi<DeviceApi>, _>::call_local(cx, &timer, verify)
+        let verify = Start::new(due, None, Self::mail::<DeviceTimers, _, _>(VerifyPower));
+        LocalOnSilo::<TimerApi<DeviceApi, DeviceMail>, _>::call_local(cx, &timer, verify)
             .await
             .map_err(|NoReply| DeviceError::Unavailable)
     }

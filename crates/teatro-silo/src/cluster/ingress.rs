@@ -508,10 +508,10 @@ macro_rules! flavor {
                         deadline,
                         header.hops > 0,
                         move |key, (request, sink)| {
-                            let envelope = Envelope::new(key, request, sink, deadline);
+                            let envelope: Envelope<I, S> = Envelope::new(key, request, sink, deadline);
                             #[cfg(feature = "tracing")]
                             let envelope = envelope.because(cause);
-                            envelope
+                            envelope.into_mailbox()
                         },
                     )
                     .await;
