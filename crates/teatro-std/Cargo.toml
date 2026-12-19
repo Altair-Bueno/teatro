@@ -9,7 +9,7 @@ publish = false
 description = "Standard-library binding and in-memory system grains for teatro silos."
 
 [dependencies]
-teatro = { workspace = true }
+teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true }
 duplicate = { workspace = true }
 futures-executor = { workspace = true, features = ["std", "thread-pool"] }

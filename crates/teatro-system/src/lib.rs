@@ -79,7 +79,6 @@ pub use timer::SetTimer;
 pub use timer::Start;
 pub use timer::Stop;
 pub use timer::TimerApi;
-pub use timer::TimerRequest;
 pub use topic::Delivery;
 pub use topic::Enlist;
 pub use topic::LocalSubscriptions;

@@ -9,7 +9,7 @@ publish = false
 description = "Embassy binding and no_std system grains for teatro silos."
 
 [dependencies]
-teatro = { workspace = true }
+teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true }
 embassy-sync = { workspace = true }
 embassy-time = { workspace = true }

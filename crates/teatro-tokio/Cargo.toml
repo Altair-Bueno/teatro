@@ -9,7 +9,7 @@ publish = false
 description = "Tokio binding and timer grains for teatro silos."
 
 [dependencies]
-teatro = { workspace = true }
+teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true }
 teatro-std = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

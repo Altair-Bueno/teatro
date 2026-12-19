@@ -3,7 +3,6 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::time::Duration;
 
-use teatro_core::Accepts;
 use teatro_core::Activation;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
@@ -24,40 +23,21 @@ use teatro_core::runtime::Pick;
 /// One timer is keyed by its target grain and a name. Timers live as long as
 /// the silo that runs them; use [`ReminderApi`](crate::ReminderApi) for
 /// deliveries that must survive restarts.
-pub struct TimerApi<I: GrainInterface, Q = <I as GrainInterface>::Request>(
-    PhantomData<fn() -> (I, Q)>,
-);
-
-impl<I: GrainInterface, Q> fmt::Debug for TimerApi<I, Q> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("TimerApi")
-    }
-}
-
-impl<I: GrainInterface, Q: 'static> GrainInterface for TimerApi<I, Q> {
-    const NAME: &'static str = "teatro.timer";
-    const VERSION: u16 = 1;
-    const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<I>()];
-    type Key = (GrainId<I>, &'static str);
-    type Request = TimerRequest<I, Q>;
-    type Placement = SiloOnly;
-}
-
-/// Mailbox of [`TimerApi`].
-pub enum TimerRequest<I: GrainInterface, Q = <I as GrainInterface>::Request> {
-    /// See [`Start`].
-    Start(Start<I, Q>),
-    /// See [`Stop`].
-    Stop(Stop),
-}
-
-impl<I: GrainInterface, Q> fmt::Debug for TimerRequest<I, Q> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Start(_) => "Start",
-            Self::Stop(_) => "Stop",
-        })
-    }
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "teatro.timer",
+    version = 1,
+    key = (GrainId<I>, &'static str),
+    placement = SiloOnly,
+    params = &[InterfaceId::of::<I>()],
+)]
+pub trait TimerApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
+    #[accepts]
+    #[local]
+    fn start(_: Start<I, Q>);
+    #[accepts]
+    #[local]
+    fn stop(_: Stop);
 }
 
 /// Start or replace the timer: deliver `request` to the target after `due`,
@@ -98,14 +78,6 @@ impl<I: GrainInterface, Q: 'static> Message for Start<I, Q> {
     type Reply = ();
 }
 
-impl<I: GrainInterface, Q> From<Start<I, Q>> for TimerRequest<I, Q> {
-    fn from(msg: Start<I, Q>) -> Self {
-        Self::Start(msg)
-    }
-}
-
-impl<I: GrainInterface, Q: 'static> Accepts<Start<I, Q>> for TimerApi<I, Q> {}
-
 /// Stop the timer, if it is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stop;
@@ -114,14 +86,6 @@ impl Message for Stop {
     const NAME: &'static str = "teatro.timer.stop";
     type Reply = ();
 }
-
-impl<I: GrainInterface, Q> From<Stop> for TimerRequest<I, Q> {
-    fn from(msg: Stop) -> Self {
-        Self::Stop(msg)
-    }
-}
-
-impl<I: GrainInterface, Q: 'static> Accepts<Stop> for TimerApi<I, Q> {}
 
 /// The timers of grain `G`, which hold its own mailbox.
 type TimersOf<G> = TimerApi<<G as teatro_core::Grain>::Interface, <G as Interfaces>::Mailbox>;
