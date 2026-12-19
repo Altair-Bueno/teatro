@@ -10,5 +10,8 @@ publish = false
 [dependencies]
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
+[dev-dependencies]
+teatro-macros = { workspace = true }
+
 [lints]
 workspace = true

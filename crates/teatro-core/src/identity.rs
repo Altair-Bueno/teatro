@@ -99,59 +99,49 @@ impl From<u64> for Fingerprint {
 
 #[cfg(test)]
 mod tests {
-    use core::marker::PhantomData;
-
     use super::Fingerprint;
     use super::InterfaceId;
     use crate::Anywhere;
     use crate::GrainInterface;
 
-    macro_rules! leaf {
-        ($name:ident, $wire:literal, $version:literal) => {
-            enum $name {}
-            impl GrainInterface for $name {
-                const NAME: &'static str = $wire;
-                const VERSION: u16 = $version;
-                type Key = ();
-                type Request = ();
-                type Placement = Anywhere;
-            }
-        };
-    }
+    #[teatro_macros::interface(crate = crate, name = "a", version = 1, key = (), placement = Anywhere)]
+    trait A {}
 
-    leaf!(A, "a", 1);
-    leaf!(B, "b", 1);
-    leaf!(ANewer, "a", 2);
+    #[teatro_macros::interface(crate = crate, name = "b", version = 1, key = (), placement = Anywhere)]
+    trait B {}
 
-    struct One<X>(PhantomData<X>);
-    impl<X: GrainInterface> GrainInterface for One<X> {
-        const NAME: &'static str = "x";
-        const VERSION: u16 = 1;
-        const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<X>()];
-        type Key = ();
-        type Request = ();
-        type Placement = Anywhere;
-    }
+    #[teatro_macros::interface(crate = crate, name = "a", version = 2, key = (), placement = Anywhere)]
+    trait ANewer {}
 
-    struct Two<X, Y>(PhantomData<(X, Y)>);
-    impl<X: GrainInterface, Y: GrainInterface> GrainInterface for Two<X, Y> {
-        const NAME: &'static str = "x";
-        const VERSION: u16 = 1;
-        const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<X>(), InterfaceId::of::<Y>()];
-        type Key = ();
-        type Request = ();
-        type Placement = Anywhere;
-    }
+    #[teatro_macros::interface(
+        crate = crate,
+        name = "x",
+        version = 1,
+        key = (),
+        placement = Anywhere,
+        params = &[InterfaceId::of::<X>()],
+    )]
+    trait One<X: GrainInterface> {}
 
-    struct Nested<X>(PhantomData<X>);
-    impl<X: GrainInterface> GrainInterface for Nested<X> {
-        const NAME: &'static str = "a";
-        const VERSION: u16 = 1;
-        const PARAMS: &'static [InterfaceId] = &[InterfaceId::of::<X>()];
-        type Key = ();
-        type Request = ();
-        type Placement = Anywhere;
-    }
+    #[teatro_macros::interface(
+        crate = crate,
+        name = "x",
+        version = 1,
+        key = (),
+        placement = Anywhere,
+        params = &[InterfaceId::of::<X>(), InterfaceId::of::<Y>()],
+    )]
+    trait Two<X: GrainInterface, Y: GrainInterface> {}
+
+    #[teatro_macros::interface(
+        crate = crate,
+        name = "a",
+        version = 1,
+        key = (),
+        placement = Anywhere,
+        params = &[InterfaceId::of::<X>()],
+    )]
+    trait Nested<X: GrainInterface> {}
 
     #[test]
     fn versions_of_one_interface_share_a_fingerprint() {

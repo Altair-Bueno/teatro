@@ -3111,6 +3111,7 @@ dependencies = [
 name = "teatro-core"
 version = "0.1.0"
 dependencies = [
+ "teatro-macros",
  "xxhash-rust",
 ]
 
