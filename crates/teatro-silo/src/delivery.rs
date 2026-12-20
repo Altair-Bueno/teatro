@@ -709,7 +709,7 @@ macro_rules! delivery {
                         }
                         Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
                     };
-                    match transmit::<S, J, M>(silo, peer.clone(), at.clone(), msg, sink, &terms).await {
+                    match alloc::boxed::Box::pin(transmit::<S, J, M>(silo, peer.clone(), at.clone(), msg, sink, &terms)).await {
                         Offered::Sent => return Ok(()),
                         Offered::Failed(msg, sink) => {
                             value = (msg, sink);
@@ -910,7 +910,7 @@ macro_rules! delivery {
                         .network()
                         .and_then(|network| encode(&network.codec, &at, network.frame(silo)))?;
                     let payload = payload.clone();
-                    match transmit_encoded::<S, J>(silo, peer.clone(), message, encoded, payload, sink, &terms).await {
+                    match alloc::boxed::Box::pin(transmit_encoded::<S, J>(silo, peer.clone(), message, encoded, payload, sink, &terms)).await {
                         Offered::Sent => return Some(Awaiting::called(silo, receiver)),
                         Offered::Failed((), _) => return None,
                         Offered::Retry((), sink) => {
