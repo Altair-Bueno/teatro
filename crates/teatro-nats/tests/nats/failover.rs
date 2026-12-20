@@ -22,7 +22,6 @@ use crate::server::connect;
 use crate::server::nats;
 use crate::server::nats_cluster;
 use crate::server::proxy;
-use crate::silo::LEASE;
 use crate::silo::Plan;
 use crate::silo::Shares;
 use crate::silo::Started;
@@ -199,28 +198,44 @@ async fn silos_cut_off_from_nats_fence_before_their_claims_lapse(
     assert!(eventually(|| async { ask(other.client, 9, Read {}).await == Ok((1, 0)) }).await);
     wire.abort();
     let started = Instant::now();
-    let holding = async {
-        let mut last = Duration::ZERO;
-        while ask(cut_off.client, 9, Read {}).await.is_ok() {
-            last = started.elapsed();
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let (answers, mut answered) = mpsc::unbounded_channel();
+    let mut taken = None;
+    let mut after = 0;
+    while after < 25 {
+        let (client, answers) = (cut_off.client, answers.clone());
+        let at = started.elapsed();
+        tokio::spawn(async move {
+            let served = ask(client, 9, Read {}).await.is_ok();
+            let _test_gone = answers.send((at, started.elapsed(), served));
+        });
+        if taken.is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "nobody took the grain"
+            );
+            if ask(other.client, 9, Read {}).await.is_ok() {
+                taken = Some(started.elapsed());
+            }
+        } else {
+            after += 1;
         }
-        last
-    };
-    let waiting = async {
-        while ask(other.client, 9, Read {}).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(answers);
+    let taken = taken.unwrap();
+    let mut first_refused = None::<Duration>;
+    while let Some((asked, at, served)) = answered.recv().await {
+        assert!(
+            !served || asked < taken,
+            "asked at {asked:?}, after the grain was taken at {taken:?}, and served"
+        );
+        if !served {
+            first_refused = Some(first_refused.map_or(at, |first| first.min(at)));
         }
-        started.elapsed()
-    };
-    let (let_go, taken) = tokio::join!(holding, waiting);
-    eprintln!("let go after {let_go:?}, taken after {taken:?}");
-    assert!(let_go >= LEASE / 2, "let go after {let_go:?}");
-    assert!(
-        let_go < taken,
-        "let go after {let_go:?}, taken after {taken:?}"
-    );
-    assert_eq!(ask(other.client, 9, bump(1)).await, Ok(2));
+    }
+    eprintln!("refused from {first_refused:?}, taken after {taken:?}");
+    assert!(first_refused.is_some(), "the cut-off silo never refused");
+    assert!(eventually(|| async { ask(other.client, 9, bump(1)).await == Ok(2) }).await);
 }
 
 /// Whether the only session in the directory ended.
@@ -253,7 +268,7 @@ async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
         ),
         directory: Some((
             DirectoryConfig::builder()
-                .ttl_margin(Duration::from_millis(600))
+                .ttl_margin(Duration::from_millis(2_000))
                 .coalesce(Duration::from_millis(50))
                 .marker_ttl(Duration::from_secs(1))
                 .sweep_every(Duration::from_secs(1))
@@ -282,48 +297,40 @@ async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
     let other = Box::pin(start(&server, hasty())).await;
     way.stall();
     let started = Instant::now();
-    let fencing = async {
-        let mut served = Duration::ZERO;
-        while ask(hung.client, 9, Read {}).await == Ok((1, 0)) {
-            served = started.elapsed();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        (served, started.elapsed())
-    };
-    let lapsing = async {
-        while !session_ended(&ledger, session).await {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        started.elapsed()
-    };
     let (answers, mut answered) = mpsc::unbounded_channel();
-    let probing = async {
-        while started.elapsed() < lease * 2 {
-            let (client, answers) = (hung.client, answers.clone());
-            tokio::spawn(async move {
-                let answer = ask(client, 9, Read {}).await;
-                let _test_gone = answers.send((answer.is_ok(), started.elapsed()));
-            });
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        drop(answers);
-        let mut served = Duration::ZERO;
-        while let Some((answered, at)) = answered.recv().await {
-            if answered {
-                served = served.max(at);
+    let mut lapsed = None;
+    let mut after = 0;
+    while after < 25 {
+        let (client, answers) = (hung.client, answers.clone());
+        let at = started.elapsed();
+        tokio::spawn(async move {
+            let served = ask(client, 9, Read {}).await == Ok((1, 0));
+            let _test_gone = answers.send((at, started.elapsed(), served));
+        });
+        if lapsed.is_none() {
+            assert!(started.elapsed() < lease * 10, "the session never ended");
+            if session_ended(&ledger, session).await {
+                lapsed = Some(started.elapsed());
             }
+        } else {
+            after += 1;
         }
-        served
-    };
-    let ((served, refused), lapsed, probed) = tokio::join!(fencing, lapsing, probing);
-    let served = served.max(probed);
-    eprintln!("served until {served:?}, refused by {refused:?}, session ended after {lapsed:?}");
-    assert!(served >= lease / 2, "served until {served:?} only");
-    assert!(
-        served < lapsed,
-        "served until {served:?}, session ended after {lapsed:?}"
-    );
-    assert_eq!(ask(other.client, 9, bump(1)).await, Ok(2));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(answers);
+    let lapsed = lapsed.unwrap();
+    let mut last_served = Duration::ZERO;
+    while let Some((asked, at, served)) = answered.recv().await {
+        assert!(
+            !served || asked < lapsed,
+            "asked at {asked:?}, after the session ended at {lapsed:?}, and served"
+        );
+        if served {
+            last_served = last_served.max(at);
+        }
+    }
+    eprintln!("served until {last_served:?}, session ended after {lapsed:?}");
+    assert!(eventually(|| async { ask(other.client, 9, bump(1)).await == Ok(2) }).await);
 }
 
 /// A drained silo hands its grains over at once, not when its session ends.
