@@ -38,6 +38,7 @@ use crate::ledger::Outdated;
 use crate::ledger::SessionId;
 use crate::ledger::signature;
 use crate::ledger::signed;
+use crate::pace::Pace;
 use crate::presence::Publisher;
 use crate::presence::enroll;
 use crate::timer::Timer;
@@ -113,6 +114,8 @@ pub struct NatsDirectory<P, C> {
     coalesce: Duration,
     sweep_every: Duration,
     retry_every: Duration,
+    retry_max: Duration,
+    retry_jitter: bool,
     recheck_every: Duration,
     attempts: u32,
     max_key_len: usize,
@@ -239,6 +242,8 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             coalesce: settings.coalesce,
             sweep_every: settings.sweep_every,
             retry_every: settings.retry_every,
+            retry_max: settings.retry_max,
+            retry_jitter: settings.retry_jitter,
             recheck_every: settings.recheck_every,
             attempts,
             max_key_len: settings.max_key_len,
@@ -266,6 +271,12 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             self.me.clone(),
             self.codec.clone(),
             self.retry_every,
+            Pace::new(
+                self.retry_every,
+                self.retry_max,
+                self.retry_jitter,
+                (self.entropy)(),
+            ),
             self.recheck_every,
         )
     }

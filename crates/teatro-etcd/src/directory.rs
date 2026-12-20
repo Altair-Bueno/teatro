@@ -75,6 +75,7 @@ use teatro_silo::pick_advertiser;
 use tokio::sync::mpsc;
 
 use crate::EtcdConfig;
+use crate::pace::Pace;
 use crate::timer::Timer;
 
 /// Why the directory could not reach etcd or set up its lease there.
@@ -342,6 +343,8 @@ pub struct EtcdDirectory<B, P, C> {
     codec: C,
     silo: String,
     retry_every: Duration,
+    retry_max: Duration,
+    retry_jitter: bool,
     entropy: fn() -> u64,
     leaving: Vec<mpsc::UnboundedSender<()>>,
     types: PhantomData<fn() -> (B, P)>,
@@ -418,6 +421,8 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             codec,
             silo,
             retry_every: config.retry_every,
+            retry_max: config.retry_max,
+            retry_jitter: config.retry_jitter,
             entropy,
             leaving: Vec::new(),
             left: false,
@@ -440,6 +445,15 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         self
     }
 
+    fn pace(&self) -> Pace {
+        Pace::new(
+            self.retry_every,
+            self.retry_max,
+            self.retry_jitter,
+            (self.entropy)(),
+        )
+    }
+
     /// A handle that revokes the silo's lease, kept after the directory
     /// moved into its silo.
     #[must_use]
@@ -460,7 +474,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         self.leaving.push(leave);
         LeaseWatch {
             lease: self.lease.clone(),
-            retry_every: self.retry_every,
+            pace: self.pace(),
             leaving,
         }
     }
@@ -477,6 +491,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             keys: self.keys.clone(),
             codec: self.codec.clone(),
             retry_every: self.retry_every,
+            pace: self.pace(),
             stream: None,
             pending: VecDeque::new(),
             compacted: false,
@@ -838,7 +853,7 @@ impl<P, C: Decode<P>> Presences<P, C> {
 /// Watches the silo's own lease, from [`EtcdDirectory::lease_watch`].
 pub struct LeaseWatch {
     lease: Lease,
-    retry_every: Duration,
+    pace: Pace,
     leaving: mpsc::UnboundedReceiver<()>,
 }
 
@@ -846,7 +861,7 @@ impl fmt::Debug for LeaseWatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LeaseWatch")
             .field("lease", &self.lease.id)
-            .field("retry_every", &self.retry_every)
+            .field("pace", &self.pace)
             .finish_non_exhaustive()
     }
 }
@@ -865,6 +880,7 @@ impl LeaseWatch {
         let mine = record(self.lease.id, &self.lease.me);
         let key = self.lease.presence.clone();
         let mut held = true;
+        let mut pace = self.pace;
         let mut leaving = self.leaving;
         let mut track = move |present: bool| {
             if held && !present {
@@ -888,6 +904,7 @@ impl LeaseWatch {
                     .within(client.watch(key.clone(), Some(options)))
                     .await
                 {
+                    pace.reset();
                     while let Ok(Some(response)) = stream.message().await {
                         if response.canceled() {
                             break;
@@ -902,7 +919,7 @@ impl LeaseWatch {
                     }
                 }
             }
-            self.lease.timer.sleep(self.retry_every).await;
+            self.lease.timer.sleep(pace.next()).await;
         }
     }
 }
@@ -937,6 +954,7 @@ pub struct Publisher<P, C> {
     keys: Keys,
     codec: C,
     retry_every: Duration,
+    pace: Pace,
     stream: Option<WatchStream>,
     pending: VecDeque<(Presence<P>, i64)>,
     compacted: bool,
@@ -1089,8 +1107,11 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             .within(client.watch(self.keys.silos(), Some(options)))
             .await
         {
-            Ok(stream) => self.stream = Some(stream),
-            Err(_unreachable) => self.lease.timer.sleep(self.retry_every).await,
+            Ok(stream) => {
+                self.pace.reset();
+                self.stream = Some(stream);
+            }
+            Err(_unreachable) => self.lease.timer.sleep(self.pace.next()).await,
         }
     }
 
@@ -1126,12 +1147,13 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                         }
                     }
                     Ok(Bid::Standing(revision)) => Box::pin(self.stand_by(client, revision)).await,
-                    Err(_unreachable) => self.lease.timer.sleep(self.retry_every).await,
+                    Err(_unreachable) => self.lease.timer.sleep(self.pace.next()).await,
                 }
                 continue;
             };
             match stream.message().await {
                 Ok(Some(response)) if !response.canceled() => {
+                    self.pace.reset();
                     for event in response.events() {
                         if let Some(presence) = presence_of(event, &self.codec) {
                             let revision = i64::try_from(presence.revision()).unwrap_or(0);
@@ -1150,7 +1172,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 }
                 _ => {
                     self.step_down();
-                    self.lease.timer.sleep(self.retry_every).await;
+                    self.lease.timer.sleep(self.pace.next()).await;
                 }
             }
         }
@@ -1206,10 +1228,11 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 Err(_undelivered) => false,
             };
             if taken {
+                self.pace.reset();
                 self.published(&mut etcd, revision).await;
             } else {
                 self.pending.push_front((presence, revision));
-                self.lease.timer.sleep(self.retry_every).await;
+                self.lease.timer.sleep(self.pace.next()).await;
             }
         }
     }

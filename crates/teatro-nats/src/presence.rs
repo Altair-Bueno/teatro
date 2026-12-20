@@ -42,6 +42,7 @@ use crate::ledger::SessionId;
 use crate::ledger::record;
 use crate::ledger::signature;
 use crate::ledger::signed;
+use crate::pace::Pace;
 use crate::trace;
 
 /// How far the cluster was told about a silo.
@@ -196,6 +197,7 @@ pub struct Publisher<P, C> {
     me: Bytes,
     codec: C,
     retry_every: Duration,
+    pace: Pace,
     recheck_every: Duration,
     peer: PhantomData<fn() -> P>,
 }
@@ -236,6 +238,7 @@ impl<P, C> Publisher<P, C> {
         me: Bytes,
         codec: C,
         retry_every: Duration,
+        pace: Pace,
         recheck_every: Duration,
     ) -> Self {
         Self {
@@ -243,6 +246,7 @@ impl<P, C> Publisher<P, C> {
             me,
             codec,
             retry_every,
+            pace,
             recheck_every,
             peer: PhantomData,
         }
@@ -305,21 +309,25 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
     }
 
     async fn run<F: Future<Output = bool>>(&self, tell: impl Fn(Presence<P>) -> F) {
+        let mut pace = self.pace.fresh();
         loop {
             match self.bid().await {
                 Ok(Turn::Mine) => {
-                    if let Err(error) = self.lead(&tell).await {
+                    if let Err(error) = self.lead(&tell, &mut pace).await {
                         trace::cluster("publishing silo presence", error);
                     }
                 }
                 Ok(Turn::Other(Some(publishing))) => match self.stand_by(publishing).await {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        pace.reset();
+                        continue;
+                    }
                     Err(error) => trace::cluster("standing by to publish silo presence", error),
                 },
                 Ok(Turn::Other(None)) => {}
                 Err(error) => trace::cluster("bidding to publish silo presence", error),
             }
-            self.ledger.sleep(self.retry_every).await;
+            self.ledger.sleep(pace.next()).await;
         }
     }
 
@@ -366,13 +374,15 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
     async fn lead<F: Future<Output = bool>>(
         &self,
         tell: &impl Fn(Presence<P>) -> F,
+        pace: &mut Pace,
     ) -> Result<(), async_nats::Error> {
         let mut changes = self.ledger.watch(&["session.>", "member.>"]).await?;
         while matches!(self.bid().await?, Turn::Mine) {
             if self.announce(tell).await? {
+                pace.reset();
                 self.wake(&mut changes, self.recheck_every).await?;
             } else {
-                self.ledger.sleep(self.retry_every).await;
+                self.ledger.sleep(pace.next()).await;
             }
         }
         Ok(())

@@ -273,6 +273,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "backon"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
+dependencies = [
+ "fastrand",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3265,6 +3274,7 @@ dependencies = [
 name = "teatro-etcd"
 version = "0.1.0"
 dependencies = [
+ "backon",
  "bon",
  "bytes",
  "duplicate",
@@ -3316,6 +3326,7 @@ name = "teatro-nats"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "backon",
  "bon",
  "bytes",
  "duplicate",

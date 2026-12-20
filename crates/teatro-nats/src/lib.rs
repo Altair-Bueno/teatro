@@ -52,6 +52,7 @@ mod firings;
 mod ledger;
 mod link;
 mod listener;
+mod pace;
 mod presence;
 mod reminders;
 mod store;

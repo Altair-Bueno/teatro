@@ -48,9 +48,20 @@ pub struct EtcdConfig {
     /// before trying again when etcd failed them, how long the publishing
     /// silo waits before publishing a presence event again that its topic
     /// did not take, and how often a silo standing by to publish presence
-    /// checks for the publishing silo's place.
+    /// checks for the publishing silo's place. Each further failure in a row
+    /// doubles the wait before trying again, up to
+    /// [`retry_max`](Self::retry_max).
     #[builder(default = Duration::from_secs(1))]
     pub retry_every: Duration,
+    /// The longest the watches and the publishing silo wait before trying
+    /// again.
+    #[builder(default = Duration::from_secs(30))]
+    pub retry_max: Duration,
+    /// Whether the waits before trying again are stretched by a random share
+    /// of themselves, so silos that failed together do not retry together.
+    /// It makes the first wait up to twice [`retry_every`](Self::retry_every).
+    #[builder(default = false)]
+    pub retry_jitter: bool,
 }
 
 /// A user and password etcd authenticates the directory with.

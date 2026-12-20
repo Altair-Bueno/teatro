@@ -162,9 +162,19 @@ pub struct DirectoryConfig {
     pub sweep_every: Duration,
     /// How long a silo publishing presence waits before publishing an event
     /// again that its topic did not take, or before reaching for NATS again,
-    /// and how often a silo standing by checks for the publishing one.
+    /// and how often a silo standing by checks for the publishing one. Each
+    /// further failure in a row doubles the wait before trying again, up to
+    /// [`retry_max`](Self::retry_max).
     #[builder(default = Duration::from_secs(1))]
     pub retry_every: Duration,
+    /// The longest a silo publishing presence waits before trying again.
+    #[builder(default = Duration::from_secs(30))]
+    pub retry_max: Duration,
+    /// Whether the waits before trying again are stretched by a random share
+    /// of themselves, so silos that failed together do not retry together.
+    /// It makes the first wait up to twice [`retry_every`](Self::retry_every).
+    #[builder(default = false)]
+    pub retry_jitter: bool,
     /// How often the silo publishing presence compares all silos it
     /// announced with those in the cluster. It is told of changes as they
     /// happen, except for a while after losing the NATS server telling it.
