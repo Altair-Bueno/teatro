@@ -50,6 +50,7 @@ pub use crate::identity::Fingerprint;
 #[cfg(feature = "postcard")]
 pub use crate::postcard::Postcard;
 pub use crate::wire::Codec;
+pub use crate::wire::Crosses;
 pub use crate::wire::Decode;
 pub use crate::wire::DecodeMail;
 pub use crate::wire::DecodeRequest;

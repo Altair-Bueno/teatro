@@ -65,10 +65,12 @@ mod message;
 /// `#[dispatch(reads)]` or `#[dispatch(writes)]` says. The mailbox is `Holds`
 /// of every message, for the grains that take single ones as reads with
 /// `#[dispatch(reads(..))]`. `#[local]` messages are
-/// never decoded from a frame, and `#[outcome(M)]` ones only as the outcome of
-/// a call with `M`. `#[outcome]` and `#[callback]` messages, such as topic
-/// items, are only `Receives`: the runtime delivers them, callers cannot send
-/// them:
+/// never decoded from a frame, so they reach only grains on the sender's
+/// silo: sending one to an interface whose placement lets its grains live on
+/// another silo does not compile. `#[outcome(M)]` ones are decoded only as the
+/// outcome of a call with `M`. `#[outcome]` and `#[callback]` messages, such as
+/// topic items, are only `Receives`: the runtime delivers them, callers cannot
+/// send them:
 ///
 /// ```compile_fail,E0277
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]

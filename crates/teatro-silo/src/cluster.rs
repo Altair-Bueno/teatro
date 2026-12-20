@@ -32,6 +32,7 @@ use teatro::NextTo;
 use teatro::SiloOnly;
 use teatro::Worker;
 use teatro::runtime::Codec;
+use teatro::runtime::Crosses;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::system::DirectoryApi;
@@ -161,9 +162,56 @@ where
 /// on another silo, decided by the interface's placement.
 ///
 /// Placements whose grains other silos reach require the codec of `S` to
-/// encode the key and the message; [`SiloOnly`] capabilities never leave
-/// their silo and require nothing. A standalone silo's codec satisfies
-/// every requirement.
+/// encode the key and the message, and the interface to decode the message
+/// ([`Crosses`]); [`SiloOnly`] capabilities never leave their silo and
+/// require nothing. A standalone silo's codec satisfies every codec
+/// requirement, but a `#[local]` message still cannot be sent to a grain
+/// that may live on another silo, so that it does not compile on a
+/// standalone silo only to fail once the grain lives elsewhere:
+///
+/// ```
+/// use teatro::GrainId;
+/// use teatro::runtime::Encode;
+/// use teatro_silo::{Client, CodecOf, Route, Silo};
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// trait LampApi {
+///     fn switch(on: bool);
+///     #[local]
+///     fn blink();
+/// }
+///
+/// async fn switch<S>(client: Client<S>)
+/// where
+///     S: Silo + Route<LampApi>,
+///     CodecOf<S>: Encode<u8> + Encode<Switch> + Encode<Blink>,
+/// {
+///     let _ = client.post_local(&GrainId::<LampApi>::new(1), Switch { on: true }).await;
+/// }
+/// ```
+///
+/// The `#[local]` message does not compile, whatever the codec:
+///
+/// ```compile_fail,E0277
+/// use teatro::GrainId;
+/// use teatro::runtime::Encode;
+/// use teatro_silo::{Client, CodecOf, Route, Silo};
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// trait LampApi {
+///     fn switch(on: bool);
+///     #[local]
+///     fn blink();
+/// }
+///
+/// async fn blink<S>(client: Client<S>)
+/// where
+///     S: Silo + Route<LampApi>,
+///     CodecOf<S>: Encode<u8> + Encode<Switch> + Encode<Blink>,
+/// {
+///     let _ = client.post_local(&GrainId::<LampApi>::new(1), Blink).await;
+/// }
+/// ```
 pub trait Sends<S: Silo, I: GrainInterface, M: Message> {
     /// The encoded key and message, or `None` when they cannot cross a
     /// link.
@@ -218,7 +266,7 @@ macro_rules! remote_wire {
         where
             S: Silo,
             I: GrainInterface,
-            M: Message,
+            M: Crosses<I>,
             CodecOf<S>: Encode<I::Key> + Encode<M>,
         {
             fn request(

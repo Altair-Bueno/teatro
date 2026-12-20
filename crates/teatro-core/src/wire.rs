@@ -70,7 +70,25 @@ pub trait Decode<T>: Codec {
 /// stores its message, and reach a grain of `Self` on any silo. Generated
 /// per message next to [`DecodeRequest`]; `#[local]` messages and private
 /// ones that `#[message(name)]` does not name have none.
+///
+/// Sending a message to an interface whose placement lets its grains live
+/// on another silo requires it, so a message that only grains on the
+/// sender's silo can take does not compile there.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not decode `{M}`, so `{M}` cannot reach a grain of `{Self}` on another silo nor be stored in a reminder",
+    label = "`{M}` never leaves its silo",
+    note = "`#[local]` messages, and private ones that `#[message(name)]` does not name, are never decoded from a frame",
+    note = "remove `#[local]` from `{M}` in `{Self}`, or give `{Self}` the `SiloOnly` placement if its grains always live on the sender's silo"
+)]
 pub trait Decodes<M: Message>: GrainInterface {}
+
+/// Message `Self` may reach a grain of interface `I` on another silo:
+/// [`Decodes`] seen from the message. A bound on the message rather than
+/// the interface, so that the interface's messages do not decide which
+/// message a call sends before its argument does.
+pub trait Crosses<I: GrainInterface>: Message {}
+
+impl<M: Message, I: Decodes<M>> Crosses<I> for M {}
 
 /// Decodes the mailbox of an interface from incoming frames. Generated per
 /// interface next to [`LocalDispatch`](crate::runtime::LocalDispatch).
