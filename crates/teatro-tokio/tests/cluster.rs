@@ -75,6 +75,8 @@ trait TallyApi {
     fn bump(by: u32) -> u32;
     #[query]
     fn read() -> (u32, u32);
+    #[local]
+    fn peek() -> u32;
 }
 
 #[derive(Debug, Default, Clone, Dispatch, Interfaces)]
@@ -98,6 +100,12 @@ impl<C> Handle<Bump, C> for Tally {
         _: &mut C,
     ) -> impl Future<Output = Result<u32, NoReply>> + Send {
         self.count += by;
+        ready(Ok(self.count))
+    }
+}
+
+impl<C> Handle<Peek, C> for Tally {
+    fn handle(&mut self, _: Peek, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
         ready(Ok(self.count))
     }
 }
@@ -354,4 +362,39 @@ async fn send_grains_have_one_activation_across_silos() {
         assert_eq!(ask(left, key, Read).await, Ok((2, 1)));
         assert_eq!(ask(right, key, Read).await, Ok((2, 1)));
     }
+}
+
+/// A `#[local]` message cannot be sent to a grain on another silo, so a
+/// frame naming one is a peer's mistake: the silo answers the call with no
+/// reply rather than serving it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_with_local_messages_from_other_silos_get_no_reply() {
+    let binding = Tokio::new(tokio::runtime::Handle::current());
+    let (to_left, mut left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)]);
+    let _running = boot.start(silo).unwrap();
+    let mut buf = [0; 16];
+    let written = Encode::<u32>::encode(&Postcard, &7, &mut buf).unwrap();
+    let call = Frame {
+        header: Header {
+            interface: Fingerprint::interface::<TallyApi>(),
+            version: 1,
+            message: Fingerprint::message::<Peek>(),
+            kind: Kind::Call(9),
+            ttl: None,
+            hops: 0,
+            trace: None,
+        },
+        key: buf[..written].to_vec(),
+        payload: Vec::new(),
+        continuation: None,
+        peer: None,
+    };
+    assert!(Client::new(silo).receive(LEFT, call).await.is_ok());
+    let answered = poll_fn(|cx| StdChannels::poll_recv(&mut left_frames, cx));
+    let Receive { frame, .. } = tokio::time::timeout(Duration::from_secs(2), answered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.header.kind, Kind::NoReply(9));
 }
