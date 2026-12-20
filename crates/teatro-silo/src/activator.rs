@@ -56,6 +56,7 @@ use crate::host::Resolved;
 use crate::host::Resolver;
 use crate::host::Sink;
 use crate::host::Stopper;
+use crate::spawner::spawn_detached;
 
 /// The activator of interface `I` on silo `S`: the pinned grain that owns
 /// the silo's activations of `I`, starting them on demand and telling
@@ -835,13 +836,7 @@ macro_rules! dispatch {
             }
             let next: crate::host::Continue<S> = Box::new(move |silo, outcome| {
                 let settled = Settled::<I, S> { key, settlement: settle(silo, outcome) };
-                let task = settled_task::<I, S, Q>(silo, settled);
-                let _spawner_full = Route::<SpawnApi<$task>>::host(silo).try_deliver(
-                    silo,
-                    (),
-                    task,
-                    |key, task| Envelope::internal(key, Run(task).into()),
-                );
+                let _spawner_full = spawn_detached(silo, settled_task::<I, S, Q>(silo, settled));
             });
             let _answered_on_drop = crate::delivery::$delivery::to_pinned(
                 silo,
@@ -1041,6 +1036,7 @@ mod local_flavor {
     use super::claimed;
     use super::encoded_key;
     use super::located;
+    use super::spawn_detached;
 
     dispatch!(LocalHandle, LocalTask, local, [], [I::Key: Send,], []);
 }
@@ -1088,6 +1084,7 @@ mod shared_flavor {
     use super::claimed;
     use super::encoded_key;
     use super::located;
+    use super::spawn_detached;
 
     dispatch!(
         Handle,

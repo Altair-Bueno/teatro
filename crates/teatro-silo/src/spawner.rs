@@ -13,11 +13,13 @@ use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 
 use crate::binding::LocalTask;
+use crate::binding::Route;
 use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::binding::SpawnLocal;
 use crate::context::Cx;
+use crate::host::Envelope;
 
 /// The executor refused a task, so it never runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,4 +81,18 @@ where
     ) -> impl Future<Output = Result<(), Refused>> + Send {
         ready(cx.silo().binding().spawn(task).map_err(|_task| Refused))
     }
+}
+
+/// Run `task` through the silo's spawner grain without waiting: `false`
+/// when the spawner's mailbox has no room for it.
+pub(crate) fn spawn_detached<S, F>(silo: &'static S, task: F) -> bool
+where
+    S: Route<SpawnApi<F>>,
+    F: Future<Output = ()> + 'static,
+{
+    Route::<SpawnApi<F>>::host(silo)
+        .try_deliver(silo, (), task, |key, task| {
+            Envelope::internal(key, Run(task).into())
+        })
+        .is_ok()
 }

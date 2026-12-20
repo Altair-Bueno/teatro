@@ -68,7 +68,7 @@ macro_rules! flavor {
             pub use crate::topic::$flavor::{topic, topic_for};
             use crate::placement::Placed;
             use crate::stored::{Stored, StoredConfig};
-            use crate::spawner::{Refused, Spawner};
+            use crate::spawner::{Refused, Spawner, spawn_detached};
 
             type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;
             type Of<G> = <G as teatro::Grain>::Interface;
@@ -691,11 +691,7 @@ macro_rules! flavor {
                     })
                     .await;
                 });
-                Route::<SpawnApi<$task>>::host(silo)
-                    .try_deliver(silo, (), telling, |key, task| {
-                        Envelope::internal(key, teatro::system::Spawn(task).into())
-                    })
-                    .is_ok()
+                spawn_detached(silo, telling)
             }
 
             /// Tell the activator of `I` that the grain with the encoded

@@ -70,7 +70,6 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
-use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
@@ -98,6 +97,7 @@ use crate::context::Cx;
 use crate::host::Envelope;
 use crate::host::Host;
 use crate::host::Mail;
+use crate::spawner::spawn_detached;
 use crate::stored::Stored;
 use crate::stored::StoredConfig;
 
@@ -343,15 +343,6 @@ where
         continuation: None,
         peer: None,
     })
-}
-
-/// Run `task` through the silo's spawner grain, so whoever it messages never
-/// holds up the turn that started it.
-fn run<S: Route<SpawnApi<F>>, F: Future<Output = ()> + 'static>(silo: &'static S, task: F) {
-    let _spawner_full =
-        Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| {
-            Envelope::internal(key, Run(task).into())
-        });
 }
 
 /// Offer an item with `offer` until it is taken or the silo's delivery
@@ -646,7 +637,10 @@ macro_rules! flavor {
                 let mut unknown = Vec::new();
                 for subscribers in types {
                     match self.types.get(&subscribers.interface) {
-                        Some(forward) => run(silo, forward(silo, stream.clone(), item.clone())),
+                        Some(forward) => {
+                            let _spawner_full =
+                                spawn_detached(silo, forward(silo, stream.clone(), item.clone()));
+                        }
                         None => unknown.push(subscribers),
                     }
                 }
@@ -751,7 +745,7 @@ macro_rules! flavor {
                     #[cfg(feature = "tracing")]
                     let delivering = tracing::Instrument::instrument(delivering, span);
                     let task: $task = Box::pin(delivering);
-                    run(silo, task);
+                    let _spawner_full = spawn_detached(silo, task);
                 }
                 ready(Ok(()))
             }

@@ -45,7 +45,6 @@ use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro::system::LinkApi;
 use teatro::system::Receive;
-use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::Undeliverable;
 
@@ -81,6 +80,7 @@ use crate::host::ReplySender;
 use crate::host::Resolution;
 use crate::host::Resolver;
 use crate::host::Sink;
+use crate::spawner::spawn_detached;
 
 /// Collects the reply of a turn of a grain of interface `I` on silo `S`,
 /// holding it until the turn is saved, or until it ends when it skips or
@@ -290,11 +290,7 @@ where
             ..
         } = *self;
         let outcome = outcome.and_then(downcast::<M::Reply>);
-        let task = task(silo, reply_to, context, outcome, reply);
-        let _spawner_full =
-            Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| {
-                Envelope::internal(key, Run(task).into())
-            });
+        let _spawner_full = spawn_detached(silo, task(silo, reply_to, context, outcome, reply));
     }
 
     fn continuation(&self, silo: &'static S) -> Option<Continuation<BufferOf<S>>> {

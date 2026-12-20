@@ -204,7 +204,7 @@ macro_rules! flavor {
             use teatro::$handle;
             use teatro::system::{
                 Advertise, Continuation, Frame, Header, IngressApi, Kind, Lapsed,
-                Leave, Locate, Receive, Renew, Spawn as Run, SpawnApi, Transmit, Undeliverable,
+                Leave, Locate, Receive, Renew, SpawnApi, Transmit, Undeliverable,
             };
             use teatro::GrainInterface;
 
@@ -219,17 +219,7 @@ macro_rules! flavor {
             use crate::delivery::$flavor as delivery;
             use crate::host::{Boot, ChannelsOf, Continue, Envelope, Hooks, Host, Sink};
             use crate::placement::Placed;
-            use crate::spawner::Refused;
-
-            /// Run `task` through the silo's spawner grain, without waiting.
-            fn spawn<S>(silo: &'static S, task: $task) -> bool
-            where
-                S: Route<SpawnApi<$task>>,
-            {
-                Route::<SpawnApi<$task>>::host(silo)
-                    .try_deliver(silo, (), task, |key, task| Envelope::internal(key, Run(task).into()))
-                    .is_ok()
-            }
+            use crate::spawner::{Refused, spawn_detached};
 
             /// A task handing `frame` to the link to `peer`.
             fn send_frame<S>(silo: &'static S, peer: PeerOf<S>, frame: Frame<BufferOf<S>, PeerOf<S>>) -> $task
@@ -333,7 +323,7 @@ macro_rules! flavor {
                     BufferOf::<S>::from(Vec::new()),
                     holder.clone(),
                 );
-                let _spawner_full = spawn(silo, send_frame(silo, origin.clone(), notice));
+                let _spawner_full = spawn_detached(silo, send_frame(silo, origin.clone(), notice));
                 frame.header.hops += 1;
                 frame.peer = Some(origin.clone());
                 let taken = transmit(silo, holder, frame).await;
@@ -419,7 +409,7 @@ macro_rules! flavor {
                         .and_then(|reply| reply.0.downcast::<Encoded<BufferOf<S>>>().ok())
                         .map(|encoded| encoded.0);
                     let frame = answer_frame::<S>(header, id, reply);
-                    let _spawner_full = spawn(silo, send_frame(silo, peer, frame));
+                    let _spawner_full = spawn_detached(silo, send_frame(silo, peer, frame));
                 })
             }
 
@@ -881,14 +871,14 @@ macro_rules! flavor {
                                 ) => None,
                             };
                             let loss = if task.is_some() { Loss::Refused } else { Loss::Unserved };
-                            if task.is_some_and(|task| spawn(silo, task)) {
+                            if task.is_some_and(|task| spawn_detached(silo, task)) {
                                 return;
                             }
                             lose(silo, hooks, header, &origin, loss);
                             match (header.kind, continuation) {
                                 (Kind::Call(id), _) => {
                                     let refusal = answer_frame::<S>(header, id, None);
-                                    let _spawner_full = spawn(silo, send_frame(silo, origin, refusal));
+                                    let _spawner_full = spawn_detached(silo, send_frame(silo, origin, refusal));
                                 }
                                 (Kind::Send, Some(continuation)) => {
                                     let _ingress_full = route(silo, outcome_frame::<S>(continuation, None, header.trace));
