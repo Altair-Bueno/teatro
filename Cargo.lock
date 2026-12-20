@@ -3453,12 +3453,9 @@ dependencies = [
  "rstest",
  "serde",
  "teatro",
- "teatro-core",
  "teatro-fixtures",
- "teatro-macros",
  "teatro-silo",
  "teatro-std",
- "teatro-system",
  "tracing",
  "turso",
 ]

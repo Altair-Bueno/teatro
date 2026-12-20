@@ -49,7 +49,7 @@
 //!
 //! Durable reminders live in a table of their own, kept by the
 //! [`ReminderTable`] grain: see [`reminders`] for the
-//! [`ReminderApi`](teatro_system::ReminderApi) grain and the [`Firings`]
+//! [`ReminderApi`](teatro::system::ReminderApi) grain and the [`Firings`]
 //! that deliver them.
 //!
 //! The crate spawns nothing and owns no executor: every operation is a
@@ -90,29 +90,29 @@ pub use reminders::Taken;
 pub use reminders::TursoReminders;
 pub use reminders::WallClock;
 pub use reminders::reminders;
-use teatro_core::Activation;
-use teatro_core::Grain;
-use teatro_core::GrainInterface;
-use teatro_core::Handle;
-use teatro_core::LocalHandle;
-use teatro_core::LocalOnSilo;
-use teatro_core::Message;
-use teatro_core::NoReply;
-use teatro_core::OnSilo;
-use teatro_core::Pinned;
-use teatro_core::SiloOnly;
-use teatro_core::Virtual;
-use teatro_core::runtime::Codec;
-use teatro_core::runtime::Decode;
-use teatro_core::runtime::Encode;
-use teatro_core::runtime::Fingerprint;
-use teatro_system::Clear;
-use teatro_system::Conflict;
-use teatro_system::ETag;
-use teatro_system::Load;
-use teatro_system::Save;
-use teatro_system::Saved;
-use teatro_system::StoreApi;
+use teatro::Activation;
+use teatro::Grain;
+use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::LocalHandle;
+use teatro::LocalOnSilo;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::OnSilo;
+use teatro::Pinned;
+use teatro::SiloOnly;
+use teatro::Virtual;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::system::Clear;
+use teatro::system::Conflict;
+use teatro::system::ETag;
+use teatro::system::Load;
+use teatro::system::Save;
+use teatro::system::Saved;
+use teatro::system::StoreApi;
 use turso::Builder;
 use turso::Connection;
 use turso::IntoParams;
@@ -170,8 +170,7 @@ impl DatabaseConfig {
 /// [`Database`] grain a silo hosts. Its only key is `()`: a silo has one
 /// database grain, because one connection is what keeps its writes from
 /// contending for SQLite's write lock.
-#[teatro_macros::interface(
-    crate = ::teatro_core,
+#[teatro::interface(
     name = "_teatro.turso.database",
     version = 1,
     key = (),
@@ -339,8 +338,7 @@ impl From<turso::Error> for DatabaseError {
 /// The [`DatabaseApi`] grain: a [`Pinned`] grain owning the one connection
 /// through which a silo reads and writes stored rows. A silo hosts it once,
 /// serving the key `()`. Every request runs as a write turn.
-#[derive(teatro_macros::LocalDispatch, teatro_macros::Dispatch)]
-#[dispatch(crate = ::teatro_core)]
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct Database {
     connection: Connection,
     statements: Statements,
@@ -667,8 +665,7 @@ impl<D> TursoStore<D> {
 /// is the id of the grain to load, save or clear, and [`LocalOnSilo`] or
 /// [`OnSilo`] for [`DatabaseApi`] and its messages, through which it reaches
 /// the silo's [`Database`] grain. Every request runs as a write turn.
-#[derive(teatro_macros::LocalDispatch, teatro_macros::Dispatch)]
-#[dispatch(crate = ::teatro_core)]
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct StoreGrain<G, D> {
     shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,

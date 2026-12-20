@@ -47,25 +47,31 @@ use futures_util::StreamExt as _;
 use futures_util::future::Either;
 use futures_util::future::select;
 use futures_util::stream;
-use teatro_core::Activation as _;
-use teatro_core::Grain;
-use teatro_core::GrainId;
-use teatro_core::GrainInterface;
-use teatro_core::Handle;
-use teatro_core::LocalHandle;
-use teatro_core::LocalOnSilo;
-use teatro_core::LocalQuery;
-use teatro_core::Message;
-use teatro_core::NoReply;
-use teatro_core::OnSilo;
-use teatro_core::Pinned;
-use teatro_core::Query;
-use teatro_core::SiloOnly;
-use teatro_core::runtime::Decode;
-use teatro_core::runtime::DecodeMail;
-use teatro_core::runtime::Encode;
-use teatro_core::runtime::Fingerprint;
-use teatro_core::runtime::Pick;
+use teatro::Activation as _;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::LocalHandle;
+use teatro::LocalOnSilo;
+use teatro::LocalQuery;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::OnSilo;
+use teatro::Pinned;
+use teatro::Query;
+use teatro::SiloOnly;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeMail;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Pick;
+use teatro::system::LinkApi;
+use teatro::system::Register;
+use teatro::system::ReminderApi;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
+use teatro::system::Unregister;
 use teatro_silo::ActivatorApi;
 use teatro_silo::Binding;
 use teatro_silo::BufferOf;
@@ -87,12 +93,6 @@ use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
-use teatro_system::LinkApi;
-use teatro_system::Register;
-use teatro_system::ReminderApi;
-use teatro_system::ReminderName;
-use teatro_system::Schedule;
-use teatro_system::Unregister;
 use turso::Builder;
 use turso::Connection;
 use turso::IntoParams;
@@ -309,8 +309,7 @@ pub struct NextFiring {
 
 /// The capability of keeping reminders, implemented by the
 /// [`ReminderTable`] grain a silo hosts. Its only key is `()`.
-#[teatro_macros::interface(
-    crate = ::teatro_core,
+#[teatro::interface(
     name = "_teatro.turso.reminder-table",
     version = 1,
     key = (),
@@ -475,8 +474,7 @@ const fn name_column(name: ReminderName) -> i64 {
 /// both write, and SQLite lets one connection write to a file at a time.
 ///
 /// [`Database`]: crate::Database
-#[derive(teatro_macros::LocalDispatch, teatro_macros::Dispatch)]
-#[dispatch(crate = ::teatro_core)]
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct ReminderTable {
     connection: Connection,
     statements: Statements,
@@ -834,8 +832,8 @@ where
 ///
 /// It refuses messages its [`Known`] does not list, periods that are not
 /// whole milliseconds, and instants too far away to store.
-#[derive(teatro_macros::LocalDispatch, teatro_macros::Dispatch)]
-#[dispatch(crate = ::teatro_core, reads)]
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[dispatch(reads)]
 pub struct TursoReminders<I: GrainInterface, S: Silo> {
     codec: Arc<CodecOf<S>>,
     messages: HashSet<Fingerprint>,
@@ -961,7 +959,7 @@ where
     S: Silo,
     CodecOf<S>: Encode<I::Key>,
     C: on_silo<ReminderTableApi, DropReminder>
-        + teatro_core::Activation<Interface = ReminderApi<I, BufferOf<S>>> maybe_send,
+        + teatro::Activation<Interface = ReminderApi<I, BufferOf<S>>> maybe_send,
     shared_bounds
 {
     fn query(
@@ -1147,7 +1145,7 @@ where
     fn ask<M>(silo: &'static S, msg: M) -> impl Future<Output = Result<M::Reply, NoReply>> maybe_send
     where
         M: Message<Reply: Send> maybe_send,
-        ReminderTableApi: teatro_core::Receives<M>,
+        ReminderTableApi: teatro::Receives<M>,
         <ReminderTableApi as GrainInterface>::Placement: teatro_silo::Sends<S, ReminderTableApi, M>
             + teatro_silo::Awaits<S, ReminderTableApi, M>,
     {
