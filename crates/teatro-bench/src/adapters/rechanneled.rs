@@ -2,6 +2,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use teatro_silo::Binding;
 use teatro_silo::Channels;
 use teatro_silo::LocalTask;
@@ -11,9 +12,16 @@ use teatro_silo::SpawnLocal;
 
 /// A binding that behaves as `B` in everything but its [`Channels`], which
 /// are `C`.
+#[derive_where(Clone; B)]
 pub struct Rechanneled<B, C> {
     inner: B,
     channels: PhantomData<fn() -> C>,
+}
+
+impl<B, C> fmt::Debug for Rechanneled<B, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Rechanneled")
+    }
 }
 
 impl<B, C> Rechanneled<B, C> {
@@ -28,18 +36,6 @@ impl<B, C> Rechanneled<B, C> {
     /// The wrapped binding.
     pub const fn inner(&self) -> &B {
         &self.inner
-    }
-}
-
-impl<B: Clone, C> Clone for Rechanneled<B, C> {
-    fn clone(&self) -> Self {
-        Self::new(self.inner.clone())
-    }
-}
-
-impl<B, C> fmt::Debug for Rechanneled<B, C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Rechanneled")
     }
 }
 

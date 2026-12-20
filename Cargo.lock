@@ -3441,6 +3441,7 @@ dependencies = [
  "async-channel",
  "bon",
  "criterion",
+ "derive-where",
  "futures-executor",
  "futures-util",
  "loole",
@@ -3467,6 +3468,7 @@ name = "teatro-embassy"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "derive-where",
  "embassy-executor",
  "embassy-sync",
  "embassy-time",
@@ -3575,6 +3577,7 @@ dependencies = [
 name = "teatro-std"
 version = "0.1.0"
 dependencies = [
+ "derive-where",
  "duplicate",
  "futures-executor",
  "futures-timer",
@@ -3600,6 +3603,7 @@ dependencies = [
 name = "teatro-test"
 version = "0.1.0"
 dependencies = [
+ "derive-where",
  "duplicate",
  "pollster",
  "teatro",

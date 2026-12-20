@@ -13,6 +13,7 @@ autobenches = false
 teatro-silo = { workspace = true }
 bon = { workspace = true, features = ["std"] }
 criterion = { workspace = true }
+derive-where = { workspace = true }
 futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true }
 async-channel = { workspace = true }

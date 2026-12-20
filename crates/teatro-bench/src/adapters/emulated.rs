@@ -3,6 +3,7 @@ use core::future::Future;
 use core::task::Context;
 use core::task::Poll;
 
+use derive_where::derive_where;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 
@@ -60,41 +61,21 @@ pub trait Backend: 'static {
 /// second queue holding one token per free slot: a producer takes a token to
 /// reserve, and the token returns when the receiver takes the value or the
 /// permit is dropped.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
 pub struct Emulated<B>(core::marker::PhantomData<fn() -> B>);
 
-impl<B> fmt::Debug for Emulated<B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Emulated")
-    }
-}
-
+#[derive_where(Clone)]
 struct Slots<B: Backend> {
     take: B::Rx<()>,
     give: B::Tx<()>,
 }
 
-impl<B: Backend> Clone for Slots<B> {
-    fn clone(&self) -> Self {
-        Self {
-            take: self.take.clone(),
-            give: self.give.clone(),
-        }
-    }
-}
-
 /// Sending half of an [`Emulated`] channel.
+#[derive_where(Clone)]
 pub struct Sender<B: Backend, T: 'static> {
     data: B::Tx<T>,
     slots: Option<Slots<B>>,
-}
-
-impl<B: Backend, T: 'static> Clone for Sender<B, T> {
-    fn clone(&self) -> Self {
-        Self {
-            data: self.data.clone(),
-            slots: self.slots.clone(),
-        }
-    }
 }
 
 impl<B: Backend, T: 'static> fmt::Debug for Sender<B, T> {
