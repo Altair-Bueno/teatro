@@ -33,6 +33,7 @@ use teatro_nats::StoreConfig;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
+use teatro_silo::HostConfig;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
@@ -169,7 +170,7 @@ fn node(store: &NatsStore<Postcard>) -> &'static Node {
     let node: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
-        spawner: shared::spawner(&mut boot, Default::default()),
+        spawner: shared::spawner(&mut boot, HostConfig::default()),
         listeners: shared::host_stored(&mut boot, stored(), store),
         chatter,
         listening,
