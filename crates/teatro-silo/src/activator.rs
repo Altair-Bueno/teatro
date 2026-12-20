@@ -772,7 +772,7 @@ where
     CodecOf<S>: Encode<I::Key>,
 {
     let network = silo.network()?;
-    encode(&network.codec, key, network.frame_limit)
+    encode(&network.codec, key, network.frame(silo))
 }
 
 macro_rules! dispatch {

@@ -31,6 +31,11 @@ pub struct SiloConfig {
     /// How long the topic backend waits between those attempts.
     #[builder(default = Duration::from_secs(1))]
     pub delivery_retry_every: Duration,
+    /// Size of the first buffer a key, message or reply is encoded into
+    /// for another silo. Encoding doubles the buffer after each failure
+    /// until it reaches the frame limit.
+    #[builder(default = 64)]
+    pub encode_buffer_len: usize,
 }
 
 impl Default for SiloConfig {

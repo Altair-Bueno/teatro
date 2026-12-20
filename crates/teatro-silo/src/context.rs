@@ -62,6 +62,7 @@ use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
 use crate::cluster::CodecOf;
 use crate::cluster::Encoded;
+use crate::cluster::FrameSize;
 use crate::cluster::PeerOf;
 use crate::cluster::Replies;
 use crate::cluster::Sends;
@@ -122,13 +123,13 @@ where
     M: Message<Reply: Send>,
 {
     fn respond(&mut self, reply: M::Reply) {
-        self.reply = match self.wire.map(Silo::network) {
+        self.reply = match self.wire.map(|silo| (silo, silo.network())) {
             None => Some(Reply(Box::new(reply))),
-            Some(None) => None,
-            Some(Some(network)) => <I::Placement as Replies<S, I, M>>::reply(
+            Some((_, None)) => None,
+            Some((silo, Some(network))) => <I::Placement as Replies<S, I, M>>::reply(
                 &network.codec,
                 &reply,
-                network.frame_limit,
+                network.frame(silo),
             )
             .map(|encoded| Reply(Box::new(Encoded(encoded)))),
         };
@@ -243,7 +244,7 @@ pub(crate) fn deadline_of<S: Silo, M: Message>(
 
 /// How the reply to message `M` is encoded for an outcome frame: the
 /// [`Replies`] of the callee's placement.
-type EncodeReply<S, M> = fn(&CodecOf<S>, &<M as Message>::Reply, usize) -> Option<BufferOf<S>>;
+type EncodeReply<S, M> = fn(&CodecOf<S>, &<M as Message>::Reply, FrameSize) -> Option<BufferOf<S>>;
 
 /// Builds the task delivering the outcome of a [`CallInto`] to grain
 /// `reply_to` of `K`, from the caller's context and the callee's reply.
@@ -319,9 +320,9 @@ where
     Some(Continuation {
         interface: Fingerprint::interface::<K>(),
         version: K::VERSION,
-        key: encode(&network.codec, reply_to, network.frame_limit)?,
+        key: encode(&network.codec, reply_to, network.frame(silo))?,
         message: Fingerprint::message::<R>(),
-        context: encode(&network.codec, context, network.frame_limit)?,
+        context: encode(&network.codec, context, network.frame(silo))?,
     })
 }
 
@@ -370,7 +371,7 @@ fn outcome_elsewhere<S, M, K, R>(
     };
     let reply = silo.network().and_then(|network| {
         let replied = outcome.as_ref().ok()?;
-        reply(&network.codec, replied, network.frame_limit)
+        reply(&network.codec, replied, network.frame(silo))
     });
     let frame =
         crate::cluster::outcome_frame::<S>(continuation, reply, crate::cluster::sender(silo));

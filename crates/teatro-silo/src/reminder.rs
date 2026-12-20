@@ -47,7 +47,7 @@ where
 {
     let network = silo.network()?;
     let (message, _) = G::Implements::encode_mail(&network.codec, mail, &mut [])?;
-    let payload = encode_with(network.frame_limit, |buf| {
+    let payload = encode_with(network.frame(silo), |buf| {
         G::Implements::encode_mail(&network.codec, mail, buf)?
             .1
             .ok()

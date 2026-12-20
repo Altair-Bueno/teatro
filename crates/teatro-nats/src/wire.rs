@@ -1,4 +1,3 @@
-use alloc::vec;
 use alloc::vec::Vec;
 
 use bytes::Bytes;
@@ -75,16 +74,5 @@ pub(crate) fn encode<T>(
     initial: usize,
     limit: usize,
 ) -> Option<Vec<u8>> {
-    let mut size = initial.clamp(1, limit.max(1));
-    loop {
-        let mut buf = vec![0; size];
-        if let Ok(written) = codec.encode(value, &mut buf) {
-            buf.truncate(written);
-            return Some(buf);
-        }
-        if size >= limit {
-            return None;
-        }
-        size = size.saturating_mul(2).min(limit);
-    }
+    teatro_silo::encode_growing(initial, limit, |buf| codec.encode(value, buf)).ok()
 }

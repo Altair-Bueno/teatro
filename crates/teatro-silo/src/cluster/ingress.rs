@@ -528,13 +528,13 @@ macro_rules! flavor {
             fn eligible<I, S>(
                 silo: &'static S,
                 codec: &CodecOf<S>,
-                limit: usize,
+                size: crate::cluster::FrameSize,
             ) -> Vec<teatro::system::Eligible<BufferOf<S>>>
             where
                 I: GrainInterface<Placement: Placed<S, I>>,
                 S: Silo,
             {
-                <I::Placement as Placed<S, I>>::eligible(silo, codec, limit)
+                <I::Placement as Placed<S, I>>::eligible(silo, codec, size)
             }
 
             /// Serve grains of `I` to other silos: requests for them that
@@ -662,7 +662,7 @@ macro_rules! flavor {
                 for &(interface, version, eligibility) in adverts {
                     let eligible = silo
                         .network()
-                        .map(|network| eligibility(silo, &network.codec, network.frame_limit))
+                        .map(|network| eligibility(silo, &network.codec, network.frame(silo)))
                         .unwrap_or_default();
                     for eligible in eligible {
                         let msg = Advertise { interface, version, eligible, lease };

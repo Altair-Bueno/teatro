@@ -14,6 +14,7 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
+use crate::cluster::FrameSize;
 use crate::cluster::encode;
 
 /// A [`Placement`](teatro::Placement) the engine can evaluate on silo `S`
@@ -23,8 +24,12 @@ pub trait Placed<S: Silo, I: GrainInterface> {
     fn allows(silo: &'static S, key: &I::Key) -> bool;
 
     /// Which grains of `I` `silo` advertises it may host, with keys encoded
-    /// by `codec` in at most `limit` bytes.
-    fn eligible(silo: &'static S, codec: &CodecOf<S>, limit: usize) -> Vec<Eligible<BufferOf<S>>>;
+    /// by `codec` in at most `size.limit` bytes.
+    fn eligible(
+        silo: &'static S,
+        codec: &CodecOf<S>,
+        size: FrameSize,
+    ) -> Vec<Eligible<BufferOf<S>>>;
 }
 
 impl<S: Silo, I: GrainInterface> Placed<S, I> for Anywhere {
@@ -32,7 +37,7 @@ impl<S: Silo, I: GrainInterface> Placed<S, I> for Anywhere {
         true
     }
 
-    fn eligible(_: &'static S, _: &CodecOf<S>, _: usize) -> Vec<Eligible<BufferOf<S>>> {
+    fn eligible(_: &'static S, _: &CodecOf<S>, _: FrameSize) -> Vec<Eligible<BufferOf<S>>> {
         vec![Eligible::AnyKey]
     }
 }
@@ -42,7 +47,7 @@ impl<S: Silo, I: GrainInterface> Placed<S, I> for Worker {
         true
     }
 
-    fn eligible(_: &'static S, _: &CodecOf<S>, _: usize) -> Vec<Eligible<BufferOf<S>>> {
+    fn eligible(_: &'static S, _: &CodecOf<S>, _: FrameSize) -> Vec<Eligible<BufferOf<S>>> {
         vec![Eligible::AnyKey]
     }
 }
@@ -59,12 +64,16 @@ where
         Route::<C>::host(silo).pins(key)
     }
 
-    fn eligible(silo: &'static S, codec: &CodecOf<S>, limit: usize) -> Vec<Eligible<BufferOf<S>>> {
+    fn eligible(
+        silo: &'static S,
+        codec: &CodecOf<S>,
+        size: FrameSize,
+    ) -> Vec<Eligible<BufferOf<S>>> {
         let (keys, any) = Route::<C>::host(silo).pinned_keys();
         if any {
             return vec![Eligible::AnyKey];
         }
-        keys.filter_map(|key| encode(codec, key, limit))
+        keys.filter_map(|key| encode(codec, key, size))
             .map(Eligible::Key)
             .collect()
     }

@@ -338,8 +338,8 @@ where
             hops: 0,
             trace: crate::cluster::sender(silo),
         },
-        key: encode(&network.codec, key, network.frame_limit)?,
-        payload: encode(&network.codec, item, network.frame_limit)?,
+        key: encode(&network.codec, key, network.frame(silo))?,
+        payload: encode(&network.codec, item, network.frame(silo))?,
         continuation: None,
         peer: None,
     })

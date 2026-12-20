@@ -63,7 +63,6 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::error::Error;
 use core::fmt;
@@ -582,31 +581,18 @@ impl<D: Codec> Shared<D> {
     where
         D: Encode<T>,
     {
-        let first = self
-            .initial_buffer_len
-            .clamp(1, self.max_encoded_len.max(1));
-        let mut buf = vec![0; first];
-        loop {
-            match self.codec.encode(value, &mut buf) {
-                Ok(len) => {
-                    buf.truncate(len);
-                    return Ok(buf);
-                }
-                Err(e) if buf.len() >= self.max_encoded_len => {
-                    #[cfg(feature = "tracing")]
-                    tracing::error!(
-                        target: "teatro::grain",
-                        max_encoded_len = self.max_encoded_len,
-                        "value could not be encoded for the store"
-                    );
-                    return Err(StoreError::Encode(e));
-                }
-                Err(_) => {
-                    let len = buf.len().saturating_mul(2).clamp(1, self.max_encoded_len);
-                    buf.resize(len, 0);
-                }
-            }
-        }
+        teatro_silo::encode_growing(self.initial_buffer_len, self.max_encoded_len, |buf| {
+            self.codec.encode(value, buf)
+        })
+        .map_err(|e| {
+            #[cfg(feature = "tracing")]
+            tracing::error!(
+                target: "teatro::grain",
+                max_encoded_len = self.max_encoded_len,
+                "value could not be encoded for the store"
+            );
+            StoreError::Encode(e)
+        })
     }
 }
 

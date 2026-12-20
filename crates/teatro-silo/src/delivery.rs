@@ -370,7 +370,7 @@ macro_rules! delivery {
                         &network.codec,
                         &key,
                         &msg,
-                        network.frame_limit,
+                        network.frame(silo),
                     )
                 });
                 let Some((key, payload)) = encoded else {
@@ -756,7 +756,7 @@ macro_rules! delivery {
                     };
                     let encoded = silo
                         .network()
-                        .and_then(|network| encode(&network.codec, &at, network.frame_limit))?;
+                        .and_then(|network| encode(&network.codec, &at, network.frame(silo)))?;
                     let payload = payload.clone();
                     match transmit_encoded::<S, J>(silo, peer.clone(), message, encoded, payload, sink, &terms).await {
                         Offered::Sent => return Some(Awaiting::called(silo, receiver)),

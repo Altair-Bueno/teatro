@@ -7,7 +7,6 @@ mod ingress;
 mod lookup;
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
@@ -43,6 +42,7 @@ pub use teatro::system::Undeliverable;
 
 use crate::binding::Silo;
 use crate::config::ClusterConfig;
+use crate::growing::encode_growing;
 use crate::host::Host;
 use crate::host::Reply;
 
@@ -123,41 +123,38 @@ pub type Directory<S> = Host<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>;
 /// The host of a silo's ingress grain.
 pub type Ingresses<S> = Host<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 
-/// The first buffer [`encode`] tries, doubled until the value fits.
-const FIRST_GUESS: usize = 64;
+/// How large an encoding may be, and how large its first attempt is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSize {
+    /// Size of the first buffer tried, doubled until the value fits.
+    pub first: usize,
+    /// Largest encoded value.
+    pub limit: usize,
+}
 
-/// Encode `value` with `codec` into a buffer of at most `limit` bytes,
+/// Encode `value` with `codec` into a buffer of at most `size.limit` bytes,
 /// trying small buffers first so small values stay cheap.
-pub(crate) fn encode<B, D, T>(codec: &D, value: &T, limit: usize) -> Option<B>
+pub(crate) fn encode<B, D, T>(codec: &D, value: &T, size: FrameSize) -> Option<B>
 where
     B: From<Vec<u8>>,
     D: Encode<T>,
     T: ?Sized,
 {
-    encode_with(limit, |buf| codec.encode(value, buf).ok())
+    encode_with(size, |buf| codec.encode(value, buf).ok())
 }
 
 /// [`encode`] with `write`, which writes into a buffer and tells how many
 /// bytes it wrote, or `None` when they do not fit.
 pub(crate) fn encode_with<B>(
-    limit: usize,
+    size: FrameSize,
     mut write: impl FnMut(&mut [u8]) -> Option<usize>,
 ) -> Option<B>
 where
     B: From<Vec<u8>>,
 {
-    let mut size = FIRST_GUESS.min(limit);
-    loop {
-        let mut bytes = vec![0; size];
-        if let Some(written) = write(&mut bytes) {
-            bytes.truncate(written);
-            return Some(B::from(bytes));
-        }
-        if size >= limit {
-            return None;
-        }
-        size = size.saturating_mul(2).min(limit);
-    }
+    encode_growing(size.first, size.limit, |buf| write(buf).ok_or(()))
+        .map(B::from)
+        .ok()
 }
 
 /// How a caller on silo `S` sends message `M` to grains of interface `I`
@@ -174,7 +171,7 @@ pub trait Sends<S: Silo, I: GrainInterface, M: Message> {
         codec: &CodecOf<S>,
         key: &I::Key,
         msg: &M,
-        limit: usize,
+        size: FrameSize,
     ) -> Option<(BufferOf<S>, BufferOf<S>)>;
 }
 
@@ -189,11 +186,16 @@ pub trait Awaits<S: Silo, I: GrainInterface, M: Message> {
 /// caller on another silo.
 pub trait Replies<S: Silo, I: GrainInterface, M: Message> {
     /// The encoded reply, or `None` when it cannot cross a link.
-    fn reply(codec: &CodecOf<S>, reply: &M::Reply, limit: usize) -> Option<BufferOf<S>>;
+    fn reply(codec: &CodecOf<S>, reply: &M::Reply, size: FrameSize) -> Option<BufferOf<S>>;
 }
 
 impl<S: Silo, I: GrainInterface, M: Message> Sends<S, I, M> for SiloOnly {
-    fn request(_: &CodecOf<S>, _: &I::Key, _: &M, _: usize) -> Option<(BufferOf<S>, BufferOf<S>)> {
+    fn request(
+        _: &CodecOf<S>,
+        _: &I::Key,
+        _: &M,
+        _: FrameSize,
+    ) -> Option<(BufferOf<S>, BufferOf<S>)> {
         None
     }
 }
@@ -205,7 +207,7 @@ impl<S: Silo, I: GrainInterface, M: Message> Awaits<S, I, M> for SiloOnly {
 }
 
 impl<S: Silo, I: GrainInterface, M: Message> Replies<S, I, M> for SiloOnly {
-    fn reply(_: &CodecOf<S>, _: &M::Reply, _: usize) -> Option<BufferOf<S>> {
+    fn reply(_: &CodecOf<S>, _: &M::Reply, _: FrameSize) -> Option<BufferOf<S>> {
         None
     }
 }
@@ -223,9 +225,9 @@ macro_rules! remote_wire {
                 codec: &CodecOf<S>,
                 key: &I::Key,
                 msg: &M,
-                limit: usize,
+                size: FrameSize,
             ) -> Option<(BufferOf<S>, BufferOf<S>)> {
-                Some((encode(codec, key, limit)?, encode(codec, msg, limit)?))
+                Some((encode(codec, key, size)?, encode(codec, msg, size)?))
             }
         }
 
@@ -248,8 +250,8 @@ macro_rules! remote_wire {
             M: Message,
             CodecOf<S>: Encode<M::Reply>,
         {
-            fn reply(codec: &CodecOf<S>, reply: &M::Reply, limit: usize) -> Option<BufferOf<S>> {
-                encode(codec, reply, limit)
+            fn reply(codec: &CodecOf<S>, reply: &M::Reply, size: FrameSize) -> Option<BufferOf<S>> {
+                encode(codec, reply, size)
             }
         }
     };
@@ -305,6 +307,13 @@ impl<S: Silo> fmt::Debug for Network<S> {
 }
 
 impl<S: Silo> Network<S> {
+    pub(crate) fn frame(&self, silo: &S) -> FrameSize {
+        FrameSize {
+            first: silo.config().encode_buffer_len,
+            limit: self.frame_limit,
+        }
+    }
+
     /// The address of this silo among its peers.
     pub const fn me(&self) -> &PeerOf<S> {
         &self.me
@@ -383,4 +392,4 @@ impl<S: Silo> fmt::Debug for Joining<S> {
 /// Which grains of an interface a silo advertises it may host, given the
 /// capabilities it hosts.
 pub(crate) type Eligibility<S> =
-    fn(&'static S, &CodecOf<S>, usize) -> Vec<teatro::system::Eligible<BufferOf<S>>>;
+    fn(&'static S, &CodecOf<S>, FrameSize) -> Vec<teatro::system::Eligible<BufferOf<S>>>;
