@@ -3440,16 +3440,20 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "bon",
+ "bytes",
  "criterion",
  "derive-where",
  "futures-executor",
  "futures-util",
  "loole",
+ "postcard",
+ "serde",
  "teatro",
  "teatro-fixtures",
  "teatro-silo",
  "teatro-std",
  "teatro-tokio",
+ "teatro-tonic",
  "tokio",
 ]
 

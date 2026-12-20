@@ -9,6 +9,9 @@ publish = false
 description = "Benchmarks of message delivery, topic fan-out and channels in teatro."
 autobenches = false
 
+[lib]
+bench = false
+
 [dependencies]
 teatro-silo = { workspace = true }
 bon = { workspace = true, features = ["std"] }
@@ -21,11 +24,16 @@ loole = { workspace = true }
 
 [dev-dependencies]
 teatro-fixtures = { workspace = true }
-teatro = { workspace = true, features = ["macros"] }
+teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
+teatro-silo = { workspace = true, features = ["conformance"] }
 teatro-std = { workspace = true }
 teatro-tokio = { workspace = true }
+teatro-tonic = { workspace = true }
+bytes = { workspace = true, features = ["std"] }
 futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 futures-util = { workspace = true, features = ["alloc"] }
+postcard = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 
 [[bench]]
@@ -34,6 +42,26 @@ harness = false
 
 [[bench]]
 name = "channels"
+harness = false
+
+[[bench]]
+name = "grains"
+harness = false
+
+[[bench]]
+name = "topics"
+harness = false
+
+[[bench]]
+name = "timers"
+harness = false
+
+[[bench]]
+name = "cluster"
+harness = false
+
+[[bench]]
+name = "codec"
 harness = false
 
 [lints]

@@ -2,7 +2,7 @@
 //! cost of a [`Channels`] implementation, which any binding can be measured
 //! with through [`bench_channels`].
 
-#![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
+#![expect(clippy::unwrap_used, clippy::panic, reason = "benchmarks fail loudly")]
 
 pub mod adapters;
 
@@ -40,11 +40,106 @@ pub struct BenchConfig {
     /// How long each benchmark is measured.
     #[builder(default = Duration::from_secs(5))]
     pub measurement_time: Duration,
+    /// How long each benchmark runs before it is measured.
+    #[builder(default = Duration::from_secs(3))]
+    pub warm_up_time: Duration,
+    /// How many samples each benchmark takes.
+    #[builder(default = 50)]
+    pub sample_size: usize,
+    /// How many tasks send to one grain at once, one benchmark each.
+    #[builder(default = vec![4, 16, 64])]
+    pub senders: Vec<usize>,
+    /// How many grains one sender spreads its requests over, one benchmark
+    /// each.
+    #[builder(default = vec![1, 64, 1024])]
+    pub grains: Vec<usize>,
+    /// How many requests are in flight to one grain at once, one benchmark
+    /// each.
+    #[builder(default = vec![1, 16, 256])]
+    pub pipeline: Vec<usize>,
+    /// How many read or write turns one grain is asked for at once.
+    #[builder(default = NonZeroUsize::new(16).unwrap())]
+    pub turns_in_flight: NonZeroUsize,
+    /// How long a turn that waits keeps its grain busy.
+    #[builder(default = Duration::from_millis(1))]
+    pub turn_wait: Duration,
+    /// How many items a topic is published without waiting for each.
+    #[builder(default = 100)]
+    pub burst: usize,
+    /// How many grains one batch of an activation benchmark touches.
+    #[builder(default = NonZeroUsize::new(256).unwrap())]
+    pub activations: NonZeroUsize,
+    /// How long an activation of the activation benchmarks may receive
+    /// nothing before it retires.
+    #[builder(default = Duration::from_millis(50))]
+    pub idle: Duration,
+    /// How long a benchmark waits for idle activations to retire.
+    #[builder(default = Duration::from_millis(400))]
+    pub retire_wait: Duration,
+    /// How many timers are set at once, one benchmark each.
+    #[builder(default = vec![100, 1000])]
+    pub timers: Vec<usize>,
+    /// How long after it is set a timer fires.
+    #[builder(default = Duration::from_millis(20))]
+    pub timer_due: Duration,
+    /// How many tasks one batch of the spawner benchmarks starts.
+    #[builder(default = NonZeroUsize::new(256).unwrap())]
+    pub spawns: NonZeroUsize,
+    /// Bytes in the messages of the encoding and cross-silo benchmarks, one
+    /// benchmark each.
+    #[builder(default = vec![32, 16384])]
+    pub payloads: Vec<usize>,
 }
 
 impl Default for BenchConfig {
     fn default() -> Self {
         Self::builder().build()
+    }
+}
+
+impl BenchConfig {
+    /// Short runs of fewer sizes, to see that benchmarks work and roughly
+    /// where they stand.
+    #[must_use]
+    pub fn quick() -> Self {
+        Self::builder()
+            .measurement_time(Duration::from_secs(1))
+            .warm_up_time(Duration::from_millis(300))
+            .sample_size(10)
+            .subscribers(vec![1, 100])
+            .producers(vec![4])
+            .senders(vec![8])
+            .grains(vec![1, 64])
+            .pipeline(vec![1, 16])
+            .timers(vec![100])
+            .payloads(vec![32, 4096])
+            .build()
+    }
+
+    /// The profile named by `TEATRO_BENCH_PROFILE`: `quick` or `full`, the
+    /// default.
+    ///
+    /// # Panics
+    ///
+    /// On any other name.
+    #[must_use]
+    pub fn from_env() -> Self {
+        match std::env::var("TEATRO_BENCH_PROFILE").as_deref() {
+            Ok("quick") => Self::quick(),
+            Ok("full") | Err(_) => Self::default(),
+            Ok(other) => panic!("TEATRO_BENCH_PROFILE is `quick` or `full`, not `{other}`"),
+        }
+    }
+
+    /// A criterion that measures as this configuration says, and reads its
+    /// command line.
+    #[must_use]
+    pub fn criterion(&self) -> Criterion {
+        Criterion::default()
+            .measurement_time(self.measurement_time)
+            .warm_up_time(self.warm_up_time)
+            .sample_size(self.sample_size)
+            .configure_from_args()
     }
 }
 

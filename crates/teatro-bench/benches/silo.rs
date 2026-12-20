@@ -580,8 +580,8 @@ flavour!(
 );
 
 fn main() {
-    let config = BenchConfig::default();
-    let mut criterion = Criterion::default().configure_from_args();
+    let config = BenchConfig::from_env();
+    let mut criterion = config.criterion();
     tokio_multi_thread(&mut criterion, &config);
     std_threads(&mut criterion, &config);
     tokio_current_thread(&mut criterion, &config);
