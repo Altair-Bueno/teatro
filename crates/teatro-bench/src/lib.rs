@@ -5,6 +5,24 @@
 #![expect(clippy::unwrap_used, clippy::panic, reason = "benchmarks fail loudly")]
 
 pub mod adapters;
+#[expect(
+    missing_docs,
+    missing_debug_implementations,
+    reason = "fixtures whose grains the interface macro generates"
+)]
+pub mod links;
+#[expect(
+    missing_docs,
+    missing_debug_implementations,
+    reason = "fixtures whose grains the interface macro generates"
+)]
+pub mod local;
+#[expect(
+    missing_docs,
+    missing_debug_implementations,
+    reason = "fixtures whose grains the interface macro generates"
+)]
+pub mod topic;
 
 use core::future::poll_fn;
 use core::num::NonZeroUsize;

@@ -13,7 +13,11 @@ autobenches = false
 bench = false
 
 [dependencies]
-teatro-silo = { workspace = true }
+teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
+teatro-silo = { workspace = true, features = ["conformance"] }
+teatro-tokio = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 bon = { workspace = true, features = ["std"] }
 criterion = { workspace = true }
 derive-where = { workspace = true }
@@ -24,17 +28,12 @@ loole = { workspace = true }
 
 [dev-dependencies]
 teatro-fixtures = { workspace = true }
-teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
-teatro-silo = { workspace = true, features = ["conformance"] }
 teatro-std = { workspace = true }
-teatro-tokio = { workspace = true }
 teatro-tonic = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
 futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 futures-util = { workspace = true, features = ["alloc"] }
 postcard = { workspace = true, features = ["alloc"] }
-serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 
 [[bench]]
 name = "silo"

@@ -1,0 +1,381 @@
+//! Two silos of one runtime joined by the in-memory links of the conformance
+//! kit, frames encoded with postcard, and a directory both share: the cost
+//! of a message that crosses a link, against one that does not.
+
+use core::future::Future;
+use core::future::poll_fn;
+use core::future::ready;
+use core::time::Duration;
+use std::time::Instant;
+
+use serde::Deserialize;
+use serde::Serialize;
+use teatro::Activated;
+use teatro::Anywhere;
+use teatro::Dispatch;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::Handle;
+use teatro::Interfaces;
+use teatro::LifecycleApi;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Query;
+use teatro::Virtual;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
+use teatro::system::Locate;
+use teatro::system::Receive;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::Cluster;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Exposed;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::Network;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::conformance::KitClaims;
+use teatro_silo::conformance::KitClaimsApi;
+use teatro_silo::conformance::KitDirectory;
+use teatro_silo::conformance::KitLink;
+use teatro_silo::conformance::KitPeer;
+use teatro_silo::shared;
+use teatro_tokio::MemoryStore;
+use teatro_tokio::StdChannels;
+use teatro_tokio::Tokio;
+
+use crate::BenchConfig;
+
+pub const LEFT: KitPeer = 1;
+pub const RIGHT: KitPeer = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "bench.cluster.bump", reply = u32)]
+pub struct Bump(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "bench.cluster.read", reply = (u32, u32))]
+pub struct Read;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "bench.cluster.echo", reply = Vec<u8>)]
+pub struct Echo(pub Vec<u8>);
+
+#[teatro::interface(
+    name = "bench.cluster.tally",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize),
+    mailbox(derive(Debug)),
+)]
+pub trait TallyApi {
+    #[accepts]
+    fn bump(_: Bump);
+    #[accepts]
+    #[query]
+    fn read(_: Read);
+    #[accepts]
+    #[query]
+    fn echo(_: Echo);
+}
+
+#[derive(Debug, Default, Clone, Dispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
+pub struct Tally {
+    count: u32,
+    activations: u32,
+}
+
+impl Grain for Tally {
+    type Interface = TallyApi;
+    type Error = NoReply;
+}
+
+impl Virtual for Tally {}
+
+impl<C> Handle<Bump, C> for Tally {
+    fn handle(
+        &mut self,
+        Bump(by): Bump,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        self.count += by;
+        ready(Ok(self.count))
+    }
+}
+
+impl<C> Handle<Activated, C> for Tally {
+    fn handle(
+        &mut self,
+        _: Activated,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.activations += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<C> Query<Read, C> for Tally {
+    fn query(
+        &self,
+        _: Read,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(u32, u32), NoReply>> + Send {
+        ready(Ok((self.count, self.activations)))
+    }
+}
+
+impl<C> Query<Echo, C> for Tally {
+    fn query(
+        &self,
+        Echo(bytes): Echo,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<u8>, NoReply>> + Send {
+        ready(Ok(bytes))
+    }
+}
+
+pub enum PoolCluster {}
+
+impl Cluster for PoolCluster {
+    type Codec = Postcard;
+    type Buffer = Vec<u8>;
+    type Peer = KitPeer;
+}
+
+pub struct Pool {
+    binding: Tokio,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<SendTask>, Self>,
+    tallies: Host<TallyApi, Self, <Tally as Interfaces>::Mailbox>,
+    store: Host<StoreApi<Tally>, Self>,
+    claims: Host<KitClaimsApi, Self>,
+    network: Option<Network<Self>>,
+}
+
+impl Silo for Pool {
+    type Binding = Tokio;
+    type Cluster = PoolCluster;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+}
+
+teatro_silo::routes!(Pool {
+    SpawnApi<SendTask> => spawner,
+    TallyApi => tallies as Tally,
+    StoreApi<Tally> => store,
+    KitClaimsApi => claims,
+});
+
+type Receipt = <StdChannels as Channels>::Sender<bool>;
+type Frames = <StdChannels as Channels>::Sender<(Receive<Vec<u8>, KitPeer>, Receipt)>;
+type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, Receipt)>;
+
+fn member(
+    binding: Tokio,
+    me: KitPeer,
+    hosts: bool,
+    shared_with: Option<&'static Pool>,
+    peers: Vec<(KitPeer, Frames)>,
+    response_timeout: Duration,
+) -> (&'static Pool, Boot<Pool>) {
+    let mut boot = Boot::new();
+    let config = || HostConfig::builder().location_ttl(None).build();
+    let store = shared_with
+        .and_then(|other| other.store.share())
+        .unwrap_or_else(|| shared::pin_all(&mut boot, config(), MemoryStore::<Tally>::default()));
+    let claims = shared_with
+        .and_then(|other| other.claims.share())
+        .unwrap_or_else(|| shared::pin_all(&mut boot, config(), KitClaims::default()));
+    let links = shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(me, peers));
+    let directory = shared::pin_all(&mut boot, config(), KitDirectory::new(me));
+    let tallies = if hosts {
+        shared::host_virtual::<Tally, _>(&mut boot, config())
+    } else {
+        shared::host_remote::<TallyApi, _>(&mut boot, config())
+    };
+    let mut exposed = Exposed::new();
+    if hosts {
+        shared::expose::<TallyApi, Pool>(&mut exposed);
+    }
+    let joining = Joining {
+        me,
+        codec: Postcard,
+        entropy: teatro_tokio::entropy,
+        config: ClusterConfig::default(),
+        links,
+        directory,
+    };
+    let network = shared::network(&mut boot, joining, exposed);
+    let silo: &'static Pool = Box::leak(Box::new(Pool {
+        binding,
+        config: SiloConfig::builder()
+            .response_timeout(response_timeout)
+            .build(),
+        spawner: shared::spawner(&mut boot, config()),
+        tallies,
+        store,
+        claims,
+        network: Some(network),
+    }));
+    (silo, boot)
+}
+
+fn read_frames(runtime: &tokio::runtime::Runtime, silo: &'static Pool, mut frames: Inbox) {
+    runtime.spawn(async move {
+        while let Some((Receive { from, frame }, receipt)) =
+            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+        {
+            tokio::spawn(async move {
+                let taken = Client::new(silo).receive(from, frame).await.is_ok();
+                let _sender_gone = StdChannels::try_send(&receipt, taken);
+            });
+        }
+    });
+}
+
+pub async fn advertised(client: Client<Pool>, config: &BenchConfig) -> bool {
+    let mut buf = [0; 8];
+    let written = Encode::<u32>::encode(&Postcard, &0, &mut buf).unwrap();
+    let key = buf[..written].to_vec();
+    let started = Instant::now();
+    while started.elapsed() < config.poll_timeout {
+        let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, key.clone());
+        let found = match client
+            .request(&GrainId::<KitClaimsApi>::new(LEFT), locate)
+            .await
+        {
+            Ok(awaiting) => awaiting.reply().await,
+            Err(_) => Err(NoReply),
+        };
+        if matches!(found, Ok(Some(_))) {
+            return true;
+        }
+        tokio::time::sleep(config.poll_every).await;
+    }
+    false
+}
+
+pub async fn bump(client: Client<Pool>, key: u32, by: u32) -> u32 {
+    let asked = client
+        .request(&GrainId::<TallyApi>::new(key), Bump(by))
+        .await
+        .unwrap();
+    asked.reply().await.unwrap()
+}
+
+pub async fn read(client: Client<Pool>, key: u32) -> (u32, u32) {
+    let asked = client
+        .request(&GrainId::<TallyApi>::new(key), Read)
+        .await
+        .unwrap();
+    asked.reply().await.unwrap()
+}
+
+pub async fn echo(client: Client<Pool>, key: u32, payload: &[u8]) {
+    let asked = client
+        .request(&GrainId::<TallyApi>::new(key), Echo(payload.to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(asked.reply().await.as_deref(), Ok(payload));
+}
+
+pub async fn counted(
+    client: Client<Pool>,
+    key: u32,
+    expected: u32,
+    every: Duration,
+    within: Duration,
+) {
+    let started = Instant::now();
+    while started.elapsed() < within {
+        if read(client, key).await.0 == expected {
+            return;
+        }
+        tokio::time::sleep(every).await;
+    }
+    assert_eq!(
+        read(client, key).await.0,
+        expected,
+        "one-way messages were lost"
+    );
+}
+
+pub fn payload(len: usize) -> Vec<u8> {
+    (0..len).map(|n| u8::try_from(n % 251).unwrap()).collect()
+}
+
+pub struct Links {
+    pub runtime: tokio::runtime::Runtime,
+    pub remote: Client<Pool>,
+    pub local: Client<Pool>,
+    _left: teatro_silo::Running<Pool>,
+    _right: teatro_silo::Running<Pool>,
+}
+
+impl Links {
+    pub fn start(config: &BenchConfig) -> Self {
+        let runtime = crate::local::multi_thread(config.workers.get());
+        let binding = Tokio::new(runtime.handle().clone());
+        let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
+        let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+        let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
+        let (left, left_boot) = member(
+            binding.clone(),
+            LEFT,
+            false,
+            None,
+            peers(),
+            config.response_timeout,
+        );
+        let (right, right_boot) = member(
+            binding,
+            RIGHT,
+            true,
+            Some(left),
+            peers(),
+            config.response_timeout,
+        );
+        let left_running = left_boot.start(left).unwrap();
+        let right_running = right_boot.start(right).unwrap();
+        read_frames(&runtime, left, left_frames);
+        read_frames(&runtime, right, right_frames);
+        let (remote, local) = (Client::new(left), Client::new(right));
+        assert!(
+            runtime.block_on(advertised(remote, config)),
+            "no silo advertised tallies"
+        );
+        runtime.block_on(async {
+            assert_eq!(bump(remote, 0, 1).await, 1);
+            assert_eq!(bump(local, 0, 1).await, 2);
+            assert_eq!(read(remote, 0).await, read(local, 0).await);
+        });
+        Self {
+            runtime,
+            remote,
+            local,
+            _left: left_running,
+            _right: right_running,
+        }
+    }
+}
