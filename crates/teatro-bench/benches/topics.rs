@@ -18,7 +18,7 @@ use teatro_silo::Channels as _;
 use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
 
-teatro_bench::select_allocator!();
+teatro_bench::use_jemalloc!();
 
 const BINDING: &str = "tokio_multi_thread";
 

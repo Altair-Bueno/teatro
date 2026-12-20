@@ -14,7 +14,7 @@ crate: it measures.
 | `mise run bench-compare <name> [filter] [--threshold 5]` | Run and print a table of how each benchmark differs from baseline `<name>`            |
 | `mise run bench-profile <bench> <filter> [seconds]`      | Run benchmarks under the `samply` sampling profiler                                   |
 | `mise run bench-alloc [filter]`                          | Count allocations and bytes per message with `dhat` and print a table                 |
-| `mise run bench-latency [filter] [--allocator <name>]`   | Print latency percentiles of request-reply under contention                           |
+| `mise run bench-latency [filter]`                        | Print latency percentiles of request-reply under contention                           |
 
 `filter` is a regular expression over benchmark names, as criterion takes it.
 `TEATRO_BENCH_PROFILE=quick` selects the quick profile for any command,
@@ -27,26 +27,13 @@ count and duration the benchmarks use is a field of it.
 
 ### Allocators
 
-Every criterion target and the latency harness run with the global allocator
-that a cargo feature of this crate selects: none (the system allocator, the
-default), `mimalloc` or `jemalloc`. The two are mutually exclusive and
-enabling both is a compile error (`cargo clippy --all-features` is the one
-exception, and checks `mimalloc`). Benchmark names do not change with the
-allocator, so each allocator is a baseline of its own:
-
-```sh
-mise run bench-save main-system
-mise run bench-save main-mimalloc --allocator mimalloc
-mise run bench-save main-jemalloc --allocator jemalloc
-mise run bench-compare main-system --allocator mimalloc
-critcmp crates/teatro-bench/baselines/main-system.json crates/teatro-bench/baselines/main-jemalloc.json
-```
-
-The last command compares two stored baselines without running anything.
-Without mise, `cargo bench -p teatro-bench --features mimalloc` (or
-`jemalloc`) runs the suite with that allocator, and `mise run bench` and
-`bench-quick` take no allocator flag. `bench-alloc` always counts with
-`dhat`, whichever feature is on.
+Every criterion target and the latency harness run with jemalloc
+([`tikv-jemallocator`](https://crates.io/crates/tikv-jemallocator)) as the
+global allocator, unconditionally. All timings in this crate are therefore
+timings on jemalloc, and only representative of silos that also run on
+jemalloc; the system allocator or another one can give different numbers. The
+exception is the `bench-alloc` harness, which runs on `dhat`'s allocator
+because that is how it counts.
 
 ### Baselines
 
@@ -236,8 +223,8 @@ statistics before and after `allocation_messages` messages of each scenario,
 after `allocation_warmup` uncounted ones. A scenario is a sequential loop in a
 task inside the runtime, so each message is counted alone. dhat counts every
 thread of the process, which includes the runtime's workers, and a `realloc`
-counts as one more allocation. Because it is its own allocator, the
-`mimalloc` and `jemalloc` features do not apply to it.
+counts as one more allocation. It replaces jemalloc, so its counts are those
+of dhat wrapping the system allocator, not of jemalloc.
 
 | Column           | Meaning                                                                               |
 | ---------------- | ------------------------------------------------------------------------------------- |
@@ -277,7 +264,7 @@ max in microseconds, the number of requests and the requests per second of the
 scenario. Senders wait for each reply before sending again, so a stall delays
 the requests that would have followed it and is recorded once: the high
 percentiles of a closed loop understate what an open-loop load would see. The
-run honours `--allocator`.
+run uses jemalloc.
 
 ## Not measured, and why
 

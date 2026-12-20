@@ -17,7 +17,7 @@ use teatro_bench::local::ViaStored;
 use teatro_bench::local::key;
 use teatro_bench::report::table;
 
-teatro_bench::select_allocator!();
+teatro_bench::use_jemalloc!();
 
 struct Scenario {
     name: String,

@@ -40,7 +40,7 @@ use teatro_silo::SendTask;
 use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
 
-teatro_bench::select_allocator!();
+teatro_bench::use_jemalloc!();
 
 const BINDING: &str = "tokio_multi_thread";
 fn elements(group: &mut BenchmarkGroup<'_, WallTime>, n: usize) {

@@ -229,7 +229,7 @@ fn main() {
             ]
         })
         .collect();
-    println!("allocations counted by dhat; the benchmark allocator features do not apply");
+    println!("allocations counted by dhat, which replaces jemalloc in this harness");
     println!(
         "messages per scenario: {} (after {} of warm-up), workers: {}",
         config.allocation_messages, config.allocation_warmup, config.workers

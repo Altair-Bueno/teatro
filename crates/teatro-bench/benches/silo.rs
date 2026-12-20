@@ -579,7 +579,7 @@ flavour!(
     },
 );
 
-teatro_bench::select_allocator!();
+teatro_bench::use_jemalloc!();
 
 fn main() {
     let config = BenchConfig::from_env();
