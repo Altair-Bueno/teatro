@@ -221,8 +221,9 @@ teatro_silo::routes!(Pool {
     KitClaimsApi => claims,
 });
 
-type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
-type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+type Receipt = <StdChannels as Channels>::Sender<bool>;
+type Frames = <StdChannels as Channels>::Sender<(Receive<Vec<u8>, KitPeer>, Receipt)>;
+type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, Receipt)>;
 
 fn member(
     binding: Tokio,
@@ -276,11 +277,13 @@ fn member(
 
 fn read_frames(runtime: &tokio::runtime::Runtime, silo: &'static Pool, mut frames: Inbox) {
     runtime.spawn(async move {
-        let client = Client::new(silo);
-        while let Some(Receive { from, frame }) =
+        while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
         {
-            let _refused = client.receive(from, frame).await;
+            tokio::spawn(async move {
+                let taken = Client::new(silo).receive(from, frame).await.is_ok();
+                let _sender_gone = StdChannels::try_send(&receipt, taken);
+            });
         }
     });
 }
