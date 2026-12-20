@@ -113,6 +113,10 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
+    pub(crate) fn now(&self) -> Duration {
+        self.timer.now()
+    }
+
     pub(crate) fn sleep(&self, limit: Duration) -> impl Future<Output = ()> + Send + use<> {
         self.timer.sleep(limit)
     }

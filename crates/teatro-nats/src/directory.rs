@@ -2,7 +2,6 @@ use alloc::collections::BTreeSet;
 use core::fmt;
 use core::marker::PhantomData;
 use core::time::Duration;
-use std::time::Instant;
 
 use async_nats::jetstream::Context as JetStream;
 use bytes::Bytes;
@@ -53,7 +52,7 @@ struct Session {
     /// The last renewal confirmed.
     sequence: u64,
     /// When that renewal was sent.
-    renewed: Instant,
+    renewed: Duration,
     /// The advertisements made in this session.
     adverts: BTreeSet<String>,
     /// Whether the silo ended it to leave the cluster.
@@ -152,7 +151,7 @@ async fn start(
     attempts: u32,
 ) -> Result<Session, async_nats::Error> {
     let id = SessionId(entropy());
-    let renewed = Instant::now();
+    let renewed = ledger.now();
     let sequence = ledger
         .write(&ledger.session(id), 0, me.clone(), Some(ttl))
         .await?
@@ -307,12 +306,12 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         if self.session.left {
             return Err("the silo left the cluster".into());
         }
-        if self.session.renewed.elapsed() < self.coalesce {
+        if self.ledger.now().saturating_sub(self.session.renewed) < self.coalesce {
             return Ok(Ok(()));
         }
         let subject = self.ledger.session(self.session.id);
         for _ in 0..self.attempts {
-            let sent = Instant::now();
+            let sent = self.ledger.now();
             let renewed = self
                 .ledger
                 .write(

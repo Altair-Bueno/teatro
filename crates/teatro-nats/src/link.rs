@@ -5,7 +5,6 @@ use core::future::ready;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::time::Instant;
 
 use async_nats::Client as Nats;
 use async_nats::Request;
@@ -218,11 +217,17 @@ impl Shipment {
     /// Deliver the frame, and tell what a failure means for its call and
     /// grain: a call learns it has no reply, and a one-way message comes
     /// back to this silo, to be delivered wherever its grain lives now.
-    async fn deliver(self) -> Aftermath<Bytes, Peer> {
-        let started = Instant::now();
+    async fn deliver<B: Binding>(self, binding: &B) -> Aftermath<Bytes, Peer> {
+        let started = binding.now();
         let fate = self.send().await;
         let Self { me, to, frame, .. } = self;
-        fate.aftermath(me, to, frame, Bytes::new(), started.elapsed())
+        fate.aftermath(
+            me,
+            to,
+            frame,
+            Bytes::new(),
+            binding.now().saturating_sub(started),
+        )
     }
 }
 
@@ -236,6 +241,7 @@ duplicate! {
         C::Sender<Peer>: Send + Sync,
         C::Receiver<Peer>: Send + Sync,
         S: Sync,
+        S::Binding: Sync,
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
@@ -257,10 +263,11 @@ where
         cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> maybe_send {
         let silo = cx.silo();
+        let binding = silo.binding();
         let to = *cx.id().key();
         let sent = self.transmit(to, frame, |shipment, settle| {
             let task = Box::pin(async move {
-                let Aftermath { forget, redeliver, lost } = shipment.deliver().await;
+                let Aftermath { forget, redeliver, lost } = shipment.deliver(binding).await;
                 let _link_gone = C::try_send(&settle, to);
                 let here = Client::new(silo);
                 for (from, frame) in forget.into_iter().chain(redeliver) {
@@ -270,7 +277,7 @@ where
                     let _ingress_full = here.undelivered_method(lost).await;
                 }
             });
-            silo.binding().spawn_method(task).is_ok()
+            binding.spawn_method(task).is_ok()
         });
         ready(Ok(sent))
     }
