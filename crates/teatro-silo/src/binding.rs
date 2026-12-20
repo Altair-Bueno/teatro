@@ -271,7 +271,9 @@ pub trait Route<I: GrainInterface>: Silo {
 ///
 /// A field holding a [`Stored`](crate::Stored) is routed in one line, as
 /// `stored LampApi = Lamp => lamps`, which routes `LampApi` and
-/// `StoreApi<Lamp>`; one holding a [`TopicHosts`](crate::TopicHosts), as
+/// `StoreApi<Lamp>`, or `stored LampApi as Lamp => lamps` for a grain
+/// deriving `Interfaces`, routed `as Lamp` as below; one holding a
+/// [`TopicHosts`](crate::TopicHosts), as
 /// `topic Chatter => chatter`, which routes its publisher, streams, store
 /// and fanout. A path such as `lamps.grains` routes a single host of a
 /// bundle. The names `stored` and `topic` are only read where a route would
@@ -409,6 +411,71 @@ pub trait Route<I: GrainInterface>: Silo {
 ///     let _ = local::host_virtual::<Lamp, Node>(boot, HostConfig::default());
 /// }
 /// ```
+///
+/// Such a grain hosted with its store is routed `stored LampApi as Lamp`, in
+/// a field whose [`Stored`](crate::Stored) carries the grain's mailbox:
+///
+/// ```
+/// use teatro::system::SpawnApi;
+/// use teatro_silo::{Boot, Host, LocalTask, MemoryStore, Silo, SiloConfig, Standalone, Stored};
+/// use teatro_silo::{StoredConfig, local};
+/// use teatro_tokio::TokioLocal;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// trait LampApi {}
+///
+/// #[teatro::interface(private)]
+/// trait LampTimers {
+///     #[message(name = "doc.lamp.dim")]
+///     fn dim();
+/// }
+///
+/// #[derive(Default, Clone, teatro::LocalDispatch, teatro::Interfaces)]
+/// #[interfaces(LampTimers)]
+/// struct Lamp;
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// impl teatro::Virtual for Lamp {}
+///
+/// impl<C> teatro::LocalHandle<Dim, C> for Lamp {
+///     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), teatro::NoReply> {
+///         Ok(())
+///     }
+/// }
+///
+/// struct Node {
+///     binding: TokioLocal,
+///     config: SiloConfig,
+///     spawner: Host<SpawnApi<LocalTask>, Self>,
+///     lamps: Stored<Lamp, Self, <Lamp as teatro::Interfaces>::Mailbox>,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = TokioLocal;
+///     type Cluster = Standalone;
+///
+///     fn binding(&self) -> &TokioLocal {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+/// }
+///
+/// teatro_silo::routes!(Node {
+///     SpawnApi<LocalTask> => spawner,
+///     stored LampApi as Lamp => lamps,
+/// });
+///
+/// fn lamps(boot: &mut Boot<Node>) -> Stored<Lamp, Node, <Lamp as teatro::Interfaces>::Mailbox> {
+///     local::host_stored(boot, StoredConfig::default(), MemoryStore::default())
+/// }
+/// ```
 #[macro_export]
 macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
@@ -460,6 +527,14 @@ macro_rules! routes {
         $crate::routes!(
             @each [$($generics)*] $silo;
             $interface => $field $(. $part)* . grains,
+            $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
+            $($($rest)*)?
+        );
+    };
+    (@each [$($generics:tt)*] $silo:ty; stored $interface:ty as $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(
+            @each [$($generics)*] $silo;
+            $interface => $field $(. $part)* . grains as $grain,
             $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
             $($($rest)*)?
         );

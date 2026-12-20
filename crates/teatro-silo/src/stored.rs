@@ -35,8 +35,9 @@ pub struct StoredConfig {
 /// ```
 ///
 /// `R` is what the silo's route of the grain's interface carries: leave it
-/// for a grain routed without `as`, and spell the grain's mailbox for one
-/// routed `as Grain`.
+/// for a grain routed `stored LampApi = Lamp`, and spell the grain's
+/// mailbox, `<Lamp as Interfaces>::Mailbox`, for one deriving
+/// [`Interfaces`](teatro::Interfaces), routed `stored LampApi as Lamp`.
 pub struct Stored<
     G: Virtual,
     S: Silo,

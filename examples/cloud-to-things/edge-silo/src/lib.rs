@@ -35,7 +35,6 @@ use cloud_to_things_runtime::wire::Postcard;
 use teatro::GrainId;
 use teatro::system::ReminderApi;
 use teatro::system::SpawnApi;
-use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::TimerApi;
 use teatro::system::TopicApi;
@@ -49,6 +48,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
 use teatro_silo::Running;
+use teatro_silo::StoredConfig;
 use teatro_silo::Undeliverable;
 use teatro_silo::local;
 use teatro_tokio::Timers;
@@ -87,12 +87,10 @@ silo! {
         database: DatabaseApi,
         reminder_table: ReminderTableApi,
         buses: HvacBusApi,
-        devices: DeviceApi as Device,
+        devices: stored DeviceApi as Device,
         device_settings: DeviceSettingsApi,
-        device_store: StoreApi<Device>,
         device_reminders: ReminderApi<DeviceApi, Bytes>,
-        sensors: SensorApi as Sensor,
-        sensor_store: StoreApi<Sensor>,
+        sensors: stored SensorApi as Sensor,
         sensor_timers: TimerApi<SensorApi>,
         telemetry: TopicApi<Telemetry>,
         telemetry_streams: StreamApi<Telemetry>,
@@ -261,6 +259,7 @@ fn assemble(
         teatro_turso::reminders(Postcard, clock, known, &ReminderConfig::default());
     let config = HostConfig::default;
     let grains = || deployment.grains;
+    let bundle = || StoredConfig::builder().grains(grains()).build();
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let buses = units
         .into_iter()
@@ -274,12 +273,10 @@ fn assemble(
         database: local::pin_all(boot, config(), stores.grains),
         reminder_table: local::pin_all(boot, config(), stores.reminders),
         buses: local::pin(boot, config(), buses),
-        devices: local::host_virtual::<Device, _>(boot, grains()),
+        devices: local::host_stored(boot, bundle(), store.grain()),
         device_settings: local::pin_all(boot, config(), ConfiguredDevices(devices)),
-        device_store: local::pin_all(boot, config(), store.grain()),
         device_reminders: local::pin_all(boot, config(), reminders),
-        sensors: local::host_virtual::<Sensor, _>(boot, grains()),
-        sensor_store: local::pin_all(boot, config(), store.grain()),
+        sensors: local::host_stored(boot, bundle(), store.grain()),
         sensor_timers: local::pin_all(boot, config(), Timers::default()),
         telemetry: local::pin_all(boot, config(), Publisher::default()),
         telemetry_streams: local::host_remote(boot, grains()),

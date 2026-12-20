@@ -7,6 +7,7 @@ use core::time::Duration;
 use teatro::Anywhere;
 use teatro::Dispatch;
 use teatro::Grain;
+use teatro::Interfaces;
 use teatro::LocalDispatch;
 use teatro::NoReply;
 use teatro::system::Delivery;
@@ -58,6 +59,45 @@ impl Grain for Listener {
 
 impl teatro::Virtual for Listener {}
 
+#[teatro::interface(
+    name = "bundles.lamp",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone)),
+)]
+trait LampApi {
+    fn light();
+    #[query]
+    fn dimmed() -> u32;
+}
+
+#[teatro::interface(
+    private,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone))
+)]
+trait LampTimers {
+    #[message(name = "bundles.lamp.dim")]
+    fn dim();
+}
+
+type LampMail = <Lamp as Interfaces>::Mailbox;
+
+#[derive(Debug, Default, Clone, Dispatch, LocalDispatch, Interfaces)]
+#[interfaces(LampTimers)]
+struct Lamp {
+    dimmed: u32,
+}
+
+impl Grain for Lamp {
+    type Interface = LampApi;
+    type Error = NoReply;
+}
+
+impl teatro::Virtual for Lamp {}
+
 async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
     for _ in 0..400 {
         if check().await {
@@ -77,6 +117,7 @@ macro_rules! suite {
         $handle:ident,
         $query:ident,
         $subscriptions:ident,
+        $set_timer:ident,
         $request:ident,
         { $($routes:tt)* },
         $($test:item),* $(,)?
@@ -90,16 +131,19 @@ macro_rules! suite {
             use teatro::NoReply;
             use teatro::$handle;
             use teatro::$query;
+            use teatro::system::$set_timer;
             use teatro::system::$subscriptions;
             use teatro::system::Load;
             use teatro::system::Publish;
             use teatro::system::SpawnApi;
             use teatro::system::StoreApi;
             use teatro::system::SubscribersApi;
+            use teatro::system::TimerApi;
             use teatro::system::TopicApi;
             use teatro_silo::Boot;
             use teatro_silo::Client;
             use teatro_silo::Host;
+            use teatro_silo::HostConfig;
             use teatro_silo::Silo;
             use teatro_silo::SiloConfig;
             use teatro_silo::Standalone;
@@ -112,7 +156,13 @@ macro_rules! suite {
             use teatro_tokio::MemoryStore;
 
             use super::Chatter;
+            use super::Dim;
+            use super::Dimmed;
             use super::Heard;
+            use super::Lamp;
+            use super::LampApi;
+            use super::LampMail;
+            use super::Light;
             use super::Listen;
             use super::Listener;
             use super::ListenerApi;
@@ -158,6 +208,36 @@ macro_rules! suite {
                 }
             }
 
+            type LampCx = teatro_silo::Cx<Node, LampApi>;
+
+            impl $handle<Light, LampCx> for Lamp {
+                async fn handle(&mut self, _: Light, cx: &mut LampCx) -> Result<(), NoReply> {
+                    $set_timer::<Lamp>::after(cx, "dim", core::time::Duration::from_millis(1), Dim)
+                        .await
+                }
+            }
+
+            impl $handle<Dim, LampCx> for Lamp {
+                fn handle(
+                    &mut self,
+                    _: Dim,
+                    _: &mut LampCx,
+                ) -> impl Future<Output = Result<(), NoReply>> {
+                    self.dimmed += 1;
+                    ready(Ok(()))
+                }
+            }
+
+            impl $query<Dimmed, LampCx> for Lamp {
+                fn query(
+                    &self,
+                    _: Dimmed,
+                    _: &mut LampCx,
+                ) -> impl Future<Output = Result<u32, NoReply>> {
+                    ready(Ok(self.dimmed))
+                }
+            }
+
             struct Node {
                 binding: $binding,
                 config: SiloConfig,
@@ -165,6 +245,8 @@ macro_rules! suite {
                 listeners: Stored<Listener, Self>,
                 chatter: TopicHosts<Chatter, Self>,
                 listening: Stored<Subscribers<Chatter, ListenerApi, Heard>, Self>,
+                lamps: Stored<Lamp, Self, LampMail>,
+                lamp_timers: Host<TimerApi<LampApi, LampMail>, Self>,
             }
 
             impl Silo for Node {
@@ -182,6 +264,8 @@ macro_rules! suite {
 
             teatro_silo::routes!(Node {
                 SpawnApi<$task> => spawner,
+                stored LampApi as Lamp => lamps,
+                TimerApi<LampApi, _> => lamp_timers,
                 $($routes)*
             });
 
@@ -216,6 +300,12 @@ macro_rules! suite {
                     listeners: $flavor::host_stored(&mut boot, stored(), MemoryStore::default()),
                     chatter,
                     listening,
+                    lamps: $flavor::host_stored(&mut boot, stored(), MemoryStore::default()),
+                    lamp_timers: $flavor::pin_all(
+                        &mut boot,
+                        HostConfig::default(),
+                        teatro_tokio::Timers::default(),
+                    ),
                 }));
                 assert!(boot.start(node).is_ok(), "the binding refused a grain");
                 node
@@ -253,6 +343,25 @@ macro_rules! suite {
                 assert!(eventually(stored).await, "the grain was never stored");
             }
 
+            async fn dim(node: &'static Node) {
+                let client = Client::new(node);
+                let lamp = GrainId::<LampApi>::new(3);
+                let lit = client.$request(&lamp, Light).await.unwrap();
+                assert_eq!(lit.reply().await, Ok(()));
+                let dimmed = || async {
+                    let asked = client.$request(&lamp, Dimmed).await.unwrap();
+                    asked.reply().await == Ok(1)
+                };
+                assert!(eventually(dimmed).await, "the timer never reached the lamp");
+                let stored = || async {
+                    let key = GrainId::<StoreApi<Lamp>>::new(lamp.clone());
+                    let loaded = client.$request(&key, Load::<Lamp>::new()).await.unwrap();
+                    let loaded = loaded.reply().await.unwrap();
+                    loaded.map(|(lamp, _tag)| lamp.dimmed) == Some(1)
+                };
+                assert!(eventually(stored).await, "the lamp was never stored");
+            }
+
             $($test)*
         }
     };
@@ -266,6 +375,7 @@ suite!(
     Handle,
     Query,
     Subscriptions,
+    SetTimer,
     request,
     {
         stored ListenerApi = Listener => listeners,
@@ -279,6 +389,10 @@ suite!(
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_topic_hosted_in_one_call_delivers_and_its_grains_are_stored() {
         exercise(node(teatro_tokio::Tokio::current().unwrap(), true)).await;
+    },
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stored_grain_with_a_private_interface_takes_its_timer() {
+        dim(node(teatro_tokio::Tokio::current().unwrap(), false)).await;
     }
 );
 
@@ -290,6 +404,7 @@ suite!(
     LocalHandle,
     LocalQuery,
     LocalSubscriptions,
+    LocalSetTimer,
     request_local,
     {
         ListenerApi => listeners.grains,
@@ -312,5 +427,11 @@ suite!(
         let binding = teatro_tokio::TokioLocal::current().unwrap();
         let node = node(binding.clone(), true);
         binding.run_until(exercise(node)).await;
+    },
+    #[tokio::test]
+    async fn a_stored_grain_with_a_private_interface_takes_its_timer() {
+        let binding = teatro_tokio::TokioLocal::current().unwrap();
+        let node = node(binding.clone(), false);
+        binding.run_until(dim(node)).await;
     }
 );

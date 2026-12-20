@@ -168,8 +168,9 @@ where
 /// `binding`, `config` and `network`, and the routes to those hosts.
 /// `as Grain` after an interface names the grain hosted there when it
 /// implements other interfaces too. `stored I = G` hosts a virtual grain `G`
-/// of interface `I` with its store, and `topic T` the publisher, streams and
-/// fanout of a topic, each in one field of the silo.
+/// of interface `I` with its store, or `stored I as G` one that implements
+/// other interfaces too, and `topic T` the publisher, streams and fanout of a
+/// topic, each in one field of the silo.
 #[macro_export]
 macro_rules! silo {
     (
@@ -206,6 +207,21 @@ macro_rules! silo {
             @fields $head
             [$($hosts)* $field: $crate::reexports::teatro_silo::Stored<$grain, Self>,]
             [$($routes)* stored $interface = $grain => $field,]
+            $($($rest)*)?
+        );
+    };
+    (
+        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
+        $field:ident: stored $interface:ty as $grain:ty $(, $($rest:tt)*)?
+    ) => {
+        $crate::silo!(
+            @fields $head
+            [$($hosts)* $field: $crate::reexports::teatro_silo::Stored<
+                $grain,
+                Self,
+                <$grain as $crate::reexports::teatro::Interfaces>::Mailbox,
+            >,]
+            [$($routes)* stored $interface as $grain => $field,]
             $($($rest)*)?
         );
     };
