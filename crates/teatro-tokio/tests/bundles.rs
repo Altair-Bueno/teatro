@@ -78,7 +78,7 @@ macro_rules! suite {
         $query:ident,
         $subscriptions:ident,
         $request:ident,
-        $test:item
+        $($test:item)*
     ) => {
         mod $module {
             use core::future::Future;
@@ -194,20 +194,30 @@ macro_rules! suite {
                 StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => listening.store,
             });
 
-            fn node(binding: $binding) -> &'static Node {
+            fn node(binding: $binding, one_call: bool) -> &'static Node {
                 let mut boot = Boot::new();
                 let stored = StoredConfig::default;
-                let mut chatter = $flavor::topic::<Chatter, Node, _>(
-                    &mut boot,
-                    TopicConfig::default(),
-                    MemoryStore::default(),
-                );
-                let listening = chatter.subscribers::<ListenerApi, Heard, _>(
-                    &mut boot,
-                    stored(),
-                    MemoryStore::default(),
-                );
-                let chatter = chatter.finish(&mut boot);
+                let (chatter, listening) = if one_call {
+                    $flavor::topic_for::<Chatter, ListenerApi, Heard, Node, _, _>(
+                        &mut boot,
+                        TopicConfig::default(),
+                        stored(),
+                        MemoryStore::default(),
+                        MemoryStore::default(),
+                    )
+                } else {
+                    let mut chatter = $flavor::topic::<Chatter, Node, _>(
+                        &mut boot,
+                        TopicConfig::default(),
+                        MemoryStore::default(),
+                    );
+                    let listening = chatter.subscribers::<ListenerApi, Heard, _>(
+                        &mut boot,
+                        stored(),
+                        MemoryStore::default(),
+                    );
+                    (chatter.finish(&mut boot), listening)
+                };
                 let node: &'static Node = Box::leak(Box::new(Node {
                     binding,
                     config: SiloConfig::default(),
@@ -252,7 +262,7 @@ macro_rules! suite {
                 assert!(eventually(stored).await, "the grain was never stored");
             }
 
-            $test
+            $($test)*
         }
     };
 }
@@ -267,9 +277,12 @@ suite!(
     Subscriptions,
     request,
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn bundles_deliver_topics_and_store_virtual_grains() {
-        let node = node(teatro_tokio::Tokio::current().unwrap());
-        exercise(node).await;
+    async fn a_built_topic_delivers_and_its_grains_are_stored() {
+        exercise(node(teatro_tokio::Tokio::current().unwrap(), false)).await;
+    },
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_topic_hosted_in_one_call_delivers_and_its_grains_are_stored() {
+        exercise(node(teatro_tokio::Tokio::current().unwrap(), true)).await;
     }
 );
 
@@ -283,9 +296,15 @@ suite!(
     LocalSubscriptions,
     request_local,
     #[tokio::test]
-    async fn bundles_deliver_topics_and_store_virtual_grains() {
+    async fn a_built_topic_delivers_and_its_grains_are_stored() {
         let binding = teatro_tokio::TokioLocal::current().unwrap();
-        let node = node(binding.clone());
+        let node = node(binding.clone(), false);
+        binding.run_until(exercise(node)).await;
+    },
+    #[tokio::test]
+    async fn a_topic_hosted_in_one_call_delivers_and_its_grains_are_stored() {
+        let binding = teatro_tokio::TokioLocal::current().unwrap();
+        let node = node(binding.clone(), true);
         binding.run_until(exercise(node)).await;
     }
 );

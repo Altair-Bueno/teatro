@@ -866,6 +866,47 @@ macro_rules! flavor {
                 }
             }
 
+            /// Host topic `T` with one type of subscriber, the interface `J`
+            /// receiving items as message `R`: [`topic`],
+            /// [`subscribers`](TopicBuilder::subscribers) and [`finish`](TopicBuilder::finish) in one call. Returns the
+            /// hosts of the topic and those of its subscribers.
+            pub fn topic_for<T, J, R, S, P, Q>(
+                boot: &mut Boot<S>,
+                config: TopicConfig,
+                subscribers: StoredConfig,
+                streams_store: P,
+                subscribers_store: Q,
+            ) -> (
+                TopicHosts<T, S>,
+                Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostVirtual<S>>::Mail>,
+            )
+            where
+                T: Topic,
+                S: Route<SubscribersApi<T, J, R>>,
+                T::Key: Hash,
+                T::Item: Clone,
+                J: Receives<R>,
+                R: Delivery<T>,
+                Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
+                CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+                Publisher<T>: PinAll<S, Interface = TopicApi<T>>,
+                Stream<T>: HostVirtual<
+                    S,
+                    Interface = StreamApi<T>,
+                    Mail = <StreamApi<T> as GrainInterface>::Request,
+                >,
+                Subscribers<T, J, R>: HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
+                Fanout<T, S, $task>: PinAll<S, Interface = FanoutApi<T>>,
+                P: PinAll<S, Interface = StoreApi<Stream<T>>>,
+                Q: PinAll<S, Interface = StoreApi<Subscribers<T, J, R>>>,
+                $($common)*
+                $($forward)*
+            {
+                let mut topic = topic::<T, S, P>(boot, config, streams_store);
+                let subscribers = topic.subscribers::<J, R, Q>(boot, subscribers, subscribers_store);
+                (topic.finish(boot), subscribers)
+            }
+
             impl<T: Topic, S: Silo> TopicBuilder<T, S, $task> {
                 /// Host the subscribers of interface `J` that receive items
                 /// as message `R`, and let the fanout know them.

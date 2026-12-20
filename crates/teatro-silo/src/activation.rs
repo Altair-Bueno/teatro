@@ -65,7 +65,7 @@ macro_rules! flavor {
                 Sink, Stop,
             };
             pub use crate::cluster::$flavor::{expose, network};
-            pub use crate::topic::$flavor::topic;
+            pub use crate::topic::$flavor::{topic, topic_for};
             use crate::placement::Placed;
             use crate::stored::{Stored, StoredConfig};
             use crate::spawner::{Refused, Spawner};
