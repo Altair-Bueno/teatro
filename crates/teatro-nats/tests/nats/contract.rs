@@ -4,6 +4,7 @@ use core::time::Duration;
 
 use async_nats::jetstream;
 use bytes::Bytes;
+use futures_util::StreamExt as _;
 use rstest::rstest;
 use teatro::GrainInterface;
 use teatro::Message;
@@ -94,6 +95,32 @@ impl DirectoryHarness for Cluster {
             .filter("teatro.directory.session.>")
             .await
             .unwrap();
+    }
+
+    async fn leases(&mut self) -> usize {
+        let ledger = jetstream::new(self.server.connect().await)
+            .get_stream("teatro-directory")
+            .await
+            .unwrap();
+        let sessions: Vec<String> = ledger
+            .info_with_subjects("teatro.directory.session.>")
+            .await
+            .unwrap()
+            .map(|found| found.unwrap().0)
+            .collect()
+            .await;
+        let mut held = 0;
+        for session in sessions {
+            let last = ledger.get_last_raw_message_by_subject(&session).await;
+            let live = last.is_ok_and(|last| {
+                last.headers.get("Nats-Marker-Reason").is_none()
+                    && last.headers.get("Teatro-Gone").is_none()
+            });
+            if live {
+                held += 1;
+            }
+        }
+        held
     }
 }
 

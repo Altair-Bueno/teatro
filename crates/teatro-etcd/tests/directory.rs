@@ -116,6 +116,11 @@ impl DirectoryHarness for Cluster {
             client.lease_revoke(lease.id()).await.unwrap();
         }
     }
+
+    async fn leases(&mut self) -> usize {
+        let mut client = self.server.client().await.unwrap();
+        client.leases().await.unwrap().leases().len()
+    }
 }
 
 impl DirectoryMember for Member {
@@ -215,4 +220,20 @@ async fn lookups_spread_among_advertisers(#[future(awt)] etcd: Option<Etcd>) {
         seen.contains(&left.peer()) && seen.contains(&right.peer()),
         "{seen:?}"
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn advertisements_under_a_lapsed_lease_get_no_reply(#[future(awt)] etcd: Option<Etcd>) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster {
+        server,
+        incarnations: 0,
+    };
+    let mut left = cluster.open(1).await;
+    let tallies = Fingerprint::from(7);
+    cluster.lapse().await;
+    let advertised = left.advertise(tallies, 1, Eligible::AnyKey, LEASE).await;
+    assert_eq!(advertised, Err(NoReply));
+    assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
 }
