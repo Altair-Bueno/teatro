@@ -7,6 +7,7 @@ use teatro::GrainId;
 use teatro::GrainInterface as _;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
+use teatro::system::Claim;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
@@ -17,12 +18,14 @@ use teatro_nats::LinkConfig;
 use teatro_nats::Peer;
 use tokio::sync::mpsc::unbounded_channel;
 
+use crate::directory::RegistryApi;
 use crate::server::Server;
 use crate::server::nats;
 use crate::silo::Plan;
 use crate::silo::RESPONSE_TIMEOUT;
 use crate::silo::Started;
 use crate::silo::ask;
+use crate::silo::encoded;
 use crate::silo::eventually;
 use crate::silo::forget;
 use crate::silo::start;
@@ -116,6 +119,60 @@ async fn one_way_messages_follow_grains_whose_silo_went_away(#[future(awt)] nats
         .await;
     assert!(sent.is_ok(), "the message was refused");
     assert!(eventually(|| async { ask(left.client, 4, Read {}).await == Ok((4, 0)) }).await);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_messages_to_a_silo_that_crashed_are_reported_lost(
+    #[future(awt)] nats: Option<Server>,
+    #[values(false, true)] left_hosts: bool,
+) {
+    let Some(server) = nats else { return };
+    let (tx, mut rx) = unbounded_channel();
+    let left = Box::pin(start(
+        &server,
+        Plan {
+            hosts: left_hosts,
+            lost: Some(tx),
+            ..Plan::default()
+        },
+    ))
+    .await;
+    let right = Box::pin(start(
+        &server,
+        Plan {
+            hosts: true,
+            shared: Some(left.silo),
+            ..Plan::default()
+        },
+    ))
+    .await;
+    assert_eq!(ask(right.client, 4, bump(1)).await, Ok(1));
+    let gone = right.me;
+    right.vanish().await;
+    let claim = Claim::<Bytes, Peer>::new(Fingerprint::interface::<TallyApi>(), encoded(4));
+    let claimed = left
+        .client
+        .request(&GrainId::<RegistryApi>::new(gone), claim)
+        .await
+        .unwrap()
+        .reply()
+        .await;
+    assert_eq!(claimed, Ok(Ok(())));
+    let sent = left
+        .client
+        .post(&GrainId::<TallyApi>::new(4), bump(3))
+        .await;
+    assert!(sent.is_ok(), "the message was refused");
+    let lost = tokio::time::timeout(RESPONSE_TIMEOUT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lost.header.kind, Kind::Send);
+    assert_eq!(lost.loss, Loss::Lost);
+    assert_eq!(lost.origin, left.me);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rx.try_recv().is_err(), "the message was reported twice");
 }
 
 #[rstest]

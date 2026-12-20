@@ -356,7 +356,14 @@ macro_rules! flavor {
                 $($bounds)*
             {
                 let header = frame.header;
-                let origin = frame.peer.clone().unwrap_or(from);
+                let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
+                let continuation = frame.continuation.clone().filter(|_| header.kind == Kind::Send);
+                let refuse = |loss| {
+                    lose(silo, hooks, header, &origin, loss);
+                    if let Some(continuation) = continuation {
+                        let _ingress_full = route(silo, outcome_frame::<S>(continuation, None, header.trace));
+                    }
+                };
                 let Some((me, limit)) = silo
                     .network()
                     .map(|network| (network.me.clone(), network.max_forwards))
@@ -364,19 +371,23 @@ macro_rules! flavor {
                     return;
                 };
                 if header.hops >= limit {
-                    lose(silo, hooks, header, &origin, Loss::Forwarded);
+                    refuse(Loss::Forwarded);
                     return;
                 }
                 let locate = Locate::new(header.interface, header.version, frame.key.clone());
                 let holder = ask_directory(silo, locate).await.flatten();
                 let Some(holder) = holder.filter(|holder| *holder != me) else {
-                    lose(silo, hooks, header, &origin, Loss::Unserved);
+                    refuse(Loss::Unserved);
                     return;
                 };
+                if header.kind == Kind::Send && header.hops > 0 && holder == from {
+                    refuse(Loss::Lost);
+                    return;
+                }
                 frame.header.hops += 1;
                 frame.peer = Some(origin.clone());
                 if !transmit(silo, holder, frame).await {
-                    lose(silo, hooks, header, &origin, Loss::Unreachable);
+                    refuse(Loss::Unreachable);
                 }
             }
 
@@ -430,7 +441,7 @@ macro_rules! flavor {
             {
                 Box::pin(async move {
                     let header = frame.header;
-                    let origin = frame.peer.clone().unwrap_or(peer);
+                    let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
                     let deadline = header
                         .ttl
                         .map(|ttl| silo.binding().now().saturating_add(ttl));
@@ -502,6 +513,11 @@ macro_rules! flavor {
                     .await;
                     match delivered {
                         Ok(()) => {}
+                        Err(delivery::Refusal::Remote(holder, _, _))
+                            if header.kind == Kind::Send && header.hops > 0 && holder == peer =>
+                        {
+                            lose(silo, hooks, header, &origin, Loss::Lost);
+                        }
                         Err(delivery::Refusal::Remote(holder, _, (_, sink))) => {
                             if forward(silo, origin, holder, frame, hooks).await {
                                 sink.release();
@@ -858,13 +874,12 @@ macro_rules! flavor {
                             let hooks = self.undelivered;
                             let task: Option<$task> = match (self.inbound.get(&header.interface), header.kind) {
                                 (Some(inbound), _) => Some(inbound(silo, from, frame, hooks)),
-                                (None, Kind::Outcome | Kind::NoOutcome | Kind::Delivery) => {
+                                (None, Kind::Send | Kind::Outcome | Kind::NoOutcome | Kind::Delivery) => {
                                     Some(Box::pin(relay(silo, from, frame, hooks)))
                                 }
                                 (
                                     None,
-                                    Kind::Send
-                                    | Kind::Call(_)
+                                    Kind::Call(_)
                                     | Kind::Reply(_)
                                     | Kind::NoReply(_)
                                     | Kind::Moved,

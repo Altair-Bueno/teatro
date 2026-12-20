@@ -215,7 +215,8 @@ pub struct Aftermath<B, P> {
     /// The notice that the grain moved on, from this silo.
     pub forget: Option<(P, Frame<B, P>)>,
     /// A frame to receive again: the no reply of a call, or a one-way
-    /// message to deliver wherever its grain lives now.
+    /// message to deliver wherever its grain lives now. Either comes from
+    /// the peer the frame did not reach.
     pub redeliver: Option<(P, Frame<B, P>)>,
     /// What to report when nothing else can be done.
     pub lost: Option<Undeliverable<P>>,
@@ -235,8 +236,9 @@ impl Fate {
     /// What a silo `me` must hear of `frame`, sent to `to` `elapsed` ago,
     /// given this fate: a call learns it has no reply, a peer that no longer
     /// holds the grain is forgotten, and a one-way message comes back to
-    /// this silo when it certainly did not arrive. `empty` is an empty
-    /// buffer.
+    /// this silo when it certainly did not arrive, as if `to` had sent it
+    /// on from the silo that sent it first, so that it is not sent to `to`
+    /// again. `empty` is an empty buffer.
     #[must_use]
     pub fn aftermath<B: Clone, P: Clone>(
         self,
@@ -261,12 +263,16 @@ impl Fate {
             aftermath.redeliver = Some((to, Frame::no_reply(header, id, empty)));
             return aftermath;
         }
-        let origin = frame.peer.clone().unwrap_or_else(|| me.clone());
+        let origin = frame.peer.clone().unwrap_or(me);
         if matches!(header.kind, Kind::Send)
             && matches!(self, Self::Gone | Self::Declined | Self::Unreachable)
             && let Some(frame) = frame.resend(elapsed)
         {
-            aftermath.redeliver = Some((me, frame));
+            let frame = Frame {
+                peer: Some(origin),
+                ..frame
+            };
+            aftermath.redeliver = Some((to, frame));
             return aftermath;
         }
         aftermath.lost = Some(Undeliverable {
@@ -389,7 +395,8 @@ impl<P: 'static> Message for Undeliverable<P> {
 /// A frame received from a peer.
 #[derive(Debug)]
 pub struct Receive<B, P> {
-    /// The peer the frame came from, where replies go back.
+    /// The peer the frame came from, where replies go back; for a frame a
+    /// link took and could not carry, the peer it did not reach.
     pub from: P,
     /// The frame.
     pub frame: Frame<B, P>,
@@ -398,4 +405,133 @@ pub struct Receive<B, P> {
 impl<B: 'static, P: 'static> Message for Receive<B, P> {
     const NAME: &'static str = "_teatro.ingress.receive";
     type Reply = ();
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use teatro_core::runtime::Fingerprint;
+
+    use super::Aftermath;
+    use super::Fate;
+    use super::Frame;
+    use super::Header;
+    use super::Kind;
+    use super::Loss;
+    use super::Receive;
+    use super::Undeliverable;
+
+    const ME: u8 = 1;
+    const PEER: u8 = 2;
+    const ORIGIN: u8 = 3;
+    const EMPTY: &[u8] = &[];
+
+    fn header(kind: Kind, ttl: Option<Duration>) -> Header {
+        Header {
+            interface: Fingerprint::message::<Receive<&'static [u8], u8>>(),
+            version: 1,
+            message: Fingerprint::message::<Undeliverable<u8>>(),
+            kind,
+            ttl,
+            hops: 0,
+            trace: None,
+        }
+    }
+
+    fn frame(kind: Kind, ttl: Option<Duration>, peer: Option<u8>) -> Frame<&'static [u8], u8> {
+        Frame {
+            header: header(kind, ttl),
+            key: b"key",
+            payload: b"payload",
+            continuation: None,
+            peer,
+        }
+    }
+
+    fn aftermath(fate: Fate, frame: Frame<&'static [u8], u8>) -> Aftermath<&'static [u8], u8> {
+        fate.aftermath(ME, PEER, frame, EMPTY, Duration::from_secs(1))
+    }
+
+    #[test]
+    fn one_way_frames_come_back_from_the_peer_they_did_not_reach() {
+        for fate in [Fate::Unreachable, Fate::Declined, Fate::Gone] {
+            let sent = frame(Kind::Send, None, None);
+            let Aftermath {
+                redeliver, lost, ..
+            } = aftermath(fate, sent.clone());
+            let mut expected = sent;
+            expected.header.hops = 1;
+            expected.peer = Some(ME);
+            assert_eq!(redeliver, Some((PEER, expected)), "{fate:?}");
+            assert_eq!(lost, None, "{fate:?}");
+        }
+    }
+
+    #[test]
+    fn one_way_frames_sent_on_come_back_from_their_first_sender() {
+        let sent = frame(Kind::Send, None, Some(ORIGIN));
+        let Aftermath { redeliver, .. } = aftermath(Fate::Unreachable, sent);
+        let (from, redelivered) = redeliver.unwrap_or_else(|| panic!("not redelivered"));
+        assert_eq!(from, PEER);
+        assert_eq!(redelivered.peer, Some(ORIGIN));
+    }
+
+    #[test]
+    fn one_way_frames_come_back_with_what_is_left_of_their_time() {
+        let sent = frame(Kind::Send, Some(Duration::from_secs(3)), None);
+        let Aftermath { redeliver, .. } = aftermath(Fate::Unreachable, sent);
+        let ttl = redeliver.and_then(|(_, frame)| frame.header.ttl);
+        assert_eq!(ttl, Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn expired_one_way_frames_are_lost() {
+        let sent = frame(Kind::Send, Some(Duration::from_secs(1)), Some(ORIGIN));
+        let Aftermath {
+            forget,
+            redeliver,
+            lost,
+        } = aftermath(Fate::Unreachable, sent);
+        assert_eq!(forget, None);
+        assert_eq!(redeliver, None);
+        assert_eq!(
+            lost,
+            Some(Undeliverable {
+                header: header(Kind::Send, Some(Duration::from_secs(1))),
+                origin: ORIGIN,
+                loss: Loss::Lost,
+            })
+        );
+    }
+
+    #[test]
+    fn one_way_frames_that_may_have_arrived_are_lost() {
+        let sent = frame(Kind::Send, None, None);
+        let Aftermath {
+            redeliver, lost, ..
+        } = aftermath(Fate::Unknown, sent);
+        assert_eq!(redeliver, None);
+        assert_eq!(
+            lost.map(|lost| (lost.origin, lost.loss)),
+            Some((ME, Loss::Lost))
+        );
+    }
+
+    #[test]
+    fn calls_learn_from_the_peer_that_they_have_no_reply() {
+        let sent = frame(Kind::Call(7), None, Some(ORIGIN));
+        let Aftermath {
+            redeliver, lost, ..
+        } = aftermath(Fate::Unreachable, sent);
+        let expected = Frame::no_reply(header(Kind::Call(7), None), 7, EMPTY);
+        assert_eq!(redeliver, Some((PEER, expected)));
+        assert_eq!(lost, None);
+    }
+
+    #[test]
+    fn frames_that_arrived_need_nothing() {
+        let sent = frame(Kind::Send, None, None);
+        assert_eq!(aftermath(Fate::Arrived, sent), Aftermath::default());
+    }
 }

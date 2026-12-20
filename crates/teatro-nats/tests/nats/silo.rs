@@ -496,7 +496,7 @@ pub(crate) async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut()
     false
 }
 
-fn encoded(key: u32) -> Bytes {
+pub(crate) fn encoded(key: u32) -> Bytes {
     let mut buf = [0; 8];
     let written = Postcard.encode(&key, &mut buf).unwrap();
     Bytes::copy_from_slice(&buf[..written])

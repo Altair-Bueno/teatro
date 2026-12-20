@@ -448,6 +448,50 @@ async fn commands_to_a_crashed_silo_are_reported_lost(#[future(awt)] etcd: Optio
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commands_from_a_host_to_a_crashed_silo_are_reported_lost(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
+    let Some(server) = etcd else {
+        return;
+    };
+    let (edge_reports, _edge_losses) = unbounded_channel();
+    let (first, crash) = start_crashable(Plan {
+        endpoint: server.endpoint().to_owned(),
+        name: Some(EDGE),
+        database: None,
+        lost: edge_reports,
+    })
+    .await;
+    assert_eq!(ask(first.client, TALLY, Bump { by: 1 }).await, Ok(1));
+    let (reports, mut losses) = unbounded_channel();
+    let host = start(Plan {
+        endpoint: server.endpoint().to_owned(),
+        name: Some("host-0"),
+        database: None,
+        lost: reports,
+    })
+    .await;
+    assert_eq!(holder(host.client, TALLY).await, Some(first.me.clone()));
+
+    crash.now().await;
+
+    let sent = host
+        .client
+        .post(&GrainId::<TallyApi>::new(TALLY), Bump { by: 2 })
+        .await;
+    assert!(sent.is_ok(), "the command was handed back");
+    let reported = tokio::time::timeout(PATIENCE, losses.recv()).await;
+    assert!(reported.is_ok(), "the command was not reported undelivered");
+    let loss = reported.unwrap().unwrap();
+    assert_eq!(loss.header.kind, Kind::Send);
+    assert_eq!(loss.origin, host.me);
+    assert_eq!(loss.loss, Loss::Lost);
+    tokio::time::sleep(POLL_EVERY * 10).await;
+    assert!(losses.try_recv().is_err(), "the command was reported twice");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn commands_reach_the_silo_that_replaces_a_crashed_one(
     #[future(awt)] etcd: Option<EtcdServer>,
 ) {

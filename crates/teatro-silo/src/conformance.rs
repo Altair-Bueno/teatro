@@ -2867,15 +2867,21 @@ pub const UNDECODABLE: u32 = 98;
 /// of an interface they do not serve to other silos.
 pub const UNSERVED: u32 = 97;
 
+/// The counter that counts the frames the suite's silos dropped because
+/// the silo holding their grain never received them.
+pub const NEVER_RECEIVED: u32 = 96;
+
 /// Count every frame dropped for having been forwarded too often in counter
-/// [`LOST`], for failing to decode in [`UNDECODABLE`], and for an interface
-/// the silo does not serve in [`UNSERVED`].
+/// [`LOST`], for failing to decode in [`UNDECODABLE`], for an interface the
+/// silo does not serve in [`UNSERVED`], and for never reaching the silo
+/// holding its grain in [`NEVER_RECEIVED`].
 fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undeliverable<KitPeer>) {
     let tally = match undeliverable.loss {
         Loss::Forwarded => LOST,
         Loss::Undecodable => UNDECODABLE,
         Loss::Unserved => UNSERVED,
-        Loss::Refused | Loss::Unreachable | Loss::Lost => return,
+        Loss::Lost => NEVER_RECEIVED,
+        Loss::Refused | Loss::Unreachable => return,
     };
     let counted: LocalTask = Box::pin(async move {
         let _uncounted = Client::new(silo)
@@ -3434,6 +3440,88 @@ pub async fn undecodable_one_way_frames_are_dropped<H: Harness>(binding: H::Bind
     );
 }
 
+/// A silo of the suite's cluster that no link reaches.
+const GONE: KitPeer = 3;
+
+/// Have [`LEFT`] receive the one-way frame adding 1 to counter `key` that
+/// it sent on, as its link to `from` hands it back for not reaching it.
+async fn came_back<B: Binding>(silo: &'static Kit<B>, from: KitPeer, key: u32) {
+    let mut payload = alloc::vec![0; 4];
+    assert_eq!(Add(1).write(&mut payload), Some(4));
+    let mut frame = raw::<CounterApi>(key, Fingerprint::message::<Add>(), Kind::Send, payload);
+    frame.header.hops = 1;
+    frame.peer = Some(LEFT);
+    let received = Client::new(silo).receive_local(from, frame).await;
+    assert!(received.is_ok(), "the ingress refused the frame");
+}
+
+/// A one-way frame that came back from the silo the directory still names
+/// for its grain is reported lost by [`LEFT`] in role `role`, and not sent
+/// there again.
+async fn returned_from_the_holder<H: Harness>(binding: H::Binding, role: Role) {
+    let (silo, right) = cluster::<H>(binding.clone(), role, Role::Host, None);
+    let (left, right) = (Client::new(silo), Client::new(right));
+    advertised(&binding, left).await;
+    claim_as(right, RIGHT, 43).await;
+    came_back(silo, RIGHT, 43).await;
+    assert!(
+        eventually(&binding, || async {
+            count(left, NEVER_RECEIVED).await == Ok(1)
+        })
+        .await,
+        "{:?}",
+        count(left, NEVER_RECEIVED).await
+    );
+    assert_eq!(count(right, 43).await, Ok(0));
+}
+
+/// A one-way frame that came back from a silo the directory no longer
+/// names for its grain goes to the silo it names, from [`LEFT`] in role
+/// `role`.
+async fn returned_from_a_former_holder<H: Harness>(binding: H::Binding, role: Role) {
+    let (silo, right) = cluster::<H>(binding.clone(), role, Role::Host, None);
+    let (left, right) = (Client::new(silo), Client::new(right));
+    advertised(&binding, left).await;
+    claim_as(right, RIGHT, 44).await;
+    came_back(silo, GONE, 44).await;
+    assert!(
+        eventually(&binding, || async { count(right, 44).await == Ok(1) }).await,
+        "{:?}",
+        count(right, 44).await
+    );
+    assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+}
+
+/// A one-way frame its link could not carry to the silo the directory
+/// still names for its grain is reported lost by a silo not hosting the
+/// grain's interface.
+pub async fn one_way_frames_the_holder_never_received_are_lost<H: Harness>(binding: H::Binding) {
+    returned_from_the_holder::<H>(binding, Role::Remote).await;
+}
+
+/// A one-way frame its link could not carry to the silo the directory
+/// still names for its grain is reported lost by a silo hosting the
+/// grain's interface.
+pub async fn one_way_frames_the_holder_never_received_are_lost_by_hosts<H: Harness>(
+    binding: H::Binding,
+) {
+    returned_from_the_holder::<H>(binding, Role::Host).await;
+}
+
+/// A one-way frame its link could not carry goes from a silo not hosting
+/// the grain's interface to the silo the directory names now.
+pub async fn undelivered_one_way_frames_reach_the_new_holder<H: Harness>(binding: H::Binding) {
+    returned_from_a_former_holder::<H>(binding, Role::Remote).await;
+}
+
+/// A one-way frame its link could not carry goes from a silo hosting the
+/// grain's interface to the silo the directory names now.
+pub async fn undelivered_one_way_frames_reach_the_new_holder_from_hosts<H: Harness>(
+    binding: H::Binding,
+) {
+    returned_from_a_former_holder::<H>(binding, Role::Host).await;
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -3503,6 +3591,10 @@ macro_rules! conformance_tests {
             subscribers_hear_items_from_other_silos,
             undecodable_calls_answer_no_reply,
             undecodable_one_way_frames_are_dropped,
+            one_way_frames_the_holder_never_received_are_lost,
+            one_way_frames_the_holder_never_received_are_lost_by_hosts,
+            undelivered_one_way_frames_reach_the_new_holder,
+            undelivered_one_way_frames_reach_the_new_holder_from_hosts,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
