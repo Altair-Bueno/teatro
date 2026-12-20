@@ -544,6 +544,102 @@ where
     }
 }
 
+/// Key of the counter whose saves a [`HeldStore`] holds.
+pub const HELD: u32 = 15;
+
+/// What holds the saves of counter [`HELD`] once it counts above zero:
+/// each such save tells `entered` and waits for a value on `release`, or
+/// for every sender of `release` to be gone.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
+pub struct SaveGate<B: Binding> {
+    /// Told the key of each held save as it starts.
+    pub entered: <B::Channels as Channels>::Sender<u32>,
+    /// Lets one held save through per value.
+    pub release: <B::Channels as Channels>::Receiver<()>,
+}
+
+/// The counters' store of the suite's cluster: a [`KitStore`] whose saves
+/// of counter [`HELD`] counting above zero wait at its [`SaveGate`], when
+/// it has one.
+#[derive(teatro::LocalDispatch)]
+pub struct HeldStore<B: Binding> {
+    store: KitStore<Counter>,
+    gate: Option<SaveGate<B>>,
+}
+
+impl<B: Binding> fmt::Debug for HeldStore<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldStore")
+            .field("gated", &self.gate.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Binding> HeldStore<B> {
+    /// An empty store holding saves at `gate`, when given.
+    #[must_use]
+    pub fn new(gate: Option<SaveGate<B>>) -> Self {
+        Self {
+            store: KitStore::default(),
+            gate,
+        }
+    }
+}
+
+impl<B: Binding> Grain for HeldStore<B> {
+    type Interface = StoreApi<Counter>;
+    type Error = ();
+}
+
+impl<B: Binding> Pinned for HeldStore<B> {}
+
+impl<B, C> LocalHandle<Load<Counter>, C> for HeldStore<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<Counter>>,
+{
+    fn handle(
+        &mut self,
+        load: Load<Counter>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Option<(Counter, ETag)>, ()>> {
+        self.store.handle(load, cx)
+    }
+}
+
+impl<B, C> LocalHandle<Save<Counter>, C> for HeldStore<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<Counter>>,
+{
+    async fn handle(&mut self, save: Save<Counter>, cx: &mut C) -> Result<Saved<Counter>, ()> {
+        let key = *cx.id().key().key();
+        if key == HELD
+            && save.grain.count > 0
+            && let Some(gate) = &mut self.gate
+        {
+            let _test_gone = B::Channels::try_send(&gate.entered, key);
+            let _released_or_gone = B::Channels::recv(&mut gate.release).await;
+        }
+        self.store.handle(save, cx).await
+    }
+}
+
+impl<B, C> LocalHandle<Clear<Counter>, C> for HeldStore<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<Counter>>,
+{
+    fn handle(
+        &mut self,
+        clear: Clear<Counter>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, ()>> {
+        self.store.handle(clear, cx)
+    }
+}
+
 /// A stateless worker reading counters.
 #[teatro::interface(
     name = "kit.worker",
@@ -2921,6 +3017,24 @@ struct Joint<'a, B: Binding> {
     wires: &'a Wires<B>,
     entropy: fn() -> u64,
     config: ClusterConfig,
+    tuning: Tuning,
+}
+
+/// Capacities and settings of the suite's cluster silos.
+#[derive(Debug, Clone, Copy)]
+struct Tuning {
+    /// The counters' capacities, and the spawner's.
+    tight: Tight,
+    /// How many deferred turns of a counter trigger a save.
+    defer_turns: Capacity,
+}
+
+impl Tuning {
+    /// Everything unbounded, and no deferred turn.
+    const LOOSE: Self = Self {
+        tight: Tight::LOOSE,
+        defer_turns: Capacity::Unbounded,
+    };
 }
 
 /// A host of `I` reaching the pinned grains `other` holds, or `own` when
@@ -2942,17 +3056,19 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         idle: Option<Duration>,
         shared: Option<&'static Self>,
         joint: &Joint<'_, B>,
+        saves: Option<SaveGate<B>>,
     ) -> (&'static Self, Boot<Self>) {
         let Joint {
             wires,
             entropy,
             config: ref cluster,
+            tuning,
         } = *joint;
         let cluster = cluster.clone();
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let counter_store = shared_or(shared.map(|other| &other.counter_store), || {
-            local::pin_all(&mut boot, config(), KitStore::<Counter>::default())
+            local::pin_all(&mut boot, config(), HeldStore::<B>::new(saves))
         });
         let meter_store = shared_or(shared.map(|other| &other.meter_store), || {
             local::pin_all(&mut boot, config(), KitStore::<Meter>::default())
@@ -2974,7 +3090,12 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
         let links = local::pin_all(&mut boot, config(), KitLink::<B>::new(me, peers));
         let directory = local::pin_all(&mut boot, config(), KitDirectory::new(me));
-        let counters = HostConfig::builder().idle(idle).build();
+        let counters = HostConfig::builder()
+            .idle(idle)
+            .mailbox(tuning.tight.mailbox)
+            .activator(tuning.tight.activator)
+            .defer_turns(tuning.defer_turns)
+            .build();
         let counters = match role {
             Role::Host => local::host_virtual::<Counter, _>(&mut boot, counters),
             Role::Remote => local::host_remote::<CounterApi, _>(&mut boot, counters),
@@ -3000,7 +3121,10 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             config: SiloConfig::builder()
                 .response_timeout(RESPONSE_TIMEOUT)
                 .build(),
-            spawner: local::spawner(&mut boot, config()),
+            spawner: local::spawner(
+                &mut boot,
+                HostConfig::builder().mailbox(tuning.tight.spawner).build(),
+            ),
             counters,
             counter_store,
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
@@ -3102,6 +3226,19 @@ fn draining_cluster<H: Harness>(
     idle: Option<Duration>,
     config: ClusterConfig,
 ) -> Pair<H::Binding> {
+    tuned_cluster::<H>(binding, (left, right), idle, config, Tuning::LOOSE, None)
+}
+
+/// [`draining_cluster`], with the silos tuned as `tuning` says, and the
+/// counters' store holding saves at `saves`, when given.
+fn tuned_cluster<H: Harness>(
+    binding: H::Binding,
+    (left, right): (Role, Role),
+    idle: Option<Duration>,
+    config: ClusterConfig,
+    tuning: Tuning,
+    saves: Option<SaveGate<H::Binding>>,
+) -> Pair<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -3114,9 +3251,10 @@ fn draining_cluster<H: Harness>(
         wires: &wires,
         entropy: H::entropy,
         config,
+        tuning,
     };
-    let (l, left_boot) = Kit::member(binding.clone(), LEFT, left, idle, None, &joint);
-    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint);
+    let (l, left_boot) = Kit::member(binding.clone(), LEFT, left, idle, None, &joint, saves);
+    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, None);
     assert!(
         left_boot.start(l).is_ok(),
         "the binding refused a suite grain"
@@ -3528,6 +3666,51 @@ pub async fn fenced_silos_serve_nothing_more<H: Harness>(binding: H::Binding) {
     assert_eq!(asked, (Err(NoReply), Err(NoReply)));
 }
 
+/// A fenced silo starts no activation following one that closed its
+/// mailbox, while that one's retirement has not reached its activator yet,
+/// unless the directory gives the silo the grain again.
+pub async fn fenced_silos_claim_again_before_following_closed_activations<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .build();
+    let tuning = Tuning {
+        defer_turns: Capacity::from_const(100),
+        ..Tuning::LOOSE
+    };
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gate = SaveGate {
+        entered,
+        release: released,
+    };
+    let roles = (Role::Host, Role::Host);
+    let (left, right, running) =
+        tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, Some(gate));
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
+        Ok(1)
+    );
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    binding.sleep(Duration::from_millis(50)).await;
+    running.fencer().fence();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the fenced activation never saved its deferred turn"
+    );
+    let (asked, ()) = join(ask::<_, CounterApi, _>(right, HELD, Get), async move {
+        binding.sleep(RESPONSE_TIMEOUT / 4).await;
+        drop(release);
+    })
+    .await;
+    assert_eq!(asked, Err(NoReply));
+}
+
 /// A message to a grain no silo of the cluster hosts is handed back.
 pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
@@ -3559,8 +3742,9 @@ fn lone<H: Harness>(binding: H::Binding) -> (&'static Kit<H::Binding>, KitInbox<
         wires: &wires,
         entropy: H::entropy,
         config: ClusterConfig::default(),
+        tuning: Tuning::LOOSE,
     };
-    let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint);
+    let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint, None);
     assert!(
         boot.start(left).is_ok(),
         "the binding refused a suite grain"
@@ -3834,6 +4018,7 @@ macro_rules! conformance_tests {
             silos_whose_lease_lapsed_fence_at_once,
             silos_whose_renewals_hang_fence_in_time,
             fenced_silos_serve_nothing_more,
+            fenced_silos_claim_again_before_following_closed_activations,
             grains_no_silo_hosts_are_undelivered,
             frames_forwarded_too_often_are_reported,
             outcomes_cross_silos,
