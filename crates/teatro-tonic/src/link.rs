@@ -2,11 +2,14 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::HashMap;
 
 use bytes::Bytes;
 use duplicate::duplicate;
+use futures_util::future::Either;
+use futures_util::future::select;
 use teatro::Activation as _;
 use teatro::Grain;
 use teatro::Handle;
@@ -33,7 +36,6 @@ use teatro_silo::SpawnLocal;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::time::Instant;
 use tonic::Code;
 use tonic::Request;
 use tonic::Status;
@@ -241,7 +243,7 @@ impl Departure {
             trace = self.frame.header.trace.map(tracing::field::display),
         ),
     ))]
-    async fn deliver(self) -> Aftermath<Bytes, Peer> {
+    async fn deliver<B: Binding>(self, binding: &B) -> Aftermath<Bytes, Peer> {
         let Self {
             mut client,
             me,
@@ -250,7 +252,7 @@ impl Departure {
             reporter,
         } = self;
         let header = frame.header;
-        let started = Instant::now();
+        let started = binding.now();
         let kept = frame.clone();
         let mut request = Request::new(Delivery {
             frame: Some(wire::frame(frame)),
@@ -260,9 +262,10 @@ impl Departure {
         let delivered = match header.ttl {
             Some(ttl) => {
                 request.set_timeout(ttl);
-                tokio::time::timeout(ttl, client.deliver(request))
-                    .await
-                    .unwrap_or_else(|_elapsed| Err(Status::deadline_exceeded("frame expired")))
+                match select(pin!(client.deliver(request)), pin!(binding.sleep(ttl))).await {
+                    Either::Left((answer, _)) => answer,
+                    Either::Right(_) => Err(Status::deadline_exceeded("frame expired")),
+                }
             }
             None => client.deliver(request).await,
         };
@@ -302,7 +305,13 @@ impl Departure {
                 }
             }
         };
-        fate.aftermath(me, to, kept, Bytes::new(), started.elapsed())
+        fate.aftermath(
+            me,
+            to,
+            kept,
+            Bytes::new(),
+            binding.now().saturating_sub(started),
+        )
     }
 }
 
@@ -312,6 +321,7 @@ duplicate! {
     [LocalHandle] [SpawnLocal] [spawn_local] [receive_local] [undelivered_local] [] [];
     [Handle] [Spawn] [spawn] [receive] [undelivered] [+ Send] [
         S: Sync,
+        S::Binding: Sync,
         <S::Binding as Binding>::Channels: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
@@ -333,7 +343,7 @@ where
         let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
             let task = Box::pin(async move {
                 let here = Client::new(silo);
-                let Aftermath { forget, redeliver, lost } = departure.deliver().await;
+                let Aftermath { forget, redeliver, lost } = departure.deliver(silo.binding()).await;
                 for (from, frame) in forget.into_iter().chain(redeliver) {
                     let _ingress_full = here.receive_method(from, frame).await;
                 }

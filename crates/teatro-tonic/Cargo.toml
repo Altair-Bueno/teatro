@@ -18,6 +18,7 @@ teatro-silo = { workspace = true }
 bon = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
 duplicate = { workspace = true }
+futures-util = { workspace = true }
 prost = { workspace = true, features = ["std", "derive"] }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
