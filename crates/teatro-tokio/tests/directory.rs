@@ -3,8 +3,6 @@
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
-use core::future::Future;
-use core::future::ready;
 use core::time::Duration;
 
 use teatro::Accepts;
@@ -30,13 +28,16 @@ use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
+use teatro_silo::conformance::Join;
 use teatro_silo::conformance::KitClaims;
 use teatro_silo::conformance::KitClaimsApi;
 use teatro_silo::conformance::KitDirectory;
 use teatro_silo::conformance::KitPeer;
 use teatro_silo::conformance::Lapse;
+use teatro_silo::conformance::Leases;
 use teatro_silo::conformance::directory::DirectoryHarness;
 use teatro_silo::conformance::directory::DirectoryMember;
+use teatro_silo::conformance::directory::LEASE;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 
@@ -122,11 +123,6 @@ impl DirectoryHarness for Cluster {
     type Member = Member;
 
     async fn open(&mut self, silo: u8) -> Member {
-        for (name, earlier, _) in &self.silos {
-            if *name == silo {
-                earlier.ask(Leave).await.unwrap();
-            }
-        }
         let me = KitPeer::try_from(self.silos.len() + 1).unwrap();
         let mut boot = Boot::new();
         let config = HostConfig::default;
@@ -145,6 +141,15 @@ impl DirectoryHarness for Cluster {
         let running = boot.start(silo_host).unwrap();
         self.claims.get_or_insert(silo_host);
         let client = Client::new(silo_host);
+        let join = Join {
+            name: Some(format!("silo-{silo}")),
+            lease: LEASE,
+        };
+        let joined = client
+            .request(&GrainId::<KitClaimsApi>::new(me), join)
+            .await
+            .unwrap();
+        joined.reply().await.unwrap();
         self.silos.push((silo, Member { me, client }, running));
         Member { me, client }
     }
@@ -156,8 +161,14 @@ impl DirectoryHarness for Cluster {
         }
     }
 
-    fn leases(&mut self) -> impl Future<Output = Option<usize>> {
-        ready(None)
+    async fn leases(&mut self) -> Option<usize> {
+        let first = self.claims?;
+        let asking = self.silos.first()?.1.me;
+        let awaiting = Client::new(first)
+            .request(&GrainId::<KitClaimsApi>::new(asking), Leases)
+            .await
+            .unwrap();
+        Some(awaiting.reply().await.unwrap())
     }
 }
 
@@ -226,3 +237,20 @@ macro_rules! contract {
 }
 
 teatro_silo::directory_scenarios!(contract);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leases_lapse_with_time() {
+    let mut cluster = Cluster::start();
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let interface = Fingerprint::interface::<KitClaimsApi>();
+    let lease = Duration::from_millis(50);
+    assert_eq!(left.renew(lease).await, Ok(Ok(())));
+    assert_eq!(left.claim(interface, b"k").await, Ok(Ok(())));
+    tokio::time::sleep(lease * 3).await;
+    assert_eq!(cluster.leases().await, Some(1));
+    assert_eq!(right.claim(interface, b"k").await, Ok(Ok(())));
+    assert_eq!(left.claim(interface, b"j").await, Err(NoReply));
+    assert_eq!(left.renew(lease).await, Ok(Err(Lapsed)));
+    assert_eq!(cluster.leases().await, Some(2));
+}

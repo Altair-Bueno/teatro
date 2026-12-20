@@ -17,6 +17,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::convert::Infallible;
@@ -2253,6 +2254,12 @@ pub trait KitClaimsApi {
     #[accepts]
     #[local]
     fn hung(_: Hung);
+    #[accepts]
+    #[local]
+    fn join(_: Join);
+    #[accepts]
+    #[local]
+    fn leases(_: Leases);
 }
 
 /// Take the suite's directory down, or bring it back: while down, every
@@ -2293,13 +2300,47 @@ impl Message for Hung {
     type Reply = bool;
 }
 
-/// The grains each silo advertises and the activations each holds.
+/// Start the lease of the silo asking, as a silo connecting to a real
+/// directory does: it is known under `name` if it has one, and supersedes
+/// the earlier silo known under the same name, whose claims and
+/// advertisements are dropped and whose requests are refused from then on.
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[message(name = "kit.claims.join", reply = ())]
+pub struct Join {
+    /// The silo's stable name, as [`ClusterConfig::name`] gives it.
+    pub name: Option<String>,
+    /// How long the lease holds without renewal.
+    pub lease: Duration,
+}
+
+/// How many leases the directory holds: one for each silo that joined, or
+/// was seen asking, and neither left nor lapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.claims.leases", reply = usize)]
+pub struct Leases;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KitLeaseState {
+    Held,
+    Lapsed,
+    Left,
+}
+
+#[derive(Debug)]
+struct KitLease {
+    peer: KitPeer,
+    name: Option<String>,
+    until: Option<Duration>,
+    state: KitLeaseState,
+}
+
+/// The grains each silo advertises, the activations each holds and the lease
+/// each silo's holdings hang from.
 #[derive(Debug, Default, teatro::LocalDispatch, teatro::Dispatch)]
 pub struct KitClaims {
     advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
-    lapsed: Vec<KitPeer>,
-    left: Vec<KitPeer>,
+    leases: Vec<KitLease>,
     hung: Vec<KitPeer>,
     down: bool,
 }
@@ -2340,29 +2381,100 @@ impl KitClaims {
 }
 
 impl KitClaims {
-    fn renew(&mut self, asking: KitPeer) -> Result<(), Lapsed> {
-        let lapsed = self.lapsed.contains(&asking);
-        if lapsed {
-            self.lapsed.retain(|&peer| peer != asking);
+    fn state(&self, asking: KitPeer) -> Option<KitLeaseState> {
+        self.leases
+            .iter()
+            .find(|lease| lease.peer == asking)
+            .map(|lease| lease.state)
+    }
+
+    fn lease(&mut self, asking: KitPeer) -> &mut KitLease {
+        let at = self
+            .leases
+            .iter()
+            .position(|lease| lease.peer == asking)
+            .unwrap_or_else(|| {
+                self.leases.push(KitLease {
+                    peer: asking,
+                    name: None,
+                    until: None,
+                    state: KitLeaseState::Held,
+                });
+                self.leases.len() - 1
+            });
+        &mut self.leases[at]
+    }
+
+    fn drop_holdings(&mut self, peer: KitPeer) {
+        self.claims.retain(|&(_, _, holder)| holder != peer);
+        self.advertised.retain(|&(_, _, at, _)| at != peer);
+    }
+
+    fn expire(&mut self, now: Duration) {
+        let mut ended = Vec::new();
+        for lease in &mut self.leases {
+            if lease.state == KitLeaseState::Held && lease.until.is_some_and(|until| until <= now) {
+                lease.state = KitLeaseState::Lapsed;
+                ended.push(lease.peer);
+            }
         }
-        if lapsed { Err(Lapsed) } else { Ok(()) }
+        for peer in ended {
+            self.drop_holdings(peer);
+        }
+    }
+
+    fn join(&mut self, asking: KitPeer, join: Join, now: Duration) {
+        let mut superseded = Vec::new();
+        if let Some(name) = &join.name {
+            for lease in &mut self.leases {
+                if lease.peer != asking
+                    && lease.state != KitLeaseState::Left
+                    && lease.name.as_ref() == Some(name)
+                {
+                    lease.state = KitLeaseState::Left;
+                    superseded.push(lease.peer);
+                }
+            }
+        }
+        for peer in superseded {
+            self.drop_holdings(peer);
+        }
+        let lease = self.lease(asking);
+        lease.name = join.name;
+        lease.until = Some(now + join.lease);
+        lease.state = KitLeaseState::Held;
+    }
+
+    fn renew(&mut self, asking: KitPeer, lease: Duration, now: Duration) -> Result<(), Lapsed> {
+        let held = self.lease(asking);
+        held.until = Some(now + lease);
+        if held.state == KitLeaseState::Lapsed {
+            held.state = KitLeaseState::Held;
+            Err(Lapsed)
+        } else {
+            Ok(())
+        }
     }
 
     fn refuses(&self, asking: KitPeer) -> bool {
-        self.down || self.left.contains(&asking)
+        self.down || self.state(asking) == Some(KitLeaseState::Left)
     }
 
     fn refuses_leased(&self, asking: KitPeer) -> bool {
-        self.refuses(asking) || self.lapsed.contains(&asking)
+        self.refuses(asking) || self.state(asking) == Some(KitLeaseState::Lapsed)
     }
 
     fn leave(&mut self, asking: KitPeer) {
-        if !self.left.contains(&asking) {
-            self.left.push(asking);
+        self.lease(asking).state = KitLeaseState::Left;
+        self.drop_holdings(asking);
+    }
+
+    fn lapse(&mut self, asking: KitPeer) {
+        self.drop_holdings(asking);
+        let lease = self.lease(asking);
+        if lease.state == KitLeaseState::Held {
+            lease.state = KitLeaseState::Lapsed;
         }
-        self.claims.retain(|&(_, _, holder)| holder != asking);
-        self.advertised.retain(|&(_, _, peer, _)| peer != asking);
-        self.lapsed.retain(|&peer| peer != asking);
     }
 
     fn claim(
@@ -2387,24 +2499,31 @@ duplicate! {
         [LocalHandle] [];
         [Handle] [+ Send];
     ]
-    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Renew, C> for KitClaims {
+    impl<S: Silo> handle_trait<Renew, Cx<S, KitClaimsApi>> for KitClaims {
         fn handle(
             &mut self,
-            _: Renew,
-            cx: &mut C,
+            Renew { lease }: Renew,
+            cx: &mut Cx<S, KitClaimsApi>,
         ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
             let asking = *cx.id().key();
-            ready(if self.refuses(asking) { Err(NoReply) } else { Ok(self.renew(asking)) })
+            let now = cx.silo().binding().now();
+            self.expire(now);
+            ready(if self.refuses(asking) {
+                Err(NoReply)
+            } else {
+                Ok(self.renew(asking, lease, now))
+            })
         }
     }
 
-    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Leave, C> for KitClaims {
+    impl<S: Silo> handle_trait<Leave, Cx<S, KitClaimsApi>> for KitClaims {
         fn handle(
             &mut self,
             _: Leave,
-            cx: &mut C,
+            cx: &mut Cx<S, KitClaimsApi>,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let asking = *cx.id().key();
+            self.expire(cx.silo().binding().now());
             ready(if self.down {
                 Err(NoReply)
             } else {
@@ -2414,18 +2533,18 @@ duplicate! {
         }
     }
 
-    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Advertise<Vec<u8>>, C>
-        for KitClaims
-    {
+    impl<S: Silo> handle_trait<Advertise<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
         fn handle(
             &mut self,
             advert: Advertise<Vec<u8>>,
-            cx: &mut C,
+            cx: &mut Cx<S, KitClaimsApi>,
         ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
             let asking = *cx.id().key();
+            self.expire(cx.silo().binding().now());
             if self.refuses_leased(asking) {
                 return ready(Err(NoReply));
             }
+            self.lease(asking);
             self.advertised
                 .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
             if !advert.lease.is_zero() {
@@ -2435,27 +2554,30 @@ duplicate! {
         }
     }
 
-    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Claim<Vec<u8>, KitPeer>, C>
-        for KitClaims
-    {
+    impl<S: Silo> handle_trait<Claim<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
         fn handle(
             &mut self,
             claim: Claim<Vec<u8>, KitPeer>,
-            cx: &mut C,
+            cx: &mut Cx<S, KitClaimsApi>,
         ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
             let asking = *cx.id().key();
-            ready(if self.refuses_leased(asking) { Err(NoReply) } else { Ok(self.claim(asking, claim)) })
+            self.expire(cx.silo().binding().now());
+            ready(if self.refuses_leased(asking) {
+                Err(NoReply)
+            } else {
+                self.lease(asking);
+                Ok(self.claim(asking, claim))
+            })
         }
     }
 
-    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Release<Vec<u8>>, C>
-        for KitClaims
-    {
+    impl<S: Silo> handle_trait<Release<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
         fn handle(
             &mut self,
             release: Release<Vec<u8>>,
-            cx: &mut C,
+            cx: &mut Cx<S, KitClaimsApi>,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            self.expire(cx.silo().binding().now());
             if self.down {
                 return ready(Err(NoReply));
             }
@@ -2467,14 +2589,13 @@ duplicate! {
         }
     }
 
-    impl<C: teatro::Activation<Interface = KitClaimsApi>> handle_trait<Locate<Vec<u8>, KitPeer>, C>
-        for KitClaims
-    {
+    impl<S: Silo> handle_trait<Locate<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
         fn handle(
             &mut self,
             locate: Locate<Vec<u8>, KitPeer>,
-            _: &mut C,
+            cx: &mut Cx<S, KitClaimsApi>,
         ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> maybe_send {
+            self.expire(cx.silo().binding().now());
             ready(if self.down {
                 Err(NoReply)
             } else {
@@ -2500,9 +2621,7 @@ duplicate! {
             Lapse(asking): Lapse,
             _: &mut C,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.claims.retain(|&(_, _, holder)| holder != asking);
-            self.advertised.retain(|&(_, _, peer, _)| peer != asking);
-            self.lapsed.push(asking);
+            self.lapse(asking);
             ready(Ok(()))
         }
     }
@@ -2525,6 +2644,36 @@ duplicate! {
             _: &mut C,
         ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
             ready(Ok(self.hung.contains(&asking)))
+        }
+    }
+
+    impl<S: Silo> handle_trait<Join, Cx<S, KitClaimsApi>> for KitClaims {
+        fn handle(
+            &mut self,
+            join: Join,
+            cx: &mut Cx<S, KitClaimsApi>,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            let asking = *cx.id().key();
+            let now = cx.silo().binding().now();
+            self.expire(now);
+            self.join(asking, join, now);
+            ready(Ok(()))
+        }
+    }
+
+    impl<S: Silo> handle_trait<Leases, Cx<S, KitClaimsApi>> for KitClaims {
+        fn handle(
+            &mut self,
+            _: Leases,
+            cx: &mut Cx<S, KitClaimsApi>,
+        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
+            self.expire(cx.silo().binding().now());
+            let held = self
+                .leases
+                .iter()
+                .filter(|lease| lease.state == KitLeaseState::Held)
+                .count();
+            ready(Ok(held))
         }
     }
 }
@@ -3266,6 +3415,7 @@ pub async fn silos_that_lose_their_lease_fence_their_grains<H: Harness>(binding:
     assert_eq!(directory(left, Outage(true)).await, Ok(()));
     binding.sleep(Duration::from_millis(250)).await;
     assert_eq!(directory(left, Outage(false)).await, Ok(()));
+    binding.sleep(Duration::from_millis(100)).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Activations).await, Ok(2));
     assert_eq!(count(right, 12).await, Ok(1));
 }
