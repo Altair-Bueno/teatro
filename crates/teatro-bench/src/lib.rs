@@ -4,6 +4,8 @@
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 
+pub mod adapters;
+
 use core::future::poll_fn;
 use core::num::NonZeroUsize;
 use core::time::Duration;

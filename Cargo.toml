@@ -23,6 +23,7 @@ teatro-test = { path = "crates/teatro-test", default-features = false }
 teatro-tokio = { path = "crates/teatro-tokio", default-features = false }
 teatro-tonic = { path = "crates/teatro-tonic", default-features = false }
 teatro-turso = { path = "crates/teatro-turso", default-features = false }
+async-channel = { version = "2.5.0", default-features = false }
 async-nats = { version = "0.53.0", default-features = false }
 backon = { version = "1.7.1", default-features = false }
 bon = { version = "3.10.3", default-features = false }
@@ -44,6 +45,7 @@ getrandom = { version = "0.4.4", default-features = false }
 hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher"] }
 hex = { version = "0.4.3", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
+loole = { version = "0.6.0", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
