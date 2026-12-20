@@ -68,7 +68,7 @@ macro_rules! flavour {
             use teatro_silo::TopicConfig;
             use teatro_silo::TopicHosts;
             use teatro_silo::$flavor;
-            use teatro_tokio::MemoryStore;
+            use teatro_tokio::MemoryStores;
             use teatro_tokio::StdChannels;
             use teatro::$handle;
 
@@ -219,24 +219,16 @@ macro_rules! flavour {
             fn start_node(binding: $binding, sink: Sink) -> &'static Node {
                 let mut boot = Boot::new();
                 let (chatter, listening) =
-                    $flavor::topic_for::<Chatter, ListenerApi, Heard, Node, _, _>(
-                        &mut boot,
-                        TopicConfig::default(),
-                        StoredConfig::default(),
-                        MemoryStore::default(),
-                        MemoryStore::default(),
-                    );
+                    $flavor::topic(&mut boot, TopicConfig::default(), MemoryStores)
+                        .subscriber::<ListenerApi, Heard>(StoredConfig::default())
+                        .finish();
                 let node: &'static Node = Box::leak(Box::new(Node {
                     binding,
                     config: SiloConfig::default(),
                     sink,
                     spawner: $flavor::spawner(&mut boot, HostConfig::default()),
-                    echoes: $flavor::host_stored(&mut boot, StoredConfig::default(), MemoryStore::default()),
-                    listeners: $flavor::host_stored(
-                        &mut boot,
-                        StoredConfig::default(),
-                        MemoryStore::default(),
-                    ),
+                    echoes: $flavor::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
+                    listeners: $flavor::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
                     chatter,
                     listening,
                 }));

@@ -417,7 +417,7 @@ pub trait Route<I: GrainInterface>: Silo {
 ///
 /// ```
 /// use teatro::system::SpawnApi;
-/// use teatro_silo::{Boot, Host, LocalTask, MemoryStore, Silo, SiloConfig, Standalone, Stored};
+/// use teatro_silo::{Boot, Host, LocalTask, MemoryStores, Silo, SiloConfig, Standalone, Stored};
 /// use teatro_silo::{StoredConfig, local};
 /// use teatro_tokio::TokioLocal;
 ///
@@ -473,7 +473,7 @@ pub trait Route<I: GrainInterface>: Silo {
 /// });
 ///
 /// fn lamps(boot: &mut Boot<Node>) -> Stored<Lamp, Node, <Lamp as teatro::Interfaces>::Mailbox> {
-///     local::host_stored(boot, StoredConfig::default(), MemoryStore::default())
+///     local::host_stored(boot, StoredConfig::default(), MemoryStores)
 /// }
 /// ```
 #[macro_export]

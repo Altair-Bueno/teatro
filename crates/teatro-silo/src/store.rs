@@ -24,6 +24,8 @@ use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::StoreApi;
 
+use crate::stored::Stores;
+
 type Key<G> = GrainId<<G as Grain>::Interface>;
 
 /// Keeps virtual grains of type `G` in memory, as clones, for silos whose
@@ -56,6 +58,18 @@ impl<G: Virtual> Default for MemoryStore<G> {
             grains: HashMap::new(),
             issued: 0,
         }
+    }
+}
+
+/// Hands out a new [`MemoryStore`] for each type of virtual grain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryStores;
+
+impl<G: Virtual> Stores<G> for MemoryStores {
+    type Grain = MemoryStore<G>;
+
+    fn grain(&self) -> MemoryStore<G> {
+        MemoryStore::default()
     }
 }
 

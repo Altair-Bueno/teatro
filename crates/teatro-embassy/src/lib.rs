@@ -98,6 +98,7 @@ use teatro_silo::LocalDriver;
 use teatro_silo::LocalTask;
 use teatro_silo::LocalTasks;
 pub use teatro_silo::MemoryStore;
+pub use teatro_silo::MemoryStores;
 use teatro_silo::SpawnLocal;
 pub use timers::Timers;
 

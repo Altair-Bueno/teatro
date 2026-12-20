@@ -31,6 +31,7 @@ use futures_util::task::LocalSpawnExt as _;
 use teatro_silo::Binding;
 use teatro_silo::LocalTask;
 pub use teatro_silo::MemoryStore;
+pub use teatro_silo::MemoryStores;
 use teatro_silo::SendTask;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;

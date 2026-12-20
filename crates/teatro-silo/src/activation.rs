@@ -65,9 +65,9 @@ macro_rules! flavor {
                 Sink, Stop,
             };
             pub use crate::cluster::$flavor::{expose, network};
-            pub use crate::topic::$flavor::{topic, topic_for};
+            pub use crate::topic::$flavor::topic;
             use crate::placement::Placed;
-            use crate::stored::{Stored, StoredConfig};
+            use crate::stored::{Stored, StoredConfig, Stores};
             use crate::spawner::{Refused, Spawner, spawn_detached};
 
             type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;
@@ -1039,23 +1039,23 @@ macro_rules! flavor {
             }
 
             /// Host virtual grains of type `G`, as [`host_virtual`] does,
-            /// together with their store: a pinned grain serving the
-            /// [`StoreApi<G>`] of every key.
+            /// together with their store: the grain `stores` hands out for
+            /// `G`, pinned to serve the [`StoreApi<G>`] of every key.
             ///
             /// The silo routes the interface of `G` and its `StoreApi`
             /// through the two hosts returned.
             pub fn host_stored<G, S, P>(
                 boot: &mut Boot<S>,
                 config: StoredConfig,
-                store: P,
+                stores: P,
             ) -> Stored<G, S, G::Mail>
             where
                 G: Virtual + HostVirtual<S, Interface = Of<G>>,
                 S: Silo,
-                P: PinAll<S, Interface = StoreApi<G>>,
+                P: Stores<G, Grain: PinAll<S, Interface = StoreApi<G>>>,
             {
                 let grains = G::host(boot, config.grains);
-                let store = store.hosted(boot, config.store);
+                let store = stores.grain().hosted(boot, config.store);
                 Stored { grains, store }
             }
 

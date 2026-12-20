@@ -37,6 +37,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 pub use teatro_std::MemoryStore;
+pub use teatro_std::MemoryStores;
 pub use teatro_std::StdChannels;
 pub use teatro_std::Timers;
 pub use teatro_std::entropy;

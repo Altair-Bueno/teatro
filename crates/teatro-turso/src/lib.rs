@@ -644,6 +644,14 @@ impl<D> TursoStore<D> {
     }
 }
 
+impl<G: Virtual, D> teatro_silo::Stores<G> for TursoStore<D> {
+    type Grain = StoreGrain<G, D>;
+
+    fn grain(&self) -> StoreGrain<G, D> {
+        Self::grain::<G>(self)
+    }
+}
+
 /// The [`StoreApi<G>`] grain of a [`TursoStore`]: one pinned instance per
 /// silo serves every grain of type `G`.
 ///

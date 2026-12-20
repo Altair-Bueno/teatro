@@ -107,6 +107,7 @@ mod timers;
 mod topic;
 #[cfg(feature = "tracing")]
 mod trace;
+mod tuple;
 
 pub use activation::local;
 pub use activation::shared;
@@ -195,8 +196,10 @@ pub use placement::Placed;
 pub use spawner::Refused;
 pub use spawner::Spawner;
 pub use store::MemoryStore;
+pub use store::MemoryStores;
 pub use stored::Stored;
 pub use stored::StoredConfig;
+pub use stored::Stores;
 pub use teatro::runtime::activated;
 pub use timers::Timers;
 pub use topic::Fanout;
@@ -209,3 +212,5 @@ pub use topic::Subscribers;
 pub use topic::TopicBuilder;
 pub use topic::TopicConfig;
 pub use topic::TopicHosts;
+pub use tuple::Append;
+pub use tuple::Prepend;

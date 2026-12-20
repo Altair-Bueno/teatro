@@ -153,7 +153,7 @@ macro_rules! suite {
             use teatro_silo::TopicConfig;
             use teatro_silo::TopicHosts;
             use teatro_silo::$flavor;
-            use teatro_tokio::MemoryStore;
+            use teatro_tokio::MemoryStores;
 
             use super::Chatter;
             use super::Dim;
@@ -269,38 +269,21 @@ macro_rules! suite {
                 $($routes)*
             });
 
-            fn node(binding: $binding, one_call: bool) -> &'static Node {
+            fn node(binding: $binding) -> &'static Node {
                 let mut boot = Boot::new();
                 let stored = StoredConfig::default;
-                let (chatter, listening) = if one_call {
-                    $flavor::topic_for::<Chatter, ListenerApi, Heard, Node, _, _>(
-                        &mut boot,
-                        TopicConfig::default(),
-                        stored(),
-                        MemoryStore::default(),
-                        MemoryStore::default(),
-                    )
-                } else {
-                    let mut chatter = $flavor::topic::<Chatter, Node, _>(
-                        &mut boot,
-                        TopicConfig::default(),
-                        MemoryStore::default(),
-                    );
-                    let listening = chatter.subscribers::<ListenerApi, Heard, _>(
-                        &mut boot,
-                        stored(),
-                        MemoryStore::default(),
-                    );
-                    (chatter.finish(&mut boot), listening)
-                };
+                let (chatter, listening) =
+                    $flavor::topic(&mut boot, TopicConfig::default(), MemoryStores)
+                        .subscriber::<ListenerApi, Heard>(stored())
+                        .finish();
                 let node: &'static Node = Box::leak(Box::new(Node {
                     binding,
                     config: SiloConfig::default(),
                     spawner: $flavor::spawner(&mut boot, Default::default()),
-                    listeners: $flavor::host_stored(&mut boot, stored(), MemoryStore::default()),
+                    listeners: $flavor::host_stored(&mut boot, stored(), MemoryStores),
                     chatter,
                     listening,
-                    lamps: $flavor::host_stored(&mut boot, stored(), MemoryStore::default()),
+                    lamps: $flavor::host_stored(&mut boot, stored(), MemoryStores),
                     lamp_timers: $flavor::pin_all(
                         &mut boot,
                         HostConfig::default(),
@@ -383,16 +366,12 @@ suite!(
         stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
     },
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_built_topic_delivers_and_its_grains_are_stored() {
-        exercise(node(teatro_tokio::Tokio::current().unwrap(), false)).await;
-    },
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_topic_hosted_in_one_call_delivers_and_its_grains_are_stored() {
-        exercise(node(teatro_tokio::Tokio::current().unwrap(), true)).await;
+    async fn a_topic_delivers_and_its_grains_are_stored() {
+        exercise(node(teatro_tokio::Tokio::current().unwrap())).await;
     },
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stored_grain_with_a_private_interface_takes_its_timer() {
-        dim(node(teatro_tokio::Tokio::current().unwrap(), false)).await;
+        dim(node(teatro_tokio::Tokio::current().unwrap())).await;
     }
 );
 
@@ -417,21 +396,15 @@ suite!(
         StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => listening.store,
     },
     #[tokio::test]
-    async fn a_built_topic_delivers_and_its_grains_are_stored() {
+    async fn a_topic_delivers_and_its_grains_are_stored() {
         let binding = teatro_tokio::TokioLocal::current().unwrap();
-        let node = node(binding.clone(), false);
-        binding.run_until(exercise(node)).await;
-    },
-    #[tokio::test]
-    async fn a_topic_hosted_in_one_call_delivers_and_its_grains_are_stored() {
-        let binding = teatro_tokio::TokioLocal::current().unwrap();
-        let node = node(binding.clone(), true);
+        let node = node(binding.clone());
         binding.run_until(exercise(node)).await;
     },
     #[tokio::test]
     async fn a_stored_grain_with_a_private_interface_takes_its_timer() {
         let binding = teatro_tokio::TokioLocal::current().unwrap();
-        let node = node(binding.clone(), false);
+        let node = node(binding.clone());
         binding.run_until(dim(node)).await;
     }
 );

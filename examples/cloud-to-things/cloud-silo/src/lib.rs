@@ -235,28 +235,15 @@ fn assemble(
     let stored = || StoredConfig::builder().grains(grains()).build();
     let topics = || TopicConfig::builder().streams(stored()).build();
     let store = TursoStore::new(Postcard, &TursoConfig::default());
-    let (telemetry, climate_subscribers) =
-        shared::topic_for::<_, ClimateApi, TemperatureRead, _, _, _>(
-            boot,
-            topics(),
-            stored(),
-            store.grain(),
-            store.grain(),
-        );
-    let (letters, support_subscribers) = shared::topic_for::<_, SupportApi, CommandLost, _, _, _>(
-        boot,
-        topics(),
-        stored(),
-        store.grain(),
-        store.grain(),
-    );
-    let (silos, fleet_subscribers) = shared::topic_for::<_, FleetApi, SiloSeen, _, _, _>(
-        boot,
-        topics(),
-        stored(),
-        store.grain(),
-        store.grain(),
-    );
+    let (telemetry, climate_subscribers) = shared::topic(boot, topics(), &store)
+        .subscriber::<ClimateApi, TemperatureRead>(stored())
+        .finish();
+    let (letters, support_subscribers) = shared::topic(boot, topics(), &store)
+        .subscriber::<SupportApi, CommandLost>(stored())
+        .finish();
+    let (silos, fleet_subscribers) = shared::topic(boot, topics(), &store)
+        .subscriber::<FleetApi, SiloSeen>(stored())
+        .finish();
     Box::leak(Box::new(Cloud {
         binding: Tokio::new(Handle::current()),
         config: deployment.silo,
@@ -265,10 +252,10 @@ fn assemble(
         spawner: shared::spawner(boot, config()),
         database,
         gateways: shared::host_stateless::<Gateway, _>(boot, grains()),
-        installations: shared::host_stored(boot, stored(), store.grain()),
-        climates: shared::host_stored(boot, stored(), store.grain()),
-        support: shared::host_stored(boot, stored(), store.grain()),
-        fleet: shared::host_stored(boot, stored(), store.grain()),
+        installations: shared::host_stored(boot, stored(), &store),
+        climates: shared::host_stored(boot, stored(), &store),
+        support: shared::host_stored(boot, stored(), &store),
+        fleet: shared::host_stored(boot, stored(), &store),
         devices: shared::host_remote(boot, grains()),
         sensors: shared::host_remote(boot, grains()),
         telemetry,

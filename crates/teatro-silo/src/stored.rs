@@ -63,3 +63,27 @@ impl Default for StoredConfig {
         Self::builder().build()
     }
 }
+
+/// Hands out the store grain of virtual grains of type `G`: the storage a
+/// bundle hosts the store of its grains with, as
+/// [`shared::host_stored`](crate::shared::host_stored) and
+/// [`shared::topic`](crate::shared::topic) do.
+///
+/// A source implementing it for every `G`, such as
+/// [`MemoryStores`](crate::MemoryStores), stores every grain of a silo; one
+/// implementing it for each type in its own way picks a store per type.
+pub trait Stores<G: Virtual> {
+    /// The pinned grain serving [`StoreApi<G>`].
+    type Grain;
+
+    /// The store grain for grains of type `G`.
+    fn grain(&self) -> Self::Grain;
+}
+
+impl<G: Virtual, P: Stores<G> + ?Sized> Stores<G> for &P {
+    type Grain = P::Grain;
+
+    fn grain(&self) -> P::Grain {
+        P::grain(self)
+    }
+}
