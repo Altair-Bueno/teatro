@@ -9,10 +9,16 @@
 //! {eligible}`, `claims/{interface}/{key}` and `silos/{silo}`, with
 //! interfaces, keys and silo addresses written in hex.
 
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
+)]
+
 extern crate alloc;
 
 mod config;
 mod directory;
+mod timer;
 
 pub use config::Credentials;
 pub use config::EtcdConfig;

@@ -385,6 +385,7 @@ async fn connect_as(
     EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, &config, &etcd)
         .await
         .unwrap()
+        .on(&Tokio::current().unwrap())
 }
 
 /// A silo of the pool, not yet started, sharing the store of `shared`,

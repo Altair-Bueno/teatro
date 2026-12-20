@@ -75,6 +75,7 @@ use teatro_silo::pick_advertiser;
 use tokio::sync::mpsc;
 
 use crate::EtcdConfig;
+use crate::timer::Timer;
 
 /// Why the directory could not reach etcd or set up its lease there.
 #[derive(Debug)]
@@ -106,12 +107,14 @@ impl From<etcd_client::Error> for Error {
 }
 
 async fn within<T>(
+    timer: &Timer,
     timeout: Duration,
     request: impl Future<Output = Result<T, etcd_client::Error>>,
 ) -> Result<T, Error> {
-    let answer = tokio::time::timeout(timeout, request)
+    let answer = timer
+        .timeout(timeout, request)
         .await
-        .map_err(|_elapsed| Error::Timeout)
+        .ok_or(Error::Timeout)
         .and_then(|answer| answer.map_err(Error::Etcd));
     #[cfg(feature = "tracing")]
     if let Err(error) = &answer {
@@ -240,27 +243,33 @@ struct Lease {
     timeout: Duration,
     presence: String,
     me: Vec<u8>,
+    timer: Timer,
 }
 
 impl Lease {
+    async fn within<T>(
+        &self,
+        request: impl Future<Output = Result<T, etcd_client::Error>>,
+    ) -> Result<T, Error> {
+        within(&self.timer, self.timeout, request).await
+    }
+
     /// Grant the lease and write the presence key under it. A lease that
     /// another task granted first is taken as granted.
     async fn grant(&self, client: &mut Client) -> Result<(), Error> {
         let options = LeaseGrantOptions::new().with_id(self.id);
-        let _granted_or_held =
-            within(self.timeout, client.lease_grant(self.ttl, Some(options))).await;
+        let _granted_or_held = self
+            .within(client.lease_grant(self.ttl, Some(options)))
+            .await;
         let put = PutOptions::new().with_lease(self.id);
-        within(
-            self.timeout,
-            client.put(self.presence.clone(), record(self.id, &self.me), Some(put)),
-        )
-        .await?;
+        self.within(client.put(self.presence.clone(), record(self.id, &self.me), Some(put)))
+            .await?;
         Ok(())
     }
 
     /// Keep the lease alive once, and report whether it still existed.
     async fn alive(&self, client: &mut Client) -> Result<bool, Error> {
-        match within(self.timeout, client.lease_keep_alive(self.id)).await {
+        match self.within(client.lease_keep_alive(self.id)).await {
             Ok(_kept) => Ok(true),
             Err(Error::Etcd(etcd_client::Error::LeaseKeepAliveError(message)))
                 if message == LEASE_NOT_FOUND =>
@@ -275,15 +284,13 @@ impl Lease {
 /// Revokes a silo's etcd lease, from [`EtcdDirectory::revoker`].
 #[derive(Clone)]
 pub struct Revoker {
-    client: Client,
-    id: i64,
-    timeout: Duration,
+    lease: Lease,
 }
 
 impl fmt::Debug for Revoker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Revoker")
-            .field("lease", &self.id)
+            .field("lease", &self.lease.id)
             .finish_non_exhaustive()
     }
 }
@@ -299,8 +306,10 @@ impl Revoker {
     ///
     /// Fails if etcd cannot be reached.
     pub async fn revoke(&self) -> Result<(), Error> {
-        let mut client = self.client.clone();
-        within(self.timeout, client.lease_revoke(self.id)).await?;
+        let mut client = self.lease.client.clone();
+        self.lease
+            .within(client.lease_revoke(self.lease.id))
+            .await?;
         Ok(())
     }
 }
@@ -379,7 +388,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .map_err(|_unencodable| Error::Encode)?;
         me_bytes.truncate(written);
         let timeout = config.connect_timeout + config.request_timeout;
+        let timer = Timer::tokio();
         let mut client = Box::pin(within(
+            &timer,
             timeout,
             Client::connect(&config.endpoints, Some(connect_options(config))),
         ))
@@ -397,6 +408,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             timeout: config.request_timeout,
             presence: format!("{}{known_as}", keys.silos()),
             me: me_bytes,
+            timer,
         };
         Box::pin(lease.supersede(&mut client)).await?;
         Box::pin(lease.grant(&mut client)).await?;
@@ -413,14 +425,27 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         })
     }
 
+    /// Wait on the clock of `binding`, the one the silo runs on, from now on,
+    /// and in every [`revoker`](Self::revoker), [`lease_watch`](Self::lease_watch)
+    /// and [`publisher`](Self::publisher) taken afterwards. Connecting, which
+    /// happens before the silo exists, and a directory never given a binding
+    /// wait on tokio's.
+    #[must_use]
+    pub fn on<T>(mut self, binding: &T) -> Self
+    where
+        T: Binding + Clone + Send + Sync,
+        T::Sleep: Send + 'static,
+    {
+        self.lease.timer = Timer::of(binding);
+        self
+    }
+
     /// A handle that revokes the silo's lease, kept after the directory
     /// moved into its silo.
     #[must_use]
     pub fn revoker(&self) -> Revoker {
         Revoker {
-            client: self.lease.client.clone(),
-            id: self.lease.id,
-            timeout: self.lease.timeout,
+            lease: self.lease.clone(),
         }
     }
 
@@ -482,11 +507,10 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         let mut client = self.lease.client.clone();
         let prefix = self.keys.silos();
         let options = WatchOptions::new().with_prefix().with_prev_key();
-        let stream = within(
-            self.lease.timeout,
-            client.watch(prefix.clone(), Some(options)),
-        )
-        .await?;
+        let stream = self
+            .lease
+            .within(client.watch(prefix.clone(), Some(options)))
+            .await?;
         Ok(Presences {
             stream,
             prefix,
@@ -515,13 +539,13 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             eligibility(&advert.eligible)
         );
         if advert.lease.is_zero() {
-            within(self.lease.timeout, client.delete(key, None)).await?;
+            self.lease.within(client.delete(key, None)).await?;
             return Ok(Ok(()));
         }
         let mut value = advert.version.to_be_bytes().to_vec();
         value.extend_from_slice(&self.lease.me);
         let put = PutOptions::new().with_lease(self.lease.id);
-        within(self.lease.timeout, client.put(key, value, Some(put))).await?;
+        self.lease.within(client.put(key, value, Some(put))).await?;
         Ok(Ok(()))
     }
 
@@ -532,7 +556,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         for leave in &self.leaving {
             let _watch_gone = leave.send(());
         }
-        match within(self.lease.timeout, client.lease_revoke(self.lease.id)).await {
+        match self.lease.within(client.lease_revoke(self.lease.id)).await {
             Ok(_revoked) => Ok(()),
             Err(Error::Etcd(etcd_client::Error::GRpcStatus(status)))
                 if status.message().ends_with(LEASE_GONE) =>
@@ -569,7 +593,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
             .and_then([TxnOp::put(key.clone(), self.lease.me.clone(), Some(put))])
             .or_else([TxnOp::get(key, None)]);
-        let response = within(self.lease.timeout, client.txn(txn))
+        let response = self
+            .lease
+            .within(client.txn(txn))
             .await
             .map_err(|_unreachable_or_lapsed| NoReply)?;
         if response.succeeded() {
@@ -595,7 +621,8 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                 self.lease.me.clone(),
             )])
             .and_then([TxnOp::delete(key, None)]);
-        within(self.lease.timeout, client.txn(txn))
+        self.lease
+            .within(client.txn(txn))
             .await
             .map(drop)
             .map_err(|_unreachable| NoReply)
@@ -613,7 +640,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             TxnOp::get(self.keys.claim(locate.interface, key), None),
             TxnOp::get(adverts.clone(), Some(GetOptions::new().with_prefix())),
         ]);
-        let response = within(self.lease.timeout, client.txn(txn))
+        let response = self
+            .lease
+            .within(client.txn(txn))
             .await
             .map_err(|_unreachable| NoReply)?;
         let responses = response.op_responses();
@@ -639,12 +668,12 @@ impl Lease {
     /// Revoke the lease of an earlier incarnation known by the same name,
     /// so its claims and advertisements go with it.
     async fn supersede(&self, client: &mut Client) -> Result<(), Error> {
-        let found = within(self.timeout, client.get(self.presence.clone(), None)).await?;
+        let found = self.within(client.get(self.presence.clone(), None)).await?;
         let Some((id, peer)) = found.kvs().first().and_then(|kv| split_record(kv.value())) else {
             return Ok(());
         };
         if peer != self.me.as_slice() {
-            let _revoked_or_gone = within(self.timeout, client.lease_revoke(id)).await;
+            let _revoked_or_gone = self.within(client.lease_revoke(id)).await;
         }
         Ok(())
     }
@@ -848,14 +877,16 @@ impl LeaseWatch {
             true
         };
         loop {
-            if let Ok(found) = within(self.lease.timeout, client.get(key.clone(), None)).await {
+            if let Ok(found) = self.lease.within(client.get(key.clone(), None)).await {
                 if !track(found.kvs().first().is_some_and(|kv| kv.value() == mine)) {
                     return;
                 }
                 let from = found.header().map_or(0, ResponseHeader::revision) + 1;
                 let options = WatchOptions::new().with_start_revision(from);
-                if let Ok(mut stream) =
-                    within(self.lease.timeout, client.watch(key.clone(), Some(options))).await
+                if let Ok(mut stream) = self
+                    .lease
+                    .within(client.watch(key.clone(), Some(options)))
+                    .await
                 {
                     while let Ok(Some(response)) = stream.message().await {
                         if response.canceled() {
@@ -871,7 +902,7 @@ impl LeaseWatch {
                     }
                 }
             }
-            tokio::time::sleep(self.retry_every).await;
+            self.lease.timer.sleep(self.retry_every).await;
         }
     }
 }
@@ -945,9 +976,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
     /// Whether this silo still holds the leader key.
     async fn leading(&self, client: &mut Client) -> Result<bool, Error> {
         let txn = Txn::new().when([self.leads()]);
-        Ok(within(self.lease.timeout, client.txn(txn))
-            .await?
-            .succeeded())
+        Ok(self.lease.within(client.txn(txn)).await?.succeeded())
     }
 
     /// Take the leader key if nobody holds it, and tell where to resume
@@ -965,14 +994,17 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             )])
             .and_then([TxnOp::put(leader.clone(), self.mine(), Some(put))])
             .or_else([TxnOp::get(leader, None)]);
-        let response = within(self.lease.timeout, client.txn(txn)).await?;
+        let response = self.lease.within(client.txn(txn)).await?;
         let revision = response.header().map_or(0, ResponseHeader::revision);
         let held = response.succeeded()
             || first_value(response.op_responses().first()).is_some_and(|held| held == self.mine());
         if !held {
             return Ok(Bid::Standing(revision));
         }
-        let cursor = within(self.lease.timeout, client.get(self.keys.cursor(), None)).await?;
+        let cursor = self
+            .lease
+            .within(client.get(self.keys.cursor(), None))
+            .await?;
         let published = cursor
             .kvs()
             .first()
@@ -992,11 +1024,10 @@ impl<P, C: Decode<P>> Publisher<P, C> {
     /// published.
     async fn registered(&self, client: &mut Client) -> Result<Bid<P>, Error> {
         let options = GetOptions::new().with_prefix();
-        let found = within(
-            self.lease.timeout,
-            client.get(self.keys.silos(), Some(options)),
-        )
-        .await?;
+        let found = self
+            .lease
+            .within(client.get(self.keys.silos(), Some(options)))
+            .await?;
         let as_of = found.header().map_or(0, ResponseHeader::revision);
         let mut silos: Vec<(i64, P)> = found
             .kvs()
@@ -1026,10 +1057,9 @@ impl<P, C: Decode<P>> Publisher<P, C> {
     /// `retry_every`, whichever comes first.
     async fn stand_by(&self, client: &mut Client, revision: i64) {
         let options = WatchOptions::new().with_start_revision(revision + 1);
-        let watching = within(
-            self.lease.timeout,
-            client.watch(self.keys.leader(), Some(options)),
-        );
+        let watching = self
+            .lease
+            .within(client.watch(self.keys.leader(), Some(options)));
         let deleted = async {
             let Ok(mut stream) = watching.await else {
                 return;
@@ -1045,7 +1075,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 }
             }
         };
-        let _waited = tokio::time::timeout(self.retry_every, deleted).await;
+        let _waited = Box::pin(self.lease.timer.timeout(self.retry_every, deleted)).await;
     }
 
     /// Start leading from revision `from`.
@@ -1054,14 +1084,13 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             .with_prefix()
             .with_prev_key()
             .with_start_revision(from);
-        match within(
-            self.lease.timeout,
-            client.watch(self.keys.silos(), Some(options)),
-        )
-        .await
+        match self
+            .lease
+            .within(client.watch(self.keys.silos(), Some(options)))
+            .await
         {
             Ok(stream) => self.stream = Some(stream),
-            Err(_unreachable) => tokio::time::sleep(self.retry_every).await,
+            Err(_unreachable) => self.lease.timer.sleep(self.retry_every).await,
         }
     }
 
@@ -1096,8 +1125,8 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                             self.pending.extend(registered);
                         }
                     }
-                    Ok(Bid::Standing(revision)) => self.stand_by(client, revision).await,
-                    Err(_unreachable) => tokio::time::sleep(self.retry_every).await,
+                    Ok(Bid::Standing(revision)) => Box::pin(self.stand_by(client, revision)).await,
+                    Err(_unreachable) => self.lease.timer.sleep(self.retry_every).await,
                 }
                 continue;
             };
@@ -1121,7 +1150,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 }
                 _ => {
                     self.step_down();
-                    tokio::time::sleep(self.retry_every).await;
+                    self.lease.timer.sleep(self.retry_every).await;
                 }
             }
         }
@@ -1136,7 +1165,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             None,
         )]);
         if !matches!(
-            within(self.lease.timeout, client.txn(txn)).await,
+            self.lease.within(client.txn(txn)).await,
             Ok(response) if response.succeeded()
         ) {
             self.step_down();
@@ -1180,7 +1209,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 self.published(&mut etcd, revision).await;
             } else {
                 self.pending.push_front((presence, revision));
-                tokio::time::sleep(self.retry_every).await;
+                self.lease.timer.sleep(self.retry_every).await;
             }
         }
     }

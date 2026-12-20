@@ -254,6 +254,7 @@ async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
     )
     .await
     .unwrap()
+    .on(&Tokio::current().unwrap())
 }
 
 /// A host of pinned grains `shared` already started, or new ones.

@@ -3269,6 +3269,7 @@ dependencies = [
  "bytes",
  "duplicate",
  "etcd-client",
+ "futures-util",
  "postcard",
  "rcgen",
  "rstest",
