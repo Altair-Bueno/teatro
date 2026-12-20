@@ -1,7 +1,8 @@
 //! What a silo does for local grains on the multi-threaded tokio binding:
 //! delivery from outside the runtime, from a task in it and from another
-//! grain, contention, read turns against write turns, activation, and the
-//! spawner grain.
+//! grain, contention, read turns against write turns, activation, the spawner
+//! grain, and what it costs that a grain runs on another thread than its
+//! caller.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 
@@ -29,7 +30,9 @@ use teatro_bench::local::Target;
 use teatro_bench::local::ViaPinned;
 use teatro_bench::local::ViaStored;
 use teatro_bench::local::WorkerApi;
+use teatro_bench::local::current_thread;
 use teatro_bench::local::key;
+use teatro_bench::local::multi_thread;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 use teatro_silo::Client;
@@ -564,6 +567,91 @@ fn spawner(criterion: &mut Criterion, config: &BenchConfig) {
     group.finish();
 }
 
+fn scheduling(criterion: &mut Criterion, config: &BenchConfig) {
+    let window = config.in_flight.get();
+    let mut counts = config.scheduling_workers.clone();
+    counts.push(config.workers.get());
+    counts.sort_unstable();
+    counts.dedup();
+    let mut runtimes = vec![(
+        "tokio_current_thread",
+        "1_thread".to_owned(),
+        current_thread(),
+    )];
+    runtimes.extend(counts.into_iter().map(|workers| {
+        let name = if workers == 1 {
+            "1_worker".to_owned()
+        } else {
+            format!("{workers}_workers")
+        };
+        ("tokio_multi_thread", name, multi_thread(workers))
+    }));
+    for (binding, parameter, runtime) in runtimes {
+        let rig = Rig::start_on(runtime, config, None);
+        let client = rig.client;
+        rig.inside(async move {
+            join_all((0..window).map(|grain| ViaStored::ping(client, key(grain), 0))).await
+        });
+        let mut group = criterion.benchmark_group(format!("scheduling/{binding}"));
+        group.throughput(Throughput::Elements(1));
+        group.bench_function(format!("request_reply_one_grain/{parameter}"), |bencher| {
+            bencher.iter_custom(|iters| {
+                rig.inside(async move {
+                    let started = Instant::now();
+                    for n in 0..iters {
+                        ViaStored::ping(client, 0, n).await;
+                    }
+                    started.elapsed()
+                })
+            });
+        });
+        group.bench_function(
+            format!("request_reply_many_grains/{parameter}"),
+            |bencher| {
+                bencher.iter_custom(|iters| {
+                    rig.inside(async move {
+                        let started = Instant::now();
+                        let mut sent = 0;
+                        while sent < iters {
+                            let burst = u64::try_from(window).unwrap().min(iters - sent);
+                            join_all((sent..sent + burst).map(|n| {
+                                ViaStored::ping(
+                                    client,
+                                    key(usize::try_from(n).unwrap() % window),
+                                    n,
+                                )
+                            }))
+                            .await;
+                            sent += burst;
+                        }
+                        started.elapsed()
+                    })
+                });
+            },
+        );
+        group.bench_function(format!("grain_to_grain_chain/{parameter}"), |bencher| {
+            bencher.iter_custom(|iters| {
+                rig.inside(async move {
+                    let drive = Drive {
+                        target: Target::Stored,
+                        ops: iters,
+                        depth: 1,
+                        one_way: false,
+                    };
+                    let started = Instant::now();
+                    let asked = client
+                        .request(&GrainId::<DriverApi>::new(0), drive)
+                        .await
+                        .unwrap();
+                    assert_eq!(asked.reply().await, Ok(iters));
+                    started.elapsed()
+                })
+            });
+        });
+        group.finish();
+    }
+}
+
 fn main() {
     let config = BenchConfig::from_env();
     let mut criterion = config.criterion();
@@ -572,5 +660,6 @@ fn main() {
     turns(&mut criterion, &config);
     activation(&mut criterion, &config);
     spawner(&mut criterion, &config);
+    scheduling(&mut criterion, &config);
     criterion.final_summary();
 }

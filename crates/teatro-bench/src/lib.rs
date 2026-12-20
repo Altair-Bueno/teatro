@@ -100,6 +100,10 @@ pub struct BenchConfig {
     /// How long after it is set a timer fires.
     #[builder(default = Duration::from_millis(20))]
     pub timer_due: Duration,
+    /// Worker counts of the multi-threaded runtimes the scheduling benchmarks
+    /// compare, besides `workers` and the single-threaded runtime.
+    #[builder(default = vec![1, 2])]
+    pub scheduling_workers: Vec<usize>,
     /// How many tasks one batch of the spawner benchmarks starts.
     #[builder(default = NonZeroUsize::new(256).unwrap())]
     pub spawns: NonZeroUsize,
