@@ -18,6 +18,7 @@ futures-util = { workspace = true }
 hashbrown = { workspace = true }
 
 [dev-dependencies]
+teatro-fixtures = { workspace = true }
 teatro-silo = { workspace = true, features = ["conformance"] }
 critical-section = { workspace = true, features = ["std"] }
 embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }

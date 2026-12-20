@@ -9,7 +9,8 @@
 //! it when its test dies without dropping the fixture, even when the test
 //! is killed with `SIGKILL`. A fixture yields `None` when the
 //! server's binary is not installed, so the test can skip. [`Patience`]
-//! polls a condition until it holds.
+//! polls a condition until it holds, and [`channels`] holds the checks of
+//! what every `Channels` must do.
 
 #![expect(
     clippy::panic,
@@ -21,6 +22,9 @@
     reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
 )]
 
+extern crate alloc;
+
+pub mod channels;
 mod cluster;
 mod etcd_server;
 mod forward;

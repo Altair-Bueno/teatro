@@ -3477,6 +3477,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hashbrown 0.17.2",
  "teatro",
+ "teatro-fixtures",
  "teatro-silo",
 ]
 
@@ -3511,9 +3512,12 @@ dependencies = [
  "bon",
  "cargo_metadata",
  "etcd-client",
+ "futures-executor",
+ "futures-util",
  "hyper-util",
  "pathdiff",
  "rstest",
+ "teatro-silo",
  "tempfile",
  "tokio",
  "tonic",
