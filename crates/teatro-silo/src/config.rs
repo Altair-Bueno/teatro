@@ -44,6 +44,33 @@ impl Default for SiloConfig {
     }
 }
 
+/// How a periodic timer spaces its deliveries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pacing {
+    /// Each delivery is due a period after the previous one was due, so
+    /// timers on time do not drift. Deliveries missed while the timer could
+    /// not run collapse into one late delivery, and the next is due a full
+    /// period after it.
+    FixedRate,
+    /// Each delivery is due a full period after the previous one was handed
+    /// over, so a late delivery delays all the following ones.
+    FixedDelay,
+}
+
+/// Settings of the timer grains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct TimersConfig {
+    /// How periodic timers space their deliveries.
+    #[builder(default = Pacing::FixedRate)]
+    pub pacing: Pacing,
+}
+
+impl Default for TimersConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
 /// Settings of a silo's part in a cluster: how it advertises itself, how
 /// large its frames may grow and how much its network grains queue.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]

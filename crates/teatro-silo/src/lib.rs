@@ -101,6 +101,7 @@ pub mod reexport {
 mod spawner;
 mod store;
 mod stored;
+mod timers;
 mod topic;
 #[cfg(feature = "tracing")]
 mod trace;
@@ -156,8 +157,10 @@ pub use cluster::Unencodable;
 pub use cluster::pick_advertiser;
 pub use config::ClusterConfig;
 pub use config::HostConfig;
+pub use config::Pacing;
 pub use config::PoolConfig;
 pub use config::SiloConfig;
+pub use config::TimersConfig;
 pub use context::Awaiting;
 pub use context::Client;
 pub use context::Cx;
@@ -192,6 +195,7 @@ pub use store::MemoryStore;
 pub use stored::Stored;
 pub use stored::StoredConfig;
 pub use teatro::runtime::activated;
+pub use timers::Timers;
 pub use topic::Fanout;
 pub use topic::FanoutApi;
 pub use topic::Publisher;

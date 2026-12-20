@@ -12,7 +12,7 @@ description = "Tokio binding and timer grains for teatro silos."
 teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true }
 teatro-std = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "serde"] }

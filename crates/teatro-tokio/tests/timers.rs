@@ -32,12 +32,16 @@ use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
+use teatro_silo::Pacing;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::Spawn;
+use teatro_silo::TimersConfig;
 use teatro_silo::local;
 use teatro_silo::shared;
+use teatro_tokio::StdChannels;
 use teatro_tokio::Timers;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
@@ -204,6 +208,13 @@ fn local_clocks(
 }
 
 fn shared_clocks(binding: Tokio, timers: bool) -> (&'static Clocks<Tokio, SendTask>, Seen) {
+    shared_clocks_with(binding, timers.then(Timers::<TickApi>::default))
+}
+
+fn shared_clocks_with<B: Spawn + Binding<Channels = StdChannels, Sleep: Send> + Send + Sync>(
+    binding: B,
+    timers: Option<Timers<TickApi>>,
+) -> (&'static Clocks<B, SendTask>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
     let silo = Box::leak(Box::new(Clocks {
@@ -211,15 +222,9 @@ fn shared_clocks(binding: Tokio, timers: bool) -> (&'static Clocks<Tokio, SendTa
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
-        timers: if timers {
-            shared::pin_all(
-                &mut boot,
-                HostConfig::default(),
-                Timers::<TickApi>::default(),
-            )
-        } else {
-            Host::nothing()
-        },
+        timers: timers.map_or_else(Host::nothing, |timers| {
+            shared::pin_all(&mut boot, HostConfig::default(), timers)
+        }),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     (silo, seen)
@@ -371,4 +376,56 @@ fn clients_outside_the_runtime_await_replies() {
     .unwrap();
     assert_eq!(replies, [Ok(1), Ok(2), Ok(3)]);
     assert!(silo.binding().now() < Duration::from_secs(1));
+}
+
+struct Lagging {
+    inner: Tokio,
+    lag: Duration,
+}
+
+impl Binding for Lagging {
+    type Channels = StdChannels;
+    type Sleep = tokio::time::Sleep;
+
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> Self::Sleep {
+        self.inner.sleep(duration + self.lag)
+    }
+}
+
+impl Spawn for Lagging {
+    fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
+        Spawn::spawn(&self.inner, task)
+    }
+}
+
+async fn ticks_by_the_clock(pacing: Pacing) -> u32 {
+    let binding = Lagging {
+        inner: Tokio::current().unwrap(),
+        lag: Duration::from_secs(2),
+    };
+    let timers = Timers::<TickApi>::new(TimersConfig::builder().pacing(pacing).build());
+    let (silo, mut seen) = shared_clocks_with(binding, Some(timers));
+    let client = Client::new(silo);
+    start(client, "beat", every(10, Some(10))).await;
+    wait(35.0).await;
+    seen.now()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fixed_rate_timer_does_not_drift_when_sleeps_oversleep() {
+    assert_eq!(ticks_by_the_clock(Pacing::FixedRate).await, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fixed_delay_timer_waits_a_full_period_after_each_delivery() {
+    assert_eq!(ticks_by_the_clock(Pacing::FixedDelay).await, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_rate_is_the_default_pacing() {
+    assert_eq!(TimersConfig::default().pacing, Pacing::FixedRate);
 }

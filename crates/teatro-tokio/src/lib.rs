@@ -27,8 +27,6 @@
 
 extern crate alloc;
 
-mod timers;
-
 use alloc::rc::Rc;
 use core::future::Future;
 use core::time::Duration;
@@ -40,8 +38,8 @@ use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 pub use teatro_std::MemoryStore;
 pub use teatro_std::StdChannels;
+pub use teatro_std::Timers;
 pub use teatro_std::entropy;
-pub use timers::Timers;
 use tokio::runtime::Handle;
 use tokio::runtime::TryCurrentError;
 use tokio::task::JoinHandle;
