@@ -754,6 +754,64 @@ fn reminders_outlive_the_silo_that_registered_them(files: Scratch) {
     });
 }
 
+/// The silo that registered the reminder stops and every handle on the
+/// database files is dropped; a silo started on the files opened again
+/// from disk delivers the one-shot, once.
+#[rstest]
+fn one_shots_survive_reopening_the_database_files(files: Scratch) {
+    let first_files = database(&files);
+    block_on(async {
+        let registrar = start(&first_files, None, &hasty()).await;
+        registrar.arm(Schedule::Once(millis(100)), 1, 0).await;
+        assert_eq!(stored(&first_files).await, 1);
+        registrar.running.drain().await;
+    });
+    drop(first_files);
+    let reopened = database(&files);
+    block_on(async {
+        assert_eq!(stored(&reopened).await, 1);
+        let mut survivor = start(&reopened, None, &hasty()).await;
+        let _reminding = survivor.remind();
+        assert!(survivor.counts(1).await);
+        survivor.sleep(millis(500)).await;
+        assert_eq!(survivor.count().await, 1);
+        assert!(
+            survivor
+                .eventually(|| async { stored(&reopened).await == 0 })
+                .await
+        );
+    });
+}
+
+/// The same for a periodic reminder: the missed periods collapse into one
+/// late delivery, and the reminder keeps its pace.
+#[rstest]
+fn periodic_reminders_survive_reopening_the_database_files(files: Scratch) {
+    const HOUR: Duration = Duration::from_hours(1);
+    let first_files = database(&files);
+    let start_of_day = Duration::from_hours(500_000);
+    let registered = block_on(async {
+        let first = start(&first_files, Some(start_of_day), &hasty()).await;
+        first.arm(Schedule::Every(HOUR), 1, 0).await;
+        let registered = slot(&first_files).await;
+        first.running.drain().await;
+        registered
+    });
+    drop(first_files);
+    let reopened = database(&files);
+    block_on(async {
+        assert_eq!(slot(&reopened).await, registered);
+        let later = start_of_day + HOUR * 7 / 2;
+        let mut second = start(&reopened, Some(later), &hasty()).await;
+        let _reminding = second.remind();
+        assert!(second.counts(1).await);
+        second.sleep(millis(300)).await;
+        assert_eq!(second.count().await, 1, "missed periods did not collapse");
+        let three_hours = i64::try_from((HOUR * 3).as_millis()).unwrap();
+        assert_eq!(slot(&reopened).await, registered + three_hours);
+    });
+}
+
 /// The test takes the firing as a silo would, and never settles it, as if
 /// that silo stopped while delivering it.
 #[rstest]
