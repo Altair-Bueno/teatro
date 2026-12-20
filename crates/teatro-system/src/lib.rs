@@ -88,3 +88,8 @@ pub use topic::Subscriptions;
 pub use topic::Topic;
 pub use topic::TopicApi;
 pub use topic::Unsubscribe;
+
+/// The largest encoded key, message or reply a silo sends unless configured
+/// otherwise: the default of a cluster's frame limit, and of every check
+/// that a value fits one.
+pub const DEFAULT_FRAME_LIMIT: usize = 65_536;

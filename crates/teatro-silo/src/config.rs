@@ -111,7 +111,7 @@ pub struct ClusterConfig {
     #[builder(default = 2)]
     pub max_forwards: u8,
     /// The largest encoded key, message or reply the silo sends.
-    #[builder(default = 65_536)]
+    #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
     pub frame_limit: usize,
     /// How many calls to other silos may await their replies at once;
     /// calls beyond it never receive one.
