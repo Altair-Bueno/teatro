@@ -196,9 +196,11 @@ impl<B, P> Frame<B, P> {
 /// How a frame handed to a peer fared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fate {
-    /// The peer took it.
+    /// The peer took it: the mailbox of the grain it is for holds it, or
+    /// the peer answers for it from now on.
     Arrived,
-    /// The peer is there, and has no room for it.
+    /// The peer is there, and holds the grain, but had no room for it until
+    /// its deadline.
     Declined,
     /// The peer cannot be reached right now.
     Unreachable,
@@ -217,8 +219,8 @@ pub struct Aftermath<B, P> {
     /// The notice that the grain moved on, from this silo.
     pub forget: Option<(P, Frame<B, P>)>,
     /// A frame to receive again: the no reply of a call, or a one-way
-    /// message to deliver wherever its grain lives now. Either comes from
-    /// the peer the frame did not reach.
+    /// message that never reached the peer, to deliver wherever its grain
+    /// lives now. Either comes from the peer the frame did not reach.
     pub redeliver: Option<(P, Frame<B, P>)>,
     /// What to report when nothing else can be done.
     pub lost: Option<Undeliverable<P>>,
@@ -228,9 +230,11 @@ impl Fate {
     /// What a silo `me` must hear of `frame`, sent to `to` `elapsed` ago,
     /// given this fate: a call learns it has no reply, a peer that no longer
     /// holds the grain is forgotten, and a one-way message comes back to
-    /// this silo when it certainly did not arrive, as if `to` had sent it
-    /// on from the silo that sent it first, so that it is not sent to `to`
-    /// again. `empty` is an empty buffer.
+    /// this silo when it certainly never reached `to`, as if `to` had sent
+    /// it on from the silo that sent it first, so that it is not sent to
+    /// `to` again. A one-way message `to` declined is
+    /// [refused](Loss::Refused): `to` holds its grain, so it has nowhere
+    /// else to go. `empty` is an empty buffer.
     #[must_use]
     pub fn aftermath<B: Clone, P: Clone>(
         self,
@@ -256,8 +260,16 @@ impl Fate {
             return aftermath;
         }
         let origin = frame.peer.clone().unwrap_or(me);
+        if self == Self::Declined {
+            aftermath.lost = Some(Undeliverable {
+                header,
+                origin,
+                loss: Loss::Refused,
+            });
+            return aftermath;
+        }
         if matches!(header.kind, Kind::Send)
-            && matches!(self, Self::Gone | Self::Declined | Self::Unreachable)
+            && matches!(self, Self::Gone | Self::Unreachable)
             && let Some(frame) = frame.resend(elapsed)
         {
             let frame = Frame {
@@ -283,6 +295,13 @@ impl Fate {
 /// soon as the frame is handed to the transport, and replies come back as
 /// frames through [`IngressApi`]. Transports with richer models of their own,
 /// such as D-Bus, implement the messaging traits directly instead.
+///
+/// A link tells its silo how every frame it took fared, once the peer
+/// answered or never will, through the silo's client (`settle` in
+/// `teatro-silo`): the silo bounds how many requests are on their way to a
+/// peer at once, and a request keeps its place until then. A peer answers
+/// a frame once the mailbox of the grain it is for took it, so a busy grain
+/// slows its senders on other silos down as it does those on its own.
 ///
 /// Links need not keep frames in order, and senders cannot rely on it.
 ///
@@ -310,9 +329,9 @@ pub trait LinkApi<B: 'static, P: Clone + Eq + fmt::Debug + 'static> {
 #[derive(Debug)]
 pub struct Transmit<B, P>(pub Frame<B, P>);
 
-/// The link could not take the frame: the peer is unreachable or the link
-/// is shutting down. The sender still owns the message and hands it back to
-/// its grain as [`Undelivered`](teatro_core::Undelivered).
+/// The link could not take the frame: the peer is unreachable, the frame
+/// cannot cross, or the link is shutting down. The sender still owns the
+/// message and hands it back to its grain as [`Undelivered`](teatro_core::Undelivered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Refused;
 
@@ -354,15 +373,17 @@ pub enum Loss {
     /// The frame's key, message or continuation could not be decoded.
     Undecodable,
     /// The grain could not take it: its silo may not host it, no
-    /// activation could start, or its mailbox stayed full.
+    /// activation could start, or its mailbox stayed full until the frame's
+    /// deadline or the response timeout. A peer declining a one-way frame
+    /// for this reason has the silo that sent it report it.
     Refused,
     /// It was forwarded as often as the silo allows, chasing a grain that
     /// kept moving.
     Forwarded,
     /// No link would carry it on to the silo holding the grain.
     Unreachable,
-    /// A link took it, but the peer never received it, and it could not be
-    /// sent anywhere else.
+    /// A link took it, but the peer may never have received it, and it
+    /// could not be sent anywhere else.
     Lost,
 }
 
@@ -447,7 +468,7 @@ mod tests {
 
     #[test]
     fn one_way_frames_come_back_from_the_peer_they_did_not_reach() {
-        for fate in [Fate::Unreachable, Fate::Declined, Fate::Gone] {
+        for fate in [Fate::Unreachable, Fate::Gone] {
             let sent = frame(Kind::Send, None, None);
             let Aftermath {
                 redeliver, lost, ..
@@ -495,6 +516,37 @@ mod tests {
                 loss: Loss::Lost,
             })
         );
+    }
+
+    #[test]
+    fn one_way_frames_a_peer_declined_are_refused() {
+        let sent = frame(Kind::Send, None, Some(ORIGIN));
+        let Aftermath {
+            forget,
+            redeliver,
+            lost,
+        } = aftermath(Fate::Declined, sent);
+        assert_eq!(forget, None);
+        assert_eq!(redeliver, None);
+        assert_eq!(
+            lost,
+            Some(Undeliverable {
+                header: header(Kind::Send, None),
+                origin: ORIGIN,
+                loss: Loss::Refused,
+            })
+        );
+    }
+
+    #[test]
+    fn calls_a_peer_declined_have_no_reply() {
+        let sent = frame(Kind::Call(7), None, None);
+        let Aftermath {
+            redeliver, lost, ..
+        } = aftermath(Fate::Declined, sent);
+        let expected = Frame::no_reply(header(Kind::Call(7), None), 7, EMPTY);
+        assert_eq!(redeliver, Some((PEER, expected)));
+        assert_eq!(lost, None);
     }
 
     #[test]
