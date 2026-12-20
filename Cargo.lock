@@ -3445,6 +3445,8 @@ dependencies = [
 name = "teatro-core"
 version = "0.1.0"
 dependencies = [
+ "postcard",
+ "serde",
  "teatro-macros",
  "xxhash-rust",
 ]

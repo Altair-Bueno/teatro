@@ -9,6 +9,7 @@ publish = false
 
 [features]
 macros = ["dep:teatro-macros"]
+postcard = ["teatro-core/postcard"]
 serde = ["teatro-system/serde"]
 testing = ["dep:teatro-test"]
 

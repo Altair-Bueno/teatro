@@ -7,7 +7,12 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+postcard = ["dep:postcard", "dep:serde"]
+
 [dependencies]
+postcard = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
 [dev-dependencies]
