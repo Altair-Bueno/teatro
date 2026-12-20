@@ -12,6 +12,8 @@ cargo-deny = "0.22"
 typos = "1.53"
 ast-grep = "0.51"
 pitchfork = "2.39"
+"cargo:critcmp" = "0.1.8"
+"aqua:mstange/samply" = "0.13"
 
 [tools.rust]
 version = '{% set cargo = read_toml(path="Cargo.toml") %}{{ cargo.workspace.package["rust-version"] }}'
@@ -73,8 +75,56 @@ run = [
 ]
 
 [tasks.bench]
-description = "Run the criterion benchmarks of delivery to a grain, topic fan-out and raw channel cost; pass criterion arguments after --"
+description = "Run every criterion benchmark with the full profile; pass criterion arguments after --"
 run = "cargo bench -p teatro-bench"
+
+[tasks.bench-quick]
+description = "Run every criterion benchmark with the quick profile: short runs of fewer sizes, to see that they work"
+env = { TEATRO_BENCH_PROFILE = "quick" }
+run = "cargo bench -p teatro-bench"
+
+[tasks.bench-save]
+description = "Run every benchmark and store the results as the criterion baseline <name> and as crates/teatro-bench/baselines/<name>.json"
+usage = '''
+arg "<name>" help="Name of the baseline"
+arg "[filter]" default="" help="Regular expression over benchmark names; only those run"
+'''
+run = [
+  'cargo bench -p teatro-bench -- --save-baseline "$usage_name" "$usage_filter"',
+  'mkdir -p crates/teatro-bench/baselines',
+  'critcmp --export "$usage_name" > "crates/teatro-bench/baselines/$usage_name.json"',
+]
+
+[tasks.bench-compare]
+description = "Run every benchmark and print how each differs from the stored baseline <name>"
+usage = '''
+arg "<name>" help="Name of the baseline to compare against"
+arg "[filter]" default="" help="Regular expression over benchmark names; only those run"
+flag "--threshold <percent>" default="5" help="Hide benchmarks that changed less than this"
+'''
+run = [
+  'cargo bench -p teatro-bench -- --save-baseline bench-compare-run "$usage_filter"',
+  '''
+  saved="crates/teatro-bench/baselines/$usage_name.json"
+  if [ -f "$saved" ]; then base="$saved"; else base="$usage_name"; fi
+  critcmp "$base" bench-compare-run --threshold "$usage_threshold"
+  ''',
+]
+
+[tasks.bench-profile]
+description = "Run one benchmark under the samply sampling profiler and save the profile to target/profiles/<bench>.json.gz"
+usage = '''
+arg "<bench>" help="Benchmark target: channels, silo, grains, topics, timers, cluster or codec"
+arg "<filter>" help="Regular expression over benchmark names, such as virtual_stored/request_reply/outside"
+arg "[seconds]" default="20" help="How long to profile"
+'''
+env = { CARGO_PROFILE_BENCH_DEBUG = "true" }
+run = '''
+exe="$(cargo bench -p teatro-bench --bench "$usage_bench" --no-run 2>&1 | sed -n 's/^ *Executable .* (\(.*\))$/\1/p')"
+test -x "$exe" || { echo "no benchmark executable for $usage_bench" >&2; exit 1; }
+mkdir -p target/profiles
+samply record --save-only -o "target/profiles/$usage_bench.json.gz" -- "$exe" --bench --profile-time "$usage_seconds" "$usage_filter"
+'''
 
 [tasks.deny]
 description = "Check dependencies for advisories, banned crates and copyleft licences"

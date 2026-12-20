@@ -1,0 +1,181 @@
+# teatro-bench
+
+Criterion benchmarks of what a teatro silo does, meant to be run again after a
+change and compared with an earlier run. Optimisation is not the goal of this
+crate: it measures.
+
+## Running
+
+| Command                                                  | What it does                                                                          |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `mise run bench`                                         | Everything, with the full profile                                                     |
+| `mise run bench-quick`                                   | Everything, with the quick profile: 1 s per benchmark and fewer sizes, to see it work |
+| `mise run bench-save <name> [filter]`                    | Run and store the results as the criterion baseline `<name>`                          |
+| `mise run bench-compare <name> [filter] [--threshold 5]` | Run and print a table of how each benchmark differs from baseline `<name>`            |
+| `mise run bench-profile <bench> <filter> [seconds]`      | Run benchmarks under the `samply` sampling profiler                                   |
+
+`filter` is a regular expression over benchmark names, as criterion takes it.
+`TEATRO_BENCH_PROFILE=quick` selects the quick profile for any command,
+including `bench-save` and `bench-compare`; compare runs of the same profile
+only. A single target runs with `cargo bench -p teatro-bench --bench grains`.
+
+Profiles and sizes come from `BenchConfig` (`src/lib.rs`): `BenchConfig::default()`
+is the full profile and `BenchConfig::quick()` the quick one. Every size,
+count and duration the benchmarks use is a field of it.
+
+### Baselines
+
+`bench-save` stores the criterion baseline in `target/criterion` and also exports
+it with [`critcmp`](https://github.com/BurntSushi/critcmp) to
+`crates/teatro-bench/baselines/<name>.json`, which survives `cargo clean` and
+can be committed. `bench-compare` runs the suite as baseline `bench-compare-run`
+and prints `critcmp` of the stored baseline against it: the faster run of
+each benchmark shows 1.00 and the other the factor by which it is slower. Criterion's own change report is printed above the
+table while the benchmarks run.
+
+Benchmark names are stable identifiers, `group/binding/variant/parameter`,
+because baselines are keyed by them. Renaming a benchmark starts a new series.
+
+Numbers are only comparable on a quiet machine: close other builds and tests,
+stay on power, run baseline and comparison back to back, and expect a few
+percent of noise even then. Compare medians; criterion's change report calls
+changes within its noise threshold "no change".
+
+### Profiling
+
+`mise run bench-profile grains 'virtual_stored/request_reply/outside' 20` runs
+those benchmarks for 20 seconds each under `samply record --save-only`, with
+debug symbols (`CARGO_PROFILE_BENCH_DEBUG=true`), and writes
+`target/profiles/grains.json.gz`. Open it with `samply load
+target/profiles/grains.json.gz`. The two runs worth profiling first:
+
+```sh
+mise run bench-profile grains 'local/tokio_multi_thread/virtual_stored/request_reply/outside'
+mise run bench-profile silo 'fanout/tokio_multi_thread/1000_subscribers'
+```
+
+The task profiles the benchmark executable itself rather than `cargo`. If
+`samply` refuses to attach on macOS, run `samply setup` once; no `sudo` is needed
+otherwise.
+
+## What each group measures
+
+Every benchmark checks that the work happened: replies carry the expected
+values, one-way messages are counted by the grain that received them, and a
+benchmark fails when anything is missing. Time is per iteration of the
+benchmark; the throughput criterion prints is per element, where the unit of
+an iteration is given below. Setup (starting silos, activating grains,
+priming) is outside the measured span.
+
+Benchmarks of the new groups run on the multi-threaded tokio binding with
+four worker threads unless the name says otherwise. `delivery` and `fanout` in
+`silo.rs` also run on the thread-pool and current-thread bindings and on
+alternative channels.
+
+### `benches/silo.rs` (existing)
+
+- `delivery/<binding>`: request-reply, one-way delivery, and 64 requests to
+  64 grains at once, driven from a thread outside the runtime. Grains are
+  virtual with a memory store. Each await crosses threads.
+- `fanout/<binding>/<n>_subscribers`: latency of one publish reaching `n`
+  subscribers, publishing sequentially and waiting for every delivery.
+  Time per publish.
+
+### `benches/channels.rs` (existing)
+
+- `channels/<name>`: raw `Channels` cost (reserve and send, try-send, several
+  producers), per message.
+
+### `benches/grains.rs`
+
+- `local/tokio_multi_thread/<kind>/<operation>/<driver>`: one grain, one
+  request at a time. Per message.
+  - `kind`: `virtual_stored` (activator, activation and a memory store: every
+    write turn is saved), `pinned` (one pinned grain for every key, no
+    persistence), `stateless` (a fresh activation through the spawner per
+    request, read-only, no persistence).
+  - `operation`: `request_reply` or `one_way` (followed by one request that
+    proves they all arrived).
+  - `driver`: `outside` (a thread outside the runtime awaits each reply, so each
+    message includes a thread wake-up), `inside_client` (a task on the runtime
+    calls through a `Client`), `grain_to_grain` (a stateless driver grain makes
+    the calls in one turn, through its `Cx`). The difference between `outside` and
+    `inside_client` is the wake-up of the outside thread; between `inside_client`
+    and `grain_to_grain`, the client against a grain's context.
+  - To read off what persistence costs, compare `virtual_stored` with `pinned`
+    (both differ by the activator and the store) and, within `turns/`, a
+    `read` against a `write` of the same grain (reads are not saved).
+- `contention/tokio_multi_thread/<kind>/...`
+  - `many_senders_one_grain/<n>_senders`: `n` tasks each send requests to one grain.
+    Time per request, total across senders.
+  - `one_sender_many_grains/<n>_grains`: one task keeps 64 requests in flight
+    spread over `n` grains (a pinned `kind` has one grain whatever the key). Time per
+    request.
+  - `pipeline_one_grain/<n>_in_flight`: `n` requests are sent to one grain before
+    any reply is awaited. Time per round of `n`.
+- `turns/tokio_multi_thread/<kind>/<cheap|wait>/<read|write>`: 16 turns asked of
+  one grain at once. `cheap` turns do nothing; `wait` turns sleep one
+  millisecond (tokio's timer resolution) inside the turn, so that reads, which
+  a grain overlaps, finish together while writes queue one after the other.
+  Time per round of 16.
+- `activation/tokio_multi_thread/...`: time per batch of 256 grains, one request each.
+  - `warm`: the grains are active.
+  - `cold_new`: keys never used: activate and find nothing in the store.
+  - `cold_reload`: grains that retired after being idle and are activated
+    again with their saved state. The benchmark sleeps 400 ms between batches,
+    outside the measured span, for them to retire; it fails if a grain did
+    not reload.
+- `spawner/tokio_multi_thread/<via_grain|direct>/256_tasks`: 256 trivial tasks
+  started and awaited. `via_grain` posts `Spawn` messages to the silo's spawner
+  grain, the path every activation takes; `direct` calls the binding's
+  `spawn`. The gap is the spawner grain.
+
+### `benches/topics.rs`
+
+- `fanout_throughput/tokio_multi_thread/<n>_subscribers/100_items`: 100
+  items published without waiting for each, until every subscriber has heard
+  them all. Per round of 100 publishes, `n x 100` deliveries.
+
+### `benches/timers.rs`
+
+- `timers/tokio_multi_thread/set/<n>_timers`: `n` timers started one hour
+  ahead (then stopped, outside the measured span).
+- `timers/tokio_multi_thread/set_and_fire/<n>_timers`: `n` one-shot timers due
+  20 ms later, and the wait until all fired. The 20 ms is a floor of the result.
+
+### `benches/cluster.rs`
+
+- `cluster_channels/tokio_multi_thread/<local|remote>/...`: two silos on one
+  runtime, joined by in-memory links of the conformance kit, frames encoded
+  with postcard, a shared directory. `remote` asks the silo that does not host
+  the grain; `local` asks the one that does, so the difference is the link:
+  encoding, ingress, the link grain and the correlation of the reply. Operations: a
+  small write request (`request_reply/small`), a one-way message
+  (`one_way/small`) and a query echoing a payload (`request_reply/echo_<n>_bytes`,
+  throughput in bytes per second).
+- `cluster_grpc/tokio_current_thread/<local|remote>/...`: the same over
+  [`teatro-tonic`](../teatro-tonic) on loopback with real HTTP/2, both silos on
+  one thread, a directory that always names the host (no etcd needed).
+  Both silos and the server run on the one thread, so `remote` also includes
+  the server side of the call. Stateless grains, no persistence.
+
+### `benches/codec.rs`
+
+- `codec/postcard/...`: postcard through `Encode`/`Decode`: a small message,
+  a key, and payloads of the configured sizes; `encode_growing` as the silo
+  uses it from its configured first buffer; building, encoding and decoding
+  `Frame`s with their `Header`; the `no_reply` and `moved` frame builders; and
+  computing message and interface fingerprints. `frame/build_call_*` includes
+  creating the payload and encoding the message into it.
+
+## Not measured, and why
+
+- Delivery across silos with real etcd or NATS directories: needs servers
+  running (`mise run` daemons), which a benchmark run should not depend on.
+- Cross-silo delivery of `Send` grains over gRPC: the in-tree fixture for gRPC
+  without etcd (`teatro-tonic/tests/local.rs`) hosts local grains, so the gRPC
+  benchmark runs on the current-thread binding.
+- New groups on the thread-pool binding and on alternative channel adapters:
+  those are covered by `delivery` and `fanout` in `silo.rs` only.
+- The cost of tracing, turso or other stores: their crates are not
+  dependencies of this one.
