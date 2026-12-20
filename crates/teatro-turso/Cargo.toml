@@ -31,7 +31,7 @@ rstest = { workspace = true }
 futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 pollster = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "std"] }
 
 [lints]
 workspace = true

@@ -33,7 +33,7 @@ teatro-tonic = { workspace = true }
 bytes = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = [
   "rt",
   "rt-multi-thread",
