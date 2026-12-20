@@ -25,10 +25,8 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
 use teatro::Virtual;
-use teatro::runtime::Codec;
-use teatro::runtime::Decode;
-use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
 use teatro::system::DirectoryApi;
 use teatro::system::Kind;
 use teatro::system::Locate;
@@ -69,26 +67,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
-
-/// Encodes with postcard whatever serde can.
-#[derive(Debug, Clone, Copy, Default)]
-struct Postcard;
-
-impl Codec for Postcard {
-    type Error = postcard::Error;
-}
-
-impl<T: Serialize + ?Sized> Encode<T> for Postcard {
-    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
-        postcard::to_slice(value, buf).map(|written| written.len())
-    }
-}
-
-impl<T: DeserializeOwned> Decode<T> for Postcard {
-    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
 
 /// A counter its silo saves after every bump.
 #[teatro::interface(

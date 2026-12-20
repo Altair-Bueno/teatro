@@ -34,10 +34,9 @@ use teatro::Query;
 use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::runtime::Also;
-use teatro::runtime::Codec;
-use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -97,26 +96,6 @@ use tonic::transport::Endpoint;
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
-
-/// Encodes with postcard whatever serde can.
-#[derive(Debug, Clone, Copy, Default)]
-struct Postcard;
-
-impl Codec for Postcard {
-    type Error = postcard::Error;
-}
-
-impl<T: Serialize + ?Sized> Encode<T> for Postcard {
-    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
-        postcard::to_slice(value, buf).map(|written| written.len())
-    }
-}
-
-impl<T: DeserializeOwned> Decode<T> for Postcard {
-    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
 
 /// Numbers said on channels keyed by number.
 enum Chatter {}

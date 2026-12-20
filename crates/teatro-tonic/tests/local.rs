@@ -13,7 +13,6 @@ use std::time::Instant;
 use bytes::Bytes;
 use serde::Deserialize;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::LocalDispatch;
@@ -24,10 +23,8 @@ use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Stateless;
 use teatro::Worker;
-use teatro::runtime::Codec;
-use teatro::runtime::Decode;
-use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -61,25 +58,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::timeout;
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Postcard;
-
-impl Codec for Postcard {
-    type Error = postcard::Error;
-}
-
-impl<T: Serialize + ?Sized> Encode<T> for Postcard {
-    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
-        postcard::to_slice(value, buf).map(|written| written.len())
-    }
-}
-
-impl<T: DeserializeOwned> Decode<T> for Postcard {
-    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
 #[message(name = "grpc.local.doubler.double", reply = u32)]

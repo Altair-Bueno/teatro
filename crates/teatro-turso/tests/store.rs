@@ -22,10 +22,8 @@ use teatro::NoReply;
 use teatro::Persistence;
 use teatro::Pinned;
 use teatro::Virtual;
-use teatro::runtime::Codec;
-use teatro::runtime::Decode;
-use teatro::runtime::Encode;
 use teatro::runtime::LocalDispatch;
+use teatro::runtime::Postcard;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -49,24 +47,6 @@ use teatro_turso::StoreError;
 use teatro_turso::StoreGrain;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
-
-struct Postcard;
-
-impl Codec for Postcard {
-    type Error = postcard::Error;
-}
-
-impl<T: Serialize + ?Sized> Encode<T> for Postcard {
-    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
-        postcard::to_slice(value, buf).map(|written| written.len())
-    }
-}
-
-impl<T: DeserializeOwned> Decode<T> for Postcard {
-    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
 
 #[teatro::interface(name = "test.counter", version = 1, key = u32, placement = Anywhere)]
 trait CounterApi {}

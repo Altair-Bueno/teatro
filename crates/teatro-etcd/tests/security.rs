@@ -12,11 +12,7 @@
 use core::time::Duration;
 
 use rstest::rstest;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use teatro::runtime::Codec;
-use teatro::runtime::Decode;
-use teatro::runtime::Encode;
+use teatro::runtime::Postcard;
 use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
@@ -25,25 +21,6 @@ use teatro_fixtures::etcd;
 use teatro_silo::ClusterConfig;
 use teatro_tokio::Tokio;
 use tokio::runtime::Handle;
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Postcard;
-
-impl Codec for Postcard {
-    type Error = postcard::Error;
-}
-
-impl<T: Serialize + ?Sized> Encode<T> for Postcard {
-    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
-        postcard::to_slice(value, buf).map(|written| written.len())
-    }
-}
-
-impl<T: DeserializeOwned> Decode<T> for Postcard {
-    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
 
 type Etcd = EtcdDirectory<Vec<u8>, u8, Postcard>;
 

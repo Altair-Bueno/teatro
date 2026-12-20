@@ -30,10 +30,8 @@ use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::Virtual;
-use teatro::runtime::Codec;
-use teatro::runtime::Decode;
-use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
@@ -82,25 +80,6 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Postcard;
-
-impl Codec for Postcard {
-    type Error = postcard::Error;
-}
-
-impl<T: Serialize + ?Sized> Encode<T> for Postcard {
-    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
-        postcard::to_slice(value, buf).map(|written| written.len())
-    }
-}
-
-impl<T: DeserializeOwned> Decode<T> for Postcard {
-    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
 
 #[teatro::interface(
     name = "etcd.tally",

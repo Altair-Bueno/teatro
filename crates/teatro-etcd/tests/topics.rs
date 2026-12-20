@@ -24,9 +24,7 @@ use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
-use teatro::runtime::Codec;
-use teatro::runtime::Decode;
-use teatro::runtime::Encode;
+use teatro::runtime::Postcard;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::Presence;
@@ -70,26 +68,6 @@ use teatro_tokio::MemoryStore;
 use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
 use tokio::task::JoinHandle;
-
-/// Encodes with postcard whatever serde can.
-#[derive(Debug, Clone, Copy, Default)]
-struct Postcard;
-
-impl Codec for Postcard {
-    type Error = postcard::Error;
-}
-
-impl<T: Serialize + ?Sized> Encode<T> for Postcard {
-    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
-        postcard::to_slice(value, buf).map(|written| written.len())
-    }
-}
-
-impl<T: DeserializeOwned> Decode<T> for Postcard {
-    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
 
 type Peers = Silos<KitPeer>;
 

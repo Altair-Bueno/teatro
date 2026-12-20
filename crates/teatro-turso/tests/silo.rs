@@ -13,7 +13,6 @@ use duplicate::duplicate;
 use futures_executor::ThreadPool;
 use serde::Deserialize;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::Dispatch;
@@ -25,9 +24,7 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
-use teatro::runtime::Codec;
-use teatro::runtime::Decode;
-use teatro::runtime::Encode;
+use teatro::runtime::Postcard;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_silo::Awaiting;
@@ -52,24 +49,6 @@ use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
-
-struct Postcard;
-
-impl Codec for Postcard {
-    type Error = postcard::Error;
-}
-
-impl<T: Serialize + ?Sized> Encode<T> for Postcard {
-    fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, postcard::Error> {
-        postcard::to_slice(value, buf).map(|written| written.len())
-    }
-}
-
-impl<T: DeserializeOwned> Decode<T> for Postcard {
-    fn decode(&self, bytes: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
-}
 
 /// Which fruit a [`Tally`] counts: each kind is its own grain type.
 trait Fruit: 'static {

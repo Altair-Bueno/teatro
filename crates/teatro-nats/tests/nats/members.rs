@@ -13,6 +13,7 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -34,7 +35,6 @@ use crate::server::Server;
 use crate::server::Trio;
 use crate::server::nats;
 use crate::server::nats_cluster;
-use crate::tally::Postcard;
 
 const LEFT: Peer = Peer { incarnation: 1 };
 const RIGHT: Peer = Peer { incarnation: 2 };

@@ -738,7 +738,6 @@ dependencies = [
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
- "postcard",
  "rustyline",
  "serde",
  "teatro",

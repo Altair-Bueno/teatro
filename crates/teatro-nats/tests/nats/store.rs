@@ -12,6 +12,7 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
+use teatro::runtime::Postcard;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -32,7 +33,6 @@ use teatro_nats::StoreGrain;
 
 use crate::server::Server;
 use crate::server::nats;
-use crate::tally::Postcard;
 
 macro_rules! grains {
     ($($grain:ident($state:ty), $api:ident => $name:literal;)*) => {

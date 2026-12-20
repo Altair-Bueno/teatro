@@ -10,6 +10,7 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -32,7 +33,6 @@ use teatro_silo::conformance::directory::LEASE;
 
 use crate::server::Server;
 use crate::server::nats;
-use crate::tally::Postcard;
 
 /// Silos sharing a directory on a private nats-server.
 struct Cluster {

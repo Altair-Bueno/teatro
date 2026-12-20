@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 cloud-to-things-api = { path = "../api" }
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
 teatro-etcd = { workspace = true, features = ["tracing"] }
 teatro-silo = { workspace = true, features = ["serde", "tracing"] }
 teatro-tonic = { workspace = true, features = ["tracing"] }
@@ -29,7 +29,6 @@ opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-appender-tracing = { workspace = true }
 opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "logs", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["logs", "trace"] }
-postcard = { workspace = true }
 rustyline = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
