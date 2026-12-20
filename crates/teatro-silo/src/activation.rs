@@ -329,9 +329,6 @@ macro_rules! flavor {
                 Some((grain, Some(tag)))
             }
 
-            /// Run `request` on `grain`, which it may change, answering
-            /// through `sink`. Returns how the turn asked to be persisted,
-            /// or `Err` when its handler failed, and its reply.
             fn handle<'a, G, S>(
                 silo: &'static S,
                 grain: &'a mut G,
@@ -653,7 +650,6 @@ macro_rules! flavor {
                 <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::allows(silo, key)
             }
 
-            /// Run the task `start` builds once the silo is shared.
             fn spawn_at_boot<S>(boot: &mut Boot<S>, start: impl FnOnce(&'static S) -> $task + 'static)
             where
                 S: Silo,

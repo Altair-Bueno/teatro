@@ -83,8 +83,6 @@ where
     }
 }
 
-/// Run `task` through the silo's spawner grain without waiting: `false`
-/// when the spawner's mailbox has no room for it.
 pub(crate) fn spawn_detached<S, F>(silo: &'static S, task: F) -> bool
 where
     S: Route<SpawnApi<F>>,

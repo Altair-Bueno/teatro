@@ -49,8 +49,6 @@ macro_rules! delivery {
                 deadline.map_or(timeout, |deadline| deadline.min(timeout))
             }
 
-            /// Wait until `mailbox` has room and reserve it: `None` when it
-            /// closed or stayed full until `until`.
             fn reserve<'a, S, T>(
                 silo: &'static S,
                 mailbox: &'a SenderOf<S, T>,

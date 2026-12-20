@@ -384,8 +384,6 @@ pub(crate) async fn finished<S: Silo>(mut finished: Finished<S>) {
     while ChannelsOf::<S>::recv(&mut finished).await.is_some() {}
 }
 
-/// Wait for the next value on `receiver` for at most `wait`: `None` once
-/// every sender is gone or `wait` elapsed first.
 pub(crate) fn recv_within<'a, S: Silo, T: 'static>(
     silo: &S,
     receiver: &'a mut <ChannelsOf<S> as Channels>::Receiver<T>,
