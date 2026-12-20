@@ -4,6 +4,10 @@
 //! difference is the cost of crossing a link.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
+#![expect(
+    clippy::too_many_lines,
+    reason = "both silos of a benchmark are wired in one function"
+)]
 
 use core::convert::Infallible;
 use core::future::Future;
@@ -226,6 +230,7 @@ fn member(
     hosts: bool,
     shared_with: Option<&'static Pool>,
     peers: Vec<(KitPeer, Frames)>,
+    response_timeout: Duration,
 ) -> (&'static Pool, Boot<Pool>) {
     let mut boot = Boot::new();
     let config = || HostConfig::builder().location_ttl(None).build();
@@ -258,7 +263,7 @@ fn member(
     let silo: &'static Pool = Box::leak(Box::new(Pool {
         binding,
         config: SiloConfig::builder()
-            .response_timeout(Duration::from_secs(5))
+            .response_timeout(response_timeout)
             .build(),
         spawner: shared::spawner(&mut boot, config()),
         tallies,
@@ -280,11 +285,12 @@ fn read_frames(runtime: &tokio::runtime::Runtime, silo: &'static Pool, mut frame
     });
 }
 
-async fn advertised(client: Client<Pool>) -> bool {
+async fn advertised(client: Client<Pool>, config: &BenchConfig) -> bool {
     let mut buf = [0; 8];
     let written = Encode::<u32>::encode(&Postcard, &0, &mut buf).unwrap();
     let key = buf[..written].to_vec();
-    for _ in 0..400 {
+    let started = Instant::now();
+    while started.elapsed() < config.poll_timeout {
         let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, key.clone());
         let found = match client
             .request(&GrainId::<KitClaimsApi>::new(LEFT), locate)
@@ -296,7 +302,7 @@ async fn advertised(client: Client<Pool>) -> bool {
         if matches!(found, Ok(Some(_))) {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(config.poll_every).await;
     }
     false
 }
@@ -325,12 +331,13 @@ async fn echo(client: Client<Pool>, key: u32, payload: &[u8]) {
     assert_eq!(asked.reply().await.as_deref(), Ok(payload));
 }
 
-async fn counted(client: Client<Pool>, key: u32, expected: u32) {
-    for _ in 0..10_000 {
+async fn counted(client: Client<Pool>, key: u32, expected: u32, every: Duration, within: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < within {
         if read(client, key).await.0 == expected {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(every).await;
     }
     assert_eq!(
         read(client, key).await.0,
@@ -353,15 +360,29 @@ fn links(criterion: &mut Criterion, config: &BenchConfig) {
     let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
     let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
-    let (left, left_boot) = member(binding.clone(), LEFT, false, None, peers());
-    let (right, right_boot) = member(binding, RIGHT, true, Some(left), peers());
+    let (left, left_boot) = member(
+        binding.clone(),
+        LEFT,
+        false,
+        None,
+        peers(),
+        config.response_timeout,
+    );
+    let (right, right_boot) = member(
+        binding,
+        RIGHT,
+        true,
+        Some(left),
+        peers(),
+        config.response_timeout,
+    );
     let _left_running = left_boot.start(left).unwrap();
     let _right_running = right_boot.start(right).unwrap();
     read_frames(&runtime, left, left_frames);
     read_frames(&runtime, right, right_frames);
     let (asks_remote, asks_local) = (Client::new(left), Client::new(right));
     assert!(
-        runtime.block_on(advertised(asks_remote)),
+        runtime.block_on(advertised(asks_remote, config)),
         "no silo advertised tallies"
     );
     runtime.block_on(async {
@@ -370,6 +391,7 @@ fn links(criterion: &mut Criterion, config: &BenchConfig) {
         assert_eq!(read(asks_remote, 0).await, read(asks_local, 0).await);
     });
 
+    let (poll_every, poll_timeout) = (config.poll_every, config.poll_timeout);
     let mut group = criterion.benchmark_group("cluster_channels/tokio_multi_thread");
     group.throughput(Throughput::Elements(1));
     for (name, client) in [("local", asks_local), ("remote", asks_remote)] {
@@ -402,8 +424,17 @@ fn links(criterion: &mut Criterion, config: &BenchConfig) {
                         for _ in 0..iters {
                             client.post(&id, Bump(1)).await.unwrap();
                         }
-                        counted(client, 0, before + u32::try_from(iters).unwrap()).await;
-                        started.elapsed()
+                        bump(client, 0, 1).await;
+                        let elapsed = started.elapsed();
+                        counted(
+                            client,
+                            0,
+                            before + u32::try_from(iters).unwrap() + 1,
+                            poll_every,
+                            poll_timeout,
+                        )
+                        .await;
+                        elapsed
                     }))
                     .unwrap()
             });
@@ -587,7 +618,11 @@ teatro_silo::routes!(Node {
     DoublerApi => doublers,
 });
 
-fn start(binding: &TokioLocal, elsewhere: Option<Peer>) -> (Peer, Client<Node>) {
+fn start(
+    binding: &TokioLocal,
+    elsewhere: Option<Peer>,
+    response_timeout: Duration,
+) -> (Peer, Client<Node>) {
     let settings = TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .build();
@@ -613,7 +648,7 @@ fn start(binding: &TokioLocal, elsewhere: Option<Peer>) -> (Peer, Client<Node>) 
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: binding.clone(),
         config: SiloConfig::builder()
-            .response_timeout(Duration::from_secs(5))
+            .response_timeout(response_timeout)
             .build(),
         network: local::network(&mut boot, joining, exposed),
         spawner: local::spawner(&mut boot, config()),
@@ -648,8 +683,8 @@ fn grpc(criterion: &mut Criterion, config: &BenchConfig) {
         .build()
         .unwrap();
     let binding = TokioLocal::new(runtime.handle().clone());
-    let (host, serves_itself) = start(&binding, None);
-    let (_, asks_remote) = start(&binding, Some(host));
+    let (host, serves_itself) = start(&binding, None, config.response_timeout);
+    let (_, asks_remote) = start(&binding, Some(host), config.response_timeout);
     let mut group: BenchmarkGroup<'_, WallTime> =
         criterion.benchmark_group("cluster_grpc/tokio_current_thread");
     group.throughput(Throughput::Elements(1));

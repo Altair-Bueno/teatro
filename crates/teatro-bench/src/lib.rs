@@ -89,6 +89,21 @@ pub struct BenchConfig {
     /// benchmark each.
     #[builder(default = vec![32, 16384])]
     pub payloads: Vec<usize>,
+    /// How many samples the benchmarks of slow iterations take.
+    #[builder(default = 20)]
+    pub slow_sample_size: usize,
+    /// How far ahead the timers that must not fire are due.
+    #[builder(default = Duration::from_secs(3600))]
+    pub timer_far: Duration,
+    /// How long the silos of the cross-silo benchmarks await a reply.
+    #[builder(default = Duration::from_secs(5))]
+    pub response_timeout: Duration,
+    /// How often a benchmark checks for something that is yet to happen.
+    #[builder(default = Duration::from_millis(1))]
+    pub poll_every: Duration,
+    /// How long a benchmark waits for something to happen before it fails.
+    #[builder(default = Duration::from_secs(10))]
+    pub poll_timeout: Duration,
 }
 
 impl Default for BenchConfig {
@@ -106,6 +121,7 @@ impl BenchConfig {
             .measurement_time(Duration::from_secs(1))
             .warm_up_time(Duration::from_millis(300))
             .sample_size(10)
+            .slow_sample_size(10)
             .subscribers(vec![1, 100])
             .producers(vec![4])
             .senders(vec![8])

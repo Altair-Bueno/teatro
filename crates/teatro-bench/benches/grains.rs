@@ -427,6 +427,7 @@ impl Rig {
             .build()
             .unwrap();
         let binding = Tokio::new(runtime.handle().clone());
+        let pinned_keys = key(config.grains.iter().copied().max().unwrap_or(1).max(1));
         let mut boot = Boot::new();
         let tallies = StoredConfig::builder()
             .grains(HostConfig::builder().idle(tally_idle).build())
@@ -437,7 +438,11 @@ impl Rig {
             spawner: shared::spawner(&mut boot, HostConfig::default()),
             counters: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
             tallies: shared::host_stored(&mut boot, tallies, MemoryStores),
-            fixed: shared::pin_all(&mut boot, HostConfig::default(), Fixed::default()),
+            fixed: shared::pin(
+                &mut boot,
+                HostConfig::default(),
+                (0..pinned_keys).map(|key| (key, Fixed::default())),
+            ),
             readers: shared::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             drivers: shared::host_stateless::<Driver, _>(&mut boot, HostConfig::default()),
         }));
@@ -496,6 +501,20 @@ macro_rules! verbs {
                     .await
                     .unwrap();
                 assert!(asked.reply().await.is_ok());
+            }
+
+            async fn read_all(client: Client<Node>, key: u32, count: usize) {
+                let mut asking = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let asked = client
+                        .request(&GrainId::<$api>::new(key), Read)
+                        .await
+                        .unwrap();
+                    asking.push(asked);
+                }
+                for asked in asking {
+                    assert!(asked.reply().await.is_ok());
+                }
             }
 
             async fn ping_all(client: Client<Node>, key: u32, count: usize, from: u64) {
@@ -569,6 +588,30 @@ macro_rules! kind_benches {
                         .await
                         .unwrap();
                     assert_eq!(asked.reply().await, Ok(iters));
+                    started.elapsed()
+                })
+            });
+        });
+        group.bench_function(concat!($name, "/query/outside"), |bencher| {
+            bencher.iter_custom(|iters| {
+                rig.runtime.block_on(async {
+                    let expected = $module::read(client, 0).await;
+                    let started = Instant::now();
+                    for _ in 0..iters {
+                        assert_eq!($module::read(client, 0).await, expected);
+                    }
+                    started.elapsed()
+                })
+            });
+        });
+        group.bench_function(concat!($name, "/query/inside_client"), |bencher| {
+            bencher.iter_custom(|iters| {
+                rig.inside(async move {
+                    let expected = $module::read(client, 0).await;
+                    let started = Instant::now();
+                    for _ in 0..iters {
+                        assert_eq!($module::read(client, 0).await, expected);
+                    }
                     started.elapsed()
                 })
             });
@@ -780,8 +823,7 @@ macro_rules! turn_benches {
                 rig.inside(async move {
                     let started = Instant::now();
                     for _ in 0..iters {
-                        let replies = join_all((0..turns).map(|_| $module::read(client, 0))).await;
-                        assert_eq!(replies.len(), turns);
+                        $module::read_all(client, 0, turns).await;
                     }
                     started.elapsed()
                 })
@@ -826,7 +868,7 @@ macro_rules! turn_benches {
 fn turns(criterion: &mut Criterion, config: &BenchConfig) {
     let rig = Rig::start(config, None);
     let mut group = criterion.benchmark_group(format!("turns/{BINDING}"));
-    group.sample_size(config.sample_size.min(20));
+    group.sample_size(config.slow_sample_size);
     turn_benches!(&mut group, &rig, config, "virtual_stored", ViaStored);
     turn_benches!(&mut group, &rig, config, "pinned", ViaPinned);
     group.finish();
@@ -873,7 +915,7 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
     let idle = config.idle;
     let retire_wait = config.retire_wait;
     let mut group = criterion.benchmark_group(format!("activation/{BINDING}"));
-    group.sample_size(config.sample_size.min(20));
+    group.sample_size(config.slow_sample_size);
     elements(&mut group, batch);
 
     let warm = Rig::start(config, None);
@@ -916,12 +958,32 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
     let reloading = Rig::start(config, Some(idle));
     let client = reloading.client;
     reloading.inside(async move { bump_all(client, 0..batch_keys, 1).await });
-    let mut round = 1;
+    let sentinel = batch_keys;
+    reloading.inside(async move { bump_each(client, sentinel..sentinel + 1, 1, Some(1)).await });
+    let (mut round, mut probes, mut probed_activations) = (1, 1, 1);
     group.bench_function(format!("cold_reload/{batch}_grains"), |bencher| {
         bencher.iter_custom(|iters| {
             let mut elapsed = Duration::ZERO;
             for _ in 0..iters {
-                std::thread::sleep(retire_wait);
+                loop {
+                    std::thread::sleep(retire_wait);
+                    probes += 1;
+                    let expected = probes;
+                    let activations = reloading.inside(async move {
+                        let asked = client
+                            .request(&GrainId::<TallyApi>::new(sentinel), Bump)
+                            .await
+                            .unwrap();
+                        let (bumps, activations) = asked.reply().await.unwrap();
+                        assert_eq!(bumps, expected, "the sentinel lost state");
+                        activations
+                    });
+                    let retired = activations == probed_activations + 1;
+                    probed_activations = activations;
+                    if retired {
+                        break;
+                    }
+                }
                 round += 1;
                 let expected = round;
                 elapsed += reloading.inside(async move {

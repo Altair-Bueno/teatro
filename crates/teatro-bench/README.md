@@ -30,8 +30,9 @@ it with [`critcmp`](https://github.com/BurntSushi/critcmp) to
 `crates/teatro-bench/baselines/<name>.json`, which survives `cargo clean` and
 can be committed. `bench-compare` runs the suite as baseline `bench-compare-run`
 and prints `critcmp` of the stored baseline against it: the faster run of
-each benchmark shows 1.00 and the other the factor by which it is slower. Criterion's own change report is printed above the
-table while the benchmarks run.
+each benchmark shows 1.00 and the other the factor by which it is slower. The
+change report criterion prints while the benchmarks run compares with the
+previous `bench-compare` run, not with `<name>`; read the table.
 
 Benchmark names are stable identifiers, `group/binding/variant/parameter`,
 because baselines are keyed by them. Renaming a benchmark starts a new series.
@@ -94,22 +95,25 @@ alternative channels.
     write turn is saved), `pinned` (one pinned grain for every key, no
     persistence), `stateless` (a fresh activation through the spawner per
     request, read-only, no persistence).
-  - `operation`: `request_reply` or `one_way` (followed by one request that
-    proves they all arrived).
+  - `operation`: `request_reply` (a write turn), `query` (a read turn; reads
+    are not saved) or `one_way` (followed by one request that proves they all
+    arrived). Stateless grains only answer queries, so they have `request_reply`
+    only.
   - `driver`: `outside` (a thread outside the runtime awaits each reply, so each
     message includes a thread wake-up), `inside_client` (a task on the runtime
     calls through a `Client`), `grain_to_grain` (a stateless driver grain makes
     the calls in one turn, through its `Cx`). The difference between `outside` and
     `inside_client` is the wake-up of the outside thread; between `inside_client`
     and `grain_to_grain`, the client against a grain's context.
-  - To read off what persistence costs, compare `virtual_stored` with `pinned`
-    (both differ by the activator and the store) and, within `turns/`, a
-    `read` against a `write` of the same grain (reads are not saved).
+  - To read off what persistence costs, compare `request_reply` with `query` of
+    `virtual_stored`: the same grain and activator, with and without the save.
+    Then compare `query` of `virtual_stored` with `pinned`: the activator and
+    its routing.
 - `contention/tokio_multi_thread/<kind>/...`
   - `many_senders_one_grain/<n>_senders`: `n` tasks each send requests to one grain.
     Time per request, total across senders.
   - `one_sender_many_grains/<n>_grains`: one task keeps 64 requests in flight
-    spread over `n` grains (a pinned `kind` has one grain whatever the key). Time per
+    spread over `n` grains (pinned grains are hosted one per key). Time per
     request.
   - `pipeline_one_grain/<n>_in_flight`: `n` requests are sent to one grain before
     any reply is awaited. Time per round of `n`.

@@ -162,7 +162,7 @@ fn timers(criterion: &mut Criterion, config: &BenchConfig) {
     let client = Client::new(node);
     let mut inbox = Some(inbox);
     let due = config.timer_due;
-    let hour = Duration::from_secs(3600);
+    let far = config.timer_far;
     let mut group = criterion.benchmark_group(format!("timers/{BINDING}"));
     for &count in &config.timers {
         let names = names(count);
@@ -175,7 +175,7 @@ fn timers(criterion: &mut Criterion, config: &BenchConfig) {
                         let mut elapsed = Duration::ZERO;
                         for _ in 0..iters {
                             let started = Instant::now();
-                            start_all(client, &names, hour).await;
+                            start_all(client, &names, far).await;
                             elapsed += started.elapsed();
                             stop_all(client, &names).await;
                         }
