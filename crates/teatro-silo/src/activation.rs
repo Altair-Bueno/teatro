@@ -631,6 +631,15 @@ macro_rules! flavor {
                 <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::allows(silo, key)
             }
 
+            /// Run the task `start` builds once the silo is shared.
+            fn spawn_at_boot<S>(boot: &mut Boot<S>, start: impl FnOnce(&'static S) -> $task + 'static)
+            where
+                S: Silo,
+                S::Binding: $spawn,
+            {
+                boot.defer(move |silo| silo.binding().$method(start(silo)).map_err(|_task| Refused));
+            }
+
             /// Start an activator of `I` once the silo is shared, and build
             /// the host that reaches it.
             fn activator_host<I, S>(
@@ -650,12 +659,10 @@ macro_rules! flavor {
                 let activator =
                     Activator::new(activate, allows, mode, config.mailbox, Locating::of(config));
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
-                boot.defer(move |silo| {
-                    silo.binding()
-                        .$method(Box::pin(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
-                            silo, None, activator, inbox,
-                        )))
-                        .map_err(|_task| Refused)
+                spawn_at_boot(boot, move |silo| {
+                    Box::pin(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
+                        silo, None, activator, inbox,
+                    ))
                 });
                 if mode == Mode::PerKey {
                     boot.on_drain(drain::<I, S>);
@@ -924,10 +931,8 @@ macro_rules! flavor {
                 for (key, grain) in grains {
                     let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                     keys.insert(key.clone(), mailbox);
-                    boot.defer(move |silo| {
-                        silo.binding()
-                            .$method(Box::pin(run_pinned::<G, S>(silo, Some(key), grain, inbox)))
-                            .map_err(|_task| Refused)
+                    spawn_at_boot(boot, move |silo| {
+                        Box::pin(run_pinned::<G, S>(silo, Some(key), grain, inbox))
                     });
                 }
                 Host::pinned(keys, None)
@@ -948,11 +953,7 @@ macro_rules! flavor {
                 $($extra)*
             {
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
-                boot.defer(move |silo| {
-                    silo.binding()
-                        .$method(Box::pin(run_pinned::<G, S>(silo, None, grain, inbox)))
-                        .map_err(|_task| Refused)
-                });
+                spawn_at_boot(boot, move |silo| pinned_task::<G, S>(silo, grain, inbox));
                 Host::pinned(HashMap::new(), Some(mailbox))
             }
 
@@ -1067,11 +1068,8 @@ macro_rules! flavor {
                 for key in keys {
                     let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                     mailboxes.insert(key.clone(), mailbox);
-                    boot.defer(move |silo| {
-                        let pool = run_pool::<G, S>(silo, key, config.members, inbox);
-                        silo.binding()
-                            .$method(Box::pin(pool))
-                            .map_err(|_task| Refused)
+                    spawn_at_boot(boot, move |silo| {
+                        Box::pin(run_pool::<G, S>(silo, key, config.members, inbox))
                     });
                 }
                 Host::pinned(mailboxes, None)
@@ -1201,15 +1199,8 @@ macro_rules! flavor {
                 $($spawner)*
             {
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
-                boot.defer(move |silo| {
-                    silo.binding()
-                        .$method(Box::pin(run_pinned::<Spawner<$task>, S>(
-                            silo,
-                            None,
-                            Spawner::default(),
-                            inbox,
-                        )))
-                        .map_err(|_task| Refused)
+                spawn_at_boot(boot, move |silo| {
+                    Box::pin(run_pinned::<Spawner<$task>, S>(silo, None, Spawner::default(), inbox))
                 });
                 Host::pinned(HashMap::new(), Some(mailbox))
             }
