@@ -2,6 +2,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
@@ -152,6 +153,15 @@ pub struct Claim<B, P> {
     peer: PhantomData<fn() -> P>,
 }
 
+impl<B: fmt::Debug, P> fmt::Debug for Claim<B, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Claim")
+            .field("interface", &self.interface)
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
 impl<B, P> Claim<B, P> {
     /// Claim grain `key` of `interface`.
     pub const fn new(interface: Fingerprint, key: B) -> Self {
@@ -160,15 +170,6 @@ impl<B, P> Claim<B, P> {
             key,
             peer: PhantomData,
         }
-    }
-}
-
-impl<B: fmt::Debug, P> fmt::Debug for Claim<B, P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Claim")
-            .field("interface", &self.interface)
-            .field("key", &self.key)
-            .finish()
     }
 }
 
@@ -206,6 +207,16 @@ pub struct Locate<B, P> {
     peer: PhantomData<fn() -> P>,
 }
 
+impl<B: fmt::Debug, P> fmt::Debug for Locate<B, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Locate")
+            .field("interface", &self.interface)
+            .field("version", &self.version)
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
 impl<B, P> Locate<B, P> {
     /// Look up grain `key` of `interface` for a caller built against
     /// `version`.
@@ -216,16 +227,6 @@ impl<B, P> Locate<B, P> {
             key,
             peer: PhantomData,
         }
-    }
-}
-
-impl<B: fmt::Debug, P> fmt::Debug for Locate<B, P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Locate")
-            .field("interface", &self.interface)
-            .field("version", &self.version)
-            .field("key", &self.key)
-            .finish()
     }
 }
 
@@ -284,13 +285,9 @@ impl<P> Presence<P> {
 
 /// The well-known topic of silo presence for peers of address type `P`, so
 /// that grains can react when, for example, an edge silo comes back.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
 pub struct Silos<P>(PhantomData<fn() -> P>);
-
-impl<P> fmt::Debug for Silos<P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Silos")
-    }
-}
 
 impl<P: 'static> Topic for Silos<P> {
     const NAMESPACE: &'static str = "_teatro.silos";

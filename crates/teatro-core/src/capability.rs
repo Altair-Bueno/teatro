@@ -1,6 +1,7 @@
-use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
+
+use derive_where::derive_where;
 
 use crate::Accepts;
 use crate::Activation;
@@ -41,6 +42,8 @@ pub struct Anywhere;
 
 /// Virtual grains placed on the silo that hosts capability `C` for the same
 /// key, such as a device grain next to that device's bus driver.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
 pub struct NextTo<C>(PhantomData<fn() -> C>);
 
 /// Capabilities: pinned grains reachable only from their own silo, through
@@ -55,12 +58,6 @@ pub struct SiloOnly;
 /// [`Undelivered`](crate::Undelivered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Worker;
-
-impl<C> fmt::Debug for NextTo<C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("NextTo")
-    }
-}
 
 /// Placements whose grains have a single activation in the cluster,
 /// recorded in the directory: the placements of [`Virtual`](crate::Virtual)

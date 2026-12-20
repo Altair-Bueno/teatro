@@ -1,6 +1,6 @@
-use core::fmt;
 use core::future::Future;
 
+use derive_where::derive_where;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 
@@ -20,13 +20,9 @@ pub trait SpawnApi<F: Future<Output = ()> + 'static> {
 }
 
 /// Run the future to completion, detached from the turn that spawned it.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
 pub struct Spawn<F>(pub F);
-
-impl<F> fmt::Debug for Spawn<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Spawn")
-    }
-}
 
 impl<F: Future<Output = ()> + 'static> Message for Spawn<F> {
     const NAME: &'static str = "_teatro.spawn.spawn";

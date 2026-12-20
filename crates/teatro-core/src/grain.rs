@@ -2,9 +2,10 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
-use core::hash::Hasher;
 use core::marker::PhantomData;
 use core::time::Duration;
+
+use derive_where::derive_where;
 
 use crate::InterfaceId;
 use crate::Placement;
@@ -69,6 +70,8 @@ impl<I: Accepts<M>, M: Message> Receives<M> for I {}
 /// Typed reference to one grain.
 ///
 /// Holding an id costs nothing: it neither activates nor locates the grain.
+#[derive_where(Clone, PartialEq, Eq)]
+#[derive_where(Hash; I::Key)]
 pub struct GrainId<I: GrainInterface> {
     key: I::Key,
 }
@@ -82,26 +85,6 @@ impl<I: GrainInterface> GrainId<I> {
     /// The grain key.
     pub const fn key(&self) -> &I::Key {
         &self.key
-    }
-}
-
-impl<I: GrainInterface> Clone for GrainId<I> {
-    fn clone(&self) -> Self {
-        Self::new(self.key.clone())
-    }
-}
-
-impl<I: GrainInterface> PartialEq for GrainId<I> {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-
-impl<I: GrainInterface> Eq for GrainId<I> {}
-
-impl<I: GrainInterface<Key: Hash>> Hash for GrainId<I> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key.hash(state);
     }
 }
 

@@ -11,6 +11,7 @@ publish = false
 postcard = ["dep:postcard", "dep:serde"]
 
 [dependencies]
+derive-where = { workspace = true }
 postcard = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }

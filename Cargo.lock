@@ -3455,6 +3455,7 @@ dependencies = [
 name = "teatro-core"
 version = "0.1.0"
 dependencies = [
+ "derive-where",
  "postcard",
  "serde",
  "teatro-macros",
@@ -3588,6 +3589,7 @@ dependencies = [
 name = "teatro-system"
 version = "0.1.0"
 dependencies = [
+ "derive-where",
  "serde",
  "teatro-core",
  "teatro-macros",

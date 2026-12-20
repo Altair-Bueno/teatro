@@ -11,6 +11,7 @@ publish = false
 serde = ["dep:serde"]
 
 [dependencies]
+derive-where = { workspace = true }
 teatro-core = { workspace = true }
 teatro-macros = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }

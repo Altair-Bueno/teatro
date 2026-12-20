@@ -1,6 +1,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use derive_where::derive_where;
 use teatro_core::GrainId;
 use teatro_core::InterfaceId;
 use teatro_core::Message;
@@ -50,6 +51,8 @@ pub struct ETag(pub u64);
 pub struct Conflict;
 
 /// Load the grain; the reply is `None` if it was never saved.
+#[derive_where(Default, Debug)]
+#[derive_where(skip_inner(Debug))]
 pub struct Load<G>(PhantomData<fn() -> G>);
 
 impl<G> Load<G> {
@@ -57,18 +60,6 @@ impl<G> Load<G> {
     #[must_use]
     pub const fn new() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<G> Default for Load<G> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<G> fmt::Debug for Load<G> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Load")
     }
 }
 
@@ -110,6 +101,14 @@ pub struct Clear<G> {
     grain: PhantomData<fn() -> G>,
 }
 
+impl<G> fmt::Debug for Clear<G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Clear")
+            .field("expected", &self.expected)
+            .finish()
+    }
+}
+
 impl<G> Clear<G> {
     /// Delete the grain if its tag is still `expected`.
     #[must_use]
@@ -118,14 +117,6 @@ impl<G> Clear<G> {
             expected,
             grain: PhantomData,
         }
-    }
-}
-
-impl<G> fmt::Debug for Clear<G> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Clear")
-            .field("expected", &self.expected)
-            .finish()
     }
 }
 

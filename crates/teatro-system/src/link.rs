@@ -3,6 +3,7 @@ use core::num::NonZeroU64;
 use core::num::NonZeroU128;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
@@ -210,6 +211,7 @@ pub enum Fate {
 
 /// What a silo must hear of a frame that did not arrive: frames to receive,
 /// each with its sender, then the loss to report.
+#[derive_where(Default)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aftermath<B, P> {
     /// The notice that the grain moved on, from this silo.
@@ -220,16 +222,6 @@ pub struct Aftermath<B, P> {
     pub redeliver: Option<(P, Frame<B, P>)>,
     /// What to report when nothing else can be done.
     pub lost: Option<Undeliverable<P>>,
-}
-
-impl<B, P> Default for Aftermath<B, P> {
-    fn default() -> Self {
-        Self {
-            forget: None,
-            redeliver: None,
-            lost: None,
-        }
-    }
 }
 
 impl Fate {

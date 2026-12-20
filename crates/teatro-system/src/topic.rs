@@ -1,6 +1,7 @@
 use core::fmt;
 use core::future::Future;
 
+use derive_where::derive_where;
 use teatro_core::Anywhere;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
@@ -51,6 +52,7 @@ pub trait TopicApi<T: Topic> {
 }
 
 /// Publish an item on the stream.
+#[derive_where(Debug, PartialEq, Eq; T::Item)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
     feature = "serde",
@@ -63,20 +65,6 @@ pub trait TopicApi<T: Topic> {
     )
 )]
 pub struct Publish<T: Topic>(pub T::Item);
-
-impl<T: Topic<Item: fmt::Debug>> fmt::Debug for Publish<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Publish").field(&self.0).finish()
-    }
-}
-
-impl<T: Topic<Item: PartialEq>> PartialEq for Publish<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl<T: Topic<Item: Eq>> Eq for Publish<T> {}
 
 impl<T: Topic> Message for Publish<T> {
     const NAME: &'static str = "_teatro.topic.publish";
