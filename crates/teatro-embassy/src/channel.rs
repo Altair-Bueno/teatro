@@ -38,8 +38,19 @@ use teatro_silo::Channels;
 /// sending fails while queued values are still received, and dropping the
 /// receiver drops every queued value. When the token's last sender is gone
 /// it posts to a single-slot `closed` channel, which wakes the receiver to
-/// end once the queue is empty. Every value taken posts to a single-slot
-/// `space` channel, which wakes a sender waiting for room.
+/// end once the queue is empty.
+///
+/// # Reservations
+///
+/// Room is a second channel of `()` tokens, one per free slot, filled when
+/// the channel is made. A permit is a token taken from it: the token goes
+/// back when the receiver takes a value or when the permit is dropped
+/// unused, and a value sent through the permit spends it. Closing and
+/// dropping the receiver post a token to wake a waiting sender, who sees
+/// the channel closed and passes the wake on. The token channel stores `()`,
+/// so it costs the bookkeeping of one embassy channel, the same as the
+/// signalling channel it replaces. Embassy channels keep a single waker, so
+/// senders waiting for room at once wake each other in turn.
 #[derive(Clone, Copy)]
 pub struct EmbassyChannels<const N: usize>;
 
@@ -54,17 +65,16 @@ impl<const N: usize> fmt::Debug for EmbassyChannels<N> {
 struct Queue<T, const N: usize> {
     values: Channel<NoopRawMutex, T, N>,
     closed: Channel<NoopRawMutex, (), 1>,
-    space: Channel<NoopRawMutex, (), 1>,
-    limit: usize,
+    slots: Channel<NoopRawMutex, (), N>,
 }
 
 impl<T, const N: usize> Queue<T, N> {
     fn room(&self) -> usize {
-        self.limit.saturating_sub(self.values.len())
+        self.slots.len()
     }
 
-    fn took(&self) {
-        let _already_signalled = self.space.try_send(());
+    fn give_back(&self) {
+        let _all_slots_free = self.slots.try_send(());
     }
 }
 
@@ -110,14 +120,37 @@ impl<T, const N: usize> fmt::Debug for EmbassyReceiver<T, N> {
 
 impl<T, const N: usize> Drop for EmbassyReceiver<T, N> {
     fn drop(&mut self) {
-        self.queue.took();
+        self.queue.give_back();
+    }
+}
+
+/// Room for one value in an [`EmbassyChannels`] channel, given back when
+/// dropped.
+pub struct EmbassyPermit<'a, T, const N: usize> {
+    sender: &'a EmbassySender<T, N>,
+    armed: bool,
+}
+
+impl<T, const N: usize> fmt::Debug for EmbassyPermit<'_, T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EmbassyPermit")
+    }
+}
+
+impl<T, const N: usize> Drop for EmbassyPermit<'_, T, N> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(queue) = self.sender.0.queue.upgrade()
+        {
+            queue.give_back();
+        }
     }
 }
 
 impl<const N: usize> Channels for EmbassyChannels<N> {
     type Sender<T: 'static> = EmbassySender<T, N>;
     type Receiver<T: 'static> = EmbassyReceiver<T, N>;
-    type Permit<'a, T: 'static> = &'a EmbassySender<T, N>;
+    type Permit<'a, T: 'static> = EmbassyPermit<'a, T, N>;
 
     fn channel<T: 'static>(capacity: Capacity) -> (Self::Sender<T>, Self::Receiver<T>) {
         let limit = match capacity {
@@ -127,9 +160,11 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
         let queue = Rc::new(Queue {
             values: Channel::new(),
             closed: Channel::new(),
-            space: Channel::new(),
-            limit,
+            slots: Channel::new(),
         });
+        for _ in 0..limit {
+            let _within_capacity = queue.slots.try_send(());
+        }
         let open = Rc::new(());
         let senders = Rc::new(Senders {
             queue: Rc::downgrade(&queue),
@@ -144,40 +179,52 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
     }
 
     fn try_send<T: 'static>(sender: &Self::Sender<T>, value: T) -> Result<(), T> {
-        match sender.0.queue() {
-            Some(queue) if queue.room() > 0 => queue
-                .values
-                .try_send(value)
-                .map_err(|TrySendError::Full(value)| value),
-            Some(_) | None => Err(value),
+        let Some(queue) = sender.0.queue() else {
+            return Err(value);
+        };
+        if queue.slots.try_receive().is_err() {
+            return Err(value);
         }
+        queue
+            .values
+            .try_send(value)
+            .map_err(|TrySendError::Full(value)| {
+                queue.give_back();
+                value
+            })
     }
 
     fn reserve<T: 'static>(
         sender: &Self::Sender<T>,
     ) -> impl Future<Output = Option<Self::Permit<'_, T>>> {
         poll_fn(move |cx| {
-            loop {
-                let Some(queue) = sender.0.queue() else {
-                    return Poll::Ready(None);
-                };
-                if queue.room() > 0 {
-                    return Poll::Ready(Some(sender));
-                }
-                if queue.space.poll_receive(cx).is_pending() {
-                    return Poll::Pending;
-                }
+            let Some(queue) = sender.0.queue() else {
+                return Poll::Ready(None);
+            };
+            if queue.slots.poll_receive(cx).is_pending() {
+                return Poll::Pending;
             }
+            if sender.0.queue().is_none() {
+                queue.give_back();
+                return Poll::Ready(None);
+            }
+            Poll::Ready(Some(EmbassyPermit {
+                sender,
+                armed: true,
+            }))
         })
     }
 
-    fn send<T: 'static>(permit: Self::Permit<'_, T>, value: T) {
-        let _closed_meanwhile = Self::try_send(permit, value);
+    fn send<T: 'static>(mut permit: Self::Permit<'_, T>, value: T) {
+        permit.armed = false;
+        if let Some(queue) = permit.sender.0.queue() {
+            let _full_cannot_happen_with_a_token = queue.values.try_send(value);
+        }
     }
 
     fn close<T: 'static>(receiver: &mut Self::Receiver<T>) {
         receiver.open = None;
-        receiver.queue.took();
+        receiver.queue.give_back();
     }
 
     fn room<T: 'static>(sender: &Self::Sender<T>) -> Option<usize> {
@@ -187,7 +234,7 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
     fn try_recv<T: 'static>(receiver: &mut Self::Receiver<T>) -> Option<T> {
         let value = receiver.queue.values.try_receive().ok();
         if value.is_some() {
-            receiver.queue.took();
+            receiver.queue.give_back();
         }
         value
     }
@@ -198,7 +245,7 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
     ) -> Poll<Option<T>> {
         let queue = &receiver.queue;
         if let Poll::Ready(value) = queue.values.poll_receive(cx) {
-            queue.took();
+            queue.give_back();
             return Poll::Ready(Some(value));
         }
         let ended = receiver.open.is_none()

@@ -88,6 +88,7 @@ use core::fmt;
 use core::time::Duration;
 
 pub use channel::EmbassyChannels;
+pub use channel::EmbassyPermit;
 pub use channel::EmbassyReceiver;
 pub use channel::EmbassySender;
 use embassy_time::Instant;

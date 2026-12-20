@@ -12,13 +12,11 @@ fn capacity_is_respected() {
 }
 
 #[test]
-#[ignore = "EmbassyChannels::reserve holds no room: its permit is a borrow of the sender, so room() and try_send() ignore it (src/channel.rs, reserve and send)"]
 fn permits_hold_room() {
     channels::permits_hold_room::<Channels>();
 }
 
 #[test]
-#[ignore = "EmbassyChannels::reserve holds no room: its permit is a borrow of the sender, so room() and try_send() ignore it (src/channel.rs, reserve and send)"]
 fn dropped_permit_gives_room_back() {
     channels::dropped_permit_gives_room_back::<Channels>();
 }
@@ -54,7 +52,6 @@ fn one_sender_arrives_in_order() {
 }
 
 #[test]
-#[ignore = "EmbassyChannels::reserve holds no room: its permit is a borrow of the sender, so room() and try_send() ignore it (src/channel.rs, reserve and send)"]
 fn waiting_senders_are_woken_in_order() {
     channels::waiting_senders_are_woken_in_order::<Channels>();
 }
