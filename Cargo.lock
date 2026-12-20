@@ -3489,6 +3489,7 @@ dependencies = [
  "duplicate",
  "etcd-client",
  "futures-util",
+ "hex",
  "postcard",
  "rcgen",
  "rstest",

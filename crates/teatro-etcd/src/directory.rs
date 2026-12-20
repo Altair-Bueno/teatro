@@ -124,23 +124,10 @@ async fn within<T>(
     answer
 }
 
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| {
-            [
-                char::from(DIGITS[usize::from(byte >> 4)]),
-                char::from(DIGITS[usize::from(byte & 0xf)]),
-            ]
-        })
-        .collect()
-}
-
 fn eligibility(eligible: &Eligible<impl AsRef<[u8]>>) -> String {
     match eligible {
         Eligible::AnyKey => String::from("any"),
-        Eligible::Key(key) => format!("key-{}", hex(key.as_ref())),
+        Eligible::Key(key) => format!("key-{}", hex::encode(key.as_ref())),
     }
 }
 
@@ -177,7 +164,12 @@ impl Keys {
     }
 
     fn claim(&self, interface: Fingerprint, key: &[u8]) -> String {
-        format!("{}/claims/{:016x}/{}", self.base, interface.get(), hex(key))
+        format!(
+            "{}/claims/{:016x}/{}",
+            self.base,
+            interface.get(),
+            hex::encode(key)
+        )
     }
 }
 
@@ -403,11 +395,11 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         ))
         .await?;
         let keys = Keys::new(&config.prefix, &config.cluster);
-        let silo = hex(&me_bytes);
+        let silo = hex::encode(&me_bytes);
         let known_as = cluster
             .name
             .as_deref()
-            .map_or_else(|| silo.clone(), |name| hex(name.as_bytes()));
+            .map_or_else(|| silo.clone(), |name| hex::encode(name.as_bytes()));
         let lease = Lease {
             client: client.clone(),
             id: i64::try_from(entropy() >> 1).map_or(1, |id| id.max(1)),
@@ -653,7 +645,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         if let Some(holder) = first_value(responses.first()) {
             return self.decode(&holder).map(Some);
         }
-        let only = format!("key-{}", hex(key));
+        let only = format!("key-{}", hex::encode(key));
         let eligible: Vec<(u16, &[u8])> = match responses.get(1) {
             Some(TxnOpResponse::Get(found)) => found
                 .kvs()
