@@ -1,15 +1,11 @@
 use alloc::boxed::Box;
 use core::fmt;
 use core::future::Future;
-use core::future::poll_fn;
 use core::hash::Hash;
 use core::marker::PhantomData;
 use core::pin::Pin;
-use core::pin::pin;
 use core::time::Duration;
 
-use futures_util::future::Either;
-use futures_util::future::select;
 use teatro::Accepts;
 use teatro::Activation;
 use teatro::CallInto;
@@ -50,7 +46,6 @@ use teatro::system::Undeliverable;
 
 use crate::activator::ActivatorApi;
 use crate::binding::Binding;
-use crate::binding::Channels as _;
 use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendChannels;
@@ -80,6 +75,7 @@ use crate::host::ReplySender;
 use crate::host::Resolution;
 use crate::host::Resolver;
 use crate::host::Sink;
+use crate::host::recv_within;
 use crate::spawner::spawn_detached;
 
 /// Collects the reply of a turn of a grain of interface `I` on silo `S`,
@@ -514,16 +510,10 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     }
 
     async fn outcome(mut self) -> Result<Reply, NoReply> {
-        let timeout = self
-            .silo
-            .binding()
-            .sleep(self.silo.config().response_timeout);
-        let receiver = &mut self.receiver;
-        let recv = poll_fn(|cx| ChannelsOf::<S>::poll_recv(receiver, cx));
-        let reply = match select(pin!(recv), pin!(timeout)).await {
-            Either::Left((Some(outcome), _)) => outcome,
-            Either::Left((None, _)) | Either::Right(((), _)) => Err(NoReply),
-        };
+        let wait = self.silo.config().response_timeout;
+        let reply = recv_within(self.silo, &mut self.receiver, wait)
+            .await
+            .unwrap_or(Err(NoReply));
         #[cfg(feature = "tracing")]
         self.call
             .record("outcome", if reply.is_ok() { "ok" } else { "no reply" });

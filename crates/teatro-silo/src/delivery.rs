@@ -34,7 +34,7 @@ macro_rules! delivery {
                 encode, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
-            use crate::host::{ChannelsOf, Envelope, Mail, Resolved, Sink, Target};
+            use crate::host::{ChannelsOf, Envelope, Mail, Resolved, Sink, Target, recv_within};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
 
@@ -117,13 +117,7 @@ macro_rules! delivery {
                 });
                 asked.await.ok()?;
                 let wait = until.saturating_sub(silo.binding().now());
-                let answer = pin!(core::future::poll_fn(|cx| {
-                    ChannelsOf::<S>::poll_recv(&mut resolution, cx)
-                }));
-                match select(answer, pin!(silo.binding().sleep(wait))).await {
-                    Either::Left((mailbox, _)) => mailbox,
-                    Either::Right(((), _)) => None,
-                }
+                recv_within(silo, &mut resolution, wait).await
             }
 
             /// Why a value did not reach a grain of `J` on this silo.

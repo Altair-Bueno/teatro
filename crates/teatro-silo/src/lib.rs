@@ -122,6 +122,7 @@ pub use binding::Binding;
 pub use binding::Capacity;
 pub use binding::Channels;
 pub use binding::LocalTask;
+pub use binding::Recv;
 pub use binding::Route;
 pub use binding::SendChannels;
 pub use binding::SendTask;

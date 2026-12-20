@@ -23,7 +23,6 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::pending;
-use core::future::poll_fn;
 use core::future::ready;
 #[cfg(feature = "tracing")]
 use core::num::NonZeroU128;
@@ -32,7 +31,6 @@ use core::pin::pin;
 use core::time::Duration;
 
 use duplicate::duplicate;
-use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
@@ -775,7 +773,7 @@ impl<B: Binding> LocalHandle<Wait, Cx<Kit<B>, PoolApi>> for Member {
         };
         let (started, mut release) = *gate;
         let _test_gone = B::Channels::try_send(&started, request);
-        let _released = poll_fn(|cx| B::Channels::poll_recv(&mut release, cx)).await;
+        let _released = B::Channels::recv(&mut release).await;
         self.turn()
     }
 }
@@ -1289,12 +1287,7 @@ async fn next_start<B: Binding>(
     silo: &'static Kit<B>,
     starts: &mut <B::Channels as Channels>::Receiver<usize>,
 ) -> usize {
-    let started = pin!(poll_fn(|cx| B::Channels::poll_recv(starts, cx)));
-    let timeout = pin!(silo.binding().sleep(RESPONSE_TIMEOUT));
-    let started = match select(started, timeout).await {
-        Either::Left((started, _)) => started,
-        Either::Right(((), _)) => None,
-    };
+    let started = crate::host::recv_within(silo, starts, RESPONSE_TIMEOUT).await;
     assert!(started.is_some(), "no request started in time");
     let Some(request) = started else {
         unreachable!("asserted above");
@@ -2851,9 +2844,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
     ) {
         let reading: LocalTask = Box::pin(async move {
             let client = Client::new(silo);
-            while let Some(Receive { from, frame }) =
-                poll_fn(|cx| B::Channels::poll_recv(&mut frames, cx)).await
-            {
+            while let Some(Receive { from, frame }) = B::Channels::recv(&mut frames).await {
                 let _refused = client.receive_local(from, frame).await;
             }
         });

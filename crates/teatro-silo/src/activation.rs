@@ -73,16 +73,10 @@ macro_rules! flavor {
             type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;
             type Of<G> = <G as teatro::Grain>::Interface;
 
-            async fn recv<I: GrainInterface, S: Silo, R: 'static>(
-                inbox: &mut Inbox<I, S, R>,
-            ) -> Option<Envelope<I, S, R>> {
-                poll_fn(|cx| ChannelsOf::<S>::poll_recv(inbox, cx)).await
-            }
-
             /// Wait until the activation that `after` follows has ended.
             async fn follow<S: Silo>(after: Option<Finished<S>>) {
                 if let Some(mut finished) = after {
-                    let _ended = poll_fn(|cx| ChannelsOf::<S>::poll_recv(&mut finished, cx)).await;
+                    let _ended = ChannelsOf::<S>::recv(&mut finished).await;
                 }
             }
 
@@ -234,7 +228,7 @@ macro_rules! flavor {
                 running.push(turn!(silo, first, query_turn(silo, grain, first)));
                 loop {
                     let next = {
-                        let incoming = pin!(recv(inbox));
+                        let incoming = ChannelsOf::<S>::recv(inbox);
                         match select(running.next(), incoming).await {
                             Either::Left((done, _)) => Either::Left(done),
                             Either::Right((arrived, _)) => Either::Right(arrived),
@@ -821,7 +815,7 @@ macro_rules! flavor {
                 G::Mailbox: From<Mail<Of<G>, S>>,
                 S: Route<Of<G>>,
             {
-                let Some(envelope) = recv(&mut inbox).await else {
+                let Some(envelope) = ChannelsOf::<S>::recv(&mut inbox).await else {
                     return;
                 };
                 let envelope: Turn<G, S> = envelope.into_mailbox();
@@ -895,7 +889,7 @@ macro_rules! flavor {
                 loop {
                     let envelope = match held.take() {
                         Some(envelope) => envelope,
-                        None => match recv(&mut inbox).await {
+                        None => match ChannelsOf::<S>::recv(&mut inbox).await {
                             Some(envelope) => envelope.into_mailbox(),
                             None => return,
                         },
@@ -1106,9 +1100,9 @@ macro_rules! flavor {
                             None => return,
                         }
                     } else if busy.is_empty() {
-                        Either::Right(recv(&mut inbox).await)
+                        Either::Right(ChannelsOf::<S>::recv(&mut inbox).await)
                     } else {
-                        let incoming = pin!(recv(&mut inbox));
+                        let incoming = ChannelsOf::<S>::recv(&mut inbox);
                         match select(busy.next(), incoming).await {
                             Either::Left((member, _)) => Either::Left(member.flatten()),
                             Either::Right((arrived, _)) => Either::Right(arrived),

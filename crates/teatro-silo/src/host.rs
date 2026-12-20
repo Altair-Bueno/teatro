@@ -3,12 +3,14 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 use core::future::Future;
-use core::future::poll_fn;
 use core::hash::Hash;
 use core::pin::Pin;
+use core::pin::pin;
 use core::time::Duration;
 
+use futures_util::future::Either;
 use futures_util::future::join_all;
+use futures_util::future::select;
 use hashbrown::HashMap;
 use teatro::GrainInterface;
 use teatro::Message;
@@ -379,10 +381,23 @@ pub(crate) struct Lineage<S: Silo> {
 
 /// Wait until every holder of the [`Done`] behind `finished` dropped it.
 pub(crate) async fn finished<S: Silo>(mut finished: Finished<S>) {
-    while poll_fn(|cx| ChannelsOf::<S>::poll_recv(&mut finished, cx))
-        .await
-        .is_some()
-    {}
+    while ChannelsOf::<S>::recv(&mut finished).await.is_some() {}
+}
+
+/// Wait for the next value on `receiver` for at most `wait`: `None` once
+/// every sender is gone or `wait` elapsed first.
+pub(crate) fn recv_within<'a, S: Silo, T: 'static>(
+    silo: &S,
+    receiver: &'a mut <ChannelsOf<S> as Channels>::Receiver<T>,
+    wait: Duration,
+) -> impl Future<Output = Option<T>> + use<'a, S, T> {
+    let timeout = silo.binding().sleep(wait);
+    async move {
+        match select(ChannelsOf::<S>::recv(receiver), pin!(timeout)).await {
+            Either::Left((value, _)) => value,
+            Either::Right(((), _)) => None,
+        }
+    }
 }
 
 /// Whether the silo may host the grain `key`, as its placement decides.

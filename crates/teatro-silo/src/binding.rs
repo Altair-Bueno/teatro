@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use core::fmt;
 use core::future::Future;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
@@ -148,6 +149,30 @@ pub trait Channels: 'static {
         receiver: &mut Self::Receiver<T>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<T>>;
+
+    /// Wait for the next value: `None` once every sender is gone.
+    fn recv<T: 'static>(receiver: &mut Self::Receiver<T>) -> Recv<'_, Self, T> {
+        Recv { receiver }
+    }
+}
+
+/// Future of [`Channels::recv`].
+pub struct Recv<'a, C: Channels + ?Sized, T: 'static> {
+    receiver: &'a mut C::Receiver<T>,
+}
+
+impl<C: Channels + ?Sized, T: 'static> fmt::Debug for Recv<'_, C, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Recv")
+    }
+}
+
+impl<C: Channels + ?Sized, T: 'static> Future for Recv<'_, C, T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        C::poll_recv(self.receiver, cx)
+    }
 }
 
 /// [`Channels`] whose ends move between threads, for silos hosting grains
