@@ -36,8 +36,10 @@ use cloud_to_things_cloud::support::Support;
 use teatro::GrainId;
 use teatro::NoReply;
 use teatro::Persistence;
+use teatro::runtime::Postcard;
 use teatro::system::Publish;
 use teatro::system::TopicApi;
+use teatro::testing::CodecCheck;
 use teatro::testing::Stage;
 
 const NOW: Timestamp = Timestamp(Duration::from_mins(29_425_000));
@@ -46,8 +48,10 @@ const HOME: InstallationId = InstallationId(1);
 
 const KITCHEN: DeviceId = DeviceId(9);
 
-fn installation() -> Stage<Installation, Timestamp> {
-    Stage::new(HOME).clock(NOW)
+fn installation() -> Stage<Installation, Timestamp, CodecCheck<Postcard>> {
+    Stage::new(HOME)
+        .clock(NOW)
+        .codec_check(CodecCheck::builder().codec(Postcard).build())
 }
 
 fn device(id: DeviceId) -> GrainId<DeviceApi> {
