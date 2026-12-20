@@ -18,6 +18,7 @@ use async_nats::jetstream::stream::ConsumerError;
 use async_nats::jetstream::stream::RetentionPolicy;
 use async_nats::jetstream::stream::Stream;
 use bytes::Bytes;
+use derive_where::derive_where;
 use duplicate::duplicate;
 use teatro::Activation;
 use teatro::Grain;
@@ -83,16 +84,9 @@ pub type SendDelivery = Pin<Box<dyn Future<Output = bool> + Send>>;
 ///
 /// `F` is [`SendDelivery`] for silos hosting grains on any thread, and
 /// [`LocalDelivery`] for silos keeping them on one.
+#[derive_where(Default)]
 pub struct Known<I: GrainInterface, S: Silo, F> {
     messages: HashMap<Fingerprint, Deliver<I, S, F>>,
-}
-
-impl<I: GrainInterface, S: Silo, F> Default for Known<I, S, F> {
-    fn default() -> Self {
-        Self {
-            messages: HashMap::new(),
-        }
-    }
 }
 
 impl<I: GrainInterface, S: Silo, F> fmt::Debug for Known<I, S, F> {

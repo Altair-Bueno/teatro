@@ -9,6 +9,7 @@ use async_nats::jetstream::kv;
 use async_nats::jetstream::kv::UpdateErrorKind;
 use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use bytes::Bytes;
+use derive_where::derive_where;
 use duplicate::duplicate;
 use teatro::Activation;
 use teatro::Dispatch;
@@ -134,16 +135,9 @@ struct Shared<D> {
 /// replicas on machines that do not fail together, and set the servers'
 /// `sync_interval` to `always` where that is not enough; it makes writes
 /// much slower.
+#[derive_where(Clone)]
 pub struct NatsStore<D> {
     shared: Arc<Shared<D>>,
-}
-
-impl<D> Clone for NatsStore<D> {
-    fn clone(&self) -> Self {
-        Self {
-            shared: Arc::clone(&self.shared),
-        }
-    }
 }
 
 impl<D> fmt::Debug for NatsStore<D> {

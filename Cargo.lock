@@ -3537,6 +3537,7 @@ dependencies = [
  "async-nats",
  "bon",
  "bytes",
+ "derive-where",
  "duplicate",
  "etcd-client",
  "futures-util",
@@ -3660,6 +3661,7 @@ name = "teatro-turso"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "derive-where",
  "duplicate",
  "futures-executor",
  "futures-util",

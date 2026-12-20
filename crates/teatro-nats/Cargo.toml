@@ -24,6 +24,7 @@ async-nats = { workspace = true, features = [
   "server_2_14",
 ] }
 bon = { workspace = true }
+derive-where = { workspace = true }
 duplicate = { workspace = true }
 bytes = { workspace = true, features = ["std", "serde"] }
 futures-util = { workspace = true, features = ["std"] }
