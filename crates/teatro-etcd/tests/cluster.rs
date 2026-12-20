@@ -931,6 +931,11 @@ async fn claims(endpoint: &str, cluster: &str) -> usize {
     let mut etcd = etcd_client::Client::connect([endpoint], None)
         .await
         .unwrap();
+    claims_through(&mut etcd, cluster).await
+}
+
+/// How many claims `cluster` holds, asking through `etcd`.
+async fn claims_through(etcd: &mut etcd_client::Client, cluster: &str) -> usize {
     let options = etcd_client::GetOptions::new().with_prefix();
     etcd.get(format!("/teatro/{cluster}/claims/"), Some(options))
         .await
@@ -969,6 +974,9 @@ impl Probed {
 }
 
 async fn probe_until_lapsed(left: Client<Pool>, endpoint: &str, cluster: &str) -> Probed {
+    let mut etcd = etcd_client::Client::connect([endpoint], None)
+        .await
+        .unwrap();
     let started = Instant::now();
     let (answers, mut answered) = mpsc::unbounded_channel();
     let mut lapsed = None;
@@ -984,7 +992,7 @@ async fn probe_until_lapsed(left: Client<Pool>, endpoint: &str, cluster: &str) -
                 started.elapsed() < Duration::from_secs(30),
                 "the claims never lapsed"
             );
-            if claims(endpoint, cluster).await == 0 {
+            if claims_through(&mut etcd, cluster).await == 0 {
                 lapsed = Some(started.elapsed());
             }
         } else {
