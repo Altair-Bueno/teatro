@@ -49,6 +49,7 @@ use teatro::system::Schedule;
 use teatro::system::SetReminder;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro_fixtures::Patience;
 use teatro_fixtures::Scratch;
 use teatro_fixtures::ScratchSetup;
 use teatro_silo::Binding as _;
@@ -499,14 +500,13 @@ impl Started {
     }
 
     /// Whether `check` holds within ten seconds.
-    async fn eventually<F: Future<Output = bool>>(&self, mut check: impl FnMut() -> F) -> bool {
-        for _ in 0..500 {
-            if check().await {
-                return true;
-            }
-            self.sleep(Duration::from_millis(20)).await;
-        }
-        false
+    async fn eventually<F: Future<Output = bool>>(&self, check: impl FnMut() -> F) -> bool {
+        Patience::builder()
+            .within(Duration::from_secs(10))
+            .every(Duration::from_millis(20))
+            .build()
+            .eventually_after(|span| self.sleep(span), check)
+            .await
     }
 }
 

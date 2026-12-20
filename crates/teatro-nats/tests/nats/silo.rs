@@ -25,6 +25,7 @@ use teatro::system::TopicApi;
 use teatro::system::Undeliverable;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
+use teatro_fixtures::Patience;
 use teatro_nats::DirectoryConfig;
 use teatro_nats::Firings;
 use teatro_nats::Known;
@@ -486,14 +487,13 @@ where
     awaiting.reply().await
 }
 
-pub(crate) async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
-    for _ in 0..500 {
-        if check().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    false
+pub(crate) async fn eventually<F: Future<Output = bool>>(check: impl FnMut() -> F) -> bool {
+    Patience::builder()
+        .within(Duration::from_secs(10))
+        .every(Duration::from_millis(20))
+        .build()
+        .eventually(check)
+        .await
 }
 
 pub(crate) fn encoded(key: u32) -> Bytes {

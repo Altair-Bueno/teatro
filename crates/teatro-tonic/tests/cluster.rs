@@ -63,6 +63,7 @@ use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Transmit;
 use teatro::system::Undeliverable;
+use teatro_fixtures::eventually;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -822,16 +823,6 @@ async fn advertised(client: Client<Node>, asking: &Peer) -> bool {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    false
-}
-
-async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
-    for _ in 0..200 {
-        if check().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     false
 }

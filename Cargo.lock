@@ -3602,6 +3602,7 @@ dependencies = [
  "postcard",
  "serde",
  "teatro",
+ "teatro-fixtures",
  "teatro-silo",
  "teatro-std",
  "tokio",

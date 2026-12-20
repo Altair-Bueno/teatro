@@ -13,6 +13,12 @@ pub struct Patience {
     pub every: Duration,
 }
 
+/// Whether `check` holds within the default [`Patience`]: two seconds, checked
+/// every five milliseconds.
+pub async fn eventually<F: Future<Output = bool>>(check: impl FnMut() -> F) -> bool {
+    Patience::builder().build().eventually(check).await
+}
+
 impl Patience {
     /// How many times the condition is checked.
     fn attempts(&self) -> u128 {

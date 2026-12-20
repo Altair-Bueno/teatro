@@ -35,6 +35,7 @@ use teatro::system::SubscribersApi;
 use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
+use teatro_fixtures::eventually;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -534,17 +535,6 @@ async fn say(client: Client<Pool>, stream: u32, item: u32) {
         .await
         .unwrap();
     assert_eq!(said.reply().await, Ok(()));
-}
-
-/// Wait until `check` holds, for up to two seconds.
-async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
-    for _ in 0..400 {
-        if check().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    false
 }
 
 /// What listener `key` heard, sorted: topics do not keep the order of their

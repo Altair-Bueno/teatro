@@ -1,9 +1,6 @@
 //! Topics and virtual grains hosted through the bundled helpers, on both
 //! bindings.
 
-use core::future::Future;
-use core::time::Duration;
-
 use teatro::Anywhere;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -12,6 +9,7 @@ use teatro::LocalDispatch;
 use teatro::NoReply;
 use teatro::system::Delivery;
 use teatro::system::Topic;
+use teatro_fixtures::eventually;
 
 enum Chatter {}
 
@@ -117,16 +115,6 @@ impl Grain for Lamp {
 }
 
 impl teatro::Virtual for Lamp {}
-
-async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
-    for _ in 0..400 {
-        if check().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    false
-}
 
 macro_rules! suite {
     (

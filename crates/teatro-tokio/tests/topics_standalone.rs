@@ -27,6 +27,7 @@ use teatro::system::SubscribersApi;
 use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
+use teatro_fixtures::eventually;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cx;
@@ -267,16 +268,6 @@ async fn say(client: Client<Lone>, stream: u32, item: u32) {
         .await
         .unwrap();
     assert_eq!(said.reply().await, Ok(()));
-}
-
-async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
-    for _ in 0..400 {
-        if check().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    false
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

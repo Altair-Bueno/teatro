@@ -37,6 +37,7 @@ use teatro::system::Undeliverable;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
 use teatro_fixtures::Etcd as EtcdServer;
+use teatro_fixtures::Patience;
 use teatro_fixtures::Scratch;
 use teatro_fixtures::ScratchSetup;
 use teatro_fixtures::etcd;
@@ -334,14 +335,13 @@ async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
 }
 
 /// Whether `check` held within [`PATIENCE`].
-async fn eventually<F: Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
-    tokio::time::timeout(PATIENCE, async {
-        while !check().await {
-            tokio::time::sleep(POLL_EVERY).await;
-        }
-    })
-    .await
-    .is_ok()
+async fn eventually<F: Future<Output = bool>>(check: impl FnMut() -> F) -> bool {
+    Patience::builder()
+        .within(PATIENCE)
+        .every(POLL_EVERY)
+        .build()
+        .eventually(check)
+        .await
 }
 
 /// A silo that only calls tallies, one that hosted tally 4 until it

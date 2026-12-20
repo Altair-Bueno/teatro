@@ -16,6 +16,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
+teatro-fixtures = { workspace = true }
 teatro-silo = { workspace = true, features = ["conformance"] }
 duplicate = { workspace = true }
 futures-executor = { workspace = true, features = ["std"] }
