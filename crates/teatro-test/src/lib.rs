@@ -26,6 +26,7 @@ mod expect;
 mod host;
 mod script;
 mod stage;
+mod wire;
 
 pub use context::StageCx;
 pub use script::Due;
@@ -39,3 +40,9 @@ pub use stage::Shared;
 pub use stage::Slot;
 pub use stage::Stage;
 pub use stage::Turn;
+pub use wire::Carries;
+pub use wire::CarriesMail;
+pub use wire::CarriesRequest;
+pub use wire::CodecCheck;
+pub use wire::CodecPlacement;
+pub use wire::Unchecked;

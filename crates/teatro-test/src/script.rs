@@ -289,6 +289,11 @@ impl Script {
         }
     }
 
+    /// Fail the turn with `failure`.
+    pub(crate) fn fail(&mut self, failure: String) {
+        self.failures.push(failure);
+    }
+
     /// Everything that went wrong in the turn, including the requests it
     /// was expected to make and did not, and forget the turn.
     pub(crate) fn finish(&mut self) -> Vec<String> {

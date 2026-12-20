@@ -3610,9 +3610,11 @@ dependencies = [
 name = "teatro-test"
 version = "0.1.0"
 dependencies = [
+ "bon",
  "derive-where",
  "duplicate",
  "pollster",
+ "serde",
  "teatro",
  "teatro-core",
  "teatro-system",

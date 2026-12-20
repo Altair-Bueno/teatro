@@ -67,7 +67,7 @@ fn satisfying<M>(predicate: impl Fn(&M) -> bool) -> impl Fn(&M) -> Result<(), St
     }
 }
 
-impl<G: Grain, T, M: Message, Req> Turn<'_, G, T, M, Req> {
+impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
     /// Answer every request `filter` accepts that no expectation matches:
     /// sends and subscriptions are taken, calls whose reply is `()` succeed
     /// and other calls get [`NoReply`]. `|_| true` accepts everything.

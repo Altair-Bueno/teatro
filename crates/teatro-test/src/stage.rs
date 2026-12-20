@@ -31,6 +31,9 @@ use teatro_core::runtime::Respond;
 use crate::context::StageCx;
 use crate::script::Due;
 use crate::script::unit;
+use crate::wire::CarriesRequest;
+use crate::wire::CodecCheck;
+use crate::wire::Unchecked;
 
 /// One grain, run turn by turn against a [`StageCx`] that answers what the
 /// grain asks of it with what each turn expects.
@@ -39,9 +42,9 @@ use crate::script::unit;
 /// [`Default`](Stage::new) or from [a given value](Stage::with), and keeps
 /// the grain across turns as an activation does.
 #[derive(Debug)]
-pub struct Stage<G: Grain, T = ()> {
+pub struct Stage<G: Grain, T = (), W = Unchecked> {
     grain: G,
-    cx: StageCx<G, T>,
+    cx: StageCx<G, T, W>,
 }
 
 impl<G: Grain + Default> Stage<G> {
@@ -58,15 +61,74 @@ impl<G: Grain> Stage<G> {
     pub fn with(grain: G, key: <G::Interface as GrainInterface>::Key) -> Self {
         Self {
             grain,
-            cx: StageCx::new(key, ()),
+            cx: StageCx::new(key, (), Unchecked),
         }
     }
 }
 
 impl<G: Grain, T> Stage<G, T> {
+    /// Pass everything the grain sends or receives that could cross a silo
+    /// through the codec of `check`, as a cluster would: the messages and
+    /// keys it sends and the replies it gets to grains other silos may host,
+    /// what its reminders store, and the messages of its own interface it
+    /// takes with [`on`](Self::on) and its replies to them. A turn fails,
+    /// naming the type, when one cannot be encoded, does not fit
+    /// [`frame_limit`](CodecCheck::frame_limit) or does not decode back;
+    /// what the grain and the turn's expectations see is the decoded copy.
+    ///
+    /// `#[local]` messages, [`SiloOnly`](teatro_core::SiloOnly)
+    /// capabilities and the grain's interface when it is one, timers, and
+    /// turns run with [`deliver`](Self::deliver) or
+    /// [`fire`](Self::fire) are never checked. The turns that check require
+    /// the codec to encode what they check, as a silo's context does.
+    ///
+    /// ```
+    /// use serde::{Deserialize, Serialize};
+    /// use teatro::runtime::Postcard;
+    /// use teatro_test::{CodecCheck, Stage};
+    ///
+    /// #[teatro::interface(
+    ///     name = "doc.lamp",
+    ///     version = 1,
+    ///     key = u8,
+    ///     placement = teatro::Anywhere,
+    ///     derive(Debug, PartialEq, Serialize, Deserialize),
+    /// )]
+    /// trait LampApi {
+    ///     fn switch(on: bool) -> bool;
+    /// }
+    ///
+    /// #[derive(Default, teatro::LocalDispatch)]
+    /// struct Lamp(bool);
+    ///
+    /// impl teatro::Grain for Lamp {
+    ///     type Interface = LampApi;
+    ///     type Error = teatro::NoReply;
+    /// }
+    ///
+    /// impl<C> teatro::LocalHandle<Switch, C> for Lamp {
+    ///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<bool, teatro::NoReply> {
+    ///         Ok(core::mem::replace(&mut self.0, on))
+    ///     }
+    /// }
+    ///
+    /// let mut stage = Stage::<Lamp>::new(1)
+    ///     .codec_check(CodecCheck::builder().codec(Postcard).frame_limit(16).build());
+    /// stage.on(Switch { on: true }).replies(false).run();
+    /// ```
+    #[must_use]
+    pub fn codec_check<D>(self, check: CodecCheck<D>) -> Stage<G, T, CodecCheck<D>> {
+        Stage {
+            grain: self.grain,
+            cx: self.cx.with_wire(check),
+        }
+    }
+}
+
+impl<G: Grain, T, W> Stage<G, T, W> {
     /// Let the grain's clock read `now`.
     #[must_use]
-    pub fn clock<U>(self, now: U) -> Stage<G, U> {
+    pub fn clock<U>(self, now: U) -> Stage<G, U, W> {
         Stage {
             grain: self.grain,
             cx: self.cx.at(now),
@@ -90,17 +152,36 @@ impl<G: Grain, T> Stage<G, T> {
 
     /// Prepare a turn that hands the grain `msg`, of its own interface.
     #[track_caller]
-    pub fn on<M>(&mut self, msg: M) -> Turn<'_, G, T, M>
+    pub fn on<M>(
+        &mut self,
+        msg: M,
+    ) -> Turn<'_, G, T, M, <G::Interface as GrainInterface>::Request, W>
     where
         M: Message,
         <G::Interface as GrainInterface>::Request: From<M>,
+        W: CarriesRequest<G::Interface, M> + Clone + Send,
     {
-        Turn {
+        let request = <G::Interface as GrainInterface>::Request::from(msg);
+        let carried = self.cx.wire.carry_request(self.cx.id().key(), request);
+        let (request, crossed) = carried.unwrap_or_else(|(request, why)| {
+            self.cx.script.fail(why);
+            (request, false)
+        });
+        let wire = self.cx.wire.clone();
+        let turn = Turn {
             stage: self,
-            request: Request::Given(<G::Interface as GrainInterface>::Request::from(msg)),
+            request: Request::Given(request),
             checks: Vec::new(),
             label: format!("`{}`", M::NAME),
             at: Location::caller(),
+        };
+        if crossed {
+            turn.check(move |ran| match &ran.result {
+                Ok(reply) => wire.carry_reply(reply),
+                Err(_) => None,
+            })
+        } else {
+            turn
         }
     }
 
@@ -110,7 +191,7 @@ impl<G: Grain, T> Stage<G, T> {
     ///
     /// [`Activated`]: teatro_core::Activated
     #[track_caller]
-    pub fn deliver<M, N>(&mut self, msg: M) -> Turn<'_, G, T, M, G::Mailbox>
+    pub fn deliver<M, N>(&mut self, msg: M) -> Turn<'_, G, T, M, G::Mailbox, W>
     where
         G: Interfaces<Implements: Pick<M, N>>,
         M: Message,
@@ -136,7 +217,10 @@ impl<G: Grain, T> Stage<G, T> {
     ///
     /// If no expected turn set `due`.
     #[track_caller]
-    pub fn fire(&mut self, due: impl Into<Due>) -> Turn<'_, G, T, Fired> {
+    pub fn fire(
+        &mut self,
+        due: impl Into<Due>,
+    ) -> Turn<'_, G, T, Fired, <G::Interface as GrainInterface>::Request, W> {
         let due = due.into();
         let Some(request) = self.cx.script.timers.fire(due) else {
             fail(&[format!("no {due} was set")])
@@ -219,15 +303,16 @@ pub struct Turn<
     T,
     M: Message,
     Q = <<G as Grain>::Interface as GrainInterface>::Request,
+    W = Unchecked,
 > {
-    pub(crate) stage: &'s mut Stage<G, T>,
+    pub(crate) stage: &'s mut Stage<G, T, W>,
     request: Request<Q>,
     checks: Vec<Check<'s, M::Reply, G::Error>>,
     label: String,
     at: &'static Location<'static>,
 }
 
-impl<G: Grain, T, M: Message, Q> fmt::Debug for Turn<'_, G, T, M, Q> {
+impl<G: Grain, T, M: Message, Q, W> fmt::Debug for Turn<'_, G, T, M, Q, W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Turn")
             .field("message", &M::NAME)
@@ -235,8 +320,8 @@ impl<G: Grain, T, M: Message, Q> fmt::Debug for Turn<'_, G, T, M, Q> {
     }
 }
 
-impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
-    pub(crate) const fn cx(&mut self) -> &mut StageCx<G, T> {
+impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
+    pub(crate) const fn cx(&mut self) -> &mut StageCx<G, T, W> {
         &mut self.stage.cx
     }
 
@@ -314,7 +399,7 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     #[track_caller]
     pub fn run<F>(self) -> Ran<M::Reply, G::Error>
     where
-        G: Drive<StageCx<G, T>, Slot, F, Mailbox: From<Q>>,
+        G: Drive<StageCx<G, T, W>, Slot, F, Mailbox: From<Q>>,
     {
         let (label, at) = (self.label.clone(), self.at);
         match pin!(self.run_async()).poll(&mut Context::from_waker(Waker::noop())) {
@@ -337,7 +422,7 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     /// As [`run`](Self::run), except that waiting is no failure.
     pub async fn run_async<F>(self) -> Ran<M::Reply, G::Error>
     where
-        G: Drive<StageCx<G, T>, Slot, F, Mailbox: From<Q>>,
+        G: Drive<StageCx<G, T, W>, Slot, F, Mailbox: From<Q>>,
     {
         let Self {
             stage,
@@ -413,7 +498,7 @@ impl<'s, G: Grain, T, M: Message, Q> Turn<'s, G, T, M, Q> {
     #[track_caller]
     pub fn hands_back<F>(self)
     where
-        G: Drive<StageCx<G, T>, Slot, F, Mailbox: From<Q>>,
+        G: Drive<StageCx<G, T, W>, Slot, F, Mailbox: From<Q>>,
     {
         let Self {
             stage,

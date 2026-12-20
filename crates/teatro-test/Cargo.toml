@@ -9,6 +9,7 @@ description = "Run one grain's turns against a scripted context"
 publish = false
 
 [dependencies]
+bon = { workspace = true }
 derive-where = { workspace = true }
 duplicate = { workspace = true }
 teatro-core = { workspace = true }
@@ -18,5 +19,6 @@ teatro-system = { workspace = true }
 workspace = true
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["macros"] }
 pollster = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+teatro = { workspace = true, features = ["macros", "postcard"] }
