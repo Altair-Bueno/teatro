@@ -1,3 +1,5 @@
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
@@ -17,18 +19,23 @@ use teatro::SiloOnly;
 
 use super::BufferOf;
 use super::Decoder;
+use super::PeerOf;
 use crate::binding::Binding as _;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::context::Cx;
 use crate::host::ChannelsOf;
+use crate::host::Reply;
 use crate::host::ReplySender;
 
-/// The calls a silo awaits from other silos: callers register each before
-/// its frame leaves, and the silo's ingress files each reply here.
+/// The calls a silo awaits from other silos, and the requests on their way
+/// to each peer: callers register each call before its frame leaves, and
+/// the silo's ingress files each reply here; senders take a place among
+/// the requests in flight to a peer before their frame leaves, and links
+/// give it back once the peer took the frame or did not.
 ///
-/// Both go through the same mailbox, so a call is always registered before
-/// its reply arrives.
+/// Calls and their replies go through the same mailbox, so a call is always
+/// registered before its reply arrives.
 #[teatro::interface(name = "_teatro.calls", version = 1, key = (), placement = SiloOnly)]
 pub trait CallsApi<S: Silo> {
     #[accepts]
@@ -40,6 +47,12 @@ pub trait CallsApi<S: Silo> {
     #[accepts]
     #[local]
     fn forget(_: Forget);
+    #[accepts]
+    #[local]
+    fn board(_: Board<S>);
+    #[accepts]
+    #[local]
+    fn land(_: Land<PeerOf<S>>);
 }
 
 /// A call `id` is about to leave: its reply, decoded with `decode`, goes to
@@ -85,6 +98,44 @@ pub struct Forget {
     pub id: u64,
 }
 
+/// A request is about to leave for `peer`: once fewer than the silo allows
+/// are on their way there, `grant` hears so, and the request takes a place
+/// among them until a [`Land`] for `peer` gives it back. A sender that stops
+/// waiting closes `grant`, and one that was granted a place it does not use
+/// lands it.
+#[derive(Message)]
+#[message(name = "_teatro.calls.board", reply = ())]
+pub struct Board<S: Silo> {
+    /// The peer the request goes to.
+    pub peer: PeerOf<S>,
+    /// Where the place is granted.
+    pub grant: ReplySender<S>,
+}
+
+impl<S: Silo> fmt::Debug for Board<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Board")
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A request that took a place on its way to `peer` arrived there, or
+/// never will: the next request waiting for `peer` takes its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
+#[message(name = "_teatro.calls.land", reply = (), bounds(P: 'static))]
+pub struct Land<P> {
+    /// The peer the request went to.
+    pub peer: P,
+}
+
+/// The requests on their way to one peer, and the senders waiting for a
+/// place among them.
+struct Lane<S: Silo> {
+    flying: usize,
+    waiting: VecDeque<ReplySender<S>>,
+}
+
 struct Pending<S: Silo> {
     reply: ReplySender<S>,
     decode: Decoder<S>,
@@ -96,12 +147,15 @@ struct Pending<S: Silo> {
 pub struct Calls<S: Silo> {
     pending: HashMap<u64, Pending<S>>,
     capacity: Option<usize>,
+    lanes: HashMap<PeerOf<S>, Lane<S>>,
+    in_flight: Option<usize>,
 }
 
 impl<S: Silo> fmt::Debug for Calls<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Calls")
             .field("pending", &self.pending.len())
+            .field("lanes", &self.lanes.len())
             .finish_non_exhaustive()
     }
 }
@@ -114,11 +168,46 @@ impl<S: Silo> Grain for Calls<S> {
 impl<S: Silo> Pinned for Calls<S> {}
 
 impl<S: Silo> Calls<S> {
-    /// No call awaited yet, and at most `capacity` at once.
-    pub(crate) fn new(capacity: Option<usize>) -> Self {
+    /// No call awaited yet, and at most `capacity` at once; nothing on its
+    /// way to a peer yet, and at most `in_flight` requests to each at once.
+    pub(crate) fn new(capacity: Option<usize>, in_flight: Option<usize>) -> Self {
         Self {
             pending: HashMap::new(),
             capacity,
+            lanes: HashMap::new(),
+            in_flight,
+        }
+    }
+
+    /// Give a place to `grant`, unless its sender stopped waiting.
+    fn granted(grant: &ReplySender<S>) -> bool {
+        ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(())))).is_ok()
+    }
+
+    fn board(&mut self, Board { peer, grant }: Board<S>) {
+        let lane = self.lanes.entry(peer).or_insert_with(|| Lane {
+            flying: 0,
+            waiting: VecDeque::new(),
+        });
+        if self.in_flight.is_some_and(|most| lane.flying >= most) {
+            lane.waiting.push_back(grant);
+        } else if Self::granted(&grant) {
+            lane.flying += 1;
+        }
+    }
+
+    fn land(&mut self, Land { peer }: Land<PeerOf<S>>) {
+        let Some(lane) = self.lanes.get_mut(&peer) else {
+            return;
+        };
+        while let Some(grant) = lane.waiting.pop_front() {
+            if Self::granted(&grant) {
+                return;
+            }
+        }
+        lane.flying = lane.flying.saturating_sub(1);
+        if lane.flying == 0 {
+            self.lanes.remove(&peer);
         }
     }
 
@@ -205,6 +294,34 @@ macro_rules! handlers {
                 cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 self.answer(cx.silo(), msg);
+                ready(Ok(()))
+            }
+        }
+
+        impl<S: Silo> $handle<Board<S>, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                msg: Board<S>,
+                _: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.board(msg);
+                ready(Ok(()))
+            }
+        }
+
+        impl<S: Silo> $handle<Land<PeerOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                msg: Land<PeerOf<S>>,
+                _: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.land(msg);
                 ready(Ok(()))
             }
         }

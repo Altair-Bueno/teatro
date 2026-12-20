@@ -160,6 +160,9 @@ pub(crate) struct Plan {
     /// [`nats_directory`] says and giving up on a request after half a
     /// [`LEASE`].
     pub(crate) directory: Option<(DirectoryConfig, Duration)>,
+    /// How the silo hosts its tallies, rather than as [`HostConfig`]
+    /// defaults.
+    pub(crate) tallies: Option<HostConfig>,
 }
 
 /// What the silos of a cluster share besides NATS links and reminders.
@@ -344,7 +347,7 @@ pub(crate) fn session() -> Duration {
     cluster.lease + directory.ttl_margin
 }
 
-fn cluster() -> ClusterConfig {
+pub(crate) fn cluster() -> ClusterConfig {
     ClusterConfig::builder()
         .frame_limit(4 << 20)
         .lease(LEASE)
@@ -387,6 +390,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         watcher,
         cluster: joins,
         directory: settings,
+        tallies: tally_host,
     } = plan;
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
         .await
@@ -423,9 +427,9 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let mut exposed = Exposed::new();
     let tallies = if hosts {
         shared::expose::<TallyApi, Node>(&mut exposed);
-        shared::host_virtual::<Tally, _>(&mut boot, config())
+        shared::host_virtual::<Tally, _>(&mut boot, tally_host.unwrap_or_default())
     } else {
-        shared::host_remote::<TallyApi, _>(&mut boot, config())
+        shared::host_remote::<TallyApi, _>(&mut boot, tally_host.unwrap_or_default())
     };
     let joining = Joining {
         me,

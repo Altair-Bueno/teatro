@@ -13,10 +13,12 @@ use core::fmt;
 use core::hash::Hash;
 
 pub use calls::Answer;
+pub use calls::Board;
 pub use calls::Calls;
 pub use calls::CallsApi;
 pub use calls::Expect;
 pub use calls::Forget;
+pub use calls::Land;
 pub use ingress::Exposed;
 pub use ingress::Ingress;
 pub(crate) use ingress::local;
@@ -339,6 +341,7 @@ pub struct Network<S: Silo> {
     pub(crate) entropy: fn() -> u64,
     pub(crate) frame_limit: usize,
     pub(crate) max_forwards: u8,
+    pub(crate) in_flight: crate::binding::Capacity,
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,
@@ -388,6 +391,18 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
     silo: &'static S,
 ) -> Option<&'static Host<J, S, crate::host::Mail<J, S>>> {
     Some(crate::binding::Route::<J>::host(silo))
+}
+
+/// Whether a frame of `kind` that `silo` sends takes a place among the
+/// requests on their way to its peer: requests do while the silo bounds
+/// them, answers never, so that no answer waits behind the requests a grain
+/// awaiting it holds up.
+pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
+    use teatro::system::Kind;
+    matches!(kind, Kind::Send | Kind::Call(_) | Kind::Delivery)
+        && silo
+            .network()
+            .is_some_and(|network| network.in_flight.limit().is_some())
 }
 
 /// The silo's links.

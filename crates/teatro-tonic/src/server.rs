@@ -13,6 +13,8 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
@@ -170,8 +172,10 @@ impl Listener {
     /// Serve frames from peers to `silo` until `shutdown` resolves.
     ///
     /// Frames for an earlier incarnation of this silo are answered with
-    /// `FAILED_PRECONDITION`, and frames the silo cannot take in time with
-    /// `RESOURCE_EXHAUSTED`.
+    /// `FAILED_PRECONDITION`. Every other frame is answered once the silo
+    /// took it, as [`Client::receive`] says: once the mailbox of the grain
+    /// it is for holds it, or with `RESOURCE_EXHAUSTED` when the silo
+    /// [declined](teatro_silo::Declined) it.
     ///
     /// # Errors
     ///
@@ -187,6 +191,8 @@ impl Listener {
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
     {
         let incarnation = self.me.incarnation;
         self.run(Ingress { silo, incarnation }, shutdown).await
@@ -311,6 +317,8 @@ where
     <S::Binding as Binding>::Sleep: Send,
     Envelope<IngressApi<Bytes, Peer>, S>: Send,
     Mailbox<IngressApi<Bytes, Peer>, S>: Send,
+    ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
 {
     async fn deliver(&self, request: Request<Delivery>) -> Result<Response<Accepted>, Status> {
         let (from, frame) = open(request.into_inner(), self.incarnation)?;

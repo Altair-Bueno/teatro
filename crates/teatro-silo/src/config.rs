@@ -117,7 +117,14 @@ pub struct ClusterConfig {
     /// calls beyond it never receive one.
     #[builder(default = Capacity::Unbounded)]
     pub pending_calls: Capacity,
-    /// Mailbox of the grain that files replies from other silos.
+    /// How many requests may be on their way to one peer at once, until
+    /// the peer took each into its grain's mailbox or refused it. A sender
+    /// beyond it waits for one of them to land, until its message's
+    /// deadline or the response timeout.
+    #[builder(default = Capacity::from_const(64))]
+    pub in_flight: Capacity,
+    /// Mailbox of the grain that files replies from other silos and keeps
+    /// count of the requests on their way to each peer.
     #[builder(default = Capacity::Unbounded)]
     pub calls_mailbox: Capacity,
     /// Mailbox of the grain that takes the frames links receive.

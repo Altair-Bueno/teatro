@@ -15,7 +15,6 @@ use teatro::Grain;
 use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Pinned;
-use teatro::system::Aftermath;
 use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
@@ -23,12 +22,14 @@ use teatro::system::LinkApi;
 use teatro::system::Refused;
 use teatro::system::Transmit;
 use teatro_silo::Binding;
-use teatro_silo::Capacity;
+use teatro_silo::CallsApi;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 use teatro_silo::Spawn;
@@ -55,18 +56,16 @@ struct Report {
     unreachable: bool,
 }
 
-/// The connection to one peer, and the frames on their way to it.
+/// The connection to one peer.
 #[derive(Debug)]
 struct Route {
     client: LinkClient<Channel>,
-    in_flight: usize,
     unreachable_since: Option<Duration>,
 }
 
 /// How links reach their peers.
 #[derive(Debug, Clone)]
 struct Reach {
-    in_flight: Capacity,
     max_message: usize,
     connect_timeout: Option<Duration>,
     keepalive: Option<Duration>,
@@ -79,12 +78,12 @@ struct Reach {
 /// every peer, connecting to each on first use.
 ///
 /// A frame is handed to a task that delivers it, and [`Transmit`] is
-/// answered as soon as that task started. Frames are refused while a peer
-/// has as many frames on their way as its settings allow, and for a while
-/// after it could not be reached. When a call's frame turns out not to
-/// arrive, the silo learns the call has no reply; when the peer restarted
-/// since the frame was addressed, the silo also forgets that the grain
-/// lived there.
+/// answered as soon as that task started. Frames are refused for a while
+/// after a peer could not be reached. The task tells the silo how the frame
+/// fared once the peer answered, which it does once the grain's mailbox
+/// took the frame: when a call's frame turns out not to arrive, the silo
+/// learns the call has no reply; when the peer restarted since the frame
+/// was addressed, the silo also forgets that the grain lived there.
 ///
 /// It serves silos hosting grains on any thread, pinned with
 /// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
@@ -123,7 +122,6 @@ impl TonicLink {
         Self {
             me,
             reach: Reach {
-                in_flight: settings.in_flight,
                 max_message: settings.max_message,
                 connect_timeout: settings.connect_timeout,
                 keepalive: settings.keepalive,
@@ -144,7 +142,6 @@ impl TonicLink {
         }) = self.reports.try_recv()
         {
             if let Some(route) = self.routes.get_mut(&endpoint) {
-                route.in_flight = route.in_flight.saturating_sub(1);
                 route.unreachable_since = unreachable.then_some(now);
             }
         }
@@ -169,7 +166,6 @@ impl TonicLink {
             .max_encoding_message_size(self.reach.max_message);
         Some(Route {
             client,
-            in_flight: 0,
             unreachable_since: None,
         })
     }
@@ -195,14 +191,6 @@ impl TonicLink {
         {
             return Err(Refused);
         }
-        if self
-            .reach
-            .in_flight
-            .limit()
-            .is_some_and(|most| route.in_flight >= most)
-        {
-            return Err(Refused);
-        }
         let departure = Departure {
             client: route.client.clone(),
             me: self.me.clone(),
@@ -210,11 +198,11 @@ impl TonicLink {
             frame,
             reporter: self.reporter.clone(),
         };
-        if !start(departure) {
-            return Err(Refused);
+        if start(departure) {
+            Ok(())
+        } else {
+            Err(Refused)
         }
-        route.in_flight += 1;
-        Ok(())
     }
 }
 
@@ -228,10 +216,8 @@ struct Departure {
 }
 
 impl Departure {
-    /// Deliver the frame, report how it fared, and tell what the failure
-    /// means for the frame's call and grain: a call learns it has no reply,
-    /// and a one-way message comes back to this silo, to be delivered
-    /// wherever its grain lives now.
+    /// Deliver the frame, and tell how it fared, the frame, and how long
+    /// that took.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         target = "teatro::cluster",
         level = "debug",
@@ -243,7 +229,7 @@ impl Departure {
             trace = self.frame.header.trace.map(tracing::field::display),
         ),
     ))]
-    async fn deliver<B: Binding>(self, binding: &B) -> Aftermath<Bytes, Peer> {
+    async fn deliver<B: Binding>(self, binding: &B) -> (Fate, Frame<Bytes, Peer>, Duration) {
         let Self {
             mut client,
             me,
@@ -256,7 +242,7 @@ impl Departure {
         let kept = frame.clone();
         let mut request = Request::new(Delivery {
             frame: Some(wire::frame(frame)),
-            from: Some(me.clone().into()),
+            from: Some(me.into()),
             to: to.incarnation,
         });
         let delivered = match header.ttl {
@@ -305,27 +291,27 @@ impl Departure {
                 }
             }
         };
-        fate.aftermath(
-            me,
-            to,
-            kept,
-            Bytes::new(),
-            binding.now().saturating_sub(started),
-        )
+        (fate, kept, binding.now().saturating_sub(started))
     }
 }
 
 duplicate! {
 [
-    handle_trait spawn_trait spawn_method receive_method undelivered_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [receive_local] [undelivered_local] [] [];
-    [Handle] [Spawn] [spawn] [receive] [undelivered] [+ Send] [
+    handle_trait spawn_trait spawn_method settle_method maybe_send shared_bounds;
+    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [] [];
+    [Handle] [Spawn] [spawn] [settle] [+ Send] [
         S: Sync,
         S::Binding: Sync,
         <S::Binding as Binding>::Channels: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<Bytes, Peer>, S>: Send,
+        Envelope<LinkApi<Bytes, Peer>, S>: Send,
     ];
 ]
 impl<S> handle_trait<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for TonicLink
@@ -342,14 +328,9 @@ where
         let to = cx.id().key().clone();
         let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
             let task = Box::pin(async move {
-                let here = Client::new(silo);
-                let Aftermath { forget, redeliver, lost } = departure.deliver(silo.binding()).await;
-                for (from, frame) in forget.into_iter().chain(redeliver) {
-                    let _ingress_full = here.receive_method(from, frame).await;
-                }
-                if let Some(lost) = lost {
-                    let _ingress_full = here.undelivered_method(lost).await;
-                }
+                let to = departure.to.clone();
+                let (fate, frame, elapsed) = departure.deliver(silo.binding()).await;
+                Client::new(silo).settle_method(to, frame, fate, elapsed).await;
             });
             silo.binding().spawn_method(task).is_ok()
         });

@@ -13,8 +13,11 @@ use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
+use teatro_silo::Declined;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 
@@ -122,6 +125,8 @@ impl<D: Decode<Parcel>> NatsListener<D> {
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
     {
         self.run(shutdown, |from, frame| {
             Client::new(silo).receive(from, frame)
@@ -147,7 +152,7 @@ impl<D: Decode<Parcel>> NatsListener<D> {
         shutdown: impl Future<Output = ()>,
         receive: impl Fn(Peer, Frame<Bytes, Peer>) -> F,
     ) where
-        F: Future<Output = Result<(), Frame<Bytes, Peer>>>,
+        F: Future<Output = Result<(), Declined>>,
     {
         let Self {
             nats,
@@ -175,13 +180,13 @@ async fn take<F>(
     receive: &impl Fn(Peer, Frame<Bytes, Peer>) -> F,
     message: Message,
 ) where
-    F: Future<Output = Result<(), Frame<Bytes, Peer>>>,
+    F: Future<Output = Result<(), Declined>>,
 {
     let receipt = match codec.decode(&message.payload) {
         Err(_unreadable) => Receipt::Unreadable,
         Ok(Parcel { from, frame }) => match receive(from, frame).await {
             Ok(()) => Receipt::Accepted,
-            Err(_frame) => Receipt::Busy,
+            Err(Declined) => Receipt::Busy,
         },
     };
     if let Some(sender) = message.reply {

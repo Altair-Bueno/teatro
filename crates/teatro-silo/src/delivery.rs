@@ -2,6 +2,18 @@
 //! stamped out for futures that stay on one thread and futures that move
 //! between threads.
 
+/// What became of a frame handed to a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handed {
+    /// The link took it.
+    Taken,
+    /// Too many requests stayed on their way to its peer until its
+    /// deadline.
+    Busy,
+    /// The link refused it.
+    Refused,
+}
+
 macro_rules! delivery {
     (
         $doc:literal,
@@ -30,11 +42,12 @@ macro_rules! delivery {
             use crate::activator::{Evict, Resolve};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
-                Awaits, BufferOf, CallsApi, CodecOf, Decoder, Expect, Forget, PeerOf, Reach, Sends, calls,
-                encode, links, routed,
+                Awaits, Board, BufferOf, CallsApi, CodecOf, Decoder, Expect, Forget, Land, PeerOf, Reach,
+                Sends, boards, calls, encode, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
             use crate::host::{ChannelsOf, Envelope, Mail, Resolved, Sink, Target, recv_within};
+            use super::Handed;
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
 
@@ -306,27 +319,85 @@ macro_rules! delivery {
                 .map_err(|(_, value)| value)
             }
 
-            /// Hand `frame` to the link to `peer` and wait until it took or
-            /// refused it.
-            async fn transmit_frame<S>(
-                silo: &'static S,
-                peer: PeerOf<S>,
-                frame: Frame<BufferOf<S>, PeerOf<S>>,
-            ) -> bool
+            /// Take a place among the requests on their way to `peer`,
+            /// waiting while too many are, until `until`. `false` when no
+            /// place came in time.
+            pub(crate) async fn board<S>(silo: &'static S, peer: PeerOf<S>, until: Duration) -> bool
             where
                 S: Silo,
                 $($remote)*
             {
+                let (grant, mut granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let asked = to_pinned(
+                    silo,
+                    calls::<S>,
+                    (),
+                    Board::<S> { peer: peer.clone(), grant },
+                    Some(until),
+                    |key, msg| Envelope::internal(key, msg.into()),
+                )
+                .await;
+                if asked.is_err() {
+                    return false;
+                }
+                let wait = until.saturating_sub(silo.binding().now());
+                if recv_within(silo, &mut granted, wait).await.is_some() {
+                    return true;
+                }
+                ChannelsOf::<S>::close(&mut granted);
+                if ChannelsOf::<S>::try_recv(&mut granted).is_some() {
+                    land(silo, peer).await;
+                }
+                false
+            }
+
+            /// Give back the place a request took on its way to `peer`.
+            pub(crate) async fn land<S>(silo: &'static S, peer: PeerOf<S>)
+            where
+                S: Silo,
+                $($remote)*
+            {
+                let _calls_gone = to_pinned(silo, calls::<S>, (), Land { peer }, None, |key, msg| {
+                    Envelope::internal(key, msg.into())
+                })
+                .await;
+            }
+
+            /// Hand `frame` to the link to `peer` and wait until it took or
+            /// refused it, or until `until`: first, for a request, until
+            /// fewer requests than the silo allows are on their way to
+            /// `peer`, then until the link has room for it.
+            pub(crate) async fn hand<S>(
+                silo: &'static S,
+                peer: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                until: Duration,
+            ) -> Handed
+            where
+                S: Silo,
+                $($remote)*
+            {
+                let boarding = boards(silo, frame.header.kind);
+                if boarding && !board(silo, peer.clone(), until).await {
+                    return Handed::Busy;
+                }
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let handed = to_pinned(silo, links::<S>, peer, frame, None, |key, frame| {
+                let handed = to_pinned(silo, links::<S>, peer.clone(), frame, Some(until), |key, frame| {
                     Envelope::new(key, Transmit(frame).into(), Sink::awaiting(sender), None)
                 })
                 .await;
-                handed.is_ok()
+                let taken = handed.is_ok()
                     && Awaiting::<S, Result<(), Refused>>::new(silo, receiver)
                         .reply()
                         .await
-                        == Ok(Ok(()))
+                        == Ok(Ok(()));
+                if taken {
+                    return Handed::Taken;
+                }
+                if boarding {
+                    land(silo, peer).await;
+                }
+                Handed::Refused
             }
 
             /// How a message travels: until when it is worth delivering, and
@@ -342,7 +413,8 @@ macro_rules! delivery {
                 Sent,
                 /// Its link refused it: the grain may live elsewhere now.
                 Retry(M, Sink<S>),
-                /// It cannot cross a link.
+                /// It cannot cross a link, or the peer stayed too busy for
+                /// it until its deadline.
                 Failed(M, Sink<S>),
             }
 
@@ -435,13 +507,17 @@ macro_rules! delivery {
                     continuation,
                     peer: None,
                 };
-                if transmit_frame(silo, peer, frame).await {
+                let handed = hand(silo, peer, frame, until(silo, terms.deadline)).await;
+                if handed == Handed::Taken {
                     sink.release();
                     return Offered::Sent;
                 }
                 if let Kind::Call(id) = kind {
                     let _forgotten =
                         to_pinned(silo, calls::<S>, (), Forget { id }, None, forgotten::<S>).await;
+                }
+                if handed == Handed::Busy {
+                    return Offered::Failed((), sink);
                 }
                 Offered::Retry((), sink)
             }

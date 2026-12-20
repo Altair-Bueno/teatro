@@ -136,6 +136,8 @@ trait TallyApi {
     fn listen(stream: u32) -> bool;
     #[callback]
     fn heard(tally: u32, item: u32);
+    /// Count one, after this many milliseconds.
+    fn nap(millis: u64);
 }
 
 /// The outcome of the [`Read`] a [`Survey`] made of another tally.
@@ -316,6 +318,14 @@ impl<C: Send> Handle<Heard, C> for Tally {
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         self.count += item;
         ready(Ok(()))
+    }
+}
+
+impl<C: Send> Handle<Nap, C> for Tally {
+    async fn handle(&mut self, Nap { millis }: Nap, _: &mut C) -> Result<(), NoReply> {
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+        self.count += 1;
+        Ok(())
     }
 }
 
@@ -696,6 +706,28 @@ fn build(
     settings: &TonicConfig,
     lost: Option<UnboundedSender<Undeliverable<Peer>>>,
 ) -> (&'static Node, Boot<Node>) {
+    build_with(
+        me,
+        hosts,
+        shared,
+        settings,
+        lost,
+        HostConfig::default(),
+        ClusterConfig::default(),
+    )
+}
+
+/// [`build`], hosting tallies as `tally_host` says and joining the cluster
+/// as `cluster` says.
+fn build_with(
+    me: Peer,
+    hosts: bool,
+    shared: Option<&'static Node>,
+    settings: &TonicConfig,
+    lost: Option<UnboundedSender<Undeliverable<Peer>>>,
+    tally_host: HostConfig,
+    cluster: ClusterConfig,
+) -> (&'static Node, Boot<Node>) {
     let mut boot = Boot::new();
     boot.on_undelivered(report);
     let config = HostConfig::default;
@@ -728,13 +760,13 @@ fn build(
     let directory = shared::pin_all(&mut boot, config(), View { me: me.clone() });
     let (tallies, chatter_subscribers, chatter_fanout) = if hosts {
         (
-            shared::host_virtual::<Tally, _>(&mut boot, config()),
+            shared::host_virtual::<Tally, _>(&mut boot, tally_host),
             shared::host_virtual::<Subscribers<Chatter, TallyApi, Heard>, _>(&mut boot, config()),
             Fanout::<Chatter, Node, SendTask>::default().knowing::<TallyApi, Heard>(),
         )
     } else {
         (
-            shared::host_remote::<TallyApi, _>(&mut boot, config()),
+            shared::host_remote::<TallyApi, _>(&mut boot, tally_host),
             shared::host_remote(&mut boot, config()),
             Fanout::<Chatter, Node, SendTask>::default(),
         )
@@ -749,7 +781,7 @@ fn build(
         me,
         codec: Postcard,
         entropy: teatro_tokio::entropy,
-        config: ClusterConfig::default(),
+        config: cluster,
         links,
         directory,
     };
@@ -1163,6 +1195,153 @@ async fn frames_links_could_not_carry_are_reported() {
     assert_eq!(lost.header, header);
     assert_eq!(lost.loss, Loss::Lost);
     assert_eq!(&lost.origin, silo.network.as_ref().unwrap().me());
+}
+
+/// One-way messages posted at once in [`burst`], more than the link, the
+/// ingress and the tally's mailbox hold together.
+const POSTS: u32 = 24;
+
+/// How long the tally takes over each message of a [`burst`].
+const NAP: u64 = 25;
+
+/// How a burst of one-way messages to a slow tally fared.
+#[derive(Debug)]
+struct Burst {
+    delivered: u32,
+    handed_back: u32,
+    lost: Vec<Loss>,
+    longest_post: Duration,
+}
+
+/// Post [`POSTS`] naps at once from `sender` to tally `key`, which
+/// `receiver` hosts, and wait until each arrived, came back or was reported
+/// on `lost`.
+async fn burst(
+    sender: Client<Node>,
+    receiver: Client<Node>,
+    key: u32,
+    lost: &mut tokio::sync::mpsc::UnboundedReceiver<Undeliverable<Peer>>,
+) -> Burst {
+    let to = GrainId::<TallyApi>::new(key);
+    let posts = futures_util::future::join_all((0..POSTS).map(|_| {
+        let to = to.clone();
+        async move {
+            let posted = Instant::now();
+            let sent = sender.post(&to, Nap { millis: NAP }).await;
+            (sent.is_ok(), posted.elapsed())
+        }
+    }))
+    .await;
+    let handed_back = u32::try_from(posts.iter().filter(|(sent, _)| !sent).count()).unwrap();
+    let longest_post = posts.iter().map(|&(_, waited)| waited).max().unwrap();
+    let mut losses = Vec::new();
+    let settled = Instant::now();
+    let mut delivered = 0;
+    while settled.elapsed() < Duration::from_secs(15) {
+        while let Ok(undeliverable) = lost.try_recv() {
+            losses.push(undeliverable.loss);
+        }
+        delivered = ask(receiver, key, Read).await.map_or(0, |(count, _)| count);
+        let accounted = delivered + handed_back + u32::try_from(losses.len()).unwrap();
+        if accounted >= POSTS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(undeliverable) = lost.try_recv() {
+        losses.push(undeliverable.loss);
+    }
+    Burst {
+        delivered,
+        handed_back,
+        lost: losses,
+        longest_post,
+    }
+}
+
+/// A cluster whose silos send two requests to a peer at once.
+fn narrow() -> ClusterConfig {
+    ClusterConfig::builder()
+        .in_flight(teatro_silo::Capacity::from_const(2))
+        .build()
+}
+
+/// Tallies that hold two requests at most.
+fn tight() -> HostConfig {
+    HostConfig::builder()
+        .mailbox(teatro_silo::Capacity::from_const(2))
+        .build()
+}
+
+/// A sender on the tally's own silo waits for room, and every message
+/// arrives: the reference the remote case must match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_senders_wait_for_slow_grains() {
+    let (tx, mut rx) = unbounded_channel();
+    let ear = listener();
+    let (silo, boot) = build_with(
+        ear.me().clone(),
+        true,
+        None,
+        &localhost(),
+        Some(tx),
+        tight(),
+        narrow(),
+    );
+    let _running = serve(silo, boot, ear);
+    let only = Client::new(silo);
+    let burst = burst(only, only, 1, &mut rx).await;
+    eprintln!("local: {burst:?}");
+    assert_eq!(burst.delivered, POSTS, "{burst:?}");
+    assert_eq!(burst.handed_back, 0, "{burst:?}");
+    assert!(burst.lost.is_empty(), "{burst:?}");
+    assert!(
+        burst.longest_post >= Duration::from_millis(NAP),
+        "{burst:?}"
+    );
+}
+
+/// A sender on another silo than the tally's waits for room as a local one
+/// does, and every message arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_senders_wait_for_slow_grains() {
+    let (tx, mut rx) = unbounded_channel();
+    let (left_ear, right_ear) = (listener(), listener());
+    let (left, left_boot) = build_with(
+        left_ear.me().clone(),
+        false,
+        None,
+        &localhost(),
+        Some(tx.clone()),
+        HostConfig::default(),
+        narrow(),
+    );
+    let (right, right_boot) = build_with(
+        right_ear.me().clone(),
+        true,
+        Some(left),
+        &localhost(),
+        Some(tx),
+        tight(),
+        narrow(),
+    );
+    let _left = serve(left, left_boot, left_ear);
+    let _right = serve(right, right_boot, right_ear);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert!(
+        advertised(left, &anyone()).await,
+        "no silo advertised tallies"
+    );
+    let burst = burst(left, right, 1, &mut rx).await;
+    eprintln!("remote: {burst:?}");
+    assert_eq!(burst.delivered, POSTS, "{burst:?}");
+    assert_eq!(burst.handed_back, 0, "{burst:?}");
+    assert!(burst.lost.is_empty(), "{burst:?}");
+    assert!(
+        burst.longest_post >= Duration::from_millis(NAP),
+        "{burst:?}"
+    );
 }
 
 #[cfg(feature = "tls")]

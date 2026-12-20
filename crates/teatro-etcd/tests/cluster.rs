@@ -66,8 +66,10 @@ use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::conformance::KitFrames;
 use teatro_silo::conformance::KitLink;
 use teatro_silo::conformance::KitPeer;
+use teatro_silo::conformance::KitReceipt;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::StdChannels;
@@ -258,8 +260,8 @@ teatro_silo::routes!(Pool {
     Dir => directory,
 });
 
-type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
-type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+type Frames = KitFrames<Tokio>;
+type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
 
 /// Forwards connections to `endpoint` until aborted, which cuts every
 /// connection it carries.
@@ -435,11 +437,13 @@ fn member(
 
 fn read(silo: &'static Pool, mut frames: Inbox) {
     tokio::spawn(async move {
-        let client = Client::new(silo);
-        while let Some(Receive { from, frame }) =
+        while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
         {
-            let _refused = client.receive(from, frame).await;
+            tokio::spawn(async move {
+                let taken = Client::new(silo).receive(from, frame).await.is_ok();
+                let _sender_gone = StdChannels::try_send(&receipt, taken);
+            });
         }
     });
 }

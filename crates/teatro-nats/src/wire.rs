@@ -36,9 +36,10 @@ pub struct Parcel {
 /// What a silo answers a [`Parcel`] with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Receipt {
-    /// Its ingress took the frame.
+    /// It took the frame: the mailbox of the grain it is for holds it, or
+    /// the silo answers for it from now on.
     Accepted,
-    /// Its ingress has no room for it.
+    /// It had no room for it until its deadline.
     Busy,
     /// It could not read the parcel.
     Unreadable,

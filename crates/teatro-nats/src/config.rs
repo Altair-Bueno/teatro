@@ -59,19 +59,20 @@ pub struct LinkConfig {
     /// by default. Clusters sharing NATS servers need one each.
     #[builder(into, default = Cow::Borrowed("teatro.link"))]
     pub prefix: Cow<'static, str>,
-    /// How many frames may be on their way to one peer at once; frames
-    /// beyond it are refused.
-    #[builder(default = Capacity::from_const(64))]
-    pub in_flight: Capacity,
-    /// How many frames from peers the silo takes in at once; others wait in
-    /// the NATS client.
+    /// How many frames from peers the silo takes in at once, each until the
+    /// mailbox of its grain took it; others wait in the NATS client. How
+    /// many requests a silo sends to one peer at once is a setting of its
+    /// cluster,
+    /// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
     #[builder(default = Capacity::from_const(1_024))]
     pub serving: Capacity,
     /// The largest message the silo sends, in bytes: at most the
     /// `max_payload` of the NATS servers, 1 MiB unless configured.
     #[builder(default = 1_048_576)]
     pub max_message: usize,
-    /// How long a peer may take to accept a frame.
+    /// How long a peer may take to answer a frame, beyond how long the
+    /// frame may wait for room in its grain's mailbox there: its TTL, or
+    /// the sending silo's response timeout when it has none.
     #[builder(default = Duration::from_secs(5))]
     pub timeout: Duration,
     /// Size of the first buffer a frame is encoded into, doubled until the

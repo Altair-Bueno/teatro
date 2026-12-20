@@ -45,6 +45,8 @@ pub use link::Fate;
 pub use link::Frame;
 pub use link::Header;
 pub use link::IngressApi;
+#[doc(hidden)]
+pub use link::IngressApiRequest;
 pub use link::Kind;
 pub use link::LinkApi;
 pub use link::Loss;

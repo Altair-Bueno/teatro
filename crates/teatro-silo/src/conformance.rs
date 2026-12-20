@@ -80,6 +80,7 @@ use teatro::system::DirectoryApi;
 use teatro::system::ETag;
 use teatro::system::Eligible;
 use teatro::system::Enlist;
+use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
@@ -235,6 +236,8 @@ pub trait CounterApi {
     fn slow(duration: Duration) -> u32;
     /// Suite message `kit.counter.busy`.
     fn busy(duration: Duration);
+    /// Suite message `kit.counter.plod`: count one, after `duration`.
+    fn plod(duration: Duration);
     /// Suite message `kit.counter.expiring`.
     #[message(ttl = Duration::from_millis(50))]
     fn expiring();
@@ -318,6 +321,18 @@ impl<B: Binding> LocalHandle<Busy, Cx<Kit<B>, CounterApi>> for Counter {
         cx: &mut Cx<Kit<B>, CounterApi>,
     ) -> Result<(), ()> {
         cx.silo().binding().sleep(duration).await;
+        Ok(())
+    }
+}
+
+impl<B: Binding> LocalHandle<Plod, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
+        &mut self,
+        Plod { duration }: Plod,
+        cx: &mut Cx<Kit<B>, CounterApi>,
+    ) -> Result<(), ()> {
+        cx.silo().binding().sleep(duration).await;
+        self.count += 1;
         Ok(())
     }
 }
@@ -2225,7 +2240,7 @@ kit_wire!(
     units: Get, Fail, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek;
     numbers: Add { 0 }, Stash { n }, Note { n }, Poke { other }, Survey { other }, Listen { stream },
         Unlisten { stream };
-    durations: Slow { duration }, Busy { duration },
+    durations: Slow { duration }, Busy { duration }, Plod { duration },
 );
 
 impl KitWire for Enlist {
@@ -2919,11 +2934,19 @@ duplicate! {
     }
 }
 
-/// Frames on their way to one silo of the suite's cluster.
-pub type KitFrames<B> = <<B as Binding>::Channels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
+/// Where the reader of a frame tells its sender whether the silo took it.
+pub type KitReceipt<B> = <<B as Binding>::Channels as Channels>::Sender<bool>;
+
+/// A frame on its way to one silo of the suite's cluster.
+pub type KitWired = Receive<Vec<u8>, KitPeer>;
+
+/// Frames on their way to one silo of the suite's cluster, each with where
+/// its reader tells whether the silo took it.
+pub type KitFrames<B> = <<B as Binding>::Channels as Channels>::Sender<(KitWired, KitReceipt<B>)>;
 
 /// A silo's links to its peers: each frame goes straight into the channel
-/// its peer's reader task drains.
+/// its peer's reader task drains, and the link settles it once the reader
+/// tells whether the peer took it.
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct KitLink<B: Binding> {
     me: KitPeer,
@@ -2952,36 +2975,85 @@ impl<B: Binding> KitLink<B> {
         Self { me, peers }
     }
 
-    fn transmit(&self, to: KitPeer, frame: Frame<Vec<u8>, KitPeer>) -> Result<(), Refused> {
+    /// Send `frame` to `to`, and return where its reader tells whether
+    /// `to` took it, and the frame to settle.
+    fn transmit(
+        &self,
+        to: KitPeer,
+        frame: Frame<Vec<u8>, KitPeer>,
+    ) -> Result<(KitAnswer<B>, KitFrame), Refused> {
         let from = self.me;
-        self.peers
+        let (_, wire) = self
+            .peers
             .iter()
             .find(|(peer, _)| *peer == to)
-            .ok_or(Refused)
-            .and_then(|(_, wire)| {
-                B::Channels::try_send(wire, Receive { from, frame }).map_err(|_| Refused)
-            })
+            .ok_or(Refused)?;
+        let (receipt, answer) = B::Channels::channel(Capacity::ONE);
+        let kept = frame.clone();
+        B::Channels::try_send(wire, (Receive { from, frame }, receipt)).map_err(|_| Refused)?;
+        Ok((answer, kept))
+    }
+}
+
+/// A frame between the suite's silos.
+type KitFrame = Frame<Vec<u8>, KitPeer>;
+
+/// Where a [`KitLink`] hears whether the peer took a frame.
+type KitAnswer<B> = <<B as Binding>::Channels as Channels>::Receiver<bool>;
+
+/// How a frame fared, as its reader answered on `answer`.
+async fn kit_fate<B: Binding>(mut answer: KitAnswer<B>) -> Fate {
+    match B::Channels::recv(&mut answer).await {
+        Some(true) => Fate::Arrived,
+        Some(false) => Fate::Declined,
+        None => Fate::Unknown,
     }
 }
 
 duplicate! {
     [
-        handle_trait maybe_send shared_bounds;
-        [LocalHandle] [] [];
-        [Handle] [+ Send] [KitFrames<B>: Send + Sync,];
+        handle_trait spawn_trait spawn_method settle_method maybe_send shared_bounds;
+        [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [] [];
+        [Handle] [crate::Spawn] [spawn] [settle] [+ Send] [
+            S: Sync,
+            B: Sync,
+            B::Channels: crate::SendChannels,
+            B::Sleep: Send,
+            KitFrames<B>: Send + Sync,
+            KitAnswer<B>: Send,
+            crate::Envelope<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
+            crate::Mailbox<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
+            crate::ReplySender<S>: Send,
+            crate::ReplyReceiver<S>: Send,
+            crate::Mailbox<crate::CallsApi<S>, S>: Send,
+            crate::Envelope<crate::CallsApi<S>, S>: Send,
+            crate::Mailbox<LinkApi<Vec<u8>, KitPeer>, S>: Send,
+            crate::Envelope<LinkApi<Vec<u8>, KitPeer>, S>: Send,
+        ];
     ]
-    impl<B, C> handle_trait<Transmit<Vec<u8>, KitPeer>, C> for KitLink<B>
+    impl<B, S> handle_trait<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for KitLink<B>
     where
-        B: Binding,
-        C: teatro::Activation<Interface = LinkApi<Vec<u8>, KitPeer>>,
+        B: Binding + spawn_trait,
+        S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
         shared_bounds
     {
         fn handle(
             &mut self,
             Transmit(frame): Transmit<Vec<u8>, KitPeer>,
-            cx: &mut C,
+            cx: &mut Cx<S, LinkApi<Vec<u8>, KitPeer>>,
         ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> maybe_send {
-            ready(Ok(self.transmit(*cx.id().key(), frame)))
+            let silo = cx.silo();
+            let to = *cx.id().key();
+            let sent = self.transmit(to, frame).and_then(|(answer, kept)| {
+                let started = silo.binding().now();
+                let settled = Box::pin(async move {
+                    let fate = kit_fate::<B>(answer).await;
+                    let elapsed = silo.binding().now().saturating_sub(started);
+                    Client::new(silo).settle_method(to, kept, fate, elapsed).await;
+                });
+                silo.binding().spawn_method(settled).map_err(|_| Refused)
+            });
+            ready(Ok(sent))
         }
     }
 }
@@ -3137,15 +3209,18 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         (silo, boot)
     }
 
-    /// Deliver every frame arriving on `frames` to `silo`.
-    fn read(
-        silo: &'static Self,
-        mut frames: <B::Channels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>,
-    ) {
+    /// Deliver every frame arriving on `frames` to `silo`, each in a task
+    /// of its own that tells the frame's sender whether the silo took it.
+    fn read(silo: &'static Self, mut frames: KitInbox<B>) {
         let reading: LocalTask = Box::pin(async move {
-            let client = Client::new(silo);
-            while let Some(Receive { from, frame }) = B::Channels::recv(&mut frames).await {
-                let _refused = client.receive_local(from, frame).await;
+            while let Some((Receive { from, frame }, receipt)) =
+                B::Channels::recv(&mut frames).await
+            {
+                let taking: LocalTask = Box::pin(async move {
+                    let taken = Client::new(silo).receive_local(from, frame).await.is_ok();
+                    let _sender_gone = B::Channels::try_send(&receipt, taken);
+                });
+                let _refused = silo.binding().spawn_local(taking);
             }
         });
         assert!(
@@ -3171,17 +3246,23 @@ pub const UNSERVED: u32 = 97;
 /// the silo holding their grain never received them.
 pub const NEVER_RECEIVED: u32 = 96;
 
+/// The counter that counts the frames the suite's silos dropped because
+/// their grain had no room for them until their deadline.
+pub const REFUSED: u32 = 95;
+
 /// Count every frame dropped for having been forwarded too often in counter
 /// [`LOST`], for failing to decode in [`UNDECODABLE`], for an interface the
-/// silo does not serve in [`UNSERVED`], and for never reaching the silo
-/// holding its grain in [`NEVER_RECEIVED`].
+/// silo does not serve in [`UNSERVED`], for never reaching the silo
+/// holding its grain in [`NEVER_RECEIVED`], and for finding no room in its
+/// grain in [`REFUSED`].
 fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undeliverable<KitPeer>) {
     let tally = match undeliverable.loss {
         Loss::Forwarded => LOST,
         Loss::Undecodable => UNDECODABLE,
         Loss::Unserved => UNSERVED,
         Loss::Lost => NEVER_RECEIVED,
-        Loss::Refused | Loss::Unreachable => return,
+        Loss::Refused => REFUSED,
+        Loss::Unreachable => return,
     };
     let counted: LocalTask = Box::pin(async move {
         let _uncounted = Client::new(silo)
@@ -3217,6 +3298,25 @@ fn draining_cluster<H: Harness>(
     config: ClusterConfig,
 ) -> Pair<H::Binding> {
     tuned_cluster::<H>(binding, (left, right), idle, config, Tuning::LOOSE, None)
+}
+
+/// [`draining_cluster`], each counter's mailbox holding `mailbox` requests.
+fn tight_cluster<H: Harness>(
+    binding: H::Binding,
+    left: Role,
+    right: Role,
+    idle: Option<Duration>,
+    config: ClusterConfig,
+    mailbox: Capacity,
+) -> Pair<H::Binding> {
+    let tuning = Tuning {
+        tight: Tight {
+            mailbox,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    tuned_cluster::<H>(binding, (left, right), idle, config, tuning, None)
 }
 
 /// [`draining_cluster`], with the silos tuned as `tuning` says, and the
@@ -3753,7 +3853,7 @@ pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Bindin
 }
 
 /// Frames on their way from a silo of the suite's cluster to another.
-type KitInbox<B> = <<B as Binding>::Channels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+type KitInbox<B> = <<B as Binding>::Channels as Channels>::Receiver<(KitWired, KitReceipt<B>)>;
 
 /// The suite's [`LEFT`] silo, hosting counters and started, and the
 /// frames it sends to [`RIGHT`], which no silo reads.
@@ -3821,7 +3921,7 @@ pub async fn undecodable_calls_answer_no_reply<H: Harness>(binding: H::Binding) 
     from_right(left, raw::<CounterApi>(31, add, Kind::Call(7), Vec::new())).await;
     let mut answers = Vec::new();
     let answered = eventually(&binding, || {
-        while let Some(Receive { from, frame }) =
+        while let Some((Receive { from, frame }, _)) =
             <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut to_right)
         {
             answers.push((from, frame.header.kind));
@@ -3983,6 +4083,122 @@ pub async fn calls_the_holder_never_received_answer_no_outcome<H: Harness>(bindi
     assert_eq!(count(right, 45).await, Ok(0));
 }
 
+/// The suite's two silos, [`RIGHT`] hosting counters whose mailboxes hold
+/// `mailbox` requests, and [`LEFT`] reaching them with at most `in_flight`
+/// requests on their way at once.
+async fn narrow<H: Harness>(
+    binding: H::Binding,
+    mailbox: NonZeroUsize,
+    in_flight: NonZeroUsize,
+) -> (Client<Kit<H::Binding>>, Client<Kit<H::Binding>>) {
+    let config = ClusterConfig::builder()
+        .in_flight(Capacity::Bounded(in_flight))
+        .build();
+    let mailbox = Capacity::Bounded(mailbox);
+    let (left, right, _running) = tight_cluster::<H>(
+        binding.clone(),
+        Role::Remote,
+        Role::Host,
+        None,
+        config,
+        mailbox,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    (left, right)
+}
+
+/// One-way messages to a slow grain on another silo make their sender wait
+/// for room, as they do on the grain's own silo, rather than being lost:
+/// each arrives, none is reported undelivered, and the last sender is let
+/// go only once few enough are left.
+pub async fn remote_senders_wait_for_slow_grains<H: Harness>(binding: H::Binding) {
+    const POSTS: u32 = 12;
+    const MAILBOX: usize = 2;
+    const IN_FLIGHT: usize = 2;
+    let plod = Duration::from_millis(10);
+    let (left, right) = narrow::<H>(
+        binding.clone(),
+        NonZeroUsize::new(MAILBOX).unwrap_or(NonZeroUsize::MIN),
+        NonZeroUsize::new(IN_FLIGHT).unwrap_or(NonZeroUsize::MIN),
+    )
+    .await;
+    let counter = GrainId::<CounterApi>::new(51);
+    let started = binding.now();
+    let posts =
+        join_all((0..POSTS).map(|_| left.post_local(&counter, Plod { duration: plod }))).await;
+    let waited = binding.now().saturating_sub(started);
+    assert!(
+        posts.iter().all(Result::is_ok),
+        "a sender got its message back"
+    );
+    let ahead = u32::try_from(IN_FLIGHT + MAILBOX + 1).unwrap_or(u32::MAX);
+    assert!(
+        waited >= plod * POSTS.saturating_sub(ahead + 1),
+        "the senders waited {waited:?}"
+    );
+    assert!(
+        eventually(&binding, || async { count(right, 51).await == Ok(POSTS) }).await,
+        "{:?}",
+        count(right, 51).await
+    );
+    for tally in [REFUSED, NEVER_RECEIVED] {
+        assert_eq!(count(right, tally).await, Ok(0), "tally {tally}");
+    }
+}
+
+/// One-way messages to a grain on another silo that stays busy are not
+/// delivered once the response timeout passed, after their sender waited
+/// for room: one that found no place among the requests on their way to
+/// that silo is handed back to its sender, as one to a full mailbox on the
+/// sender's silo is, and one that silo held but could not hand to the grain
+/// is reported refused by the sender's silo. The suite's hook counts that
+/// report with a message to the busy silo, which may itself find no place,
+/// so at least one refusal is counted.
+pub async fn remote_grains_that_stay_busy_hand_messages_back<H: Harness>(binding: H::Binding) {
+    let (left, right) = narrow::<H>(binding.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN).await;
+    let counter = GrainId::<CounterApi>::new(52);
+    let busy = Plod {
+        duration: RESPONSE_TIMEOUT * 4,
+    };
+    assert!(
+        left.post_local(&counter, busy).await.is_ok(),
+        "the idle grain took the busy request"
+    );
+    binding.sleep(Duration::from_millis(20)).await;
+    assert!(
+        left.post_local(&counter, Add(1)).await.is_ok(),
+        "the empty mailbox took a request"
+    );
+    assert!(
+        left.post_local(&counter, Add(2)).await.is_ok(),
+        "a request found a place on its way"
+    );
+    let started = binding.now();
+    let last = left.post_local(&counter, Add(4)).await;
+    let waited = binding.now().saturating_sub(started);
+    assert!(
+        waited >= RESPONSE_TIMEOUT / 2,
+        "the sender waited {waited:?}: {:?}",
+        last.as_ref()
+            .err()
+            .map(|undelivered| *undelivered.message())
+    );
+    let last = last.map_err(teatro::Undelivered::into_message);
+    assert!(matches!(last, Ok(()) | Err(Add(4))), "{last:?} came back");
+    binding.sleep(RESPONSE_TIMEOUT * 4).await;
+    assert!(
+        eventually(&binding, || async { count(right, 52).await == Ok(2) }).await,
+        "{:?}",
+        count(right, 52).await
+    );
+    let refused = count(right, REFUSED).await;
+    assert!(
+        refused.is_ok_and(|refused| (1..=2).contains(&refused)),
+        "{last:?}, {refused:?} refused"
+    );
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -4061,6 +4277,8 @@ macro_rules! conformance_tests {
             undelivered_one_way_frames_reach_the_new_holder,
             undelivered_one_way_frames_reach_the_new_holder_from_hosts,
             calls_the_holder_never_received_answer_no_outcome,
+            remote_senders_wait_for_slow_grains,
+            remote_grains_that_stay_busy_hand_messages_back,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {

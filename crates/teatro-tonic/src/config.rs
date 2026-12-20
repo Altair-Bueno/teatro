@@ -1,7 +1,6 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 
-use teatro_silo::Capacity;
 #[cfg(feature = "tls")]
 use tonic::transport::ClientTlsConfig;
 #[cfg(feature = "tls")]
@@ -18,8 +17,10 @@ pub struct Tls {
     pub client: ClientTlsConfig,
 }
 
-/// Settings of a silo's gRPC links: where the silo listens, how it is
-/// reached and how much it sends at once.
+/// Settings of a silo's gRPC links: where the silo listens and how it is
+/// reached. How many requests may be on their way to a peer at once is a
+/// setting of the silo's cluster,
+/// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
 #[derive(Debug, Clone, bon::Builder)]
 pub struct TonicConfig {
     /// Address the silo's server listens on.
@@ -28,10 +29,6 @@ pub struct TonicConfig {
     /// Kubernetes; by default, `http://` (or `https://` with TLS) followed
     /// by the address the server listens on.
     pub advertise: Option<String>,
-    /// How many frames may be on their way to one peer at once; frames
-    /// beyond it are refused.
-    #[builder(default = Capacity::from_const(64))]
-    pub in_flight: Capacity,
     /// The largest message the silo sends or accepts, in bytes.
     #[builder(default = 4_194_304)]
     pub max_message: usize,

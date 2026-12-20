@@ -62,8 +62,10 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
+use teatro_silo::conformance::KitFrames;
 use teatro_silo::conformance::KitLink;
 use teatro_silo::conformance::KitPeer;
+use teatro_silo::conformance::KitReceipt;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::StdChannels;
@@ -214,8 +216,8 @@ teatro_silo::routes!(Pool {
     Dir => directory,
 });
 
-type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
-type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+type Frames = KitFrames<Tokio>;
+type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
 
 async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
     let etcd = EtcdConfig::builder()
@@ -312,11 +314,13 @@ fn member(
 /// Deliver every frame arriving on `frames` to `silo`.
 fn read(silo: &'static Pool, mut frames: Inbox) {
     tokio::spawn(async move {
-        let client = Client::new(silo);
-        while let Some(Receive { from, frame }) =
+        while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
         {
-            let _refused = client.receive(from, frame).await;
+            tokio::spawn(async move {
+                let taken = Client::new(silo).receive(from, frame).await.is_ok();
+                let _sender_gone = StdChannels::try_send(&receipt, taken);
+            });
         }
     });
 }

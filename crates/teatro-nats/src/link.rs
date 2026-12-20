@@ -3,8 +3,6 @@ use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use async_nats::Client as Nats;
 use async_nats::Request;
@@ -18,7 +16,6 @@ use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::runtime::Encode;
-use teatro::system::Aftermath;
 use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
@@ -26,13 +23,14 @@ use teatro::system::LinkApi;
 use teatro::system::Refused;
 use teatro::system::Transmit;
 use teatro_silo::Binding;
-use teatro_silo::Capacity;
-use teatro_silo::Channels;
+use teatro_silo::CallsApi;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 use teatro_silo::Spawn;
@@ -47,11 +45,11 @@ use crate::wire::encode;
 /// The links of a silo to its peers over NATS: one pinned grain serving
 /// every peer.
 ///
-/// Every frame is a NATS request, which the peer answers once its ingress
-/// took the frame. A task awaits that answer, and [`Transmit`] is answered
-/// as soon as the task started. Frames are refused while the silo is not
-/// connected to NATS, while a peer has as many frames on their way as the
-/// settings allow, and when they are too large.
+/// Every frame is a NATS request, which the peer answers once it took the
+/// frame: once the mailbox of the grain the frame is for holds it. A task
+/// awaits that answer, and [`Transmit`] is answered as soon as the task
+/// started. Frames are refused while the silo is not connected to NATS,
+/// and when they are too large. The task tells the silo how the frame fared.
 ///
 /// When nobody listens for a peer, it stopped or lost NATS: a call learns it
 /// has no reply, a one-way message is looked up and delivered again, and the
@@ -61,44 +59,37 @@ use crate::wire::encode;
 ///
 /// It serves silos hosting grains on any thread, pinned with
 /// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
-/// with [`local`](teatro_silo::local); both kinds reach each other. `C` are
-/// the channels of the silo's binding.
+/// with [`local`](teatro_silo::local); both kinds reach each other.
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
-pub struct NatsLink<D, C: Channels> {
+pub struct NatsLink<D> {
     nats: Nats,
     me: Peer,
     codec: D,
     prefix: String,
-    max_in_flight: Capacity,
     initial_buffer_len: usize,
     max_message: usize,
     timeout: Duration,
-    in_flight: HashMap<Peer, usize>,
-    settled: C::Receiver<Peer>,
-    settle: C::Sender<Peer>,
 }
 
-impl<D, C: Channels> fmt::Debug for NatsLink<D, C> {
+impl<D> fmt::Debug for NatsLink<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NatsLink")
             .field("me", &self.me)
             .field("prefix", &self.prefix)
-            .field("in_flight", &self.in_flight)
             .finish_non_exhaustive()
     }
 }
 
-impl<D: 'static, C: Channels> Grain for NatsLink<D, C> {
+impl<D: 'static> Grain for NatsLink<D> {
     type Interface = LinkApi<Bytes, Peer>;
     type Error = Infallible;
 }
 
-impl<D: 'static, C: Channels> Pinned for NatsLink<D, C> {}
+impl<D: 'static> Pinned for NatsLink<D> {}
 
 /// A frame on its way to the peer `to`, already encoded.
 struct Shipment {
     nats: Nats,
-    me: Peer,
     to: Peer,
     subject: String,
     frame: Frame<Bytes, Peer>,
@@ -108,14 +99,9 @@ struct Shipment {
 
 impl Shipment {
     async fn send(&self) -> Fate {
-        let timeout = self
-            .frame
-            .header
-            .ttl
-            .map_or(self.timeout, |ttl| ttl.min(self.timeout));
         let request = Request::new()
             .payload(self.payload.clone())
-            .timeout(Some(timeout));
+            .timeout(Some(self.timeout));
         match self.nats.send_request(self.subject.clone(), request).await {
             Ok(answer) => match Receipt::from(answer.payload.as_ref()) {
                 Receipt::Accepted => Fate::Arrived,
@@ -131,58 +117,47 @@ impl Shipment {
             },
         }
     }
+
+    /// Deliver the frame, and tell how it fared, the frame, and how long
+    /// that took.
+    async fn deliver<B: Binding>(self, binding: &B) -> (Fate, Frame<Bytes, Peer>, Duration) {
+        let started = binding.now();
+        let fate = self.send().await;
+        (fate, self.frame, binding.now().saturating_sub(started))
+    }
 }
 
-impl<D, C: Channels> NatsLink<D, C> {
+impl<D> NatsLink<D> {
     /// The links of the silo `me`, reaching peers through `nats` as
     /// `settings` say, and writing frames with `codec`.
     #[must_use]
     pub fn new(nats: Nats, me: Peer, codec: D, settings: &LinkConfig) -> Self {
-        let (settle, settled) = C::channel(Capacity::Unbounded);
         Self {
             nats,
             me,
             codec,
             prefix: settings.prefix.clone().into_owned(),
-            max_in_flight: settings.in_flight,
             initial_buffer_len: settings.initial_buffer_len,
             max_message: settings.max_message,
             timeout: settings.timeout,
-            in_flight: HashMap::new(),
-            settled,
-            settle,
         }
     }
 
-    fn settle(&mut self) {
-        while let Some(peer) = C::try_recv(&mut self.settled) {
-            if let Entry::Occupied(mut frames) = self.in_flight.entry(peer) {
-                if *frames.get() > 1 {
-                    *frames.get_mut() -= 1;
-                } else {
-                    frames.remove();
-                }
-            }
-        }
-    }
-
-    /// Send `frame` to `to` through a task `start` runs; `start` answers
+    /// Send `frame` to `to` through a task `start` runs, waiting for its
+    /// answer for as long as the frame may wait for its grain, `wait` when
+    /// it has no TTL, and the settings' timeout on top; `start` answers
     /// whether the executor took it.
     fn transmit(
-        &mut self,
+        &self,
         to: Peer,
         frame: Frame<Bytes, Peer>,
-        start: impl FnOnce(Shipment, C::Sender<Peer>) -> bool,
+        wait: Duration,
+        start: impl FnOnce(Shipment) -> bool,
     ) -> Result<(), Refused>
     where
         D: Encode<Parcel>,
     {
-        self.settle();
         if self.nats.connection_state() != State::Connected {
-            return Err(Refused);
-        }
-        let frames = self.in_flight.get(&to).copied().unwrap_or(0);
-        if self.max_in_flight.limit().is_some_and(|max| frames >= max) {
             return Err(Refused);
         }
         let parcel = Parcel {
@@ -196,63 +171,48 @@ impl<D, C: Channels> NatsLink<D, C> {
             self.max_message,
         )
         .ok_or(Refused)?;
+        let wait = parcel.frame.header.ttl.unwrap_or(wait);
         let shipment = Shipment {
             nats: self.nats.clone(),
-            me: self.me,
             to,
             subject: to.subject(&self.prefix),
             frame: parcel.frame,
             payload: payload.into(),
-            timeout: self.timeout,
+            timeout: wait.saturating_add(self.timeout),
         };
-        if !start(shipment, self.settle.clone()) {
-            return Err(Refused);
+        if start(shipment) {
+            Ok(())
+        } else {
+            Err(Refused)
         }
-        self.in_flight.insert(to, frames + 1);
-        Ok(())
-    }
-}
-
-impl Shipment {
-    /// Deliver the frame, and tell what a failure means for its call and
-    /// grain: a call learns it has no reply, and a one-way message comes
-    /// back to this silo, to be delivered wherever its grain lives now.
-    async fn deliver<B: Binding>(self, binding: &B) -> Aftermath<Bytes, Peer> {
-        let started = binding.now();
-        let fate = self.send().await;
-        let Self { me, to, frame, .. } = self;
-        fate.aftermath(
-            me,
-            to,
-            frame,
-            Bytes::new(),
-            binding.now().saturating_sub(started),
-        )
     }
 }
 
 duplicate! {
 [
-    handle_trait spawn_trait spawn_method receive_method undelivered_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [receive_local] [undelivered_local] [] [];
-    [Handle] [Spawn] [spawn] [receive] [undelivered] [+ Send] [
+    handle_trait spawn_trait spawn_method settle_method maybe_send shared_bounds;
+    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [] [];
+    [Handle] [Spawn] [spawn] [settle] [+ Send] [
         D: Send + Sync,
-        C: SendChannels,
-        C::Sender<Peer>: Send + Sync,
-        C::Receiver<Peer>: Send + Sync,
+        <S::Binding as Binding>::Channels: SendChannels,
         S: Sync,
         S::Binding: Sync,
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<Bytes, Peer>, S>: Send,
         Mailbox<IngressApi<Bytes, Peer>, S>: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<Bytes, Peer>, S>: Send,
+        Envelope<LinkApi<Bytes, Peer>, S>: Send,
     ];
 ]
-impl<S, D, C> handle_trait<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for NatsLink<D, C>
+impl<S, D> handle_trait<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for NatsLink<D>
 where
     D: Encode<Parcel> + 'static,
-    C: Channels,
     S: Silo<
-        Binding: spawn_trait + Binding<Channels = C>,
+        Binding: spawn_trait,
         Cluster: Cluster<Buffer = Bytes, Peer = Peer>,
     >,
     shared_bounds
@@ -265,17 +225,12 @@ where
         let silo = cx.silo();
         let binding = silo.binding();
         let to = *cx.id().key();
-        let sent = self.transmit(to, frame, |shipment, settle| {
+        let wait = silo.config().response_timeout;
+        let sent = self.transmit(to, frame, wait, |shipment| {
             let task = Box::pin(async move {
-                let Aftermath { forget, redeliver, lost } = shipment.deliver(binding).await;
-                let _link_gone = C::try_send(&settle, to);
-                let here = Client::new(silo);
-                for (from, frame) in forget.into_iter().chain(redeliver) {
-                    let _ingress_full = here.receive_method(from, frame).await;
-                }
-                if let Some(lost) = lost {
-                    let _ingress_full = here.undelivered_method(lost).await;
-                }
+                let to = shipment.to;
+                let (fate, frame, elapsed) = shipment.deliver(binding).await;
+                Client::new(silo).settle_method(to, frame, fate, elapsed).await;
             });
             binding.spawn_method(task).is_ok()
         });

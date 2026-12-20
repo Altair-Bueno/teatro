@@ -47,6 +47,8 @@ use teatro::system::Undeliverable;
 
 use crate::activator::ActivatorApi;
 use crate::binding::Binding;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
 use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendChannels;
@@ -1098,18 +1100,35 @@ impl<S: Silo> Client<S> {
     }
 }
 
+/// The silo did not take a frame from a peer: its ingress had no room, or
+/// the grain the frame is for stayed too busy for it until the frame's
+/// deadline or the response timeout. The peer learns the frame was
+/// declined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Declined;
+
+/// The instant a frame with `header` received now on `silo` stops being
+/// worth delivering.
+fn deadline_of_frame<S: Silo>(silo: &S, header: &teatro::system::Header) -> Option<Duration> {
+    header
+        .ttl
+        .map(|ttl| silo.binding().now().saturating_add(ttl))
+}
+
+/// Whether the sender of a frame waiting on `receipt` learnt that the silo
+/// took it.
+async fn taken<S: Silo>(mut receipt: ReplyReceiver<S>) -> Result<(), Declined> {
+    match ChannelsOf::<S>::recv(&mut receipt).await {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(NoReply)) | None => Err(Declined),
+    }
+}
+
 impl<S: Silo> Client<S> {
-    /// Hand a frame a link read from `from` to the silo's ingress grain,
-    /// waiting while its mailbox is full, as a future that stays on the
-    /// current thread. Links call it from the task that reads their
-    /// transport.
-    ///
-    /// # Errors
-    ///
-    /// Hands the frame back when the silo has no network, or its ingress
-    /// mailbox closed or stayed full until the response timeout.
-    pub fn receive_local(
-        &self,
+    /// Hand `frame`, as if received from `from`, to the silo's ingress,
+    /// waiting only while its mailbox is full.
+    pub(crate) fn hand_in_local(
+        self,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
     ) -> impl Future<Output = Result<(), Frame<BufferOf<S>, PeerOf<S>>>> + use<S> {
@@ -1124,14 +1143,10 @@ impl<S: Silo> Client<S> {
         async move { received.await.map_err(|Receive { frame, .. }| frame) }
     }
 
-    /// [`receive_local`](Self::receive_local), as a future that moves
+    /// [`hand_in_local`](Self::hand_in_local), as a future that moves
     /// between threads.
-    ///
-    /// # Errors
-    ///
-    /// Hands the frame back when the silo cannot take it.
-    pub fn receive(
-        &self,
+    pub(crate) fn hand_in(
+        self,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
     ) -> impl Future<Output = Result<(), Frame<BufferOf<S>, PeerOf<S>>>> + Send + use<S>
@@ -1152,56 +1167,170 @@ impl<S: Silo> Client<S> {
         );
         async move { received.await.map_err(|Receive { frame, .. }| frame) }
     }
+}
 
-    /// Tell the silo's [`on_undelivered`](crate::Boot::on_undelivered)
-    /// hooks of a frame a link took but could not carry, through the
-    /// silo's ingress grain, as a future that stays on the current thread.
-    ///
-    /// # Errors
-    ///
-    /// Hands the report back when the silo has no network, or its ingress
-    /// mailbox closed or stayed full until the response timeout.
-    pub fn undelivered_local(
-        &self,
-        undeliverable: Undeliverable<PeerOf<S>>,
-    ) -> impl Future<Output = Result<(), Undeliverable<PeerOf<S>>>> + use<S> {
-        local::to_pinned(
-            self.silo,
-            crate::cluster::ingress::<S>,
-            (),
-            undeliverable,
-            None,
-            ignored_into,
-        )
-    }
+macro_rules! links_side {
+    (
+        $receive:ident, $undelivered:ident, $settle:ident, $flavor:ident,
+        [$($send:tt)*], [$($bounds:tt)*], [$($settles:tt)*]
+    ) => {
+        impl<S: Silo> Client<S> {
+            /// Hand a frame a link read from `from` to the silo's ingress
+            /// grain, and wait until the silo took it: until the mailbox of
+            /// the grain it is for holds it, or the silo answers for it from
+            /// now on, as when it forwards it or reports it undelivered.
+            /// While the ingress or that grain has no room, it waits until
+            /// the frame's deadline or the response timeout. Links call it
+            /// from the task that reads their transport, one per frame, and
+            /// answer the peer once it returns.
+            ///
+            /// # Errors
+            ///
+            /// [`Declined`] when the silo has no network, or the ingress or
+            /// the grain stayed full until the frame's deadline or the
+            /// response timeout. The peer then reports the frame refused.
+            pub fn $receive(
+                &self,
+                from: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+            ) -> impl Future<Output = Result<(), Declined>> $($send)* + use<S>
+            where
+                $($bounds)*
+            {
+                let silo = self.silo;
+                let deadline = deadline_of_frame(silo, &frame.header);
+                let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let received = $flavor::to_pinned(
+                    silo,
+                    crate::cluster::ingress::<S>,
+                    (),
+                    Receive { from, frame },
+                    deadline,
+                    move |key, msg| Envelope::new(key, msg.into(), Sink::awaiting(sender), None),
+                );
+                async move {
+                    received.await.map_err(|_| Declined)?;
+                    taken::<S>(receipt).await
+                }
+            }
 
-    /// [`undelivered_local`](Self::undelivered_local), as a future that
-    /// moves between threads.
-    ///
-    /// # Errors
-    ///
-    /// Hands the report back when the silo cannot take it.
-    pub fn undelivered(
-        &self,
-        undeliverable: Undeliverable<PeerOf<S>>,
-    ) -> impl Future<Output = Result<(), Undeliverable<PeerOf<S>>>> + Send + use<S>
-    where
+            /// Tell the silo's [`on_undelivered`](crate::Boot::on_undelivered)
+            /// hooks of a frame a link took but could not carry, through the
+            /// silo's ingress grain.
+            ///
+            /// # Errors
+            ///
+            /// Hands the report back when the silo has no network, or its
+            /// ingress mailbox closed or stayed full until the response
+            /// timeout.
+            pub fn $undelivered(
+                &self,
+                undeliverable: Undeliverable<PeerOf<S>>,
+            ) -> impl Future<Output = Result<(), Undeliverable<PeerOf<S>>>> $($send)* + use<S>
+            where
+                $($bounds)*
+            {
+                $flavor::to_pinned(
+                    self.silo,
+                    crate::cluster::ingress::<S>,
+                    (),
+                    undeliverable,
+                    None,
+                    ignored_into,
+                )
+            }
+
+            /// Tell the silo how `frame`, which its link to `to` took
+            /// `elapsed` ago, fared there. Every link calls it once for
+            /// each frame it took, once the peer answered or never will:
+            /// the request that frame carried gives its place among those
+            /// on their way to `to` to the next one, and the silo hears
+            /// what [`Fate::aftermath`](teatro::system::Fate::aftermath)
+            /// says it must.
+            pub fn $settle(
+                &self,
+                to: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                fate: teatro::system::Fate,
+                elapsed: Duration,
+            ) -> impl Future<Output = ()> $($send)* + use<S>
+            where
+                $($bounds)*
+                $($settles)*
+            {
+                let silo = self.silo;
+                let boarded = crate::cluster::boards(silo, frame.header.kind).then(|| to.clone());
+                let aftermath = silo.network().map(|network| {
+                    let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
+                    fate.aftermath(network.me.clone(), to, frame, empty, elapsed)
+                });
+                async move {
+                    if let Some(peer) = boarded {
+                        $flavor::land(silo, peer).await;
+                    }
+                    let Some(teatro::system::Aftermath { forget, redeliver, lost }) = aftermath else {
+                        return;
+                    };
+                    for (from, frame) in forget.into_iter().chain(redeliver) {
+                        let _ingress_full = $flavor::to_pinned(
+                            silo,
+                            crate::cluster::ingress::<S>,
+                            (),
+                            Receive { from, frame },
+                            None,
+                            ignored_into,
+                        )
+                        .await;
+                    }
+                    if let Some(lost) = lost {
+                        let _ingress_full = $flavor::to_pinned(
+                            silo,
+                            crate::cluster::ingress::<S>,
+                            (),
+                            lost,
+                            None,
+                            ignored_into,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    };
+}
+
+links_side!(
+    receive_local,
+    undelivered_local,
+    settle_local,
+    local,
+    [],
+    [],
+    []
+);
+
+links_side!(
+    receive,
+    undelivered,
+    settle,
+    shared,
+    [+ Send],
+    [
         S: Sync,
         ChannelsOf<S>: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-    {
-        shared::to_pinned(
-            self.silo,
-            crate::cluster::ingress::<S>,
-            (),
-            undeliverable,
-            None,
-            ignored_into,
-        )
-    }
-}
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+    ],
+    [
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    ]
+);
 
 /// A request nobody awaits the outcome of, converted into its interface's
 /// request.

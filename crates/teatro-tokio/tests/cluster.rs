@@ -55,8 +55,10 @@ use teatro_silo::SiloConfig;
 use teatro_silo::conformance::KitClaims;
 use teatro_silo::conformance::KitClaimsApi;
 use teatro_silo::conformance::KitDirectory;
+use teatro_silo::conformance::KitFrames;
 use teatro_silo::conformance::KitLink;
 use teatro_silo::conformance::KitPeer;
+use teatro_silo::conformance::KitReceipt;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::StdChannels;
@@ -179,8 +181,8 @@ teatro_silo::routes!(Pool {
     KitClaimsApi => claims,
 });
 
-type Frames = <StdChannels as Channels>::Sender<Receive<Vec<u8>, KitPeer>>;
-type Inbox = <StdChannels as Channels>::Receiver<Receive<Vec<u8>, KitPeer>>;
+type Frames = KitFrames<Tokio>;
+type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
 
 /// A silo of the pool, not yet started, sharing the store and directory
 /// backend of `shared` when given.
@@ -236,11 +238,13 @@ fn member(
 /// Deliver every frame arriving on `frames` to `silo`.
 fn read(silo: &'static Pool, mut frames: Inbox) {
     tokio::spawn(async move {
-        let client = Client::new(silo);
-        while let Some(Receive { from, frame }) =
+        while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
         {
-            let _refused = client.receive(from, frame).await;
+            tokio::spawn(async move {
+                let taken = Client::new(silo).receive(from, frame).await.is_ok();
+                let _sender_gone = StdChannels::try_send(&receipt, taken);
+            });
         }
     });
 }
@@ -339,7 +343,7 @@ async fn replies_carry_the_trace_context_of_their_call() {
     };
     assert!(Client::new(silo).receive(LEFT, call).await.is_ok());
     let answered = poll_fn(|cx| StdChannels::poll_recv(&mut left_frames, cx));
-    let Receive { frame, .. } = tokio::time::timeout(Duration::from_secs(2), answered)
+    let (Receive { frame, .. }, _) = tokio::time::timeout(Duration::from_secs(2), answered)
         .await
         .unwrap()
         .unwrap();
