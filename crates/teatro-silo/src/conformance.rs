@@ -4199,6 +4199,29 @@ pub async fn remote_grains_that_stay_busy_hand_messages_back<H: Harness>(binding
     );
 }
 
+/// A request finds a place on its way to one peer while every place to
+/// another is taken, and a place whose request was dropped comes back.
+pub async fn places_are_kept_per_peer_and_come_back_when_dropped<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
+    let (left, _right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let soon = || binding.now().saturating_add(Duration::from_millis(50));
+    let held = crate::delivery::local::board(left, RIGHT, soon()).await;
+    assert!(held.is_some(), "the first request found no place");
+    let started = binding.now();
+    let elsewhere = crate::delivery::local::board(left, GONE, soon()).await;
+    assert!(elsewhere.is_some(), "a full peer held up another one");
+    assert!(
+        binding.now().saturating_sub(started) < Duration::from_millis(50),
+        "a request to another peer waited"
+    );
+    let full = crate::delivery::local::board(left, RIGHT, soon()).await;
+    assert!(full.is_none(), "a second request found a place");
+    drop(held);
+    let again = crate::delivery::local::board(left, RIGHT, soon()).await;
+    assert!(again.is_some(), "the dropped place never came back");
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -4279,6 +4302,7 @@ macro_rules! conformance_tests {
             calls_the_holder_never_received_answer_no_outcome,
             remote_senders_wait_for_slow_grains,
             remote_grains_that_stay_busy_hand_messages_back,
+            places_are_kept_per_peer_and_come_back_when_dropped,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {

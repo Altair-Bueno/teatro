@@ -14,6 +14,43 @@ pub(crate) enum Handed {
     Refused,
 }
 
+/// A place a request holds, or is about to be granted, among the requests
+/// on their way to a peer. Dropping it gives the place back, unless a link
+/// took the request, which gives it back once the peer answered.
+pub(crate) struct Place<S: crate::binding::Silo> {
+    silo: &'static S,
+    peer: Option<crate::cluster::PeerOf<S>>,
+    grant: Option<crate::host::ReplyReceiver<S>>,
+}
+
+impl<S: crate::binding::Silo> Place<S> {
+    /// A link took the request: it gives the place back.
+    fn taken(mut self) {
+        self.peer = None;
+    }
+}
+
+impl<S: crate::binding::Silo> Drop for Place<S> {
+    fn drop(&mut self) {
+        use crate::binding::Channels as _;
+        let Some(peer) = self.peer.take() else {
+            return;
+        };
+        if let Some(grant) = self.grant.as_mut() {
+            crate::host::ChannelsOf::<S>::close(grant);
+            if crate::host::ChannelsOf::<S>::try_recv(grant).is_none() {
+                return;
+            }
+        }
+        if let Some(calls) = crate::cluster::calls(self.silo) {
+            let _calls_full =
+                calls.try_deliver(self.silo, (), crate::cluster::Land { peer }, |key, msg| {
+                    crate::host::Envelope::internal(key, msg.into())
+                });
+        }
+    }
+}
+
 macro_rules! delivery {
     (
         $doc:literal,
@@ -47,7 +84,7 @@ macro_rules! delivery {
             };
             use crate::context::{Awaiting, deadline_of};
             use crate::host::{ChannelsOf, Envelope, Mail, Resolved, Sink, Target, recv_within};
-            use super::Handed;
+            use super::{Handed, Place};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
 
@@ -320,35 +357,29 @@ macro_rules! delivery {
             }
 
             /// Take a place among the requests on their way to `peer`,
-            /// waiting while too many are, until `until`. `false` when no
+            /// waiting while too many are, until `until`. `None` when no
             /// place came in time.
-            pub(crate) async fn board<S>(silo: &'static S, peer: PeerOf<S>, until: Duration) -> bool
+            pub(crate) async fn board<S>(silo: &'static S, peer: PeerOf<S>, until: Duration) -> Option<Place<S>>
             where
                 S: Silo,
                 $($remote)*
             {
-                let (grant, mut granted) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let asked = to_pinned(
+                let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let mut place = Place { silo, peer: Some(peer.clone()), grant: Some(granted) };
+                to_pinned(
                     silo,
                     calls::<S>,
                     (),
-                    Board::<S> { peer: peer.clone(), grant },
+                    Board::<S> { peer, grant },
                     Some(until),
                     |key, msg| Envelope::internal(key, msg.into()),
                 )
-                .await;
-                if asked.is_err() {
-                    return false;
-                }
+                .await
+                .ok()?;
                 let wait = until.saturating_sub(silo.binding().now());
-                if recv_within(silo, &mut granted, wait).await.is_some() {
-                    return true;
-                }
-                ChannelsOf::<S>::close(&mut granted);
-                if ChannelsOf::<S>::try_recv(&mut granted).is_some() {
-                    land(silo, peer).await;
-                }
-                false
+                recv_within(silo, place.grant.as_mut()?, wait).await?.ok()?;
+                place.grant = None;
+                Some(place)
             }
 
             /// Give back the place a request took on its way to `peer`.
@@ -370,16 +401,24 @@ macro_rules! delivery {
             pub(crate) async fn hand<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
-                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+                deadline: Option<Duration>,
                 until: Duration,
             ) -> Handed
             where
                 S: Silo,
                 $($remote)*
             {
-                let boarding = boards(silo, frame.header.kind);
-                if boarding && !board(silo, peer.clone(), until).await {
-                    return Handed::Busy;
+                let place = if boards(silo, frame.header.kind) {
+                    let Some(place) = board(silo, peer.clone(), until).await else {
+                        return Handed::Busy;
+                    };
+                    Some(place)
+                } else {
+                    None
+                };
+                if let (Some(deadline), Some(_)) = (deadline, frame.header.ttl) {
+                    frame.header.ttl = Some(deadline.saturating_sub(silo.binding().now()));
                 }
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let handed = to_pinned(silo, links::<S>, peer.clone(), frame, Some(until), |key, frame| {
@@ -392,10 +431,10 @@ macro_rules! delivery {
                         .await
                         == Ok(Ok(()));
                 if taken {
+                    if let Some(place) = place {
+                        place.taken();
+                    }
                     return Handed::Taken;
-                }
-                if boarding {
-                    land(silo, peer).await;
                 }
                 Handed::Refused
             }
@@ -507,7 +546,7 @@ macro_rules! delivery {
                     continuation,
                     peer: None,
                 };
-                let handed = hand(silo, peer, frame, until(silo, terms.deadline)).await;
+                let handed = hand(silo, peer, frame, terms.deadline, until(silo, terms.deadline)).await;
                 if handed == Handed::Taken {
                     sink.release();
                     return Offered::Sent;

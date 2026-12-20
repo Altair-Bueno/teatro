@@ -279,7 +279,7 @@ macro_rules! flavor {
             {
                 let deadline = frame.header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
                 let until = delivery::until(silo, deadline);
-                delivery::hand(silo, peer, frame, until).await == crate::delivery::Handed::Taken
+                delivery::hand(silo, peer, frame, deadline, until).await == crate::delivery::Handed::Taken
             }
 
             /// Send on to `holder` a request whose grain moved there, unless
