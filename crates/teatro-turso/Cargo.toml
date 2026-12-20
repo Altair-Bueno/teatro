@@ -14,16 +14,21 @@ tracing = ["dep:tracing"]
 [dependencies]
 teatro-core = { workspace = true }
 teatro-macros = { workspace = true }
+teatro-silo = { workspace = true }
 teatro-system = { workspace = true }
 bon = { workspace = true }
 duplicate = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
 tracing = { workspace = true, features = ["attributes"], optional = true }
 turso = { workspace = true }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "testing"] }
-teatro-silo = { workspace = true, features = ["serde"] }
+teatro-silo = { workspace = true, features = ["conformance", "serde"] }
 teatro-std = { workspace = true }
+teatro-fixtures = { workspace = true }
+duplicate = { workspace = true }
+rstest = { workspace = true }
 futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 pollster = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }

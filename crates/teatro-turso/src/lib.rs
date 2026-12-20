@@ -47,10 +47,17 @@
 //! after it. A failed database turn reaches the store grain as [`NoReply`],
 //! and the store grain fails its own turn, leaving the stored row untouched.
 //!
+//! Durable reminders live in a table of their own, kept by the
+//! [`ReminderTable`] grain: see [`reminders`] for the
+//! [`ReminderApi`](teatro_system::ReminderApi) grain and the [`Firings`]
+//! that deliver them.
+//!
 //! The crate spawns nothing and owns no executor: every operation is a
 //! future the silo's runtime polls.
 
 extern crate alloc;
+
+mod reminders;
 
 use alloc::borrow::Cow;
 use alloc::format;
@@ -64,6 +71,25 @@ use core::future::Future;
 use core::marker::PhantomData;
 
 use duplicate::duplicate;
+pub use reminders::DropReminder;
+pub use reminders::Firing;
+pub use reminders::Firings;
+pub use reminders::Known;
+pub use reminders::LocalDelivery;
+pub use reminders::NextFiring;
+pub use reminders::ReminderConfig;
+pub use reminders::ReminderRow;
+pub use reminders::ReminderTable;
+pub use reminders::ReminderTableApi;
+pub use reminders::ReminderTableConfig;
+pub use reminders::SaveReminder;
+pub use reminders::SendDelivery;
+pub use reminders::SettleReminder;
+pub use reminders::TakeReminder;
+pub use reminders::Taken;
+pub use reminders::TursoReminders;
+pub use reminders::WallClock;
+pub use reminders::reminders;
 use teatro_core::Activation;
 use teatro_core::Grain;
 use teatro_core::GrainInterface;
