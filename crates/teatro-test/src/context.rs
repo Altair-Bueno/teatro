@@ -1,11 +1,11 @@
 use core::any::Any;
 use core::any::TypeId;
-use core::fmt;
 use core::future::Future;
 use core::future::Ready;
 use core::future::ready;
 use core::marker::PhantomData;
 
+use derive_where::derive_where;
 use duplicate::duplicate;
 use teatro_core::Accepts;
 use teatro_core::Activation;
@@ -62,24 +62,13 @@ use crate::script::unit;
 /// a grain may ask for, answered by the turn's expectations.
 ///
 /// `T` is the instant its [`Clock`] reads, `()` until the stage sets one.
+#[derive_where(Debug; T)]
 pub struct StageCx<G: Grain, T = ()> {
     id: GrainId<G::Interface>,
     now: T,
     pub(crate) script: Script,
     pub(crate) persistence: Option<Persistence>,
     pub(crate) hosts: Hosts,
-}
-
-impl<G: Grain, T: fmt::Debug> fmt::Debug for StageCx<G, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StageCx")
-            .field("id", &self.id)
-            .field("now", &self.now)
-            .field("script", &self.script)
-            .field("persistence", &self.persistence)
-            .field("hosts", &self.hosts)
-            .finish()
-    }
 }
 
 impl<G: Grain, T> StageCx<G, T> {

@@ -9,6 +9,7 @@ description = "Run one grain's turns against a scripted context"
 publish = false
 
 [dependencies]
+derive-where = { workspace = true }
 duplicate = { workspace = true }
 teatro-core = { workspace = true }
 teatro-system = { workspace = true }

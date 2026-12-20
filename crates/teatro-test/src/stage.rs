@@ -38,18 +38,10 @@ use crate::script::unit;
 /// The grain is the persisted state: a stage starts from
 /// [`Default`](Stage::new) or from [a given value](Stage::with), and keeps
 /// the grain across turns as an activation does.
+#[derive(Debug)]
 pub struct Stage<G: Grain, T = ()> {
     grain: G,
     cx: StageCx<G, T>,
-}
-
-impl<G: Grain + fmt::Debug, T: fmt::Debug> fmt::Debug for Stage<G, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Stage")
-            .field("grain", &self.grain)
-            .field("cx", &self.cx)
-            .finish()
-    }
 }
 
 impl<G: Grain + Default> Stage<G> {
