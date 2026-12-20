@@ -49,6 +49,29 @@ macro_rules! delivery {
                 deadline.map_or(timeout, |deadline| deadline.min(timeout))
             }
 
+            /// Wait until `mailbox` has room and reserve it: `None` when it
+            /// closed or stayed full until `until`.
+            fn reserve<'a, S, T>(
+                silo: &'static S,
+                mailbox: &'a SenderOf<S, T>,
+                until: Duration,
+            ) -> impl Future<Output = Option<<ChannelsOf<S> as crate::binding::Channels>::Permit<'a, T>>>
+            where
+                S: Silo,
+                T: 'static,
+                $($offer)*
+            {
+                let wait = until.saturating_sub(silo.binding().now());
+                let reserve = <ChannelsOf<S> as $trait>::$reserve(mailbox);
+                let timeout = silo.binding().sleep(wait);
+                async move {
+                    match select(pin!(reserve), pin!(timeout)).await {
+                        Either::Left((permit, _)) => permit,
+                        Either::Right(((), _)) => None,
+                    }
+                }
+            }
+
             /// Wait until `mailbox` has room, or `until`, then queue
             /// `wrap(value)`. Hands `value` back when the mailbox closed or
             /// stayed full.
@@ -64,16 +87,7 @@ macro_rules! delivery {
                 T: 'static,
                 $($offer)*
             {
-                let wait = until.saturating_sub(silo.binding().now());
-                let reserved = {
-                    let reserve = pin!(<ChannelsOf<S> as $trait>::$reserve(&mailbox));
-                    let timeout = pin!(silo.binding().sleep(wait));
-                    match select(reserve, timeout).await {
-                        Either::Left((permit, _)) => permit,
-                        Either::Right(((), _)) => None,
-                    }
-                };
-                match reserved {
+                match reserve(silo, &mailbox, until).await {
                     Some(permit) => {
                         ChannelsOf::<S>::send(permit, wrap(value));
                         Ok(())
@@ -182,16 +196,7 @@ macro_rules! delivery {
                         Some(Resolved::Remote(peer)) => return Err(Refusal::Remote(peer, key, value)),
                         Some(Resolved::Local(mailbox)) => mailbox,
                     };
-                    let wait = until.saturating_sub(silo.binding().now());
-                    let reserved = {
-                        let reserve = pin!(<ChannelsOf<S> as $trait>::$reserve(&mailbox));
-                        let timeout = pin!(silo.binding().sleep(wait));
-                        match select(reserve, timeout).await {
-                            Either::Left((permit, _)) => permit,
-                            Either::Right(((), _)) => None,
-                        }
-                    };
-                    if let Some(permit) = reserved {
+                    if let Some(permit) = reserve(silo, &mailbox, until).await {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
                         return Ok(());
                     }
