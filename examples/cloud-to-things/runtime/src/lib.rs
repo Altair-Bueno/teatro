@@ -167,29 +167,11 @@ where
 /// Declares a silo: its struct, with one host per interface besides its
 /// `binding`, `config` and `network`, and the routes to those hosts.
 /// `as Grain` after an interface names the grain hosted there when it
-/// implements other interfaces too, and `TimerApi<Api, _>` hosts the timers
-/// of `Api`, which hold what the silo's route of `Api` carries. `stored I = G`
-/// hosts a virtual grain `G` of interface `I` with its store, and `topic T` the
-/// publisher, streams and fanout of a topic, each in one field of the silo.
+/// implements other interfaces too. `stored I = G` hosts a virtual grain `G`
+/// of interface `I` with its store, and `topic T` the publisher, streams and
+/// fanout of a topic, each in one field of the silo.
 #[macro_export]
 macro_rules! silo {
-    (
-        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
-        $field:ident: TimerApi<$target:ty, _> $(, $($rest:tt)*)?
-    ) => {
-        $crate::silo!(
-            @fields $head
-            [$($hosts)* $field: $crate::reexports::teatro_silo::Host<
-                $crate::reexports::teatro::system::TimerApi<
-                    $target,
-                    $crate::reexports::teatro_silo::Mail<$target, Self>,
-                >,
-                Self,
-            >,]
-            [$($routes)* TimerApi<$target, _> => $field,]
-            $($($rest)*)?
-        );
-    };
     (
         @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
         $field:ident: $interface:ty as $grain:ty $(, $($rest:tt)*)?
