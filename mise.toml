@@ -88,12 +88,15 @@ description = "Run every benchmark and store the results as the criterion baseli
 usage = '''
 arg "<name>" help="Name of the baseline"
 arg "[filter]" default="" help="Regular expression over benchmark names; only those run"
+flag "--allocator <allocator>" default="system" help="Global allocator of the benchmarks: system, mimalloc or jemalloc"
 '''
-run = [
-  'cargo bench -p teatro-bench -- --save-baseline "$usage_name" "$usage_filter"',
-  'mkdir -p crates/teatro-bench/baselines',
-  'critcmp --export "$usage_name" > "crates/teatro-bench/baselines/$usage_name.json"',
-]
+run = '''
+features=""
+if [ "$usage_allocator" != system ]; then features="--features $usage_allocator"; fi
+cargo bench -p teatro-bench $features -- --save-baseline "$usage_name" "$usage_filter"
+mkdir -p crates/teatro-bench/baselines
+critcmp --export "$usage_name" > "crates/teatro-bench/baselines/$usage_name.json"
+'''
 
 [tasks.bench-compare]
 description = "Run every benchmark and print how each differs from the stored baseline <name>"
@@ -101,16 +104,16 @@ usage = '''
 arg "<name>" help="Name of the baseline to compare against"
 arg "[filter]" default="" help="Regular expression over benchmark names; only those run"
 flag "--threshold <percent>" default="5" help="Hide benchmarks that changed less than this"
+flag "--allocator <allocator>" default="system" help="Global allocator of the benchmarks: system, mimalloc or jemalloc"
 '''
-run = [
-  'cargo bench -p teatro-bench -- --save-baseline bench-compare-run "$usage_filter"',
-  '''
-  saved="crates/teatro-bench/baselines/$usage_name.json"
-  if [ -f "$saved" ]; then base="$saved"; else base="$usage_name"; fi
-  critcmp "$base" bench-compare-run --threshold "$usage_threshold"
-  ''',
-]
-
+run = '''
+features=""
+if [ "$usage_allocator" != system ]; then features="--features $usage_allocator"; fi
+cargo bench -p teatro-bench $features -- --save-baseline bench-compare-run "$usage_filter"
+saved="crates/teatro-bench/baselines/$usage_name.json"
+if [ -f "$saved" ]; then base="$saved"; else base="$usage_name"; fi
+critcmp "$base" bench-compare-run --threshold "$usage_threshold"
+'''
 [tasks.bench-profile]
 description = "Run one benchmark under the samply sampling profiler and save the profile to target/profiles/<bench>.json.gz"
 usage = '''

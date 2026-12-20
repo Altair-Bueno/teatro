@@ -5,6 +5,7 @@
 #![expect(clippy::unwrap_used, clippy::panic, reason = "benchmarks fail loudly")]
 
 pub mod adapters;
+pub mod allocator;
 #[expect(
     missing_docs,
     missing_debug_implementations,

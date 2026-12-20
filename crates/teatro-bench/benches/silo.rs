@@ -579,6 +579,8 @@ flavour!(
     },
 );
 
+teatro_bench::select_allocator!();
+
 fn main() {
     let config = BenchConfig::from_env();
     let mut criterion = config.criterion();

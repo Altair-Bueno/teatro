@@ -47,6 +47,7 @@ hashbrown = { version = "0.17.2", default-features = false, features = ["default
 hex = { version = "0.4.3", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
 loole = { version = "0.6.0", default-features = false }
+mimalloc = { version = "0.1.52", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
@@ -64,6 +65,7 @@ rustyline = { version = "19.0.0", default-features = false }
 serde = { version = "1.0.230", default-features = false }
 syn = { version = "3.0.10", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
+tikv-jemallocator = { version = "0.8.0", default-features = false }
 time = { version = "0.3", default-features = false }
 tokio = { version = "1.54.2", default-features = false }
 tokio-stream = { version = "0.1.17", default-features = false }

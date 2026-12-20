@@ -9,6 +9,10 @@ publish = false
 description = "Benchmarks of message delivery, topic fan-out and channels in teatro."
 autobenches = false
 
+[features]
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
 [lib]
 bench = false
 
@@ -25,6 +29,8 @@ futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true }
 async-channel = { workspace = true }
 loole = { workspace = true }
+mimalloc = { workspace = true, optional = true }
+tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 teatro-fixtures = { workspace = true }

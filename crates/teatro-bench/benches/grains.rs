@@ -40,6 +40,8 @@ use teatro_silo::SendTask;
 use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
 
+teatro_bench::select_allocator!();
+
 const BINDING: &str = "tokio_multi_thread";
 fn elements(group: &mut BenchmarkGroup<'_, WallTime>, n: usize) {
     group.throughput(Throughput::Elements(u64::try_from(n).unwrap()));

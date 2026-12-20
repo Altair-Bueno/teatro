@@ -8,6 +8,8 @@ use teatro_bench::adapters::Loole;
 use teatro_bench::bench_channels;
 use teatro_std::StdChannels;
 
+teatro_bench::select_allocator!();
+
 fn main() {
     let config = BenchConfig::from_env();
     let mut criterion = config.criterion();

@@ -152,6 +152,8 @@ fn codec(criterion: &mut Criterion, config: &BenchConfig) {
     group.finish();
 }
 
+teatro_bench::select_allocator!();
+
 fn main() {
     let config = BenchConfig::from_env();
     let mut criterion = config.criterion();

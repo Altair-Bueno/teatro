@@ -37,6 +37,8 @@ use teatro_tokio::StdChannels;
 use teatro_tokio::Timers;
 use teatro_tokio::Tokio;
 
+teatro_bench::select_allocator!();
+
 const BINDING: &str = "tokio_multi_thread";
 
 type Sink = <StdChannels as teatro_silo::Channels>::Sender<()>;

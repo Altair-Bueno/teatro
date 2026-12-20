@@ -4,10 +4,6 @@
 //! difference is the cost of crossing a link.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
-#![expect(
-    clippy::too_many_lines,
-    reason = "both silos of a benchmark are wired in one function"
-)]
 
 use core::convert::Infallible;
 use core::future::Future;
@@ -411,6 +407,8 @@ fn grpc(criterion: &mut Criterion, config: &BenchConfig) {
     }
     group.finish();
 }
+
+teatro_bench::select_allocator!();
 
 fn main() {
     let config = BenchConfig::from_env();
