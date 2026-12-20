@@ -382,10 +382,16 @@ async fn connect_as(
         name: name.map(String::from),
         ..config.clone()
     };
-    EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, &config, &etcd)
-        .await
-        .unwrap()
-        .on(&Tokio::current().unwrap())
+    EtcdDirectory::connect(
+        &me,
+        &Tokio::current().unwrap(),
+        Postcard,
+        teatro_tokio::entropy,
+        &config,
+        &etcd,
+    )
+    .await
+    .unwrap()
 }
 
 /// A silo of the pool, not yet started, sharing the store of `shared`,

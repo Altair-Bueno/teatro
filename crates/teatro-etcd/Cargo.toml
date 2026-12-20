@@ -20,7 +20,7 @@ bon = { workspace = true }
 duplicate = { workspace = true }
 futures-util = { workspace = true }
 etcd-client = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -197,6 +197,7 @@ async fn connect(me: &Peer, endpoint: &str, cluster: &str) -> Etcd {
         .build();
     EtcdDirectory::connect(
         me,
+        &Tokio::current().unwrap(),
         Postcard,
         teatro_tokio::entropy,
         &ClusterConfig::default(),
@@ -204,7 +205,6 @@ async fn connect(me: &Peer, endpoint: &str, cluster: &str) -> Etcd {
     )
     .await
     .unwrap()
-    .on(&Tokio::current().unwrap())
 }
 
 /// A silo known to its cluster as `me`, not yet started, sharing the store

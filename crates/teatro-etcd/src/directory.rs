@@ -364,7 +364,8 @@ impl<B, P, C> fmt::Debug for EtcdDirectory<B, P, C> {
 
 impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// Connect to etcd as silo `me`, grant the silo's lease and announce
-    /// its presence. `entropy` picks the lease id and spreads lookups
+    /// its presence. The directory waits on the clock of `binding`, the one
+    /// its silo runs on. `entropy` picks the lease id and spreads lookups
     /// among the silos advertising a grain.
     ///
     /// With a [`name`](teatro_silo::ClusterConfig::name) that an earlier
@@ -375,8 +376,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     ///
     /// Fails if `me` cannot be encoded within the cluster's frame limit, or
     /// etcd cannot be reached or refuses the lease.
-    pub async fn connect(
+    pub async fn connect<T>(
         me: &P,
+        binding: &T,
         codec: C,
         entropy: fn() -> u64,
         cluster: &ClusterConfig,
@@ -384,6 +386,8 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     ) -> Result<Self, Error>
     where
         C: Encode<P>,
+        T: Binding + Clone + Send + Sync,
+        T::Sleep: Send + 'static,
     {
         let mut me_bytes = vec![0; cluster.frame_limit];
         let written = codec
@@ -391,7 +395,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .map_err(|_unencodable| Error::Encode)?;
         me_bytes.truncate(written);
         let timeout = config.connect_timeout + config.request_timeout;
-        let timer = Timer::tokio();
+        let timer = Timer::of(binding);
         let mut client = Box::pin(within(
             &timer,
             timeout,
@@ -428,21 +432,6 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             left: false,
             types: PhantomData,
         })
-    }
-
-    /// Wait on the clock of `binding`, the one the silo runs on, from now on,
-    /// and in every [`revoker`](Self::revoker), [`lease_watch`](Self::lease_watch)
-    /// and [`publisher`](Self::publisher) taken afterwards. Connecting, which
-    /// happens before the silo exists, and a directory never given a binding
-    /// wait on tokio's.
-    #[must_use]
-    pub fn on<T>(mut self, binding: &T) -> Self
-    where
-        T: Binding + Clone + Send + Sync,
-        T::Sleep: Send + 'static,
-    {
-        self.lease.timer = Timer::of(binding);
-        self
     }
 
     fn pace(&self) -> Pace {

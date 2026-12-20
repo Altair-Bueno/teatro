@@ -23,6 +23,8 @@ use teatro_etcd::EtcdDirectory;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::etcd;
 use teatro_silo::ClusterConfig;
+use teatro_tokio::Tokio;
+use tokio::runtime::Handle;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Postcard;
@@ -57,6 +59,7 @@ fn config(endpoint: &str, credentials: Option<Credentials>) -> EtcdConfig {
 async fn connect(me: u8, settings: &EtcdConfig) -> Result<Etcd, teatro_etcd::Error> {
     Box::pin(EtcdDirectory::connect(
         &me,
+        &Tokio::new(Handle::current()),
         Postcard,
         teatro_tokio::entropy,
         &ClusterConfig::default(),

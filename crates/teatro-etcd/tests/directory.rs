@@ -34,6 +34,7 @@ use teatro_silo::ClusterConfig;
 use teatro_silo::conformance::directory::DirectoryHarness;
 use teatro_silo::conformance::directory::DirectoryMember;
 use teatro_silo::conformance::directory::LEASE;
+use teatro_tokio::Tokio;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Postcard;
@@ -92,6 +93,7 @@ impl DirectoryHarness for Cluster {
             .build();
         let directory = Box::pin(Directory::connect(
             &me,
+            &Tokio::current().unwrap(),
             Postcard,
             teatro_tokio::entropy,
             &ClusterConfig::builder()

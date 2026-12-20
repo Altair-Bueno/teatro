@@ -144,6 +144,7 @@ impl CloudSilo {
         let database = shared::pin_all(&mut boot, config(), rows);
         let mut etcd = EtcdDirectory::<Bytes, _, _>::connect(
             &me,
+            &Tokio::new(Handle::current()),
             Postcard,
             entropy,
             &deployment.cluster,

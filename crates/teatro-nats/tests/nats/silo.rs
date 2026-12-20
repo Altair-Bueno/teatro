@@ -244,10 +244,16 @@ async fn directory(
                 .endpoints(vec![endpoint])
                 .ttl_margin(LEASE)
                 .build();
-            let directory =
-                EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, cluster, &settings)
-                    .await
-                    .unwrap();
+            let directory = EtcdDirectory::connect(
+                &me,
+                &Tokio::current().unwrap(),
+                Postcard,
+                teatro_tokio::entropy,
+                cluster,
+                &settings,
+            )
+            .await
+            .unwrap();
             (shared::pin_all(boot, host, directory), None)
         }
         Shares::Nats(replicas) => {

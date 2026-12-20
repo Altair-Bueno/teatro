@@ -52,6 +52,7 @@ use teatro_silo::Running;
 use teatro_silo::Undeliverable;
 use teatro_silo::local;
 use teatro_tokio::Timers;
+use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
 use teatro_tokio::entropy;
 use teatro_tonic::Listener;
@@ -146,6 +147,7 @@ impl EdgeSilo {
         };
         let mut etcd = EtcdDirectory::<Bytes, _, _>::connect(
             &me,
+            &Tokio::new(binding.handle().clone()),
             Postcard,
             entropy,
             &deployment.cluster,

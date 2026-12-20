@@ -232,9 +232,16 @@ async fn start(plan: Plan) -> Started {
         .endpoints(vec![plan.endpoint])
         .cluster("crash")
         .build();
-    let etcd: Etcd = EtcdDirectory::connect(&me, Postcard, teatro_tokio::entropy, &cluster, &etcd)
-        .await
-        .unwrap();
+    let etcd: Etcd = EtcdDirectory::connect(
+        &me,
+        &Tokio::current().unwrap(),
+        Postcard,
+        teatro_tokio::entropy,
+        &cluster,
+        &etcd,
+    )
+    .await
+    .unwrap();
     let settings = DatabaseConfig::default();
     let database = match &plan.database {
         Some(path) => Database::open(path.to_str().unwrap(), &settings).await,

@@ -12,8 +12,7 @@ use teatro_silo::Binding;
 
 type Sleeping = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// The clock the directory waits on: tokio's until
-/// [`on`](crate::EtcdDirectory::on) hands it the binding's.
+/// The clock of a silo's binding, for the directory to wait on.
 #[derive(Clone)]
 pub(crate) struct Timer(Arc<dyn Fn(Duration) -> Sleeping + Send + Sync>);
 
@@ -24,10 +23,6 @@ impl fmt::Debug for Timer {
 }
 
 impl Timer {
-    pub(crate) fn tokio() -> Self {
-        Self(Arc::new(|limit| Box::pin(tokio::time::sleep(limit))))
-    }
-
     pub(crate) fn of<B>(binding: &B) -> Self
     where
         B: Binding + Clone + Send + Sync,
