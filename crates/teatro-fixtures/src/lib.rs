@@ -5,7 +5,9 @@
 //! listens where no other test can, and is killed, waited for and wiped
 //! when the fixture's value drops. The directories are made in cargo's
 //! target directory, so `cargo clean` removes those of tests that were
-//! killed before they could wipe them. A fixture yields `None` when the
+//! killed before they could wipe them. A watchdog process per server kills
+//! it when its test dies without dropping the fixture, even when the test
+//! is killed with `SIGKILL`. A fixture yields `None` when the
 //! server's binary is not installed, so the test can skip. [`Patience`]
 //! polls a condition until it holds.
 
@@ -25,6 +27,7 @@ mod forward;
 mod nats_server;
 mod patience;
 mod scratch;
+mod server;
 
 pub use cluster::NatsCluster;
 pub use cluster::NatsClusterSetup;

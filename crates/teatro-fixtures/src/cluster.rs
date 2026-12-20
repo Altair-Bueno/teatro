@@ -4,10 +4,8 @@ use core::time::Duration;
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Stdio;
 
 use rstest::fixture;
-use tokio::process::Child;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -16,6 +14,7 @@ use crate::forward::forward_tcp;
 use crate::nats_server::reported;
 use crate::scratch::Scratch;
 use crate::scratch::ScratchSetup;
+use crate::server::Server;
 
 /// How to start a private cluster of nats-servers.
 #[derive(Debug, Clone, bon::Builder)]
@@ -51,7 +50,7 @@ impl Default for NatsClusterSetup {
 /// One server of a [`NatsCluster`], reached by clients and by the other
 /// servers through ports the test holds, forwarded to wherever it listens.
 struct Member {
-    child: Child,
+    child: Server,
     clients: Forwarded,
     routes: Forwarded,
 }
@@ -202,6 +201,11 @@ impl NatsCluster {
             .unwrap_or_else(|error| panic!("the cluster refused a client: {error}"))
     }
 
+    /// The process ids of the servers that run.
+    pub fn pids(&self) -> impl Iterator<Item = u32> {
+        self.members.iter().filter_map(|member| member.child.id())
+    }
+
     /// Kill the server leading `stream`, and start it again on its data
     /// after `pause`, once it listens again.
     ///
@@ -338,7 +342,7 @@ fn launch(
     clients: &Forwarded,
     routes: &Forwarded,
     all_routes: &[u16],
-) -> Child {
+) -> Server {
     let own = dir.join(name_of(index));
     std::fs::create_dir_all(&own)
         .unwrap_or_else(|error| panic!("no directory for {}: {error}", name_of(index)));
@@ -348,20 +352,18 @@ fn launch(
         .map(|&port| address(port))
         .collect::<Vec<_>>()
         .join(",");
-    Command::new(binary)
-        .current_dir(&own)
-        .args(["--addr", "127.0.0.1", "--port", "-1"])
-        .args(["--name", &format!("n{}", routes.port)])
-        .args(["--client_advertise", &format!("127.0.0.1:{}", clients.port)])
-        .args(["--cluster_name", "teatro"])
-        .args(["--cluster", "nats://127.0.0.1:-1"])
-        .args(["--cluster_advertise", &format!("127.0.0.1:{}", routes.port)])
-        .args(["--routes", &peers])
-        .args(["--jetstream", "--store_dir", "data"])
-        .args(["--ports_file_dir", "."])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap_or_else(|error| panic!("{} did not spawn: {error}", name_of(index)))
+    Server::spawn(
+        Command::new(binary)
+            .current_dir(&own)
+            .args(["--addr", "127.0.0.1", "--port", "-1"])
+            .args(["--name", &format!("n{}", routes.port)])
+            .args(["--client_advertise", &format!("127.0.0.1:{}", clients.port)])
+            .args(["--cluster_name", "teatro"])
+            .args(["--cluster", "nats://127.0.0.1:-1"])
+            .args(["--cluster_advertise", &format!("127.0.0.1:{}", routes.port)])
+            .args(["--routes", &peers])
+            .args(["--jetstream", "--store_dir", "data"])
+            .args(["--ports_file_dir", "."]),
+    )
+    .unwrap_or_else(|error| panic!("{} did not spawn: {error}", name_of(index)))
 }

@@ -4,10 +4,8 @@ use core::time::Duration;
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Stdio;
 
 use rstest::fixture;
-use tokio::process::Child;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -16,6 +14,7 @@ use crate::forward::forward_stalling;
 use crate::forward::forward_tcp;
 use crate::scratch::Scratch;
 use crate::scratch::ScratchSetup;
+use crate::server::Server;
 
 /// How to start a private nats-server.
 #[derive(Debug, Clone, bon::Builder)]
@@ -52,7 +51,7 @@ impl Default for NatsSetup {
 /// same when the server is [restarted](Self::restart). Killed, waited for
 /// and wiped when dropped.
 pub struct Nats {
-    child: Child,
+    child: Server,
     retarget: mpsc::UnboundedSender<Option<SocketAddr>>,
     forwarder: JoinHandle<()>,
     port: u16,
@@ -155,6 +154,12 @@ impl Nats {
     #[must_use]
     pub fn address(&self) -> String {
         format!("nats://127.0.0.1:{}", self.port)
+    }
+
+    /// The process id of the server; `None` once it was waited for.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     /// The directory the server keeps its data in.
@@ -285,18 +290,16 @@ impl Nats {
     }
 }
 
-fn launch(binary: &Path, setup: &NatsSetup, dir: &Path) -> Child {
-    Command::new(binary)
-        .current_dir(dir)
-        .args(["--addr", "127.0.0.1", "--port", "-1"])
-        .args(["--jetstream", "--store_dir", "data"])
-        .args(["--ports_file_dir", "."])
-        .args(&setup.flags)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap_or_else(|error| panic!("nats-server did not spawn: {error}"))
+fn launch(binary: &Path, setup: &NatsSetup, dir: &Path) -> Server {
+    Server::spawn(
+        Command::new(binary)
+            .current_dir(dir)
+            .args(["--addr", "127.0.0.1", "--port", "-1"])
+            .args(["--jetstream", "--store_dir", "data"])
+            .args(["--ports_file_dir", "."])
+            .args(&setup.flags),
+    )
+    .unwrap_or_else(|error| panic!("nats-server did not spawn: {error}"))
 }
 
 /// Where the nats-server with id `pid`, running in `dir`, listens for

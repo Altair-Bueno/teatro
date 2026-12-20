@@ -3,18 +3,17 @@ use core::time::Duration;
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Child;
-use std::process::Command;
-use std::process::Stdio;
 
 use hyper_util::rt::TokioIo;
 use rstest::fixture;
 use tokio::net::UnixStream;
+use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 use crate::forward::forward;
 use crate::scratch::Scratch;
 use crate::scratch::ScratchSetup;
+use crate::server::Server;
 
 /// The name etcd gives the socket it serves clients on, in its directory.
 const CLIENT_SOCKET: &str = "localhost:1";
@@ -62,10 +61,11 @@ impl Default for EtcdSetup {
 ///
 /// [`endpoint`]: Self::endpoint
 pub struct Etcd {
-    child: Child,
+    child: Server,
     forwarder: JoinHandle<()>,
     endpoint: String,
     socket: PathBuf,
+    poll_every: Duration,
     dir: Scratch,
 }
 
@@ -82,8 +82,10 @@ impl fmt::Debug for Etcd {
 impl Drop for Etcd {
     fn drop(&mut self) {
         self.forwarder.abort();
-        let _already_gone = self.child.kill();
-        let _reaped = self.child.wait();
+        let _already_gone = self.child.start_kill();
+        while matches!(self.child.try_wait(), Ok(None)) {
+            std::thread::sleep(self.poll_every);
+        }
     }
 }
 
@@ -131,28 +133,28 @@ impl Etcd {
         let scheme = if setup.tls { "unixs" } else { "unix" };
         let clients = format!("{scheme}://{CLIENT_SOCKET}");
         let peers = format!("unix://{PEER_SOCKET}");
-        let child = Command::new(binary)
-            .current_dir(dir.path())
-            .arg("--name=teatro")
-            .arg("--data-dir=data")
-            .arg(format!("--listen-client-urls={clients}"))
-            .arg(format!("--advertise-client-urls={clients}"))
-            .arg(format!("--listen-peer-urls={peers}"))
-            .arg(format!("--initial-advertise-peer-urls={peers}"))
-            .arg(format!("--initial-cluster=teatro={peers}"))
-            .arg("--log-level=error")
-            .arg("--unsafe-no-fsync")
-            .args(&setup.flags)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap_or_else(|error| panic!("etcd did not spawn: {error}"));
+        let child = Server::spawn(
+            Command::new(binary)
+                .current_dir(dir.path())
+                .arg("--name=teatro")
+                .arg("--data-dir=data")
+                .arg(format!("--listen-client-urls={clients}"))
+                .arg(format!("--advertise-client-urls={clients}"))
+                .arg(format!("--listen-peer-urls={peers}"))
+                .arg(format!("--initial-advertise-peer-urls={peers}"))
+                .arg(format!("--initial-cluster=teatro={peers}"))
+                .arg("--log-level=error")
+                .arg("--unsafe-no-fsync")
+                .args(&setup.flags),
+        )
+        .unwrap_or_else(|error| panic!("etcd did not spawn: {error}"));
         let scheme = if setup.tls { "https" } else { "http" };
         let mut etcd = Self {
             child,
             forwarder,
             endpoint: format!("{scheme}://127.0.0.1:{port}"),
             socket,
+            poll_every: setup.poll_every,
             dir,
         };
         let started = tokio::time::Instant::now();
@@ -177,6 +179,12 @@ impl Etcd {
     #[must_use]
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// The process id of etcd; `None` once it was waited for.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     /// The directory etcd runs in, which the test may write files to.
