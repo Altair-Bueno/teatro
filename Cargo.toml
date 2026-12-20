@@ -45,6 +45,7 @@ futures-timer = { version = "3.0.4", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher"] }
+hdrhistogram = { version = "7.6.0", default-features = false }
 hex = { version = "0.4.3", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
 loole = { version = "0.6.0", default-features = false }

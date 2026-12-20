@@ -121,6 +121,20 @@ pub struct BenchConfig {
     /// before it starts counting.
     #[builder(default = 1_000)]
     pub allocation_warmup: u64,
+    /// How many requests each scenario of the latency harness records.
+    #[builder(default = 200_000)]
+    pub latency_requests: u64,
+    /// How many requests each scenario of the latency harness sends before
+    /// it starts recording.
+    #[builder(default = 20_000)]
+    pub latency_warmup: u64,
+    /// The longest latency the histograms of the latency harness can tell
+    /// apart; longer ones are recorded as this.
+    #[builder(default = Duration::from_secs(60))]
+    pub latency_max: Duration,
+    /// How many significant decimal digits the latency histograms keep.
+    #[builder(default = 3)]
+    pub latency_precision: u8,
 }
 
 impl Default for BenchConfig {
@@ -148,6 +162,8 @@ impl BenchConfig {
             .payloads(vec![32, 4096])
             .allocation_messages(1000)
             .allocation_warmup(100)
+            .latency_requests(5000)
+            .latency_warmup(500)
             .build()
     }
 

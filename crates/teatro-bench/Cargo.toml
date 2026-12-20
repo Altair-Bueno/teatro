@@ -34,6 +34,7 @@ tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 dhat = { workspace = true }
+hdrhistogram = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro-std = { workspace = true }
 teatro-tonic = { workspace = true }
@@ -72,6 +73,11 @@ harness = false
 
 [[bench]]
 name = "alloc"
+harness = false
+bench = false
+
+[[bench]]
+name = "latency"
 harness = false
 bench = false
 

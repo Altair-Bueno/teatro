@@ -122,6 +122,18 @@ arg "[filter]" default="" help="Substring of a scenario name, such as pinned or 
 '''
 run = 'cargo bench -p teatro-bench --bench alloc -- "$usage_filter"'
 
+[tasks.bench-latency]
+description = "Print p50, p90, p99, p99.9 and max latency of request-reply under contention; pass a substring of a scenario name to print only those"
+usage = '''
+arg "[filter]" default="" help="Substring of a scenario name, such as many_senders or pinned"
+flag "--allocator <allocator>" default="system" help="Global allocator: system, mimalloc or jemalloc"
+'''
+run = '''
+features=""
+if [ "$usage_allocator" != system ]; then features="--features $usage_allocator"; fi
+cargo bench -p teatro-bench --bench latency $features -- "$usage_filter"
+'''
+
 [tasks.bench-profile]
 description = "Run one benchmark under the samply sampling profiler and save the profile to target/profiles/<bench>.json.gz"
 usage = '''
