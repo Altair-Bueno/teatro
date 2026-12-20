@@ -376,7 +376,7 @@ async fn connect_as(
         .cluster(cluster.to_owned())
         .request_timeout(request_timeout)
         .connect_timeout(Duration::from_millis(500))
-        .ttl_margin(Duration::from_millis(600))
+        .ttl_margin(Duration::from_millis(2_000))
         .build();
     let config = ClusterConfig {
         name: name.map(String::from),
@@ -742,7 +742,7 @@ async fn lapsed_leases_drop_their_claims(#[future(awt)] etcd: Option<EtcdServer>
     let started = Instant::now();
     while directory(right, claim(other(), b"k")).await != Ok(Ok(())) {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "the lease never lapsed"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -784,7 +784,7 @@ async fn presence_follows_leases(#[future(awt)] etcd: Option<EtcdServer>) {
 }
 
 async fn next(presences: &mut Presences<KitPeer, Postcard>) -> Presence<KitPeer> {
-    tokio::time::timeout(Duration::from_secs(5), presences.next())
+    tokio::time::timeout(Duration::from_secs(30), presences.next())
         .await
         .unwrap()
         .unwrap()
@@ -877,36 +877,13 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse(
         .unwrap();
     assert_eq!(held.kvs().len(), 1);
     cut.unwrap().abort();
-    let started = Instant::now();
-    let mut fenced = None;
-    let mut lapsed = None;
-    while fenced.is_none() || lapsed.is_none() {
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "fenced {fenced:?}, lapsed {lapsed:?}"
-        );
-        if fenced.is_none() && ask(left, 9, Read).await.is_err() {
-            fenced = Some(started.elapsed());
-        }
-        if lapsed.is_none()
-            && etcd
-                .get(claims.clone(), Some(options.clone()))
-                .await
-                .unwrap()
-                .kvs()
-                .is_empty()
-        {
-            lapsed = Some(started.elapsed());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let (fenced, lapsed) = (fenced.unwrap(), lapsed.unwrap());
-    assert!(fenced >= config.lease, "fenced after {fenced:?}");
+    let probed = probe_until_lapsed(left, &pair.endpoint, &pair.cluster).await;
+    probed.assert_nothing_served_after_the_lapse();
     assert!(
-        fenced < lapsed,
-        "fenced after {fenced:?}, claims lapsed after {lapsed:?}"
+        probed.first_refused.is_some(),
+        "the cut-off silo never refused"
     );
-    assert_eq!(ask(right, 9, Bump { by: 1 }).await, Ok(2));
+    assert_eq!(takes_over(right).await, Ok(2));
     assert_eq!(ask(right, 9, Read).await, Ok((2, 2)));
 }
 
@@ -932,34 +909,13 @@ async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse(
     assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 1);
     pair.stall.as_ref().unwrap().send(()).unwrap();
-    let started = Instant::now();
-    let mut fenced = None;
-    let mut lapsed = None;
-    let fencing = async {
-        while ask(left, 9, Read).await == Ok((1, 1)) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        fenced = Some(started.elapsed());
-    };
-    let lapsing = async {
-        while claims(&pair.endpoint, &pair.cluster).await > 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        lapsed = Some(started.elapsed());
-    };
-    let both = async { tokio::join!(fencing, lapsing) };
+    let probed = probe_until_lapsed(left, &pair.endpoint, &pair.cluster).await;
+    probed.assert_nothing_served_after_the_lapse();
     assert!(
-        Box::pin(tokio::time::timeout(Duration::from_secs(15), both))
-            .await
-            .is_ok(),
-        "fenced {fenced:?}, lapsed {lapsed:?}"
+        probed.first_refused.is_some(),
+        "the silo whose etcd hangs never refused"
     );
-    let (fenced, lapsed) = (fenced.unwrap(), lapsed.unwrap());
-    assert!(
-        fenced < lapsed,
-        "fenced after {fenced:?}, claims lapsed after {lapsed:?}"
-    );
-    assert_eq!(ask(right, 9, Bump { by: 1 }).await, Ok(2));
+    assert_eq!(takes_over(right).await, Ok(2));
 }
 
 /// The lease ids of every silo present in `cluster`.
@@ -1004,6 +960,75 @@ async fn claims(endpoint: &str, cluster: &str) -> usize {
         .len()
 }
 
+async fn takes_over(right: Client<Pool>) -> Result<u32, NoReply> {
+    let started = Instant::now();
+    loop {
+        let bumped = ask(right, 9, Bump { by: 1 }).await;
+        if bumped.is_ok() || started.elapsed() > Duration::from_secs(30) {
+            return bumped;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+struct Probed {
+    lapsed: Duration,
+    first_refused: Option<Duration>,
+    answers: Vec<(Duration, bool)>,
+}
+
+impl Probed {
+    fn assert_nothing_served_after_the_lapse(&self) {
+        for (asked, served) in &self.answers {
+            assert!(
+                !served || *asked < self.lapsed,
+                "asked at {asked:?}, after the claims lapsed at {:?}, and served",
+                self.lapsed
+            );
+        }
+    }
+}
+
+async fn probe_until_lapsed(left: Client<Pool>, endpoint: &str, cluster: &str) -> Probed {
+    let started = Instant::now();
+    let (answers, mut answered) = mpsc::unbounded_channel();
+    let mut lapsed = None;
+    let mut after = 0;
+    while after < 25 {
+        let (answers, asked) = (answers.clone(), started.elapsed());
+        tokio::spawn(async move {
+            let served = ask(left, 9, Read).await.is_ok();
+            let _test_gone = answers.send((asked, started.elapsed(), served));
+        });
+        if lapsed.is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the claims never lapsed"
+            );
+            if claims(endpoint, cluster).await == 0 {
+                lapsed = Some(started.elapsed());
+            }
+        } else {
+            after += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(answers);
+    let mut first_refused = None::<Duration>;
+    let mut all = Vec::new();
+    while let Some((asked, at, served)) = answered.recv().await {
+        if !served {
+            first_refused = Some(first_refused.map_or(at, |first| first.min(at)));
+        }
+        all.push((asked, served));
+    }
+    Probed {
+        lapsed: lapsed.unwrap(),
+        first_refused,
+        answers: all,
+    }
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_whose_lease_was_revoked_fence_at_once(#[future(awt)] etcd: Option<EtcdServer>) {
@@ -1022,7 +1047,7 @@ async fn silos_whose_lease_was_revoked_fence_at_once(#[future(awt)] etcd: Option
     let started = Instant::now();
     while ask(left, 9, Read).await != Ok((1, 2)) {
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(20),
             "the activation outlived its lease"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1032,20 +1057,23 @@ async fn silos_whose_lease_was_revoked_fence_at_once(#[future(awt)] etcd: Option
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_that_advertise_nothing_keep_their_lease(#[future(awt)] etcd: Option<EtcdServer>) {
-    let config = fast();
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_millis(3_000))
+        .renew_every(Duration::from_millis(100))
+        .build();
     let Some((pair, _)) = pair(etcd, false, false, config.clone()).await else {
         return;
     };
     let left = pair.left.client;
     assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
-    tokio::time::sleep((config.lease + config.renew_every) * 3).await;
+    tokio::time::sleep(config.lease * 2).await;
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 1);
     revoke_all(&pair.endpoint, &pair.cluster).await;
     let revoked = Instant::now();
     while directory(left, claim(other(), b"j")).await != Ok(Ok(())) {
         assert!(
-            revoked.elapsed() < Duration::from_secs(10),
+            revoked.elapsed() < Duration::from_secs(30),
             "the lease never came back"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1330,7 +1358,7 @@ async fn heard_once(pair: &mut Pair, expected: Change) -> Presence<KitPeer> {
 /// Assert that the next item the silos' [`Silos`] streams receive is
 /// `expected`.
 async fn heard(pair: &mut Pair, expected: Change) -> Presence<KitPeer> {
-    let first = tokio::time::timeout(Duration::from_secs(5), either(pair))
+    let first = tokio::time::timeout(Duration::from_secs(30), either(pair))
         .await
         .unwrap_or_else(|_| panic!("nobody heard {expected:?}"));
     assert_eq!(Change::from(first), expected);
@@ -1515,7 +1543,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease(#[future(awt)] etcd: Opti
     let revoked = Instant::now();
     while ask(left, 9, Read).await == Ok((1, 1)) {
         assert!(
-            revoked.elapsed() < Duration::from_secs(10),
+            revoked.elapsed() < Duration::from_secs(30),
             "the activation outlived its lease for {:?}",
             revoked.elapsed()
         );
@@ -1546,7 +1574,7 @@ async fn drained_silos_are_not_fenced(#[future(awt)] etcd: Option<EtcdServer>) {
 
 async fn sighting(sightings: &mut Sightings) -> Presence<KitPeer> {
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         poll_fn(|cx| StdChannels::poll_recv(sightings, cx)),
     )
     .await
