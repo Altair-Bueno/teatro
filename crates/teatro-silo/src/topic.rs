@@ -92,10 +92,14 @@ use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::cluster::encode;
+use crate::config::HostConfig;
 use crate::context::Client;
 use crate::context::Cx;
 use crate::host::Envelope;
+use crate::host::Host;
 use crate::host::Mail;
+use crate::stored::Stored;
+use crate::stored::StoredConfig;
 
 /// The types of subscriber one stream of topic `T` has: the state of the
 /// virtual grain behind [`StreamApi`].
@@ -397,8 +401,80 @@ impl<T: Topic> Grain for Publisher<T> {
 
 impl<T: Topic> Pinned for Publisher<T> {}
 
+/// Settings of the hosts of one topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct TopicConfig {
+    /// Settings of the [`Publisher`] grain.
+    #[builder(default)]
+    pub publisher: HostConfig,
+    /// Settings of the [`Stream`] grains and their store.
+    #[builder(default)]
+    pub streams: StoredConfig,
+    /// Settings of the [`Fanout`] grain.
+    #[builder(default)]
+    pub fanout: HostConfig,
+}
+
+impl Default for TopicConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+/// The hosts that serve one topic `T` on a silo, as returned by
+/// [`TopicBuilder::finish`]. The hosts of its subscribers are returned by
+/// [`TopicBuilder::subscribers`], one per type.
+///
+/// A silo holds one as a field and routes each host through a path:
+///
+/// ```ignore
+/// teatro_silo::routes!(Node {
+///     TopicApi<Chatter> => chatter.publisher,
+///     StreamApi<Chatter> => chatter.streams.grains,
+///     StoreApi<Stream<Chatter>> => chatter.streams.store,
+///     FanoutApi<Chatter> => chatter.fanout,
+/// });
+/// ```
+pub struct TopicHosts<T: Topic, S: Silo> {
+    /// The host of [`TopicApi`].
+    pub publisher: Host<TopicApi<T>, S>,
+    /// The hosts of [`StreamApi`] and its store.
+    pub streams: Stored<Stream<T>, S>,
+    /// The host of [`FanoutApi`].
+    pub fanout: Host<FanoutApi<T>, S>,
+}
+
+impl<T: Topic, S: Silo> fmt::Debug for TopicHosts<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TopicHosts")
+            .field("publisher", &self.publisher)
+            .field("streams", &self.streams)
+            .field("fanout", &self.fanout)
+            .finish()
+    }
+}
+
+/// A topic whose publisher and streams are hosted, waiting to learn its
+/// types of subscriber: see [`shared::topic`](crate::shared::topic) and
+/// [`local::topic`](crate::local::topic).
+pub struct TopicBuilder<T: Topic, S: Silo, F> {
+    fanout: Fanout<T, S, F>,
+    publisher: Host<TopicApi<T>, S>,
+    streams: Stored<Stream<T>, S>,
+    config: HostConfig,
+}
+
+impl<T: Topic, S: Silo, F> fmt::Debug for TopicBuilder<T, S, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TopicBuilder")
+            .field("fanout", &self.fanout)
+            .finish_non_exhaustive()
+    }
+}
+
 macro_rules! flavor {
     (
+        $flavor:ident,
         $handle:ident,
         $query:ident,
         $messenger:ident,
@@ -733,10 +809,108 @@ macro_rules! flavor {
                 }
             }
         }
+
+        pub(crate) mod $flavor {
+            use core::hash::Hash;
+
+            use teatro::GrainInterface;
+            use teatro::Receives;
+            use teatro::runtime::Encode;
+            use teatro::system::Delivery;
+            use teatro::system::Publish;
+            use teatro::system::StoreApi;
+            use teatro::system::StreamApi;
+            use teatro::system::SubscribersApi;
+            use teatro::system::Topic;
+            use teatro::Anywhere;
+
+            use super::Fanout;
+            use super::Publisher;
+            use super::Stream;
+            use super::Subscribers;
+            use super::TopicBuilder;
+            use super::TopicConfig;
+            use super::TopicHosts;
+            use crate::activation::$flavor::{HostVirtual, PinAll, host_stored};
+            use crate::binding::Route;
+            use crate::binding::Silo;
+            use crate::cluster::Awaits;
+            use crate::cluster::CodecOf;
+            use crate::host::Boot;
+            use crate::stored::{Stored, StoredConfig};
+            use super::*;
+
+            /// Host the publisher and the streams of topic `T`, whose
+            /// `streams_store` keeps its streams. Add the types of
+            /// subscriber with [`TopicBuilder::subscribers`], then
+            /// [`finish`](TopicBuilder::finish) to host the fanout.
+            pub fn topic<T, S, P>(
+                boot: &mut Boot<S>,
+                config: TopicConfig,
+                streams_store: P,
+            ) -> TopicBuilder<T, S, $task>
+            where
+                T: Topic,
+                S: Silo,
+                Publisher<T>: PinAll<S, Interface = TopicApi<T>>,
+                Stream<T>: HostVirtual<S, Interface = StreamApi<T>, Mail = <StreamApi<T> as GrainInterface>::Request>,
+                P: PinAll<S, Interface = StoreApi<Stream<T>>>,
+            {
+                let publisher = <Publisher<T> as PinAll<S>>::hosted(Publisher::default(), boot, config.publisher);
+                let streams = host_stored::<Stream<T>, S, P>(boot, config.streams, streams_store);
+                TopicBuilder {
+                    fanout: Fanout::default(),
+                    publisher,
+                    streams,
+                    config: config.fanout,
+                }
+            }
+
+            impl<T: Topic, S: Silo> TopicBuilder<T, S, $task> {
+                /// Host the subscribers of interface `J` that receive items
+                /// as message `R`, and let the fanout know them.
+                pub fn subscribers<J, R, P>(
+                    &mut self,
+                    boot: &mut Boot<S>,
+                    config: StoredConfig,
+                    store: P,
+                ) -> Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostVirtual<S>>::Mail>
+                where
+                    S: Route<SubscribersApi<T, J, R>>,
+                    T::Key: Hash,
+                    T::Item: Clone,
+                    J: Receives<R>,
+                    R: Delivery<T>,
+                    Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
+                    CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+                    Subscribers<T, J, R>: HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
+                    P: PinAll<S, Interface = StoreApi<Subscribers<T, J, R>>>,
+                    $($common)*
+                    $($forward)*
+                {
+                    self.fanout = core::mem::take(&mut self.fanout).knowing::<J, R>();
+                    host_stored::<Subscribers<T, J, R>, S, P>(boot, config, store)
+                }
+
+                /// Host the fanout, which knows every type of subscriber
+                /// added, and return the hosts of the topic.
+                pub fn finish(self, boot: &mut Boot<S>) -> TopicHosts<T, S>
+                where
+                    Fanout<T, S, $task>: PinAll<S, Interface = FanoutApi<T>>,
+                {
+                    TopicHosts {
+                        fanout: <Fanout<T, S, $task> as PinAll<S>>::hosted(self.fanout, boot, self.config),
+                        publisher: self.publisher,
+                        streams: self.streams,
+                    }
+                }
+            }
+        }
     };
 }
 
 flavor!(
+    local,
     LocalHandle,
     LocalQuery,
     LocalMessenger,
@@ -755,6 +929,7 @@ flavor!(
 );
 
 flavor!(
+    shared,
     Handle,
     Query,
     Messenger,

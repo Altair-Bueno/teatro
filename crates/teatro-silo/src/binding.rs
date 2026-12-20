@@ -379,14 +379,14 @@ pub trait Route<I: GrainInterface>: Silo {
 #[macro_export]
 macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
-    (@each [$($generics:tt)*] $silo:ty; TimerApi<$target:ty, _> => $field:ident $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; TimerApi<$target:ty, _> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
             @each [$($generics)*] $silo;
-            $crate::reexport::TimerApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field
+            $crate::reexport::TimerApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)*
         );
         $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
     };
-    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident as $grain:ty $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(. $part:ident)* as $grain:ty $(, $($rest:tt)*)?) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$grain as $crate::reexport::Interfaces>::Mailbox;
             type Implements = <$grain as $crate::reexport::Interfaces>::Implements;
@@ -396,13 +396,13 @@ macro_rules! routes {
             }
 
             fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
-                &self.$field
+                &self.$field $(. $part)*
             }
         }
 
         $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
     };
-    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$interface as $crate::reexport::GrainInterface>::Request;
             type Implements = $crate::reexport::Also<$interface, ::core::convert::Infallible>;
@@ -417,7 +417,7 @@ macro_rules! routes {
             }
 
             fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
-                &self.$field
+                &self.$field $(. $part)*
             }
         }
 

@@ -65,7 +65,9 @@ macro_rules! flavor {
                 Sink, Stop,
             };
             pub use crate::cluster::$flavor::{expose, network};
+            pub use crate::topic::$flavor::topic;
             use crate::placement::Placed;
+            use crate::stored::{Stored, StoredConfig};
             use crate::spawner::{Refused, Spawner};
 
             type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;
@@ -962,6 +964,89 @@ macro_rules! flavor {
                         .map_err(|_task| Refused)
                 });
                 Host::pinned(HashMap::new(), Some(mailbox))
+            }
+
+            /// A virtual grain that [`host_virtual`] can host on silo `S`:
+            /// the bound that lets code generic over the grain host it.
+            pub trait HostVirtual<S: Silo>: Sized {
+                /// The interface of the grain.
+                type Interface: GrainInterface;
+
+                /// What the silo's route of the grain's interface carries.
+                type Mail: 'static;
+
+                /// See [`host_virtual`].
+                fn host(
+                    boot: &mut Boot<S>,
+                    config: HostConfig,
+                ) -> Host<Self::Interface, S, Self::Mail>;
+            }
+
+            impl<G, S> HostVirtual<S> for G
+            where
+                G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
+                S: Route<Of<G>, Mail = G::Mailbox> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
+                Key<G>: Hash + Send,
+                GrainId<Of<G>>: Hash,
+                CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
+                $($extra)*
+                $($activated)*
+                $($stored)*
+            {
+                type Interface = Of<G>;
+                type Mail = Mail<Of<G>, S>;
+
+                fn host(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
+                    host_virtual::<G, S>(boot, config)
+                }
+            }
+
+            /// A pinned grain that [`pin_all`] can host on silo `S`: the
+            /// bound that lets code generic over the grain host it.
+            pub trait PinAll<S: Silo>: Sized {
+                /// The interface of the grain.
+                type Interface: GrainInterface;
+
+                /// See [`pin_all`].
+                fn hosted(self, boot: &mut Boot<S>, config: HostConfig) -> Host<Self::Interface, S>;
+            }
+
+            impl<G, S> PinAll<S> for G
+            where
+                G: Pinned + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Silo,
+                S::Binding: $spawn,
+                Key<G>: Hash,
+                $($extra)*
+            {
+                type Interface = Of<G>;
+
+                fn hosted(self, boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S> {
+                    pin_all::<G, S>(boot, config, self)
+                }
+            }
+
+            /// Host virtual grains of type `G`, as [`host_virtual`] does,
+            /// together with their store: a pinned grain serving the
+            /// [`StoreApi<G>`] of every key.
+            ///
+            /// The silo routes the interface of `G` and its `StoreApi`
+            /// through the two hosts returned.
+            pub fn host_stored<G, S, P>(
+                boot: &mut Boot<S>,
+                config: StoredConfig,
+                store: P,
+            ) -> Stored<G, S, G::Mail>
+            where
+                G: Virtual + HostVirtual<S, Interface = Of<G>>,
+                S: Silo,
+                P: PinAll<S, Interface = StoreApi<G>>,
+            {
+                let grains = G::host(boot, config.grains);
+                let store = store.hosted(boot, config.store);
+                Stored { grains, store }
             }
 
             /// Host a pool of up to [`PoolConfig::members`] grains of type

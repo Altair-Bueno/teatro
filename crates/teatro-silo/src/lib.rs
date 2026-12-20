@@ -95,6 +95,7 @@ pub mod reexport {
     pub use teatro::system::TimerApi;
 }
 mod spawner;
+mod stored;
 mod topic;
 #[cfg(feature = "tracing")]
 mod trace;
@@ -180,6 +181,8 @@ pub use host::Stopper;
 pub use placement::Placed;
 pub use spawner::Refused;
 pub use spawner::Spawner;
+pub use stored::Stored;
+pub use stored::StoredConfig;
 pub use teatro::runtime::activated;
 pub use topic::Fanout;
 pub use topic::FanoutApi;
@@ -188,3 +191,6 @@ pub use topic::Reaches;
 pub use topic::Spread;
 pub use topic::Stream;
 pub use topic::Subscribers;
+pub use topic::TopicBuilder;
+pub use topic::TopicConfig;
+pub use topic::TopicHosts;
