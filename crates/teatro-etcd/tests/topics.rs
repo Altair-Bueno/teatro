@@ -24,6 +24,7 @@ use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
+use teatro::runtime::Decodes;
 use teatro::runtime::Postcard;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
@@ -334,7 +335,7 @@ impl Drop for Tasks {
 async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
-    WatcherApi: Accepts<M>,
+    WatcherApi: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request(&GrainId::<WatcherApi>::new(key), msg)

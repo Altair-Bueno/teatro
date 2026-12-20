@@ -22,6 +22,7 @@ use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
+use teatro::runtime::Decodes;
 use teatro::runtime::Postcard;
 use teatro::system::Delivery;
 use teatro::system::Presence;
@@ -520,7 +521,7 @@ fn pool() -> (Client<Pool>, Client<Pool>) {
 async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
-    ListenerApi: Accepts<M>,
+    ListenerApi: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request(&GrainId::<ListenerApi>::new(key), msg)

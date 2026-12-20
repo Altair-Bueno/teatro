@@ -26,6 +26,7 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
 use teatro::Virtual;
+use teatro::runtime::Decodes;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::DirectoryApi;
@@ -300,7 +301,7 @@ async fn pair(etcd: Option<EtcdServer>, left_hosts: bool, right_hosts: bool) -> 
 async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
-    TallyApi: Accepts<M>,
+    TallyApi: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)

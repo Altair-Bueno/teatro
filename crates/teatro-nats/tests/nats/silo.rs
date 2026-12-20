@@ -8,6 +8,7 @@ use teatro::Accepts;
 use teatro::GrainId;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::runtime::Decodes;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
@@ -478,7 +479,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
 pub(crate) async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
-    TallyApi: Accepts<M>,
+    TallyApi: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)

@@ -227,20 +227,15 @@ pub trait CounterApi {
     /// Suite message `kit.counter.fail`.
     fn fail();
     /// Suite message `kit.counter.stash`.
-    #[local]
     fn stash(n: u32) -> u32;
     /// Suite message `kit.counter.note`.
-    #[local]
     fn note(n: u32) -> u32;
     /// Suite message `kit.counter.slow`.
-    #[local]
     #[query]
     fn slow(duration: Duration) -> u32;
     /// Suite message `kit.counter.busy`.
-    #[local]
     fn busy(duration: Duration);
     /// Suite message `kit.counter.expiring`.
-    #[local]
     #[message(ttl = Duration::from_millis(50))]
     fn expiring();
     /// Suite message `kit.counter.activations`.
@@ -651,11 +646,9 @@ where
 )]
 pub trait WorkerApi {
     /// Suite message `kit.worker.total`.
-    #[local]
     #[query]
     fn total() -> u32;
     /// Suite message `kit.worker.mutate`.
-    #[local]
     fn mutate();
 }
 
@@ -944,10 +937,8 @@ fn pool_config() -> PoolConfig {
 )]
 pub trait MeterApi {
     /// Suite message `kit.meter.measure`.
-    #[local]
     fn measure() -> u32;
     /// Suite message `kit.meter.peek`.
-    #[local]
     fn peek() -> u32;
 }
 
@@ -991,7 +982,6 @@ impl<C: Persist> LocalHandle<Peek, C> for Meter {
     mailbox(derive(Debug)),
 )]
 pub trait NobodyApi {
-    #[local]
     #[accepts]
     fn get(_: Get);
 }

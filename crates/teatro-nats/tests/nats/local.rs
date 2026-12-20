@@ -16,6 +16,7 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::runtime::Decodes;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
@@ -332,7 +333,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
 async fn ask<M>(client: Client<Edge>, key: u32, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize,
-    TallyApi: Accepts<M>,
+    TallyApi: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request_local(&GrainId::<TallyApi>::new(key), msg)

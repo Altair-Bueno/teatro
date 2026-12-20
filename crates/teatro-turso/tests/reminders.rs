@@ -38,6 +38,7 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
 use teatro::Virtual;
+use teatro::runtime::Decodes;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Forget;
@@ -436,7 +437,7 @@ impl Started {
     async fn ask<M>(&self, msg: M) -> Result<M::Reply, NoReply>
     where
         M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
-        TallyApi: Accepts<M>,
+        TallyApi: Accepts<M> + Decodes<M>,
     {
         let to = GrainId::<TallyApi>::new(KEY);
         let awaiting = self.client.request(&to, msg).await.map_err(|_| NoReply)?;

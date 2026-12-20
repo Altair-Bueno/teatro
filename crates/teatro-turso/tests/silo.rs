@@ -24,6 +24,7 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
+use teatro::runtime::Decodes;
 use teatro::runtime::Postcard;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -70,11 +71,9 @@ impl Fruit for Pears {
 #[teatro::interface(name = F::NAME, version = 1, key = u32, placement = Anywhere)]
 trait TallyApi<F: Fruit> {
     /// Count `n` more; the reply is the new total.
-    #[local]
     #[message(name = "test.tally.add")]
     fn add(n: u64) -> u64;
     /// Ask how many requests this activation has handled, this one included.
-    #[local]
     #[message(name = "test.tally.turns")]
     fn turns() -> u64;
 }
@@ -271,7 +270,7 @@ teatro_silo::routes!(Grove {
 async fn ask<M>(client: Client<Grove>, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send>,
-    TallyApi<Apples>: Accepts<M>,
+    TallyApi<Apples>: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request_local(&GrainId::<TallyApi<Apples>>::new(1), msg)

@@ -37,6 +37,7 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
+use teatro::runtime::Decodes;
 use teatro::runtime::LocalDispatch;
 use teatro::system::LocalSetTimer;
 use teatro::system::SpawnApi;
@@ -92,11 +93,9 @@ pub struct Struck {
 )]
 pub trait BellApi {
     /// Suite message `kit.bell.listen`.
-    #[local]
     fn listen() -> Struck;
     /// Suite message `kit.bell.ring`: the bell strikes itself with `n`
     /// after `due`, then every `period`, on the timer called `ring`.
-    #[local]
     fn ring(due: Duration, period: Option<Duration>, n: u32) -> Result<(), NoReply>;
 }
 
@@ -276,7 +275,7 @@ impl<B: Binding> Tower<B> {
     async fn ask<M>(&'static self, bell: u32, msg: M) -> Result<M::Reply, NoReply>
     where
         M: Message<Reply: Send>,
-        BellApi: Accepts<M>,
+        BellApi: Accepts<M> + Decodes<M>,
     {
         match Client::new(self)
             .request_local(&GrainId::<BellApi>::new(bell), msg)

@@ -34,6 +34,7 @@ use teatro::Query;
 use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::runtime::Also;
+use teatro::runtime::Decodes;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
@@ -796,7 +797,7 @@ fn pair(left_hosts: bool, right_hosts: bool) -> (Client<Node>, Client<Node>) {
 async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
-    TallyApi: Accepts<M>,
+    TallyApi: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)

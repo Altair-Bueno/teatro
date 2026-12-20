@@ -30,6 +30,7 @@ use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::Virtual;
+use teatro::runtime::Decodes;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Claim;
@@ -647,7 +648,7 @@ async fn pair_on(
 async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
-    TallyApi: Accepts<M>,
+    TallyApi: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)

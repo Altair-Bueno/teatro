@@ -18,6 +18,7 @@ use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
+use teatro::runtime::Decodes;
 use teatro::system::Delivery;
 use teatro::system::Publish;
 use teatro::system::SpawnApi;
@@ -253,7 +254,7 @@ fn lone_with(
 async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, NoReply>
 where
     M: Message<Reply: Send> + Send,
-    ListenerApi: Accepts<M>,
+    ListenerApi: Accepts<M> + Decodes<M>,
 {
     let awaiting = client
         .request(&GrainId::<ListenerApi>::new(key), msg)
