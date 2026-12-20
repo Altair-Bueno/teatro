@@ -2,6 +2,14 @@
 //! with a memory store, pinned or stateless, a driver grain that calls them
 //! from a turn, and a silo of the multi-threaded tokio binding to host them.
 
+#![expect(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate,
+    reason = "fixtures that fail loudly, with grains the interface macro generates"
+)]
+
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;

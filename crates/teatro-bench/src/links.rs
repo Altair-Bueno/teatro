@@ -2,6 +2,14 @@
 //! kit, frames encoded with postcard, and a directory both share: the cost
 //! of a message that crosses a link, against one that does not.
 
+#![expect(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate,
+    reason = "fixtures that fail loudly, with grains the interface macro generates"
+)]
+
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
@@ -377,5 +385,15 @@ impl Links {
             _left: left_running,
             _right: right_running,
         }
+    }
+}
+
+impl Links {
+    pub fn inside<F>(&self, future: F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.runtime.block_on(self.runtime.spawn(future)).unwrap()
     }
 }

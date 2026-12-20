@@ -1,0 +1,256 @@
+//! Allocations per message of the main paths, counted by `dhat`: local
+//! request-reply and one-way delivery to virtual stored, pinned and stateless
+//! grains, a request-reply across the in-memory links of two silos, and one
+//! topic publish to many subscribers.
+
+#![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
+#![expect(clippy::print_stdout, reason = "the harness prints its table")]
+
+use core::future::Future;
+
+use dhat::Alloc;
+use dhat::HeapStats;
+use dhat::Profiler;
+use teatro::GrainId;
+use teatro_bench::BenchConfig;
+use teatro_bench::links::Links;
+use teatro_bench::links::bump;
+use teatro_bench::links::read as read_remote;
+use teatro_bench::local::Read;
+use teatro_bench::local::Rig;
+use teatro_bench::local::ViaPinned;
+use teatro_bench::local::ViaStored;
+use teatro_bench::local::WorkerApi;
+use teatro_bench::local::multi_thread;
+use teatro_bench::report::table;
+use teatro_bench::topic;
+use teatro_silo::Capacity;
+use teatro_silo::Channels as _;
+use teatro_tokio::StdChannels;
+use teatro_tokio::Tokio;
+
+#[global_allocator]
+static ALLOCATOR: Alloc = Alloc;
+
+struct Row {
+    name: String,
+    messages: u64,
+    allocations: u64,
+    bytes: u64,
+    retained: i128,
+}
+
+struct Window {
+    messages: u64,
+    before: HeapStats,
+    after: HeapStats,
+}
+
+impl Window {
+    fn row(&self, name: impl Into<String>) -> Row {
+        Row {
+            name: name.into(),
+            messages: self.messages,
+            allocations: self.after.total_blocks - self.before.total_blocks,
+            bytes: self.after.total_bytes - self.before.total_bytes,
+            retained: i128::try_from(self.after.curr_bytes).unwrap()
+                - i128::try_from(self.before.curr_bytes).unwrap(),
+        }
+    }
+}
+
+async fn counted<F, Fut>(warmup: u64, messages: u64, mut run: F) -> Window
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    run(warmup).await;
+    let before = HeapStats::get();
+    run(messages).await;
+    let after = HeapStats::get();
+    Window {
+        messages,
+        before,
+        after,
+    }
+}
+
+macro_rules! kind_rows {
+    ($rows:expr, $rig:expr, $config:expr, $name:literal, $module:ident) => {{
+        let client = $rig.client;
+        let (warmup, messages) = ($config.allocation_warmup, $config.allocation_messages);
+        $rig.inside(async move { $module::ping(client, 0, 0).await });
+        let window = $rig.inside(async move {
+            counted(warmup, messages, |count| async move {
+                for n in 0..count {
+                    $module::ping(client, 0, n).await;
+                }
+            })
+            .await
+        });
+        $rows.push(window.row(concat!($name, "/request_reply")));
+        let before = $rig.inside(async move { $module::read(client, 0).await });
+        let window = $rig.inside(async move {
+            counted(warmup, messages, |count| async move {
+                for _ in 0..count {
+                    $module::poke(client, 0).await;
+                }
+                $module::ping(client, 0, 0).await;
+            })
+            .await
+        });
+        let after = $rig.inside(async move { $module::read(client, 0).await });
+        assert_eq!(
+            after,
+            before + warmup + 1 + messages + 1,
+            "one-way messages were lost"
+        );
+        let mut row = window.row(concat!($name, "/one_way"));
+        row.messages += 1;
+        $rows.push(row);
+    }};
+}
+
+fn local(config: &BenchConfig, rows: &mut Vec<Row>) {
+    let rig = Rig::start(config, None);
+    kind_rows!(rows, rig, config, "local/virtual_stored", ViaStored);
+    kind_rows!(rows, rig, config, "local/pinned", ViaPinned);
+    let client = rig.client;
+    let (warmup, messages) = (config.allocation_warmup, config.allocation_messages);
+    let window = rig.inside(async move {
+        counted(warmup, messages, |count| async move {
+            for _ in 0..count {
+                let asked = client
+                    .request(&GrainId::<WorkerApi>::new(0), Read)
+                    .await
+                    .unwrap();
+                assert_eq!(asked.reply().await, Ok(7));
+            }
+        })
+        .await
+    });
+    rows.push(window.row("local/stateless/request_reply"));
+}
+
+fn remote(config: &BenchConfig, rows: &mut Vec<Row>) {
+    let links = Links::start(config);
+    let client = links.remote;
+    let (warmup, messages) = (config.allocation_warmup, config.allocation_messages);
+    let before = links.inside(async move { read_remote(client, 0).await.0 });
+    let window = links.inside(async move {
+        counted(warmup, messages, |count| async move {
+            for _ in 0..count {
+                bump(client, 0, 1).await;
+            }
+        })
+        .await
+    });
+    let after = links.inside(async move { read_remote(client, 0).await.0 });
+    assert_eq!(
+        u64::from(after),
+        u64::from(before) + warmup + messages,
+        "requests were lost"
+    );
+    rows.push(window.row("cluster_channels/remote/request_reply"));
+}
+
+async fn publish_all(
+    client: teatro_silo::Client<topic::Node>,
+    inbox: &mut topic::Inbox,
+    subscribers: usize,
+    count: u64,
+) {
+    for item in 0..count {
+        topic::publish(client, 1, u32::try_from(item & 0xffff).unwrap()).await;
+        topic::heard(inbox, subscribers).await;
+    }
+}
+
+fn topic(config: &BenchConfig, rows: &mut Vec<Row>) {
+    for &subscribers in &config.subscribers {
+        let runtime = multi_thread(config.workers.get());
+        let (sink, inbox) = StdChannels::channel::<()>(Capacity::Unbounded);
+        let client = topic::start(Tokio::new(runtime.handle().clone()), sink);
+        let members = u32::try_from(subscribers).unwrap();
+        let publishes = (config.allocation_messages / u64::from(members)).max(1);
+        let warmup = (config.allocation_warmup / u64::from(members)).max(1);
+        let window = runtime
+            .block_on(runtime.spawn(async move {
+                let mut inbox = inbox;
+                for key in 0..members {
+                    topic::listen(client, key, 1).await;
+                }
+                topic::publish(client, 1, 0).await;
+                topic::heard(&mut inbox, subscribers).await;
+                publish_all(client, &mut inbox, subscribers, warmup).await;
+                let before = HeapStats::get();
+                publish_all(client, &mut inbox, subscribers, publishes).await;
+                let after = HeapStats::get();
+                Window {
+                    messages: publishes,
+                    before,
+                    after,
+                }
+            }))
+            .unwrap();
+        rows.push(window.row(format!("topic/{subscribers}_subscribers/per_publish")));
+        let mut per_delivery = window.row(format!("topic/{subscribers}_subscribers/per_delivery"));
+        per_delivery.messages *= u64::from(members);
+        rows.push(per_delivery);
+    }
+}
+
+fn main() {
+    let filter = std::env::args().skip(1).find(|arg| !arg.starts_with('-'));
+    let config = BenchConfig::from_env();
+    let _profiler = Profiler::builder().testing().build();
+    let mut rows = Vec::new();
+    local(&config, &mut rows);
+    remote(&config, &mut rows);
+    topic(&config, &mut rows);
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .filter(|row| {
+            filter
+                .as_ref()
+                .is_none_or(|filter| row.name.contains(filter))
+        })
+        .map(|row| {
+            let per = |total: u64| {
+                let tenths = total * 10 / row.messages;
+                format!("{}.{}", tenths / 10, tenths % 10)
+            };
+            vec![
+                row.name.clone(),
+                row.messages.to_string(),
+                per(row.allocations),
+                per(row.bytes),
+                row.retained.to_string(),
+            ]
+        })
+        .collect();
+    println!("allocations counted by dhat; the benchmark allocator features do not apply");
+    println!(
+        "messages per scenario: {} (after {} of warm-up), workers: {}",
+        config.allocation_messages, config.allocation_warmup, config.workers
+    );
+    println!();
+    println!(
+        "{}",
+        table(
+            &[
+                "scenario",
+                "messages",
+                "allocs/msg",
+                "bytes/msg",
+                "retained bytes"
+            ],
+            &cells
+        )
+    );
+    println!();
+    println!(
+        "peak live bytes of the process: {}",
+        HeapStats::get().max_bytes
+    );
+}

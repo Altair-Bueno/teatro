@@ -1,28 +1,15 @@
 //! Benchmarks of teatro: delivery to a local grain, topic fan-out, and the
 //! cost of a [`Channels`] implementation, which any binding can be measured
-//! with through [`bench_channels`].
+//! with through [`bench_channels`]. The fixtures the benchmarks and the
+//! harnesses share are in [`local`], [`topic`] and [`links`].
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "benchmarks fail loudly")]
 
 pub mod adapters;
 pub mod allocator;
-#[expect(
-    missing_docs,
-    missing_debug_implementations,
-    reason = "fixtures whose grains the interface macro generates"
-)]
 pub mod links;
-#[expect(
-    missing_docs,
-    missing_debug_implementations,
-    reason = "fixtures whose grains the interface macro generates"
-)]
 pub mod local;
-#[expect(
-    missing_docs,
-    missing_debug_implementations,
-    reason = "fixtures whose grains the interface macro generates"
-)]
+pub mod report;
 pub mod topic;
 
 use core::future::poll_fn;
@@ -127,6 +114,13 @@ pub struct BenchConfig {
     /// How long a benchmark waits for something to happen before it fails.
     #[builder(default = Duration::from_secs(10))]
     pub poll_timeout: Duration,
+    /// How many messages each scenario of the allocation harness counts.
+    #[builder(default = 10_000)]
+    pub allocation_messages: u64,
+    /// How many messages each scenario of the allocation harness sends
+    /// before it starts counting.
+    #[builder(default = 1_000)]
+    pub allocation_warmup: u64,
 }
 
 impl Default for BenchConfig {
@@ -152,6 +146,8 @@ impl BenchConfig {
             .pipeline(vec![1, 16])
             .timers(vec![100])
             .payloads(vec![32, 4096])
+            .allocation_messages(1000)
+            .allocation_warmup(100)
             .build()
     }
 

@@ -114,6 +114,14 @@ saved="crates/teatro-bench/baselines/$usage_name.json"
 if [ -f "$saved" ]; then base="$saved"; else base="$usage_name"; fi
 critcmp "$base" bench-compare-run --threshold "$usage_threshold"
 '''
+
+[tasks.bench-alloc]
+description = "Count the allocations and bytes per message of the main paths with dhat and print a table; pass a substring of a scenario name to print only those"
+usage = '''
+arg "[filter]" default="" help="Substring of a scenario name, such as pinned or topic"
+'''
+run = 'cargo bench -p teatro-bench --bench alloc -- "$usage_filter"'
+
 [tasks.bench-profile]
 description = "Run one benchmark under the samply sampling profiler and save the profile to target/profiles/<bench>.json.gz"
 usage = '''

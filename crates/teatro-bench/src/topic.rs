@@ -1,6 +1,14 @@
 //! A topic of listener grains that report each item they hear to a channel,
 //! hosted by a silo of the multi-threaded tokio binding.
 
+#![expect(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate,
+    reason = "fixtures that fail loudly, with grains the interface macro generates"
+)]
+
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;

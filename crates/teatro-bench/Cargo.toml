@@ -33,6 +33,7 @@ mimalloc = { workspace = true, optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
+dhat = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro-std = { workspace = true }
 teatro-tonic = { workspace = true }
@@ -68,6 +69,11 @@ harness = false
 [[bench]]
 name = "codec"
 harness = false
+
+[[bench]]
+name = "alloc"
+harness = false
+bench = false
 
 [lints]
 workspace = true
