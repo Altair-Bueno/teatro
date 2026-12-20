@@ -72,6 +72,7 @@ use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::Clear;
 use teatro::system::Conflict;
+use teatro::system::Continuation;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::ETag;
@@ -3522,6 +3523,37 @@ pub async fn undelivered_one_way_frames_reach_the_new_holder_from_hosts<H: Harne
     returned_from_a_former_holder::<H>(binding, Role::Host).await;
 }
 
+/// A call made with `call_into` whose frame came back from the silo the
+/// directory still names for its grain reaches the caller as no outcome.
+pub async fn calls_the_holder_never_received_answer_no_outcome<H: Harness>(binding: H::Binding) {
+    let (silo, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(silo), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 46, Add(1)).await, Ok(1));
+    claim_as(right, RIGHT, 45).await;
+    let mut frame = raw::<CounterApi>(45, Fingerprint::message::<Get>(), Kind::Send, Vec::new());
+    frame.header.hops = 1;
+    frame.peer = Some(LEFT);
+    frame.continuation = Some(Continuation {
+        interface: Fingerprint::interface::<CounterApi>(),
+        version: CounterApi::VERSION,
+        key: counter_key(46),
+        message: Fingerprint::message::<Reported>(),
+        context: counter_key(45),
+    });
+    let received = left.receive_local(RIGHT, frame).await;
+    assert!(received.is_ok(), "the ingress refused the frame");
+    assert!(
+        eventually(&binding, || async {
+            ask::<_, CounterApi, _>(right, 46, LastReport).await == Ok(Some(Err(NoReply)))
+        })
+        .await,
+        "{:?}",
+        ask::<_, CounterApi, _>(right, 46, LastReport).await
+    );
+    assert_eq!(count(right, 45).await, Ok(0));
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -3595,6 +3627,7 @@ macro_rules! conformance_tests {
             one_way_frames_the_holder_never_received_are_lost_by_hosts,
             undelivered_one_way_frames_reach_the_new_holder,
             undelivered_one_way_frames_reach_the_new_holder_from_hosts,
+            calls_the_holder_never_received_answer_no_outcome,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
