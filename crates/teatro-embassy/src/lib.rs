@@ -82,7 +82,6 @@
 extern crate alloc;
 
 mod channel;
-mod store;
 mod timers;
 
 use core::fmt;
@@ -93,12 +92,12 @@ pub use channel::EmbassyReceiver;
 pub use channel::EmbassySender;
 use embassy_time::Instant;
 use embassy_time::Timer;
-pub use store::MemoryStore;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::LocalDriver;
 use teatro_silo::LocalTask;
 use teatro_silo::LocalTasks;
+pub use teatro_silo::MemoryStore;
 use teatro_silo::SpawnLocal;
 pub use timers::Timers;
 

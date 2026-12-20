@@ -1,14 +1,17 @@
+use alloc::fmt;
 use core::convert::Infallible;
-use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::hash::Hash;
 
+use duplicate::duplicate;
 use hashbrown::HashMap;
 use teatro::Activation;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Pinned;
@@ -33,7 +36,7 @@ type Key<G> = GrainId<<G as Grain>::Interface>;
 ///
 /// One instance serves every grain of type `G` on its silo: pin it for all
 /// keys.
-#[derive(LocalDispatch)]
+#[derive(LocalDispatch, Dispatch)]
 pub struct MemoryStore<G: Virtual> {
     grains: HashMap<Key<G>, (G, ETag)>,
     issued: u64,
@@ -100,47 +103,54 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Load<G>, C> for MemoryStore<G>
-where
-    G: Virtual + Clone,
-    <G::Interface as GrainInterface>::Key: Hash,
-    C: Activation<Interface = StoreApi<G>>,
-{
-    fn handle(
-        &mut self,
-        _: Load<G>,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<Option<(G, ETag)>, Infallible>> {
-        ready(Ok(self.load(cx.id().key())))
+duplicate! {
+    [
+        handle_trait maybe_send shared_bounds;
+        [LocalHandle] [] [];
+        [Handle] [+ Send] [+ Send + Sync];
+    ]
+    impl<G, C> handle_trait<Load<G>, C> for MemoryStore<G>
+    where
+        G: Virtual + Clone shared_bounds,
+        <G::Interface as GrainInterface>::Key: Hash shared_bounds,
+        C: Activation<Interface = StoreApi<G>>,
+    {
+        fn handle(
+            &mut self,
+            _: Load<G>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Option<(G, ETag)>, Infallible>> maybe_send {
+            ready(Ok(self.load(cx.id().key())))
+        }
     }
-}
 
-impl<G, C> LocalHandle<Save<G>, C> for MemoryStore<G>
-where
-    G: Virtual + Clone,
-    <G::Interface as GrainInterface>::Key: Hash,
-    C: Activation<Interface = StoreApi<G>>,
-{
-    fn handle(
-        &mut self,
-        save: Save<G>,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<Saved<G>, Infallible>> {
-        ready(Ok(self.save(cx.id().key(), save)))
+    impl<G, C> handle_trait<Save<G>, C> for MemoryStore<G>
+    where
+        G: Virtual + Clone shared_bounds,
+        <G::Interface as GrainInterface>::Key: Hash shared_bounds,
+        C: Activation<Interface = StoreApi<G>>,
+    {
+        fn handle(
+            &mut self,
+            save: Save<G>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Saved<G>, Infallible>> maybe_send {
+            ready(Ok(self.save(cx.id().key(), save)))
+        }
     }
-}
 
-impl<G, C> LocalHandle<Clear<G>, C> for MemoryStore<G>
-where
-    G: Virtual + Clone,
-    <G::Interface as GrainInterface>::Key: Hash,
-    C: Activation<Interface = StoreApi<G>>,
-{
-    fn handle(
-        &mut self,
-        clear: Clear<G>,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> {
-        ready(Ok(self.clear(cx.id().key(), &clear)))
+    impl<G, C> handle_trait<Clear<G>, C> for MemoryStore<G>
+    where
+        G: Virtual + Clone shared_bounds,
+        <G::Interface as GrainInterface>::Key: Hash shared_bounds,
+        C: Activation<Interface = StoreApi<G>>,
+    {
+        fn handle(
+            &mut self,
+            clear: Clear<G>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> maybe_send {
+            ready(Ok(self.clear(cx.id().key(), &clear)))
+        }
     }
 }

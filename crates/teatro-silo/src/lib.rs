@@ -99,6 +99,7 @@ pub mod reexport {
     pub use teatro::system::TopicApi;
 }
 mod spawner;
+mod store;
 mod stored;
 mod topic;
 #[cfg(feature = "tracing")]
@@ -187,6 +188,7 @@ pub use host::Stopper;
 pub use placement::Placed;
 pub use spawner::Refused;
 pub use spawner::Spawner;
+pub use store::MemoryStore;
 pub use stored::Stored;
 pub use stored::StoredConfig;
 pub use teatro::runtime::activated;

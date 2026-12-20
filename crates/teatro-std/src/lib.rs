@@ -15,7 +15,6 @@
 extern crate alloc;
 
 mod channels;
-mod store;
 mod timers;
 
 use core::time::Duration;
@@ -29,9 +28,9 @@ use futures_executor::ThreadPool;
 pub use futures_executor::block_on;
 use futures_util::task::LocalSpawn as _;
 use futures_util::task::LocalSpawnExt as _;
-pub use store::MemoryStore;
 use teatro_silo::Binding;
 use teatro_silo::LocalTask;
+pub use teatro_silo::MemoryStore;
 use teatro_silo::SendTask;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
