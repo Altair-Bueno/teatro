@@ -11,6 +11,10 @@ use core::future::Future;
 
 use criterion::Criterion;
 use teatro_bench::BenchConfig;
+use teatro_bench::adapters::AsyncChannel;
+use teatro_bench::adapters::Emulated;
+use teatro_bench::adapters::Loole;
+use teatro_bench::adapters::Rechanneled;
 
 macro_rules! flavour {
     (
@@ -396,6 +400,44 @@ fn drive_local<F: Future>(
     runtime.block_on(binding.clone().run_until(future))
 }
 
+type TokioAsyncChannel = Rechanneled<teatro_tokio::Tokio, Emulated<AsyncChannel>>;
+type TokioLoole = Rechanneled<teatro_tokio::Tokio, Emulated<Loole>>;
+type LocalAsyncChannel = Rechanneled<teatro_tokio::TokioLocal, Emulated<AsyncChannel>>;
+type LocalLoole = Rechanneled<teatro_tokio::TokioLocal, Emulated<Loole>>;
+
+fn start_tokio_with<C: teatro_silo::Channels>(
+    config: &BenchConfig,
+) -> (Rechanneled<teatro_tokio::Tokio, C>, tokio::runtime::Runtime) {
+    let (binding, runtime) = start_tokio(config);
+    (Rechanneled::new(binding), runtime)
+}
+
+fn drive_tokio_with<C, F: Future>(
+    runtime: &tokio::runtime::Runtime,
+    _: &Rechanneled<teatro_tokio::Tokio, C>,
+    future: F,
+) -> F::Output {
+    runtime.block_on(future)
+}
+
+fn start_local_with<C: teatro_silo::Channels>(
+    config: &BenchConfig,
+) -> (
+    Rechanneled<teatro_tokio::TokioLocal, C>,
+    tokio::runtime::Runtime,
+) {
+    let (binding, runtime) = start_local(config);
+    (Rechanneled::new(binding), runtime)
+}
+
+fn drive_local_with<C, F: Future>(
+    runtime: &tokio::runtime::Runtime,
+    binding: &Rechanneled<teatro_tokio::TokioLocal, C>,
+    future: F,
+) -> F::Output {
+    runtime.block_on(binding.inner().clone().run_until(future))
+}
+
 fn start_threads(config: &BenchConfig) -> (teatro_std::Threads, futures_executor::ThreadPool) {
     let pool = futures_executor::ThreadPool::builder()
         .pool_size(config.workers.get())
@@ -469,11 +511,91 @@ flavour!(
     },
 );
 
+flavour!(
+    tokio_multi_thread_async_channel,
+    "tokio_multi_thread_async_channel_emulated_reserve",
+    TokioAsyncChannel,
+    tokio::runtime::Runtime,
+    teatro_silo::SendTask,
+    shared,
+    Handle,
+    Subscriptions,
+    request,
+    post,
+    start_tokio_with::<Emulated<AsyncChannel>>,
+    drive_tokio_with,
+    {
+        topic Chatter => chatter,
+        stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
+    },
+);
+
+flavour!(
+    tokio_multi_thread_loole,
+    "tokio_multi_thread_loole_emulated_reserve",
+    TokioLoole,
+    tokio::runtime::Runtime,
+    teatro_silo::SendTask,
+    shared,
+    Handle,
+    Subscriptions,
+    request,
+    post,
+    start_tokio_with::<Emulated<Loole>>,
+    drive_tokio_with,
+    {
+        topic Chatter => chatter,
+        stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
+    },
+);
+
+flavour!(
+    tokio_current_thread_async_channel,
+    "tokio_current_thread_async_channel_emulated_reserve",
+    LocalAsyncChannel,
+    tokio::runtime::Runtime,
+    teatro_silo::LocalTask,
+    local,
+    LocalHandle,
+    LocalSubscriptions,
+    request_local,
+    post_local,
+    start_local_with::<Emulated<AsyncChannel>>,
+    drive_local_with,
+    {
+        topic Chatter => chatter,
+        stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
+    },
+);
+
+flavour!(
+    tokio_current_thread_loole,
+    "tokio_current_thread_loole_emulated_reserve",
+    LocalLoole,
+    tokio::runtime::Runtime,
+    teatro_silo::LocalTask,
+    local,
+    LocalHandle,
+    LocalSubscriptions,
+    request_local,
+    post_local,
+    start_local_with::<Emulated<Loole>>,
+    drive_local_with,
+    {
+        topic Chatter => chatter,
+        stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
+    },
+);
+
 fn main() {
     let config = BenchConfig::default();
     let mut criterion = Criterion::default().configure_from_args();
     tokio_multi_thread(&mut criterion, &config);
     std_threads(&mut criterion, &config);
     tokio_current_thread(&mut criterion, &config);
+    tokio_multi_thread_async_channel(&mut criterion, &config);
+    tokio_multi_thread_loole(&mut criterion, &config);
+    tokio_current_thread_async_channel(&mut criterion, &config);
+    tokio_current_thread_loole(&mut criterion, &config);
     criterion.final_summary();
 }
