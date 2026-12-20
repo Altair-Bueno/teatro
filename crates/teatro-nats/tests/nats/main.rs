@@ -12,6 +12,7 @@
     reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
 )]
 
+mod bundles;
 mod contract;
 mod directory;
 mod etcd;
