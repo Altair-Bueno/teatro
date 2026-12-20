@@ -6,7 +6,8 @@
 //! when the fixture's value drops. The directories are made in cargo's
 //! target directory, so `cargo clean` removes those of tests that were
 //! killed before they could wipe them. A fixture yields `None` when the
-//! server's binary is not installed, so the test can skip.
+//! server's binary is not installed, so the test can skip. [`Patience`]
+//! polls a condition until it holds.
 
 #![expect(
     clippy::panic,
@@ -22,6 +23,7 @@ mod cluster;
 mod etcd_server;
 mod forward;
 mod nats_server;
+mod patience;
 mod scratch;
 
 pub use cluster::NatsCluster;
@@ -34,6 +36,7 @@ pub use nats_server::Nats;
 pub use nats_server::NatsDetour;
 pub use nats_server::NatsSetup;
 pub use nats_server::nats;
+pub use patience::Patience;
 pub use scratch::Scratch;
 pub use scratch::ScratchSetup;
 
