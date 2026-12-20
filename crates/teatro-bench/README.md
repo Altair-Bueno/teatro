@@ -194,7 +194,12 @@ alternative channels.
   [`teatro-tonic`](../teatro-tonic) on loopback with real HTTP/2, both silos on
   one thread, a directory that always names the host (no etcd needed).
   Both silos and the server run on the one thread, so `remote` also includes
-  the server side of the call. Stateless grains, no persistence.
+  the server side of the call. Stateless grains, no persistence. The calls
+  are made from the future the runtime blocks on, so each time the caller
+  waits for another task, the runtime first runs its other tasks and polls
+  its I/O driver; `request_reply_in_task/small` makes the same calls from a
+  task spawned on the silos' thread, which resumes in the same pass, and the
+  difference is what those waits cost.
 
 ### `benches/codec.rs`
 

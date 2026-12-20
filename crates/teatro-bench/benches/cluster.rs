@@ -385,6 +385,20 @@ fn grpc(criterion: &mut Criterion, config: &BenchConfig) {
                 }))
             });
         });
+        group.bench_function(format!("{name}/request_reply_in_task/small"), |bencher| {
+            bencher.iter_custom(|iters| {
+                runtime.block_on(binding.run_until(async {
+                    let calls = binding.spawn_local(async move {
+                        let started = Instant::now();
+                        for n in 0..iters {
+                            double(client, u32::try_from(n % 1000).unwrap()).await;
+                        }
+                        started.elapsed()
+                    });
+                    calls.await.unwrap()
+                }))
+            });
+        });
         for &len in &config.payloads {
             let bytes = payload(len);
             group.throughput(Throughput::Bytes(u64::try_from(len).unwrap()));
