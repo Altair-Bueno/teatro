@@ -33,6 +33,7 @@ use core::time::Duration;
 
 use derive_where::derive_where;
 use duplicate::duplicate;
+use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
@@ -4222,6 +4223,115 @@ pub async fn places_are_kept_per_peer_and_come_back_when_dropped<H: Harness>(bin
     assert!(again.is_some(), "the dropped place never came back");
 }
 
+/// A call to a grain on another silo waits for a place among the requests
+/// on their way there and leaves once one comes back; a call that waited
+/// in vain, or whose caller gave up, is never handled and keeps no place.
+pub async fn calls_wait_for_places_and_keep_none_they_gave_up<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let (client, host) = (Client::new(left), Client::new(right));
+    advertised(&binding, client).await;
+    let counter = GrainId::<CounterApi>::new(53);
+    let plod = || Plod {
+        duration: Duration::ZERO,
+    };
+    let soon = || binding.now().saturating_add(Duration::from_millis(50));
+    let held = crate::delivery::local::board(left, RIGHT, soon()).await;
+    assert!(held.is_some(), "the first request found no place");
+    let started = binding.now();
+    let refused = client.request_local(&counter, plod()).await;
+    let waited = binding.now().saturating_sub(started);
+    assert!(refused.is_err(), "a call left without a place");
+    assert!(waited >= RESPONSE_TIMEOUT / 2, "the call waited {waited:?}");
+    let abandoned = client.request_local(&counter, plod());
+    let gave_up = matches!(
+        select(
+            pin!(abandoned),
+            pin!(binding.sleep(Duration::from_millis(20)))
+        )
+        .await,
+        Either::Right(_)
+    );
+    assert!(gave_up, "a call left without a place");
+    let released = async {
+        binding.sleep(Duration::from_millis(50)).await;
+        drop(held);
+    };
+    let started = binding.now();
+    let (called, ()) = join(client.request_local(&counter, plod()), released).await;
+    assert!(
+        binding.now().saturating_sub(started) >= Duration::from_millis(40),
+        "the call left before a place came back"
+    );
+    let replied = match called {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    };
+    assert_eq!(replied, Ok(()), "the call that found a place");
+    assert_eq!(count(host, 53).await, Ok(1), "calls given up were handled");
+    let again = eventually(&binding, || async {
+        crate::delivery::local::board(left, RIGHT, soon())
+            .await
+            .is_some()
+    })
+    .await;
+    assert!(again, "a call given up kept its place");
+}
+
+/// A call beyond those a silo may await is handed back before it takes a
+/// place among the requests on their way to its peer.
+pub async fn calls_beyond_those_awaited_take_no_place<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .in_flight(Capacity::ONE)
+        .pending_calls(Capacity::ONE)
+        .build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let (client, host) = (Client::new(left), Client::new(right));
+    advertised(&binding, client).await;
+    let counter = GrainId::<CounterApi>::new(54);
+    let soon = || binding.now().saturating_add(Duration::from_millis(50));
+    let slow = client
+        .request_local(
+            &counter,
+            Plod {
+                duration: RESPONSE_TIMEOUT / 4,
+            },
+        )
+        .await;
+    assert!(slow.is_ok(), "the first call did not leave");
+    let landed = eventually(&binding, || async {
+        crate::delivery::local::board(left, RIGHT, soon())
+            .await
+            .is_some()
+    })
+    .await;
+    assert!(landed, "the first call kept its place");
+    let beyond = client
+        .request_local(
+            &counter,
+            Plod {
+                duration: Duration::ZERO,
+            },
+        )
+        .await;
+    assert!(beyond.is_err(), "the call beyond the limit left");
+    let place = crate::delivery::local::board(left, RIGHT, soon()).await;
+    assert!(place.is_some(), "the call handed back took a place");
+    drop(place);
+    let replied = match slow {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    };
+    assert_eq!(replied, Ok(()), "the first call");
+    assert_eq!(
+        count(host, 54).await,
+        Ok(1),
+        "the call handed back was handled"
+    );
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -4303,6 +4413,8 @@ macro_rules! conformance_tests {
             remote_senders_wait_for_slow_grains,
             remote_grains_that_stay_busy_hand_messages_back,
             places_are_kept_per_peer_and_come_back_when_dropped,
+            calls_wait_for_places_and_keep_none_they_gave_up,
+            calls_beyond_those_awaited_take_no_place,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
