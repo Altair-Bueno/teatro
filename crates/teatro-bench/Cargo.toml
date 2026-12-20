@@ -20,6 +20,7 @@ async-channel = { workspace = true }
 loole = { workspace = true }
 
 [dev-dependencies]
+teatro-fixtures = { workspace = true }
 teatro = { workspace = true, features = ["macros"] }
 teatro-std = { workspace = true }
 teatro-tokio = { workspace = true }

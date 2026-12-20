@@ -3446,6 +3446,7 @@ dependencies = [
  "futures-util",
  "loole",
  "teatro",
+ "teatro-fixtures",
  "teatro-silo",
  "teatro-std",
  "teatro-tokio",
