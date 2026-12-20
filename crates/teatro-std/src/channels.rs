@@ -1,8 +1,8 @@
-use core::fmt;
 use core::future::Future;
 use core::task::Context;
 use core::task::Poll;
 
+use derive_where::derive_where;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::SendChannels;
@@ -20,17 +20,13 @@ use tokio::sync::mpsc::Sender;
 /// as are larger bounded capacities, which tokio cannot represent. Tokio
 /// allocates a channel's slots as values arrive, so a large capacity costs
 /// nothing until it is used.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
 pub struct StdChannels(());
 
 /// The largest capacity of a tokio channel: the permit limit of tokio's
 /// semaphore, `usize::MAX >> 3`, above which `mpsc::channel` panics.
 pub const MAX_BOUNDED: usize = usize::MAX >> 3;
-
-impl fmt::Debug for StdChannels {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("StdChannels")
-    }
-}
 
 async fn reserve<T>(sender: &Sender<T>) -> Option<Permit<'_, T>> {
     sender.reserve().await.ok()
