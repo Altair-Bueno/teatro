@@ -3311,6 +3311,37 @@ pub async fn silos_whose_lease_lapsed_fence_at_once<H: Harness>(binding: H::Bind
     assert_eq!(count(right, 12).await, Ok(1));
 }
 
+/// A fenced silo serves nothing more from the activations it retired: not
+/// a request reaching one still finishing its turn, nor one coming while
+/// it winds down, which would otherwise start an activation following it
+/// without the directory giving the grain to the silo again.
+pub async fn fenced_silos_serve_nothing_more<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .build();
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    let busy = Duration::from_millis(200);
+    let (_finished, asked) = join(
+        ask::<_, CounterApi, _>(right, 12, Busy { duration: busy }),
+        async {
+            binding.sleep(busy / 4).await;
+            running.fencer().fence();
+            binding.sleep(busy / 4).await;
+            let during = ask::<_, CounterApi, _>(right, 12, Get).await;
+            binding.sleep(busy).await;
+            (during, ask::<_, CounterApi, _>(right, 12, Get).await)
+        },
+    )
+    .await;
+    assert_eq!(asked, (Err(NoReply), Err(NoReply)));
+}
+
 /// A message to a grain no silo of the cluster hosts is handed back.
 pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
@@ -3615,6 +3646,7 @@ macro_rules! conformance_tests {
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
             silos_whose_renewals_hang_fence_in_time,
+            fenced_silos_serve_nothing_more,
             grains_no_silo_hosts_are_undelivered,
             frames_forwarded_too_often_are_reported,
             outcomes_cross_silos,
