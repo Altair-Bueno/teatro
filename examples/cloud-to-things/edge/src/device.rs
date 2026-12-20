@@ -22,7 +22,9 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
-use teatro::system::LocalSetTimer;
+use teatro::system::LocalSetReminder;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
 
 use crate::api::DeviceApi;
 use crate::api::DeviceSettingsApi;
@@ -74,8 +76,8 @@ impl<C> LocalQuery<GetVerifyAfter, C> for ConfiguredDevices {
     }
 }
 
-/// Name of the read-back timer.
-pub const VERIFY_TIMER: &str = "verify-power";
+/// Name of the read-back reminder.
+pub const VERIFY_REMINDER: ReminderName = ReminderName::new("verify-power");
 
 /// Register holding the unit's power state.
 pub const POWER_REGISTER: u8 = 0x10;
@@ -84,26 +86,26 @@ pub const POWER_REGISTER: u8 = 0x10;
 /// of degrees Celsius.
 pub const TEMPERATURE_REGISTER: u8 = 0x11;
 
-/// What only a device sends itself, through its timers: not part of
+/// What only a device sends itself, through its reminders: not part of
 /// [`DeviceApi`], so no other grain can send it.
 #[teatro::interface(
     private,
     derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
     mailbox(derive(Debug, Clone))
 )]
-pub trait DeviceTimers {
-    /// Timer tick: read the unit back and re-apply the expected power on drift.
+pub trait DeviceReminders {
+    /// Reminder: read the unit back and re-apply the expected power on drift.
     #[message(name = "hvac.device.verify_power")]
     fn verify_power();
 }
 
 /// What a device takes: the requests of [`DeviceApi`], [`Activated`] and
-/// those of [`DeviceTimers`].
+/// those of [`DeviceReminders`].
 pub type DeviceMail = <Device as Interfaces>::Mailbox;
 
 /// Power last applied to the unit. This is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
-#[interfaces(LifecycleApi, DeviceTimers)]
+#[interfaces(LifecycleApi, DeviceReminders)]
 pub struct Device {
     power: Option<Power>,
 }
@@ -113,7 +115,7 @@ pub struct Device {
 pub enum DeviceError {
     /// The HVAC unit did not accept or report its power state.
     Unit(UnitFault),
-    /// The bus or the timer did not answer.
+    /// The bus or the reminder did not answer.
     Unavailable,
 }
 
@@ -141,7 +143,7 @@ impl<C> LocalHandle<SetPower, C> for Device
 where
     C: LocalForKey<HvacBusApi, WritePower>
         + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
-        + LocalSetTimer<Self>,
+        + LocalSetReminder<Self>,
 {
     async fn handle(
         &mut self,
@@ -153,7 +155,7 @@ where
         let due = LocalOnSilo::<DeviceSettingsApi, _>::call_local(cx, &(), GetVerifyAfter)
             .await
             .map_err(|NoReply| DeviceError::Unavailable)?;
-        cx.after(VERIFY_TIMER, due, VerifyPower)
+        cx.remind(VERIFY_REMINDER, Schedule::Once(due), VerifyPower)
             .await
             .map_err(|NoReply| DeviceError::Unavailable)
     }

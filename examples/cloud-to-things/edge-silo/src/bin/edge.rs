@@ -52,7 +52,7 @@ struct Edge {
     /// Number of the installation the devices belong to.
     #[arg(long, default_value_t = 1)]
     installation: u64,
-    /// Directory of the silo's database; one for the cluster among the
+    /// Directory of the silo's databases; one for the cluster among the
     /// temporary files by default.
     #[arg(long)]
     data: Option<PathBuf>,
@@ -116,6 +116,7 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
     });
     create_dir_all(&data)?;
     let database = data.join(format!("{name}.db"));
+    let reminders = data.join(format!("{name}-reminders.db"));
     let devices = DeviceConfig::builder()
         .sample_every(Duration::from_millis(edge.sample_ms.max(1)))
         .verify_after(Duration::from_millis(edge.verify_ms))
@@ -132,6 +133,7 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         &deployment,
         devices,
         &database.to_string_lossy(),
+        &reminders.to_string_lossy(),
         units,
     )
     .await?;

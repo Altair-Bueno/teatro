@@ -26,7 +26,7 @@ use cloud_to_things_edge::device::DeviceConfig;
 use cloud_to_things_edge::device::DeviceError;
 use cloud_to_things_edge::device::HvacBus;
 use cloud_to_things_edge::device::TEMPERATURE_REGISTER;
-use cloud_to_things_edge::device::VERIFY_TIMER;
+use cloud_to_things_edge::device::VERIFY_REMINDER;
 use cloud_to_things_edge::sensor::SAMPLE_TIMER;
 use cloud_to_things_edge::sensor::Sensor;
 use embedded_hal_async::i2c::ErrorKind;
@@ -39,6 +39,7 @@ use teatro::NoReply;
 use teatro::Persistence;
 use teatro::runtime::activated;
 use teatro::system::Publish;
+use teatro::system::Schedule;
 use teatro::system::Stop;
 use teatro::system::TimerApi;
 use teatro::system::TopicApi;
@@ -120,12 +121,12 @@ fn force_unit<G: teatro::Grain>(stage: &mut Stage<G>, power: Power) {
 }
 
 #[test]
-fn a_device_switches_its_unit_and_starts_a_read_back_timer() {
+fn a_device_switches_its_unit_and_sets_a_read_back_reminder() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
 
     stage
         .on(SetPower { power: Power::On })
-        .sets_timer(VERIFY_TIMER, READ_BACK, None)
+        .sets_reminder(VERIFY_REMINDER, Schedule::Once(READ_BACK))
         .replies(())
         .run();
 
@@ -137,11 +138,11 @@ fn a_device_reading_back_restores_a_unit_that_drifted() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
     stage
         .on(SetPower { power: Power::On })
-        .sets_timer(VERIFY_TIMER, READ_BACK, None)
+        .sets_reminder(VERIFY_REMINDER, Schedule::Once(READ_BACK))
         .run();
     force_unit(&mut stage, Power::Off);
 
-    stage.fire(VERIFY_TIMER).run();
+    stage.fire(VERIFY_REMINDER).run();
 
     assert_eq!(unit(&mut stage), Ok(Ok(Power::On)));
     stage.on(GetPower).replies(Some(Power::On)).run();
@@ -166,12 +167,12 @@ fn a_device_fails_when_the_unit_reports_garbage() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
     stage
         .on(SetPower { power: Power::On })
-        .sets_timer(VERIFY_TIMER, READ_BACK, None)
+        .sets_reminder(VERIFY_REMINDER, Schedule::Once(READ_BACK))
         .run();
     stage.hosts(KITCHEN, HvacBus::new(Registers([0xff; 256]), UNIT));
 
     stage
-        .fire(VERIFY_TIMER)
+        .fire(VERIFY_REMINDER)
         .fails(DeviceError::Unit(UnitFault::InvalidReading))
         .persists(Persistence::Save)
         .run();

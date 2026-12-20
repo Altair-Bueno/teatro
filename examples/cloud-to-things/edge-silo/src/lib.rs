@@ -24,6 +24,7 @@ use cloud_to_things_edge::device::ConfiguredDevices;
 use cloud_to_things_edge::device::Device;
 use cloud_to_things_edge::device::DeviceConfig;
 use cloud_to_things_edge::device::HvacBus;
+use cloud_to_things_edge::device::VerifyPower;
 use cloud_to_things_edge::sensor::Sensor;
 use cloud_to_things_runtime::Deployment;
 use cloud_to_things_runtime::Exit;
@@ -32,6 +33,7 @@ use cloud_to_things_runtime::fleet::FleetApi;
 use cloud_to_things_runtime::silo;
 use cloud_to_things_runtime::wire::Postcard;
 use teatro::GrainId;
+use teatro::system::ReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
@@ -58,10 +60,19 @@ use teatro_tonic::TonicLink;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
+use teatro_turso::Firings;
+use teatro_turso::Known;
+use teatro_turso::LocalDelivery;
+use teatro_turso::ReminderConfig;
+use teatro_turso::ReminderTable;
+use teatro_turso::ReminderTableApi;
+use teatro_turso::ReminderTableConfig;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
+use teatro_turso::WallClock;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::unit::ADDRESS;
@@ -73,11 +84,12 @@ silo! {
     Edge on TokioLocal {
         spawner: SpawnApi<LocalTask>,
         database: DatabaseApi,
+        reminder_table: ReminderTableApi,
         buses: HvacBusApi,
         devices: DeviceApi as Device,
         device_settings: DeviceSettingsApi,
         device_store: StoreApi<Device>,
-        device_timers: TimerApi<DeviceApi, _>,
+        device_reminders: ReminderApi<DeviceApi, Bytes>,
         sensors: SensorApi as Sensor,
         sensor_store: StoreApi<Sensor>,
         sensor_timers: TimerApi<SensorApi>,
@@ -101,13 +113,16 @@ pub struct EdgeSilo {
     /// The frames that reached no grain through this silo, until taken.
     pub undelivered: Option<UnboundedReceiver<Undeliverable<Peer>>>,
     running: Running<Edge>,
+    reminding: JoinHandle<()>,
+    stop_reminding: oneshot::Sender<()>,
     beside: Vec<JoinHandle<()>>,
 }
 
 impl EdgeSilo {
     /// Start a silo wired to `units`, driving them as `devices` say and
-    /// storing its grains in the database file at `database`, and join the
-    /// cluster of `deployment`. Its grains run while `binding` is driven.
+    /// storing its grains in the database file at `database` and its reminders
+    /// in the one at `reminders`, and join the cluster of `deployment`. Its
+    /// grains run while `binding` is driven.
     ///
     /// # Errors
     ///
@@ -117,6 +132,7 @@ impl EdgeSilo {
         deployment: &Deployment,
         devices: DeviceConfig,
         database: &str,
+        reminders: &str,
         units: Vec<(DeviceId, SimulatedUnit)>,
     ) -> Result<Self, StartError> {
         let listener = Listener::bind(&deployment.tonic, entropy)?;
@@ -124,7 +140,10 @@ impl EdgeSilo {
         let mut boot = Boot::new();
         boot.on_undelivered(Edge::report);
         listener.report_drains(&mut boot);
-        let database = Database::open(database, &DatabaseConfig::default()).await?;
+        let stores = Stores {
+            grains: Database::open(database, &DatabaseConfig::default()).await?,
+            reminders: ReminderTable::open(reminders, &ReminderTableConfig::default()).await?,
+        };
         let mut etcd = EtcdDirectory::<Bytes, _, _>::connect(
             &me,
             Postcard,
@@ -149,16 +168,20 @@ impl EdgeSilo {
             directory: local::pin_all(&mut boot, HostConfig::default(), etcd),
         };
         let network = local::network(&mut boot, joining, exposed);
-        let (silo, reports) = assemble(
+        let (silo, reports, firings) = assemble(
             &mut boot,
             binding.clone(),
             deployment,
             devices,
             network,
-            database,
+            stores,
             units,
         );
         let running = boot.start(silo)?;
+        let (stop_reminding, stopped) = oneshot::channel();
+        let reminding = binding.spawn_local(firings.run(silo, async {
+            let _stopped = stopped.await;
+        }));
 
         let fencer = running.fencer();
         let beside = vec![
@@ -178,6 +201,8 @@ impl EdgeSilo {
             me,
             undelivered: Some(reports),
             running,
+            reminding,
+            stop_reminding,
             beside,
         })
     }
@@ -191,7 +216,12 @@ impl EdgeSilo {
     /// End the silo as `exit` says.
     pub async fn end(self, exit: Exit) {
         if exit == Exit::ShutDown {
+            let _reminding_ended = self.stop_reminding.send(());
+            let _reminded = self.reminding.await;
             self.running.drain().await;
+        } else {
+            self.reminding.abort();
+            let _aborted = self.reminding.await;
         }
         for task in self.beside {
             task.abort();
@@ -200,18 +230,33 @@ impl EdgeSilo {
     }
 }
 
+/// Where a silo keeps its grains and its reminders.
+struct Stores {
+    grains: Database,
+    reminders: ReminderTable,
+}
+
 /// Host every grain of the silo, which reports the frames that reached no
-/// grain on the receiver returned with it.
+/// grain on the receiver returned with it and delivers the reminders of its
+/// devices through the firings returned too.
 fn assemble(
     boot: &mut Boot<Edge>,
     binding: TokioLocal,
     deployment: &Deployment,
     devices: DeviceConfig,
     network: Network<Edge>,
-    database: Database,
+    stores: Stores,
     units: Vec<(DeviceId, SimulatedUnit)>,
-) -> (&'static Edge, UnboundedReceiver<Undeliverable<Peer>>) {
+) -> (
+    &'static Edge,
+    UnboundedReceiver<Undeliverable<Peer>>,
+    Firings<DeviceApi, Edge, LocalDelivery>,
+) {
     let (undelivered, reports) = unbounded_channel();
+    let known = Known::<DeviceApi, Edge, LocalDelivery>::default().knowing::<VerifyPower, _>();
+    let clock = WallClock::system(&binding);
+    let (reminders, firings) =
+        teatro_turso::reminders(Postcard, clock, known, &ReminderConfig::default());
     let config = HostConfig::default;
     let grains = || deployment.grains;
     let store = TursoStore::new(Postcard, &TursoConfig::default());
@@ -224,12 +269,13 @@ fn assemble(
         network,
         undelivered,
         spawner: local::spawner(boot, config()),
-        database: local::pin_all(boot, config(), database),
+        database: local::pin_all(boot, config(), stores.grains),
+        reminder_table: local::pin_all(boot, config(), stores.reminders),
         buses: local::pin(boot, config(), buses),
         devices: local::host_virtual::<Device, _>(boot, grains()),
         device_settings: local::pin_all(boot, config(), ConfiguredDevices(devices)),
         device_store: local::pin_all(boot, config(), store.grain()),
-        device_timers: local::pin_all(boot, config(), Timers::default()),
+        device_reminders: local::pin_all(boot, config(), reminders),
         sensors: local::host_virtual::<Sensor, _>(boot, grains()),
         sensor_store: local::pin_all(boot, config(), store.grain()),
         sensor_timers: local::pin_all(boot, config(), Timers::default()),
@@ -241,5 +287,5 @@ fn assemble(
         support: local::host_remote(boot, grains()),
         fleet: local::host_remote(boot, grains()),
     }));
-    (silo, reports)
+    (silo, reports, firings)
 }
