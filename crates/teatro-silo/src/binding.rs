@@ -423,6 +423,24 @@ macro_rules! routes {
 
         $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
     };
+    (@each [$($generics:tt)*] $silo:ty; stored $interface:ty = $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(
+            @each [$($generics)*] $silo;
+            $interface => $field $(. $part)* . grains,
+            $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
+            $($($rest)*)?
+        );
+    };
+    (@each [$($generics:tt)*] $silo:ty; topic $topic:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(
+            @each [$($generics)*] $silo;
+            $crate::reexport::TopicApi<$topic> => $field $(. $part)* . publisher,
+            $crate::reexport::StreamApi<$topic> => $field $(. $part)* . streams . grains,
+            $crate::reexport::StoreApi<$crate::Stream<$topic>> => $field $(. $part)* . streams . store,
+            $crate::FanoutApi<$topic> => $field $(. $part)* . fanout,
+            $($($rest)*)?
+        );
+    };
     (impl<$($param:ident $(: $bound:path)?),* $(,)?> $silo:ty { $($routes:tt)* }) => {
         $crate::routes!(@each [$($param $(: $bound)?),*] $silo; $($routes)*);
     };

@@ -167,7 +167,9 @@ where
 /// `binding`, `config` and `network`, and the routes to those hosts.
 /// `as Grain` after an interface names the grain hosted there when it
 /// implements other interfaces too, and `TimerApi<Api, _>` hosts the timers
-/// of `Api`, which hold what the silo's route of `Api` carries.
+/// of `Api`, which hold what the silo's route of `Api` carries. `stored I = G`
+/// hosts a virtual grain `G` of interface `I` with its store, and `topic T` the
+/// publisher, streams and fanout of a topic, each in one field of the silo.
 #[macro_export]
 macro_rules! silo {
     (
@@ -210,6 +212,28 @@ macro_rules! silo {
             @fields $head
             [$($hosts)* $field: $crate::reexports::teatro_silo::Host<$interface, Self>,]
             [$($routes)* $interface => $field,]
+            $($($rest)*)?
+        );
+    };
+    (
+        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
+        $field:ident: stored $interface:ty = $grain:ty $(, $($rest:tt)*)?
+    ) => {
+        $crate::silo!(
+            @fields $head
+            [$($hosts)* $field: $crate::reexports::teatro_silo::Stored<$grain, Self>,]
+            [$($routes)* stored $interface = $grain => $field,]
+            $($($rest)*)?
+        );
+    };
+    (
+        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
+        $field:ident: topic $topic:ty $(, $($rest:tt)*)?
+    ) => {
+        $crate::silo!(
+            @fields $head
+            [$($hosts)* $field: $crate::reexports::teatro_silo::TopicHosts<$topic, Self>,]
+            [$($routes)* topic $topic => $field,]
             $($($rest)*)?
         );
     };

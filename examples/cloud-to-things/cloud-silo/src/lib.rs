@@ -36,25 +36,21 @@ use teatro::Clock;
 use teatro::GrainId;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
-use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
-use teatro::system::TopicApi;
 use teatro_etcd::EtcdDirectory;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Exposed;
-use teatro_silo::Fanout;
-use teatro_silo::FanoutApi;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
-use teatro_silo::Publisher;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
-use teatro_silo::Stream;
+use teatro_silo::StoredConfig;
 use teatro_silo::Subscribers;
+use teatro_silo::TopicConfig;
 use teatro_silo::Undeliverable;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
@@ -87,34 +83,18 @@ silo! {
         spawner: SpawnApi<SendTask>,
         database: DatabaseApi,
         gateways: GatewayApi,
-        installations: InstallationApi,
-        installation_store: StoreApi<Installation>,
-        climates: ClimateApi,
-        climate_store: StoreApi<Climate>,
-        support: SupportApi,
-        support_store: StoreApi<Support>,
-        fleet: FleetApi,
-        fleet_store: StoreApi<Fleet>,
+        installations: stored InstallationApi = Installation,
+        climates: stored ClimateApi = Climate,
+        support: stored SupportApi = Support,
+        fleet: stored FleetApi = Fleet,
         devices: DeviceApi,
         sensors: SensorApi,
-        telemetry: TopicApi<Telemetry>,
-        telemetry_streams: StreamApi<Telemetry>,
-        telemetry_stream_store: StoreApi<Stream<Telemetry>>,
-        telemetry_fanout: FanoutApi<Telemetry>,
-        telemetry_subscribers: ClimateSubscribers,
-        telemetry_subscriber_store: StoreApi<Subscribers<Telemetry, ClimateApi, TemperatureRead>>,
-        letters: TopicApi<DeadLetters>,
-        letter_streams: StreamApi<DeadLetters>,
-        letter_stream_store: StoreApi<Stream<DeadLetters>>,
-        letter_fanout: FanoutApi<DeadLetters>,
-        letter_subscribers: SupportSubscribers,
-        letter_subscriber_store: StoreApi<Subscribers<DeadLetters, SupportApi, CommandLost>>,
-        silos: TopicApi<Silos<Peer>>,
-        silo_streams: StreamApi<Silos<Peer>>,
-        silo_stream_store: StoreApi<Stream<Silos<Peer>>>,
-        silo_fanout: FanoutApi<Silos<Peer>>,
-        silo_subscribers: FleetSubscribers,
-        silo_subscriber_store: StoreApi<Subscribers<Silos<Peer>, FleetApi, SiloSeen>>,
+        telemetry: topic Telemetry,
+        climate_subscribers: stored ClimateSubscribers = Subscribers<Telemetry, ClimateApi, TemperatureRead>,
+        letters: topic DeadLetters,
+        support_subscribers: stored SupportSubscribers = Subscribers<DeadLetters, SupportApi, CommandLost>,
+        silos: topic Silos<Peer>,
+        fleet_subscribers: stored FleetSubscribers = Subscribers<Silos<Peer>, FleetApi, SiloSeen>,
     }
 }
 
@@ -251,7 +231,31 @@ fn assemble(
 ) -> &'static Cloud {
     let config = HostConfig::default;
     let grains = || deployment.grains;
+    let stored = || StoredConfig::builder().grains(grains()).build();
+    let topics = || TopicConfig::builder().streams(stored()).build();
     let store = TursoStore::new(Postcard, &TursoConfig::default());
+    let (telemetry, climate_subscribers) =
+        shared::topic_for::<_, ClimateApi, TemperatureRead, _, _, _>(
+            boot,
+            topics(),
+            stored(),
+            store.grain(),
+            store.grain(),
+        );
+    let (letters, support_subscribers) = shared::topic_for::<_, SupportApi, CommandLost, _, _, _>(
+        boot,
+        topics(),
+        stored(),
+        store.grain(),
+        store.grain(),
+    );
+    let (silos, fleet_subscribers) = shared::topic_for::<_, FleetApi, SiloSeen, _, _, _>(
+        boot,
+        topics(),
+        stored(),
+        store.grain(),
+        store.grain(),
+    );
     Box::leak(Box::new(Cloud {
         binding: Tokio::new(Handle::current()),
         config: deployment.silo,
@@ -260,47 +264,18 @@ fn assemble(
         spawner: shared::spawner(boot, config()),
         database,
         gateways: shared::host_stateless::<Gateway, _>(boot, grains()),
-        installations: shared::host_virtual::<Installation, _>(boot, grains()),
-        installation_store: shared::pin_all(boot, config(), store.grain()),
-        climates: shared::host_virtual::<Climate, _>(boot, grains()),
-        climate_store: shared::pin_all(boot, config(), store.grain()),
-        support: shared::host_virtual::<Support, _>(boot, grains()),
-        support_store: shared::pin_all(boot, config(), store.grain()),
-        fleet: shared::host_virtual::<Fleet, _>(boot, grains()),
-        fleet_store: shared::pin_all(boot, config(), store.grain()),
+        installations: shared::host_stored(boot, stored(), store.grain()),
+        climates: shared::host_stored(boot, stored(), store.grain()),
+        support: shared::host_stored(boot, stored(), store.grain()),
+        fleet: shared::host_stored(boot, stored(), store.grain()),
         devices: shared::host_remote(boot, grains()),
         sensors: shared::host_remote(boot, grains()),
-        telemetry: shared::pin_all(boot, config(), Publisher::default()),
-        telemetry_streams: shared::host_virtual::<Stream<Telemetry>, _>(boot, grains()),
-        telemetry_stream_store: shared::pin_all(boot, config(), store.grain()),
-        telemetry_fanout: shared::pin_all(
-            boot,
-            config(),
-            Fanout::<Telemetry, Cloud, SendTask>::default()
-                .knowing::<ClimateApi, TemperatureRead>(),
-        ),
-        telemetry_subscribers: shared::host_virtual::<Subscribers<_, _, _>, _>(boot, grains()),
-        telemetry_subscriber_store: shared::pin_all(boot, config(), store.grain()),
-        letters: shared::pin_all(boot, config(), Publisher::default()),
-        letter_streams: shared::host_virtual::<Stream<DeadLetters>, _>(boot, grains()),
-        letter_stream_store: shared::pin_all(boot, config(), store.grain()),
-        letter_fanout: shared::pin_all(
-            boot,
-            config(),
-            Fanout::<DeadLetters, Cloud, SendTask>::default().knowing::<SupportApi, CommandLost>(),
-        ),
-        letter_subscribers: shared::host_virtual::<Subscribers<_, _, _>, _>(boot, grains()),
-        letter_subscriber_store: shared::pin_all(boot, config(), store.grain()),
-        silos: shared::pin_all(boot, config(), Publisher::default()),
-        silo_streams: shared::host_virtual::<Stream<Silos<Peer>>, _>(boot, grains()),
-        silo_stream_store: shared::pin_all(boot, config(), store.grain()),
-        silo_fanout: shared::pin_all(
-            boot,
-            config(),
-            Fanout::<Silos<Peer>, Cloud, SendTask>::default().knowing::<FleetApi, SiloSeen>(),
-        ),
-        silo_subscribers: shared::host_virtual::<Subscribers<_, _, _>, _>(boot, grains()),
-        silo_subscriber_store: shared::pin_all(boot, config(), store.grain()),
+        telemetry,
+        climate_subscribers,
+        letters,
+        support_subscribers,
+        silos,
+        fleet_subscribers,
     }))
 }
 
