@@ -71,11 +71,11 @@ use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
+use teatro_silo::pace::Pace;
 use teatro_silo::pick_advertiser;
 use tokio::sync::mpsc;
 
 use crate::EtcdConfig;
-use crate::pace::Pace;
 use crate::timer::Timer;
 
 /// Why the directory could not reach etcd or set up its lease there.
@@ -908,7 +908,7 @@ impl LeaseWatch {
                     }
                 }
             }
-            self.lease.timer.sleep(pace.next()).await;
+            self.lease.timer.sleep(pace.wait()).await;
         }
     }
 }
@@ -1100,7 +1100,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 self.pace.reset();
                 self.stream = Some(stream);
             }
-            Err(_unreachable) => self.lease.timer.sleep(self.pace.next()).await,
+            Err(_unreachable) => self.lease.timer.sleep(self.pace.wait()).await,
         }
     }
 
@@ -1136,7 +1136,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                         }
                     }
                     Ok(Bid::Standing(revision)) => Box::pin(self.stand_by(client, revision)).await,
-                    Err(_unreachable) => self.lease.timer.sleep(self.pace.next()).await,
+                    Err(_unreachable) => self.lease.timer.sleep(self.pace.wait()).await,
                 }
                 continue;
             };
@@ -1161,7 +1161,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 }
                 _ => {
                     self.step_down();
-                    self.lease.timer.sleep(self.pace.next()).await;
+                    self.lease.timer.sleep(self.pace.wait()).await;
                 }
             }
         }
@@ -1221,7 +1221,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 self.published(&mut etcd, revision).await;
             } else {
                 self.pending.push_front((presence, revision));
-                self.lease.timer.sleep(self.pace.next()).await;
+                self.lease.timer.sleep(self.pace.wait()).await;
             }
         }
     }

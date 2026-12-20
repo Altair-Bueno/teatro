@@ -7,14 +7,15 @@ use backon::ExponentialBuilder;
 /// first, then twice as long each time, up to the longest, optionally with
 /// jitter.
 #[derive(Debug)]
-pub(crate) struct Pace {
+pub struct Pace {
     builder: ExponentialBuilder,
     delays: <ExponentialBuilder as backon::BackoffBuilder>::Backoff,
     last: Duration,
 }
 
 impl Pace {
-    pub(crate) fn new(base: Duration, longest: Duration, jitter: bool, seed: u64) -> Self {
+    #[must_use]
+    pub fn new(base: Duration, longest: Duration, jitter: bool, seed: u64) -> Self {
         let mut builder = ExponentialBuilder::new()
             .with_min_delay(base)
             .with_max_delay(longest.max(base))
@@ -30,8 +31,17 @@ impl Pace {
         }
     }
 
+    /// The wait before the next attempt, longer than the last.
+    pub fn wait(&mut self) -> Duration {
+        if let Some(delay) = self.delays.next() {
+            self.last = delay;
+        }
+        self.last
+    }
+
     /// A pace that starts over, as this one did.
-    pub(crate) fn fresh(&self) -> Self {
+    #[must_use]
+    pub fn fresh(&self) -> Self {
         Self {
             builder: self.builder,
             delays: self.builder.build(),
@@ -39,16 +49,8 @@ impl Pace {
         }
     }
 
-    /// The wait before the next attempt, longer than the last.
-    pub(crate) fn next(&mut self) -> Duration {
-        if let Some(delay) = self.delays.next() {
-            self.last = delay;
-        }
-        self.last
-    }
-
     /// An attempt went well: the next failure waits the base delay again.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.delays = self.builder.build();
     }
 }
@@ -65,26 +67,26 @@ mod tests {
     #[test]
     fn waits_double_up_to_the_longest() {
         let mut pace = Pace::new(BASE, LONGEST, false, 7);
-        assert_eq!(pace.next(), BASE);
-        assert!(pace.next().abs_diff(BASE * 2) < Duration::from_millis(1));
+        assert_eq!(pace.wait(), BASE);
+        assert!(pace.wait().abs_diff(BASE * 2) < Duration::from_millis(1));
         for _ in 0..3 {
-            assert_eq!(pace.next(), LONGEST);
+            assert_eq!(pace.wait(), LONGEST);
         }
     }
 
     #[test]
     fn a_success_starts_the_waits_over() {
         let mut pace = Pace::new(BASE, LONGEST, false, 7);
-        let _ = (pace.next(), pace.next());
+        let _ = (pace.wait(), pace.wait());
         pace.reset();
-        assert_eq!(pace.next(), BASE);
+        assert_eq!(pace.wait(), BASE);
     }
 
     #[test]
     fn jitter_only_stretches_waits() {
         let mut pace = Pace::new(BASE, LONGEST, true, 7);
         for expected in [BASE, BASE * 2, LONGEST, LONGEST] {
-            let wait = pace.next();
+            let wait = pace.wait();
             assert!(wait >= expected && wait < expected * 2, "{wait:?}");
         }
     }
@@ -94,7 +96,7 @@ mod tests {
         let mut left = Pace::new(BASE, LONGEST, true, 7);
         let mut right = Pace::new(BASE, LONGEST, true, 7);
         for _ in 0..4 {
-            assert_eq!(left.next(), right.next());
+            assert_eq!(left.wait(), right.wait());
         }
     }
 }

@@ -86,6 +86,8 @@ mod delivery;
 mod driver;
 mod growing;
 mod host;
+#[doc(hidden)]
+pub mod pace;
 mod placement;
 mod reminder;
 #[doc(hidden)]

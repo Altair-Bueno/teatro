@@ -28,6 +28,7 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro_silo::Binding;
 use teatro_silo::ClusterConfig;
+use teatro_silo::pace::Pace;
 use teatro_silo::pick_advertiser;
 
 use crate::config::DirectoryConfig;
@@ -37,7 +38,6 @@ use crate::ledger::Outdated;
 use crate::ledger::SessionId;
 use crate::ledger::signature;
 use crate::ledger::signed;
-use crate::pace::Pace;
 use crate::presence::Publisher;
 use crate::presence::enroll;
 use crate::timer::Timer;

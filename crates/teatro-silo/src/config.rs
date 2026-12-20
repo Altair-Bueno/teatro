@@ -29,9 +29,21 @@ pub struct SiloConfig {
     /// took it but the reply did not arrive in time.
     #[builder(default = Capacity::from_const(10))]
     pub delivery_attempts: Capacity,
-    /// How long the topic backend waits between those attempts.
+    /// How long the topic backend waits after the first failed attempt, the
+    /// shortest wait. Each further failure in a row doubles the wait, up to
+    /// [`delivery_retry_max`](Self::delivery_retry_max).
     #[builder(default = Duration::from_secs(1))]
     pub delivery_retry_every: Duration,
+    /// The longest the topic backend waits between attempts to hand over one
+    /// item.
+    #[builder(default = Duration::from_secs(30))]
+    pub delivery_retry_max: Duration,
+    /// Whether the waits between attempts are stretched by a random share of
+    /// themselves, so silos that failed together do not retry together. The
+    /// first wait then lasts between
+    /// [`delivery_retry_every`](Self::delivery_retry_every) and twice that.
+    #[builder(default = true)]
+    pub delivery_retry_jitter: bool,
     /// Size of the first buffer a key, message or reply is encoded into
     /// for another silo. Encoding doubles the buffer after each failure
     /// until it reaches the frame limit.

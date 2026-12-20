@@ -18,7 +18,6 @@ extern crate alloc;
 
 mod config;
 mod directory;
-mod pace;
 mod timer;
 
 pub use config::Credentials;

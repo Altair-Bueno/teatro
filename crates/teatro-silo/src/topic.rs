@@ -33,6 +33,7 @@ use core::future::Future;
 use core::future::ready;
 use core::hash::Hash;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use hashbrown::HashMap;
 use teatro::Activation as _;
@@ -92,11 +93,13 @@ use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::cluster::encode;
 use crate::config::HostConfig;
+use crate::config::SiloConfig;
 use crate::context::Client;
 use crate::context::Cx;
 use crate::host::Envelope;
 use crate::host::Host;
 use crate::host::Mail;
+use crate::pace::Pace;
 use crate::spawner::spawn_detached;
 use crate::stored::Stored;
 use crate::stored::StoredConfig;
@@ -346,9 +349,31 @@ where
 }
 
 /// Offer an item with `offer` until it is taken or the silo's delivery
-/// attempts run out.
-async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl Fn() -> F) {
-    let limit = silo.config().delivery_attempts.limit();
+/// attempts run out, waiting longer after each failure.
+async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl FnMut() -> F) {
+    let seed = silo.network().map_or(0, |network| (network.entropy)());
+    retry(
+        silo.config(),
+        seed,
+        |wait| silo.binding().sleep(wait),
+        offer,
+    )
+    .await;
+}
+
+async fn retry<W: Future<Output = ()>, F: Future<Output = bool>>(
+    config: &SiloConfig,
+    seed: u64,
+    mut sleep: impl FnMut(Duration) -> W,
+    mut offer: impl FnMut() -> F,
+) {
+    let limit = config.delivery_attempts.limit();
+    let mut pace = Pace::new(
+        config.delivery_retry_every,
+        config.delivery_retry_max,
+        config.delivery_retry_jitter,
+        seed,
+    );
     let mut attempts: usize = 1;
     while !offer().await {
         if limit.is_some_and(|limit| attempts >= limit) {
@@ -361,9 +386,7 @@ async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl
             return;
         }
         attempts = attempts.saturating_add(1);
-        silo.binding()
-            .sleep(silo.config().delivery_retry_every)
-            .await;
+        sleep(pace.wait()).await;
     }
 }
 
@@ -1028,3 +1051,86 @@ flavor!(
         Self: Send,
     ]
 );
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+    use core::future::ready;
+    use core::time::Duration;
+
+    use futures_util::FutureExt as _;
+
+    use super::retry;
+    use crate::binding::Capacity;
+    use crate::config::SiloConfig;
+
+    const EVERY: Duration = Duration::from_millis(100);
+    const MAX: Duration = Duration::from_millis(350);
+
+    fn config(attempts: usize, jitter: bool) -> SiloConfig {
+        SiloConfig::builder()
+            .delivery_attempts(Capacity::from_const(attempts))
+            .delivery_retry_every(EVERY)
+            .delivery_retry_max(MAX)
+            .delivery_retry_jitter(jitter)
+            .build()
+    }
+
+    fn waits(config: &SiloConfig, taken_on: usize) -> Vec<Duration> {
+        let mut waits = Vec::new();
+        let mut offers = 0;
+        retry(
+            config,
+            7,
+            |wait| {
+                waits.push(wait);
+                ready(())
+            },
+            || {
+                offers += 1;
+                ready(offers == taken_on)
+            },
+        )
+        .now_or_never()
+        .unwrap();
+        waits
+    }
+
+    #[test]
+    fn waits_double_up_to_the_maximum() {
+        let waits = waits(&config(8, false), 8);
+        assert_eq!(waits.len(), 7);
+        assert_eq!(waits[0], EVERY);
+        assert!(waits[1].abs_diff(EVERY * 2) < Duration::from_millis(1));
+        assert!(waits[2..].iter().all(|wait| *wait == MAX), "{waits:?}");
+    }
+
+    #[test]
+    fn an_item_taken_at_once_waits_for_nothing() {
+        assert_eq!(waits(&config(8, true), 1).len(), 0);
+    }
+
+    #[test]
+    fn every_item_starts_over_from_the_shortest_wait() {
+        let config = config(8, false);
+        for _item in 0..2 {
+            assert_eq!(waits(&config, 5)[0], EVERY);
+        }
+    }
+
+    #[test]
+    fn jitter_only_stretches_waits() {
+        let waits = waits(&config(8, true), 8);
+        for (wait, expected) in waits
+            .iter()
+            .zip([EVERY, EVERY * 2, MAX, MAX, MAX, MAX, MAX])
+        {
+            assert!(*wait >= expected && *wait < expected * 2, "{wait:?}");
+        }
+    }
+
+    #[test]
+    fn the_attempts_limit_gives_up_without_a_last_wait() {
+        assert_eq!(waits(&config(3, false), usize::MAX).len(), 2);
+    }
+}

@@ -23,7 +23,6 @@ async-nats = { workspace = true, features = [
   "server_2_12",
   "server_2_14",
 ] }
-backon = { workspace = true }
 bon = { workspace = true }
 duplicate = { workspace = true }
 bytes = { workspace = true, features = ["std", "serde"] }

@@ -35,6 +35,7 @@ use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
+use teatro_silo::pace::Pace;
 
 use crate::ledger::Ledger;
 use crate::ledger::Outdated;
@@ -42,7 +43,6 @@ use crate::ledger::SessionId;
 use crate::ledger::record;
 use crate::ledger::signature;
 use crate::ledger::signed;
-use crate::pace::Pace;
 use crate::trace;
 
 /// How far the cluster was told about a silo.
@@ -327,7 +327,7 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
                 Ok(Turn::Other(None)) => {}
                 Err(error) => trace::cluster("bidding to publish silo presence", error),
             }
-            self.ledger.sleep(pace.next()).await;
+            self.ledger.sleep(pace.wait()).await;
         }
     }
 
@@ -382,7 +382,7 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
                 pace.reset();
                 self.wake(&mut changes, self.recheck_every).await?;
             } else {
-                self.ledger.sleep(pace.next()).await;
+                self.ledger.sleep(pace.wait()).await;
             }
         }
         Ok(())
