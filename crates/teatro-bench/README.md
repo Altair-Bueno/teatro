@@ -13,6 +13,8 @@ crate: it measures.
 | `mise run bench-save <name> [filter]`                    | Run and store the results as the criterion baseline `<name>`                          |
 | `mise run bench-compare <name> [filter] [--threshold 5]` | Run and print a table of how each benchmark differs from baseline `<name>`            |
 | `mise run bench-profile <bench> <filter> [seconds]`      | Run benchmarks under the `samply` sampling profiler                                   |
+| `mise run bench-alloc [filter]`                          | Count allocations and bytes per message with `dhat` and print a table                 |
+| `mise run bench-latency [filter] [--allocator <name>]`   | Print latency percentiles of request-reply under contention                           |
 
 `filter` is a regular expression over benchmark names, as criterion takes it.
 `TEATRO_BENCH_PROFILE=quick` selects the quick profile for any command,
@@ -22,6 +24,29 @@ only. A single target runs with `cargo bench -p teatro-bench --bench grains`.
 Profiles and sizes come from `BenchConfig` (`src/lib.rs`): `BenchConfig::default()`
 is the full profile and `BenchConfig::quick()` the quick one. Every size,
 count and duration the benchmarks use is a field of it.
+
+### Allocators
+
+Every criterion target and the latency harness run with the global allocator
+that a cargo feature of this crate selects: none (the system allocator, the
+default), `mimalloc` or `jemalloc`. The two are mutually exclusive and
+enabling both is a compile error (`cargo clippy --all-features` is the one
+exception, and checks `mimalloc`). Benchmark names do not change with the
+allocator, so each allocator is a baseline of its own:
+
+```sh
+mise run bench-save main-system
+mise run bench-save main-mimalloc --allocator mimalloc
+mise run bench-save main-jemalloc --allocator jemalloc
+mise run bench-compare main-system --allocator mimalloc
+critcmp crates/teatro-bench/baselines/main-system.json crates/teatro-bench/baselines/main-jemalloc.json
+```
+
+The last command compares two stored baselines without running anything.
+Without mise, `cargo bench -p teatro-bench --features mimalloc` (or
+`jemalloc`) runs the suite with that allocator, and `mise run bench` and
+`bench-quick` take no allocator flag. `bench-alloc` always counts with
+`dhat`, whichever feature is on.
 
 ### Baselines
 
@@ -68,8 +93,8 @@ benchmark; the throughput criterion prints is per element, where the unit of
 an iteration is given below. Setup (starting silos, activating grains,
 priming) is outside the measured span.
 
-Benchmarks of the new groups run on the multi-threaded tokio binding with
-four worker threads unless the name says otherwise. `delivery` and `fanout` in
+The groups below run on the multi-threaded tokio binding with four worker
+threads unless the name says otherwise. `delivery` and `fanout` in
 `silo.rs` also run on the thread-pool and current-thread bindings and on
 alternative channels.
 
@@ -134,6 +159,27 @@ alternative channels.
   grain, the path every activation takes; `direct` calls the binding's
   `spawn`. The gap is the spawner grain.
 
+- `scheduling/<binding>/<workload>/<workers>`: what it costs that a grain's
+  activation runs on another core than its caller. On the multi-threaded
+  binding an activation is a tokio task that work-stealing may place and move
+  anywhere; here every workload is driven from a task inside the runtime, so
+  no outside thread is woken, and the only thing that changes between the
+  variants is the runtime: `tokio_multi_thread` with `1_worker`, `2_workers`
+  and the configured `workers` (`BenchConfig::scheduling_workers` lists the
+  others), and `tokio_current_thread` with `1_thread`, where nothing can
+  migrate. Both bindings use the same `Tokio` binding and grains; only the
+  runtime flavour differs, not `TokioLocal`, whose grains are not `Send`.
+  Virtual stored grains. Per message.
+  - `request_reply_one_grain`: one task, one request at a time, one grain.
+  - `request_reply_many_grains`: one task keeps `in_flight` requests in
+    flight, one to each of `in_flight` grains.
+  - `grain_to_grain_chain`: a stateless driver grain calls the counter from
+    its turn, so the request crosses two grains.
+    With one worker the caller and the grain share the thread, so the gap to
+    two workers is the price of running on another core, and the gap between
+    the multi-threaded runtime with one worker and the current-thread runtime
+    is the price of the work-stealing scheduler alone.
+
 ### `benches/topics.rs`
 
 - `fanout_throughput/tokio_multi_thread/<n>_subscribers/100_items`: 100
@@ -172,6 +218,67 @@ alternative channels.
   computing message and interface fingerprints. `frame/build_call_*` includes
   creating the payload and encoding the message into it.
 
+## Harnesses that are not criterion benchmarks
+
+Criterion measures time only and reports means and medians. Two targets with
+`harness = false` print what it cannot. They are excluded from a plain
+`cargo bench -p teatro-bench` (their manifest entries say `bench = false`), so
+`bench`, `bench-save` and `bench-compare` do not run them; run them by name.
+Both read `BenchConfig`, so `TEATRO_BENCH_PROFILE=quick` shortens them, and
+both take one optional argument, a substring of a scenario name, to print
+only those rows.
+
+### `mise run bench-alloc`: allocations per message
+
+`benches/alloc.rs` installs [`dhat`](https://crates.io/crates/dhat) as its
+global allocator in testing mode (no profile file) and reads its heap
+statistics before and after `allocation_messages` messages of each scenario,
+after `allocation_warmup` uncounted ones. A scenario is a sequential loop in a
+task inside the runtime, so each message is counted alone. dhat counts every
+thread of the process, which includes the runtime's workers, and a `realloc`
+counts as one more allocation. Because it is its own allocator, the
+`mimalloc` and `jemalloc` features do not apply to it.
+
+| Column           | Meaning                                                                               |
+| ---------------- | ------------------------------------------------------------------------------------- |
+| `messages`       | Messages counted. A request and its reply are one message                             |
+| `allocs/msg`     | Heap allocations per message                                                          |
+| `bytes/msg`      | Bytes allocated per message, freed or not                                             |
+| `retained bytes` | Live bytes after the scenario minus before: state that grew, not a per-message figure |
+
+Scenarios: `local/{virtual_stored,pinned}/{request_reply,one_way}` and
+`local/stateless/request_reply` (a stateless grain is read-only, so it has no
+one-way message); `cluster_channels/remote/request_reply` over the in-memory
+links of two silos; `topic/<n>_subscribers/per_publish` and `per_delivery`
+(the same publishes counted per publish and per delivery to a subscriber).
+One-way scenarios count their closing request too, and every scenario fails
+when a reply or a delivery is missing. The line under the table is the peak of
+live bytes of the whole process so far, not of one scenario.
+
+### `mise run bench-latency`: tail latency
+
+`benches/latency.rs` records the time from sending a request to receiving its
+reply, for `latency_requests` requests of each scenario after
+`latency_warmup` unrecorded ones, in an
+[`hdrhistogram`](https://crates.io/crates/hdrhistogram) of
+`latency_precision` significant digits. Every sender task keeps a histogram of
+its own and returns it when it finishes; they are merged at the end, so
+nothing is shared while measuring. Scenarios, on the multi-threaded binding
+with `workers` threads and driven from tasks inside the runtime:
+
+- `<kind>/many_senders_one_grain/<n>_senders`: `n` tasks, one request at a
+  time each, to one grain.
+- `<kind>/one_sender_many_grains/<n>_grains`: one task keeps `in_flight`
+  requests in flight over `n` grains; the latency of a request is measured
+  from its own send.
+
+`kind` is `virtual_stored` or `pinned`. The table gives p50, p90, p99, p99.9 and
+max in microseconds, the number of requests and the requests per second of the
+scenario. Senders wait for each reply before sending again, so a stall delays
+the requests that would have followed it and is recorded once: the high
+percentiles of a closed loop understate what an open-loop load would see. The
+run honours `--allocator`.
+
 ## Not measured, and why
 
 - Delivery across silos with real etcd or NATS directories: needs servers
@@ -181,5 +288,6 @@ alternative channels.
   benchmark runs on the current-thread binding.
 - New groups on the thread-pool binding and on alternative channel adapters:
   those are covered by `delivery` and `fanout` in `silo.rs` only.
+- Stateless one-way messages: stateless grains are read-only.
 - The cost of tracing, turso or other stores: their crates are not
   dependencies of this one.
