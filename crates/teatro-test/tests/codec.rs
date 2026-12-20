@@ -4,19 +4,26 @@
 
 use core::future::Future;
 use core::future::ready;
+use core::time::Duration;
 
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use teatro::Anywhere;
+use teatro::Caller;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
+use teatro::Interfaces;
 use teatro::Messenger;
 use teatro::NoReply;
+use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::runtime::Postcard;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
+use teatro::system::SetReminder;
 use teatro_test::CodecCheck;
 use teatro_test::Stage;
 
@@ -46,6 +53,10 @@ trait CrierApi {
     fn repeat() -> String;
     /// Take what never decodes.
     fn post(letter: OneWay);
+    /// Ask crier `to` to repeat what it heard.
+    fn ask(to: u8);
+    /// Remind itself to take what never decodes.
+    fn remember();
     /// Remember a note that never leaves the silo.
     #[local]
     fn note(scrap: Scrap);
@@ -55,7 +66,8 @@ trait CrierApi {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Scrap(String);
 
-#[derive(Debug, Default, Dispatch)]
+#[derive(Debug, Default, Dispatch, Interfaces)]
+#[interfaces]
 struct Crier {
     heard: String,
 }
@@ -201,5 +213,95 @@ fn local_messages_are_not_checked() {
             scrap: Scrap(String::from("a note far longer than any frame")),
         })
         .replies(())
+        .run();
+}
+
+impl<C: Caller<CrierApi, Repeat> + Send> Handle<Ask, C> for Crier {
+    async fn handle(&mut self, Ask { to }: Ask, cx: &mut C) -> Result<(), NoReply> {
+        let pending = cx
+            .call(&GrainId::new(to), Repeat)
+            .await
+            .map_err(|_| NoReply)?;
+        self.heard = pending.await?;
+        Ok(())
+    }
+}
+
+const LETTER: ReminderName = ReminderName::new("letter");
+
+impl<C: SetReminder<Self> + Send> Handle<Remember, C> for Crier {
+    async fn handle(&mut self, Remember: Remember, cx: &mut C) -> Result<(), NoReply> {
+        cx.remind(
+            LETTER,
+            Schedule::Once(Duration::ZERO),
+            Post { letter: OneWay },
+        )
+        .await
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "the reply `alloc::string::String` cannot be encoded within the frame limit of 16 bytes"
+)]
+fn a_reply_to_a_call_over_the_frame_limit_fails_the_turn() {
+    crier()
+        .on(Ask { to: 2 })
+        .calls(
+            &GrainId::<CrierApi>::new(2),
+            Repeat,
+            Ok("hear ye ".repeat(3)),
+        )
+        .replies(())
+        .run();
+}
+
+#[test]
+#[should_panic(expected = "the message `codec::Post` does not decode from its encoding")]
+fn a_reminder_whose_message_does_not_decode_back_fails_the_turn() {
+    crier()
+        .on(Remember)
+        .sets_reminder(LETTER, Schedule::Once(Duration::ZERO))
+        .replies(())
+        .run();
+}
+
+/// A capability on its silo, whose messages no codec encodes.
+#[teatro::interface(name = "test.codec.lantern", version = 1, key = u8, placement = SiloOnly)]
+trait LanternApi {
+    /// Light the lantern with `flame`.
+    fn light(flame: Flame) -> u8;
+}
+
+/// What no codec encodes.
+#[derive(Debug)]
+struct Flame(&'static str);
+
+#[derive(Debug, Default, Dispatch)]
+struct Lantern;
+
+impl Grain for Lantern {
+    type Interface = LanternApi;
+    type Error = NoReply;
+}
+
+impl<C: Send> Handle<Light, C> for Lantern {
+    fn handle(
+        &mut self,
+        Light { flame }: Light,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u8, NoReply>> + Send {
+        ready(Ok(u8::try_from(flame.0.len()).unwrap_or(u8::MAX)))
+    }
+}
+
+#[test]
+fn capabilities_on_their_silo_are_not_checked() {
+    Stage::<Lantern>::new(1)
+        .codec_check(CodecCheck::builder().codec(Postcard).frame_limit(1).build())
+        .on(Light {
+            flame: Flame("a flame far longer than any frame"),
+        })
+        .replies(33)
         .run();
 }
