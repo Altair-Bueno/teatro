@@ -389,7 +389,13 @@ async fn events_the_topic_refused_come_again_under_their_revision(
     };
     let silo = Box::pin(start(&server, refusing)).await;
     feed.joined(silo.me).await;
-    let heard = feed.all(LEASE * 2, silo.me).await;
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while feed.all(Duration::ZERO, silo.me).await.len() < 3
+        && tokio::time::Instant::now() < deadline
+    {
+        feed.all(Duration::from_millis(100), silo.me).await;
+    }
+    let heard = feed.all(LEASE, silo.me).await;
     assert_eq!(heard.len(), 3, "{heard:?}");
     assert!(heard.iter().all(|event| *event == heard[0]), "{heard:?}");
 }

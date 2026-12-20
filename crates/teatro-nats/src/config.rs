@@ -172,8 +172,9 @@ pub struct DirectoryConfig {
     pub retry_max: Duration,
     /// Whether the waits before trying again are stretched by a random share
     /// of themselves, so silos that failed together do not retry together.
-    /// It makes the first wait up to twice [`retry_every`](Self::retry_every).
-    #[builder(default = false)]
+    /// The first wait then lasts between [`retry_every`](Self::retry_every),
+    /// the shortest wait, and twice that.
+    #[builder(default = true)]
     pub retry_jitter: bool,
     /// How often the silo publishing presence compares all silos it
     /// announced with those in the cluster. It is told of changes as they
