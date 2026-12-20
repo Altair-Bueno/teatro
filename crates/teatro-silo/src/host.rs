@@ -8,6 +8,7 @@ use core::pin::Pin;
 use core::pin::pin;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use futures_util::future::Either;
 use futures_util::future::join_all;
 use futures_util::future::select;
@@ -33,13 +34,9 @@ use crate::trace::Cause;
 
 /// A reply on its way back to its caller, before it is downcast to the
 /// reply type of its message.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
 pub struct Reply(pub(crate) Box<dyn Any + Send>);
-
-impl fmt::Debug for Reply {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Reply")
-    }
-}
 
 pub(crate) type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
 /// Sending end of the channel carrying a reply back to its caller.
@@ -626,18 +623,10 @@ impl<S: Silo> Running<S> {
 }
 
 /// Fences a started silo, from [`Running::fencer`].
+#[derive_where(Clone)]
 pub struct Fencer<S: Silo> {
     silo: &'static S,
     fences: Vec<Fence<S>>,
-}
-
-impl<S: Silo> Clone for Fencer<S> {
-    fn clone(&self) -> Self {
-        Self {
-            silo: self.silo,
-            fences: self.fences.clone(),
-        }
-    }
 }
 
 impl<S: Silo> fmt::Debug for Fencer<S> {

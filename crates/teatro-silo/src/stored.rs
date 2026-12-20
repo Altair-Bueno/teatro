@@ -1,7 +1,6 @@
 //! A virtual grain's host bundled with the host of its store.
 
-use core::fmt;
-
+use derive_where::derive_where;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Virtual;
@@ -38,6 +37,7 @@ pub struct StoredConfig {
 /// for a grain routed `stored LampApi = Lamp`, and spell the grain's
 /// mailbox, `<Lamp as Interfaces>::Mailbox`, for one deriving
 /// [`Interfaces`](teatro::Interfaces), routed `stored LampApi as Lamp`.
+#[derive_where(Debug)]
 pub struct Stored<
     G: Virtual,
     S: Silo,
@@ -47,15 +47,6 @@ pub struct Stored<
     pub grains: Host<<G as Grain>::Interface, S, R>,
     /// The host of the grain's [`StoreApi`].
     pub store: Host<StoreApi<G>, S>,
-}
-
-impl<G: Virtual, S: Silo, R: 'static> fmt::Debug for Stored<G, S, R> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Stored")
-            .field("grains", &self.grains)
-            .field("store", &self.store)
-            .finish()
-    }
 }
 
 impl Default for StoredConfig {

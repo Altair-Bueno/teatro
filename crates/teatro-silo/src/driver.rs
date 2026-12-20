@@ -4,6 +4,7 @@ use core::future::Future;
 use core::future::poll_fn;
 use core::task::Poll;
 
+use derive_where::derive_where;
 use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt as _;
 
@@ -17,13 +18,9 @@ use crate::binding::LocalTask;
 ///
 /// A binding implements [`SpawnLocal`](crate::SpawnLocal) by calling
 /// [`spawn`](Self::spawn), and one executor task drives the runner forever.
+#[derive_where(Clone)]
 pub struct LocalDriver<C: Channels> {
     tasks: C::Sender<LocalTask>,
-}
-
-/// Runs every task its [`LocalDriver`]s hand it, inside one future.
-pub struct LocalTasks<C: Channels> {
-    tasks: C::Receiver<LocalTask>,
 }
 
 impl<C: Channels> fmt::Debug for LocalDriver<C> {
@@ -32,17 +29,14 @@ impl<C: Channels> fmt::Debug for LocalDriver<C> {
     }
 }
 
+/// Runs every task its [`LocalDriver`]s hand it, inside one future.
+pub struct LocalTasks<C: Channels> {
+    tasks: C::Receiver<LocalTask>,
+}
+
 impl<C: Channels> fmt::Debug for LocalTasks<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("LocalTasks")
-    }
-}
-
-impl<C: Channels> Clone for LocalDriver<C> {
-    fn clone(&self) -> Self {
-        Self {
-            tasks: self.tasks.clone(),
-        }
     }
 }
 

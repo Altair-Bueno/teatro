@@ -1,8 +1,8 @@
-use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
 
+use derive_where::derive_where;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::Handle;
@@ -30,20 +30,10 @@ pub struct Refused;
 ///
 /// `F` is [`LocalTask`] on silos running local grains and [`SendTask`] on
 /// silos running `Send` grains.
+#[derive_where(Debug, Default)]
+#[derive_where(skip_inner(Debug))]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Spawner<F>(PhantomData<fn(F)>);
-
-impl<F> fmt::Debug for Spawner<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Spawner")
-    }
-}
-
-impl<F> Default for Spawner<F> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
 
 impl<F: Future<Output = ()> + 'static> Grain for Spawner<F> {
     type Interface = SpawnApi<F>;

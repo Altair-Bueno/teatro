@@ -6,6 +6,7 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use teatro::Accepts;
 use teatro::Activation;
 use teatro::CallInto;
@@ -199,6 +200,7 @@ impl<S: Silo + Clock, I: GrainInterface> Clock for Cx<S, I> {
 /// Code outside any grain calling into the silo, such as an HTTP handler or
 /// a test. It implements the messaging traits but not
 /// [`Activation`](teatro::Activation).
+#[derive_where(Clone, Copy)]
 pub struct Client<S: Silo> {
     silo: &'static S,
 }
@@ -208,14 +210,6 @@ impl<S: Silo> fmt::Debug for Client<S> {
         f.write_str("Client")
     }
 }
-
-impl<S: Silo> Clone for Client<S> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<S: Silo> Copy for Client<S> {}
 
 impl<S: Silo> Client<S> {
     /// A client of `silo`.

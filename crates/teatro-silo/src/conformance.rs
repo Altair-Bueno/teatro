@@ -30,6 +30,7 @@ use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use duplicate::duplicate;
 use futures_util::future::join;
 use futures_util::future::join_all;
@@ -452,6 +453,7 @@ impl<C> LocalQuery<LastReport, C> for Counter {
 /// Stores grains of type `G` in memory; loads of [`UNREADABLE`] fail and
 /// the second save of [`CONFLICTING`] conflicts: the first write turn after
 /// the `Activated` turn of its first activation.
+#[derive_where(Default)]
 #[derive(teatro::LocalDispatch)]
 pub struct KitStore<G> {
     grains: BTreeMap<u32, (G, ETag)>,
@@ -462,16 +464,6 @@ pub struct KitStore<G> {
 impl<G> fmt::Debug for KitStore<G> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("KitStore")
-    }
-}
-
-impl<G> Default for KitStore<G> {
-    fn default() -> Self {
-        Self {
-            grains: BTreeMap::new(),
-            issued: 0,
-            conflicting_saves: 0,
-        }
     }
 }
 
@@ -687,6 +679,8 @@ const SETTLE: Duration = Duration::from_millis(20);
 /// The channels a [`Wait`] carries, type-erased so that the message does
 /// not name the binding: where its member tells which request it started,
 /// and where the test releases it.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
 pub struct Gate(Box<dyn Any>);
 
 impl Gate {
@@ -696,12 +690,6 @@ impl Gate {
         release: <B::Channels as Channels>::Receiver<()>,
     ) -> Self {
         Self(Box::new((started, release)))
-    }
-}
-
-impl fmt::Debug for Gate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Gate")
     }
 }
 
@@ -936,6 +924,12 @@ pub struct Kit<B: Binding> {
     network: Option<Network<Self>>,
 }
 
+impl<B: Binding> fmt::Debug for Kit<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Kit")
+    }
+}
+
 /// Counters listening to [`Ticks`].
 type TickCounters = SubscribersApi<Ticks, CounterApi, Heard>;
 
@@ -963,12 +957,6 @@ impl<B: Binding + SpawnLocal> TickHosts<B> {
                 config(),
             ),
         }
-    }
-}
-
-impl<B: Binding> fmt::Debug for Kit<B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Kit")
     }
 }
 

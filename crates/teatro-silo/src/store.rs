@@ -4,6 +4,7 @@ use core::future::Future;
 use core::future::ready;
 use core::hash::Hash;
 
+use derive_where::derive_where;
 use duplicate::duplicate;
 use hashbrown::HashMap;
 use teatro::Activation;
@@ -38,6 +39,7 @@ type Key<G> = GrainId<<G as Grain>::Interface>;
 ///
 /// One instance serves every grain of type `G` on its silo: pin it for all
 /// keys.
+#[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct MemoryStore<G: Virtual> {
     grains: HashMap<Key<G>, (G, ETag)>,
@@ -49,15 +51,6 @@ impl<G: Virtual> fmt::Debug for MemoryStore<G> {
         f.debug_struct("MemoryStore")
             .field("grains", &self.grains.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl<G: Virtual> Default for MemoryStore<G> {
-    fn default() -> Self {
-        Self {
-            grains: HashMap::new(),
-            issued: 0,
-        }
     }
 }
 

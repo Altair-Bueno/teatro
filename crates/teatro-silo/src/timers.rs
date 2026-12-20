@@ -10,6 +10,7 @@ use core::marker::PhantomData;
 use core::pin::pin;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use duplicate::duplicate;
 use futures_util::future::select;
 use hashbrown::HashMap;
@@ -61,6 +62,7 @@ type TimerKey<I> = (GrainId<I>, &'static str);
 /// away to represent never fires.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
+#[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Timers<I: GrainInterface, Q, C: Channels> {
     config: TimersConfig,
@@ -86,12 +88,6 @@ impl<I: GrainInterface, Q, C: Channels> fmt::Debug for Timers<I, Q, C> {
             .field("config", &self.config)
             .field("running", &self.running.len())
             .finish()
-    }
-}
-
-impl<I: GrainInterface, Q, C: Channels> Default for Timers<I, Q, C> {
-    fn default() -> Self {
-        Self::new(TimersConfig::default())
     }
 }
 

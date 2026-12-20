@@ -35,6 +35,7 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use hashbrown::HashMap;
 use teatro::Activation as _;
 use teatro::Anywhere;
@@ -107,6 +108,7 @@ use crate::stored::StoredConfig;
 
 /// The types of subscriber one stream of topic `T` has: the state of the
 /// virtual grain behind [`StreamApi`].
+#[derive_where(Default, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(bound = ""))]
 #[derive(LocalDispatch, Dispatch)]
@@ -129,24 +131,6 @@ impl<T> Stream<T> {
     }
 }
 
-impl<T> Default for Stream<T> {
-    fn default() -> Self {
-        Self {
-            types: Vec::new(),
-            topic: PhantomData,
-        }
-    }
-}
-
-impl<T> Clone for Stream<T> {
-    fn clone(&self) -> Self {
-        Self {
-            types: self.types.clone(),
-            topic: PhantomData,
-        }
-    }
-}
-
 impl<T> fmt::Debug for Stream<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stream")
@@ -165,6 +149,7 @@ impl<T: Topic> Virtual for Stream<T> {}
 /// The subscribers of interface `J` to one stream of topic `T` that receive
 /// items as message `R`: the state of the virtual grain behind
 /// [`SubscribersApi`].
+#[derive_where(Default, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
     feature = "serde",
@@ -192,22 +177,6 @@ impl<T: Topic, J: GrainInterface, R: Delivery<T>> Subscribers<T, J, R> {
 
     fn unsubscribe(&mut self, subscriber: &J::Key) {
         self.subscribers.retain(|(known, _)| known != subscriber);
-    }
-}
-
-impl<T: Topic, J: GrainInterface, R: Delivery<T>> Default for Subscribers<T, J, R> {
-    fn default() -> Self {
-        Self {
-            subscribers: Vec::new(),
-        }
-    }
-}
-
-impl<T: Topic, J: GrainInterface, R: Delivery<T>> Clone for Subscribers<T, J, R> {
-    fn clone(&self) -> Self {
-        Self {
-            subscribers: self.subscribers.clone(),
-        }
     }
 }
 
@@ -278,17 +247,10 @@ type Forward<T, S, F> = fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) ->
 ///
 /// A silo without a network refuses subscribers of types its fanout does not
 /// know, as their items would go nowhere.
+#[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Fanout<T: Topic, S: Silo, F> {
     types: HashMap<Fingerprint, Forward<T, S, F>>,
-}
-
-impl<T: Topic, S: Silo, F> Default for Fanout<T, S, F> {
-    fn default() -> Self {
-        Self {
-            types: HashMap::new(),
-        }
-    }
 }
 
 impl<T: Topic, S: Silo, F> fmt::Debug for Fanout<T, S, F> {
@@ -394,20 +356,10 @@ async fn retry<W: Future<Output = ()>, F: Future<Output = bool>>(
 /// The silo's client of the cluster's topic backend for publishers: hands
 /// every item published on a stream of `T` to that stream's [`Stream`].
 /// Pin one on each silo, serving every key.
+#[derive_where(Default, Debug)]
+#[derive_where(skip_inner(Debug))]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Publisher<T>(PhantomData<fn() -> T>);
-
-impl<T> Default for Publisher<T> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<T> fmt::Debug for Publisher<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Publisher")
-    }
-}
 
 impl<T: Topic> Grain for Publisher<T> {
     type Interface = TopicApi<T>;

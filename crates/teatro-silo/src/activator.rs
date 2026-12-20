@@ -7,6 +7,7 @@ use core::future::Future;
 use core::hash::Hash;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use hashbrown::HashMap;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -131,6 +132,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
 
 /// The activation `generation` of `key` ended: the activator forgets it
 /// unless a newer one replaced it.
+#[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.retired", reply = ())]
 pub struct Retired<I: GrainInterface> {
@@ -138,15 +140,6 @@ pub struct Retired<I: GrainInterface> {
     pub key: I::Key,
     /// Which of its activations ended.
     pub generation: u64,
-}
-
-impl<I: GrainInterface> fmt::Debug for Retired<I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Retired")
-            .field("key", &self.key)
-            .field("generation", &self.generation)
-            .finish()
-    }
 }
 
 /// Retire every activation and start no more: each activation holds a
@@ -179,6 +172,7 @@ pub enum Settlement<P> {
 }
 
 /// The directory answered a claim or a lookup of `key`.
+#[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.settled", reply = ())]
 pub struct Settled<I: GrainInterface, S: Silo> {
@@ -188,17 +182,9 @@ pub struct Settled<I: GrainInterface, S: Silo> {
     pub settlement: Settlement<PeerOf<S>>,
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for Settled<I, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Settled")
-            .field("key", &self.key)
-            .field("settlement", &self.settlement)
-            .finish()
-    }
-}
-
 /// The link to `peer` refused a message to `key`: forget that `peer` holds
 /// it.
+#[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.evict", reply = ())]
 pub struct Evict<I: GrainInterface, S: Silo> {
@@ -208,17 +194,9 @@ pub struct Evict<I: GrainInterface, S: Silo> {
     pub peer: PeerOf<S>,
 }
 
-impl<I: GrainInterface, S: Silo> fmt::Debug for Evict<I, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Evict")
-            .field("key", &self.key)
-            .field("peer", &self.peer)
-            .finish()
-    }
-}
-
 /// Another silo found that `peer` holds `key`: remember it, unless the
 /// grain runs or is being placed here.
+#[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.relocated", reply = ())]
 pub struct Relocated<I: GrainInterface, S: Silo> {
@@ -226,15 +204,6 @@ pub struct Relocated<I: GrainInterface, S: Silo> {
     pub key: I::Key,
     /// The silo holding it.
     pub peer: PeerOf<S>,
-}
-
-impl<I: GrainInterface, S: Silo> fmt::Debug for Relocated<I, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Relocated")
-            .field("key", &self.key)
-            .field("peer", &self.peer)
-            .finish()
-    }
 }
 
 /// The silo could not renew its lease, so another silo may claim its

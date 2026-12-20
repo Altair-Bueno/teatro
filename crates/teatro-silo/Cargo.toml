@@ -17,6 +17,7 @@ tracing = ["dep:tracing"]
 teatro = { workspace = true, features = ["macros"] }
 backon = { workspace = true }
 bon = { workspace = true }
+derive-where = { workspace = true }
 duplicate = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }

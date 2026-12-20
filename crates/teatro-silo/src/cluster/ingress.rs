@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use derive_where::derive_where;
 use hashbrown::HashMap;
 use teatro::Grain;
 use teatro::Pinned;
@@ -115,6 +116,7 @@ pub(crate) fn route<S: Silo>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<
 
 /// The interfaces a silo serves to other silos, gathered while it is built
 /// and handed to `network`.
+#[derive_where(Default)]
 pub struct Exposed<S: Silo, F> {
     pub(crate) inbound: HashMap<Fingerprint, Inbound<S, F>>,
     pub(crate) adverts: Vec<(Fingerprint, u16, Eligibility<S>)>,
@@ -126,12 +128,6 @@ impl<S: Silo, F> fmt::Debug for Exposed<S, F> {
             .field("interfaces", &self.inbound.len())
             .field("adverts", &self.adverts.len())
             .finish()
-    }
-}
-
-impl<S: Silo, F> Default for Exposed<S, F> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
