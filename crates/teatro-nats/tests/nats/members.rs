@@ -433,7 +433,7 @@ async fn grains_have_one_holder_while_nats_loses_its_leaders(
 /// The same for as many seconds as `TEATRO_SOAK` says.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "takes as long as it is told to"]
+#[ignore = "soak test: runs for as many seconds as the TEATRO_SOAK variable says and panics when it is unset; run it with `TEATRO_SOAK=60 cargo nextest run -p teatro-nats --run-ignored only -E 'test(grains_have_one_holder_for_long)'`"]
 async fn grains_have_one_holder_for_long(#[future(awt)] nats_cluster: Option<Trio>) {
     let seconds = std::env::var("TEATRO_SOAK").unwrap().parse().unwrap();
     let held = contend(nats_cluster, Duration::from_secs(seconds)).await;
