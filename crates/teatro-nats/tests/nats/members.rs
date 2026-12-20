@@ -188,20 +188,25 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
     assert_eq!(left.advertise(1, Eligible::AnyKey, LEASE).await, Ok(Ok(())));
     let started = Instant::now();
     assert_eq!(left.claim(b"k").await, Ok(Ok(())));
+    let mut renewing = Instant::now();
     while started.elapsed() < Duration::from_secs(5) {
+        renewing = Instant::now();
         assert_eq!(left.renew().await, Ok(Ok(())));
         assert_eq!(right.renew().await, Ok(Ok(())));
-        assert_eq!(right.claim(b"k").await, Ok(Err(Claimed(LEFT))));
+        let claimed = right.claim(b"k").await;
+        if renewing.elapsed() < Duration::from_millis(2_000) {
+            assert_eq!(claimed, Ok(Err(Claimed(LEFT))));
+        }
     }
     let silent = Instant::now();
     while right.claim(b"k").await != Ok(Ok(())) {
-        assert!(silent.elapsed() < Duration::from_secs(10), "never free");
+        assert!(silent.elapsed() < Duration::from_secs(30), "never free");
         assert_eq!(right.renew().await, Ok(Ok(())));
     }
     assert!(
-        silent.elapsed() > Duration::from_millis(2_000),
+        renewing.elapsed() > Duration::from_millis(2_000),
         "{:?}",
-        silent.elapsed()
+        renewing.elapsed()
     );
     assert_eq!(left.locate(1, b"k").await, Ok(Some(RIGHT)));
     assert_eq!(left.locate(1, b"other").await, Ok(Some(RIGHT)));

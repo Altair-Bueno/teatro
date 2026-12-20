@@ -125,7 +125,7 @@ async fn periodic_reminders_fire_until_forgotten(#[future(awt)] nats: Option<Ser
     arm(&silo, Schedule::Every(Duration::from_secs(1)), 1, 0).await;
     assert!(counts(&silo, 3).await);
     assert_eq!(ask(silo.client, KEY, Disarm {}).await, Ok(true));
-    tokio::time::sleep(millis(100)).await;
+    assert!(eventually(|| async { stored(&server).await == 0 }).await);
     let forgotten = count(&silo).await;
     tokio::time::sleep(millis(2_500)).await;
     assert_eq!(count(&silo).await, forgotten);
@@ -266,6 +266,7 @@ async fn slow_turns_are_not_delivered_again(#[future(awt)] nats: Option<Server>)
     let nap = Nap { millis: 2_500 };
     assert_eq!(ask(silo.client, KEY, ArmNap { nap }).await, Ok(true));
     assert!(eventually(|| async { stored(&server).await == 0 }).await);
+    assert!(counts(&silo, 1).await);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(count(&silo).await, 1);
 }
@@ -276,7 +277,8 @@ async fn firings_nobody_delivers_collapse_into_one(#[future(awt)] nats: Option<S
     let Some(server) = nats else { return };
     let silo = alone(&server).await;
     arm(&silo, Schedule::Every(Duration::from_secs(1)), 1, 0).await;
-    tokio::time::sleep(millis(3_500)).await;
+    assert!(eventually(|| async { stored(&server).await == 2 }).await);
+    tokio::time::sleep(millis(2_500)).await;
     assert_eq!(stored(&server).await, 2, "the schedule and one firing");
 }
 
