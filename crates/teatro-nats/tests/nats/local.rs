@@ -209,6 +209,7 @@ async fn open_directory(
     NatsDirectory::open(
         jetstream,
         &me,
+        &teatro_tokio::Tokio::current().unwrap(),
         Postcard,
         teatro_tokio::entropy,
         cluster,

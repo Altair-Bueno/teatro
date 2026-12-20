@@ -68,6 +68,7 @@ impl DirectoryHarness for Cluster {
         let directory = NatsDirectory::open(
             jetstream::new(self.server.connect().await),
             &me,
+            &teatro_tokio::Tokio::current().unwrap(),
             Postcard,
             teatro_tokio::entropy,
             &ClusterConfig::builder()

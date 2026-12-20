@@ -27,6 +27,7 @@ use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro_silo::Binding;
 use teatro_silo::ClusterConfig;
 use teatro_silo::pick_advertiser;
 
@@ -39,6 +40,7 @@ use crate::ledger::signature;
 use crate::ledger::signed;
 use crate::presence::Publisher;
 use crate::presence::enroll;
+use crate::timer::Timer;
 use crate::trace;
 use crate::upkeep::Upkeep;
 use crate::wire::encode;
@@ -191,7 +193,8 @@ async fn take_name(
 
 impl<P: 'static, C> NatsDirectory<P, C> {
     /// Open the directory kept in `jetstream` as silo `me`, creating its
-    /// stream if missing, and start the silo's session. `entropy` draws the
+    /// stream if missing, and start the silo's session. The directory waits on
+    /// the clock of `binding`, the one its silo runs on. `entropy` draws the
     /// ids of sessions and spreads lookups among the silos advertising a
     /// grain.
     ///
@@ -201,9 +204,10 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     /// suitable stream or refuses to create it. A cluster that just created
     /// the stream, or lost the server leading it, fails for a moment: try
     /// again.
-    pub async fn open(
+    pub async fn open<B>(
         jetstream: JetStream,
         me: &P,
+        binding: &B,
         codec: C,
         entropy: fn() -> u64,
         cluster: &ClusterConfig,
@@ -211,11 +215,13 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     ) -> Result<Self, DirectoryError>
     where
         C: Encode<P>,
+        B: Binding + Clone + Send + Sync,
+        B::Sleep: Send + 'static,
     {
         let me = encode(&codec, me, settings.initial_buffer_len, cluster.frame_limit)
             .ok_or(DirectoryError::Encode)?
             .into();
-        let ledger = Ledger::open(jetstream, settings).await?;
+        let ledger = Ledger::open(jetstream, settings, Timer::new(binding)).await?;
         let ttl = cluster.lease + cluster.renew_every + settings.ttl_margin + settings.coalesce;
         let name = cluster.name.clone();
         let attempts = settings.claim_attempts;

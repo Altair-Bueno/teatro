@@ -55,6 +55,7 @@ mod listener;
 mod presence;
 mod reminders;
 mod store;
+mod timer;
 mod trace;
 mod upkeep;
 mod wire;

@@ -26,7 +26,6 @@ async-nats = { workspace = true, features = [
 bon = { workspace = true }
 duplicate = { workspace = true }
 bytes = { workspace = true, features = ["std", "serde"] }
-futures-timer = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "std"] }

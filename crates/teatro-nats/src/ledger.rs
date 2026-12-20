@@ -1,4 +1,5 @@
 use core::fmt;
+use core::future::Future;
 use core::pin::pin;
 use core::time::Duration;
 
@@ -19,6 +20,7 @@ use futures_util::future::Either;
 use futures_util::future::select;
 
 use crate::config::DirectoryConfig;
+use crate::timer::Timer;
 
 /// The header of a record that stands for nothing: a session this crate
 /// ended, or a claim it released.
@@ -107,16 +109,18 @@ pub(crate) struct Ledger {
     direct_get: String,
     timeout: Duration,
     marker_ttl: Duration,
-}
-
-pub(crate) fn within(limit: Duration) -> futures_timer::Delay {
-    futures_timer::Delay::new(limit)
+    timer: Timer,
 }
 
 impl Ledger {
+    pub(crate) fn sleep(&self, limit: Duration) -> impl Future<Output = ()> + Send + use<> {
+        self.timer.sleep(limit)
+    }
+
     pub(crate) async fn open(
         jetstream: JetStream,
         settings: &DirectoryConfig,
+        timer: Timer,
     ) -> Result<Self, DirectoryError> {
         let marker_ttl = settings.marker_ttl;
         let stream = jetstream
@@ -153,6 +157,7 @@ impl Ledger {
             prefix: settings.prefix.clone().into_owned(),
             timeout: settings.request_timeout,
             marker_ttl,
+            timer,
         })
     }
 
@@ -342,7 +347,7 @@ impl Ledger {
             }
             Err("the client closed".into())
         };
-        match select(pin!(gather), within(self.timeout)).await {
+        match select(pin!(gather), self.timer.sleep(self.timeout)).await {
             Either::Left((found, _)) => found,
             Either::Right(_) => Err("the lookup timed out".into()),
         }
@@ -368,7 +373,7 @@ impl Ledger {
         }
         let mut messages = consumer.messages().await?;
         while left > 0 {
-            let message = match select(messages.next(), within(self.timeout)).await {
+            let message = match select(messages.next(), self.timer.sleep(self.timeout)).await {
                 Either::Left((Some(message), _)) => message?,
                 Either::Left((None, _)) => return Err("the list ended early".into()),
                 Either::Right(_) => return Err("the list timed out".into()),

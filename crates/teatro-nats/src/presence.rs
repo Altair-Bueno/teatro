@@ -42,7 +42,6 @@ use crate::ledger::SessionId;
 use crate::ledger::record;
 use crate::ledger::signature;
 use crate::ledger::signed;
-use crate::ledger::within;
 use crate::trace;
 
 /// How far the cluster was told about a silo.
@@ -320,7 +319,7 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
                 Ok(Turn::Other(None)) => {}
                 Err(error) => trace::cluster("bidding to publish silo presence", error),
             }
-            within(self.retry_every).await;
+            self.ledger.sleep(self.retry_every).await;
         }
     }
 
@@ -373,7 +372,7 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
             if self.announce(tell).await? {
                 self.wake(&mut changes, self.recheck_every).await?;
             } else {
-                within(self.retry_every).await;
+                self.ledger.sleep(self.retry_every).await;
             }
         }
         Ok(())
@@ -382,7 +381,7 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
     /// Wait for a change that matters, for `limit` at most.
     async fn wake(&self, changes: &mut Ordered, limit: Duration) -> Result<(), async_nats::Error> {
         let members = self.ledger.under("member", "");
-        let mut limit = pin!(within(limit));
+        let mut limit = pin!(self.ledger.sleep(limit));
         loop {
             match select(changes.next(), &mut limit).await {
                 Either::Left((Some(change), _)) => {

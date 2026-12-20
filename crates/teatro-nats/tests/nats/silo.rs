@@ -275,6 +275,7 @@ async fn open_directory(
         let opened = NatsDirectory::open(
             jetstream.clone(),
             &me,
+            &Tokio::current().unwrap(),
             Postcard,
             teatro_tokio::entropy,
             cluster,

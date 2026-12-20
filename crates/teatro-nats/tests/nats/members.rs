@@ -132,6 +132,7 @@ async fn open(
     NatsDirectory::open(
         jetstream,
         &me,
+        &teatro_tokio::Tokio::current().unwrap(),
         Postcard,
         teatro_tokio::entropy,
         &cluster(),
@@ -323,6 +324,7 @@ async fn streams_that_could_lose_claims_are_refused(#[future(awt)] nats: Option<
         let opened = NatsDirectory::open(
             jetstream.clone(),
             &LEFT,
+            &teatro_tokio::Tokio::current().unwrap(),
             Postcard,
             teatro_tokio::entropy,
             &cluster(),

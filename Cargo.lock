@@ -3319,7 +3319,6 @@ dependencies = [
  "bytes",
  "duplicate",
  "etcd-client",
- "futures-timer",
  "futures-util",
  "hex",
  "postcard",
