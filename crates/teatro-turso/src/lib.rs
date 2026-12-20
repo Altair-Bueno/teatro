@@ -69,6 +69,7 @@ use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
 
+use derive_where::derive_where;
 use duplicate::duplicate;
 pub use reminders::DropReminder;
 pub use reminders::Firing;
@@ -599,16 +600,9 @@ impl<D: Codec> Shared<D> {
 /// Shared handle to the codec that encodes grains and keys, handing out
 /// the store grains of a silo. Cloning it is cheap; every clone uses the
 /// same codec.
+#[derive_where(Clone)]
 pub struct TursoStore<D> {
     shared: Arc<Shared<D>>,
-}
-
-impl<D> Clone for TursoStore<D> {
-    fn clone(&self) -> Self {
-        Self {
-            shared: Arc::clone(&self.shared),
-        }
-    }
 }
 
 impl<D> fmt::Debug for TursoStore<D> {

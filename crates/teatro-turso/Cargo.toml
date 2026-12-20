@@ -15,6 +15,7 @@ tracing = ["dep:tracing"]
 teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true }
 bon = { workspace = true }
+derive-where = { workspace = true }
 duplicate = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 tracing = { workspace = true, features = ["attributes"], optional = true }
