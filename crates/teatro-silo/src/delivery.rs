@@ -365,7 +365,7 @@ macro_rules! delivery {
                 $($remote)*
             {
                 let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let mut place = Place { silo, peer: Some(peer.clone()), grant: Some(granted) };
+                let place = Place { silo, peer: Some(peer.clone()), grant: Some(granted) };
                 to_pinned(
                     silo,
                     calls::<S>,
@@ -376,6 +376,16 @@ macro_rules! delivery {
                 )
                 .await
                 .ok()?;
+                seat(silo, place, until).await
+            }
+
+            /// Wait until `place` is granted, or until `until`. `None` when
+            /// no grant came in time.
+            async fn seat<S>(silo: &'static S, mut place: Place<S>, until: Duration) -> Option<Place<S>>
+            where
+                S: Silo,
+                $($remote)*
+            {
                 let wait = until.saturating_sub(silo.binding().now());
                 recv_within(silo, place.grant.as_mut()?, wait).await?.ok()?;
                 place.grant = None;
@@ -401,7 +411,7 @@ macro_rules! delivery {
             pub(crate) async fn hand<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
-                mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
                 deadline: Option<Duration>,
                 until: Duration,
             ) -> Handed
@@ -417,6 +427,22 @@ macro_rules! delivery {
                 } else {
                     None
                 };
+                depart(silo, peer, frame, deadline, until, place).await
+            }
+
+            /// [`hand`], for a frame that holds `place`, if it boards.
+            async fn depart<S>(
+                silo: &'static S,
+                peer: PeerOf<S>,
+                mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+                deadline: Option<Duration>,
+                until: Duration,
+                place: Option<Place<S>>,
+            ) -> Handed
+            where
+                S: Silo,
+                $($remote)*
+            {
                 if let (Some(deadline), Some(_)) = (deadline, frame.header.ttl) {
                     frame.header.ttl = Some(deadline.saturating_sub(silo.binding().now()));
                 }
@@ -517,27 +543,28 @@ macro_rules! delivery {
                     return Offered::Failed((), sink);
                 };
                 let now = silo.binding().now();
-                let kind = match (sink.awaited(), terms.decode) {
-                    (None, _) => Kind::Send,
+                let (kind, place) = match (sink.awaited(), terms.decode) {
+                    (None, _) => (Kind::Send, None),
                     (Some(_), None) => return Offered::Failed((), sink),
                     (Some(reply), Some(decode)) => {
                         let id = entropy();
                         let until = until(silo, terms.deadline);
-                        let (grant, mut granted) = ChannelsOf::<S>::channel(Capacity::ONE);
-                        let expect = Expect::<S> { id, reply, decode, until, grant };
+                        let kind = Kind::Call(id);
+                        let peer = boards(silo, kind).then(|| peer.clone());
+                        let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+                        let place = Place { silo, peer: peer.clone(), grant: Some(granted) };
+                        let expect = Expect::<S> { id, reply, decode, until, peer, grant };
                         let expected =
                             to_pinned(silo, calls::<S>, (), expect, None, expected::<S>).await;
                         if expected.is_err() {
                             return Offered::Failed((), sink);
                         }
-                        let wait = until.saturating_sub(now);
-                        let awaited = recv_within(silo, &mut granted, wait).await;
-                        if !matches!(awaited, Some(Ok(_))) {
+                        let Some(place) = seat(silo, place, until).await else {
                             let _forgotten =
                                 to_pinned(silo, calls::<S>, (), Forget { id }, None, forgotten::<S>).await;
                             return Offered::Failed((), sink);
-                        }
-                        Kind::Call(id)
+                        };
+                        (kind, Some(place))
                     }
                 };
                 let frame = Frame {
@@ -555,7 +582,11 @@ macro_rules! delivery {
                     continuation,
                     peer: None,
                 };
-                let handed = hand(silo, peer, frame, terms.deadline, until(silo, terms.deadline)).await;
+                let until = until(silo, terms.deadline);
+                let handed = match place {
+                    Some(place) => depart(silo, peer, frame, terms.deadline, until, Some(place)).await,
+                    None => hand(silo, peer, frame, terms.deadline, until).await,
+                };
                 if handed == Handed::Taken {
                     sink.release();
                     return Offered::Sent;

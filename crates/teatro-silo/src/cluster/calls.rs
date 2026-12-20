@@ -57,8 +57,10 @@ pub trait CallsApi<S: Silo> {
 
 /// A call `id` is about to leave: its reply, decoded with `decode`, goes to
 /// `reply`, unless it arrives after `until`. `grant` hears once the silo
-/// awaits the call, and closes unheard when it awaits too many already:
-/// that call must not leave.
+/// awaits the call and, when the call boards for `peer`, once it also took
+/// a place among the requests on their way there, as [`Board`] would; it
+/// closes unheard when the silo awaits too many calls already: that call
+/// must not leave.
 #[derive(Message)]
 #[message(name = "_teatro.calls.expect", reply = ())]
 pub struct Expect<S: Silo> {
@@ -70,7 +72,10 @@ pub struct Expect<S: Silo> {
     pub decode: Decoder<S>,
     /// When the caller stops waiting.
     pub until: Duration,
-    /// Where the caller hears that the call is awaited.
+    /// The peer the call goes to, when it takes a place among the requests
+    /// on their way there.
+    pub peer: Option<PeerOf<S>>,
+    /// Where the caller hears that the call is awaited, and boarded.
     pub grant: ReplySender<S>,
 }
 
@@ -79,6 +84,7 @@ impl<S: Silo> fmt::Debug for Expect<S> {
         f.debug_struct("Expect")
             .field("id", &self.id)
             .field("until", &self.until)
+            .field("peer", &self.peer)
             .finish_non_exhaustive()
     }
 }
@@ -188,15 +194,21 @@ impl<S: Silo> Calls<S> {
         ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(())))).is_ok()
     }
 
-    fn board(&mut self, Board { peer, grant }: Board<S>) {
+    /// Give `grant` a place among the requests on their way to `peer`, or
+    /// queue it for one. `false` when its sender stopped waiting.
+    fn board(&mut self, Board { peer, grant }: Board<S>) -> bool {
         let lane = self.lanes.entry(peer).or_insert_with(|| Lane {
             flying: 0,
             waiting: VecDeque::new(),
         });
         if self.in_flight.is_some_and(|most| lane.flying >= most) {
             lane.waiting.push_back(grant);
+            true
         } else if Self::granted(&grant) {
             lane.flying += 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -228,6 +240,7 @@ impl<S: Silo> Calls<S> {
             reply,
             decode,
             until,
+            peer,
             grant,
         }: Expect<S>,
     ) {
@@ -242,7 +255,13 @@ impl<S: Silo> Calls<S> {
                 pending = self.pending.len(),
                 "too many calls awaited from other silos: this one does not leave"
             );
-        } else if Self::granted(&grant) {
+            return;
+        }
+        let waiting = match peer {
+            Some(peer) => self.board(Board { peer, grant }),
+            None => Self::granted(&grant),
+        };
+        if waiting {
             self.pending.insert(
                 id,
                 Pending {
@@ -312,7 +331,7 @@ macro_rules! handlers {
                 msg: Board<S>,
                 _: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.board(msg);
+                let _waiting = self.board(msg);
                 ready(Ok(()))
             }
         }
