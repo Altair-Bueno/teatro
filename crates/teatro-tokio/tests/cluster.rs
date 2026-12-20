@@ -397,7 +397,7 @@ async fn calls_with_local_messages_from_other_silos_get_no_reply() {
     };
     assert!(Client::new(silo).receive(LEFT, call).await.is_ok());
     let answered = poll_fn(|cx| StdChannels::poll_recv(&mut left_frames, cx));
-    let Receive { frame, .. } = tokio::time::timeout(Duration::from_secs(2), answered)
+    let (Receive { frame, .. }, _receipt) = tokio::time::timeout(Duration::from_secs(2), answered)
         .await
         .unwrap()
         .unwrap();
