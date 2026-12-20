@@ -97,7 +97,7 @@ impl DirectoryHarness for Cluster {
             .unwrap();
     }
 
-    async fn leases(&mut self) -> usize {
+    async fn leases(&mut self) -> Option<usize> {
         let ledger = jetstream::new(self.server.connect().await)
             .get_stream("teatro-directory")
             .await
@@ -120,7 +120,7 @@ impl DirectoryHarness for Cluster {
                 held += 1;
             }
         }
-        held
+        Some(held)
     }
 }
 

@@ -2311,6 +2311,7 @@ pub struct KitClaims {
     advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
     lapsed: Vec<KitPeer>,
+    left: Vec<KitPeer>,
     hung: Vec<KitPeer>,
     down: bool,
 }
@@ -2359,7 +2360,18 @@ impl KitClaims {
         if lapsed { Err(Lapsed) } else { Ok(()) }
     }
 
+    fn refuses(&self, asking: KitPeer) -> bool {
+        self.down || self.left.contains(&asking)
+    }
+
+    fn refuses_leased(&self, asking: KitPeer) -> bool {
+        self.refuses(asking) || self.lapsed.contains(&asking)
+    }
+
     fn leave(&mut self, asking: KitPeer) {
+        if !self.left.contains(&asking) {
+            self.left.push(asking);
+        }
         self.claims.retain(|&(_, _, holder)| holder != asking);
         self.advertised.retain(|&(_, _, peer, _)| peer != asking);
         self.lapsed.retain(|&peer| peer != asking);
@@ -2394,7 +2406,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
             let asking = *cx.id().key();
-            ready(if self.down { Err(NoReply) } else { Ok(self.renew(asking)) })
+            ready(if self.refuses(asking) { Err(NoReply) } else { Ok(self.renew(asking)) })
         }
     }
 
@@ -2422,10 +2434,10 @@ duplicate! {
             advert: Advertise<Vec<u8>>,
             cx: &mut C,
         ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
-            if self.down {
+            let asking = *cx.id().key();
+            if self.refuses_leased(asking) {
                 return ready(Err(NoReply));
             }
-            let asking = *cx.id().key();
             self.advertised
                 .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
             if !advert.lease.is_zero() {
@@ -2444,7 +2456,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
             let asking = *cx.id().key();
-            ready(if self.down { Err(NoReply) } else { Ok(self.claim(asking, claim)) })
+            ready(if self.refuses_leased(asking) { Err(NoReply) } else { Ok(self.claim(asking, claim)) })
         }
     }
 

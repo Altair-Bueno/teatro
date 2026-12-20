@@ -117,9 +117,9 @@ impl DirectoryHarness for Cluster {
         }
     }
 
-    async fn leases(&mut self) -> usize {
+    async fn leases(&mut self) -> Option<usize> {
         let mut client = self.server.client().await.unwrap();
-        client.leases().await.unwrap().leases().len()
+        Some(client.leases().await.unwrap().leases().len())
     }
 }
 

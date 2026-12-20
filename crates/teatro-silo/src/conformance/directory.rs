@@ -60,8 +60,9 @@ pub trait DirectoryHarness {
     fn lapse(&mut self) -> impl Future<Output = ()>;
 
     /// How many leases the backend holds: one for each silo opened and
-    /// not left, nor lapsed.
-    fn leases(&mut self) -> impl Future<Output = usize>;
+    /// not left, nor lapsed. A backend that keeps no record of leases
+    /// answers `None`.
+    fn leases(&mut self) -> impl Future<Output = Option<usize>>;
 }
 
 /// One silo's directory, asked directly.
@@ -273,17 +274,23 @@ pub async fn lapsed_silos_cannot_reclaim_what_they_held<H: DirectoryHarness>(mut
     assert_eq!(left.claim(tallies(), b"k").await, Ok(Ok(())));
 }
 
+async fn assert_leases<H: DirectoryHarness>(cluster: &mut H, expected: usize) {
+    if let Some(held) = cluster.leases().await {
+        assert_eq!(held, expected);
+    }
+}
+
 /// Ending a lease leaves nothing of it behind, however often it is ended.
 pub async fn ended_leases_leave_nothing_behind<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
     let mut right = cluster.open(2).await;
-    assert_eq!(cluster.leases().await, 2);
+    assert_leases(&mut cluster, 2).await;
     assert_eq!(left.leave().await, Ok(()));
-    assert_eq!(cluster.leases().await, 1);
+    assert_leases(&mut cluster, 1).await;
     assert_eq!(left.leave().await, Ok(()));
-    assert_eq!(cluster.leases().await, 1);
+    assert_leases(&mut cluster, 1).await;
     assert_eq!(right.leave().await, Ok(()));
-    assert_eq!(cluster.leases().await, 0);
+    assert_leases(&mut cluster, 0).await;
 }
 
 /// Renewals of a lease that holds succeed, and say nothing lapsed.
