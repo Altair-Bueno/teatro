@@ -50,7 +50,9 @@ pub struct Header {
     /// What the frame carries.
     pub kind: Kind,
     /// Time left before the request expires, from
-    /// [`Message::TTL`](teatro_core::Message::TTL); `None` never expires.
+    /// [`Message::TTL`](teatro_core::Message::TTL), as the sender computed it
+    /// just before the frame left; `None` never expires. The receiving silo
+    /// counts it from the frame's arrival, so transit time is not part of it.
     pub ttl: Option<Duration>,
     /// How many silos forwarded the frame because the grain it names had
     /// moved on; silos stop forwarding past their own limit.
@@ -305,10 +307,12 @@ impl Fate {
 ///
 /// Links need not keep frames in order, and senders cannot rely on it.
 ///
-/// A link accounts for the time a frame spends in transit: it maps
+/// A link bounds the time a frame spends in transit: it maps
 /// [`Header::ttl`] onto the transport's own expiry (the MQTT 5 message
-/// expiry interval, a Kafka record's timestamp) and subtracts the transit
-/// time on receipt. A link that cannot bound transit time, such as a
+/// expiry interval, a Kafka record's timestamp). It does not subtract the
+/// transit time on receipt: the receiving silo restarts the countdown from
+/// [`Header::ttl`], so a request may be handled up to its transit time late.
+/// A link that cannot bound transit time, such as a
 /// store-and-forward line without a clock, refuses frames that carry a TTL,
 /// so their senders get [`Undelivered`](teatro_core::Undelivered) instead of
 /// a stale delivery.

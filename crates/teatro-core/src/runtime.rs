@@ -17,9 +17,11 @@
 //!   capabilities. This also ends call cycles between grains in write turns,
 //!   which can never be let in.
 //! - **Time to live.** The remaining [`Message::TTL`](crate::Message::TTL) is
-//!   decremented on the silo's monotonic clock while a request waits, and by
-//!   links while it is in transit. Expired requests are answered with
-//!   [`NoReply`](crate::NoReply) or a failed outcome, never handled.
+//!   decremented on the silo's monotonic clock while a request waits. A link
+//!   bounds a frame's transit by it, but the receiving silo restarts the
+//!   countdown from what was left when the frame left. Expired requests are
+//!   answered with [`NoReply`](crate::NoReply) or a failed outcome, never
+//!   handled.
 //! - **Versions.** A silo serves every message its interfaces know, whatever
 //!   the version in the frame, and answers the rest with
 //!   [`NoReply`](crate::NoReply). Given a choice of silos, the directory

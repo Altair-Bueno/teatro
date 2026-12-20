@@ -24,11 +24,13 @@ pub trait Message: 'static {
     /// as a few seconds for a command to an actuator. `None` never expires.
     ///
     /// The time left travels with the message: each silo subtracts the time
-    /// the message spent with it on its own monotonic clock, and each link
-    /// the time it spent in transit, so silos need not agree on the time. An
-    /// expired request is never handled; its caller sees
-    /// [`NoReply`](crate::NoReply). A call made during a turn expires no
-    /// later than the request that turn is handling.
+    /// the message spent with it on its own monotonic clock, so silos need
+    /// not agree on the time. Time in transit is bounded by the TTL but not
+    /// subtracted: the receiving silo restarts the countdown with the time
+    /// left when the frame left, so a request may be handled up to its transit
+    /// time late, at most one extra TTL per hop. An expired request is never
+    /// handled; its caller sees [`NoReply`](crate::NoReply). A call made
+    /// during a turn expires no later than the request that turn is handling.
     const TTL: Option<Duration> = None;
     /// Value returned to a caller by a successful turn.
     type Reply: 'static;
