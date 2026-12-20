@@ -23,5 +23,12 @@ etcd-client = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 
+[dev-dependencies]
+cloud-to-things-edge = { path = "../edge" }
+cloud-to-things-edge-silo = { path = "../edge-silo" }
+rstest = { workspace = true }
+teatro-fixtures = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
 [lints]
 workspace = true

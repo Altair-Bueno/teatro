@@ -111,3 +111,8 @@ run = "cargo run -q -p cloud-to-things-cloud-silo --bin cloud --"
 description = "Run an edge silo of the example, traced to the viewer"
 extends = "example-silo"
 run = "cargo run -q -p cloud-to-things-edge-silo --bin edge --"
+
+[tasks.example-provision]
+description = "Give the example's cloud and edge silos etcd users of their own, and make etcd require them"
+daemons = ["etcd"]
+run = "cargo run -q -p cloud-to-things-runtime --bin provision --"

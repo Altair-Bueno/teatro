@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod access;
 pub mod args;
 pub mod fleet;
 pub mod shell;

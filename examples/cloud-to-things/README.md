@@ -45,6 +45,30 @@ commands, and every command reaches grains on any silo of the cluster. `quit`
 hands the silo's grains over to the others and leaves; `crash` stops it at once,
 as if its process were killed.
 
+## Logins for etcd
+
+etcd starts open to everyone. To give the cloud silos and the edge silos etcd
+users of their own, set the passwords and run the provisioning task once. The
+values below are placeholders; choose your own and keep them out of the
+repository:
+
+```sh
+export HVAC_ROOT_PASSWORD=root-placeholder
+export HVAC_CLOUD_ETCD_USER=hvac-cloud HVAC_CLOUD_ETCD_PASSWORD=cloud-placeholder
+export HVAC_EDGE_ETCD_USER=hvac-edge HVAC_EDGE_ETCD_PASSWORD=edge-placeholder
+mise run example-provision
+```
+
+From then on etcd requires a login, and every silo needs the one of its kind
+in its environment: the `cloud` binary reads `HVAC_CLOUD_ETCD_USER` and
+`HVAC_CLOUD_ETCD_PASSWORD`, the `edge` binary `HVAC_EDGE_ETCD_USER` and
+`HVAC_EDGE_ETCD_PASSWORD`, so an edge never holds the cloud's. The cloud user
+may do anything within the cluster's keys. The edge user may only read the
+directory, join it under a name starting with `edge-` and advertise and claim
+`DeviceApi` and `SensorApi` grains: it can neither read nor write the cloud's
+stored grains, nor advertise or claim other interfaces, nor touch presence.
+`rm -r .data/etcd` while etcd is stopped starts over without logins.
+
 ## Things to try
 
 Type these in any silo's shell, then find the trace in the viewer.

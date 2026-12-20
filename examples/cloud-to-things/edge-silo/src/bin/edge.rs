@@ -29,6 +29,7 @@ use cloud_to_things_edge_silo::EdgeSilo;
 use cloud_to_things_edge_silo::unit::SimulatedUnit;
 use cloud_to_things_runtime::Exit;
 use cloud_to_things_runtime::args::ClusterArgs;
+use cloud_to_things_runtime::args::EdgeLogin;
 use cloud_to_things_runtime::ask;
 use cloud_to_things_runtime::shell::shell;
 use cloud_to_things_runtime::trace::TraceArgs;
@@ -46,7 +47,8 @@ struct Edge {
     #[arg(long = "device", required = true)]
     devices: Vec<u64>,
     /// Name of the silo, kept across restarts: starting another silo of the
-    /// same name takes its place. Named after its first device by default.
+    /// same name takes its place. Named after its first device by default;
+    /// when etcd is provisioned, the name must start with `edge-`.
     #[arg(long)]
     name: Option<String>,
     /// Number of the installation the devices belong to.
@@ -74,6 +76,8 @@ struct Edge {
     retry_ms: u64,
     #[command(flatten)]
     cluster: ClusterArgs,
+    #[command(flatten)]
+    login: EdgeLogin,
     #[command(flatten)]
     trace: TraceArgs,
 }
@@ -121,7 +125,9 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         .sample_every(Duration::from_millis(edge.sample_ms.max(1)))
         .verify_after(Duration::from_millis(edge.verify_ms))
         .build();
-    let deployment = edge.cluster.deployment(Some(&name));
+    let deployment = edge
+        .cluster
+        .deployment(Some(&name), edge.login.credentials());
     let (tell, events) = unbounded_channel();
     let units = edge
         .devices

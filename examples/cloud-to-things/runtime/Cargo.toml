@@ -24,6 +24,7 @@ clap = { workspace = true, features = [
   "suggestions",
   "usage",
 ] }
+etcd-client = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-appender-tracing = { workspace = true }
 opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "logs", "trace"] }

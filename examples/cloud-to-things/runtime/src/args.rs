@@ -6,6 +6,7 @@ use core::net::SocketAddr;
 use core::time::Duration;
 
 use clap::Args;
+use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 use teatro_silo::ClusterConfig;
 use teatro_silo::HostConfig;
@@ -55,14 +56,81 @@ pub struct ClusterArgs {
     pub no_shell: bool,
 }
 
-impl ClusterArgs {
-    /// How the silo called `name` runs.
+/// The etcd user of a cloud silo, from the environment of its process.
+#[derive(Debug, Args)]
+pub struct CloudLogin {
+    /// The etcd user of the cloud silos; none when etcd needs no login.
+    #[arg(
+        long = "etcd-user",
+        env = "HVAC_CLOUD_ETCD_USER",
+        requires = "etcd_password"
+    )]
+    etcd_user: Option<String>,
+    /// The password of the etcd user.
+    #[arg(
+        long = "etcd-password",
+        env = "HVAC_CLOUD_ETCD_PASSWORD",
+        hide_env_values = true,
+        requires = "etcd_user"
+    )]
+    etcd_password: Option<String>,
+}
+
+impl CloudLogin {
+    /// The credentials to log in to etcd with, if any were given.
     #[must_use]
-    pub fn deployment(&self, name: Option<&str>) -> Deployment {
+    pub fn credentials(&self) -> Option<Credentials> {
+        login(self.etcd_user.as_deref(), self.etcd_password.as_deref())
+    }
+}
+
+/// The etcd user of an edge silo, which never reads the cloud's, from the
+/// environment of its process.
+#[derive(Debug, Args)]
+pub struct EdgeLogin {
+    /// The etcd user of the edge silos; none when etcd needs no login.
+    #[arg(
+        long = "etcd-user",
+        env = "HVAC_EDGE_ETCD_USER",
+        requires = "etcd_password"
+    )]
+    etcd_user: Option<String>,
+    /// The password of the etcd user.
+    #[arg(
+        long = "etcd-password",
+        env = "HVAC_EDGE_ETCD_PASSWORD",
+        hide_env_values = true,
+        requires = "etcd_user"
+    )]
+    etcd_password: Option<String>,
+}
+
+impl EdgeLogin {
+    /// The credentials to log in to etcd with, if any were given.
+    #[must_use]
+    pub fn credentials(&self) -> Option<Credentials> {
+        login(self.etcd_user.as_deref(), self.etcd_password.as_deref())
+    }
+}
+
+fn login(user: Option<&str>, password: Option<&str>) -> Option<Credentials> {
+    Some(
+        Credentials::builder()
+            .user(user?)
+            .password(password?)
+            .build(),
+    )
+}
+
+impl ClusterArgs {
+    /// How the silo called `name` runs, logged in to etcd as `credentials`.
+    #[must_use]
+    pub fn deployment(&self, name: Option<&str>, credentials: Option<Credentials>) -> Deployment {
         Deployment::builder()
             .etcd(
                 EtcdConfig::builder()
                     .endpoints(vec![self.etcd.clone()])
+                    .maybe_credentials(credentials)
                     .cluster(self.cluster.as_str())
                     .ttl_margin(Duration::from_millis(self.margin_ms))
                     .build(),

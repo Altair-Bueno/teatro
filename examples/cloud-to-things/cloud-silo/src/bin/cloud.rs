@@ -15,6 +15,7 @@ use std::io::stdout;
 use clap::Parser;
 use cloud_to_things_cloud_silo::CloudSilo;
 use cloud_to_things_runtime::Exit;
+use cloud_to_things_runtime::args::CloudLogin;
 use cloud_to_things_runtime::args::ClusterArgs;
 use cloud_to_things_runtime::shell::shell;
 use cloud_to_things_runtime::trace::TraceArgs;
@@ -31,6 +32,8 @@ struct Cloud {
     #[command(flatten)]
     cluster: ClusterArgs,
     #[command(flatten)]
+    login: CloudLogin,
+    #[command(flatten)]
     trace: TraceArgs,
 }
 
@@ -39,10 +42,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let Cloud {
         name,
         cluster,
+        login,
         trace,
     } = Cloud::parse();
     let tracing = trace.start(name.as_deref().unwrap_or("cloud"))?;
-    let deployment = cluster.deployment(name.as_deref());
+    let deployment = cluster.deployment(name.as_deref(), login.credentials());
     let mut silo = CloudSilo::start(&deployment).await?;
     writeln!(
         stdout(),
