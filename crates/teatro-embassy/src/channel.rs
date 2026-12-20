@@ -7,6 +7,7 @@ use core::future::poll_fn;
 use core::task::Context;
 use core::task::Poll;
 
+use derive_where::derive_where;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::channel::TrySendError;
@@ -90,6 +91,8 @@ impl<T, const N: usize> Drop for Senders<T, N> {
 }
 
 /// Sending half of an [`EmbassyChannels`] channel.
+#[derive_where(Clone, Debug)]
+#[derive_where(skip_inner(Debug))]
 pub struct EmbassySender<T, const N: usize>(Rc<Senders<T, N>>);
 
 /// Receiving half of an [`EmbassyChannels`] channel.
@@ -99,27 +102,15 @@ pub struct EmbassyReceiver<T, const N: usize> {
     open: Option<Rc<()>>,
 }
 
-impl<T, const N: usize> Drop for EmbassyReceiver<T, N> {
-    fn drop(&mut self) {
-        self.queue.took();
-    }
-}
-
-impl<T, const N: usize> fmt::Debug for EmbassySender<T, N> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("EmbassySender")
-    }
-}
-
 impl<T, const N: usize> fmt::Debug for EmbassyReceiver<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("EmbassyReceiver")
     }
 }
 
-impl<T, const N: usize> Clone for EmbassySender<T, N> {
-    fn clone(&self) -> Self {
-        Self(Rc::clone(&self.0))
+impl<T, const N: usize> Drop for EmbassyReceiver<T, N> {
+    fn drop(&mut self) {
+        self.queue.took();
     }
 }
 
