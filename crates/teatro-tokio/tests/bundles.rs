@@ -21,6 +21,14 @@ impl Topic for Chatter {
     type Item = u32;
 }
 
+enum Quiet {}
+
+impl Topic for Quiet {
+    const NAMESPACE: &'static str = "bundles.quiet";
+    type Key = u32;
+    type Item = u32;
+}
+
 #[teatro::interface(
     name = "bundles.listener",
     version = 1,
@@ -35,6 +43,8 @@ trait ListenerApi {
     fn logged() -> Vec<(u32, u32)>;
     #[callback]
     fn heard(context: u32, item: u32);
+    #[callback]
+    fn echoed(context: u32, item: u32);
 }
 
 impl From<(u32, u32)> for Heard {
@@ -44,6 +54,16 @@ impl From<(u32, u32)> for Heard {
 }
 
 impl Delivery<Chatter> for Heard {
+    type Context = u32;
+}
+
+impl From<(u32, u32)> for Echoed {
+    fn from((context, item): (u32, u32)) -> Self {
+        Self { context, item }
+    }
+}
+
+impl Delivery<Chatter> for Echoed {
     type Context = u32;
 }
 
@@ -157,6 +177,7 @@ macro_rules! suite {
 
             use super::Chatter;
             use super::Dim;
+            use super::Echoed;
             use super::Dimmed;
             use super::Heard;
             use super::Lamp;
@@ -167,6 +188,7 @@ macro_rules! suite {
             use super::Listener;
             use super::ListenerApi;
             use super::Logged;
+            use super::Quiet;
             use super::eventually;
 
             type ListenerCx = teatro_silo::Cx<Node, ListenerApi>;
@@ -179,11 +201,18 @@ macro_rules! suite {
                 ) -> Result<bool, NoReply> {
                     let me = cx.id().clone();
                     let context = me.key() * 10;
-                    let subscribed = $subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
+                    let heard = $subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                         cx, &stream, &me, context,
                     )
                     .await;
-                    Ok(subscribed.is_ok())
+                    let echoed = $subscriptions::<Chatter, ListenerApi, Echoed>::subscribe(
+                        cx,
+                        &stream,
+                        &me,
+                        context + 1,
+                    )
+                    .await;
+                    Ok(heard.is_ok() && echoed.is_ok())
                 }
             }
 
@@ -194,6 +223,19 @@ macro_rules! suite {
                     _: &mut ListenerCx,
                 ) -> impl Future<Output = Result<(), NoReply>> {
                     self.heard.push((heard.context, heard.item));
+                    self.heard.sort_unstable();
+                    ready(Ok(()))
+                }
+            }
+
+            impl $handle<Echoed, ListenerCx> for Listener {
+                fn handle(
+                    &mut self,
+                    echoed: Echoed,
+                    _: &mut ListenerCx,
+                ) -> impl Future<Output = Result<(), NoReply>> {
+                    self.heard.push((echoed.context, echoed.item));
+                    self.heard.sort_unstable();
                     ready(Ok(()))
                 }
             }
@@ -245,6 +287,8 @@ macro_rules! suite {
                 listeners: Stored<Listener, Self>,
                 chatter: TopicHosts<Chatter, Self>,
                 listening: Stored<Subscribers<Chatter, ListenerApi, Heard>, Self>,
+                echoing: Stored<Subscribers<Chatter, ListenerApi, Echoed>, Self>,
+                quiet: TopicHosts<Quiet, Self>,
                 lamps: Stored<Lamp, Self, LampMail>,
                 lamp_timers: Host<TimerApi<LampApi, LampMail>, Self>,
             }
@@ -272,10 +316,12 @@ macro_rules! suite {
             fn node(binding: $binding) -> &'static Node {
                 let mut boot = Boot::new();
                 let stored = StoredConfig::default;
-                let (chatter, listening) =
+                let (chatter, listening, echoing) =
                     $flavor::topic(&mut boot, TopicConfig::default(), MemoryStores)
                         .subscriber::<ListenerApi, Heard>(stored())
+                        .subscriber::<ListenerApi, Echoed>(stored())
                         .finish();
+                let quiet = $flavor::topic(&mut boot, TopicConfig::default(), MemoryStores).finish();
                 let node: &'static Node = Box::leak(Box::new(Node {
                     binding,
                     config: SiloConfig::default(),
@@ -283,6 +329,8 @@ macro_rules! suite {
                     listeners: $flavor::host_stored(&mut boot, stored(), MemoryStores),
                     chatter,
                     listening,
+                    echoing,
+                    quiet,
                     lamps: $flavor::host_stored(&mut boot, stored(), MemoryStores),
                     lamp_timers: $flavor::pin_all(
                         &mut boot,
@@ -306,12 +354,17 @@ macro_rules! suite {
                     .await
                     .unwrap();
                 assert_eq!(said.reply().await, Ok(()));
+                let unheard = client
+                    .$request(&GrainId::<TopicApi<Quiet>>::new(5), Publish(7))
+                    .await
+                    .unwrap();
+                assert_eq!(unheard.reply().await, Ok(()));
                 let logged = || async {
                     let asked = client
                         .$request(&GrainId::<ListenerApi>::new(1), Logged)
                         .await
                         .unwrap();
-                    asked.reply().await == Ok(vec![(10, 42)])
+                    asked.reply().await == Ok(vec![(10, 42), (11, 42)])
                 };
                 assert!(eventually(logged).await, "the item never arrived");
                 let stored = || async {
@@ -321,7 +374,7 @@ macro_rules! suite {
                         .await
                         .unwrap();
                     let loaded = loaded.reply().await.unwrap();
-                    loaded.map(|(listener, _tag)| listener.heard) == Some(vec![(10, 42)])
+                    loaded.map(|(listener, _tag)| listener.heard) == Some(vec![(10, 42), (11, 42)])
                 };
                 assert!(eventually(stored).await, "the grain was never stored");
             }
@@ -364,6 +417,8 @@ suite!(
         stored ListenerApi = Listener => listeners,
         topic Chatter => chatter,
         stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
+        stored SubscribersApi<Chatter, ListenerApi, Echoed> = Subscribers<Chatter, ListenerApi, Echoed> => echoing,
+        topic Quiet => quiet,
     },
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_topic_delivers_and_its_grains_are_stored() {
@@ -394,6 +449,12 @@ suite!(
         teatro_silo::FanoutApi<Chatter> => chatter.fanout,
         SubscribersApi<Chatter, ListenerApi, Heard> => listening.grains,
         StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => listening.store,
+        SubscribersApi<Chatter, ListenerApi, Echoed> => echoing.grains,
+        StoreApi<Subscribers<Chatter, ListenerApi, Echoed>> => echoing.store,
+        TopicApi<Quiet> => quiet.publisher,
+        teatro::system::StreamApi<Quiet> => quiet.streams.grains,
+        StoreApi<teatro_silo::Stream<Quiet>> => quiet.streams.store,
+        teatro_silo::FanoutApi<Quiet> => quiet.fanout,
     },
     #[tokio::test]
     async fn a_topic_delivers_and_its_grains_are_stored() {
