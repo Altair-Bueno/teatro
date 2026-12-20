@@ -1,4 +1,5 @@
 use alloc::string::String;
+use core::num::NonZeroU32;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
@@ -17,8 +18,8 @@ pub struct SiloConfig {
     /// request reached it, as an idle activation does. Activations ending
     /// every time mean the grain cannot be activated now, and the request
     /// is handed back undelivered.
-    #[builder(default = 2)]
-    pub resolve_attempts: u32,
+    #[builder(default = NonZeroU32::MIN.saturating_add(1))]
+    pub resolve_attempts: NonZeroU32,
     /// How many times the cluster's topic backend tries to hand an item to
     /// a subscriber, or to the grain keeping the subscribers of a type,
     /// before it drops the item for them; [`Capacity::Unbounded`] tries until

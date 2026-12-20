@@ -181,7 +181,7 @@ macro_rules! delivery {
                     }
                     Either::Right(activator) => activator,
                 };
-                for _attempt in 0..silo.config().resolve_attempts.max(1) {
+                for _attempt in 0..silo.config().resolve_attempts.get() {
                     let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, fresh).await;
                     let mailbox = match resolved {
                         None => return Err(Refusal::Refused(value)),
@@ -533,7 +533,7 @@ macro_rules! delivery {
                 let to = key.clone();
                 let mut key = key;
                 let mut value = (msg, sink);
-                for _attempt in 0..silo.config().resolve_attempts.max(1) {
+                for _attempt in 0..silo.config().resolve_attempts.get() {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
                         routed::<J, S>,
@@ -735,7 +735,7 @@ macro_rules! delivery {
                 let terms = Terms { deadline, decode: Some(answered::<S>) };
                 let mut key = key;
                 let mut value = (mail, Sink::awaiting(sender));
-                for _attempt in 0..silo.config().resolve_attempts.max(1) {
+                for _attempt in 0..silo.config().resolve_attempts.get() {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
                         routed::<J, S>,

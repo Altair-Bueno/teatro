@@ -8,6 +8,7 @@ extern crate alloc;
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
+use core::num::NonZeroU32;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
@@ -277,8 +278,10 @@ fn stateless_grains_call_virtual_ones_at_once_and_lose_nothing() {
 }
 
 #[test]
-fn requests_are_offered_to_an_activation_whatever_the_attempts_configured() {
-    let config = SiloConfig::builder().resolve_attempts(0).build();
+fn requests_are_offered_to_an_activation_with_a_single_attempt() {
+    let config = SiloConfig::builder()
+        .resolve_attempts(NonZeroU32::MIN)
+        .build();
     let client = Client::new(configured(config, None));
     block_on(async {
         assert_eq!(add(client, 1, 2).await, Ok(Counted { total: 2, turns: 1 }));
