@@ -72,6 +72,10 @@ run = [
   "cargo check -p cloud-to-things-edge --target thumbv7em-none-eabi",
 ]
 
+[tasks.bench]
+description = "Run the criterion benchmarks of delivery to a grain, topic fan-out and raw channel cost; pass criterion arguments after --"
+run = "cargo bench -p teatro-bench"
+
 [tasks.deny]
 description = "Check dependencies for advisories, banned crates and copyleft licences"
 run = "cargo deny check"

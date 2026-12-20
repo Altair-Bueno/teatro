@@ -1,0 +1,35 @@
+[package]
+name = "teatro-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Benchmarks of message delivery, topic fan-out and channels in teatro."
+autobenches = false
+
+[dependencies]
+teatro-silo = { workspace = true }
+bon = { workspace = true, features = ["std"] }
+criterion = { workspace = true }
+futures-executor = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+teatro = { workspace = true, features = ["macros"] }
+teatro-std = { workspace = true }
+teatro-tokio = { workspace = true }
+futures-executor = { workspace = true, features = ["std", "thread-pool"] }
+futures-util = { workspace = true, features = ["alloc"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+
+[[bench]]
+name = "silo"
+harness = false
+
+[[bench]]
+name = "channels"
+harness = false
+
+[lints]
+workspace = true
