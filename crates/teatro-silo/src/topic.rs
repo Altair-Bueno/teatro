@@ -419,13 +419,13 @@ impl<T: Topic> Pinned for Publisher<T> {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct TopicConfig {
     /// Settings of the [`Publisher`] grain.
-    #[builder(default)]
+    #[builder(default = HostConfig::builder().build())]
     pub publisher: HostConfig,
     /// Settings of the [`Stream`] grains and their store.
-    #[builder(default)]
+    #[builder(default = StoredConfig::builder().build())]
     pub streams: StoredConfig,
     /// Settings of the [`Fanout`] grain.
-    #[builder(default)]
+    #[builder(default = HostConfig::builder().build())]
     pub fanout: HostConfig,
 }
 

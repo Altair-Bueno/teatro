@@ -15,10 +15,10 @@ use crate::host::Host;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct StoredConfig {
     /// Settings of the virtual grain's host.
-    #[builder(default)]
+    #[builder(default = HostConfig::builder().build())]
     pub grains: HostConfig,
     /// Settings of the host of its store.
-    #[builder(default)]
+    #[builder(default = HostConfig::builder().build())]
     pub store: HostConfig,
 }
 
