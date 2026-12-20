@@ -53,6 +53,21 @@ fn bounded_channels_below_n_queue_their_capacity() {
 }
 
 #[test]
+fn try_reserve_takes_room_without_waiting() {
+    let (sender, mut receiver) = Small::channel::<u32>(Capacity::ONE);
+    let permit = Small::try_reserve(&sender);
+    assert!(permit.is_some());
+    if let Some(permit) = permit {
+        Small::send(permit, 1);
+    }
+    assert!(Small::try_reserve(&sender).is_none());
+    assert_eq!(Small::try_recv(&mut receiver), Some(1));
+    assert!(Small::try_reserve(&sender).is_some());
+    Small::close(&mut receiver);
+    assert!(Small::try_reserve(&sender).is_none());
+}
+
+#[test]
 fn single_value_channels_take_one() {
     let (sender, _receiver) = Small::channel::<u32>(Capacity::ONE);
     assert_eq!(Small::room(&sender), Some(1));

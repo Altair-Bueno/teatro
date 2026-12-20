@@ -59,6 +59,10 @@ impl Channels for StdChannels {
         reserve(sender)
     }
 
+    fn try_reserve<T: 'static>(sender: &Self::Sender<T>) -> Option<Self::Permit<'_, T>> {
+        sender.try_reserve().ok()
+    }
+
     fn send<T: 'static>(permit: Self::Permit<'_, T>, value: T) {
         permit.send(value);
     }

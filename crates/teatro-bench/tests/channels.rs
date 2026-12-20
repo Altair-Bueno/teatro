@@ -74,10 +74,33 @@ where
     assert_eq!(C::try_recv(&mut receiver), Some(5));
 }
 
+fn try_reserve_takes_room_without_waiting<C: Channels>() {
+    let (sender, mut receiver) = C::channel::<u32>(bounded(1));
+    let permit = C::try_reserve(&sender).unwrap();
+    assert_eq!(C::room(&sender), Some(0));
+    assert!(C::try_reserve(&sender).is_none());
+    drop(permit);
+    assert_eq!(C::room(&sender), Some(1));
+    let permit = C::try_reserve(&sender).unwrap();
+    C::send(permit, 1);
+    assert!(C::try_reserve(&sender).is_none());
+    assert_eq!(C::try_recv(&mut receiver), Some(1));
+    assert!(C::try_reserve(&sender).is_some());
+    C::close(&mut receiver);
+    assert!(C::try_reserve(&sender).is_none());
+    drop(receiver);
+    assert!(C::try_reserve(&sender).is_none());
+}
+
 macro_rules! conformance {
     ($module:ident, $channels:ty) => {
         mod $module {
             use super::*;
+
+            #[test]
+            fn try_reserve_takes_room_without_waiting() {
+                super::try_reserve_takes_room_without_waiting::<$channels>();
+            }
 
             #[test]
             fn capacity_is_respected() {

@@ -813,11 +813,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
         match self.target(silo, &key) {
             Target::Refused | Target::Activator(_) => Err(value),
             Target::Grain(mailbox) => {
-                if matches!(ChannelsOf::<S>::room(mailbox), None | Some(0)) {
+                let Some(permit) = ChannelsOf::<S>::try_reserve(mailbox) else {
                     return Err(value);
-                }
-                let _answered_on_drop =
-                    ChannelsOf::<S>::try_send(mailbox, wrap(key, value).into_mailbox());
+                };
+                ChannelsOf::<S>::send(permit, wrap(key, value).into_mailbox());
                 Ok(())
             }
         }

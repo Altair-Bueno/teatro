@@ -215,6 +215,15 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
         })
     }
 
+    fn try_reserve<T: 'static>(sender: &Self::Sender<T>) -> Option<Self::Permit<'_, T>> {
+        let queue = sender.0.queue()?;
+        queue.slots.try_receive().ok()?;
+        Some(EmbassyPermit {
+            sender,
+            armed: true,
+        })
+    }
+
     fn send<T: 'static>(mut permit: Self::Permit<'_, T>, value: T) {
         permit.armed = false;
         if let Some(queue) = permit.sender.0.queue() {

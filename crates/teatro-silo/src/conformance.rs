@@ -1024,6 +1024,8 @@ pub struct Tight {
     pub activator: Capacity,
     /// The counter store's mailbox.
     pub store: Capacity,
+    /// The spawner's mailbox.
+    pub spawner: Capacity,
 }
 
 impl Tight {
@@ -1032,6 +1034,7 @@ impl Tight {
         mailbox: Capacity::Unbounded,
         activator: Capacity::Unbounded,
         store: Capacity::Unbounded,
+        spawner: Capacity::Unbounded,
     };
 }
 
@@ -1051,7 +1054,8 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             .activator(tight.activator)
             .build();
         let counter_store = HostConfig::builder().mailbox(tight.store).build();
-        Self::with(binding, counters, counter_store)
+        let spawner = HostConfig::builder().mailbox(tight.spawner).build();
+        Self::assembled(binding, counters, counter_store, spawner).0
     }
 
     /// A silo hosting every suite grain on `binding`, with `counters` for
@@ -1065,6 +1069,16 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         binding: B,
         counters: HostConfig,
         counter_store: HostConfig,
+    ) -> (&'static Self, Running<Self>) {
+        Self::assembled(binding, counters, counter_store, HostConfig::default())
+    }
+
+    /// [`running`](Self::running), with `spawner` for the spawner.
+    fn assembled(
+        binding: B,
+        counters: HostConfig,
+        counter_store: HostConfig,
+        spawner: HostConfig,
     ) -> (&'static Self, Running<Self>) {
         let mut boot = Boot::new();
         let tick_hosts = TickHosts::new(&mut boot);
@@ -1083,7 +1097,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             config: SiloConfig::builder()
                 .response_timeout(RESPONSE_TIMEOUT)
                 .build(),
-            spawner: local::spawner(&mut boot, HostConfig::default()),
+            spawner: local::spawner(&mut boot, spawner),
             counters: local::host_virtual::<Counter, _>(&mut boot, counters),
             counter_store: local::pin_all(&mut boot, counter_store, KitStore::<Counter>::default()),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
@@ -1637,6 +1651,28 @@ pub async fn full_activators_make_senders_wait<B: Binding + SpawnLocal>(binding:
     }
     silo.binding().sleep(Duration::from_millis(50)).await;
     assert_eq!(count(client, 1).await, Ok(POSTS));
+}
+
+/// A task handed to a spawner whose mailbox is full is refused, and the one
+/// it took still runs.
+pub async fn full_spawners_refuse_tasks<B: Binding + SpawnLocal>(binding: B) {
+    let tight = Tight {
+        spawner: Capacity::ONE,
+        ..Tight::LOOSE
+    };
+    let silo = Kit::build(binding, None, tight);
+    let (ran, mut runs) = B::Channels::channel(Capacity::Unbounded);
+    let task = |n: u32| -> LocalTask {
+        let ran = ran.clone();
+        Box::pin(async move {
+            let _test_gone = B::Channels::try_send(&ran, n);
+        })
+    };
+    assert!(crate::spawner::spawn_detached(silo, task(1)));
+    assert!(!crate::spawner::spawn_detached(silo, task(2)));
+    assert_eq!(B::Channels::recv(&mut runs).await, Some(1));
+    silo.binding().sleep(Duration::from_millis(20)).await;
+    assert_eq!(B::Channels::try_recv(&mut runs), None);
 }
 
 /// A sender whose target's mailbox stays full until the response timeout
@@ -3781,6 +3817,7 @@ macro_rules! conformance_tests {
             full_mailboxes_make_senders_wait,
             mailboxes_that_stay_full_hand_messages_back,
             full_activators_make_senders_wait,
+            full_spawners_refuse_tasks,
             many_activations_start_at_once,
             abandoned_activations_end_under_load,
         );

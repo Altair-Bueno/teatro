@@ -221,6 +221,17 @@ impl<B: Backend> Channels for Emulated<B> {
         reserve(sender)
     }
 
+    fn try_reserve<T: 'static>(sender: &Self::Sender<T>) -> Option<Self::Permit<'_, T>> {
+        if let Some(slots) = &sender.slots {
+            B::try_recv(&slots.take)?;
+        }
+        let permit = Permit {
+            sender,
+            armed: true,
+        };
+        (!B::is_closed(&sender.data)).then_some(permit)
+    }
+
     fn send<T: 'static>(mut permit: Self::Permit<'_, T>, value: T) {
         permit.armed = false;
         drop(B::try_send(&permit.sender.data, value));

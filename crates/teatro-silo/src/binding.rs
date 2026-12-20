@@ -131,6 +131,11 @@ pub trait Channels: 'static {
         sender: &Self::Sender<T>,
     ) -> impl Future<Output = Option<Self::Permit<'_, T>>>;
 
+    /// Reserve room in the channel without waiting: `None` when it is full,
+    /// or once the receiver is gone or closed. Dropping the permit gives
+    /// the room back.
+    fn try_reserve<T: 'static>(sender: &Self::Sender<T>) -> Option<Self::Permit<'_, T>>;
+
     /// Queue `value` in the room `permit` reserved.
     fn send<T: 'static>(permit: Self::Permit<'_, T>, value: T);
 
