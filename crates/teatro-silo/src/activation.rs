@@ -674,8 +674,15 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
             {
-                let activator =
-                    Activator::new(activate, allows, mode, config.mailbox, Locating::of(config));
+                let (fencing, fences) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let activator = Activator::new(
+                    activate,
+                    allows,
+                    mode,
+                    config.mailbox,
+                    Locating::of(config),
+                    fences,
+                );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
                 spawn_at_boot(boot, move |silo| {
                     Box::pin(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
@@ -687,7 +694,7 @@ macro_rules! flavor {
                     boot.on_fence(fence::<I, S>);
                 }
                 boot.on_moved(Fingerprint::interface::<I>(), relocate::<I, S>);
-                Host::activated(mailbox, allows, config.idle, Deferral::of(config))
+                Host::activated(mailbox, fencing, allows, config.idle, Deferral::of(config))
             }
 
             /// Hand `msg` to the activator of `I` from a task of the silo's
@@ -729,14 +736,22 @@ macro_rules! flavor {
                 tell_activator::<I, S, _>(silo, crate::activator::Relocated::<I, S> { key, peer })
             }
 
-            /// Retire every activation of `I`.
+            /// Retire every activation of `I`: the activator reads the
+            /// fence before its next turn, and is woken for one unless its
+            /// mailbox already holds the message that starts it.
             fn fence<I, S>(silo: &'static S)
             where
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
                 $($interface)*
             {
-                let _spawner_full = tell_activator::<I, S, _>(silo, crate::activator::Fence);
+                let host = Route::<I>::host(silo);
+                let (Some(fencing), Some(activator)) = (host.fencing(), host.activator()) else {
+                    return;
+                };
+                let _fenced_already = ChannelsOf::<S>::try_send(fencing, ());
+                let wake = Envelope::internal((), crate::activator::Fence.into());
+                let _busy_or_gone = ChannelsOf::<S>::try_send(activator, wake);
             }
 
             /// Run `grain` as a pinned grain serving every key, reading

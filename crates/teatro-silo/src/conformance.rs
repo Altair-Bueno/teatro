@@ -3711,6 +3711,44 @@ pub async fn fenced_silos_claim_again_before_following_closed_activations<H: Har
     assert_eq!(asked, Err(NoReply));
 }
 
+/// A fence reaches the activators of a silo whose spawner and counter
+/// activator have full mailboxes, and the silo serves nothing more.
+pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .build();
+    let tuning = Tuning {
+        tight: Tight {
+            activator: Capacity::ONE,
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Host);
+    let (left, silo, running) =
+        tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None);
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    binding.sleep(Duration::from_millis(50)).await;
+    while crate::spawner::spawn_detached::<_, LocalTask>(silo, Box::pin(async {})) {}
+    if let Some(activator) = Route::<CounterApi>::host(silo).activator() {
+        let unknown = || {
+            let retired = crate::activator::Retired::<CounterApi> {
+                key: 0,
+                generation: 0,
+            };
+            crate::host::Envelope::internal((), retired.into())
+        };
+        while <H::Binding as Binding>::Channels::try_send(activator, unknown()).is_ok() {}
+    }
+    running.fencer().fence();
+    assert_eq!(count(right, 12).await, Err(NoReply));
+}
+
 /// A message to a grain no silo of the cluster hosts is handed back.
 pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
@@ -4019,6 +4057,7 @@ macro_rules! conformance_tests {
             silos_whose_renewals_hang_fence_in_time,
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
+            fences_pass_full_mailboxes,
             grains_no_silo_hosts_are_undelivered,
             frames_forwarded_too_often_are_reported,
             outcomes_cross_silos,

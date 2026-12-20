@@ -658,6 +658,7 @@ enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
     },
     Activated {
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
+        fencing: Done<S>,
         allows: Allows<I, S>,
         idle: Option<Duration>,
         deferral: Deferral,
@@ -711,6 +712,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
 
     pub(crate) const fn activated(
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
+        fencing: Done<S>,
         allows: Allows<I, S>,
         idle: Option<Duration>,
         deferral: Deferral,
@@ -718,6 +720,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
         Self {
             hosting: Hosting::Activated {
                 activator,
+                fencing,
                 allows,
                 idle,
                 deferral,
@@ -755,6 +758,15 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     pub(crate) const fn activator(&self) -> Option<&Mailbox<ActivatorApi<I, S, R>, S>> {
         match &self.hosting {
             Hosting::Activated { activator, .. } => Some(activator),
+            Hosting::Nothing | Hosting::Pinned { .. } => None,
+        }
+    }
+
+    /// Where the activator learns that the silo was fenced, which it reads
+    /// before every turn.
+    pub(crate) const fn fencing(&self) -> Option<&Done<S>> {
+        match &self.hosting {
+            Hosting::Activated { fencing, .. } => Some(fencing),
             Hosting::Nothing | Hosting::Pinned { .. } => None,
         }
     }

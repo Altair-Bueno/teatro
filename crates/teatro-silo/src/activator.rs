@@ -206,9 +206,10 @@ pub struct Relocated<I: GrainInterface, S: Silo> {
     pub peer: PeerOf<S>,
 }
 
-/// The silo could not renew its lease, so another silo may claim its
-/// grains: retire every activation, and forget where other silos hold
-/// grains. The next request claims its grain again.
+/// Wakes the activator for a fence. The silo could not renew its lease, so
+/// another silo may claim its grains: before every turn, the activator
+/// reads whether it was fenced, then retires every activation and forgets
+/// where other silos hold grains. The next request claims its grain again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
 #[message(name = "_teatro.activator.fence", reply = ())]
 pub struct Fence;
@@ -249,11 +250,13 @@ enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
     /// The directory was asked about the key at `since`; `parked` senders
     /// wait for its answer. An activation the directory gives the grain to
     /// follows `previous`, the fenced activation that may still be ending,
-    /// which keeps its slot again if none starts.
+    /// which keeps its slot again if none starts. A claim answered after
+    /// a fence, `fenced`, may predate it and is made again.
     Pending {
         parked: Vec<Resolver<I, S, Q>>,
         since: Duration,
         previous: Option<Active<I, S, Q>>,
+        fenced: bool,
     },
     /// The silo `peer` holds the grain, as learnt at `since`.
     Elsewhere { peer: PeerOf<S>, since: Duration },
@@ -286,6 +289,8 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// Held while draining, until every activation ended and its claim's
     /// release reached the directory.
     drained: Option<Done<S>>,
+    /// Where the silo's fences arrive, read before every turn.
+    fences: Finished<S>,
 }
 
 impl<I: GrainInterface, S: Silo, F, Q: 'static> fmt::Debug for Activator<I, S, F, Q> {
@@ -328,6 +333,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         mode: Mode,
         mailbox: Capacity,
         locating: Locating,
+        fences: Finished<S>,
     ) -> Self {
         Self {
             slots: HashMap::new(),
@@ -340,7 +346,21 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             generations: 0,
             draining: false,
             drained: None,
+            fences,
         }
+    }
+
+    /// Fence the silo if it was fenced since the last turn, and tell
+    /// whether it was.
+    fn absorb(&mut self) -> bool {
+        let mut fenced = false;
+        while ChannelsOf::<S>::try_recv(&mut self.fences).is_some() {
+            fenced = true;
+        }
+        if fenced {
+            self.fence();
+        }
+        fenced
     }
 
     /// Whether this silo may run the grain `key`.
@@ -423,6 +443,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 parked: vec![reply],
                 since: now,
                 previous,
+                fenced: false,
             },
         );
         if local && self.locating.prefer_local {
@@ -460,7 +481,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         Plan::Start(seed, mailbox, finished, stopper, replies)
     }
 
-    /// Record the activation `seed` started, and answer its mailbox.
+    /// Record the activation `seed` started, and answer its mailbox unless
+    /// the silo was `fenced` while it started, which retires it at once.
     fn started(
         &mut self,
         key: I::Key,
@@ -468,9 +490,13 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         finished: Finished<S>,
         stopper: Stopper<S>,
         replies: &[Resolver<I, S, Q>],
+        fenced: bool,
     ) {
-        for reply in replies {
-            let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Local(mailbox.clone()));
+        if !fenced {
+            for reply in replies {
+                let _caller_gone =
+                    ChannelsOf::<S>::try_send(reply, Resolved::Local(mailbox.clone()));
+            }
         }
         if self.mode == Mode::PerKey {
             self.slots.insert(
@@ -483,6 +509,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                     fenced: false,
                 }),
             );
+        }
+        if fenced {
+            self.fence();
         }
     }
 
@@ -545,12 +574,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         silo: &'static S,
         Settled { key, settlement }: Settled<I, S>,
     ) -> Plan<I, S, Q> {
-        let (parked, previous) = match self.slots.get(&key) {
+        let (parked, previous, fenced) = match self.slots.get(&key) {
             Some(Slot::Pending { .. }) => match self.slots.remove(&key) {
                 Some(Slot::Pending {
-                    parked, previous, ..
-                }) => (parked, previous),
-                Some(_) | None => (Vec::new(), None),
+                    parked,
+                    previous,
+                    fenced,
+                    ..
+                }) => (parked, previous, fenced),
+                Some(_) | None => (Vec::new(), None, false),
             },
             Some(Slot::Active(_)) => return Plan::Done,
             Some(Slot::Elsewhere { .. }) | None => {
@@ -570,18 +602,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             };
         }
         match settlement {
-            Settlement::Claimed => self.prepare(key, previous.map(Active::lineage), parked),
+            Settlement::Claimed if !fenced => {
+                self.prepare(key, previous.map(Active::lineage), parked)
+            }
+            Settlement::Claimed => self.claim(silo, key, parked, previous),
             Settlement::Placed if self.local(silo, &key) => match self.mode {
-                Mode::PerKey => {
-                    let since = silo.binding().now();
-                    let pending = Slot::Pending {
-                        parked,
-                        since,
-                        previous,
-                    };
-                    self.slots.insert(key.clone(), pending);
-                    Plan::Claim(key)
-                }
+                Mode::PerKey => self.claim(silo, key, parked, previous),
                 Mode::PerRequest | Mode::Remote => {
                     self.prepare(key, previous.map(Active::lineage), parked)
                 }
@@ -603,6 +629,25 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 Plan::Done
             }
         }
+    }
+
+    /// Claim `key` for the senders `parked`, its activation following
+    /// `previous`.
+    fn claim(
+        &mut self,
+        silo: &'static S,
+        key: I::Key,
+        parked: Vec<Resolver<I, S, Q>>,
+        previous: Option<Active<I, S, Q>>,
+    ) -> Plan<I, S, Q> {
+        let pending = Slot::Pending {
+            parked,
+            since: silo.binding().now(),
+            previous,
+            fenced: false,
+        };
+        self.slots.insert(key.clone(), pending);
+        Plan::Claim(key)
     }
 
     /// Give the fenced activation `previous` of `key`, still ending, its
@@ -694,7 +739,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 active.fenced = true;
                 true
             }
-            Slot::Pending { .. } => true,
+            Slot::Pending { fenced, .. } => {
+                *fenced = true;
+                true
+            }
             Slot::Elsewhere { .. } => false,
         });
         self.remembered = 0;
@@ -771,7 +819,6 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Fence, I, S, Q
     for Activator<I, S, F, Q>
 {
     fn decide(&mut self, _: &'static S, Fence: Fence) -> Plan<I, S, Q> {
-        self.fence();
         Plan::Done
     }
 }
@@ -983,7 +1030,10 @@ macro_rules! dispatch {
                     Step::Ask(asking) => asking.await,
                     Step::Start(spawning, key, mailbox, finished, stopper, replies) => {
                         match spawning.await {
-                            Ok(()) => this.started(key, mailbox, finished, stopper, &replies),
+                            Ok(()) => {
+                                let fenced = this.absorb();
+                                this.started(key, mailbox, finished, stopper, &replies, fenced);
+                            }
                             Err(seed) => {
                                 if let Some(key) = this.unstarted(silo, seed) {
                                     release::<I, S>(silo, key).await;
@@ -1014,6 +1064,7 @@ macro_rules! dispatch {
                 cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 let silo = cx.silo();
+                self.absorb();
                 let plan = self.decide(silo, msg);
                 turn(self, silo, plan)
             }
