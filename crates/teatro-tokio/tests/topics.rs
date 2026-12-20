@@ -480,6 +480,7 @@ fn member(
                 usize::try_from(DELIVERY_ATTEMPTS).unwrap(),
             ))
             .delivery_retry_every(Duration::from_millis(100))
+            .delivery_retry_max(Duration::from_millis(100))
             .build(),
         spawner: shared::spawner(&mut boot, config()),
         listeners: chatter.listeners,
