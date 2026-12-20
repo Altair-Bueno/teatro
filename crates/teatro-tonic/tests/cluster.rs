@@ -1344,6 +1344,51 @@ async fn remote_senders_wait_for_slow_grains() {
     );
 }
 
+/// A cluster whose silos await one call to other silos at a time.
+fn single() -> ClusterConfig {
+    ClusterConfig::builder()
+        .pending_calls(teatro_silo::Capacity::from_const(1))
+        .build()
+}
+
+/// A call beyond those a silo may await from other silos comes back to its
+/// caller and never reaches the grain; once an earlier call is answered,
+/// the next one leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_beyond_those_a_silo_may_await_are_handed_back() {
+    let (left_ear, right_ear) = (listener(), listener());
+    let (left, left_boot) = build_with(
+        left_ear.me().clone(),
+        false,
+        None,
+        &localhost(),
+        None,
+        HostConfig::default(),
+        single(),
+    );
+    let (right, right_boot) = node(right_ear.me().clone(), true, Some(left));
+    let _left = serve(left, left_boot, left_ear);
+    let _right = serve(right, right_boot, right_ear);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert!(
+        advertised(left, &anyone()).await,
+        "no silo advertised tallies"
+    );
+    let Ok(napping) = left
+        .request(&GrainId::<TallyApi>::new(1), Nap { millis: 500 })
+        .await
+    else {
+        panic!("the first call did not leave");
+    };
+    let second = left
+        .request(&GrainId::<TallyApi>::new(2), Bump { by: 1 })
+        .await;
+    assert!(second.is_err(), "the call beyond the limit left");
+    assert_eq!(napping.reply().await, Ok(()));
+    assert_eq!(ask(right, 2, Read).await.map(|(count, _)| count), Ok(0));
+    assert_eq!(ask(left, 2, Bump { by: 1 }).await, Ok(1));
+}
+
 #[cfg(feature = "tls")]
 mod tls {
     use std::time::Instant;
