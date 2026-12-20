@@ -28,8 +28,10 @@ use teatro::system::SubscribersApi;
 use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
+use teatro_fixtures::Patience;
 use teatro_fixtures::eventually;
 use teatro_silo::Boot;
+use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Fanout;
@@ -68,6 +70,8 @@ impl Topic for Chatter {
 trait ListenerApi {
     fn listen(stream: u32) -> bool;
     fn unlisten(stream: u32) -> bool;
+    /// Keep every later item for `duration` before taking the next turn.
+    fn stall(duration: Duration);
     #[query]
     fn logged() -> Vec<(u32, u32)>;
     /// An item of [`Chatter`], with the context its listener subscribed with.
@@ -88,6 +92,8 @@ impl Delivery<Chatter> for Heard {
 #[derive(Debug, Default, Clone, Dispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
+    /// How long it holds each item before it is done with it.
+    stalling: Duration,
 }
 
 impl Grain for Listener {
@@ -127,14 +133,22 @@ impl Handle<Unlisten, ListenerCx> for Listener {
     }
 }
 
-impl Handle<Heard, ListenerCx> for Listener {
+impl Handle<Stall, ListenerCx> for Listener {
     fn handle(
         &mut self,
-        heard: Heard,
+        Stall { duration }: Stall,
         _: &mut ListenerCx,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.heard.push((heard.context, heard.item));
+        self.stalling = duration;
         ready(Ok(()))
+    }
+}
+
+impl Handle<Heard, ListenerCx> for Listener {
+    async fn handle(&mut self, heard: Heard, _: &mut ListenerCx) -> Result<(), NoReply> {
+        tokio::time::sleep(self.stalling).await;
+        self.heard.push((heard.context, heard.item));
+        Ok(())
     }
 }
 
@@ -210,6 +224,15 @@ fn lone_with(
     before: Option<&'static Lone>,
     fanout: Fanout<Chatter, Lone, SendTask>,
 ) -> &'static Lone {
+    lone_spawning(before, fanout, HostConfig::default())
+}
+
+/// [`lone_with`], whose spawner is hosted with `spawner`.
+fn lone_spawning(
+    before: Option<&'static Lone>,
+    fanout: Fanout<Chatter, Lone, SendTask>,
+    spawner: HostConfig,
+) -> &'static Lone {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let listener_store = keep(before.map(|silo| &silo.listener_store), || {
@@ -234,7 +257,7 @@ fn lone_with(
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
             .build(),
-        spawner: shared::spawner(&mut boot, config()),
+        spawner: shared::spawner(&mut boot, spawner),
         listeners: shared::host_virtual::<Listener, _>(&mut boot, config()),
         listener_store,
         chatter: shared::pin_all(&mut boot, config(), Publisher::<Chatter>::default()),
@@ -305,4 +328,81 @@ async fn subscriptions_survive_restarts_without_a_network() {
 async fn silos_without_a_network_refuse_types_of_subscriber_they_do_not_know() {
     let client = Client::new(lone_with(None, Fanout::default()));
     assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(false));
+}
+
+/// What the listeners `keys` heard, each as the items it logged.
+async fn heard_by(client: Client<Lone>, keys: &[u32]) -> Vec<Vec<(u32, u32)>> {
+    let mut heard = Vec::new();
+    for key in keys {
+        let mut items = ask(client, *key, Logged).await.unwrap();
+        items.sort_unstable();
+        heard.push(items);
+    }
+    heard
+}
+
+/// A subscriber stuck in a turn holds back its own items only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_subscriber_does_not_hold_back_the_others() {
+    const SLOW: u32 = 9;
+    const STALL: Duration = Duration::from_secs(1);
+    let fast = [1, 2, 3, 4];
+    let client = Client::new(lone(None));
+    assert_eq!(ask(client, SLOW, Stall { duration: STALL }).await, Ok(()));
+    for key in fast.into_iter().chain([SLOW]) {
+        assert_eq!(ask(client, key, Listen { stream: 5 }).await, Ok(true));
+    }
+
+    say(client, 5, 42).await;
+    let heard_first = || async { heard_by(client, &fast).await };
+    let first: Vec<_> = fast.iter().map(|key| vec![(key * 10, 42)]).collect();
+    assert!(eventually(|| async { heard_first().await == first }).await);
+    let busy = tokio::time::timeout(Duration::from_millis(50), ask(client, SLOW, Logged)).await;
+    assert!(busy.is_err(), "the slow subscriber is still in its turn");
+
+    say(client, 5, 43).await;
+    let both: Vec<_> = fast
+        .iter()
+        .map(|key| vec![(key * 10, 42), (key * 10, 43)])
+        .collect();
+    assert!(eventually(|| async { heard_by(client, &fast).await == both }).await);
+
+    let patience = Patience::builder().within(Duration::from_secs(10)).build();
+    let slow_both = vec![(SLOW * 10, 42), (SLOW * 10, 43)];
+    assert!(
+        patience
+            .eventually(|| async { heard_by(client, &[SLOW]).await == [slow_both.clone()] })
+            .await
+    );
+}
+
+/// Hazard (TODO 36): the subscribers of a publish are started through the
+/// silo's spawner, and one that finds its mailbox full is dropped without a
+/// word, as is its item. The publisher still sees `Ok`.
+///
+/// On a current-thread runtime the spawner cannot drain its mailbox while the
+/// subscribers grain starts its tasks in one turn, so exactly as many
+/// subscribers are reached as the mailbox has room for. Which ones is not
+/// pinned down.
+#[tokio::test]
+async fn a_full_spawner_drops_deliveries_to_subscribers_and_the_publisher_sees_ok() {
+    const ROOM: usize = 3;
+    const SUBSCRIBERS: u32 = 8;
+    let keys: Vec<u32> = (1..=SUBSCRIBERS).collect();
+    let client = Client::new(lone_spawning(
+        None,
+        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        HostConfig::builder()
+            .mailbox(Capacity::from_const(ROOM))
+            .build(),
+    ));
+    for key in &keys {
+        assert_eq!(ask(client, *key, Listen { stream: 5 }).await, Ok(true));
+    }
+    say(client, 5, 42).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = heard_by(client, &keys).await;
+    let reached = heard.iter().filter(|items| !items.is_empty()).count();
+    assert_eq!(reached, ROOM);
+    assert!(heard.iter().all(|items| items.len() <= 1));
 }
