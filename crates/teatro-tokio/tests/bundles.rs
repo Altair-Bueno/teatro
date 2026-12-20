@@ -78,7 +78,8 @@ macro_rules! suite {
         $query:ident,
         $subscriptions:ident,
         $request:ident,
-        $($test:item)*
+        { $($routes:tt)* },
+        $($test:item),* $(,)?
     ) => {
         mod $module {
             use core::future::Future;
@@ -94,19 +95,16 @@ macro_rules! suite {
             use teatro::system::Publish;
             use teatro::system::SpawnApi;
             use teatro::system::StoreApi;
-            use teatro::system::StreamApi;
             use teatro::system::SubscribersApi;
             use teatro::system::TopicApi;
             use teatro_silo::Boot;
             use teatro_silo::Client;
-            use teatro_silo::FanoutApi;
             use teatro_silo::Host;
             use teatro_silo::Silo;
             use teatro_silo::SiloConfig;
             use teatro_silo::Standalone;
             use teatro_silo::Stored;
             use teatro_silo::StoredConfig;
-            use teatro_silo::Stream;
             use teatro_silo::Subscribers;
             use teatro_silo::TopicConfig;
             use teatro_silo::TopicHosts;
@@ -184,14 +182,7 @@ macro_rules! suite {
 
             teatro_silo::routes!(Node {
                 SpawnApi<$task> => spawner,
-                ListenerApi => listeners.grains,
-                StoreApi<Listener> => listeners.store,
-                TopicApi<Chatter> => chatter.publisher,
-                StreamApi<Chatter> => chatter.streams.grains,
-                StoreApi<Stream<Chatter>> => chatter.streams.store,
-                FanoutApi<Chatter> => chatter.fanout,
-                SubscribersApi<Chatter, ListenerApi, Heard> => listening.grains,
-                StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => listening.store,
+                $($routes)*
             });
 
             fn node(binding: $binding, one_call: bool) -> &'static Node {
@@ -276,6 +267,11 @@ suite!(
     Query,
     Subscriptions,
     request,
+    {
+        stored ListenerApi = Listener => listeners,
+        topic Chatter => chatter,
+        stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
+    },
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_built_topic_delivers_and_its_grains_are_stored() {
         exercise(node(teatro_tokio::Tokio::current().unwrap(), false)).await;
@@ -295,6 +291,16 @@ suite!(
     LocalQuery,
     LocalSubscriptions,
     request_local,
+    {
+        ListenerApi => listeners.grains,
+        StoreApi<Listener> => listeners.store,
+        TopicApi<Chatter> => chatter.publisher,
+        teatro::system::StreamApi<Chatter> => chatter.streams.grains,
+        StoreApi<teatro_silo::Stream<Chatter>> => chatter.streams.store,
+        teatro_silo::FanoutApi<Chatter> => chatter.fanout,
+        SubscribersApi<Chatter, ListenerApi, Heard> => listening.grains,
+        StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => listening.store,
+    },
     #[tokio::test]
     async fn a_built_topic_delivers_and_its_grains_are_stored() {
         let binding = teatro_tokio::TokioLocal::current().unwrap();

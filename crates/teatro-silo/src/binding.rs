@@ -244,6 +244,14 @@ pub trait Route<I: GrainInterface>: Silo {
 /// });
 /// ```
 ///
+/// A field holding a [`Stored`](crate::Stored) is routed in one line, as
+/// `stored LampApi = Lamp => lamps`, which routes `LampApi` and
+/// `StoreApi<Lamp>`; one holding a [`TopicHosts`](crate::TopicHosts), as
+/// `topic Chatter => chatter`, which routes its publisher, streams, store
+/// and fanout. A path such as `lamps.grains` routes a single host of a
+/// bundle. The names `stored` and `topic` are only read where a route would
+/// otherwise be two types side by side.
+///
 /// A silo hosts a grain through a route whose mail is the grain's mailbox,
 /// so a grain deriving `Interfaces`, such as one that implements a private
 /// interface, is routed `as Grain`: the silo then decodes every message

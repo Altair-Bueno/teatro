@@ -30,8 +30,7 @@ pub struct StoredConfig {
 ///
 /// ```ignore
 /// teatro_silo::routes!(Node {
-///     LampApi => lamps.grains,
-///     StoreApi<Lamp> => lamps.store,
+///     stored LampApi = Lamp => lamps,
 /// });
 /// ```
 ///

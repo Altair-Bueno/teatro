@@ -429,10 +429,7 @@ impl Default for TopicConfig {
 ///
 /// ```ignore
 /// teatro_silo::routes!(Node {
-///     TopicApi<Chatter> => chatter.publisher,
-///     StreamApi<Chatter> => chatter.streams.grains,
-///     StoreApi<Stream<Chatter>> => chatter.streams.store,
-///     FanoutApi<Chatter> => chatter.fanout,
+///     topic Chatter => chatter,
 /// });
 /// ```
 pub struct TopicHosts<T: Topic, S: Silo> {
