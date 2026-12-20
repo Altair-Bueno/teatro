@@ -114,7 +114,7 @@ pub struct ClusterConfig {
     #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
     pub frame_limit: usize,
     /// How many calls to other silos may await their replies at once;
-    /// calls beyond it never receive one.
+    /// a call beyond it does not leave and comes back to its caller.
     #[builder(default = Capacity::Unbounded)]
     pub pending_calls: Capacity,
     /// How many requests may be on their way to one peer at once, until

@@ -56,7 +56,9 @@ pub trait CallsApi<S: Silo> {
 }
 
 /// A call `id` is about to leave: its reply, decoded with `decode`, goes to
-/// `reply`, unless it arrives after `until`.
+/// `reply`, unless it arrives after `until`. `grant` hears once the silo
+/// awaits the call, and closes unheard when it awaits too many already:
+/// that call must not leave.
 #[derive(Message)]
 #[message(name = "_teatro.calls.expect", reply = ())]
 pub struct Expect<S: Silo> {
@@ -68,6 +70,8 @@ pub struct Expect<S: Silo> {
     pub decode: Decoder<S>,
     /// When the caller stops waiting.
     pub until: Duration,
+    /// Where the caller hears that the call is awaited.
+    pub grant: ReplySender<S>,
 }
 
 impl<S: Silo> fmt::Debug for Expect<S> {
@@ -224,13 +228,21 @@ impl<S: Silo> Calls<S> {
             reply,
             decode,
             until,
+            grant,
         }: Expect<S>,
     ) {
         self.expire(silo);
         if self
             .capacity
-            .is_none_or(|capacity| self.pending.len() < capacity)
+            .is_some_and(|capacity| self.pending.len() >= capacity)
         {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                target: crate::trace::CLUSTER,
+                pending = self.pending.len(),
+                "too many calls awaited from other silos: this one does not leave"
+            );
+        } else if Self::granted(&grant) {
             self.pending.insert(
                 id,
                 Pending {
@@ -238,13 +250,6 @@ impl<S: Silo> Calls<S> {
                     decode,
                     until,
                 },
-            );
-        } else {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                target: crate::trace::CLUSTER,
-                pending = self.pending.len(),
-                "too many calls awaited from other silos: this one gets no reply"
             );
         }
     }

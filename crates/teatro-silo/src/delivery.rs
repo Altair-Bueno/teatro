@@ -522,10 +522,19 @@ macro_rules! delivery {
                     (Some(_), None) => return Offered::Failed((), sink),
                     (Some(reply), Some(decode)) => {
                         let id = entropy();
-                        let expect = Expect::<S> { id, reply, decode, until: until(silo, terms.deadline) };
+                        let until = until(silo, terms.deadline);
+                        let (grant, mut granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+                        let expect = Expect::<S> { id, reply, decode, until, grant };
                         let expected =
                             to_pinned(silo, calls::<S>, (), expect, None, expected::<S>).await;
                         if expected.is_err() {
+                            return Offered::Failed((), sink);
+                        }
+                        let wait = until.saturating_sub(now);
+                        let awaited = recv_within(silo, &mut granted, wait).await;
+                        if !matches!(awaited, Some(Ok(_))) {
+                            let _forgotten =
+                                to_pinned(silo, calls::<S>, (), Forget { id }, None, forgotten::<S>).await;
                             return Offered::Failed((), sink);
                         }
                         Kind::Call(id)
