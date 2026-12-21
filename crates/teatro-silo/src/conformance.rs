@@ -6108,6 +6108,66 @@ pub async fn moved_notices_from_the_holder_redirect_calls<H: Harness>(binding: H
     assert_eq!(join(asked, answered).await, (Ok(8), Some(THIRD)));
 }
 
+/// Release grain `key` of the suite's counters in the suite's directory as
+/// `holder`.
+async fn release_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32) {
+    let release = Release {
+        interface: Fingerprint::interface::<CounterApi>(),
+        key: counter_key(key),
+    };
+    let released = match client
+        .request_local(&GrainId::<KitClaimsApi>::new(holder), release)
+        .await
+    {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    };
+    assert_eq!(released, Ok(()));
+}
+
+/// Wait, within the response timeout, for the next frame [`LEFT`] sends
+/// down `wire`, and drop it unanswered, as a peer that never acknowledges
+/// it: whether one came.
+async fn unacknowledged<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> bool {
+    let until = binding.now().saturating_add(RESPONSE_TIMEOUT);
+    while binding.now() < until {
+        if B::Channels::try_recv(wire).is_some() {
+            return true;
+        }
+        binding.sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
+/// A call that the silo known to hold its grain never acknowledges has its
+/// caller forget where the grain lives: once the directory names another
+/// silo, the next call goes there, and the unacknowledged call is not sent
+/// again.
+pub async fn calls_the_holder_never_acknowledged_ask_the_directory_again<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, mut right, mut third) = watched::<H>(binding.clone());
+    let client = Client::new(left);
+    located_on_right(&binding, left, (&mut right, &mut third), 65).await;
+    let asked = ask::<_, CounterApi, _>(client, 65, Add(1));
+    let dropped = unacknowledged(&binding, &mut right);
+    assert_eq!(join(asked, dropped).await, (Err(NoReply), true));
+    binding.sleep(Duration::from_millis(20)).await;
+    release_as(client, RIGHT, 65).await;
+    claim_as(client, THIRD, 65).await;
+    let asked = ask::<_, CounterApi, _>(client, 65, Add(1));
+    let answered = answer_next(&binding, left, (&mut right, &mut third), 9);
+    assert_eq!(
+        join(asked, answered).await,
+        (Ok(9), Some(THIRD)),
+        "the call went to the silo that never acknowledged the last one"
+    );
+    assert!(
+        <H::Binding as Binding>::Channels::try_recv(&mut right).is_none(),
+        "the unacknowledged call was sent again"
+    );
+}
+
 /// A reply under a correlation id the silo awaits no call for is dropped:
 /// the call awaiting another id still gets its own reply.
 pub async fn replies_to_calls_never_made_are_dropped<H: Harness>(binding: H::Binding) {
@@ -6667,6 +6727,68 @@ pub async fn one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost_by_hos
     unconfirmed_on_its_way_to_the_holder::<H>(binding, Role::Host, 62).await;
 }
 
+/// A call whose link never confirms taking it, on its way to the silo known
+/// to hold its grain, has its caller forget where the grain lives: once the
+/// directory names no silo for the grain, the next call claims it within a
+/// response timeout of the first, rather than going to the silo that never
+/// answered, and the unconfirmed call is not sent again.
+pub async fn calls_their_link_never_confirmed_ask_the_directory_again<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (left, right, _running) = tuned_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        ClusterConfig::default(),
+        Tuning::LOOSE,
+        None,
+        Some(hold),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    claim_as(right, RIGHT, 66).await;
+    let asked = ask::<_, CounterApi, _>(left, 66, Add(1));
+    let granted = async {
+        let decide = <H::Binding as Binding>::Channels::recv(&mut decisions).await?;
+        <H::Binding as Binding>::Channels::try_send(&decide, true).ok()
+    };
+    assert_eq!(join(asked, granted).await, (Ok(1), Some(())));
+    let started = binding.now();
+    let asked = ask::<_, CounterApi, _>(left, 66, Add(1));
+    let undecided = <H::Binding as Binding>::Channels::recv(&mut decisions);
+    let (asked, undecided) = join(asked, undecided).await;
+    assert_eq!(asked, Err(NoReply));
+    assert!(undecided.is_some(), "the call never reached its link");
+    release_as(right, RIGHT, 66).await;
+    let asked = ask::<_, CounterApi, _>(left, 66, Add(1));
+    let again = <H::Binding as Binding>::Channels::recv(&mut decisions);
+    let claimed = match select(pin!(asked), pin!(again)).await {
+        Either::Left((asked, _)) => Some(asked),
+        Either::Right(_) => None,
+    };
+    assert_eq!(
+        claimed,
+        Some(Ok(2)),
+        "the call went to the silo that never confirmed the last one"
+    );
+    let waited = binding.now().saturating_sub(started);
+    assert!(
+        waited < RESPONSE_TIMEOUT * 2,
+        "the grain was claimed {waited:?} after the unconfirmed call"
+    );
+    drop(undecided);
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    assert!(
+        <H::Binding as Binding>::Channels::try_recv(&mut decisions).is_none(),
+        "the unconfirmed call was sent again"
+    );
+    assert_eq!(
+        count(right, 66).await,
+        Ok(1),
+        "the unconfirmed call arrived"
+    );
+}
+
 /// Places given back while the mailbox of the silo's calls grain is full
 /// all come back.
 pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(binding: H::Binding) {
@@ -6824,6 +6946,7 @@ macro_rules! conformance_tests {
             moved_notices_for_grains_never_asked_about_are_ignored,
             moved_notices_from_silos_not_holding_the_grain_are_ignored,
             moved_notices_from_the_holder_redirect_calls,
+            calls_the_holder_never_acknowledged_ask_the_directory_again,
             replies_to_calls_never_made_are_dropped,
             remote_senders_wait_for_slow_grains,
             remote_grains_that_stay_busy_hand_messages_back,
@@ -6837,6 +6960,7 @@ macro_rules! conformance_tests {
             one_way_messages_held_by_their_link_past_the_timeout_leave_once,
             one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost,
             one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost_by_hosts,
+            calls_their_link_never_confirmed_ask_the_directory_again,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
