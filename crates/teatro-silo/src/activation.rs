@@ -329,7 +329,7 @@ macro_rules! flavor {
                         DrainReport::Unsaved(_) => drained.unsaved += 1,
                     }
                 }
-                while let Some(Some(())) = handing.next().now_or_never() {}
+                while let Some(()) = handing.next().await {}
                 drained.cut_short = true;
                 drained
             }

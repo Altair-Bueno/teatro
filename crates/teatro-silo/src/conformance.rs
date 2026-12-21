@@ -8763,6 +8763,7 @@ macro_rules! conformance_tests {
             drains_report_failed_final_saves,
             drains_dropped_early_lose_nothing_unseen,
             messages_beyond_a_retiring_grains_mailbox_arrive_once,
+            drains_past_their_window_give_up_what_they_still_hand_on,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
@@ -8864,8 +8865,6 @@ macro_rules! conformance_tests {
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
             replies_of_the_last_turns_leave_before_the_drain_returns =>
                 "open: replies to other silos leave through the spawner, and a drain does not wait for them (drain lane D2)",
-            drains_past_their_window_give_up_what_they_still_hand_on =>
-                "open: at its window a drain drops what it still hands on unseen (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {

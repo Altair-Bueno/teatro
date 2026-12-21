@@ -293,7 +293,9 @@ pub struct DrainConfig {
     /// one-way messages, and later senders to a grain still retiring are
     /// handed back undelivered. The drain then returns, reporting that it
     /// was cut short, while the activations still running are left to the
-    /// executor.
+    /// executor; it outlasts the window only while a link it already
+    /// handed such a message to has not answered, the response timeout at
+    /// most.
     #[builder(required, default = None)]
     pub window: Option<Duration>,
 }
