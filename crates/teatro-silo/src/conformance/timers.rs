@@ -35,10 +35,16 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
+use teatro::system::Clear;
+use teatro::system::Conflict;
+use teatro::system::ETag;
 use teatro::system::Load;
 use teatro::system::LocalSetTimer;
+use teatro::system::Save;
+use teatro::system::Saved;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -50,6 +56,7 @@ use super::KitStore;
 use crate::Binding;
 use crate::Boot;
 use crate::Capacity;
+use crate::Channels;
 use crate::Client;
 use crate::ClockApi;
 use crate::ClockConfig;
@@ -59,6 +66,7 @@ use crate::Host;
 use crate::HostConfig;
 use crate::Local;
 use crate::LocalTask;
+use crate::MemoryStore;
 use crate::MemoryStores;
 use crate::Reminders;
 use crate::RemindersApi;
@@ -245,6 +253,87 @@ impl<C> LocalHandle<Activated, C> for Bell {
     }
 }
 
+/// Where a test refuses the saves of a [`LossyStore`] with `true`, and lets
+/// them through again with `false`.
+pub type Refuse<B> = <<B as Binding>::Channels as Channels>::Sender<bool>;
+
+/// The reminder grains' store of a tower whose saves a test can refuse, as
+/// the store of a silo that crashed before it saved: it keeps tables in a
+/// [`MemoryStore`], and reads what the test sent on `refused` before each
+/// save.
+#[derive(LocalDispatch)]
+pub struct LossyStore<B: Binding> {
+    store: MemoryStore<BellReminders>,
+    refused: <B::Channels as Channels>::Receiver<bool>,
+    refusing: bool,
+}
+
+impl<B: Binding> fmt::Debug for LossyStore<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LossyStore")
+            .field("refusing", &self.refusing)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Binding> Grain for LossyStore<B> {
+    type Interface = StoreApi<BellReminders>;
+    type Error = Infallible;
+}
+
+impl<B: Binding> Pinned for LossyStore<B> {}
+
+impl<B, C> LocalHandle<Load<BellReminders>, C> for LossyStore<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<BellReminders>>,
+{
+    fn handle(
+        &mut self,
+        load: Load<BellReminders>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Option<(BellReminders, ETag)>, Infallible>> {
+        LocalHandle::handle(&mut self.store, load, cx)
+    }
+}
+
+impl<B, C> LocalHandle<Clear<BellReminders>, C> for LossyStore<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<BellReminders>>,
+{
+    fn handle(
+        &mut self,
+        clear: Clear<BellReminders>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> {
+        LocalHandle::handle(&mut self.store, clear, cx)
+    }
+}
+
+impl<B, C> LocalHandle<Save<BellReminders>, C> for LossyStore<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<BellReminders>>,
+{
+    async fn handle(
+        &mut self,
+        save: Save<BellReminders>,
+        cx: &mut C,
+    ) -> Result<Saved<BellReminders>, Infallible> {
+        while let Some(refusing) = B::Channels::try_recv(&mut self.refused) {
+            self.refusing = refusing;
+        }
+        if self.refusing {
+            return Ok(Saved {
+                grain: save.grain,
+                outcome: Err(Conflict),
+            });
+        }
+        LocalHandle::handle(&mut self.store, save, cx).await
+    }
+}
+
 /// The silo the timer scenarios run.
 pub struct Tower<B: Binding> {
     binding: B,
@@ -316,7 +405,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         clock: ClockConfig,
     ) -> &'static Self {
         let bells = HostConfig::builder().idle(idle).build();
-        Self::assembled(binding, bells, timers, clock, SiloConfig::default())
+        Self::assembled(binding, bells, timers, clock, SiloConfig::default(), None)
     }
 
     /// A tower whose bells' mailboxes hold `mailbox` requests, set up by
@@ -329,7 +418,29 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         silo: SiloConfig,
     ) -> &'static Self {
         let bells = HostConfig::builder().mailbox(mailbox).build();
-        Self::assembled(binding, bells, timers, clock, silo)
+        Self::assembled(binding, bells, timers, clock, silo, None)
+    }
+
+    /// A tower whose reminder grains keep their tables in a [`LossyStore`],
+    /// and what refuses or lets through that store's saves.
+    fn start_lossy(binding: B, timers: &TimersConfig) -> (&'static Self, Refuse<B>) {
+        let (refuse, refused) = B::Channels::channel(Capacity::Unbounded);
+        let lossy = LossyStore {
+            store: MemoryStore::default(),
+            refused,
+            refusing: false,
+        };
+        let bells = HostConfig::default();
+        let config = SiloConfig::default();
+        let silo = Self::assembled(
+            binding,
+            bells,
+            timers,
+            ClockConfig::default(),
+            config,
+            Some(lossy),
+        );
+        (silo, refuse)
     }
 
     fn assembled(
@@ -338,8 +449,13 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         timers: &TimersConfig,
         clock: ClockConfig,
         config: SiloConfig,
+        lossy: Option<LossyStore<B>>,
     ) -> &'static Self {
         let mut boot = Boot::new();
+        let mut reminders = local::host_timers(&mut boot, *timers, MemoryStores);
+        if let Some(lossy) = lossy {
+            reminders.reminders.store = local::pin_all(&mut boot, HostConfig::default(), lossy);
+        }
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config,
@@ -351,7 +467,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
                 KitStore::<Bell>::default(),
             ),
             clock: local::clock(&mut boot, clock),
-            timers: local::host_timers(&mut boot, *timers, MemoryStores),
+            timers: reminders,
         }));
         assert!(
             boot.start(silo).is_ok(),
@@ -390,13 +506,26 @@ impl<B: Binding> Tower<B> {
 
     /// Whether the store holds a table for the reminder grain of `bell`.
     async fn stored(&'static self, bell: u32) -> bool {
+        self.tag(bell).await.is_some()
+    }
+
+    /// The tag of the table the store holds for the reminder grain of
+    /// `bell`, which every save changes.
+    async fn tag(&'static self, bell: u32) -> Option<ETag> {
         let table = GrainId::<StoreApi<BellReminders>>::new(GrainId::new(bell));
         let loaded = match Client::new(self).request_local(&table, Load::new()).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(NoReply),
         };
         assert!(loaded.is_ok(), "the reminder grains' store did not answer");
-        loaded.is_ok_and(|loaded| loaded.is_some())
+        loaded.ok().flatten().map(|(_, tag)| tag)
+    }
+
+    /// Wait until `at` on the binding's clock.
+    async fn sleep_until(&'static self, at: Duration) {
+        self.binding
+            .sleep(at.saturating_sub(self.binding.now()))
+            .await;
     }
 
     /// How many grains the silo's clock holds an entry for.
@@ -750,6 +879,84 @@ pub async fn a_target_arming_during_its_firing_does_not_wait<H: TimerHarness>(bi
     );
 }
 
+/// A periodic firing changes no timer the reminder grain keeps, and writes
+/// nothing to its store while the grain stays active.
+pub async fn periodic_firings_write_nothing_to_the_store<H: TimerHarness>(binding: H::Binding) {
+    let silo = Tower::start(binding, None);
+    silo.every(BELL, "beat", PERIOD, 1).await;
+    silo.reaches(BELL, 2).await;
+    let saved = silo.tag(BELL).await;
+    assert!(saved.is_some(), "the armed timer was not saved");
+    silo.reaches(BELL, 6).await;
+    assert_eq!(
+        silo.tag(BELL).await,
+        saved,
+        "a periodic firing wrote to the store"
+    );
+}
+
+/// Period of the timers whose reminder grains idle out between firings.
+const SLOW: Duration = Duration::from_millis(400);
+
+/// The default timers, their reminder grains idling out well within
+/// [`SLOW`].
+fn idling_timers() -> TimersConfig {
+    let mut timers = TimersConfig::default();
+    timers.reminders.idle = Some(PERIOD * 3);
+    timers
+}
+
+/// A reminder grain that idles out between periodic firings saves its
+/// table as it retires, so that a reload between firings neither repeats
+/// nor skips one.
+pub async fn reminder_grains_save_their_table_as_they_idle_out<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let silo = Tower::start_with(binding, None, &idling_timers(), ClockConfig::default());
+    let armed = silo.binding.now();
+    silo.every(BELL, "beat", SLOW, 1).await;
+    silo.sleep_until(armed + SLOW / 2).await;
+    let saved = silo.tag(BELL).await;
+    silo.sleep_until(armed + SLOW * 3 / 2).await;
+    assert_ne!(
+        silo.tag(BELL).await,
+        saved,
+        "the reminder grain did not save its table as it idled out"
+    );
+    silo.once(BELL, "far", SETTLED * 100, 1000).await;
+    silo.sleep_until(armed + SLOW * 7 / 2).await;
+    assert_eq!(
+        silo.total(BELL).await,
+        3,
+        "a reload repeated or skipped a firing"
+    );
+    silo.timer(BELL, "beat", Stop).await;
+}
+
+/// A reminder grain whose deferred save was lost, as a silo that crashed
+/// before saving loses it, still fires its periodic timer after a reload,
+/// and repeats only the firing made since its last save, once.
+pub async fn a_lost_deferred_save_repeats_the_last_firing_once<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let (silo, refuse) = Tower::start_lossy(binding, &idling_timers());
+    let armed = silo.binding.now();
+    silo.every(BELL, "beat", SLOW, 1).await;
+    silo.sleep_until(armed + SLOW * 5 / 2).await;
+    assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, true).is_ok());
+    silo.sleep_until(armed + SLOW * 7 / 2).await;
+    assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, false).is_ok());
+    assert_eq!(silo.total(BELL).await, 3);
+    silo.once(BELL, "far", SETTLED * 100, 1000).await;
+    silo.sleep_until(armed + SLOW * 9 / 2).await;
+    assert_eq!(
+        silo.total(BELL).await,
+        5,
+        "not exactly the firing since the last save repeated"
+    );
+    silo.timer(BELL, "beat", Stop).await;
+}
+
 /// A grain whose mailbox holds one request sets a timer in the turn a
 /// firing caused while more firings of its reminder grain wait for room in
 /// that mailbox: it is answered at once rather than after the response
@@ -801,6 +1008,9 @@ macro_rules! timer_tests {
             stale_dues_fire_nothing,
             one_clock_wakes_many_reminder_grains_at_their_deadlines,
             full_clocks_refuse_timers_and_keep_nothing,
+            periodic_firings_write_nothing_to_the_store,
+            reminder_grains_save_their_table_as_they_idle_out,
+            a_lost_deferred_save_repeats_the_last_firing_once,
         );
         $crate::timer_tests!(@open $harness;
             grains_arming_while_firings_fill_their_mailbox_do_not_wait =>
