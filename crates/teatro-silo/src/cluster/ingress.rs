@@ -705,10 +705,15 @@ macro_rules! flavor {
                 $($network)*
             {
                 let Joining { me, codec, entropy, config, links, directory } = joining;
+                let (landing, landings) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let calls = crate::$flavor::pin_all(
                     boot,
                     HostConfig::builder().mailbox(config.calls_mailbox).build(),
-                    Calls::<S>::new(config.pending_calls.limit(), config.in_flight.limit()),
+                    Calls::<S>::new(
+                        config.pending_calls.limit(),
+                        config.in_flight.limit(),
+                        (&landing, landings),
+                    ),
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox);
                 let ingress = Host::pinned(HashMap::new(), Some(mailbox));
@@ -751,6 +756,7 @@ macro_rules! flavor {
                     links,
                     directory,
                     calls,
+                    landing,
                     ingress,
                 }
             }

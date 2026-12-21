@@ -21,7 +21,7 @@ use super::BufferOf;
 use super::Decoder;
 use super::PeerOf;
 use crate::binding::Binding as _;
-use crate::binding::Channels as _;
+use crate::binding::Channels;
 use crate::binding::Silo;
 use crate::context::Cx;
 use crate::host::ChannelsOf;
@@ -33,6 +33,10 @@ use crate::host::ReplySender;
 /// the silo's ingress files each reply here; senders take a place among
 /// the requests in flight to a peer before their frame leaves, and links
 /// give it back once the peer took the frame or did not.
+///
+/// Places come back through a channel of their own, which the grain reads
+/// before every turn and which holds every place the grain hands out, so
+/// that no full mailbox drops one; a [`Landed`] wakes the grain to read it.
 ///
 /// Calls and their replies go through the same mailbox, so a call is always
 /// registered before its reply arrives.
@@ -52,7 +56,7 @@ pub trait CallsApi<S: Silo> {
     fn board(_: Board<S>);
     #[accepts]
     #[local]
-    fn land(_: Land<PeerOf<S>>);
+    fn landed(_: Landed);
 }
 
 /// A call `id` is about to leave: its reply, decoded with `decode`, goes to
@@ -110,9 +114,8 @@ pub struct Forget {
 
 /// A request is about to leave for `peer`: once fewer than the silo allows
 /// are on their way there, `grant` hears so, and the request takes a place
-/// among them until a [`Land`] for `peer` gives it back. A sender that stops
-/// waiting closes `grant`, and one that was granted a place it does not use
-/// lands it.
+/// among them until it is given back. A sender that stops waiting closes
+/// `grant`, and one that was granted a place it does not use gives it back.
 #[derive(Message)]
 #[message(name = "_teatro.calls.board", reply = ())]
 pub struct Board<S: Silo> {
@@ -130,14 +133,19 @@ impl<S: Silo> fmt::Debug for Board<S> {
     }
 }
 
-/// A request that took a place on its way to `peer` arrived there, or
-/// never will: the next request waiting for `peer` takes its place.
+/// Places came back: requests that took them arrived at their peer, or
+/// never will. Wakes the grain, which reads every place given back before
+/// each turn, and gives each to the next request waiting for its peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
-#[message(name = "_teatro.calls.land", reply = (), bounds(P: 'static))]
-pub struct Land<P> {
-    /// The peer the request went to.
-    pub peer: P,
-}
+#[message(name = "_teatro.calls.landed", reply = ())]
+pub struct Landed;
+
+/// Where places come back to the calls grain, each as the peer its request
+/// went to.
+pub(crate) type Landing<S> = <ChannelsOf<S> as Channels>::Sender<PeerOf<S>>;
+
+/// Where the calls grain reads the places given back.
+pub(crate) type Landings<S> = <ChannelsOf<S> as Channels>::Receiver<PeerOf<S>>;
 
 /// The requests on their way to one peer, and the senders waiting for a
 /// place among them.
@@ -159,6 +167,9 @@ pub struct Calls<S: Silo> {
     capacity: Option<usize>,
     lanes: HashMap<PeerOf<S>, Lane<S>>,
     in_flight: Option<usize>,
+    landings: Landings<S>,
+    flying: usize,
+    room: usize,
 }
 
 impl<S: Silo> fmt::Debug for Calls<S> {
@@ -180,12 +191,22 @@ impl<S: Silo> Pinned for Calls<S> {}
 impl<S: Silo> Calls<S> {
     /// No call awaited yet, and at most `capacity` at once; nothing on its
     /// way to a peer yet, and at most `in_flight` requests to each at once.
-    pub(crate) fn new(capacity: Option<usize>, in_flight: Option<usize>) -> Self {
+    /// Places come back on `landings`, which `landing` sends to: no more
+    /// places are out at once, to all peers together, than `landing` has
+    /// room for, so that giving one back never finds it full.
+    pub(crate) fn new(
+        capacity: Option<usize>,
+        in_flight: Option<usize>,
+        (landing, landings): (&Landing<S>, Landings<S>),
+    ) -> Self {
         Self {
             pending: HashMap::new(),
             capacity,
             lanes: HashMap::new(),
             in_flight,
+            landings,
+            flying: 0,
+            room: ChannelsOf::<S>::room(landing).unwrap_or(0),
         }
     }
 
@@ -201,19 +222,28 @@ impl<S: Silo> Calls<S> {
             flying: 0,
             waiting: VecDeque::new(),
         });
-        if self.in_flight.is_some_and(|most| lane.flying >= most) {
+        if self.flying >= self.room || self.in_flight.is_some_and(|most| lane.flying >= most) {
             lane.waiting.push_back(grant);
             true
         } else if Self::granted(&grant) {
             lane.flying += 1;
+            self.flying += 1;
             true
         } else {
             false
         }
     }
 
-    fn land(&mut self, Land { peer }: Land<PeerOf<S>>) {
-        let Some(lane) = self.lanes.get_mut(&peer) else {
+    /// Give every place given back since the last turn to the next request
+    /// waiting for it.
+    fn absorb(&mut self) {
+        while let Some(peer) = ChannelsOf::<S>::try_recv(&mut self.landings) {
+            self.land(&peer);
+        }
+    }
+
+    fn land(&mut self, peer: &PeerOf<S>) {
+        let Some(lane) = self.lanes.get_mut(peer) else {
             return;
         };
         while let Some(grant) = lane.waiting.pop_front() {
@@ -223,8 +253,33 @@ impl<S: Silo> Calls<S> {
         }
         lane.flying = lane.flying.saturating_sub(1);
         if lane.flying == 0 {
-            self.lanes.remove(&peer);
+            self.lanes.remove(peer);
         }
+        let full = self.flying == self.room;
+        self.flying = self.flying.saturating_sub(1);
+        if full {
+            self.seat_elsewhere();
+        }
+    }
+
+    /// Give a place that came back to a request waiting for another peer,
+    /// held up only because every place was out.
+    fn seat_elsewhere(&mut self) {
+        let in_flight = self.in_flight;
+        for lane in self.lanes.values_mut() {
+            if in_flight.is_some_and(|most| lane.flying >= most) {
+                continue;
+            }
+            while let Some(grant) = lane.waiting.pop_front() {
+                if Self::granted(&grant) {
+                    lane.flying += 1;
+                    self.flying += 1;
+                    return;
+                }
+            }
+        }
+        self.lanes
+            .retain(|_, lane| lane.flying > 0 || !lane.waiting.is_empty());
     }
 
     fn expire(&mut self, silo: &'static S) {
@@ -303,6 +358,7 @@ macro_rules! handlers {
                 msg: Expect<S>,
                 cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb();
                 self.expect(cx.silo(), msg);
                 ready(Ok(()))
             }
@@ -317,6 +373,7 @@ macro_rules! handlers {
                 msg: Answer<BufferOf<S>>,
                 cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb();
                 self.answer(cx.silo(), msg);
                 ready(Ok(()))
             }
@@ -331,21 +388,22 @@ macro_rules! handlers {
                 msg: Board<S>,
                 _: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb();
                 let _waiting = self.board(msg);
                 ready(Ok(()))
             }
         }
 
-        impl<S: Silo> $handle<Land<PeerOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
+        impl<S: Silo> $handle<Landed, Cx<S, CallsApi<S>>> for Calls<S>
         where
             $($bounds)*
         {
             fn handle(
                 &mut self,
-                msg: Land<PeerOf<S>>,
+                Landed: Landed,
                 _: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.land(msg);
+                self.absorb();
                 ready(Ok(()))
             }
         }
@@ -359,6 +417,7 @@ macro_rules! handlers {
                 msg: Forget,
                 cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb();
                 self.forget(cx.silo(), msg);
                 ready(Ok(()))
             }

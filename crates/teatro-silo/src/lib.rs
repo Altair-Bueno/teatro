@@ -156,7 +156,7 @@ pub use cluster::FrameSize;
 pub use cluster::Ingress;
 pub use cluster::Ingresses;
 pub use cluster::Joining;
-pub use cluster::Land;
+pub use cluster::Landed;
 pub use cluster::Links;
 pub use cluster::Loss;
 pub use cluster::Network;

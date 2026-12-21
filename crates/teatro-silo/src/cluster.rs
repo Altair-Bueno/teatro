@@ -18,7 +18,7 @@ pub use calls::Calls;
 pub use calls::CallsApi;
 pub use calls::Expect;
 pub use calls::Forget;
-pub use calls::Land;
+pub use calls::Landed;
 pub use ingress::Ingress;
 pub(crate) use ingress::Served;
 pub use ingress::Serves;
@@ -548,6 +548,7 @@ pub struct Network<S: Silo> {
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,
+    pub(crate) landing: calls::Landing<S>,
     pub(crate) ingress: Ingresses<S>,
 }
 

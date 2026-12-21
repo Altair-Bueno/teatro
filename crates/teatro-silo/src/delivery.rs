@@ -49,16 +49,25 @@ impl<S: crate::binding::Silo> Drop for Place<S> {
 }
 
 /// Give back, without waiting, a place a request held among those on
-/// their way to `peer`.
+/// their way to `peer`: it goes to the calls grain's own channel for
+/// places, which has room for every place out, and the grain is woken to
+/// read it unless its mailbox is full, which already holds its next turn.
 pub(crate) fn give_back<S: crate::binding::Silo>(
     silo: &'static S,
     peer: crate::cluster::PeerOf<S>,
 ) {
-    if let Some(calls) = crate::cluster::calls(silo) {
-        let _calls_full = calls.try_deliver(silo, (), crate::cluster::Land { peer }, |key, msg| {
+    use crate::binding::Channels as _;
+    let Some(network) = silo.network() else {
+        return;
+    };
+    if crate::host::ChannelsOf::<S>::try_send(&network.landing, peer).is_err() {
+        return;
+    }
+    let _calls_busy = network
+        .calls
+        .try_deliver(silo, (), crate::cluster::Landed, |key, msg| {
             crate::host::Envelope::internal(key, msg.into())
         });
-    }
 }
 
 /// Whether a link took the frame it answered with `outcome`.
@@ -100,7 +109,7 @@ macro_rules! delivery {
             use crate::activator::{Evict, Resolve};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
-                Awaits, Board, BufferOf, CallsApi, CodecOf, Decoder, Expect, Forget, Land, PeerOf, Reach,
+                Awaits, Board, BufferOf, CallsApi, CodecOf, Decoder, Expect, Forget, PeerOf, Reach,
                 Sends, boards, calls, encode, encode_mail, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
@@ -523,10 +532,7 @@ macro_rules! delivery {
                 S: Silo,
                 $($remote)*
             {
-                let _calls_gone = to_pinned(silo, calls::<S>, (), Land { peer }, None, |key, msg| {
-                    Envelope::internal(key, msg.into())
-                })
-                .await;
+                super::give_back(silo, peer);
             }
 
             /// Hand `frame` to the link to `peer` and wait until it took or
