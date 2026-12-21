@@ -599,9 +599,13 @@ where
 /// Key of the counter whose saves a [`HeldStore`] holds.
 pub const HELD: u32 = 15;
 
-/// What holds the saves of counter [`HELD`] once it counts above zero:
-/// each such save tells `entered` and waits for a value on `release`, or
-/// for every sender of `release` to be gone.
+/// Key of the counter whose loads a [`HeldStore`] holds.
+pub const STARTING: u32 = 16;
+
+/// What holds the saves of counter [`HELD`] once it counts above zero, and
+/// the loads of counter [`STARTING`]: each tells `entered` the key and
+/// waits for a value on `release`, or for every sender of `release` to be
+/// gone.
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct SaveGate<B: Binding> {
@@ -612,8 +616,8 @@ pub struct SaveGate<B: Binding> {
 }
 
 /// The counters' store of the suite's cluster: a [`KitStore`] whose saves
-/// of counter [`HELD`] counting above zero wait at its [`SaveGate`], when
-/// it has one.
+/// of counter [`HELD`] counting above zero, and loads of counter
+/// [`STARTING`], wait at its [`SaveGate`], when it has one.
 #[derive(teatro::LocalDispatch)]
 pub struct HeldStore<B: Binding> {
     store: KitStore<Counter>,
@@ -651,12 +655,19 @@ where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<Counter>>,
 {
-    fn handle(
+    async fn handle(
         &mut self,
         load: Load<Counter>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<Option<(Counter, ETag)>, ()>> {
-        self.store.handle(load, cx)
+    ) -> Result<Option<(Counter, ETag)>, ()> {
+        let key = *cx.id().key().key();
+        if key == STARTING
+            && let Some(gate) = &mut self.gate
+        {
+            let _test_gone = B::Channels::try_send(&gate.entered, key);
+            let _released_or_gone = B::Channels::recv(&mut gate.release).await;
+        }
+        self.store.handle(load, cx).await
     }
 }
 
@@ -4305,6 +4316,188 @@ pub async fn fenced_silos_claim_again_before_following_closed_activations<H: Har
     assert_eq!(asked, Err(NoReply));
 }
 
+/// Where a scenario learns which key reached the counters' [`SaveGate`],
+/// and the sender that lets each through, or all once dropped.
+type Gated<B> = (
+    <<B as Binding>::Channels as Channels>::Receiver<u32>,
+    <<B as Binding>::Channels as Channels>::Sender<()>,
+);
+
+/// The suite's two hosts, with a lease that outlasts the scenario, counters
+/// deferring up to a hundred turns, and their store holding at a
+/// [`SaveGate`].
+fn gated_cluster<H: Harness>(binding: H::Binding) -> (Pair<H::Binding>, Gated<H::Binding>) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .build();
+    let tuning = Tuning {
+        defer_turns: Capacity::from_const(100),
+        ..Tuning::LOOSE
+    };
+    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gate = SaveGate {
+        entered,
+        release: released,
+    };
+    let roles = (Role::Host, Role::Host);
+    let pair = tuned_cluster::<H>(binding, roles, None, config, tuning, Some(gate));
+    (pair, (entering, release))
+}
+
+/// How many requests a scenario queues behind a turn still running.
+const QUEUED: u32 = 4;
+
+/// A fenced activation finishes the turn it is running and answers it, but
+/// fails every request queued behind it: none is served, and the grain
+/// keeps only what that turn did.
+pub async fn fenced_activations_fail_their_queued_requests<H: Harness>(binding: H::Binding) {
+    let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    let held = GrainId::<CounterApi>::new(HELD);
+    let plod = Plod {
+        duration: Duration::ZERO,
+    };
+    let plodding = right.request_local(&held, plod).await.ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the plodding turn never saved"
+    );
+    let mut queued = Vec::new();
+    for _ in 0..QUEUED {
+        queued.push(right.request_local(&held, Add(1)).await.ok());
+    }
+    running.fencer().fence();
+    assert_eq!(count(right, HELD).await, Err(NoReply));
+    drop(release);
+    let plodded = match plodding {
+        Some(awaiting) => awaiting.reply().await,
+        None => Err(NoReply),
+    };
+    assert_eq!(plodded, Ok(()));
+    for asked in queued {
+        let added = match asked {
+            Some(awaiting) => awaiting.reply().await,
+            None => Ok(0),
+        };
+        assert_eq!(added, Err(NoReply));
+    }
+    assert!(
+        eventually(
+            &binding,
+            || async move { count(right, HELD).await == Ok(1) }
+        )
+        .await
+    );
+}
+
+/// A fenced activation abandons the reads it is running, fails the requests
+/// queued behind them, and still saves the turns it deferred.
+pub async fn fenced_activations_abandon_reads_and_save_deferred_turns<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    let held = GrainId::<CounterApi>::new(HELD);
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
+        Ok(1)
+    );
+    let slow = Slow {
+        duration: RESPONSE_TIMEOUT / 2,
+    };
+    let reading = right.request_local(&held, slow).await.ok();
+    let mut queued = Vec::new();
+    for _ in 0..QUEUED {
+        queued.push(right.request_local(&held, Note { n: 1 }).await.ok());
+    }
+    running.fencer().fence();
+    assert_eq!(count(right, HELD).await, Err(NoReply));
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the fenced activation never saved its deferred turn"
+    );
+    drop(release);
+    let read = match reading {
+        Some(awaiting) => awaiting.reply().await,
+        None => Ok(0),
+    };
+    assert_eq!(read, Err(NoReply));
+    for asked in queued {
+        let noted = match asked {
+            Some(awaiting) => awaiting.reply().await,
+            None => Ok(0),
+        };
+        assert_eq!(noted, Err(NoReply));
+    }
+    assert!(
+        eventually(
+            &binding,
+            || async move { count(right, HELD).await == Ok(1) }
+        )
+        .await
+    );
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, HELD, Activations).await,
+        Ok(2)
+    );
+}
+
+/// A grain whose activation a fence retired is claimed again by its next
+/// caller and served by a fresh activation, which starts from what the
+/// fenced one saved last.
+pub async fn fenced_grains_are_served_again_once_claimed<H: Harness>(binding: H::Binding) {
+    let ((left, silo, running), _gated) = gated_cluster::<H>(binding.clone());
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, 12, Note { n: 1 }).await,
+        Ok(1)
+    );
+    running.fencer().fence();
+    assert!(eventually(&binding, || async move { count(right, 12).await == Ok(1) }).await);
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Activations).await, Ok(2));
+}
+
+/// An activation that finishes starting after its silo was fenced serves
+/// nothing: neither its `Activated` turn nor the requests queued for it.
+pub async fn activations_fenced_while_starting_serve_nothing<H: Harness>(binding: H::Binding) {
+    let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    let starting = GrainId::<CounterApi>::new(STARTING);
+    let adding = right.request_local(&starting, Add(1)).await.ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(STARTING),
+        "the activation never loaded its grain"
+    );
+    running.fencer().fence();
+    assert_eq!(count(right, STARTING).await, Err(NoReply));
+    drop(release);
+    let added = match adding {
+        Some(awaiting) => awaiting.reply().await,
+        None => Ok(0),
+    };
+    assert_eq!(added, Err(NoReply));
+    assert!(
+        eventually(
+            &binding,
+            || async move { count(right, STARTING).await == Ok(0) }
+        )
+        .await
+    );
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, STARTING, Activations).await,
+        Ok(1)
+    );
+}
+
 /// A fence reaches the activators of a silo whose spawner and counter
 /// activator have full mailboxes, and the silo serves nothing more.
 pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
@@ -5021,6 +5214,10 @@ macro_rules! conformance_tests {
             silos_whose_renewals_hang_fence_in_time,
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
+            fenced_activations_fail_their_queued_requests,
+            fenced_activations_abandon_reads_and_save_deferred_turns,
+            fenced_grains_are_served_again_once_claimed,
+            activations_fenced_while_starting_serve_nothing,
             fences_pass_full_mailboxes,
             grains_no_silo_hosts_are_undelivered,
             frames_forwarded_too_often_are_reported,
