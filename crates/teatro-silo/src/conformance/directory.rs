@@ -254,9 +254,8 @@ pub async fn claims_fail_until_a_lapsed_lease_is_reported<H: DirectoryHarness>(m
     );
 }
 
-/// Once a silo's lease lapsed, an advertisement is never taken as if it
-/// held: the directory either refuses it until a renewal reports
-/// [`Lapsed`], or reports [`Lapsed`] itself, and then grants another lease.
+/// Once a silo's lease lapsed, its advertisements get no reply, and start
+/// no new lease: only a renewal reports [`Lapsed`] and grants another.
 pub async fn advertisements_are_not_taken_under_a_lapsed_lease<H: DirectoryHarness>(
     mut cluster: H,
 ) {
@@ -267,17 +266,11 @@ pub async fn advertisements_are_not_taken_under_a_lapsed_lease<H: DirectoryHarne
         Ok(Ok(()))
     );
     cluster.lapse().await;
-    let answer = left.advertise(tallies(), 1, any.clone(), LEASE).await;
-    assert!(
-        matches!(answer, Err(NoReply) | Ok(Err(Lapsed))),
-        "advertised under a lapsed lease: {answer:?}"
+    assert_eq!(
+        left.advertise(tallies(), 1, any.clone(), LEASE).await,
+        Err(NoReply)
     );
-    let reported = if answer == Err(NoReply) {
-        Ok(Err(Lapsed))
-    } else {
-        Ok(Ok(()))
-    };
-    assert_eq!(left.renew(LEASE).await, reported);
+    assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
     assert_eq!(left.advertise(tallies(), 1, any, LEASE).await, Ok(Ok(())));
 }
 
@@ -399,17 +392,11 @@ pub async fn lapsed_silos_only_release_and_look_up<H: DirectoryHarness>(mut clus
         Ok(Some(other.peer()))
     );
     assert_eq!(lapsed.locate(tallies(), 1, b"j").await, Ok(None));
-    let advertised = lapsed.advertise(tallies(), 1, any, LEASE).await;
-    assert!(
-        matches!(advertised, Err(NoReply) | Ok(Err(Lapsed))),
-        "advertised under a lapsed lease: {advertised:?}"
+    assert_eq!(
+        lapsed.advertise(tallies(), 1, any, LEASE).await,
+        Err(NoReply)
     );
-    let reported = if advertised == Err(NoReply) {
-        Ok(Err(Lapsed))
-    } else {
-        Ok(Ok(()))
-    };
-    assert_eq!(lapsed.renew(LEASE).await, reported);
+    assert_eq!(lapsed.renew(LEASE).await, Ok(Err(Lapsed)));
     assert_eq!(lapsed.renew(LEASE).await, Ok(Ok(())));
 }
 
