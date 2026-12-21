@@ -3728,6 +3728,8 @@ version = "0.1.0"
 dependencies = [
  "duplicate",
  "futures-executor",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "postcard",
  "serde",
  "teatro",
@@ -3735,6 +3737,9 @@ dependencies = [
  "teatro-silo",
  "teatro-std",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]

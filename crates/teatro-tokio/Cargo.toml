@@ -17,9 +17,11 @@ tokio = { workspace = true, features = ["rt", "time"] }
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
 teatro-fixtures = { workspace = true }
-teatro-silo = { workspace = true, features = ["conformance"] }
+teatro-silo = { workspace = true, features = ["conformance", "opentelemetry"] }
 duplicate = { workspace = true }
 futures-executor = { workspace = true, features = ["std"] }
+opentelemetry = { workspace = true, features = ["trace"] }
+opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }
 postcard = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = [
@@ -30,6 +32,9 @@ tokio = { workspace = true, features = [
   "macros",
   "test-util",
 ] }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 
 [lints]
 workspace = true

@@ -10,6 +10,10 @@ use core::num::NonZeroU64;
 use core::num::NonZeroU128;
 use core::time::Duration;
 
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::trace::InMemorySpanExporter;
+use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::trace::SpanData;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -63,6 +67,8 @@ use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use tracing::Instrument as _;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 /// A counter that also counts its activations, which it learns of from
 /// [`Activated`]: a message no codec encodes.
@@ -402,4 +408,85 @@ async fn calls_with_local_messages_from_other_silos_get_no_reply() {
         .unwrap()
         .unwrap();
     assert_eq!(frame.header.kind, Kind::NoReply(9));
+}
+
+fn is_bump(span: &SpanData) -> bool {
+    span.attributes
+        .iter()
+        .any(|at| at.key.as_str() == "request" && at.value.as_str() == "pool.tally.bump")
+}
+
+/// What the silos of the pool exported of the message to the tally `key`,
+/// once the turn it caused on the right silo ended.
+async fn exported(exporter: &InMemorySpanExporter, key: u32) -> Option<Vec<SpanData>> {
+    let has = |span: &SpanData, name: &str, value: &str| {
+        span.attributes
+            .iter()
+            .any(|at| at.key.as_str() == name && at.value.as_str() == value)
+    };
+    let key = key.to_string();
+    let of_key = |span: &SpanData| has(span, "key", &key);
+    for _ in 0..200 {
+        let spans: Vec<_> = exporter
+            .get_finished_spans()
+            .unwrap()
+            .into_iter()
+            .filter(of_key)
+            .collect();
+        if spans
+            .iter()
+            .any(|span| span.name == "receive" && is_bump(span))
+        {
+            return Some(spans);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+/// Silos that implement no trace hook link their spans when the
+/// `opentelemetry` feature is on: the turn on the right silo descends from
+/// the span of the message sent from the left one, calls and one-way sends
+/// alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turns_on_other_silos_continue_the_trace_of_their_message() {
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let (left, _right) = pool(false, true);
+    assert!(advertised(left).await, "no silo advertised tallies");
+
+    let caller = tracing::info_span!(parent: None, "caller");
+    assert_eq!(
+        ask(left, 4001, Bump { by: 1 }).instrument(caller).await,
+        Ok(1)
+    );
+    let spans = exported(&exporter, 4001).await.unwrap();
+    let sent = spans.iter().find(|span| span.name == "ask").unwrap();
+    let turn = spans
+        .iter()
+        .find(|span| span.name == "receive" && span.span_context.is_valid() && is_bump(span))
+        .unwrap();
+    assert_eq!(turn.span_context.trace_id(), sent.span_context.trace_id());
+    assert_eq!(turn.parent_span_id, sent.span_context.span_id());
+
+    let caller = tracing::info_span!(parent: None, "caller");
+    let posted = left
+        .post(&GrainId::<TallyApi>::new(4002), Bump { by: 1 })
+        .instrument(caller)
+        .await;
+    assert!(posted.is_ok());
+    let spans = exported(&exporter, 4002).await.unwrap();
+    let sent = spans.iter().find(|span| span.name == "tell").unwrap();
+    let turn = spans
+        .iter()
+        .find(|span| span.name == "receive" && span.span_context.is_valid() && is_bump(span))
+        .unwrap();
+    assert_eq!(turn.span_context.trace_id(), sent.span_context.trace_id());
+    assert_eq!(turn.parent_span_id, sent.span_context.span_id());
+    provider.shutdown().unwrap();
 }
