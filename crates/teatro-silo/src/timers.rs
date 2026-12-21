@@ -238,17 +238,18 @@ enum Told {
 /// no stored value, no clock entry, and, once it idles out, no activation
 /// nor claim.
 ///
-/// Its table lives where its host's store keeps it, and follows it to
-/// another silo only when that store is shared. With
-/// [`MemoryStores`](crate::MemoryStores), each silo's store is its own: a
-/// reminder grain activated on another silo after its silo drained, was
-/// fenced or crashed starts with an empty table, and the timers it kept are
-/// lost, as any grain kept in memory is. One that idled out keeps its table
-/// and its clock entry on its first silo, and is activated there again by
-/// that clock; if another silo starts or stops one of its timers
-/// meanwhile, that silo activates a reminder grain of its own, with an
-/// empty table, so the first silo's timers still fire, and a timer started
-/// again there fires from both.
+/// Its table belongs to the store its host was given. With a store of each
+/// silo's own, such as [`MemoryStores`](crate::MemoryStores), a reminder
+/// grain that is next activated on another silo starts with an empty table
+/// there, and its table waits in the store of the silo that saved it. That
+/// happens after a drain, a fence or a crash, and also after an ordinary
+/// idle retirement: a retired reminder grain releases its claim, and the
+/// next start or stop of one of its timers may activate it on another
+/// silo. A stop taken there then misses the timer, which still fires from
+/// the first silo, woken by that silo's clock, and a timer started again
+/// there fires from both silos. A single silo is not affected. A cluster
+/// that needs every stop to win hands the reminder grains a store that all
+/// silos share, such as the `NatsStore` of `teatro-nats`.
 ///
 /// A copy of the grain, such as a store keeps, forgets what the activation
 /// told the clock.
@@ -839,6 +840,18 @@ macro_rules! flavor {
             /// them, first on this silo, together with the store `stores`
             /// hands out for them, such as
             /// [`MemoryStores`](crate::MemoryStores).
+            ///
+            /// The store decides whether timers are one per grain and name
+            /// across a cluster. With a store of each silo's own, a
+            /// reminder grain next activated on another silo, after a
+            /// drain, a fence, a crash or an ordinary idle retirement,
+            /// starts there with an empty table: a stop taken there misses
+            /// a timer the first silo still keeps, and that timer fires. A
+            /// single silo is not affected. A cluster that needs every stop
+            /// to win passes a store that all silos share, such as the
+            /// `NatsStore` of `teatro-nats`. That is why `stores` has no
+            /// default: the silo decides whether stops and firings follow a
+            /// reminder grain to another silo.
             ///
             /// The reminder grains are woken by the silo's clock, which the
             /// silo hosts with [`clock`](super::super::$flavor::clock) and
