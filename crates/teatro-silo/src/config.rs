@@ -239,7 +239,8 @@ pub struct HostConfig {
     #[builder(default = Capacity::Unbounded)]
     pub locations: Capacity,
     /// How long a remembered location is trusted before the directory is
-    /// asked again; `None` trusts it until a link refuses it.
+    /// asked again; `None` trusts it until a link refuses a message there,
+    /// or a message there may never have arrived.
     #[builder(required, default = Some(Duration::from_secs(30)))]
     pub location_ttl: Option<Duration>,
     /// Whether a silo that may host a grain claims it for itself when no

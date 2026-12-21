@@ -343,20 +343,43 @@ macro_rules! flavor {
                 delivery::hand(silo, peer, frame, deadline, until).await
             }
 
+            /// [`transmit`] `frame` to `holder`, which this silo knows to
+            /// hold the grain `at`; when its link never confirmed taking the
+            /// frame, the silo forgets that.
+            async fn transmit_to<I, S>(
+                silo: &'static S,
+                (holder, at): (PeerOf<S>, I::Key),
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+            ) -> Handed
+            where
+                I: GrainInterface<Key: Hash>,
+                S: Route<I>,
+                $($bounds)*
+                $($inbound)*
+            {
+                let handed = transmit(silo, holder.clone(), frame).await;
+                if handed == Handed::Unconfirmed {
+                    delivery::evict::<I, S>(silo, at, holder).await;
+                }
+                handed
+            }
+
             /// Send on to `holder` a request whose grain moved there, unless
             /// it was forwarded too often already, and tell the silo that
-            /// sent it first where the grain lives. Returns whether `holder`
-            /// took it.
-            async fn forward<S>(
+            /// sent it first where the grain lives. Returns whether `holder`,
+            /// known to hold the grain `at`, took it.
+            async fn forward<I, S>(
                 silo: &'static S,
                 origin: PeerOf<S>,
-                holder: PeerOf<S>,
+                (holder, at): (PeerOf<S>, I::Key),
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
                 hooks: &'static [OnUndelivered<S>],
             ) -> bool
             where
-                S: Route<SpawnApi<$task>>,
+                I: GrainInterface<Key: Hash>,
+                S: Route<I> + Route<SpawnApi<$task>>,
                 $($bounds)*
+                $($inbound)*
             {
                 let header = frame.header;
                 let limit = silo.network().map_or(0, |network| network.max_forwards);
@@ -380,7 +403,7 @@ macro_rules! flavor {
                 let _spawner_full = spawn_detached(silo, send_frame(silo, origin.clone(), notice));
                 frame.header.hops += 1;
                 frame.peer = Some(origin.clone());
-                match transmit(silo, holder, frame).await {
+                match transmit_to::<I, S>(silo, (holder, at), frame).await {
                     Handed::Taken => true,
                     Handed::Unconfirmed => {
                         lose(silo, hooks, header, &origin, Loss::Lost);
@@ -639,7 +662,7 @@ macro_rules! flavor {
                             delivery::Refusal::Remote(holder, at, (request, sink)) if retried => {
                                 let mut onward = frame.clone();
                                 onward.header.ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
-                                match transmit(silo, holder, onward).await {
+                                match transmit_to::<I, S>(silo, (holder, at.clone()), onward).await {
                                     Handed::Taken => {
                                         sink.release();
                                         return took(receipt);
@@ -662,8 +685,8 @@ macro_rules! flavor {
                                 lose(silo, hooks, header, &origin, Loss::Lost);
                                 return took(receipt);
                             }
-                            delivery::Refusal::Remote(holder, _, (_, sink)) => {
-                                if forward(silo, origin, holder, frame, hooks).await {
+                            delivery::Refusal::Remote(holder, at, (_, sink)) => {
+                                if forward::<I, S>(silo, origin, (holder, at), frame, hooks).await {
                                     sink.release();
                                 }
                                 return took(receipt);

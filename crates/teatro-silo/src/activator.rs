@@ -188,8 +188,8 @@ pub struct Settled<I: GrainInterface, S: Silo> {
     pub settlement: Settlement<PeerOf<S>>,
 }
 
-/// The link to `peer` refused a message to `key`: forget that `peer` holds
-/// it.
+/// The link to `peer` refused a message to `key`, or never confirmed taking
+/// it: forget that `peer` holds it.
 #[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.evict", reply = ())]

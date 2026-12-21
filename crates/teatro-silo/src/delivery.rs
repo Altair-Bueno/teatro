@@ -501,7 +501,12 @@ macro_rules! delivery {
                     let to = (Fingerprint::interface::<J>(), J::VERSION, message);
                     match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
                         Offered::Sent => return Ok(()),
-                        Offered::Failed((), _) | Offered::Unconfirmed((), _) => {
+                        Offered::Failed((), _) => {
+                            request = mail;
+                            break;
+                        }
+                        Offered::Unconfirmed((), _) => {
+                            evict::<J, S>(silo, at, peer).await;
                             request = mail;
                             break;
                         }
@@ -577,6 +582,7 @@ macro_rules! delivery {
                             match cross::<J, S>(silo, peer.clone(), &at, envelope, handover).await {
                                 Crossed::Sent => return,
                                 Crossed::Unconfirmed(envelope) => {
+                                    evict::<J, S>(silo, at, peer).await;
                                     give_up::<J, S>(silo, envelope, None);
                                     return;
                                 }
@@ -1044,8 +1050,8 @@ macro_rules! delivery {
             }
 
             /// Tell the activator of `J` that `peer` refused a message to
-            /// `key`.
-            async fn evict<J, S>(silo: &'static S, key: J::Key, peer: PeerOf<S>)
+            /// `key`, or never confirmed taking it.
+            pub(crate) async fn evict<J, S>(silo: &'static S, key: J::Key, peer: PeerOf<S>)
             where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
@@ -1147,7 +1153,12 @@ macro_rules! delivery {
                     };
                     match alloc::boxed::Box::pin(transmit::<S, J, M>(silo, peer.clone(), at.clone(), msg, sink, &terms)).await {
                         Offered::Sent => return Ok(()),
-                        Offered::Failed(msg, sink) | Offered::Unconfirmed(msg, sink) => {
+                        Offered::Failed(msg, sink) => {
+                            value = (msg, sink);
+                            break;
+                        }
+                        Offered::Unconfirmed(msg, sink) => {
+                            evict::<J, S>(silo, at, peer).await;
                             value = (msg, sink);
                             break;
                         }
@@ -1354,7 +1365,11 @@ macro_rules! delivery {
                     let to = (Fingerprint::interface::<J>(), J::VERSION, message);
                     match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
                         Offered::Sent => return Some(Awaiting::called(silo, receiver)),
-                        Offered::Failed((), _) | Offered::Unconfirmed((), _) => return None,
+                        Offered::Failed((), _) => return None,
+                        Offered::Unconfirmed((), _) => {
+                            evict::<J, S>(silo, at, peer).await;
+                            return None;
+                        }
                         Offered::Retry((), sink) => {
                             evict::<J, S>(silo, at.clone(), peer).await;
                             key = at;
