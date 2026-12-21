@@ -5,10 +5,19 @@ use core::time::Duration;
 use std::time::Instant;
 
 use async_nats::jetstream;
+use bytes::Bytes;
 use futures_util::StreamExt as _;
 use rstest::rstest;
+use teatro::GrainId;
+use teatro::GrainInterface as _;
+use teatro::runtime::Encode as _;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
+use teatro::system::DirectoryApi;
+use teatro::system::Locate;
 use teatro::system::Schedule;
 use teatro_nats::DirectoryConfig;
+use teatro_nats::Peer;
 use teatro_nats::ReminderConfig;
 use teatro_silo::ClusterConfig;
 use tokio::sync::mpsc;
@@ -26,6 +35,8 @@ use crate::silo::Plan;
 use crate::silo::Shares;
 use crate::silo::Started;
 use crate::silo::ask;
+use crate::silo::cluster;
+use crate::silo::encoded;
 use crate::silo::eventually;
 use crate::silo::session;
 use crate::silo::start;
@@ -33,6 +44,7 @@ use crate::silo::start_on;
 use crate::tally::Arm;
 use crate::tally::Bump;
 use crate::tally::Read;
+use crate::tally::TallyApi;
 
 const fn bump(by: u32) -> Bump {
     Bump { by, failures: 0 }
@@ -93,11 +105,18 @@ async fn silos_share_grains_through_nats_alone(#[future(awt)] nats: Option<Serve
     silos_share_grains(&server, || Shares::Nats(1)).await;
 }
 
-/// Run a silo that hosts tally 4, counted to 2 and to be reminded of 10
-/// more, in a runtime of its own. Tell `ready` once it is set up, and kill
-/// the runtime on `die`: the silo drains nothing, withdraws nothing, and no
-/// task of it runs again.
-fn doomed(nats: String, shares: Shares, ready: oneshot::Sender<()>, die: oneshot::Receiver<()>) {
+/// Run a silo that hosts tally `key`, counted to 2 and to be reminded of 10
+/// more, in a runtime of its own. Tell `ready` where it is once set up, and
+/// kill the runtime on `die`: the silo drains nothing and withdraws
+/// nothing. Returns once no task of it runs any more, and it answers
+/// nobody.
+fn doomed(
+    nats: String,
+    shares: Shares,
+    key: u32,
+    ready: oneshot::Sender<Peer>,
+    die: oneshot::Receiver<()>,
+) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -106,43 +125,191 @@ fn doomed(nats: String, shares: Shares, ready: oneshot::Sender<()>, die: oneshot
     runtime.block_on(async {
         let nats = connect(nats).await;
         let silo = Box::pin(start_on(nats, plan(shares))).await;
-        assert!(eventually(|| async { ask(silo.client, 4, Read {}).await.is_ok() }).await);
-        assert_eq!(ask(silo.client, 4, bump(2)).await, Ok(2));
-        let arm = Arm {
+        assert!(eventually(|| async { ask(silo.client, key, Read {}).await == Ok((0, 0)) }).await);
+        let counted = eventually(|| async {
+            ask(silo.client, key, Read {}).await == Ok((2, 0))
+                || ask(silo.client, key, bump(2)).await == Ok(2)
+        });
+        assert!(counted.await);
+        let arm = || Arm {
             schedule: Schedule::Once(Duration::from_secs(1)),
             bump: bump(10),
         };
-        assert_eq!(ask(silo.client, 4, arm).await, Ok(true));
-        ready.send(()).unwrap();
+        assert!(eventually(|| async { ask(silo.client, key, arm()).await == Ok(true) }).await);
+        ready.send(silo.me).unwrap();
         die.await.unwrap();
     });
-    runtime.shutdown_background();
+    drop(runtime);
 }
 
-async fn survives(server: &Server, shares: impl Fn() -> Shares) -> Started {
+/// Where the directory of `silo` says tally `key` lives, once it answers.
+async fn located(silo: &Started, key: u32) -> Option<Peer> {
+    let directory = GrainId::<DirectoryApi<Bytes, Peer>>::new(());
+    let asked = Instant::now();
+    loop {
+        let locate = Locate::new(
+            Fingerprint::interface::<TallyApi>(),
+            TallyApi::VERSION,
+            encoded(key),
+        );
+        if let Ok(awaiting) = silo.client.request(&directory, locate).await
+            && let Ok(found) = awaiting.reply().await
+        {
+            return found;
+        }
+        assert!(
+            asked.elapsed() < Duration::from_secs(60),
+            "the directory never answered"
+        );
+    }
+}
+
+/// What makes a silo the holder of a grain in the directory.
+enum Hold {
+    /// In NATS: the session at this subject, which the claim names.
+    Session(String),
+    /// In etcd: the claim, which goes with the silo's lease.
+    Claim,
+}
+
+async fn ledger(server: &Server) -> jetstream::stream::Stream {
+    jetstream::new(server.connect().await)
+        .get_stream("teatro-directory")
+        .await
+        .unwrap()
+}
+
+/// Whether the record at `subject` of the directory in NATS stands: it was
+/// neither erased nor did it expire.
+async fn standing(server: &Server, subject: &str) -> bool {
+    ledger(server)
+        .await
+        .get_last_raw_message_by_subject(subject)
+        .await
+        .is_ok_and(|last| {
+            ["Teatro-Gone", "Nats-Marker-Reason"]
+                .iter()
+                .all(|header| last.headers.get(*header).is_none())
+        })
+}
+
+/// What makes the silo at `dead` the holder of tally `key`, if it is.
+async fn hold(
+    server: &Server,
+    shares: &Shares,
+    survivor: &Started,
+    key: u32,
+    dead: Peer,
+) -> Option<Hold> {
+    let Shares::Nats(_) = shares else {
+        return (located(survivor, key).await == Some(dead)).then_some(Hold::Claim);
+    };
+    let interface = Fingerprint::interface::<TallyApi>().get();
+    let claim = format!(
+        "teatro.directory.claim.{interface:016x}.k{}",
+        hex::encode(encoded(key))
+    );
+    let claim = ledger(server)
+        .await
+        .get_last_raw_message_by_subject(&claim)
+        .await
+        .ok()?;
+    let (session, peer) = claim.payload.split_first_chunk::<8>()?;
+    let mut buf = [0; 16];
+    let written = Postcard.encode(&dead, &mut buf).unwrap();
+    let session = format!(
+        "teatro.directory.session.{:016x}",
+        u64::from_be_bytes(*session)
+    );
+    let held = peer == &buf[..written] && standing(server, &session).await;
+    held.then_some(Hold::Session(session))
+}
+
+/// Whether what made the silo at `dead` the holder of tally `key` stands.
+async fn stands(server: &Server, survivor: &Started, key: u32, dead: Peer, hold: &Hold) -> bool {
+    match hold {
+        Hold::Session(session) => standing(server, session).await,
+        Hold::Claim => located(survivor, key).await == Some(dead),
+    }
+}
+
+/// A silo holding tally `key` dies, and `survivor` takes the grain over,
+/// though not before the directory let go of the silo that died. Tells
+/// whether the silo held the grain until it died: it lets go while alive
+/// when NATS answers too late for it to renew its lease, and then nothing
+/// was tested but that the survivor holds the grain. That takes a lease at
+/// least, since the silo started.
+async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, key: u32) -> bool {
+    let born = Instant::now();
     let (ready, set_up) = oneshot::channel();
     let (kill, die) = oneshot::channel();
     let (address, theirs) = (server.address(), shares());
-    let dying = std::thread::spawn(move || doomed(address, theirs, ready, die));
-    set_up.await.unwrap();
-    let mut survivor = Box::pin(start(server, plan(shares()))).await;
-    assert_eq!(ask(survivor.client, 4, Read {}).await, Ok((2, 0)));
+    let dying = std::thread::spawn(move || doomed(address, theirs, key, ready, die));
+    let dead = set_up.await.unwrap();
+    assert!(eventually(|| async { ask(survivor.client, key, Read {}).await == Ok((2, 0)) }).await);
     kill.send(()).unwrap();
     tokio::task::spawn_blocking(|| dying.join().unwrap())
         .await
         .unwrap();
-    assert!(
-        ask(survivor.client, 4, Read {}).await.is_err(),
-        "the grain was not on the silo that died"
-    );
+    let Some(hold) = hold(server, &shares(), survivor, key, dead).await else {
+        assert!(
+            born.elapsed() >= cluster().lease,
+            "the silo let go of tally {key} {:?} after it started",
+            born.elapsed()
+        );
+        assert!(eventually(|| async { ask(survivor.client, key, Read {}).await.is_ok() }).await);
+        return false;
+    };
+    let asked = Instant::now();
+    loop {
+        if let Ok(read) = ask(survivor.client, key, Read {}).await {
+            assert!(
+                !stands(server, survivor, key, dead, &hold).await,
+                "tally {key} was served while the silo that died still held it"
+            );
+            assert_eq!(read, (2, 0));
+            return true;
+        }
+        assert!(
+            asked.elapsed() < Duration::from_secs(60),
+            "the grain never moved"
+        );
+    }
+}
+
+/// [`dies`], until a silo died holding its grain. The survivor delivers
+/// the reminder the grain armed there, once or more: a firing goes out
+/// again when its turn was not confirmed in time. Tells the last grain the
+/// survivor took over, and how many it took.
+async fn survives(server: &Server, shares: impl Fn() -> Shares) -> (Started, u32, u32) {
+    let mut survivor = Box::pin(start(server, plan(shares()))).await;
+    let mut key = 4;
+    while !dies(server, &shares, &survivor, key).await {
+        eprintln!("the silo let go of tally {key} before it died: trying again");
+        assert!(key < 14, "no silo held its grain until it died");
+        key += 1;
+    }
     let _reminding = survivor.remind();
+    let reminded = |read| matches!(read, Ok((count, 0)) if count >= 12 && count % 10 == 2);
     assert!(
-        eventually(|| async { ask(survivor.client, 4, Read {}).await == Ok((12, 0)) }).await,
+        eventually(|| async { reminded(ask(survivor.client, key, Read {}).await) }).await,
         "{:?}",
-        ask(survivor.client, 4, Read {}).await
+        ask(survivor.client, key, Read {}).await
     );
-    assert_eq!(ask(survivor.client, 4, bump(1)).await, Ok(13));
-    survivor
+    let counted = |count| matches!(count, Ok(count) if count > 12 && count % 10 == 3);
+    let bumped = eventually(|| async {
+        counted(
+            ask(survivor.client, key, Read {})
+                .await
+                .map(|(count, _)| count),
+        ) || counted(ask(survivor.client, key, bump(1)).await)
+    });
+    assert!(
+        bumped.await,
+        "{:?}",
+        ask(survivor.client, key, Read {}).await
+    );
+    (survivor, key, key - 3)
 }
 
 #[rstest]
@@ -158,10 +325,8 @@ async fn grains_of_a_silo_that_died_go_on_elsewhere_with_etcd(
 
 /// How many claims are in the directory, standing or not.
 async fn claims(server: &Server) -> usize {
-    jetstream::new(server.connect().await)
-        .get_stream("teatro-directory")
+    ledger(server)
         .await
-        .unwrap()
         .info_with_subjects("teatro.directory.claim.>")
         .await
         .unwrap()
@@ -175,11 +340,12 @@ async fn grains_of_a_silo_that_died_go_on_elsewhere_with_nats_alone(
     #[future(awt)] nats: Option<Server>,
 ) {
     let Some(server) = nats else { return };
-    let _survivor = survives(&server, || Shares::Nats(1)).await;
+    let (_survivor, _, taken) = survives(&server, || Shares::Nats(1)).await;
+    let taken = usize::try_from(taken).unwrap();
     assert!(
-        eventually(|| async { claims(&server).await == 1 }).await,
+        eventually(|| async { claims(&server).await == taken }).await,
         "{} claims are left besides the survivor's",
-        claims(&server).await - 1
+        claims(&server).await - taken
     );
 }
 
