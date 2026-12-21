@@ -426,6 +426,8 @@ Sorted by how many of UC1–UC7 need them. "Where" says which layer owns it: R =
 
 \* UC2 needs identity only toward the ledger. Requirement 4 is the most urgent: these are concrete holes in today's ingress, found by reading it, and mTLS alone does not close them.
 
+**Replay (added by the owner, 2026-12-21; found by reading, nothing was run).** Today's frames can be replayed. A frame's header carries no sequence number, nonce or message identity, and its TTL is a duration that the receiving silo counts from the frame's arrival, so a captured frame sent again is fresh each time and its message runs again. TLS on a link stops an outsider on that link from replaying, but not a compromised peer, a relaying silo, or anything that stores frames (a persistent channel, a journal). Requirement 8 covers the remedy; it applies to every use case with an untrusted peer, not only 5, 6 and 7.
+
 ---
 
 ## 5. Recommendation
