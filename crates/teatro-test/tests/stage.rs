@@ -31,6 +31,8 @@ trait BellApi {
     fn ring(to: u8) -> u32;
     /// Count a ring without ringing, and without saving it.
     fn count();
+    /// Forget every ring, and the stored bell.
+    fn silence();
     /// Wait for ever.
     fn hang();
     /// Rings counted.
@@ -74,6 +76,18 @@ impl<C: Persist + Send> Handle<Count, C> for Bell {
     ) -> impl Future<Output = Result<(), Broken>> + Send {
         self.rings += 1;
         cx.persist(Persistence::Skip);
+        ready(Ok(()))
+    }
+}
+
+impl<C: Persist + Send> Handle<Silence, C> for Bell {
+    fn handle(
+        &mut self,
+        Silence: Silence,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<(), Broken>> + Send {
+        self.rings = 0;
+        cx.persist(Persistence::Clear);
         ready(Ok(()))
     }
 }
@@ -155,6 +169,24 @@ fn a_turn_chooses_how_it_is_persisted() {
     Stage::<Bell>::new(1)
         .on(Count)
         .persists(Persistence::Skip)
+        .run();
+}
+
+#[test]
+fn a_turn_can_clear_its_stored_grain() {
+    let mut stage = Stage::with(Bell { rings: 3 }, 1);
+
+    stage.on(Silence).persists(Persistence::Clear).run();
+
+    assert_eq!(stage.grain(), &Bell { rings: 0 });
+}
+
+#[test]
+#[should_panic(expected = "the turn persisted as Some(Clear), expected Some(Save)")]
+fn a_turn_expected_to_save_that_clears_fails_the_test() {
+    Stage::<Bell>::new(1)
+        .on(Silence)
+        .persists(Persistence::Save)
         .run();
 }
 
