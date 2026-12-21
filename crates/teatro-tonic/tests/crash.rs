@@ -341,15 +341,15 @@ async fn eventually<F: Future<Output = bool>>(check: impl FnMut() -> F) -> bool 
 }
 
 /// A silo that only calls tallies, one that hosted tally 4 until it
-/// crashed, and the command the first sent the second since.
+/// crashed, and the command the first sent the second since, which waits
+/// for a silo to take the tally over.
 struct Crashed {
     cloud: Started,
     /// The silo that crashed.
     edge: Started,
     /// What a silo that takes the place of the crashed one is made of.
     again: Plan,
-    /// The frame the cloud reported undelivered.
-    loss: Undeliverable<Peer>,
+    /// What the cloud reports undelivered.
     losses: UnboundedReceiver<Undeliverable<Peer>>,
     _files: Scratch,
     _server: EtcdServer,
@@ -360,7 +360,7 @@ const TALLY: u32 = 4;
 /// Have a silo save tally 4 at 1 and crash, then another send it a bump.
 async fn crashed(server: EtcdServer) -> Crashed {
     let files = Scratch::new("turso", &ScratchSetup::default()).unwrap();
-    let (reports, mut losses) = unbounded_channel();
+    let (reports, losses) = unbounded_channel();
     let (edge_reports, _edge_losses) = unbounded_channel();
     let cloud = start(Plan {
         endpoint: server.endpoint().to_owned(),
@@ -390,15 +390,11 @@ async fn crashed(server: EtcdServer) -> Crashed {
         .post(&GrainId::<TallyApi>::new(TALLY), Bump { by: 2 })
         .await;
     assert!(sent.is_ok(), "the command was handed back");
-    let reported = tokio::time::timeout(PATIENCE, losses.recv()).await;
-    assert!(reported.is_ok(), "the command was not reported undelivered");
-    let loss = reported.unwrap().unwrap();
     assert_eq!(holder(cloud.client, TALLY).await, Some(first.me.clone()));
     Crashed {
         cloud,
         edge: first,
         again: edge(),
-        loss,
         losses,
         _files: files,
         _server: server,
@@ -407,22 +403,29 @@ async fn crashed(server: EtcdServer) -> Crashed {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn commands_to_a_crashed_silo_are_reported_lost(#[future(awt)] etcd: Option<EtcdServer>) {
+async fn commands_to_a_crashed_silo_nobody_replaces_are_reported_unreachable(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
     let Some(server) = etcd else {
         return;
     };
-    let Crashed { cloud, loss, .. } = crashed(server).await;
+    let Crashed {
+        cloud, mut losses, ..
+    } = crashed(server).await;
+    let reported = tokio::time::timeout(PATIENCE * 2, losses.recv()).await;
+    assert!(reported.is_ok(), "the command was not reported undelivered");
+    let loss = reported.unwrap().unwrap();
 
     assert_eq!(loss.header.interface, Fingerprint::interface::<TallyApi>());
     assert_eq!(loss.header.message, Fingerprint::message::<Bump>());
     assert_eq!(loss.header.kind, Kind::Send);
     assert_eq!(loss.origin, cloud.me);
-    assert_eq!(loss.loss, Loss::Lost);
+    assert_eq!(loss.loss, Loss::Unreachable);
 }
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn commands_from_a_host_to_a_crashed_silo_are_reported_lost(
+async fn commands_from_a_host_to_a_crashed_silo_nobody_replaces_are_reported_unreachable(
     #[future(awt)] etcd: Option<EtcdServer>,
 ) {
     let Some(server) = etcd else {
@@ -454,12 +457,12 @@ async fn commands_from_a_host_to_a_crashed_silo_are_reported_lost(
         .post(&GrainId::<TallyApi>::new(TALLY), Bump { by: 2 })
         .await;
     assert!(sent.is_ok(), "the command was handed back");
-    let reported = tokio::time::timeout(PATIENCE, losses.recv()).await;
+    let reported = tokio::time::timeout(PATIENCE * 2, losses.recv()).await;
     assert!(reported.is_ok(), "the command was not reported undelivered");
     let loss = reported.unwrap().unwrap();
     assert_eq!(loss.header.kind, Kind::Send);
     assert_eq!(loss.origin, host.me);
-    assert_eq!(loss.loss, Loss::Lost);
+    assert_eq!(loss.loss, Loss::Unreachable);
     tokio::time::sleep(POLL_EVERY * 10).await;
     assert!(losses.try_recv().is_err(), "the command was reported twice");
 }
@@ -479,8 +482,8 @@ async fn commands_reach_the_silo_that_replaces_a_crashed_one(
 
     assert_ne!(second.me, crashed.edge.me);
     assert!(
-        eventually(|| async { ask(cloud, TALLY, Read).await == Ok(1) }).await,
-        "{:?}",
+        eventually(|| async { ask(cloud, TALLY, Read).await == Ok(3) }).await,
+        "the command sent while the silo was down did not reach the next one: {:?}",
         ask(cloud, TALLY, Read).await
     );
     assert_eq!(holder(cloud, TALLY).await, Some(second.me.clone()));
@@ -489,7 +492,7 @@ async fn commands_reach_the_silo_that_replaces_a_crashed_one(
         .await;
     assert!(sent.is_ok(), "the command was handed back");
     assert!(
-        eventually(|| async { ask(cloud, TALLY, Read).await == Ok(5) }).await,
+        eventually(|| async { ask(cloud, TALLY, Read).await == Ok(7) }).await,
         "{:?}",
         ask(cloud, TALLY, Read).await
     );

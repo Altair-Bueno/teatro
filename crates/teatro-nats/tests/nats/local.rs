@@ -3,7 +3,6 @@
 use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
-use std::time::Instant;
 
 use bytes::Bytes;
 use rstest::rstest;
@@ -412,9 +411,7 @@ async fn silos_on_one_thread_notice_peers_that_went_away(#[future(awt)] nats: Op
             assert_eq!(ask(caller.client, 7, bump(1)).await, Ok(1));
             host.hang_up.send(()).unwrap();
             host.serving.await.unwrap();
-            let asked = Instant::now();
             assert_eq!(ask(caller.client, 7, bump(1)).await, Err(NoReply));
-            assert!(asked.elapsed() < RESPONSE_TIMEOUT, "{:?}", asked.elapsed());
         })
         .await;
 }

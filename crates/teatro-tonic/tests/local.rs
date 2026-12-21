@@ -278,7 +278,7 @@ async fn calls_reach_grains_on_other_silos() {
 }
 
 #[tokio::test]
-async fn calls_to_an_earlier_incarnation_answer_no_reply_early() {
+async fn calls_to_an_earlier_incarnation_wait_until_their_time_ran_out() {
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
@@ -290,20 +290,28 @@ async fn calls_to_an_earlier_incarnation_answer_no_reply_early() {
             let (_, client, _losses) = start(&binding, Some(earlier));
             let asked = Instant::now();
             assert_eq!(double(client, 21).await, Err(NoReply));
-            assert!(asked.elapsed() < RESPONSE_TIMEOUT);
+            assert!(
+                asked.elapsed() >= RESPONSE_TIMEOUT / 2,
+                "{:?}",
+                asked.elapsed()
+            );
         })
         .await;
 }
 
 #[tokio::test]
-async fn calls_to_unreachable_silos_answer_no_reply_early() {
+async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
             let (_, client, _losses) = start(&binding, Some(nobody()));
             let asked = Instant::now();
             assert_eq!(double(client, 21).await, Err(NoReply));
-            assert!(asked.elapsed() < RESPONSE_TIMEOUT);
+            assert!(
+                asked.elapsed() >= RESPONSE_TIMEOUT / 2,
+                "{:?}",
+                asked.elapsed()
+            );
         })
         .await;
 }
@@ -316,7 +324,7 @@ async fn one_way_messages_links_could_not_carry_are_reported() {
             let (me, client, mut losses) = start(&binding, Some(nobody()));
             let doubler = GrainId::<DoublerApi>::new(1);
             client.post_local(&doubler, Double(21)).await.unwrap();
-            let lost = timeout(RESPONSE_TIMEOUT, losses.recv())
+            let lost = timeout(RESPONSE_TIMEOUT * 2, losses.recv())
                 .await
                 .unwrap()
                 .unwrap();

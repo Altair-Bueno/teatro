@@ -123,7 +123,7 @@ async fn one_way_messages_follow_grains_whose_silo_went_away(#[future(awt)] nats
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_way_messages_to_a_silo_that_crashed_are_reported_lost(
+async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
     #[future(awt)] nats: Option<Server>,
     #[values(false, true)] left_hosts: bool,
 ) {
@@ -164,12 +164,18 @@ async fn one_way_messages_to_a_silo_that_crashed_are_reported_lost(
         .post(&GrainId::<TallyApi>::new(4), bump(3))
         .await;
     assert!(sent.is_ok(), "the message was refused");
-    let lost = tokio::time::timeout(RESPONSE_TIMEOUT, rx.recv())
+    let sent_at = Instant::now();
+    let lost = tokio::time::timeout(RESPONSE_TIMEOUT * 2, rx.recv())
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        sent_at.elapsed() >= RESPONSE_TIMEOUT / 2,
+        "{:?}",
+        sent_at.elapsed()
+    );
     assert_eq!(lost.header.kind, Kind::Send);
-    assert_eq!(lost.loss, Loss::Lost);
+    assert_eq!(lost.loss, Loss::Unreachable);
     assert_eq!(lost.origin, left.me);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rx.try_recv().is_err(), "the message was reported twice");
@@ -203,7 +209,7 @@ async fn frames_links_could_not_carry_are_reported(#[future(awt)] nats: Option<S
         interface: Fingerprint::interface::<TallyApi>(),
         version: TallyApi::VERSION,
         message: Fingerprint::message::<Bump>(),
-        kind: Kind::NoOutcome,
+        kind: Kind::Reply(7),
         ttl: None,
         hops: 0,
         trace: None,
