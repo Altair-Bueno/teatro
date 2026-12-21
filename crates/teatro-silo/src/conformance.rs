@@ -3528,6 +3528,7 @@ pub enum Role {
 struct Wires<B: Binding> {
     left: KitFrames<B>,
     right: KitFrames<B>,
+    third: Option<KitFrames<B>>,
 }
 
 /// How the suite's silos join their cluster.
@@ -3645,7 +3646,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             )
         });
         let tick_hosts = TickHosts::laid_out(&mut boot, me, tuning.ticks);
-        let peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
+        let mut peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
+        peers.extend(wires.third.clone().map(|third| (THIRD, third)));
         let link = KitLink::<B>::new(me, peers);
         let link = match hold {
             Some(hold) => link.holding(hold.clone()),
@@ -3917,6 +3919,7 @@ fn steered_cluster<H: Harness>(
     let wires = Wires {
         left: to_left,
         right: to_right,
+        third: None,
     };
     let joint = Joint {
         wires: &wires,
@@ -5401,13 +5404,27 @@ type KitInbox<B> = <<B as Binding>::Channels as Channels>::Receiver<(KitWired, K
 /// The suite's [`LEFT`] silo, hosting counters and started, and the
 /// frames it sends to [`RIGHT`], which no silo reads.
 fn lone<H: Harness>(binding: H::Binding) -> (&'static Kit<H::Binding>, KitInbox<H::Binding>) {
+    let (left, right_frames, _) = watched::<H>(binding);
+    (left, right_frames)
+}
+
+/// The suite's [`LEFT`] silo, the frames it sends to [`RIGHT`], and those
+/// it sends to [`THIRD`].
+type Watched<B> = (&'static Kit<B>, KitInbox<B>, KitInbox<B>);
+
+/// [`lone`], also reaching [`THIRD`]: the frames [`LEFT`] sends to
+/// [`RIGHT`], then those it sends to [`THIRD`], which no silo reads either.
+fn watched<H: Harness>(binding: H::Binding) -> Watched<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let (to_third, third_frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let wires = Wires {
         left: to_left,
         right: to_right,
+        third: Some(to_third),
     };
     let joint = Joint {
         wires: &wires,
@@ -5422,7 +5439,7 @@ fn lone<H: Harness>(binding: H::Binding) -> (&'static Kit<H::Binding>, KitInbox<
         "the binding refused a suite grain"
     );
     Kit::read(left, left_frames, None);
-    (left, right_frames)
+    (left, right_frames, third_frames)
 }
 
 /// A frame from [`RIGHT`] of `kind` for counter `key`, as interface `I`
@@ -5657,6 +5674,161 @@ pub async fn calls_the_holder_never_received_answer_no_outcome<H: Harness>(bindi
         ask::<_, CounterApi, _>(right, 46, LastReport).await
     );
     assert_eq!(count(right, 45).await, Ok(0));
+}
+
+/// A silo of the suite's cluster that only [`watched`] reaches, through a
+/// wire the test reads.
+const THIRD: KitPeer = 4;
+
+/// A peer that sends the suite's silos frames nobody asked it for.
+const HOSTILE: KitPeer = 5;
+
+/// The frame of the next call [`LEFT`] sends down `right` or `third`,
+/// within the response timeout, and the peer it went to: that peer takes
+/// it.
+async fn next_call<B: Binding>(
+    binding: &B,
+    right: &mut KitInbox<B>,
+    third: &mut KitInbox<B>,
+) -> Option<(KitPeer, KitFrame)> {
+    let until = binding.now().saturating_add(RESPONSE_TIMEOUT);
+    while binding.now() < until {
+        for (peer, wire) in [(RIGHT, &mut *right), (THIRD, &mut *third)] {
+            if let Some((Receive { frame, .. }, receipt)) = B::Channels::try_recv(wire) {
+                let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+                return Some((peer, frame));
+            }
+        }
+        binding.sleep(Duration::from_millis(5)).await;
+    }
+    None
+}
+
+/// The reply `value` to the call in `call`, under its correlation id moved
+/// on by `shift`; `None` when `call` is no call.
+fn reply_to(call: &KitFrame, shift: u64, value: u32) -> Option<KitFrame> {
+    let Kind::Call(id) = call.header.kind else {
+        return None;
+    };
+    let mut payload = alloc::vec![0; 4];
+    value.write(&mut payload)?;
+    let kind = Kind::Reply(id.wrapping_add(shift));
+    Some(Frame {
+        header: Header {
+            kind,
+            ttl: None,
+            hops: 0,
+            ..call.header
+        },
+        key: Vec::new(),
+        payload,
+        continuation: None,
+        peer: None,
+    })
+}
+
+/// Answer the next call [`LEFT`] sends to [`RIGHT`] or [`THIRD`] with
+/// `value`, from the peer it went to, and tell which peer that was.
+async fn answer_next<B: Binding>(
+    binding: &B,
+    left: &'static Kit<B>,
+    (right, third): (&mut KitInbox<B>, &mut KitInbox<B>),
+    value: u32,
+) -> Option<KitPeer> {
+    let (peer, call) = next_call(binding, right, third).await?;
+    let reply = reply_to(&call, 0, value)?;
+    Client::new(left).receive_local(peer, reply).await.ok()?;
+    Some(peer)
+}
+
+/// The notice from `from` that counter `key` lives on `holder`, handed to
+/// `silo`, and a moment for the silo to act on it.
+async fn moved_notice<B: Binding>(
+    binding: &B,
+    silo: &'static Kit<B>,
+    from: KitPeer,
+    key: u32,
+    holder: KitPeer,
+) {
+    let header =
+        raw::<CounterApi>(key, Fingerprint::message::<Add>(), Kind::Send, Vec::new()).header;
+    let notice = Frame::moved(header, counter_key(key), Vec::new(), holder);
+    let received = Client::new(silo).receive_local(from, notice).await;
+    assert!(received.is_ok(), "the ingress refused the notice");
+    binding.sleep(Duration::from_millis(20)).await;
+}
+
+/// [`LEFT`] of [`watched`], having called counter `key` on [`RIGHT`], which
+/// the directory names for it, so that it knows where the counter lives.
+async fn located_on_right<B: Binding + SpawnLocal>(
+    binding: &B,
+    left: &'static Kit<B>,
+    wires: (&mut KitInbox<B>, &mut KitInbox<B>),
+    key: u32,
+) {
+    let client = Client::new(left);
+    claim_as(client, RIGHT, key).await;
+    let asked = ask::<_, CounterApi, _>(client, key, Add(1));
+    let answered = answer_next(binding, left, wires, 7);
+    assert_eq!(join(asked, answered).await, (Ok(7), Some(RIGHT)));
+}
+
+/// A notice that a grain moved, from a silo that was never asked about it,
+/// changes nothing: the silo still places the grain itself.
+pub async fn moved_notices_for_grains_never_asked_about_are_ignored<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, mut right, mut third) = watched::<H>(binding.clone());
+    moved_notice(&binding, left, HOSTILE, 61, RIGHT).await;
+    let asked = ask::<_, CounterApi, _>(Client::new(left), 61, Add(1));
+    let answered = answer_next(&binding, left, (&mut right, &mut third), 7);
+    assert_eq!(join(asked, answered).await, (Ok(1), None));
+}
+
+/// A notice that a grain moved, from a silo other than the one known to
+/// hold it, changes nothing: calls still go to the holder.
+pub async fn moved_notices_from_silos_not_holding_the_grain_are_ignored<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, mut right, mut third) = watched::<H>(binding.clone());
+    located_on_right(&binding, left, (&mut right, &mut third), 62).await;
+    moved_notice(&binding, left, THIRD, 62, THIRD).await;
+    let asked = ask::<_, CounterApi, _>(Client::new(left), 62, Add(1));
+    let answered = answer_next(&binding, left, (&mut right, &mut third), 8);
+    assert_eq!(join(asked, answered).await, (Ok(8), Some(RIGHT)));
+}
+
+/// A notice that a grain moved, from the silo known to hold it, sends the
+/// next calls to the silo it names.
+pub async fn moved_notices_from_the_holder_redirect_calls<H: Harness>(binding: H::Binding) {
+    let (left, mut right, mut third) = watched::<H>(binding.clone());
+    located_on_right(&binding, left, (&mut right, &mut third), 63).await;
+    moved_notice(&binding, left, RIGHT, 63, THIRD).await;
+    let asked = ask::<_, CounterApi, _>(Client::new(left), 63, Add(1));
+    let answered = answer_next(&binding, left, (&mut right, &mut third), 8);
+    assert_eq!(join(asked, answered).await, (Ok(8), Some(THIRD)));
+}
+
+/// A reply under a correlation id the silo awaits no call for is dropped:
+/// the call awaiting another id still gets its own reply.
+pub async fn replies_to_calls_never_made_are_dropped<H: Harness>(binding: H::Binding) {
+    let (left, mut right, _third) = watched::<H>(binding.clone());
+    let client = Client::new(left);
+    claim_as(client, RIGHT, 64).await;
+    let asked = ask::<_, CounterApi, _>(client, 64, Add(1));
+    let answered = async {
+        let mut nowhere = <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::ONE).1;
+        let (_, call) = next_call(&binding, &mut right, &mut nowhere).await?;
+        let stranger = reply_to(&call, 1, 99)?;
+        Client::new(left)
+            .receive_local(HOSTILE, stranger)
+            .await
+            .ok()?;
+        binding.sleep(Duration::from_millis(20)).await;
+        let reply = reply_to(&call, 0, 7)?;
+        Client::new(left).receive_local(RIGHT, reply).await.ok()
+    };
+    assert_eq!(join(asked, answered).await, (Ok(7), Some(())));
 }
 
 /// The suite's two silos, [`RIGHT`] hosting counters whose mailboxes hold
@@ -6344,6 +6516,10 @@ macro_rules! conformance_tests {
             undelivered_one_way_frames_reach_the_new_holder,
             undelivered_one_way_frames_reach_the_new_holder_from_hosts,
             calls_the_holder_never_received_answer_no_outcome,
+            moved_notices_for_grains_never_asked_about_are_ignored,
+            moved_notices_from_silos_not_holding_the_grain_are_ignored,
+            moved_notices_from_the_holder_redirect_calls,
+            replies_to_calls_never_made_are_dropped,
             remote_senders_wait_for_slow_grains,
             remote_grains_that_stay_busy_hand_messages_back,
             places_are_kept_per_peer_and_come_back_when_dropped,
