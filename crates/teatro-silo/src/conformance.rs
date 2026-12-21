@@ -1089,21 +1089,61 @@ struct TickHosts<B: Binding> {
     tick_counters: Host<TickCounters, Kit<B>>,
 }
 
+/// Where the grains of [`Ticks`] live in the suite's cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickLayout {
+    /// Every silo hosts every tick grain, and its fanout knows
+    /// [`TickCounters`].
+    Everywhere,
+    /// [`LEFT`] alone hosts streams, and [`RIGHT`] alone hosts
+    /// [`TickCounters`], which the fanout of [`LEFT`] knows.
+    SubscribersRight,
+    /// [`SubscribersRight`](Self::SubscribersRight), but the fanout of
+    /// [`LEFT`] does not know [`TickCounters`].
+    SubscribersUnknownLeft,
+}
+
+impl TickLayout {
+    /// Whether silo `me` hosts streams.
+    fn streams(self, me: KitPeer) -> bool {
+        self == Self::Everywhere || me == LEFT
+    }
+
+    /// Whether silo `me` hosts [`TickCounters`].
+    fn counters(self, me: KitPeer) -> bool {
+        self == Self::Everywhere || me == RIGHT
+    }
+}
+
 impl<B: Binding + SpawnLocal> TickHosts<B> {
     fn new(boot: &mut Boot<Kit<B>>) -> Self {
+        Self::laid_out(boot, LEFT, TickLayout::Everywhere)
+    }
+
+    /// The tick grains of silo `me` in a cluster laid out as `layout` says.
+    fn laid_out(boot: &mut Boot<Kit<B>>, me: KitPeer, layout: TickLayout) -> Self {
         let config = HostConfig::default;
+        let fanout = Fanout::<Ticks, Kit<B>, LocalTask>::default();
+        let fanout = if layout == TickLayout::SubscribersUnknownLeft && me == LEFT {
+            fanout
+        } else {
+            fanout.knowing::<CounterApi, Heard>()
+        };
         Self {
             ticks: local::pin_all(boot, config(), Publisher::<Ticks>::default()),
-            tick_streams: local::host_virtual::<Stream<Ticks>, _>(boot, config()),
-            tick_fanout: local::pin_all(
-                boot,
-                config(),
-                Fanout::<Ticks, Kit<B>, LocalTask>::default().knowing::<CounterApi, Heard>(),
-            ),
-            tick_counters: local::host_virtual::<Subscribers<Ticks, CounterApi, Heard>, _>(
-                boot,
-                config(),
-            ),
+            tick_streams: if layout.streams(me) {
+                local::host_virtual::<Stream<Ticks>, _>(boot, config())
+            } else {
+                local::host_remote::<StreamApi<Ticks>, _>(boot, config())
+            },
+            tick_fanout: local::pin_all(boot, config(), fanout),
+            tick_counters: if layout.counters(me) {
+                local::host_virtual::<Subscribers<Ticks, CounterApi, Heard>, _>(boot, config())
+            } else if layout == TickLayout::SubscribersRight {
+                local::host_remote::<TickCounters, _>(boot, config())
+            } else {
+                Host::nothing()
+            },
         }
     }
 }
@@ -3207,14 +3247,51 @@ struct Tuning {
     tight: Tight,
     /// How many deferred turns of a counter trigger a save.
     defer_turns: Capacity,
+    /// Where the grains of [`Ticks`] live.
+    ticks: TickLayout,
+    /// How many times a topic item is offered.
+    delivery_attempts: Capacity,
 }
 
 impl Tuning {
-    /// Everything unbounded, and no deferred turn.
+    /// Everything unbounded, no deferred turn, and every tick grain on every
+    /// silo.
     const LOOSE: Self = Self {
         tight: Tight::LOOSE,
         defer_turns: Capacity::Unbounded,
+        ticks: TickLayout::Everywhere,
+        delivery_attempts: Capacity::from_const(10),
     };
+
+    /// The settings of a silo tuned so: the suite's response timeout, and
+    /// short waits between attempts to deliver a topic item.
+    fn silo(&self) -> SiloConfig {
+        SiloConfig::builder()
+            .response_timeout(RESPONSE_TIMEOUT)
+            .delivery_attempts(self.delivery_attempts)
+            .delivery_retry_every(Duration::from_millis(10))
+            .delivery_retry_max(Duration::from_millis(40))
+            .delivery_retry_jitter(false)
+            .build()
+    }
+}
+
+/// What a silo's link reader does with a frame, as its test plans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mishap {
+    /// The frame never reaches the silo, and its sender never hears of it.
+    Lose,
+    /// The silo declines the frame, as one whose grain had no room for it.
+    Refuse,
+}
+
+/// How a test steers the requests of one interface that a silo reads: each
+/// one is told to the test on `seen`, and meets the next mishap planned on
+/// `plans`, if there is one.
+struct Steer<B: Binding> {
+    interface: Fingerprint,
+    plans: <B::Channels as Channels>::Receiver<Mishap>,
+    seen: <B::Channels as Channels>::Sender<Kind>,
 }
 
 /// A host of `I` reaching the pinned grains `other` holds, or `own` when
@@ -3267,7 +3344,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                 KitStore::<Subscribers<Ticks, CounterApi, Heard>>::default(),
             )
         });
-        let tick_hosts = TickHosts::new(&mut boot);
+        let tick_hosts = TickHosts::laid_out(&mut boot, me, tuning.ticks);
         let peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
         let link = KitLink::<B>::new(me, peers);
         let link = match hold {
@@ -3290,8 +3367,12 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         if role == Role::Host {
             local::expose::<CounterApi, Self>(&mut exposed);
         }
-        local::expose::<StreamApi<Ticks>, Self>(&mut exposed);
-        local::expose::<TickCounters, Self>(&mut exposed);
+        if tuning.ticks.streams(me) {
+            local::expose::<StreamApi<Ticks>, Self>(&mut exposed);
+        }
+        if tuning.ticks.counters(me) {
+            local::expose::<TickCounters, Self>(&mut exposed);
+        }
         let joining = Joining {
             me,
             codec: KitCodec,
@@ -3304,9 +3385,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let network = local::network(&mut boot, joining, exposed);
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
-            config: SiloConfig::builder()
-                .response_timeout(RESPONSE_TIMEOUT)
-                .build(),
+            config: tuning.silo(),
             spawner: local::spawner(
                 &mut boot,
                 HostConfig::builder().mailbox(tuning.tight.spawner).build(),
@@ -3339,12 +3418,28 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
     }
 
     /// Deliver every frame arriving on `frames` to `silo`, each in a task
-    /// of its own that tells the frame's sender whether the silo took it.
-    fn read(silo: &'static Self, mut frames: KitInbox<B>) {
+    /// of its own that tells the frame's sender whether the silo took it,
+    /// unless `steer` plans a mishap for it.
+    fn read(silo: &'static Self, mut frames: KitInbox<B>, mut steer: Option<Steer<B>>) {
         let reading: LocalTask = Box::pin(async move {
             while let Some((Receive { from, frame }, receipt)) =
                 B::Channels::recv(&mut frames).await
             {
+                let steered = steer.as_mut().filter(|steer| {
+                    steer.interface == frame.header.interface
+                        && matches!(frame.header.kind, Kind::Call(_) | Kind::Delivery)
+                });
+                if let Some(steer) = steered {
+                    let _test_gone = B::Channels::try_send(&steer.seen, frame.header.kind);
+                    match B::Channels::try_recv(&mut steer.plans) {
+                        Some(Mishap::Lose) => continue,
+                        Some(Mishap::Refuse) => {
+                            let _sender_gone = B::Channels::try_send(&receipt, false);
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
                 let taking: LocalTask = Box::pin(async move {
                     let taken = Client::new(silo).receive_local(from, frame).await.is_ok();
                     let _sender_gone = B::Channels::try_send(&receipt, taken);
@@ -3461,12 +3556,31 @@ fn tight_cluster<H: Harness>(
 /// holding its calls at `hold`, when given.
 fn tuned_cluster<H: Harness>(
     binding: H::Binding,
-    (left, right): (Role, Role),
+    roles: (Role, Role),
     idle: Option<Duration>,
     config: ClusterConfig,
     tuning: Tuning,
     saves: Option<SaveGate<H::Binding>>,
     hold: Option<KitHold<H::Binding>>,
+) -> Pair<H::Binding> {
+    let gates = (saves, hold, None);
+    steered_cluster::<H>(binding, roles, idle, config, tuning, gates)
+}
+
+/// The gates of [`steered_cluster`]: where the counters' store holds saves,
+/// where the links of [`LEFT`] hold its calls, and how [`RIGHT`] reads the
+/// frames from [`LEFT`], each when given.
+type Gates<B> = (Option<SaveGate<B>>, Option<KitHold<B>>, Option<Steer<B>>);
+
+/// [`tuned_cluster`], [`RIGHT`] also reading the frames from [`LEFT`] as the
+/// steer of `gates` says, when given.
+fn steered_cluster<H: Harness>(
+    binding: H::Binding,
+    (left, right): (Role, Role),
+    idle: Option<Duration>,
+    config: ClusterConfig,
+    tuning: Tuning,
+    (saves, hold, steer): Gates<H::Binding>,
 ) -> Pair<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
@@ -3498,8 +3612,8 @@ fn tuned_cluster<H: Harness>(
     let Ok(running) = started else {
         unreachable!("asserted above");
     };
-    Kit::read(l, left_frames);
-    Kit::read(r, right_frames);
+    Kit::read(l, left_frames, None);
+    Kit::read(r, right_frames, steer);
     (l, r, running)
 }
 
@@ -3889,6 +4003,146 @@ pub async fn subscribers_hear_items_from_other_silos<H: Harness>(binding: H::Bin
     assert_eq!(count(right, 48).await, Ok(5));
 }
 
+/// The suite's two silos, [`LEFT`] reaching counters and [`RIGHT`] hosting
+/// them, with the grains of [`Ticks`] laid out as `ticks` says and items
+/// offered at most `attempts` times; and where the test plans mishaps for
+/// the requests to [`TickCounters`] that [`RIGHT`] reads, and hears of each
+/// such request. Counter 61 on [`RIGHT`] listens to stream 21, whose grain
+/// lives on [`LEFT`].
+async fn handing_over<H: Harness>(
+    binding: H::Binding,
+    ticks: TickLayout,
+    attempts: usize,
+) -> (
+    Client<Kit<H::Binding>>,
+    Client<Kit<H::Binding>>,
+    <<H::Binding as Binding>::Channels as Channels>::Sender<Mishap>,
+    <<H::Binding as Binding>::Channels as Channels>::Receiver<Kind>,
+) {
+    let (plan, plans) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (seen, crossed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let steer = Steer {
+        interface: Fingerprint::interface::<TickCounters>(),
+        plans,
+        seen,
+    };
+    let tuning = Tuning {
+        ticks,
+        delivery_attempts: Capacity::from_const(attempts),
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Remote, Role::Host);
+    let config = ClusterConfig::default();
+    let (left, right, _running) = steered_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        config,
+        tuning,
+        (None, None, Some(steer)),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, 61, Listen { stream: 21 }).await,
+        Ok(true)
+    );
+    let stream = Locate::new(
+        Fingerprint::interface::<StreamApi<Ticks>>(),
+        StreamApi::<Ticks>::VERSION,
+        counter_key(21),
+    );
+    assert_eq!(directory(left, stream).await, Ok(Some(LEFT)));
+    (left, right, plan, crossed)
+}
+
+/// Take every kind of request that crossed so far from `crossed` into
+/// `kinds`.
+fn crossed<B: Binding>(
+    crossed: &mut <B::Channels as Channels>::Receiver<Kind>,
+    kinds: &mut Vec<Kind>,
+) -> usize {
+    while let Some(kind) = B::Channels::try_recv(crossed) {
+        kinds.push(kind);
+    }
+    kinds.len()
+}
+
+/// An item published on [`LEFT`] for subscribers that only [`RIGHT`] hosts,
+/// laid out as `ticks` says, reaches them although the first attempt to
+/// hand it to [`RIGHT`] meets `mishap`.
+async fn handed_over_after<H: Harness>(binding: H::Binding, ticks: TickLayout, mishap: Mishap) {
+    let (left, right, plan, mut seen) = handing_over::<H>(binding.clone(), ticks, 10).await;
+    assert!(
+        <H::Binding as Binding>::Channels::try_send(&plan, mishap).is_ok(),
+        "the reader stopped"
+    );
+    tick(left, 21, 3).await;
+    let mut kinds = Vec::new();
+    let heard = eventually(&binding, || async { count(right, 61).await == Ok(3) }).await;
+    let attempts = crossed::<H::Binding>(&mut seen, &mut kinds);
+    assert!(heard, "{:?} after {kinds:?}", count(right, 61).await);
+    assert!(attempts >= 2, "{kinds:?}");
+}
+
+/// An item for subscribers of a type that the publishing silo does not
+/// know reaches them on the silo hosting them although the first attempt
+/// to hand it over is lost on the way.
+pub async fn items_for_unknown_subscribers_are_handed_over_again_when_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    handed_over_after::<H>(binding, TickLayout::SubscribersUnknownLeft, Mishap::Lose).await;
+}
+
+/// An item for subscribers of a type that the publishing silo does not
+/// know reaches them on the silo hosting them although that silo declines
+/// the first attempt to hand it over.
+pub async fn items_for_unknown_subscribers_are_handed_over_again_when_refused<H: Harness>(
+    binding: H::Binding,
+) {
+    handed_over_after::<H>(binding, TickLayout::SubscribersUnknownLeft, Mishap::Refuse).await;
+}
+
+/// An item for subscribers of a type that the publishing silo knows but
+/// does not host reaches them on the silo hosting them although the first
+/// attempt to hand it over is lost on the way.
+pub async fn items_for_remote_subscribers_are_handed_over_again_when_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    handed_over_after::<H>(binding, TickLayout::SubscribersRight, Mishap::Lose).await;
+}
+
+/// An item for subscribers of a type that the publishing silo does not
+/// know is handed over as many times as the silo's delivery attempts allow,
+/// and no more, when every attempt is lost.
+pub async fn items_for_unknown_subscribers_are_given_up_after_every_attempt<H: Harness>(
+    binding: H::Binding,
+) {
+    const ATTEMPTS: usize = 3;
+    let ticks = TickLayout::SubscribersUnknownLeft;
+    let (left, right, plan, mut seen) = handing_over::<H>(binding.clone(), ticks, ATTEMPTS).await;
+    for _attempt in 0..=ATTEMPTS {
+        assert!(
+            <H::Binding as Binding>::Channels::try_send(&plan, Mishap::Lose).is_ok(),
+            "the reader stopped"
+        );
+    }
+    tick(left, 21, 3).await;
+    let mut kinds = Vec::new();
+    let tried = eventually(&binding, || {
+        ready(crossed::<H::Binding>(&mut seen, &mut kinds) >= ATTEMPTS)
+    })
+    .await;
+    assert!(tried, "{kinds:?}");
+    binding.sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        crossed::<H::Binding>(&mut seen, &mut kinds),
+        ATTEMPTS,
+        "{kinds:?}"
+    );
+    assert_eq!(count(right, 61).await, Ok(0));
+}
+
 /// A drained silo withdraws its advertisements, so the directory places
 /// no more grains on it.
 pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H::Binding) {
@@ -4128,7 +4382,7 @@ fn lone<H: Harness>(binding: H::Binding) -> (&'static Kit<H::Binding>, KitInbox<
         boot.start(left).is_ok(),
         "the binding refused a suite grain"
     );
-    Kit::read(left, left_frames);
+    Kit::read(left, left_frames, None);
     (left, right_frames)
 }
 
@@ -4778,6 +5032,10 @@ macro_rules! conformance_tests {
             periodic_timers_reach_grains_on_other_silos,
             stopped_timers_stay_silent_across_silos,
             subscribers_hear_items_from_other_silos,
+            items_for_unknown_subscribers_are_handed_over_again_when_lost,
+            items_for_unknown_subscribers_are_handed_over_again_when_refused,
+            items_for_remote_subscribers_are_handed_over_again_when_lost,
+            items_for_unknown_subscribers_are_given_up_after_every_attempt,
             undecodable_calls_answer_no_reply,
             undecodable_one_way_frames_are_dropped,
             one_way_frames_the_holder_never_received_are_lost,
