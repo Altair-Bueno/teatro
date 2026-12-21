@@ -601,6 +601,9 @@ macro_rules! flavor {
             /// fenced peer refused it. While this silo is fenced, a frame
             /// from a peer is declined with how long until its claims lapse,
             /// and any other waits for them to lapse, until its deadline.
+            /// A frame whose grain this silo remembers on the silo it came
+            /// from is not sent back there: this silo distrusts that
+            /// location and asks again where the grain lives.
             fn inbound<I, S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -654,9 +657,8 @@ macro_rules! flavor {
                             },
                         )
                         .await;
-                        let refusal = match delivered {
-                            Ok(()) => return took(receipt),
-                            Err(refusal) => refusal,
+                        let Err(refusal) = delivered else {
+                            return took(receipt);
                         };
                         (key, value) = match refusal {
                             delivery::Refusal::Remote(holder, at, (request, sink)) if retried => {
@@ -679,6 +681,7 @@ macro_rules! flavor {
                                 }
                                 (at, (request, sink))
                             }
+                            delivery::Refusal::Remote(holder, at, value) if !fresh && holder == origin => (at, value),
                             delivery::Refusal::Remote(holder, _, _)
                                 if header.kind == Kind::Send && header.hops > 0 && holder == peer =>
                             {
