@@ -103,6 +103,6 @@ fn debug_hides_the_key() {
 #[test]
 fn a_hundred_thousand_draws_never_repeat() {
     let mut draws = SEED.draws(Domain::CallId);
-    let drawn: HashSet<u64> = (0..100_000).map(|_| draws.draw()).collect();
-    assert_eq!(drawn.len(), 100_000);
+    let ids: HashSet<u64> = (0..100_000).map(|_| draws.draw()).collect();
+    assert_eq!(ids.len(), 100_000);
 }

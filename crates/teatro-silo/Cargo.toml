@@ -24,6 +24,7 @@ futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"], optional = true }
 serde = { workspace = true, features = ["alloc", "derive"], optional = true }
+siphasher = { workspace = true }
 tracing = { workspace = true, features = ["attributes"], optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 

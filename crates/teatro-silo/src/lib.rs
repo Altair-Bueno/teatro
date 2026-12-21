@@ -125,6 +125,7 @@ pub mod reexport {
     pub use teatro::system::TimerApi;
     pub use teatro::system::TopicApi;
 }
+mod seed;
 mod spawner;
 mod store;
 mod stored;
@@ -243,6 +244,9 @@ pub use host::StandingSender;
 pub use host::Stop;
 pub use host::Stopper;
 pub use placement::Placed;
+pub use seed::Domain;
+pub use seed::Draws;
+pub use seed::Seed;
 pub use spawner::Refused;
 pub use spawner::Spawner;
 pub use store::MemoryStore;
