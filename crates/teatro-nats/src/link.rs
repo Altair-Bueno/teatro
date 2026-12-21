@@ -55,7 +55,7 @@ use crate::wire::encode;
 /// has no reply, a one-way message is looked up and delivered again, and the
 /// silo forgets that the grain lived there. A peer that does not answer in
 /// time may still have taken the frame, so that one is reported lost and not
-/// sent again.
+/// sent again, and the silo forgets that the grain lived there too.
 ///
 /// It serves silos hosting grains on any thread, pinned with
 /// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned

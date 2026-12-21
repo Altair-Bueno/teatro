@@ -250,8 +250,9 @@ impl Fate {
     /// time: once it ran out, a call learns it has no reply, and anything
     /// else is [lost to the fence](Loss::Fenced), or
     /// [unreachable](Loss::Unreachable). A peer that no longer holds the
-    /// grain is forgotten. Otherwise a call learns it has no reply, a
-    /// one-way message `to` declined is [refused](Loss::Refused), as `to`
+    /// grain is forgotten, and so is one that may never have received a
+    /// request, so that the next one asks the directory. Otherwise a call
+    /// learns it has no reply, a one-way message `to` declined is [refused](Loss::Refused), as `to`
     /// holds its grain and it has nowhere else to go, and one that may
     /// have arrived is [lost](Loss::Lost). `empty` is an empty buffer.
     #[must_use]
@@ -268,7 +269,11 @@ impl Fate {
             return aftermath;
         }
         let header = frame.header;
-        if self == Self::Gone {
+        let for_grain = matches!(
+            header.kind,
+            Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome
+        );
+        if self == Self::Gone || (self == Self::Unknown && for_grain) {
             aftermath.forget = Some((
                 to.clone(),
                 Frame::moved(header, frame.key.clone(), empty.clone(), me.clone()),
@@ -281,10 +286,7 @@ impl Fate {
             Self::Arrived | Self::Declined | Self::Unknown => None,
         };
         if let Some((wait, loss)) = retried
-            && matches!(
-                header.kind,
-                Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome
-            )
+            && for_grain
         {
             match frame.aged(elapsed) {
                 Some(frame) => {
