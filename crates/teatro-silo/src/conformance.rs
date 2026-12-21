@@ -177,6 +177,9 @@ pub const UNREADABLE: u32 = 13;
 /// Key of the counter whose first write after `Activated` conflicts.
 pub const CONFLICTING: u32 = 14;
 
+/// Key of the counter whose stored value cannot be cleared.
+pub const UNCLEARABLE: u32 = 18;
+
 /// Key of the only bus the suite pins.
 pub const BUS: u32 = 1;
 
@@ -242,6 +245,9 @@ pub trait CounterApi {
     fn stash(n: u32) -> u32;
     /// Suite message `kit.counter.note`.
     fn note(n: u32) -> u32;
+    /// Suite message `kit.counter.erase`: delete the stored counter, and
+    /// reply with the count the activation keeps.
+    fn erase() -> u32;
     /// Suite message `kit.counter.slow`.
     #[query]
     fn slow(duration: Duration) -> u32;
@@ -338,6 +344,13 @@ impl<C: Persist> LocalHandle<Note, C> for Counter {
     fn handle(&mut self, Note { n }: Note, cx: &mut C) -> impl Future<Output = Result<u32, ()>> {
         self.count += n;
         cx.persist(Persistence::Defer);
+        ready(Ok(self.count))
+    }
+}
+
+impl<C: Persist> LocalHandle<Erase, C> for Counter {
+    fn handle(&mut self, Erase: Erase, cx: &mut C) -> impl Future<Output = Result<u32, ()>> {
+        cx.persist(Persistence::Clear);
         ready(Ok(self.count))
     }
 }
@@ -508,9 +521,10 @@ impl<C> LocalQuery<LastReport, C> for Counter {
     }
 }
 
-/// Stores grains of type `G` in memory; loads of [`UNREADABLE`] fail and
-/// the second save of [`CONFLICTING`] conflicts: the first write turn after
-/// the `Activated` turn of its first activation.
+/// Stores grains of type `G` in memory; loads of [`UNREADABLE`] fail, the
+/// second save of [`CONFLICTING`] conflicts: the first write turn after the
+/// `Activated` turn of its first activation, and clears of [`UNCLEARABLE`]
+/// conflict.
 #[derive_where(Default)]
 #[derive(teatro::LocalDispatch)]
 pub struct KitStore<G> {
@@ -591,7 +605,7 @@ where
     ) -> impl Future<Output = Result<Result<(), Conflict>, ()>> {
         let key = *cx.id().key().key();
         let current = self.grains.get(&key).map(|(_, tag)| *tag);
-        let outcome = if current == Some(clear.expected) {
+        let outcome = if key != UNCLEARABLE && current == Some(clear.expected) {
             self.grains.remove(&key);
             Ok(())
         } else {
@@ -2228,6 +2242,108 @@ pub async fn unbounded_hosts_save_deferred_turns_at_once<B: Binding + SpawnLocal
     assert_eq!(stored(client, 1).await, Some(2));
 }
 
+/// A turn that clears its grain deletes it from the store before it
+/// replies, and the activation keeps its state; once it retired, the grain
+/// starts over from `Default`, as one never stored.
+pub async fn cleared_grains_leave_no_stored_value<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, Some(Duration::from_millis(50)));
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(3));
+    assert_eq!(stored(client, 1).await, Some(3));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
+    assert_eq!(stored(client, 1).await, None);
+    assert_eq!(count(client, 1).await, Ok(3));
+    silo.binding().sleep(Duration::from_millis(200)).await;
+    assert_eq!(stored(client, 1).await, None);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Activations).await, Ok(1));
+    assert_eq!(count(client, 1).await, Ok(0));
+}
+
+/// Clearing a grain the store no longer holds asks nothing of the store,
+/// and replies.
+pub async fn clearing_cleared_grains_again_replies<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(3));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
+    assert_eq!(stored(client, 1).await, None);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Activations).await, Ok(1));
+}
+
+/// A turn that saves after a clear stores the grain again, as a new one.
+pub async fn saves_after_a_clear_store_the_grain_again<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, Some(Duration::from_millis(50)));
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(3));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
+    assert_eq!(stored(client, 1).await, None);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(2)).await, Ok(5));
+    assert_eq!(stored(client, 1).await, Some(5));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(6));
+    silo.binding().sleep(Duration::from_millis(200)).await;
+    assert_eq!(stored(client, 1).await, Some(6));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Activations).await, Ok(2));
+}
+
+/// A clear supersedes the deferred turns before it: they are saved
+/// neither once they waited long enough nor when the silo drains.
+pub async fn clears_supersede_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, running) = Kit::running(
+        binding,
+        counters(None, 10, Some(Duration::from_millis(50))),
+        HostConfig::default(),
+    );
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
+        Ok(3)
+    );
+    assert_eq!(stored(client, 1).await, Some(1));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
+    assert_eq!(stored(client, 1).await, None);
+    silo.binding().sleep(Duration::from_millis(200)).await;
+    assert_eq!(stored(client, 1).await, None);
+    running.drain().await;
+    assert_eq!(stored(client, 1).await, None);
+}
+
+/// A turn deferred after a clear stores the grain again once it is saved.
+pub async fn deferred_turns_after_a_clear_store_the_grain_again<B: Binding + SpawnLocal>(
+    binding: B,
+) {
+    let (silo, running) = drainable(binding);
+    let client = Client::new(silo);
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
+    assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(1));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
+        Ok(3)
+    );
+    assert_eq!(stored(client, 1).await, None);
+    running.drain().await;
+    assert_eq!(stored(client, 1).await, Some(3));
+}
+
+/// A clear the store refuses is reported as a failed save is: its caller
+/// gets no reply, the activation ends, and the store keeps the grain.
+pub async fn failed_clears_are_reported_like_failed_saves<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, UNCLEARABLE, Add(1)).await,
+        Ok(1)
+    );
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, UNCLEARABLE, Erase).await,
+        Err(NoReply)
+    );
+    assert_eq!(stored(client, UNCLEARABLE).await, Some(1));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, UNCLEARABLE, Activations).await,
+        Ok(2)
+    );
+}
+
 /// Counter settings retiring after `idle` and deferring up to `turns`
 /// turns for up to `within`.
 fn counters(idle: Option<Duration>, turns: usize, within: Option<Duration>) -> HostConfig {
@@ -2550,7 +2666,7 @@ macro_rules! kit_wire {
 }
 
 kit_wire!(
-    units: Get, Fail, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek, Lend, Kept;
+    units: Get, Fail, Erase, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek, Lend, Kept;
     numbers: Add { 0 }, Stash { n }, Note { n }, Poke { other }, Survey { other }, Listen { stream },
         Unlisten { stream }, Chime { n };
     durations: Slow { duration }, Busy { duration }, Plod { duration }, Arm { due },
@@ -6428,6 +6544,12 @@ macro_rules! conformance_tests {
             retiring_activations_save_deferred_turns,
             failed_saves_lose_deferred_turns,
             unbounded_hosts_save_deferred_turns_at_once,
+            cleared_grains_leave_no_stored_value,
+            clearing_cleared_grains_again_replies,
+            saves_after_a_clear_store_the_grain_again,
+            clears_supersede_deferred_turns,
+            deferred_turns_after_a_clear_store_the_grain_again,
+            failed_clears_are_reported_like_failed_saves,
             draining_saves_deferred_turns,
             draining_handles_queued_requests,
             draining_outlasts_the_response_timeout,
