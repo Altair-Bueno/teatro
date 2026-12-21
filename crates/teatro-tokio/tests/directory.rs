@@ -3,12 +3,19 @@
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
+use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 
+use duplicate::duplicate;
 use teatro::Accepts;
+use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
+use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
@@ -18,13 +25,19 @@ use teatro::system::Eligible;
 use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Presence;
+use teatro::system::Publish;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Silos;
+use teatro::system::SpawnApi;
+use teatro::system::TopicApi;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
+use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
@@ -33,6 +46,8 @@ use teatro_silo::conformance::KitClaims;
 use teatro_silo::conformance::KitClaimsApi;
 use teatro_silo::conformance::KitDirectory;
 use teatro_silo::conformance::KitPeer;
+use teatro_silo::conformance::KitPresence;
+use teatro_silo::conformance::KitPresenceConfig;
 use teatro_silo::conformance::Lapse;
 use teatro_silo::conformance::Leases;
 use teatro_silo::conformance::directory::DirectoryHarness;
@@ -40,14 +55,103 @@ use teatro_silo::conformance::directory::DirectoryMember;
 use teatro_silo::conformance::directory::LEASE;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::unbounded_channel;
 
 type Dir = DirectoryApi<Vec<u8>, KitPeer>;
+
+type Peers = TopicApi<Silos<KitPeer>>;
+
+/// A silo's topic of silo presence: hands every item to the test, if it
+/// watches.
+#[derive(Default, teatro::LocalDispatch, teatro::Dispatch)]
+#[dispatch(writes)]
+struct Watcher {
+    seen: Option<UnboundedSender<Presence<KitPeer>>>,
+}
+
+impl Grain for Watcher {
+    type Interface = Peers;
+    type Error = NoReply;
+}
+
+impl Pinned for Watcher {}
+
+duplicate! {
+    [
+        handle_trait maybe_send;
+        [LocalHandle] [];
+        [Handle] [+ Send];
+    ]
+    impl<C> handle_trait<Publish<Silos<KitPeer>>, C> for Watcher {
+        fn handle(
+            &mut self,
+            Publish(presence): Publish<Silos<KitPeer>>,
+            _: &mut C,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            if let Some(seen) = &self.seen {
+                let _test_gone = seen.send(presence);
+            }
+            ready(Ok(()))
+        }
+    }
+}
+
+/// What the first silo of a cluster published, in the order it arrived.
+struct Feed {
+    told: UnboundedReceiver<Presence<KitPeer>>,
+    heard: Vec<Presence<KitPeer>>,
+}
+
+impl Feed {
+    /// The first event `wanted`, heard already or within a few seconds.
+    async fn heard(&mut self, wanted: impl Fn(&Presence<KitPeer>) -> bool) -> Presence<KitPeer> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = self.heard.iter().find(|event| wanted(event)) {
+                return *found;
+            }
+            let event = tokio::time::timeout_at(deadline, self.told.recv()).await;
+            let heard = event.ok().flatten();
+            assert!(heard.is_some(), "never published; heard {:?}", self.heard);
+            self.heard.extend(heard);
+        }
+    }
+
+    /// The silo `silo` joining after revision `after`.
+    async fn joined(&mut self, silo: KitPeer, after: u64) -> u64 {
+        let wanted = |event: &Presence<KitPeer>| matches!(*event, Presence::Joined { silo: at, revision } if at == silo && revision > after);
+        self.heard(wanted).await.revision()
+    }
+
+    /// The silo `silo` leaving after revision `after`.
+    async fn left(&mut self, silo: KitPeer, after: u64) -> u64 {
+        let wanted = |event: &Presence<KitPeer>| matches!(*event, Presence::Left { silo: at, revision } if at == silo && revision > after);
+        self.heard(wanted).await.revision()
+    }
+
+    /// The changes of `silo` heard, each once, by revision.
+    fn changes(&self, silo: KitPeer) -> Vec<Presence<KitPeer>> {
+        let mut changes: Vec<_> = self
+            .heard
+            .iter()
+            .filter(|event| *event.silo() == silo)
+            .copied()
+            .collect();
+        changes.sort_by_key(Presence::revision);
+        changes.dedup();
+        changes
+    }
+}
 
 struct Lone {
     binding: Tokio,
     config: SiloConfig,
     claims: Host<KitClaimsApi, Self>,
     directory: Host<Dir, Self>,
+    feed: Host<Peers, Self>,
+    spawner: Host<SpawnApi<SendTask>, Self>,
 }
 
 impl Silo for Lone {
@@ -66,6 +170,8 @@ impl Silo for Lone {
 teatro_silo::routes!(Lone {
     KitClaimsApi => claims,
     Dir => directory,
+    Peers => feed,
+    SpawnApi<SendTask> => spawner,
 });
 
 async fn ask<M>(client: Client<Lone>, msg: M) -> Result<M::Reply, NoReply>
@@ -92,6 +198,7 @@ struct Cluster {
     binding: Tokio,
     silos: Vec<(u8, Member, Running<Lone>)>,
     claims: Option<&'static Lone>,
+    seen: Option<UnboundedSender<Presence<KitPeer>>>,
 }
 
 impl Cluster {
@@ -100,7 +207,19 @@ impl Cluster {
             binding: Tokio::new(tokio::runtime::Handle::current()),
             silos: Vec::new(),
             claims: None,
+            seen: None,
         }
+    }
+
+    /// A cluster whose first silo publishes silo presence to the test.
+    fn watched() -> (Self, Feed) {
+        let (seen, told) = unbounded_channel();
+        let cluster = Self {
+            seen: Some(seen),
+            ..Self::start()
+        };
+        let heard = Vec::new();
+        (cluster, Feed { told, heard })
     }
 }
 
@@ -137,6 +256,8 @@ impl DirectoryHarness for Cluster {
         let me = KitPeer::try_from(self.silos.len() + 1).unwrap();
         let mut boot = Boot::new();
         let config = HostConfig::default;
+        let seen = self.seen.take();
+        let watched = seen.is_some();
         let claims = self
             .claims
             .and_then(|first| first.claims.share())
@@ -148,8 +269,14 @@ impl DirectoryHarness for Cluster {
                 .build(),
             claims,
             directory: shared::pin_all(&mut boot, config(), KitDirectory::new(me)),
+            feed: shared::pin_all(&mut boot, config(), Watcher { seen }),
+            spawner: shared::spawner(&mut boot, config()),
         }));
         let running = boot.start(silo_host).unwrap();
+        if watched {
+            let publisher = KitPresence::new(me, KitPresenceConfig::builder().build());
+            tokio::spawn(publisher.publish(silo_host));
+        }
         self.claims.get_or_insert(silo_host);
         let client = Client::new(silo_host);
         let join = Join {
@@ -249,6 +376,39 @@ macro_rules! contract {
 }
 
 teatro_silo::directory_scenarios!(contract);
+
+/// Silos joining, leaving, lapsing at an operator's hand or with time, and
+/// joining again are each published once on the presence topic, with
+/// revisions that grow for each silo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn presence_follows_leases() {
+    let (mut cluster, mut feed) = Cluster::watched();
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let joined = feed.joined(right.peer(), 0).await;
+    assert_eq!(right.leave().await, Ok(()));
+    feed.left(right.peer(), joined).await;
+    let joined = feed.joined(left.peer(), 0).await;
+    cluster.lapse().await;
+    let lapsed = feed.left(left.peer(), joined).await;
+    assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
+    let joined = feed.joined(left.peer(), lapsed).await;
+    assert_eq!(left.renew(Duration::from_millis(50)).await, Ok(Ok(())));
+    let expired = feed.left(left.peer(), joined).await;
+    let revisions: Vec<u64> = feed
+        .changes(left.peer())
+        .iter()
+        .map(Presence::revision)
+        .collect();
+    let kinds: Vec<bool> = feed
+        .changes(left.peer())
+        .iter()
+        .map(|change| matches!(change, Presence::Joined { .. }))
+        .collect();
+    assert_eq!(kinds, [true, false, true, false], "{:?}", feed.heard);
+    assert_eq!(revisions.last(), Some(&expired));
+    assert_eq!(feed.changes(right.peer()).len(), 2, "{:?}", feed.heard);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leases_lapse_with_time() {

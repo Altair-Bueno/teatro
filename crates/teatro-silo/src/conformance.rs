@@ -92,6 +92,7 @@ use teatro::system::Load;
 use teatro::system::LocalSetTimer;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Locate;
+use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Refused;
@@ -100,6 +101,7 @@ use teatro::system::ReminderName;
 use teatro::system::Renew;
 use teatro::system::Save;
 use teatro::system::Saved;
+use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -116,10 +118,13 @@ use teatro::system::TraceContext;
 use teatro::system::Transmit;
 use teatro::system::Unsubscribe;
 
+use crate::ActivatorApi;
 use crate::ArmEncoded;
 use crate::Awaits;
 use crate::Binding;
 use crate::Boot;
+use crate::BufferOf;
+use crate::CallsApi;
 use crate::Capacity;
 use crate::Channels;
 use crate::Client;
@@ -128,6 +133,7 @@ use crate::ClusterConfig;
 use crate::Cx;
 use crate::Declined;
 use crate::Disarm;
+use crate::Envelope;
 use crate::Fanout;
 use crate::FanoutApi;
 use crate::Host;
@@ -135,12 +141,20 @@ use crate::HostConfig;
 use crate::Joining;
 use crate::LocalTask;
 use crate::Loss;
+use crate::Mail;
+use crate::Mailbox;
 use crate::Network;
 use crate::Pacing;
+use crate::PeerOf;
 use crate::PoolConfig;
 use crate::Publisher;
+use crate::ReplyReceiver;
+use crate::ReplySender;
+use crate::Resolution;
+use crate::Resolver;
 use crate::Route;
 use crate::Running;
+use crate::SendChannels;
 use crate::Sends;
 use crate::Silo;
 use crate::SiloConfig;
@@ -2826,6 +2840,9 @@ pub trait KitClaimsApi {
     #[accepts]
     #[local]
     fn leases(_: Leases);
+    #[accepts]
+    #[local]
+    fn presences(_: Presences);
 }
 
 /// Take the suite's directory down, or bring it back: while down, every
@@ -2889,6 +2906,19 @@ pub struct Join {
 #[message(name = "kit.claims.leases", reply = usize)]
 pub struct Leases;
 
+/// Every silo that joined or left since revision `after`, lapsed leases
+/// included, as [`KitPresence`] publishes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presences {
+    /// The revision of the last change already known.
+    pub after: u64,
+}
+
+impl Message for Presences {
+    const NAME: &'static str = "kit.claims.presences";
+    type Reply = Vec<Presence<KitPeer>>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KitLeaseState {
     Held,
@@ -2915,6 +2945,7 @@ pub struct KitClaims {
     hung: Vec<KitPeer>,
     down: bool,
     grace: Duration,
+    presences: Vec<Presence<KitPeer>>,
 }
 
 impl KitClaims {
@@ -3264,6 +3295,119 @@ duplicate! {
             ready(Ok(held))
         }
     }
+
+    impl<S: Silo> handle_trait<Presences, Cx<S, KitClaimsApi>> for KitClaims {
+        fn handle(
+            &mut self,
+            Presences { after }: Presences,
+            cx: &mut Cx<S, KitClaimsApi>,
+        ) -> impl Future<Output = Result<Vec<Presence<KitPeer>>, NoReply>> maybe_send {
+            self.expire(cx.silo().binding().now());
+            let since = self
+                .presences
+                .iter()
+                .filter(|presence| presence.revision() > after)
+                .copied()
+                .collect();
+            ready(Ok(since))
+        }
+    }
+}
+
+/// How [`KitPresence`] publishes.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct KitPresenceConfig {
+    /// How often the publisher asks [`KitClaims`] what changed, which also
+    /// lets the leases that ran out lapse.
+    #[builder(default = Duration::from_millis(10))]
+    pub poll_every: Duration,
+    /// How long the publisher waits before publishing an event again that
+    /// the topic did not take, or asking [`KitClaims`] again when it did
+    /// not answer.
+    #[builder(default = Duration::from_millis(10))]
+    pub retry_every: Duration,
+}
+
+/// Publishes every silo joining or leaving the suite's directory on the
+/// [`Silos`] topic of a silo, as the publishers of real directories do.
+///
+/// An event counts as published once the topic replied to it; until then
+/// it is published again, under the same [`Presence::revision`], holding
+/// back the events after it.
+#[derive(Debug, Clone)]
+pub struct KitPresence {
+    me: KitPeer,
+    config: KitPresenceConfig,
+}
+
+impl KitPresence {
+    /// A publisher asking [`KitClaims`] as silo `me`.
+    #[must_use]
+    pub const fn new(me: KitPeer, config: KitPresenceConfig) -> Self {
+        Self { me, config }
+    }
+
+    /// Publish every change on the [`Silos`] topic of `silo`, which hosts
+    /// or reaches [`KitClaims`]. Spawn it next to the silo once it started;
+    /// it runs until dropped.
+    pub async fn publish<S>(self, silo: &'static S)
+    where
+        S: Route<KitClaimsApi> + Route<TopicApi<Silos<KitPeer>>> + Sync,
+        SiloOnly: Sends<S, KitClaimsApi, Presences> + Awaits<S, KitClaimsApi, Presences>,
+        Anywhere: Sends<S, TopicApi<Silos<KitPeer>>, Publish<Silos<KitPeer>>>
+            + Awaits<S, TopicApi<Silos<KitPeer>>, Publish<Silos<KitPeer>>>,
+        <S::Binding as Binding>::Channels: SendChannels,
+        Envelope<KitClaimsApi, S, Mail<KitClaimsApi, S>>: Send,
+        Envelope<ActivatorApi<KitClaimsApi, S, Mail<KitClaimsApi, S>>, S>: Send,
+        Mailbox<KitClaimsApi, S, Mail<KitClaimsApi, S>>: Send,
+        Mailbox<ActivatorApi<KitClaimsApi, S, Mail<KitClaimsApi, S>>, S>: Send,
+        Resolution<KitClaimsApi, S, Mail<KitClaimsApi, S>>: Send,
+        Resolver<KitClaimsApi, S, Mail<KitClaimsApi, S>>: Send,
+        Envelope<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>: Send,
+        Envelope<ActivatorApi<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>, S>:
+            Send,
+        Mailbox<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>: Send,
+        Mailbox<ActivatorApi<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>, S>:
+            Send,
+        Resolution<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>: Send,
+        Resolver<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>: Send,
+        <S::Binding as Binding>::Sleep: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    {
+        let client = Client::new(silo);
+        let claims = GrainId::<KitClaimsApi>::new(self.me);
+        let feed = GrainId::<TopicApi<Silos<KitPeer>>>::new(());
+        let mut after = 0;
+        loop {
+            let asked = match client.request(&claims, Presences { after }).await {
+                Ok(awaiting) => awaiting.reply().await.ok(),
+                Err(_undelivered) => None,
+            };
+            let Some(changes) = asked else {
+                silo.binding().sleep(self.config.retry_every).await;
+                continue;
+            };
+            for presence in changes {
+                loop {
+                    let taken = match client.request(&feed, Publish(presence)).await {
+                        Ok(awaiting) => awaiting.reply().await.is_ok(),
+                        Err(_undelivered) => false,
+                    };
+                    if taken {
+                        break;
+                    }
+                    silo.binding().sleep(self.config.retry_every).await;
+                }
+                after = presence.revision();
+            }
+            silo.binding().sleep(self.config.poll_every).await;
+        }
+    }
 }
 
 /// A silo's view of the suite's directory: it asks [`KitClaims`] as the
@@ -3572,20 +3716,20 @@ duplicate! {
         [Handle] [crate::Spawn] [spawn] [settle] [+ Send] [
             S: Sync,
             B: Sync,
-            B::Channels: crate::SendChannels,
+            B::Channels: SendChannels,
             B::Sleep: Send,
             KitFrames<B>: Send + Sync,
             KitHold<B>: Send + Sync,
             KitAnswer<B>: Send,
             <B::Channels as Channels>::Receiver<bool>: Send,
-            crate::Envelope<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
-            crate::Mailbox<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
-            crate::ReplySender<S>: Send,
-            crate::ReplyReceiver<S>: Send,
-            crate::Mailbox<crate::CallsApi<S>, S>: Send,
-            crate::Envelope<crate::CallsApi<S>, S>: Send,
-            crate::Mailbox<LinkApi<Vec<u8>, KitPeer>, S>: Send,
-            crate::Envelope<LinkApi<Vec<u8>, KitPeer>, S>: Send,
+            Envelope<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
+            Mailbox<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
+            ReplySender<S>: Send,
+            ReplyReceiver<S>: Send,
+            Mailbox<CallsApi<S>, S>: Send,
+            Envelope<CallsApi<S>, S>: Send,
+            Mailbox<LinkApi<Vec<u8>, KitPeer>, S>: Send,
+            Envelope<LinkApi<Vec<u8>, KitPeer>, S>: Send,
         ];
     ]
     impl<B, S> handle_trait<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for KitLink<B>
@@ -5211,7 +5355,7 @@ pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
                 key: 0,
                 generation: 0,
             };
-            crate::host::Envelope::internal((), retired.into())
+            Envelope::internal((), retired.into())
         };
         while <H::Binding as Binding>::Channels::try_send(activator, unknown()).is_ok() {}
     }
@@ -6516,7 +6660,7 @@ pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(bindi
                 left,
                 (),
                 crate::cluster::Forget { id: filled },
-                |key, msg| crate::host::Envelope::internal(key, msg.into()),
+                |key, msg| Envelope::internal(key, msg.into()),
             )
             .is_ok()
     }) {
