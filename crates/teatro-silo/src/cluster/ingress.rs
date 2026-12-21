@@ -168,12 +168,28 @@ pub trait Serves<S: Silo, I: GrainInterface, F> {
     /// Serve the grains of `I` the silo pins or pools, advertising the keys
     /// they serve.
     fn pinned(boot: &mut Boot<S>);
+
+    /// How a request that a fenced activation of a grain of `I` still
+    /// queued crosses to the silo that took the grain over: encoded with
+    /// the silo's codec, which the placement then asks to encode the key
+    /// and every message of `I` that may cross silos; `None` when the
+    /// grain never lives on another silo.
+    fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>>
+    where
+        S: Route<I>;
 }
 
 impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for SiloOnly {
     fn activated(_: &mut Boot<S>) {}
 
     fn pinned(_: &mut Boot<S>) {}
+
+    fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>>
+    where
+        S: Route<I>,
+    {
+        None
+    }
 }
 
 /// Which grains of `I` pinned or pooled on `silo` it advertises: the keys
@@ -246,7 +262,7 @@ macro_rules! flavor {
             use futures_util::future::{Either, select};
             use hashbrown::HashMap;
 
-            use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Encode, Fingerprint};
+            use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Encode, EncodeMail, Fingerprint};
             use teatro::system::{
                 Advertise, Continuation, Frame, Header, IngressApi, Kind, Lapsed,
                 Leave, Locate, Receive, Renew, SpawnApi, Transmit,
@@ -472,14 +488,39 @@ macro_rules! flavor {
                 S: Route<SpawnApi<$task>>,
                 $($bounds)*
             {
-                Box::new(move |silo: &'static S, outcome: Result<crate::host::Reply, teatro::NoReply>| {
+                Box::new(Answering::<S> { peer, id, header })
+            }
+
+            /// The outcome of call `id` from `peer`, made with `header`, on
+            /// its way back across the link.
+            struct Answering<S: Silo> {
+                peer: PeerOf<S>,
+                id: u64,
+                header: Header,
+            }
+
+            impl<S> crate::host::Proceed<S> for Answering<S>
+            where
+                S: Route<SpawnApi<$task>>,
+                $($bounds)*
+            {
+                fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<crate::host::Reply, teatro::NoReply>) {
                     let reply = outcome
                         .ok()
                         .and_then(|reply| reply.0.downcast::<Encoded<BufferOf<S>>>().ok())
                         .map(|encoded| encoded.0);
+                    let Self { peer, id, header } = *self;
                     let frame = answer_frame::<S>(header, id, reply);
                     let _spawner_full = spawn_detached(silo, send_frame(silo, peer, frame));
-                })
+                }
+
+                fn continuation(&self, _: &'static S) -> Option<Continuation<BufferOf<S>>> {
+                    None
+                }
+
+                fn caller(&self) -> Option<(PeerOf<S>, u64)> {
+                    Some((self.peer.clone(), self.id))
+                }
             }
 
             /// Deliver a request, outcome or topic item for a grain of `I`
@@ -718,7 +759,7 @@ macro_rules! flavor {
             impl<S, I> Serves<S, I, $task> for Anywhere
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
-                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($bounds)*
@@ -730,13 +771,17 @@ macro_rules! flavor {
 
                 fn pinned(boot: &mut Boot<S>) {
                     serve::<I, S>(boot, held::<I, S>);
+                }
+
+                fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
+                    Some(crate::cluster::hand_over::<I, S>)
                 }
             }
 
             impl<S, I> Serves<S, I, $task> for Worker
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
-                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($bounds)*
@@ -748,13 +793,17 @@ macro_rules! flavor {
 
                 fn pinned(boot: &mut Boot<S>) {
                     serve::<I, S>(boot, held::<I, S>);
+                }
+
+                fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
+                    Some(crate::cluster::hand_over::<I, S>)
                 }
             }
 
             impl<S, I, C> Serves<S, I, $task> for NextTo<C>
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
-                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($bounds)*
@@ -766,6 +815,10 @@ macro_rules! flavor {
 
                 fn pinned(boot: &mut Boot<S>) {
                     serve::<I, S>(boot, held::<I, S>);
+                }
+
+                fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
+                    Some(crate::cluster::hand_over::<I, S>)
                 }
             }
 

@@ -146,6 +146,10 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<SpawnApi<F>> for Clocks
         }
     }
 
+    fn unmail(mail: Self::Mail) -> Also<Self::Mail, Infallible> {
+        Also::Here(mail)
+    }
+
     fn host(&self) -> &Host<SpawnApi<F>, Self> {
         &self.spawner
     }
@@ -160,6 +164,10 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<TickApi> for Clocks<B, 
             Also::Here(request) => request,
             Also::There(never) => match never {},
         }
+    }
+
+    fn unmail(mail: Self::Mail) -> Also<Self::Mail, Infallible> {
+        Also::Here(mail)
     }
 
     fn host(&self) -> &Host<TickApi, Self> {
@@ -178,6 +186,10 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<TimerApi<TickApi>> for 
         }
     }
 
+    fn unmail(mail: Self::Mail) -> Also<Self::Mail, Infallible> {
+        Also::Here(mail)
+    }
+
     fn host(&self) -> &Host<TimerApi<TickApi>, Self> {
         &self.timers.front
     }
@@ -194,6 +206,10 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<ReminderBookApi<TickApi
             Also::Here(request) => request,
             Also::There(never) => match never {},
         }
+    }
+
+    fn unmail(mail: Self::Mail) -> Also<Self::Mail, Infallible> {
+        Also::Here(mail)
     }
 
     fn host(&self) -> &Host<ReminderBookApi<TickApi>, Self> {

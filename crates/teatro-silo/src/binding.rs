@@ -274,6 +274,10 @@ pub trait Route<I: GrainInterface>: Silo {
     /// A request of one of [`Implements`](Self::Implements), as mail.
     fn mail(request: <Self::Implements as Mailboxes>::Mail) -> Self::Mail;
 
+    /// The request in `mail`, as one of [`Implements`](Self::Implements):
+    /// the inverse of [`mail`](Self::mail).
+    fn unmail(mail: Self::Mail) -> <Self::Implements as Mailboxes>::Mail;
+
     /// Where requests for grains of `I` go.
     fn host(&self) -> &Host<I, Self, Self::Mail>;
 }
@@ -535,6 +539,10 @@ macro_rules! routes {
                 request
             }
 
+            fn unmail(mail: Self::Mail) -> Self::Mail {
+                mail
+            }
+
             fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
                 &self.$field $(. $part)*
             }
@@ -554,6 +562,12 @@ macro_rules! routes {
                     $crate::reexport::Also::Here(request) => request,
                     $crate::reexport::Also::There(never) => match never {},
                 }
+            }
+
+            fn unmail(
+                mail: Self::Mail,
+            ) -> $crate::reexport::Also<Self::Mail, ::core::convert::Infallible> {
+                $crate::reexport::Also::Here(mail)
             }
 
             fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {

@@ -71,6 +71,12 @@ pub(crate) trait Proceed<S: Silo>: Send {
     /// Where the outcome goes, encoded for a frame, when the request
     /// crosses to another silo; `None` when it cannot.
     fn continuation(&self, silo: &'static S) -> Option<Continuation<BufferOf<S>>>;
+
+    /// The silo whose call this answers, and the call's correlation id,
+    /// when the outcome is the reply to a call from another silo.
+    fn caller(&self) -> Option<(PeerOf<S>, u64)> {
+        None
+    }
 }
 
 impl<S: Silo, F: FnOnce(&'static S, Result<Reply, NoReply>) + Send> Proceed<S> for F {
@@ -87,7 +93,7 @@ pub(crate) type Continue<S> = Box<dyn Proceed<S>>;
 
 enum Outcome<S: Silo> {
     Ignore,
-    Await(ReplySender<S>),
+    Await(ReplySender<S>, Option<crate::cluster::Decoder<S>>),
     Board(ReplySender<S>, &'static S, PeerOf<S>),
     Continue(&'static S, Continue<S>),
 }
@@ -96,7 +102,7 @@ impl<S: Silo> Outcome<S> {
     fn deliver(self, outcome: Result<Reply, NoReply>) {
         match self {
             Self::Ignore => {}
-            Self::Await(sender) => {
+            Self::Await(sender, _) => {
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
             }
             Self::Board(sender, silo, peer) => {
@@ -132,7 +138,19 @@ impl<S: Silo> Sink<S> {
     /// A caller awaits the reply.
     pub(crate) const fn awaiting(sender: ReplySender<S>) -> Self {
         Self {
-            outcome: Some(Outcome::Await(sender)),
+            outcome: Some(Outcome::Await(sender, None)),
+            wire: false,
+        }
+    }
+
+    /// A caller awaits the reply, which `decode` reads back when it comes
+    /// from another silo.
+    pub(crate) const fn calling(
+        sender: ReplySender<S>,
+        decode: crate::cluster::Decoder<S>,
+    ) -> Self {
+        Self {
+            outcome: Some(Outcome::Await(sender, Some(decode))),
             wire: false,
         }
     }
@@ -172,7 +190,7 @@ impl<S: Silo> Sink<S> {
     /// The channel a caller awaits the reply on, if one does.
     pub(crate) fn awaited(&self) -> Option<ReplySender<S>> {
         match &self.outcome {
-            Some(Outcome::Await(sender)) => Some(sender.clone()),
+            Some(Outcome::Await(sender, _)) => Some(sender.clone()),
             Some(Outcome::Ignore | Outcome::Board(..) | Outcome::Continue(..)) | None => None,
         }
     }
@@ -185,7 +203,7 @@ impl<S: Silo> Sink<S> {
     /// Whether a caller awaits the reply.
     #[cfg(feature = "tracing")]
     const fn awaits(&self) -> bool {
-        matches!(self.outcome, Some(Outcome::Await(_) | Outcome::Board(..)))
+        matches!(self.outcome, Some(Outcome::Await(..) | Outcome::Board(..)))
     }
 
     /// Whether the outcome becomes a message to another grain.
@@ -197,7 +215,25 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn continuation(&self) -> Option<Continuation<BufferOf<S>>> {
         match &self.outcome {
             Some(Outcome::Continue(silo, next)) => next.continuation(silo),
-            Some(Outcome::Ignore | Outcome::Await(_) | Outcome::Board(..)) | None => None,
+            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Board(..)) | None => None,
+        }
+    }
+
+    /// How the reply a caller awaits is read back from another silo, when
+    /// the caller said.
+    pub(crate) fn decoder(&self) -> Option<crate::cluster::Decoder<S>> {
+        match &self.outcome {
+            Some(Outcome::Await(_, decode)) => *decode,
+            Some(Outcome::Ignore | Outcome::Board(..) | Outcome::Continue(..)) | None => None,
+        }
+    }
+
+    /// The silo whose call the outcome answers, and the call's correlation
+    /// id, when it is the reply to a call from another silo.
+    pub(crate) fn caller(&self) -> Option<(PeerOf<S>, u64)> {
+        match &self.outcome {
+            Some(Outcome::Continue(_, next)) => next.caller(),
+            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Board(..)) | None => None,
         }
     }
 
@@ -768,6 +804,7 @@ enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
         fencing: StandingSender<S>,
         allows: Allows<I, S>,
+        handover: Option<crate::cluster::Handover<I, S, R>>,
         idle: Option<Duration>,
         deferral: Deferral,
     },
@@ -822,6 +859,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
         fencing: StandingSender<S>,
         allows: Allows<I, S>,
+        handover: Option<crate::cluster::Handover<I, S, R>>,
         idle: Option<Duration>,
         deferral: Deferral,
     ) -> Self {
@@ -830,6 +868,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
                 activator,
                 fencing,
                 allows,
+                handover,
                 idle,
                 deferral,
             },
@@ -866,6 +905,15 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     pub(crate) const fn activator(&self) -> Option<&Mailbox<ActivatorApi<I, S, R>, S>> {
         match &self.hosting {
             Hosting::Activated { activator, .. } => Some(activator),
+            Hosting::Nothing | Hosting::Pinned { .. } => None,
+        }
+    }
+
+    /// How a request a fenced activation hands back crosses to the silo
+    /// that took its grain over, when it can.
+    pub(crate) const fn handover(&self) -> Option<crate::cluster::Handover<I, S, R>> {
+        match &self.hosting {
+            Hosting::Activated { handover, .. } => *handover,
             Hosting::Nothing | Hosting::Pinned { .. } => None,
         }
     }

@@ -363,6 +363,38 @@ where
     Some((message, payload))
 }
 
+/// A request crossing to another silo, encoded: the fingerprint of its
+/// message, its grain's key and its payload.
+pub(crate) type Crossing<S> = (Fingerprint, BufferOf<S>, BufferOf<S>);
+
+/// Encodes a request `R` for the grain under a key of `I`, which this silo
+/// took and must hand on to the silo holding the grain now: it hands the
+/// request back, with its encoding, or `None` when it never crosses silos.
+pub(crate) type Handover<I, S, R> =
+    fn(&'static S, &<I as GrainInterface>::Key, R) -> (R, Option<Crossing<S>>);
+
+/// The [`Handover`] of grains of `I` hosted on `S`, which encodes a request
+/// of any interface the grain implements.
+pub(crate) fn hand_over<I, S>(
+    silo: &'static S,
+    key: &I::Key,
+    mail: crate::host::Mail<I, S>,
+) -> (crate::host::Mail<I, S>, Option<Crossing<S>>)
+where
+    I: GrainInterface,
+    S: crate::binding::Route<I, Implements: EncodeMail<CodecOf<S>>>,
+    CodecOf<S>: Encode<I::Key>,
+{
+    let implemented = <S as crate::binding::Route<I>>::unmail(mail);
+    let crossing = silo.network().and_then(|network| {
+        let key = encode(&network.codec, key, network.frame(silo))?;
+        let implements = encode_mail::<S, <S as crate::binding::Route<I>>::Implements>;
+        let (message, payload) = implements(silo, &implemented)?;
+        Some((message, key, payload))
+    });
+    (<S as crate::binding::Route<I>>::mail(implemented), crossing)
+}
+
 /// How a caller on silo `S` sends message `M` to grains of interface `I`
 /// on another silo, decided by the interface's placement.
 ///

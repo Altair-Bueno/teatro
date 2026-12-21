@@ -500,7 +500,7 @@ macro_rules! delivery {
                     let to = (Fingerprint::interface::<J>(), J::VERSION, message);
                     match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
                         Offered::Sent => return Ok(()),
-                        Offered::Failed((), _) => {
+                        Offered::Failed((), _) | Offered::Unconfirmed((), _) => {
                             request = mail;
                             break;
                         }
@@ -529,6 +529,7 @@ macro_rules! delivery {
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
                 $($routed)*
+                $($remote)*
             {
                 let leftovers: alloc::vec::Vec<_> = leftovers
                     .into_iter()
@@ -541,7 +542,7 @@ macro_rules! delivery {
 
             /// Hand `envelope` on to the grain `key`, asking its activator
             /// again whenever it does not know where the grain lives yet,
-            /// until `until`.
+            /// or the silo it names did not take it, until `until`.
             async fn hand_on<J, S>(
                 silo: &'static S,
                 key: J::Key,
@@ -551,7 +552,9 @@ macro_rules! delivery {
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
                 $($routed)*
+                $($remote)*
             {
+                let handover = Route::<J>::host(silo).handover();
                 let mut envelope = envelope;
                 loop {
                     let delivered = deliver_to::<J, S, _, _>(
@@ -565,14 +568,122 @@ macro_rules! delivery {
                         |_, envelope| envelope,
                     )
                     .await;
-                    envelope = match delivered {
-                        Ok(()) => return,
-                        Err(Refusal::Refused(envelope) | Refusal::Remote(_, _, envelope) | Refusal::Fenced(_, _, envelope)) => envelope,
+                    envelope = match (delivered, handover) {
+                        (Ok(()), _) => return,
+                        (Err(Refusal::Remote(peer, at, envelope)), Some(handover)) => {
+                            match cross::<J, S>(silo, peer.clone(), &at, envelope, handover).await {
+                                Crossed::Sent => return,
+                                Crossed::Unconfirmed(envelope) => {
+                                    give_up::<J, S>(silo, envelope, None);
+                                    return;
+                                }
+                                Crossed::Unfit(envelope) => envelope,
+                                Crossed::Refused(envelope) => {
+                                    evict::<J, S>(silo, at, peer).await;
+                                    envelope
+                                }
+                            }
+                        }
+                        (Err(Refusal::Refused(envelope) | Refusal::Remote(_, _, envelope) | Refusal::Fenced(_, _, envelope)), _) => envelope,
                     };
                     if !wait_out(silo, Duration::ZERO, until).await {
-                        give_up::<J, S>(silo, envelope, None);
+                        let message = match handover {
+                            Some(handover) => {
+                                let (mail, crossing) = handover(silo, &key, envelope.request);
+                                envelope.request = mail;
+                                crossing.map(|(message, _, _)| message)
+                            }
+                            None => None,
+                        };
+                        give_up::<J, S>(silo, envelope, message);
                         return;
                     }
+                }
+            }
+
+            /// What became of a request handed to another silo.
+            enum Crossed<T> {
+                /// The link took it.
+                Sent,
+                /// The link refused it: the grain may live elsewhere now.
+                Refused(T),
+                /// It cannot cross, or waited for the peer until its
+                /// deadline.
+                Unfit(T),
+                /// Its link did not answer in time and may still deliver
+                /// it: it is never sent again.
+                Unconfirmed(T),
+            }
+
+            /// Send `envelope`, a request for the grain `key` that a fenced
+            /// activation handed back, to `peer`, which holds the grain now,
+            /// encoded by `handover`. Its outcome goes where it would have
+            /// gone here: straight back to the silo that sent it, when that
+            /// is another one. Hands `envelope` back when it did not cross.
+            async fn cross<J, S>(
+                silo: &'static S,
+                peer: PeerOf<S>,
+                key: &J::Key,
+                mut envelope: Envelope<J, S, Mail<J, S>>,
+                handover: crate::cluster::Handover<J, S, Mail<J, S>>,
+            ) -> Crossed<Envelope<J, S, Mail<J, S>>>
+            where
+                J: GrainInterface,
+                S: Route<J>,
+                $($remote)*
+            {
+                let (mail, crossing) = handover(silo, key, envelope.request);
+                envelope.request = mail;
+                let Some((message, key, payload)) = crossing else {
+                    return Crossed::Unfit(envelope);
+                };
+                let deadline = envelope.deadline;
+                let sink = core::mem::replace(&mut envelope.sink, Sink::ignore());
+                let to = (Fingerprint::interface::<J>(), J::VERSION, message);
+                let (refused, sink) = match sink.caller() {
+                    Some((origin, id)) => {
+                        let now = silo.binding().now();
+                        let frame = Frame {
+                            header: Header {
+                                interface: to.0,
+                                version: to.1,
+                                message,
+                                kind: Kind::Call(id),
+                                ttl: deadline.map(|deadline| deadline.saturating_sub(now)),
+                                hops: 1,
+                                trace: crate::cluster::sender(silo),
+                            },
+                            key,
+                            payload,
+                            continuation: None,
+                            peer: Some(origin),
+                        };
+                        let until = until(silo, deadline);
+                        match hand(silo, peer, frame, deadline, until).await {
+                            Handed::Taken => {
+                                sink.release();
+                                return Crossed::Sent;
+                            }
+                            Handed::Refused => (Some(true), sink),
+                            Handed::Busy => (Some(false), sink),
+                            Handed::Unconfirmed => (None, sink),
+                        }
+                    }
+                    None => {
+                        let terms = Terms { deadline, decode: None };
+                        match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer, to, key, payload, sink, &terms)).await {
+                            Offered::Sent => return Crossed::Sent,
+                            Offered::Retry((), sink) => (Some(true), sink),
+                            Offered::Failed((), sink) => (Some(false), sink),
+                            Offered::Unconfirmed((), sink) => (None, sink),
+                        }
+                    }
+                };
+                envelope.sink = sink;
+                match refused {
+                    Some(true) => Crossed::Refused(envelope),
+                    Some(false) => Crossed::Unfit(envelope),
+                    None => Crossed::Unconfirmed(envelope),
                 }
             }
 
@@ -788,10 +899,12 @@ macro_rules! delivery {
                 Sent,
                 /// Its link refused it: the grain may live elsewhere now.
                 Retry(M, Sink<S>),
-                /// It cannot cross a link, the peer stayed too busy for it
-                /// until its deadline, or its link did not answer before
-                /// the response timeout and may still deliver it.
+                /// It cannot cross a link, or the peer stayed too busy for it
+                /// until its deadline.
                 Failed(M, Sink<S>),
+                /// Its link did not answer before the response timeout and
+                /// may still deliver it: it is never sent again.
+                Unconfirmed(M, Sink<S>),
             }
 
             /// Send `msg` to the grain `key` on `peer`. A call registers
@@ -826,6 +939,7 @@ macro_rules! delivery {
                     Offered::Sent => Offered::Sent,
                     Offered::Retry((), sink) => Offered::Retry(msg, sink),
                     Offered::Failed((), sink) => Offered::Failed(msg, sink),
+                    Offered::Unconfirmed((), sink) => Offered::Unconfirmed(msg, sink),
                 }
             }
 
@@ -854,7 +968,7 @@ macro_rules! delivery {
                     return Offered::Failed((), sink);
                 };
                 let now = silo.binding().now();
-                let (kind, place) = match (sink.awaited(), terms.decode) {
+                let (kind, place) = match (sink.awaited(), terms.decode.or_else(|| sink.decoder())) {
                     (None, _) => (Kind::Send, None),
                     (Some(_), None) => return Offered::Failed((), sink),
                     (Some(reply), Some(decode)) => {
@@ -913,7 +1027,8 @@ macro_rules! delivery {
                 }
                 match handed {
                     Handed::Refused => Offered::Retry((), sink),
-                    Handed::Taken | Handed::Busy | Handed::Unconfirmed => Offered::Failed((), sink),
+                    Handed::Unconfirmed => Offered::Unconfirmed((), sink),
+                    Handed::Taken | Handed::Busy => Offered::Failed((), sink),
                 }
             }
 
@@ -1028,7 +1143,7 @@ macro_rules! delivery {
                     };
                     match alloc::boxed::Box::pin(transmit::<S, J, M>(silo, peer.clone(), at.clone(), msg, sink, &terms)).await {
                         Offered::Sent => return Ok(()),
-                        Offered::Failed(msg, sink) => {
+                        Offered::Failed(msg, sink) | Offered::Unconfirmed(msg, sink) => {
                             value = (msg, sink);
                             break;
                         }
@@ -1114,7 +1229,7 @@ macro_rules! delivery {
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let decode = crate::cluster::decoder::<S, J, M>();
-                let sink = Sink::awaiting(sender);
+                let sink = Sink::calling(sender, decode);
                 let terms = Terms { deadline, decode: Some(decode) };
                 match post(silo, key, msg, sink, terms).await {
                     Ok(()) => Ok(Awaiting::called(silo, receiver)),
@@ -1206,7 +1321,7 @@ macro_rules! delivery {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let terms = Terms { deadline, decode: Some(answered::<S>) };
                 let mut key = key;
-                let mut value = (mail, Sink::awaiting(sender));
+                let mut value = (mail, Sink::calling(sender, answered::<S>));
                 for _attempt in 0..silo.config().resolve_attempts.get() {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
@@ -1231,7 +1346,7 @@ macro_rules! delivery {
                     let to = (Fingerprint::interface::<J>(), J::VERSION, message);
                     match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
                         Offered::Sent => return Some(Awaiting::called(silo, receiver)),
-                        Offered::Failed((), _) => return None,
+                        Offered::Failed((), _) | Offered::Unconfirmed((), _) => return None,
                         Offered::Retry((), sink) => {
                             evict::<J, S>(silo, at.clone(), peer).await;
                             key = at;
@@ -1279,7 +1394,7 @@ macro_rules! delivery {
                 let sink = Sink::awaiting(sender);
                 match transmit_encoded::<S>(silo, holder, to, key, payload, sink, &terms).await {
                     Offered::Sent => Some(Awaiting::called(silo, receiver)),
-                    Offered::Retry((), _) | Offered::Failed((), _) => None,
+                    Offered::Retry((), _) | Offered::Failed((), _) | Offered::Unconfirmed((), _) => None,
                 }
             }
 

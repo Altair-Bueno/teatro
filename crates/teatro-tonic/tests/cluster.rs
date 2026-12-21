@@ -623,6 +623,10 @@ impl Route<LinkApi<Bytes, Peer>> for Node {
         }
     }
 
+    fn unmail(mail: Self::Mail) -> Also<Self::Mail, Infallible> {
+        Also::Here(mail)
+    }
+
     fn host(&self) -> &Host<LinkApi<Bytes, Peer>, Self> {
         self.links.as_ref().unwrap()
     }

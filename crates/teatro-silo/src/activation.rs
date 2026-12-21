@@ -168,7 +168,8 @@ macro_rules! flavor {
         [$($reach:tt)*],
         [$($stored:tt)*],
         [$($interface:tt)*],
-        [$($pool:tt)*]
+        [$($pool:tt)*],
+        [$($handback:tt)*]
     ) => {
         #[doc = $doc]
         pub mod $flavor {
@@ -280,6 +281,7 @@ macro_rules! flavor {
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
                 $($reach)*
+                $($handback)*
             {
                 let handing = (!leftovers.is_empty()).then(|| key.clone());
                 ChannelsOf::<S>::close(&mut inbox);
@@ -800,6 +802,7 @@ macro_rules! flavor {
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
                 $($stored)*
+                $($handback)*
                 $($activated)*
             {
                 let Lineage { after, done, generation, stop, fence } = lineage;
@@ -915,6 +918,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
                 $($stored)*
+                $($handback)*
             {
                 Box::pin(run_virtual::<G, S>(silo, key, inbox, lineage))
             }
@@ -944,6 +948,7 @@ macro_rules! flavor {
                 allows: crate::host::Allows<I, S>,
                 mode: Mode,
                 config: &HostConfig,
+                handover: Option<crate::cluster::Handover<I, S, Mail<I, S>>>,
             ) -> Host<I, S, Mail<I, S>>
             where
                 I: GrainInterface<Key: Hash + Send>,
@@ -972,7 +977,7 @@ macro_rules! flavor {
                     boot.on_fence(fence::<I, S>);
                 }
                 boot.on_moved(Fingerprint::interface::<I>(), relocate::<I, S>);
-                Host::activated(mailbox, fencing, allows, config.idle, Deferral::of(config))
+                Host::activated(mailbox, fencing, allows, handover, config.idle, Deferral::of(config))
             }
 
             /// Hand `msg` to the activator of `I` from a task of the silo's
@@ -1065,7 +1070,8 @@ macro_rules! flavor {
                 $($activated)*
             {
                 <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::activated(boot);
-                activator_host::<Of<G>, S>(boot, activate, placed::<G, S>, mode, config)
+                let handover = <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::handover();
+                activator_host::<Of<G>, S>(boot, activate, placed::<G, S>, mode, config, handover)
             }
 
             /// An activation of a grain this silo never runs.
@@ -1095,7 +1101,7 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
             {
-                activator_host::<I, S>(boot, never::<I, S>, nowhere::<I, S>, Mode::Remote, &config)
+                activator_host::<I, S>(boot, never::<I, S>, nowhere::<I, S>, Mode::Remote, &config, None)
             }
 
             /// Host virtual grains of type `G`: activated on demand by an
@@ -1134,6 +1140,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
                 $($stored)*
+                $($handback)*
             {
                 activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config)
             }
@@ -1149,6 +1156,7 @@ macro_rules! flavor {
                 S: Route<Of<G>, Mail = G::Mailbox> + Route<SpawnApi<$task>>,
                 Key<G>: Hash + Send,
                 $($activated)*
+                $($handback)*
             {
                 let Lineage { after, done, generation, stop, fence } = lineage;
                 let mut retiring = Retiring::<S> { stop, listening: true, held: None };
@@ -1207,6 +1215,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
                 $($pool)*
+                $($handback)*
             {
                 Box::pin(run_unstored::<G, S>(silo, key, inbox, lineage))
             }
@@ -1233,6 +1242,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
                 $($pool)*
+                $($handback)*
             {
                 activated::<G, S>(boot, activate_unstored::<G, S>, Mode::PerKey, &config)
             }
@@ -1421,6 +1431,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
                 $($stored)*
+                $($handback)*
             {
                 type Interface = Of<G>;
                 type Mail = Mail<Of<G>, S>;
@@ -1458,6 +1469,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
                 $($pool)*
+                $($handback)*
             {
                 type Interface = Of<G>;
                 type Mail = Mail<Of<G>, S>;
@@ -1684,6 +1696,7 @@ flavor!(
     [],
     [],
     [],
+    [],
     []
 );
 
@@ -1795,5 +1808,15 @@ flavor!(
     ],
     [
         G: Send,
+    ],
+    [
+        S: Sync,
+        <S::Binding as Binding>::Sleep: Send,
+        crate::host::ReplySender<S>: Send,
+        crate::host::ReplyReceiver<S>: Send,
+        crate::host::Mailbox<crate::cluster::CallsApi<S>, S>: Send,
+        Envelope<crate::cluster::CallsApi<S>, S>: Send,
+        crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
     ]
 );
