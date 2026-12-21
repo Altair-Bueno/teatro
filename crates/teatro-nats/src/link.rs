@@ -106,6 +106,7 @@ impl Shipment {
             Ok(answer) => match Receipt::from(answer.payload.as_ref()) {
                 Receipt::Accepted => Fate::Arrived,
                 Receipt::Busy => Fate::Declined,
+                Receipt::Fenced(lapse_in) => Fate::Fenced(lapse_in),
                 Receipt::Unreadable => Fate::Unknown,
             },
             Err(error) => match error.kind() {

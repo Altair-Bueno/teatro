@@ -126,6 +126,7 @@ use crate::Client;
 use crate::Cluster;
 use crate::ClusterConfig;
 use crate::Cx;
+use crate::Declined;
 use crate::Disarm;
 use crate::Fanout;
 use crate::FanoutApi;
@@ -3345,8 +3346,9 @@ duplicate! {
     }
 }
 
-/// Where the reader of a frame tells its sender whether the silo took it.
-pub type KitReceipt<B> = <<B as Binding>::Channels as Channels>::Sender<bool>;
+/// Where the reader of a frame tells its sender whether the silo took it,
+/// or why not.
+pub type KitReceipt<B> = <<B as Binding>::Channels as Channels>::Sender<Result<(), Declined>>;
 
 /// A frame on its way to one silo of the suite's cluster.
 pub type KitWired = Receive<Vec<u8>, KitPeer>;
@@ -3355,10 +3357,13 @@ pub type KitWired = Receive<Vec<u8>, KitPeer>;
 /// its reader tells whether the silo took it.
 pub type KitFrames<B> = <<B as Binding>::Channels as Channels>::Sender<(KitWired, KitReceipt<B>)>;
 
+/// Where a test decides whether a [`KitLink`] that holds a request frame
+/// takes it: `true` takes it, and `false` or dropping the sender refuses it.
+pub type KitDecision<B> = <<B as Binding>::Channels as Channels>::Sender<bool>;
+
 /// Where a [`KitLink`] that holds requests tells, for each call or one-way
-/// frame, where to decide whether it takes the frame: `true` takes it, and
-/// `false` or dropping the sender refuses it.
-pub type KitHold<B> = <<B as Binding>::Channels as Channels>::Sender<KitReceipt<B>>;
+/// frame, where to decide whether it takes the frame.
+pub type KitHold<B> = <<B as Binding>::Channels as Channels>::Sender<KitDecision<B>>;
 
 /// A silo's links to its peers: each frame goes straight into the channel
 /// its peer's reader task drains, and the link settles it once the reader
@@ -3424,14 +3429,15 @@ impl<B: Binding> KitLink<B> {
 /// A frame between the suite's silos.
 type KitFrame = Frame<Vec<u8>, KitPeer>;
 
-/// Where a [`KitLink`] hears whether the peer took a frame.
-type KitAnswer<B> = <<B as Binding>::Channels as Channels>::Receiver<bool>;
+/// Where a [`KitLink`] hears whether the peer took a frame, or why not.
+type KitAnswer<B> = <<B as Binding>::Channels as Channels>::Receiver<Result<(), Declined>>;
 
 /// How a frame fared, as its reader answered on `answer`.
 async fn kit_fate<B: Binding>(mut answer: KitAnswer<B>) -> Fate {
     match B::Channels::recv(&mut answer).await {
-        Some(true) => Fate::Arrived,
-        Some(false) => Fate::Declined,
+        Some(Ok(())) => Fate::Arrived,
+        Some(Err(Declined::Busy)) => Fate::Declined,
+        Some(Err(Declined::Fenced(lapse_in))) => Fate::Fenced(lapse_in),
         None => Fate::Unknown,
     }
 }
@@ -3448,6 +3454,7 @@ duplicate! {
             KitFrames<B>: Send + Sync,
             KitHold<B>: Send + Sync,
             KitAnswer<B>: Send,
+            <B::Channels as Channels>::Receiver<bool>: Send,
             crate::Envelope<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
             crate::Mailbox<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
             crate::ReplySender<S>: Send,
@@ -3733,14 +3740,14 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                     match B::Channels::try_recv(&mut steer.plans) {
                         Some(Mishap::Lose) => continue,
                         Some(Mishap::Refuse) => {
-                            let _sender_gone = B::Channels::try_send(&receipt, false);
+                            let _sender_gone = B::Channels::try_send(&receipt, Err(Declined::Busy));
                             continue;
                         }
                         None => {}
                     }
                 }
                 let taking: LocalTask = Box::pin(async move {
-                    let taken = Client::new(silo).receive_local(from, frame).await.is_ok();
+                    let taken = Client::new(silo).receive_local(from, frame).await;
                     let _sender_gone = B::Channels::try_send(&receipt, taken);
                 });
                 let _refused = silo.binding().spawn_local(taking);
@@ -4834,10 +4841,10 @@ async fn reply<B: Binding, T: 'static>(
     }
 }
 
-/// A fenced activation finishes the turn it is running and answers it, but
-/// fails every request queued behind it: none is served, and the grain
-/// keeps only what that turn did.
-pub async fn fenced_activations_fail_their_queued_requests<H: Harness>(binding: H::Binding) {
+/// A fenced activation finishes the turn it is running and answers it, even
+/// past the fence's deadline, and hands every request queued behind it to
+/// the grain's next activation, which serves each once.
+pub async fn fenced_activations_hand_their_queued_requests_on<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
     let right = Client::new(silo);
     advertised(&binding, Client::new(left)).await;
@@ -4856,31 +4863,30 @@ pub async fn fenced_activations_fail_their_queued_requests<H: Harness>(binding: 
         queued.push(right.request_local(&held, Add(1)).await.ok());
     }
     running.fencer().fence();
-    assert_eq!(count(right, HELD).await, Err(NoReply));
+    binding.sleep(RESPONSE_TIMEOUT / 10).await;
     drop(release);
-    let plodded = match plodding {
-        Some(awaiting) => awaiting.reply().await,
-        None => Err(NoReply),
-    };
-    assert_eq!(plodded, Ok(()));
+    assert_eq!(reply(plodding).await, Ok(()));
     for asked in queued {
-        let added = match asked {
-            Some(awaiting) => awaiting.reply().await,
-            None => Ok(0),
-        };
-        assert_eq!(added, Err(NoReply));
+        assert!(reply(asked).await.is_ok(), "a queued request had no reply");
     }
+    let total = 1 + QUEUED;
     assert!(
         eventually(
             &binding,
-            || async move { count(right, HELD).await == Ok(1) }
+            || async move { count(right, HELD).await == Ok(total) }
         )
         .await
     );
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, HELD, Activations).await,
+        Ok(2)
+    );
 }
 
-/// A fenced activation abandons the reads it is running, fails the requests
-/// queued behind them, and still saves the turns it deferred.
+/// A fenced activation abandons the reads it is running once the fence's
+/// deadline passed, still saves the turns it deferred, and hands the
+/// requests queued behind the reads to the grain's next activation, which
+/// starts from what it saved.
 pub async fn fenced_activations_abandon_reads_and_save_deferred_turns<H: Harness>(
     binding: H::Binding,
 ) {
@@ -4901,29 +4907,21 @@ pub async fn fenced_activations_abandon_reads_and_save_deferred_turns<H: Harness
         queued.push(right.request_local(&held, Note { n: 1 }).await.ok());
     }
     running.fencer().fence();
-    assert_eq!(count(right, HELD).await, Err(NoReply));
     assert_eq!(
         <H::Binding as Binding>::Channels::recv(&mut entering).await,
         Some(HELD),
         "the fenced activation never saved its deferred turn"
     );
     drop(release);
-    let read = match reading {
-        Some(awaiting) => awaiting.reply().await,
-        None => Ok(0),
-    };
-    assert_eq!(read, Err(NoReply));
+    assert_eq!(reply(reading).await, Err(NoReply));
     for asked in queued {
-        let noted = match asked {
-            Some(awaiting) => awaiting.reply().await,
-            None => Ok(0),
-        };
-        assert_eq!(noted, Err(NoReply));
+        assert!(reply(asked).await.is_ok(), "a queued request had no reply");
     }
+    let total = 1 + QUEUED;
     assert!(
         eventually(
             &binding,
-            || async move { count(right, HELD).await == Ok(1) }
+            || async move { count(right, HELD).await == Ok(total) }
         )
         .await
     );
@@ -4933,8 +4931,9 @@ pub async fn fenced_activations_abandon_reads_and_save_deferred_turns<H: Harness
     );
 }
 
-/// A fenced activation abandons the reads it is running, even with nothing
-/// queued behind them, and answers their callers with no reply.
+/// A fenced activation abandons the reads it is running once the fence's
+/// deadline passed, even with nothing queued behind them, and answers their
+/// callers with no reply.
 pub async fn fenced_activations_abandon_the_reads_they_run<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), _gated) = gated_cluster::<H>(binding.clone());
     let right = Client::new(silo);
@@ -4949,7 +4948,6 @@ pub async fn fenced_activations_abandon_the_reads_they_run<H: Harness>(binding: 
         .ok();
     assert_eq!(count(right, 12).await, Ok(1));
     running.fencer().fence();
-    assert_eq!(count(right, 12).await, Err(NoReply));
     let read = match reading {
         Some(awaiting) => awaiting.reply().await,
         None => Ok(0),
@@ -4959,11 +4957,14 @@ pub async fn fenced_activations_abandon_the_reads_they_run<H: Harness>(binding: 
 }
 
 /// A claim the directory answers once the silo was fenced may predate the
-/// fence: the silo claims the grain again before an activation serves it.
+/// fence: the silo lets go of it, and claims the grain again once its fence
+/// is lifted, before an activation serves it.
 pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder()
         .lease(Duration::from_secs(60))
         .renew_every(Duration::from_millis(10))
+        .fence_margin(FENCE_MARGIN)
+        .fenced_retry(FENCE_MARGIN)
         .build();
     let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
@@ -4987,7 +4988,7 @@ pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H
                 "the grain was never claimed"
             );
             running.fencer().fence();
-            assert_eq!(count(right, 12).await, Err(NoReply));
+            binding.sleep(RESPONSE_TIMEOUT / 10).await;
             let _first_claim_answered = <H::Binding as Binding>::Channels::try_send(&release, ());
             let wait = RESPONSE_TIMEOUT / 4;
             let again = crate::host::recv_within(silo, &mut entering, wait).await;
@@ -5866,7 +5867,7 @@ type DroppedAtTheLink<B> = (
     &'static Kit<B>,
     Client<Kit<B>>,
     crate::delivery::Place<Kit<B>>,
-    KitReceipt<B>,
+    KitDecision<B>,
 );
 
 /// The suite's two silos, [`LEFT`] reaching the counters [`RIGHT`] hosts
@@ -6181,7 +6182,7 @@ macro_rules! conformance_tests {
             silos_whose_renewals_hang_fence_in_time,
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
-            fenced_activations_fail_their_queued_requests,
+            fenced_activations_hand_their_queued_requests_on,
             fenced_activations_abandon_reads_and_save_deferred_turns,
             fenced_activations_abandon_the_reads_they_run,
             claims_answered_after_a_fence_are_made_again,

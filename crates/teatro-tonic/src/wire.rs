@@ -9,9 +9,36 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::TraceContext;
+use tonic::Code;
 use tonic::Status;
+use tonic::metadata::MetadataMap;
+use tonic::metadata::MetadataValue;
 
 use crate::proto;
+
+/// The metadata key of a fenced silo's answer that tells, in nanoseconds,
+/// how long until its claims lapse.
+const LAPSE: &str = "teatro-lapse-ns";
+
+/// The answer of a fenced silo whose claims lapse `lapse_in` from now:
+/// `ABORTED`, carrying how long that is.
+pub(crate) fn fenced(lapse_in: Duration) -> Status {
+    let mut metadata = MetadataMap::new();
+    if let Ok(nanos) = MetadataValue::try_from(lapse_in.as_nanos().to_string()) {
+        metadata.insert(LAPSE, nanos);
+    }
+    Status::with_metadata(Code::Aborted, "the silo is fenced", metadata)
+}
+
+/// How long until the claims of the fenced silo that answered `status`
+/// lapse; `None` when it is no fenced silo's answer.
+pub(crate) fn lapse(status: &Status) -> Option<Duration> {
+    if status.code() != Code::Aborted {
+        return None;
+    }
+    let nanos = status.metadata().get(LAPSE)?.to_str().ok()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
 
 /// Address of a silo reached over gRPC: the URI its server answers at, and
 /// the incarnation it drew when it started, so that frames meant for a

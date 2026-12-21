@@ -11,6 +11,7 @@ use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
+use teatro_silo::Declined;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
 use teatro_silo::ReplyReceiver;
@@ -174,8 +175,10 @@ impl Listener {
     /// Frames for an earlier incarnation of this silo are answered with
     /// `FAILED_PRECONDITION`. Every other frame is answered once the silo
     /// took it, as [`Client::receive`] says: once the mailbox of the grain
-    /// it is for holds it, or with `RESOURCE_EXHAUSTED` when the silo
-    /// [declined](teatro_silo::Declined) it.
+    /// it is for holds it, with `RESOURCE_EXHAUSTED` when the silo
+    /// [declined](teatro_silo::Declined::Busy) it, or with `ABORTED` and
+    /// how long until its claims lapse when it is
+    /// [fenced](teatro_silo::Declined::Fenced).
     ///
     /// # Errors
     ///
@@ -219,9 +222,7 @@ impl Listener {
         let hand_over = async {
             while let Some(Arrival { from, frame, taken }) = arrived.recv().await {
                 let _refused_answers_busy = silo.binding().spawn_local(Box::pin(async move {
-                    if Client::new(silo).receive_local(from, frame).await.is_ok() {
-                        let _peer_gone = taken.send(());
-                    }
+                    let _peer_gone = taken.send(Client::new(silo).receive_local(from, frame).await);
                 }));
             }
         };
@@ -275,12 +276,20 @@ fn busy() -> Status {
     Status::resource_exhausted("the silo is busy")
 }
 
+/// The answer to a frame the silo declined.
+fn declined(declined: Declined) -> Status {
+    match declined {
+        Declined::Busy => busy(),
+        Declined::Fenced(lapse_in) => wire::fenced(lapse_in),
+    }
+}
+
 /// A frame for a silo on another task, which answers on `taken` once its
-/// ingress took it.
+/// ingress took it, or why it did not.
 struct Arrival {
     from: Peer,
     frame: Frame<Bytes, Peer>,
-    taken: oneshot::Sender<()>,
+    taken: oneshot::Sender<Result<(), Declined>>,
 }
 
 /// The link service of a silo kept on one thread, handing frames to the
@@ -298,7 +307,10 @@ impl Link for Forwarder {
         self.arrivals
             .send(Arrival { from, frame, taken })
             .map_err(|_arrival| busy())?;
-        accepted.await.map_err(|_refused| busy())?;
+        accepted
+            .await
+            .map_err(|_refused| busy())?
+            .map_err(declined)?;
         Ok(Response::new(Accepted {}))
     }
 }
@@ -325,7 +337,7 @@ where
         Client::new(self.silo)
             .receive(from, frame)
             .await
-            .map_err(|_frame| busy())?;
+            .map_err(declined)?;
         Ok(Response::new(Accepted {}))
     }
 }

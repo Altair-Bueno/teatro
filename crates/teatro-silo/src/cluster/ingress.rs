@@ -43,13 +43,16 @@ use crate::host::Sink;
 
 /// Starts the task that delivers one incoming frame to its grain, telling
 /// the hooks given when it drops the frame, and the receipt given whether
-/// the silo took it; `false` when the binding refused the task.
+/// the silo took it; `false` when the binding refused the task. The flag
+/// tells a frame this silo [retries](teatro::system::Retry) after a fenced
+/// peer refused it.
 pub(crate) type Inbound<S> = fn(
     &'static S,
     PeerOf<S>,
     Frame<BufferOf<S>, PeerOf<S>>,
     &'static [OnUndelivered<S>],
     Sink<S>,
+    bool,
 ) -> bool;
 
 /// Tell the sender of a frame waiting on `receipt` that the silo took it:
@@ -260,17 +263,22 @@ macro_rules! flavor {
             };
             use crate::config::HostConfig;
             use crate::delivery::$flavor as delivery;
-            use crate::host::{Boot, ChannelsOf, Continue, Envelope, Hooks, Host, Sink};
+            use crate::host::{Boot, ChannelsOf, Continue, Envelope, Hooks, Host, Sink, Standing};
             use crate::placement::Placed;
             use crate::spawner::{Refused, spawn_detached};
 
-            /// A task handing `frame` to the link to `peer`.
+            /// A task handing `frame` to the link to `peer`, or to the
+            /// silo's own ingress when `peer` is this silo.
             fn send_frame<S>(silo: &'static S, peer: PeerOf<S>, frame: Frame<BufferOf<S>, PeerOf<S>>) -> $task
             where
                 S: Silo,
                 $($bounds)*
             {
                 Box::pin(async move {
+                    if silo.network().is_some_and(|network| network.me == peer) {
+                        let _ingress_full = route(silo, frame);
+                        return;
+                    }
                     let _refused_or_sent = delivery::to_pinned(
                         silo,
                         crate::cluster::links::<S>,
@@ -381,20 +389,24 @@ macro_rules! flavor {
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 hooks: &'static [OnUndelivered<S>],
                 receipt: Sink<S>,
+                retried: bool,
             ) where
                 S: Silo,
                 $($bounds)*
             {
-                relay_on(silo, from, frame, hooks).await;
+                relay_on(silo, from, frame, hooks, retried).await;
                 took(receipt);
             }
 
-            /// [`relay`], whatever becomes of the frame.
+            /// [`relay`], whatever becomes of the frame. A frame this silo
+            /// retries counts no forward, and may go back to the silo that
+            /// refused it.
             async fn relay_on<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
                 hooks: &'static [OnUndelivered<S>],
+                retried: bool,
             ) where
                 S: Silo,
                 $($bounds)*
@@ -424,11 +436,13 @@ macro_rules! flavor {
                     refuse(Loss::Unserved);
                     return;
                 };
-                if header.kind == Kind::Send && header.hops > 0 && holder == from {
+                if !retried && header.kind == Kind::Send && header.hops > 0 && holder == from {
                     refuse(Loss::Lost);
                     return;
                 }
-                frame.header.hops += 1;
+                if !retried {
+                    frame.header.hops += 1;
+                }
                 frame.peer = Some(origin.clone());
                 if !transmit(silo, holder, frame).await {
                     refuse(Loss::Unreachable);
@@ -469,13 +483,17 @@ macro_rules! flavor {
             }
 
             /// Deliver a request, outcome or topic item for a grain of `I`
-            /// that arrived from `peer`.
+            /// that arrived from `peer`, or that this silo `retried` after a
+            /// fenced peer refused it. While this silo is fenced, a frame
+            /// from a peer is declined with how long until its claims lapse,
+            /// and any other waits for them to lapse, until its deadline.
             fn inbound<I, S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 hooks: &'static [OnUndelivered<S>],
                 receipt: Sink<S>,
+                retried: bool,
             ) -> $task
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
@@ -490,97 +508,156 @@ macro_rules! flavor {
                     let deadline = header
                         .ttl
                         .map(|ttl| silo.binding().now().saturating_add(ttl));
-                    let sink = match (header.kind, frame.continuation.clone()) {
-                        (Kind::Call(id), _) => Sink::wire(silo, answer::<S>(origin.clone(), id, header)),
-                        (Kind::Send, Some(continuation)) => Sink::wire(silo, outcome::<S>(continuation, header.trace)),
-                        (
-                            Kind::Send
-                            | Kind::Reply(_)
-                            | Kind::NoReply(_)
-                            | Kind::Outcome
-                            | Kind::NoOutcome
-                            | Kind::Moved,
-                            _,
-                        ) => Sink::ignore(),
-                    };
-                    let decoded = silo.network().and_then(|network| {
-                        let codec = &network.codec;
-                        let key = codec.decode(frame.key.as_ref()).ok()?;
-                        let payload = frame.payload.as_ref();
-                        let to = frame.continuation.as_ref();
-                        let request = match (header.kind, to) {
-                            (Kind::Send | Kind::Call(_), _) => {
-                                <S as Route<I>>::Implements::decode_mail(codec, header.message, payload)
-                                    .map(<S as Route<I>>::mail)
-                            }
-                            (Kind::Outcome, Some(to)) => {
-                                I::decode_outcome(codec, header.message, to.context.as_ref(), Some(payload))
-                                    .map(crate::host::Mail::<I, S>::from)
-                            }
-                            (Kind::NoOutcome, Some(to)) => {
-                                I::decode_outcome(codec, header.message, to.context.as_ref(), None)
-                                    .map(crate::host::Mail::<I, S>::from)
-                            }
-                            (
-                                Kind::Outcome
-                                | Kind::NoOutcome
-                                | Kind::Reply(_)
-                                | Kind::NoReply(_)
-                                | Kind::Moved,
-                                _,
-                            ) => return None,
-                        };
-                        Some((key, request.ok()?))
-                    });
-                    let Some((key, request)) = decoded else {
+                    let sink = sink_of::<S>(silo, &frame, &origin);
+                    let Some((key, request)) = decoded::<I, S>(silo, &frame) else {
                         lose(silo, hooks, header, &origin, Loss::Undecodable);
                         took(receipt);
                         return;
                     };
                     #[cfg(feature = "tracing")]
                     let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
-                    #[cfg(feature = "tracing")]
-                    let cause = crate::trace::Cause::frame(&header, &origin, name);
-                    let delivered = delivery::deliver_to::<I, S, _, _>(
-                        silo,
-                        crate::cluster::routed::<I, S>,
-                        key,
-                        (request, sink),
-                        deadline,
-                        header.hops > 0,
-                        move |key, (request, sink)| {
-                            let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, deadline);
-                            #[cfg(feature = "tracing")]
-                            let envelope = envelope.because(cause);
-                            envelope
-                        },
-                    )
-                    .await;
-                    match delivered {
-                        Ok(()) => took(receipt),
-                        Err(delivery::Refusal::Remote(holder, _, _))
-                            if header.kind == Kind::Send && header.hops > 0 && holder == peer =>
-                        {
-                            lose(silo, hooks, header, &origin, Loss::Lost);
-                            took(receipt);
-                        }
-                        Err(delivery::Refusal::Remote(holder, _, (_, sink))) => {
-                            if forward(silo, origin, holder, frame, hooks).await {
-                                sink.release();
+                    let until = delivery::until(silo, deadline);
+                    let waits = retried || receipt.awaited().is_none();
+                    let mut fresh = header.hops > 0 || retried;
+                    let mut key = key;
+                    let mut value = (request, sink);
+                    loop {
+                        #[cfg(feature = "tracing")]
+                        let cause = crate::trace::Cause::frame(&header, &origin, name);
+                        let delivered = delivery::deliver_to::<I, S, _, _>(
+                            silo,
+                            crate::cluster::routed::<I, S>,
+                            key,
+                            value,
+                            deadline,
+                            fresh,
+                            crate::delivery::Patience::Refuse,
+                            move |key, (request, sink)| {
+                                let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, deadline);
+                                #[cfg(feature = "tracing")]
+                                let envelope = envelope.because(cause);
+                                envelope
+                            },
+                        )
+                        .await;
+                        let refusal = match delivered {
+                            Ok(()) => return took(receipt),
+                            Err(refusal) => refusal,
+                        };
+                        (key, value) = match refusal {
+                            delivery::Refusal::Remote(holder, at, (request, sink)) if retried => {
+                                if transmit(silo, holder, frame.clone()).await {
+                                    sink.release();
+                                    return took(receipt);
+                                }
+                                if !crate::delivery::wait_out(silo, Duration::ZERO, until).await {
+                                    lose(silo, hooks, header, &origin, Loss::Unreachable);
+                                    return took(receipt);
+                                }
+                                (at, (request, sink))
                             }
-                            took(receipt);
-                        }
-                        Err(delivery::Refusal::Refused(_))
-                            if receipt.awaited().is_some() && !matches!(header.kind, Kind::Call(_)) =>
-                        {
-                            receipt.fail();
-                        }
-                        Err(delivery::Refusal::Refused(_)) => {
-                            lose(silo, hooks, header, &origin, Loss::Refused);
-                            took(receipt);
-                        }
+                            delivery::Refusal::Remote(holder, _, _)
+                                if header.kind == Kind::Send && header.hops > 0 && holder == peer =>
+                            {
+                                lose(silo, hooks, header, &origin, Loss::Lost);
+                                return took(receipt);
+                            }
+                            delivery::Refusal::Remote(holder, _, (_, sink)) => {
+                                if forward(silo, origin, holder, frame, hooks).await {
+                                    sink.release();
+                                }
+                                return took(receipt);
+                            }
+                            delivery::Refusal::Fenced(lapse_in, _, (_, sink)) if !waits => {
+                                sink.release();
+                                let declined = crate::Declined::Fenced(lapse_in);
+                                return receipt.complete(Ok(crate::host::Reply(Box::new(declined))));
+                            }
+                            delivery::Refusal::Fenced(lapse_in, at, value) => {
+                                if !crate::delivery::wait_out(silo, lapse_in, until).await {
+                                    lose(silo, hooks, header, &origin, Loss::Fenced);
+                                    return took(receipt);
+                                }
+                                (at, value)
+                            }
+                            delivery::Refusal::Refused(_)
+                                if receipt.awaited().is_some() && !matches!(header.kind, Kind::Call(_)) =>
+                            {
+                                return receipt.fail();
+                            }
+                            delivery::Refusal::Refused(_) => {
+                                lose(silo, hooks, header, &origin, Loss::Refused);
+                                return took(receipt);
+                            }
+                        };
+                        fresh = true;
                     }
                 })
+            }
+
+            /// Where the outcome of the request in `frame` from `origin`
+            /// goes: back to a caller awaiting it, to the grain its
+            /// continuation names, or nowhere.
+            fn sink_of<S>(silo: &'static S, frame: &Frame<BufferOf<S>, PeerOf<S>>, origin: &PeerOf<S>) -> Sink<S>
+            where
+                S: Route<SpawnApi<$task>>,
+                $($bounds)*
+            {
+                let header = frame.header;
+                match (header.kind, frame.continuation.clone()) {
+                    (Kind::Call(id), _) => Sink::wire(silo, answer::<S>(origin.clone(), id, header)),
+                    (Kind::Send, Some(continuation)) => Sink::wire(silo, outcome::<S>(continuation, header.trace)),
+                    (
+                        Kind::Send
+                        | Kind::Reply(_)
+                        | Kind::NoReply(_)
+                        | Kind::Outcome
+                        | Kind::NoOutcome
+                        | Kind::Moved,
+                        _,
+                    ) => Sink::ignore(),
+                }
+            }
+
+            /// The key and the request of `frame`, for a grain of `I`, as
+            /// the silo's codec reads them; `None` when it cannot.
+            fn decoded<I, S>(
+                silo: &'static S,
+                frame: &Frame<BufferOf<S>, PeerOf<S>>,
+            ) -> Option<(I::Key, crate::host::Mail<I, S>)>
+            where
+                I: DecodeRequest<CodecOf<S>> + GrainInterface,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>>,
+                CodecOf<S>: Decode<I::Key>,
+            {
+                let header = frame.header;
+                let codec = &silo.network()?.codec;
+                let key = codec.decode(frame.key.as_ref()).ok()?;
+                let payload = frame.payload.as_ref();
+                let to = frame.continuation.as_ref();
+                let request = match (header.kind, to) {
+                    (Kind::Send | Kind::Call(_), _) => {
+                        <S as Route<I>>::Implements::decode_mail(codec, header.message, payload)
+                            .map(<S as Route<I>>::mail)
+                    }
+                    (Kind::Outcome, Some(to)) => {
+                        I::decode_outcome(codec, header.message, to.context.as_ref(), Some(payload))
+                            .map(crate::host::Mail::<I, S>::from)
+                    }
+                    (Kind::NoOutcome, Some(to)) => {
+                        I::decode_outcome(codec, header.message, to.context.as_ref(), None)
+                            .map(crate::host::Mail::<I, S>::from)
+                    }
+                    (
+                        Kind::Outcome
+                        | Kind::NoOutcome
+                        | Kind::Reply(_)
+                        | Kind::NoReply(_)
+                        | Kind::Moved,
+                        _,
+                    ) => return None,
+                };
+                Some((key, request.ok()?))
             }
 
             /// Which grains of `I` silo `S` advertises it may host.
@@ -604,6 +681,7 @@ macro_rules! flavor {
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 hooks: &'static [OnUndelivered<S>],
                 receipt: Sink<S>,
+                retried: bool,
             ) -> bool
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
@@ -613,7 +691,7 @@ macro_rules! flavor {
                 $($bounds)*
                 $($inbound)*
             {
-                silo.binding().$method(inbound::<I, S>(silo, peer, frame, hooks, receipt)).is_ok()
+                silo.binding().$method(inbound::<I, S>(silo, peer, frame, hooks, receipt, retried)).is_ok()
             }
 
             /// Serve the grains of `I` this silo hosts to other silos, once
@@ -719,6 +797,8 @@ macro_rules! flavor {
                 let ingress = Host::pinned(HashMap::new(), Some(mailbox));
                 let (withdraw, withdrawn) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let (leave, left) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let (alarm, alarms) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+                boot.on_fence(alarmed::<S>);
                 let (lease, renew_every) = (config.lease, config.renew_every);
                 boot.join(move |silo, hooks| {
                     let Hooks { relocations, fences, undelivered, served } = hooks;
@@ -741,7 +821,7 @@ macro_rules! flavor {
                     };
                     let ingress: $task = Box::pin(grain.run(silo, inbox));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
-                    let renewing: $task = Box::pin(membership.run(silo, fences, withdrawn, left));
+                    let renewing: $task = Box::pin(membership.run(silo, fences, alarms, withdrawn, left));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
                 boot.on_drain(move |_| steer::<S>(withdraw.clone()));
@@ -753,6 +833,9 @@ macro_rules! flavor {
                     frame_limit: config.frame_limit,
                     max_forwards: config.max_forwards,
                     in_flight: config.in_flight,
+                    fence_margin: config.fence_margin,
+                    fenced_retry: config.fenced_retry,
+                    alarm,
                     links,
                     directory,
                     calls,
@@ -879,10 +962,19 @@ macro_rules! flavor {
                 Drained(crate::host::Done<S>),
             }
 
-            /// Fence every activation of the silo's virtual grains.
-            fn fence<S: Silo>(silo: &'static S, fences: &[crate::host::Fence<S>]) {
+            /// Tell every activator of the silo's virtual grains how the
+            /// silo's lease stands.
+            fn fence<S: Silo>(silo: &'static S, fences: &[crate::host::Fence<S>], standing: Standing) {
                 for fence in fences {
-                    fence(silo);
+                    fence(silo, standing);
+                }
+            }
+
+            /// Tell the silo's membership when the silo was fenced, from
+            /// wherever the fence came.
+            fn alarmed<S: Silo>(silo: &'static S, standing: Standing) {
+                if let (Standing::Fenced(_), Some(network)) = (standing, silo.network()) {
+                    let _membership_gone = ChannelsOf::<S>::try_send(&network.alarm, silo.binding().now());
                 }
             }
 
@@ -902,12 +994,25 @@ macro_rules! flavor {
                     }
                 }
 
+                /// The instant the directory lets the silo's claims lapse at
+                /// the earliest, when it last confirmed the lease renewed
+                /// at `confirmed`: it keeps them for the renewal period past
+                /// the lease.
+                fn lapse(&self, confirmed: Duration) -> Duration {
+                    confirmed.saturating_add(self.lease).saturating_add(self.renew_every)
+                }
+
                 /// Renew the lease and the advertisements every
                 /// `renew_every`. Once the lease was not confirmed for a
-                /// whole lease, even while a renewal hangs, or the
-                /// directory reports it lapsed, another silo may claim this
-                /// silo's grains, so it fences its activations; renewing
-                /// again lifts the fence.
+                /// whole lease, even while a renewal hangs, another silo may
+                /// claim this silo's grains once the directory lets its
+                /// claims lapse, so it fences its activations, which stop
+                /// serving before then. When the directory reports the
+                /// lease lapsed, the claims are gone already: the silo
+                /// fences its activations at once, and claims afresh under
+                /// the lease the directory granted it. Renewing again lifts
+                /// a fence, wherever it came from, once a renewal asked
+                /// after it was confirmed.
                 ///
                 /// As the silo drains, it withdraws the advertisements and
                 /// renews only the lease; once drained, it ends the lease.
@@ -915,6 +1020,7 @@ macro_rules! flavor {
                     self,
                     silo: &'static S,
                     fences: Vec<crate::host::Fence<S>>,
+                    mut alarms: crate::host::DeadlineReceiver<S>,
                     mut withdrawn: crate::host::Stop<S>,
                     mut left: crate::host::Stop<S>,
                 ) where
@@ -923,6 +1029,7 @@ macro_rules! flavor {
                     let mut adverts = self.adverts.as_slice();
                     let mut confirmed = silo.binding().now();
                     let mut fenced = false;
+                    let mut alarmed = None::<Duration>;
                     loop {
                         let asked = silo.binding().now();
                         let mut round = pin!(renew(silo, adverts, self.lease));
@@ -939,23 +1046,35 @@ macro_rules! flavor {
                                         target: crate::trace::CLUSTER,
                                         "silo fenced: its lease was not renewed in time"
                                     );
-                                    fence(silo, &fences);
+                                    fence(silo, &fences, Standing::Fenced(self.lapse(confirmed)));
                                     fenced = true;
                                     round.await
                                 }
                             }
                         };
+                        while let Some(at) = ChannelsOf::<S>::try_recv(&mut alarms) {
+                            alarmed = Some(alarmed.map_or(at, |before: Duration| before.max(at)));
+                        }
                         match renewal {
                             Renewal::Lapsed => {
                                 #[cfg(feature = "tracing")]
                                 tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease lapsed");
-                                fence(silo, &fences);
+                                fence(silo, &fences, Standing::Fenced(silo.binding().now()));
+                                fence(silo, &fences, Standing::Renewed);
+                                while ChannelsOf::<S>::try_recv(&mut alarms).is_some() {}
+                                alarmed = None;
                                 confirmed = asked;
                                 fenced = false;
                             }
                             Renewal::Confirmed => {
                                 confirmed = asked;
                                 fenced = false;
+                                if alarmed.is_some_and(|at| at < asked) {
+                                    #[cfg(feature = "tracing")]
+                                    tracing::info!(target: crate::trace::CLUSTER, "silo fence lifted: its lease was renewed");
+                                    fence(silo, &fences, Standing::Renewed);
+                                    alarmed = None;
+                                }
                             }
                             Renewal::Unconfirmed => {
                                 #[cfg(feature = "tracing")]
@@ -970,12 +1089,16 @@ macro_rules! flavor {
                                         target: crate::trace::CLUSTER,
                                         "silo fenced: its lease was not renewed in time"
                                     );
-                                    fence(silo, &fences);
+                                    fence(silo, &fences, Standing::Fenced(self.lapse(confirmed)));
                                     fenced = true;
                                 }
                             }
                         }
-                        let wait = pin!(silo.binding().sleep(self.renew_every));
+                        let unconfirmed = confirmed
+                            .saturating_add(self.lease)
+                            .saturating_sub(silo.binding().now());
+                        let pause = if fenced { self.renew_every } else { self.renew_every.min(unconfirmed) };
+                        let wait = pin!(silo.binding().sleep(pause));
                         let next = pin!(poll_fn(|cx| {
                             if let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(&mut left, cx) {
                                 return Poll::Ready(Phase::<S>::Drained(done));
@@ -1006,14 +1129,16 @@ macro_rules! flavor {
                 S::Binding: $spawn,
                 $($bounds)*
             {
-                /// File, deliver or refuse one frame from `from`, and tell
-                /// `receipt` whether the silo took it.
+                /// File, deliver or refuse one frame from `from`, or one this
+                /// silo `retried` after `from` refused it for being fenced,
+                /// and tell `receipt` whether the silo took it.
                 async fn receive(
                     &self,
                     silo: &'static S,
                     from: PeerOf<S>,
                     frame: Frame<BufferOf<S>, PeerOf<S>>,
                     receipt: Sink<S>,
+                    retried: bool,
                 ) {
                     let answer = match frame.header.kind {
                         Kind::Reply(id) => Answer { id, reply: Some(frame.payload) },
@@ -1026,9 +1151,9 @@ macro_rules! flavor {
                             let declines = receipt.awaited().is_some() && !matches!(header.kind, Kind::Call(_));
                             let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
-                                    (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt)), None),
+                                    (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt, retried)), None),
                                     (None, Kind::Send | Kind::Outcome | Kind::NoOutcome) => {
-                                        let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt));
+                                        let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, retried));
                                         (Some(silo.binding().$method(relaying).is_ok()), None)
                                     }
                                     (
@@ -1106,7 +1231,10 @@ macro_rules! flavor {
                         let Envelope { request, sink, .. } = envelope;
                         match request {
                             teatro::system::IngressApiRequest::Receive(Receive { from, frame }) => {
-                                self.receive(silo, from, frame, sink).await;
+                                self.receive(silo, from, frame, sink, false).await;
+                            }
+                            teatro::system::IngressApiRequest::Retry(teatro::system::Retry { from, frame }) => {
+                                self.receive(silo, from, frame, sink, true).await;
                             }
                             teatro::system::IngressApiRequest::Undeliverable(undeliverable) => {
                                 #[cfg(feature = "tracing")]
@@ -1153,6 +1281,7 @@ flavor!(
         crate::host::ReplySender<S>: Send,
         crate::host::ReplyReceiver<S>: Send,
         crate::host::Finished<S>: Send,
+        crate::host::DeadlineReceiver<S>: Send,
         crate::host::Done<S>: Send,
         crate::host::Stop<S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,

@@ -47,6 +47,7 @@ use crate::context::downcast;
 use crate::host::Activate;
 use crate::host::Allows;
 use crate::host::ChannelsOf;
+use crate::host::DeadlineSender;
 use crate::host::Done;
 use crate::host::Envelope;
 use crate::host::Finished;
@@ -57,6 +58,8 @@ use crate::host::Reply;
 use crate::host::Resolved;
 use crate::host::Resolver;
 use crate::host::Sink;
+use crate::host::Standing;
+use crate::host::StandingReceiver;
 use crate::host::Stopper;
 use crate::spawner::spawn_detached;
 
@@ -107,8 +110,10 @@ pub trait ActivatorApi<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInter
 }
 
 /// Send `reply` where messages to `key` go: the mailbox of its activation,
-/// started if there is none or its mailbox closed, or the silo holding it.
-/// `reply` is dropped unanswered when the message can go nowhere.
+/// started if there is none or its mailbox closed, or the silo holding it;
+/// or, while the silo is fenced, how long until its claims lapse, as it
+/// claims nothing then. `reply` is dropped unanswered when the message can
+/// go nowhere.
 #[derive(Message)]
 #[message(name = "_teatro.activator.resolve", reply = ())]
 pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
@@ -208,9 +213,12 @@ pub struct Relocated<I: GrainInterface, S: Silo> {
 }
 
 /// Wakes the activator for a fence. The silo could not renew its lease, so
-/// another silo may claim its grains: before every turn, the activator
-/// reads whether it was fenced, then retires every activation and forgets
-/// where other silos hold grains. The next request claims its grain again.
+/// another silo may claim its grains once its claims lapse: before every
+/// turn, the activator reads how the silo's lease stands. Once fenced, it
+/// tells every activation until when it may serve, forgets where other
+/// silos hold grains, and claims nothing until the silo renewed its lease:
+/// it answers every request with how long until the silo's claims lapse.
+/// Once renewed, the next request claims its grain again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
 #[message(name = "_teatro.activator.fence", reply = ())]
 pub struct Fence;
@@ -228,17 +236,18 @@ pub(crate) enum Mode {
 /// The latest activation of a key: its mailbox, the channel that ends when
 /// it does, the one that asks it to retire, and whether a fence retired it:
 /// the silo may no longer hold the grain, so nothing more is handed to it
-/// nor to an activation following it. A fence reaches it through `fence`,
-/// and the activation it follows through `before`: one that closed its
-/// mailbox may still take a request a sender had room reserved for.
+/// nor to an activation following it. A fence's deadline reaches it
+/// through `fence`, and the activation it follows through `before`: one
+/// that closed its mailbox may still take a request a sender had room
+/// reserved for.
 struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     mailbox: Mailbox<I, S, Q>,
     finished: Finished<S>,
     generation: u64,
     stopper: Stopper<S>,
     fenced: bool,
-    fence: Option<Done<S>>,
-    before: Option<Done<S>>,
+    fence: Option<DeadlineSender<S>>,
+    before: Option<DeadlineSender<S>>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
@@ -254,10 +263,11 @@ impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
         (self.finished, predecessor)
     }
 
-    /// Tell it, and the activation it follows, that the silo was fenced.
-    fn fence(&mut self) {
+    /// Tell it, and the activation it follows, that the silo was fenced,
+    /// and that it may serve until `deadline`.
+    fn fence(&mut self, deadline: Duration) {
         for fence in [&self.fence, &self.before].into_iter().flatten() {
-            let _fenced_already_or_ended = ChannelsOf::<S>::try_send(fence, ());
+            let _ended = ChannelsOf::<S>::try_send(fence, deadline);
         }
         self.fenced = true;
     }
@@ -270,7 +280,7 @@ struct Predecessor<S: Silo> {
     generation: u64,
     stopper: Stopper<S>,
     fenced: bool,
-    fence: Option<Done<S>>,
+    fence: Option<DeadlineSender<S>>,
 }
 
 /// What the activator knows about a key.
@@ -318,8 +328,11 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// Held while draining, until every activation ended and its claim's
     /// release reached the directory.
     drained: Option<Done<S>>,
-    /// Where the silo's fences arrive, read before every turn.
-    fences: Finished<S>,
+    /// Where the silo's fences, and the renewals that lift them, arrive,
+    /// read before every turn.
+    fences: StandingReceiver<S>,
+    /// While the silo is fenced, the instant its claims lapse.
+    lapse: Option<Duration>,
 }
 
 impl<I: GrainInterface, S: Silo, F, Q: 'static> fmt::Debug for Activator<I, S, F, Q> {
@@ -356,7 +369,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         mode: Mode,
         mailbox: Capacity,
         locating: Locating,
-        fences: Finished<S>,
+        fences: StandingReceiver<S>,
     ) -> Self {
         Self {
             slots: HashMap::new(),
@@ -370,20 +383,39 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             draining: false,
             drained: None,
             fences,
+            lapse: None,
         }
     }
 
-    /// Fence the silo if it was fenced since the last turn, and tell
-    /// whether it was.
-    fn absorb(&mut self) -> bool {
-        let mut fenced = false;
-        while ChannelsOf::<S>::try_recv(&mut self.fences).is_some() {
-            fenced = true;
+    /// Act on how the silo's lease stands, as heard since the last turn.
+    fn absorb(&mut self, silo: &'static S) {
+        while let Some(standing) = ChannelsOf::<S>::try_recv(&mut self.fences) {
+            self.stand(silo, standing);
         }
-        if fenced {
-            self.fence();
+    }
+
+    /// Act on how the silo's lease stands.
+    fn stand(&mut self, silo: &'static S, standing: Standing) {
+        match standing {
+            Standing::Fenced(lapse) => self.fence(silo, lapse),
+            Standing::Renewed => self.lapse = None,
         }
-        fenced
+    }
+
+    /// Until when an activation fenced with claims that lapse at `lapse`
+    /// may serve.
+    fn deadline(silo: &'static S, lapse: Duration) -> Duration {
+        let margin = silo
+            .network()
+            .map_or(Duration::ZERO, |network| network.fence_margin);
+        lapse.saturating_sub(margin)
+    }
+
+    /// Answer `reply` that the silo is fenced, with how long until its
+    /// claims lapse at `lapse`.
+    fn refuse(silo: &'static S, reply: &Resolver<I, S, Q>, lapse: Duration) {
+        let lapse_in = lapse.saturating_sub(silo.binding().now());
+        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Fenced(lapse_in));
     }
 
     /// Whether this silo may run the grain `key`.
@@ -404,16 +436,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let patience = silo.config().response_timeout;
         let ttl = self.locating.ttl;
         match self.slots.get_mut(&key) {
-            Some(Slot::Active(active)) if ChannelsOf::<S>::room(&active.mailbox).is_some() => {
-                if active.fenced {
-                    drop(reply);
-                } else {
-                    let _caller_gone =
-                        ChannelsOf::<S>::try_send(&reply, Resolved::Local(active.mailbox.clone()));
-                }
+            Some(Slot::Active(active))
+                if !active.fenced && ChannelsOf::<S>::room(&active.mailbox).is_some() =>
+            {
+                let _caller_gone =
+                    ChannelsOf::<S>::try_send(&reply, Resolved::Local(active.mailbox.clone()));
                 return Plan::Done;
             }
-            Some(Slot::Pending { parked, since, .. }) if now < since.saturating_add(patience) => {
+            Some(Slot::Pending { parked, since, .. })
+                if self.lapse.is_none() && now < since.saturating_add(patience) =>
+            {
                 parked.push(reply);
                 return Plan::Done;
             }
@@ -425,6 +457,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 return Plan::Done;
             }
             Some(_) | None => {}
+        }
+        if let Some(lapse) = self.lapse {
+            Self::refuse(silo, &reply, lapse);
+            return Plan::Done;
         }
         match self.slots.remove(&key) {
             Some(Slot::Active(active)) if active.fenced => {
@@ -487,7 +523,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let (done, finished): (Done<S>, Finished<S>) = ChannelsOf::<S>::channel(Capacity::ONE);
         let (stopper, stop) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         let (fence, fenced) = if self.mode == Mode::PerKey {
-            let (fence, fenced) = ChannelsOf::<S>::channel(Capacity::ONE);
+            let (fence, fenced) = ChannelsOf::<S>::channel(Capacity::Unbounded);
             (Some(fence), Some(fenced))
         } else {
             (None, None)
@@ -521,26 +557,33 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     /// Record the activation `active` started, and answer its mailbox
-    /// unless the silo was `fenced` while it started, which retires it at
-    /// once.
+    /// unless the silo was fenced while it started, with claims that lapse
+    /// at `fenced`: the activation may serve nothing past that fence's
+    /// deadline, and its senders learn when the claims lapse.
     fn started(
         &mut self,
+        silo: &'static S,
         key: I::Key,
-        active: Active<I, S, Q>,
+        mut active: Active<I, S, Q>,
         replies: &[Resolver<I, S, Q>],
-        fenced: bool,
+        fenced: Option<Duration>,
     ) {
-        if !fenced {
-            for reply in replies {
-                let _caller_gone =
-                    ChannelsOf::<S>::try_send(reply, Resolved::Local(active.mailbox.clone()));
+        match fenced {
+            Some(lapse) => {
+                active.fence(Self::deadline(silo, lapse));
+                for reply in replies {
+                    Self::refuse(silo, reply, lapse);
+                }
+            }
+            None => {
+                for reply in replies {
+                    let _caller_gone =
+                        ChannelsOf::<S>::try_send(reply, Resolved::Local(active.mailbox.clone()));
+                }
             }
         }
         if self.mode == Mode::PerKey {
             self.slots.insert(key, Slot::Active(active));
-        }
-        if fenced {
-            self.fence();
         }
     }
 
@@ -625,6 +668,19 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
         };
         if self.draining {
+            self.keep(&key, previous);
+            return if settlement == Settlement::Claimed {
+                Plan::Release(key)
+            } else {
+                Plan::Done
+            };
+        }
+        if let Some(lapse) = self.lapse
+            && !matches!(settlement, Settlement::Held(_))
+        {
+            for reply in &parked {
+                Self::refuse(silo, reply, lapse);
+            }
             self.keep(&key, previous);
             return if settlement == Settlement::Claimed {
                 Plan::Release(key)
@@ -760,16 +816,24 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
     }
 
-    /// Fence every activation, which then serves nothing more and ends,
-    /// refusing every request for its grain until it ended, and forget
-    /// every remembered location.
-    fn fence(&mut self) {
+    /// Fence the silo, whose claims lapse at `lapse`: every activation
+    /// serves nothing past the fence's deadline, nothing is handed to it
+    /// any more, and every remembered location is forgotten. Until the
+    /// silo renewed its lease, every sender, those already waiting for the
+    /// directory too, learns how long until the claims lapse.
+    fn fence(&mut self, silo: &'static S, lapse: Duration) {
+        let lapse = self.lapse.map_or(lapse, |before| before.min(lapse));
+        self.lapse = Some(lapse);
+        let deadline = Self::deadline(silo, lapse);
         self.slots.retain(|_, slot| match slot {
             Slot::Active(active) => {
-                active.fence();
+                active.fence(deadline);
                 true
             }
-            Slot::Pending { fenced, .. } => {
+            Slot::Pending { parked, fenced, .. } => {
+                for reply in parked.drain(..) {
+                    Self::refuse(silo, &reply, lapse);
+                }
                 *fenced = true;
                 true
             }
@@ -992,12 +1056,13 @@ macro_rules! dispatch {
         }
 
         /// Await `work`, fencing every activation as soon as a fence
-        /// arrives meanwhile rather than at the next turn, and tell whether
-        /// one did.
+        /// arrives meanwhile rather than at the next turn, and tell when
+        /// the claims of the earliest such fence lapse.
         fn fencing<'a, I, S, Q, W>(
             this: &'a mut Activator<I, S, $task, Q>,
+            silo: &'static S,
             work: W,
-        ) -> impl Future<Output = (W::Output, bool)> $($send)* + use<'a, I, S, Q, W>
+        ) -> impl Future<Output = (W::Output, Option<Duration>)> $($send)* + use<'a, I, S, Q, W>
         where
             I: GrainInterface<Key: Hash>,
             Q: 'static,
@@ -1008,7 +1073,7 @@ macro_rules! dispatch {
         {
             async move {
                 let mut work = core::pin::pin!(work);
-                let mut fenced = false;
+                let mut fenced = None::<Duration>;
                 let mut listening = true;
                 loop {
                     let fences = &mut this.fences;
@@ -1023,9 +1088,11 @@ macro_rules! dispatch {
                     .await;
                     match next {
                         Ok(output) => return (output, fenced),
-                        Err(Some(())) => {
-                            this.fence();
-                            fenced = true;
+                        Err(Some(standing)) => {
+                            if let Standing::Fenced(lapse) = standing {
+                                fenced = Some(fenced.map_or(lapse, |before| before.min(lapse)));
+                            }
+                            this.stand(silo, standing);
                         }
                         Err(None) => listening = false,
                     }
@@ -1100,22 +1167,26 @@ macro_rules! dispatch {
                 match step {
                     Step::Done => {}
                     Step::Ask(asking) => {
-                        let ((), _fenced) = fencing(this, asking).await;
+                        let ((), _fenced) = fencing(this, silo, asking).await;
                     }
                     Step::Start(spawning, key, active, replies) => {
-                        match fencing(this, spawning).await {
+                        match fencing(this, silo, spawning).await {
                             (Ok(()), fenced) => {
-                                let fenced = this.absorb() || fenced;
-                                this.started(key, active, &replies, fenced);
+                                this.absorb(silo);
+                                let fenced = match (fenced, this.lapse) {
+                                    (Some(during), Some(now)) => Some(during.min(now)),
+                                    (during, now) => during.or(now),
+                                };
+                                this.started(silo, key, active, &replies, fenced);
                             }
                             (Err(seed), fenced) => {
                                 let unclaimed = this.unstarted(silo, seed);
-                                if fenced {
-                                    this.fence();
+                                if let Some(lapse) = fenced {
+                                    this.fence(silo, lapse);
                                 }
                                 if let Some(key) = unclaimed {
                                     let ((), _fenced) =
-                                        fencing(this, release::<I, S>(silo, key)).await;
+                                        fencing(this, silo, release::<I, S>(silo, key)).await;
                                 }
                             }
                         }
@@ -1143,7 +1214,7 @@ macro_rules! dispatch {
                 cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 let silo = cx.silo();
-                self.absorb();
+                self.absorb(silo);
                 let plan = self.decide(silo, msg);
                 turn(self, silo, plan)
             }
@@ -1168,6 +1239,7 @@ mod local_flavor {
     use super::CodecOf;
     use super::Cx;
     use super::Decide;
+    use super::Duration;
     use super::Encode;
     use super::Envelope;
     use super::Fingerprint;
@@ -1192,6 +1264,7 @@ mod local_flavor {
     use super::Settlement;
     use super::Sink;
     use super::SpawnApi;
+    use super::Standing;
     use super::Step;
     use super::claimed;
     use super::encoded_key;
@@ -1213,6 +1286,7 @@ mod shared_flavor {
     use super::Cx;
     use super::Decide;
     use super::Done;
+    use super::Duration;
     use super::Encode;
     use super::Envelope;
     use super::Fingerprint;
@@ -1241,6 +1315,7 @@ mod shared_flavor {
     use super::Settlement;
     use super::Sink;
     use super::SpawnApi;
+    use super::Standing;
     use super::Step;
     use super::Stopper;
     use super::claimed;
@@ -1261,6 +1336,9 @@ mod shared_flavor {
             crate::host::Stop<S>: Send,
             Stopper<S>: Send,
             Finished<S>: Send,
+            crate::host::DeadlineSender<S>: Send,
+            crate::host::DeadlineReceiver<S>: Send,
+            crate::host::StandingReceiver<S>: Send,
             ChannelsOf<S>: crate::binding::SendChannels,
             <S::Binding as crate::binding::Binding>::Sleep: Send,
             Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,

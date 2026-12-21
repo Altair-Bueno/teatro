@@ -1099,12 +1099,21 @@ impl<S: Silo> Client<S> {
     }
 }
 
-/// The silo did not take a frame from a peer: its ingress had no room, or
-/// the grain the frame is for stayed too busy for it until the frame's
-/// deadline or the response timeout. The peer learns the frame was
-/// declined.
+/// The silo did not take a frame from a peer. The peer learns why, as the
+/// link's [`Fate`](teatro::system::Fate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Declined;
+pub enum Declined {
+    /// Its ingress had no room, or the grain the frame is for stayed too
+    /// busy for it until the frame's deadline or the response timeout: the
+    /// peer learns the frame was [declined](teatro::system::Fate::Declined).
+    Busy,
+    /// The silo is fenced and claims nothing until it renewed its lease;
+    /// its claims lapse this long from now, when another silo may take the
+    /// grain over. The peer learns it is
+    /// [fenced](teatro::system::Fate::Fenced) and sends the frame again
+    /// once the claims lapsed.
+    Fenced(Duration),
+}
 
 /// The instant a frame with `header` received now on `silo` stops being
 /// worth delivering.
@@ -1118,8 +1127,11 @@ fn deadline_of_frame<S: Silo>(silo: &S, header: &teatro::system::Header) -> Opti
 /// took it.
 async fn taken<S: Silo>(mut receipt: ReplyReceiver<S>) -> Result<(), Declined> {
     match ChannelsOf::<S>::recv(&mut receipt).await {
-        Some(Ok(_)) => Ok(()),
-        Some(Err(NoReply)) | None => Err(Declined),
+        Some(Ok(reply)) => match reply.0.downcast::<Declined>() {
+            Ok(declined) => Err(*declined),
+            Err(_taken) => Ok(()),
+        },
+        Some(Err(NoReply)) | None => Err(Declined::Busy),
     }
 }
 
@@ -1140,9 +1152,12 @@ macro_rules! links_side {
             ///
             /// # Errors
             ///
-            /// [`Declined`] when the silo has no network, or the ingress or
-            /// the grain stayed full until the frame's deadline or the
-            /// response timeout. The peer then reports the frame refused.
+            /// [`Declined::Busy`] when the silo has no network, or the
+            /// ingress or the grain stayed full until the frame's deadline
+            /// or the response timeout: the peer then reports the frame
+            /// refused. [`Declined::Fenced`] when the silo is fenced and
+            /// claims the grain no more: the peer then sends the frame
+            /// again once the silo's claims lapsed.
             pub fn $receive(
                 &self,
                 from: PeerOf<S>,
@@ -1163,7 +1178,7 @@ macro_rules! links_side {
                     move |key, msg| Envelope::new(key, msg.into(), Sink::awaiting(sender), None),
                 );
                 async move {
-                    received.await.map_err(|_| Declined)?;
+                    received.await.map_err(|_| Declined::Busy)?;
                     taken::<S>(receipt).await
                 }
             }
@@ -1214,6 +1229,10 @@ macro_rules! links_side {
             {
                 let silo = self.silo;
                 let boarded = crate::cluster::boards(silo, frame.header.kind).then(|| to.clone());
+                let mut frame = frame;
+                if matches!(fate, teatro::system::Fate::Fenced(_)) && crate::cluster::for_grain(frame.header.kind) {
+                    frame.header.ttl = frame.header.ttl.or(Some(silo.config().response_timeout));
+                }
                 let aftermath = silo.network().map(|network| {
                     let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
                     fate.aftermath(network.me.clone(), to, frame, empty, elapsed)
@@ -1222,9 +1241,12 @@ macro_rules! links_side {
                     if let Some(peer) = boarded {
                         $flavor::land(silo, peer).await;
                     }
-                    let Some(teatro::system::Aftermath { forget, redeliver, lost }) = aftermath else {
+                    let Some(teatro::system::Aftermath { forget, redeliver, lost, retry }) = aftermath else {
                         return;
                     };
+                    if let Some((from, frame, lapse_in)) = retry {
+                        $flavor::retry(silo, from, frame, lapse_in).await;
+                    }
                     for (from, frame) in forget.into_iter().chain(redeliver) {
                         let _ingress_full = $flavor::to_pinned(
                             silo,

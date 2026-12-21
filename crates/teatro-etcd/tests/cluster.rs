@@ -436,7 +436,7 @@ fn read(silo: &'static Pool, mut frames: Inbox) {
             poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
         {
             tokio::spawn(async move {
-                let taken = Client::new(silo).receive(from, frame).await.is_ok();
+                let taken = Client::new(silo).receive(from, frame).await;
                 let _sender_gone = StdChannels::try_send(&receipt, taken);
             });
         }

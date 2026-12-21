@@ -654,7 +654,7 @@ macro_rules! flavor {
                 .await;
                 let (key, arm) = match forwarded {
                     Ok(()) => return Awaiting::<S, ()>::new(silo, receiver).reply().await,
-                    Err(Refusal::Refused(_)) => return Err(NoReply),
+                    Err(Refusal::Refused(_) | Refusal::Fenced(..)) => return Err(NoReply),
                     Err(Refusal::Remote(_, key, (arm, _sink))) => (key, arm),
                 };
                 let encoded = encoded::<S, I, Q>(silo, arm).ok_or(NoReply)?;

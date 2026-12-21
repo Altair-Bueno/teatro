@@ -255,14 +255,16 @@ impl Departure {
             }
             None => client.deliver(request).await,
         };
-        let code = delivered.err().map(|status| status.code());
+        let status = delivered.err();
+        let code = status.as_ref().map(Status::code);
         let _link_gone = reporter.send(Report {
             endpoint: to.endpoint.clone(),
             unreachable: code == Some(Code::Unavailable),
         });
-        let fate = match code {
-            None => Fate::Arrived,
-            Some(code) => {
+        let fate = match (code, status.as_ref().and_then(wire::lapse)) {
+            (None, _) => Fate::Arrived,
+            (Some(_), Some(lapse_in)) => Fate::Fenced(lapse_in),
+            (Some(code), None) => {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(
                     target: "teatro::cluster",

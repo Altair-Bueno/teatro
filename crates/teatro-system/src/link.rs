@@ -184,6 +184,13 @@ impl<B, P> Frame<B, P> {
     #[must_use]
     pub fn resend(mut self, elapsed: Duration) -> Option<Self> {
         self.header.hops = self.header.hops.checked_add(1)?;
+        self.aged(elapsed)
+    }
+
+    /// This frame `elapsed` later, with what is left of its time; `None`
+    /// once it expired.
+    #[must_use]
+    pub fn aged(mut self, elapsed: Duration) -> Option<Self> {
         if let Some(ttl) = self.header.ttl {
             self.header.ttl = Some(ttl.checked_sub(elapsed).filter(|left| !left.is_zero())?);
         }
@@ -207,6 +214,10 @@ pub enum Fate {
     Gone,
     /// It may have arrived, or can never arrive.
     Unknown,
+    /// The peer is fenced: it could not renew its lease, and serves nothing
+    /// new until another silo took over the grain the frame names, or until
+    /// it renewed its lease. Its claims lapse this long after it answered.
+    Fenced(Duration),
 }
 
 /// What a silo must hear of a frame that did not arrive: frames to receive,
@@ -222,6 +233,10 @@ pub struct Aftermath<B, P> {
     pub redeliver: Option<(P, Frame<B, P>)>,
     /// What to report when nothing else can be done.
     pub lost: Option<Undeliverable<P>>,
+    /// A request a fenced peer refused, to deliver again wherever its grain
+    /// lives once the peer's claims lapsed, this long from now: the frame,
+    /// as the silo [retries](Retry) it, and the peer that refused it.
+    pub retry: Option<(P, Frame<B, P>, Duration)>,
 }
 
 impl Fate {
@@ -232,7 +247,12 @@ impl Fate {
     /// it on from the silo that sent it first, so that it is not sent to
     /// `to` again. A one-way message `to` declined is
     /// [refused](Loss::Refused): `to` holds its grain, so it has nowhere
-    /// else to go. `empty` is an empty buffer.
+    /// else to go. A request a fenced `to` refused is
+    /// [retried](Aftermath::retry) once `to`'s claims lapsed, with what is
+    /// left of its time and answering the silo that sent it first, unless
+    /// its time ran out: a call then learns it has no reply, and anything
+    /// else is [lost to the fence](Loss::Fenced). `empty` is an empty
+    /// buffer.
     #[must_use]
     pub fn aftermath<B: Clone, P: Clone>(
         self,
@@ -247,6 +267,41 @@ impl Fate {
             return aftermath;
         }
         let header = frame.header;
+        if let Self::Fenced(lapse_in) = self
+            && matches!(
+                header.kind,
+                Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome
+            )
+        {
+            let origin = frame.peer.clone().unwrap_or(me);
+            match frame.aged(elapsed) {
+                Some(frame) => {
+                    let frame = Frame {
+                        peer: Some(origin),
+                        ..frame
+                    };
+                    aftermath.retry = Some((to, frame, lapse_in));
+                }
+                None => match header.kind {
+                    Kind::Call(id) => {
+                        aftermath.redeliver = Some((to, Frame::no_reply(header, id, empty)));
+                    }
+                    Kind::Send
+                    | Kind::Reply(_)
+                    | Kind::NoReply(_)
+                    | Kind::Outcome
+                    | Kind::NoOutcome
+                    | Kind::Moved => {
+                        aftermath.lost = Some(Undeliverable {
+                            header,
+                            origin,
+                            loss: Loss::Fenced,
+                        });
+                    }
+                },
+            }
+            return aftermath;
+        }
         if self == Self::Gone {
             aftermath.forget = Some((
                 to.clone(),
@@ -258,7 +313,7 @@ impl Fate {
             return aftermath;
         }
         let origin = frame.peer.clone().unwrap_or(me);
-        if self == Self::Declined {
+        if matches!(self, Self::Declined | Self::Fenced(_)) {
             aftermath.lost = Some(Undeliverable {
                 header,
                 origin,
@@ -374,6 +429,9 @@ pub trait IngressApi<B: 'static, P: 'static> {
     #[accepts]
     #[local]
     fn undelivered(_: Undeliverable<P>);
+    #[accepts]
+    #[local]
+    fn retry(_: Retry<B, P>);
 }
 
 /// Why a frame never reached its grain.
@@ -418,6 +476,24 @@ pub struct Undeliverable<P> {
 
 impl<P: 'static> Message for Undeliverable<P> {
     const NAME: &'static str = "_teatro.ingress.undelivered";
+    type Reply = ();
+}
+
+/// A request this silo sent that a fenced peer refused, once that peer's
+/// claims lapsed: the silo delivers it again wherever its grain lives now,
+/// asking the directory afresh, without counting a forward, and answers the
+/// silo that sent it first. It waits and asks again while the directory
+/// still names a silo that refuses it, until the frame's time runs out.
+#[derive(Debug)]
+pub struct Retry<B, P> {
+    /// The peer that refused the frame.
+    pub from: P,
+    /// The frame, with what is left of its time.
+    pub frame: Frame<B, P>,
+}
+
+impl<B: 'static, P: 'static> Message for Retry<B, P> {
+    const NAME: &'static str = "_teatro.ingress.retry";
     type Reply = ();
 }
 
@@ -521,9 +597,11 @@ mod tests {
             forget,
             redeliver,
             lost,
+            retry,
         } = aftermath(Fate::Unreachable, sent);
         assert_eq!(forget, None);
         assert_eq!(redeliver, None);
+        assert_eq!(retry, None);
         assert_eq!(
             lost,
             Some(Undeliverable {
@@ -541,9 +619,11 @@ mod tests {
             forget,
             redeliver,
             lost,
+            retry,
         } = aftermath(Fate::Declined, sent);
         assert_eq!(forget, None);
         assert_eq!(redeliver, None);
+        assert_eq!(retry, None);
         assert_eq!(
             lost,
             Some(Undeliverable {
@@ -587,6 +667,55 @@ mod tests {
         let expected = Frame::no_reply(header(Kind::Call(7), None), 7, EMPTY);
         assert_eq!(redeliver, Some((PEER, expected)));
         assert_eq!(lost, None);
+    }
+
+    #[test]
+    fn requests_a_fenced_peer_refused_are_retried_once_its_claims_lapsed() {
+        let lapse_in = Duration::from_secs(4);
+        for kind in [Kind::Send, Kind::Call(7), Kind::Outcome] {
+            let sent = frame(kind, Some(Duration::from_secs(3)), None);
+            let Aftermath {
+                forget,
+                redeliver,
+                lost,
+                retry,
+            } = aftermath(Fate::Fenced(lapse_in), sent.clone());
+            let mut expected = sent;
+            expected.header.ttl = Some(Duration::from_secs(2));
+            expected.peer = Some(ME);
+            assert_eq!(retry, Some((PEER, expected, lapse_in)), "{kind:?}");
+            assert_eq!((forget, redeliver, lost), (None, None, None), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn requests_retried_answer_the_silo_that_sent_them_first() {
+        let sent = frame(Kind::Call(7), None, Some(ORIGIN));
+        let Aftermath { retry, .. } = aftermath(Fate::Fenced(Duration::ZERO), sent);
+        let retried = retry.map(|(_, frame, _)| (frame.peer, frame.header.hops));
+        assert_eq!(retried, Some((Some(ORIGIN), 0)));
+    }
+
+    #[test]
+    fn requests_out_of_time_at_a_fenced_peer_are_given_up() {
+        let fenced = Fate::Fenced(Duration::from_secs(4));
+        let call = frame(Kind::Call(7), Some(Duration::from_secs(1)), None);
+        let Aftermath {
+            redeliver, retry, ..
+        } = aftermath(fenced, call);
+        let expected = Frame::no_reply(
+            header(Kind::Call(7), Some(Duration::from_secs(1))),
+            7,
+            EMPTY,
+        );
+        assert_eq!((redeliver, retry), (Some((PEER, expected)), None));
+        let one_way = frame(Kind::Send, Some(Duration::from_secs(1)), Some(ORIGIN));
+        let Aftermath { lost, retry, .. } = aftermath(fenced, one_way);
+        assert_eq!(retry, None);
+        assert_eq!(
+            lost.map(|lost| (lost.origin, lost.loss)),
+            Some((ORIGIN, Loss::Fenced))
+        );
     }
 
     #[test]

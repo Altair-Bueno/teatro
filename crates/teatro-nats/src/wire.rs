@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use bytes::Bytes;
 use serde::Deserialize;
@@ -41,17 +42,29 @@ pub(crate) enum Receipt {
     Accepted,
     /// It had no room for it until its deadline.
     Busy,
+    /// It is fenced, and its claims lapse this long from now: written as
+    /// `fenced:` and the nanoseconds.
+    Fenced(Duration),
     /// It could not read the parcel.
     Unreadable,
 }
 
+/// How a fenced silo's receipt starts, before the nanoseconds until its
+/// claims lapse.
+const FENCED: &[u8] = b"fenced:";
+
 impl From<Receipt> for Bytes {
     fn from(receipt: Receipt) -> Self {
-        Self::from_static(match receipt {
-            Receipt::Accepted => b"accepted",
-            Receipt::Busy => b"busy",
-            Receipt::Unreadable => b"unreadable",
-        })
+        match receipt {
+            Receipt::Accepted => Self::from_static(b"accepted"),
+            Receipt::Busy => Self::from_static(b"busy"),
+            Receipt::Fenced(lapse_in) => {
+                let mut fenced = FENCED.to_vec();
+                fenced.extend_from_slice(lapse_in.as_nanos().to_string().as_bytes());
+                Self::from(fenced)
+            }
+            Receipt::Unreadable => Self::from_static(b"unreadable"),
+        }
     }
 }
 
@@ -62,7 +75,12 @@ impl From<&[u8]> for Receipt {
         match bytes {
             b"accepted" => Self::Accepted,
             b"busy" => Self::Busy,
-            _ => Self::Unreadable,
+            _ => bytes
+                .strip_prefix(FENCED)
+                .and_then(|nanos| core::str::from_utf8(nanos).ok()?.parse().ok())
+                .map_or(Self::Unreadable, |nanos| {
+                    Self::Fenced(Duration::from_nanos(nanos))
+                }),
         }
     }
 }

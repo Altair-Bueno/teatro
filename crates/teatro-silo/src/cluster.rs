@@ -545,6 +545,11 @@ pub struct Network<S: Silo> {
     pub(crate) frame_limit: usize,
     pub(crate) max_forwards: u8,
     pub(crate) in_flight: crate::binding::Capacity,
+    pub(crate) fence_margin: core::time::Duration,
+    pub(crate) fenced_retry: core::time::Duration,
+    /// Where the silo's membership hears when the silo was fenced, so that
+    /// it lifts the fence once it renewed the lease after that.
+    pub(crate) alarm: crate::host::DeadlineSender<S>,
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,
@@ -607,6 +612,16 @@ pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
         && silo
             .network()
             .is_some_and(|network| network.in_flight.limit().is_some())
+}
+
+/// Whether a frame of `kind` is for a grain, rather than an answer to the
+/// silo or a notice.
+pub(crate) const fn for_grain(kind: teatro::system::Kind) -> bool {
+    use teatro::system::Kind;
+    matches!(
+        kind,
+        Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome
+    )
 }
 
 /// The silo's links.

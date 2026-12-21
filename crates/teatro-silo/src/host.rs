@@ -177,6 +177,11 @@ impl<S: Silo> Sink<S> {
         }
     }
 
+    /// Whether nobody waits for the outcome, as for a one-way message.
+    pub(crate) const fn ignored(&self) -> bool {
+        matches!(self.outcome, Some(Outcome::Ignore))
+    }
+
     /// Whether a caller awaits the reply.
     #[cfg(feature = "tracing")]
     const fn awaits(&self) -> bool {
@@ -349,12 +354,17 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
 }
 
 /// Where an activator sends a sender: to the mailbox of an activation on
-/// this silo, or to the peer that holds the grain.
+/// this silo, or to the peer that holds the grain; or nowhere yet, as the
+/// silo is fenced.
 pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>::Request> {
     /// The mailbox of an activation on this silo.
     Local(Mailbox<I, S, R>),
     /// The silo holding the grain.
     Remote(PeerOf<S>),
+    /// The silo is fenced, and claims no grain until it renewed its lease:
+    /// another silo may take the grain over once its claims lapse, this
+    /// long from now.
+    Fenced(Duration),
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
@@ -362,6 +372,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
         match self {
             Self::Local(_) => f.write_str("Local"),
             Self::Remote(peer) => f.debug_tuple("Remote").field(peer).finish(),
+            Self::Fenced(lapse_in) => f.debug_tuple("Fenced").field(lapse_in).finish(),
         }
     }
 }
@@ -392,14 +403,40 @@ pub type Stop<S> = <ChannelsOf<S> as Channels>::Receiver<Done<S>>;
 /// Where an activation stands among the activations of its grain: the one
 /// it must wait for, the signal it gives when it ends, its number, where it
 /// is asked to retire, and where it learns, before every turn, that its
-/// silo was fenced, when it holds a claim.
+/// silo was fenced and until when it may still serve, when it holds a
+/// claim.
 pub(crate) struct Lineage<S: Silo> {
     pub(crate) after: Option<Finished<S>>,
     pub(crate) done: Done<S>,
     pub(crate) generation: u64,
     pub(crate) stop: Stop<S>,
-    pub(crate) fence: Option<Finished<S>>,
+    pub(crate) fence: Option<DeadlineReceiver<S>>,
 }
+
+/// Where an activator tells an activation of a fence the instant, on the
+/// binding's clock, until which it may still serve.
+pub type DeadlineSender<S> = <ChannelsOf<S> as Channels>::Sender<Duration>;
+
+/// Where an activation reads the deadlines of the fences its activator
+/// tells it of.
+pub type DeadlineReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Duration>;
+
+/// What an activator hears of its silo's lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The silo may no longer hold its claims, which lapse in the
+    /// directory at this instant on the binding's clock.
+    Fenced(Duration),
+    /// The silo renewed its lease since it was fenced: it claims grains
+    /// again.
+    Renewed,
+}
+
+/// Where an activator hears of its silo's lease.
+pub type StandingSender<S> = <ChannelsOf<S> as Channels>::Sender<Standing>;
+
+/// Where an activator reads what it hears of its silo's lease.
+pub type StandingReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Standing>;
 
 /// Wait until every holder of the [`Done`] behind `finished` dropped it.
 pub(crate) async fn finished<S: Silo>(mut finished: Finished<S>) {
@@ -442,9 +479,10 @@ pub struct Boot<S: Silo> {
 /// the activator not reached.
 pub(crate) type Relocate<S> = fn(&'static S, &[u8], PeerOf<S>) -> bool;
 
-/// Retires every activation of one interface, because the silo may no
-/// longer hold their claims.
-pub(crate) type Fence<S> = fn(&'static S);
+/// Tells the activator of one interface how the silo's lease stands: the
+/// silo may no longer hold its claims, so its activations stop serving
+/// before they lapse and it claims nothing, or it renewed its lease since.
+pub(crate) type Fence<S> = fn(&'static S, Standing);
 
 /// What a silo's hosts registered for its network, whatever order the silo
 /// built them in.
@@ -508,7 +546,8 @@ impl<S: Silo> Boot<S> {
         self.hooks.relocations.push((interface, relocate));
     }
 
-    /// Retire activations with `fence` when the silo loses its lease.
+    /// Tell `fence` how the silo's lease stands when it is fenced, and when
+    /// it renewed its lease since.
     pub(crate) fn on_fence(&mut self, fence: Fence<S>) {
         self.hooks.fences.push(fence);
     }
@@ -679,24 +718,43 @@ impl<S: Silo> fmt::Debug for Fencer<S> {
 }
 
 impl<S: Silo> Fencer<S> {
-    /// Retire every activation of the silo's virtual grains at once, as
-    /// the silo does when its lease ended: another silo may claim them
-    /// now. Each finishes the write turn it is running, abandons the reads
-    /// it is running, answers every request queued for it with no reply,
-    /// saves the turns it deferred and ends. The next confirmed renewal
-    /// lifts the fence.
+    /// Fence the silo, whose claims lapsed already, as the silo does when
+    /// its lease ended: another silo may claim its grains now. Every
+    /// activation of its virtual grains stops serving at once: it finishes
+    /// the write turn it is running, which cannot be interrupted and whose
+    /// save the store may refuse, abandons the reads it is running,
+    /// answering them with no reply, saves the turns it deferred, and hands
+    /// every request and one-way message still queued for it back to the
+    /// silo, which sends each to the grain's next activation once the
+    /// directory names it: on the silo that took the grain over, or here
+    /// once this silo claimed it again. A message whose own deadline, or
+    /// the response timeout, passes first is given up: its caller gets no
+    /// reply, and the silo's [undelivered](crate::Boot::on_undelivered)
+    /// hooks hear of a one-way message.
+    ///
+    /// Until the silo's next confirmed renewal lifts the fence, it claims
+    /// no grain: what it is sent meanwhile waits, and silos sending to it
+    /// are told to try again once its claims lapsed.
     pub fn fence(&self) {
-        #[cfg(feature = "tracing")]
-        tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease ended");
-        for fence in &self.fences {
-            fence(self.silo);
-        }
+        self.fence_until(self.silo.binding().now());
     }
 
     /// [`fence`](Self::fence), for a silo whose claims lapse `window` from
-    /// now.
-    pub fn fence_within(&self, _window: Duration) {
-        self.fence();
+    /// now: its activations keep serving what they queued, and let the
+    /// reads they run finish, until
+    /// [`fence_margin`](crate::ClusterConfig::fence_margin) before then.
+    pub fn fence_within(&self, window: Duration) {
+        self.fence_until(self.silo.binding().now().saturating_add(window));
+    }
+
+    /// Fence the silo, whose claims lapse at `lapse` on the binding's
+    /// clock.
+    fn fence_until(&self, lapse: Duration) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease ended");
+        for fence in &self.fences {
+            fence(self.silo, Standing::Fenced(lapse));
+        }
     }
 }
 
@@ -708,7 +766,7 @@ enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
     },
     Activated {
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
-        fencing: Done<S>,
+        fencing: StandingSender<S>,
         allows: Allows<I, S>,
         idle: Option<Duration>,
         deferral: Deferral,
@@ -762,7 +820,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
 
     pub(crate) const fn activated(
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
-        fencing: Done<S>,
+        fencing: StandingSender<S>,
         allows: Allows<I, S>,
         idle: Option<Duration>,
         deferral: Deferral,
@@ -812,9 +870,9 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
         }
     }
 
-    /// Where the activator learns that the silo was fenced, which it reads
-    /// before every turn.
-    pub(crate) const fn fencing(&self) -> Option<&Done<S>> {
+    /// Where the activator hears how the silo's lease stands, which it
+    /// reads before every turn.
+    pub(crate) const fn fencing(&self) -> Option<&StandingSender<S>> {
         match &self.hosting {
             Hosting::Activated { fencing, .. } => Some(fencing),
             Hosting::Nothing | Hosting::Pinned { .. } => None,

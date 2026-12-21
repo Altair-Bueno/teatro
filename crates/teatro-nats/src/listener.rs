@@ -186,7 +186,8 @@ async fn take<F>(
         Err(_unreadable) => Receipt::Unreadable,
         Ok(Parcel { from, frame }) => match receive(from, frame).await {
             Ok(()) => Receipt::Accepted,
-            Err(Declined) => Receipt::Busy,
+            Err(Declined::Busy) => Receipt::Busy,
+            Err(Declined::Fenced(lapse_in)) => Receipt::Fenced(lapse_in),
         },
     };
     if let Some(sender) = message.reply {
