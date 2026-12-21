@@ -389,13 +389,15 @@ pub type Stopper<S> = <ChannelsOf<S> as Channels>::Sender<Done<S>>;
 pub type Stop<S> = <ChannelsOf<S> as Channels>::Receiver<Done<S>>;
 
 /// Where an activation stands among the activations of its grain: the one
-/// it must wait for, the signal it gives when it ends, its number, and
-/// where it is asked to retire.
+/// it must wait for, the signal it gives when it ends, its number, where it
+/// is asked to retire, and where it learns, before every turn, that its
+/// silo was fenced, when it holds a claim.
 pub(crate) struct Lineage<S: Silo> {
     pub(crate) after: Option<Finished<S>>,
     pub(crate) done: Done<S>,
     pub(crate) generation: u64,
     pub(crate) stop: Stop<S>,
+    pub(crate) fence: Option<Finished<S>>,
 }
 
 /// Wait until every holder of the [`Done`] behind `finished` dropped it.
@@ -662,7 +664,10 @@ impl<S: Silo> fmt::Debug for Fencer<S> {
 impl<S: Silo> Fencer<S> {
     /// Retire every activation of the silo's virtual grains at once, as
     /// the silo does when its lease ended: another silo may claim them
-    /// now. The next confirmed renewal lifts the fence.
+    /// now. Each finishes the write turn it is running, abandons the reads
+    /// it is running, answers every request queued for it with no reply,
+    /// saves the turns it deferred and ends. The next confirmed renewal
+    /// lifts the fence.
     pub fn fence(&self) {
         #[cfg(feature = "tracing")]
         tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease ended");

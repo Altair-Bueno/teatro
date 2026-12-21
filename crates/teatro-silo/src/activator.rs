@@ -5,6 +5,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
+use core::task::Poll;
 use core::time::Duration;
 
 use derive_where::derive_where;
@@ -227,20 +228,46 @@ pub(crate) enum Mode {
 /// The latest activation of a key: its mailbox, the channel that ends when
 /// it does, the one that asks it to retire, and whether a fence retired it:
 /// the silo may no longer hold the grain, so nothing more is handed to it
-/// nor to an activation following it.
+/// nor to an activation following it. A fence reaches it through `fence`.
 struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     mailbox: Mailbox<I, S, Q>,
     finished: Finished<S>,
     generation: u64,
     stopper: Stopper<S>,
     fenced: bool,
+    fence: Option<Done<S>>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
-    /// What an activation following this one waits on and stops it with.
-    fn lineage(self) -> (Finished<S>, Stopper<S>) {
-        (self.finished, self.stopper)
+    /// What an activation following this one waits on, and what is kept
+    /// of this one meanwhile.
+    fn lineage(self) -> (Finished<S>, Predecessor<S>) {
+        let predecessor = Predecessor {
+            generation: self.generation,
+            stopper: self.stopper,
+            fenced: self.fenced,
+            fence: self.fence,
+        };
+        (self.finished, predecessor)
     }
+
+    /// Tell it that the silo was fenced.
+    fn fence(&mut self) {
+        if let Some(fence) = &self.fence {
+            let _fenced_already_or_ended = ChannelsOf::<S>::try_send(fence, ());
+        }
+        self.fenced = true;
+    }
+}
+
+/// What an activator keeps of an activation that another follows, while it
+/// may still be ending: its number, where it is asked to retire, whether a
+/// fence retired it, and where it is fenced.
+struct Predecessor<S: Silo> {
+    generation: u64,
+    stopper: Stopper<S>,
+    fenced: bool,
+    fence: Option<Done<S>>,
 }
 
 /// What the activator knows about a key.
@@ -268,9 +295,8 @@ struct Seed<I: GrainInterface, S: Silo, Q: 'static> {
     key: I::Key,
     inbox: crate::host::Inbox<I, S, Q>,
     lineage: Lineage<S>,
-    /// Asks the activation it follows to retire, kept while that one may
-    /// still be running.
-    previous: Option<Stopper<S>>,
+    /// The activation it follows, kept while that one may still be running.
+    previous: Option<Predecessor<S>>,
 }
 
 /// The grain behind [`ActivatorApi`], starting activations as tasks of type
@@ -314,13 +340,7 @@ impl<I: GrainInterface, S: Silo, F: 'static, Q: 'static> Pinned for Activator<I,
 /// What a turn does once it decided, without waiting.
 enum Plan<I: GrainInterface, S: Silo, Q: 'static> {
     Done,
-    Start(
-        Seed<I, S, Q>,
-        Mailbox<I, S, Q>,
-        Finished<S>,
-        Stopper<S>,
-        Vec<Resolver<I, S, Q>>,
-    ),
+    Start(Seed<I, S, Q>, Active<I, S, Q>, Vec<Resolver<I, S, Q>>),
     Claim(I::Key),
     Locate(I::Key),
     Release(I::Key),
@@ -407,9 +427,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Active(active)) if active.fenced => {
                 self.place(silo, key, reply, now, Some(active))
             }
-            Some(Slot::Active(active)) => {
-                self.prepare(key, Some((active.finished, active.stopper)), vec![reply])
-            }
+            Some(Slot::Active(active)) => self.prepare(key, Some(active.lineage()), vec![reply]),
             Some(Slot::Elsewhere { .. }) => {
                 self.remembered = self.remembered.saturating_sub(1);
                 self.place(silo, key, reply, now, None)
@@ -458,19 +476,34 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     fn prepare(
         &mut self,
         key: I::Key,
-        previous: Option<(Finished<S>, Stopper<S>)>,
+        previous: Option<(Finished<S>, Predecessor<S>)>,
         replies: Vec<Resolver<I, S, Q>>,
     ) -> Plan<I, S, Q> {
         let (after, previous) = previous.unzip();
         let (mailbox, inbox) = ChannelsOf::<S>::channel(self.mailbox);
         let (done, finished): (Done<S>, Finished<S>) = ChannelsOf::<S>::channel(Capacity::ONE);
         let (stopper, stop) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+        let (fence, fenced) = if self.mode == Mode::PerKey {
+            let (fence, fenced) = ChannelsOf::<S>::channel(Capacity::ONE);
+            (Some(fence), Some(fenced))
+        } else {
+            (None, None)
+        };
         self.generations += 1;
         let lineage = Lineage {
             after,
             done,
             generation: self.generations,
             stop,
+            fence: fenced,
+        };
+        let active = Active {
+            mailbox,
+            finished,
+            generation: self.generations,
+            stopper,
+            fenced: false,
+            fence,
         };
         let seed = Seed {
             key,
@@ -478,37 +511,27 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             lineage,
             previous,
         };
-        Plan::Start(seed, mailbox, finished, stopper, replies)
+        Plan::Start(seed, active, replies)
     }
 
-    /// Record the activation `seed` started, and answer its mailbox unless
-    /// the silo was `fenced` while it started, which retires it at once.
+    /// Record the activation `active` started, and answer its mailbox
+    /// unless the silo was `fenced` while it started, which retires it at
+    /// once.
     fn started(
         &mut self,
         key: I::Key,
-        mailbox: Mailbox<I, S, Q>,
-        finished: Finished<S>,
-        stopper: Stopper<S>,
+        active: Active<I, S, Q>,
         replies: &[Resolver<I, S, Q>],
         fenced: bool,
     ) {
         if !fenced {
             for reply in replies {
                 let _caller_gone =
-                    ChannelsOf::<S>::try_send(reply, Resolved::Local(mailbox.clone()));
+                    ChannelsOf::<S>::try_send(reply, Resolved::Local(active.mailbox.clone()));
             }
         }
         if self.mode == Mode::PerKey {
-            self.slots.insert(
-                key,
-                Slot::Active(Active {
-                    mailbox,
-                    finished,
-                    generation: self.generations,
-                    stopper,
-                    fenced: false,
-                }),
-            );
+            self.slots.insert(key, Slot::Active(active));
         }
         if fenced {
             self.fence();
@@ -525,16 +548,17 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             previous,
             ..
         } = seed;
-        if let (Some(after), Some(stopper)) = (lineage.after, previous) {
+        if let (Some(after), Some(previous)) = (lineage.after, previous) {
             let (mailbox, _closed) = ChannelsOf::<S>::channel(Capacity::ONE);
             self.slots.insert(
                 key,
                 Slot::Active(Active {
                     mailbox,
                     finished: after,
-                    generation: lineage.generation,
-                    stopper,
-                    fenced: false,
+                    generation: previous.generation,
+                    stopper: previous.stopper,
+                    fenced: previous.fenced,
+                    fence: previous.fence,
                 }),
             );
             return None;
@@ -729,14 +753,13 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
     }
 
-    /// Retire every activation, refusing every request for its grain until
-    /// it ended, and forget every remembered location.
+    /// Fence every activation, which then serves nothing more and ends,
+    /// refusing every request for its grain until it ended, and forget
+    /// every remembered location.
     fn fence(&mut self) {
-        let (done, _ended): (Done<S>, Finished<S>) = ChannelsOf::<S>::channel(Capacity::ONE);
         self.slots.retain(|_, slot| match slot {
             Slot::Active(active) => {
-                let _ended = ChannelsOf::<S>::try_send(&active.stopper, done.clone());
-                active.fenced = true;
+                active.fence();
                 true
             }
             Slot::Pending { fenced, .. } => {
@@ -961,6 +984,48 @@ macro_rules! dispatch {
             .await;
         }
 
+        /// Await `work`, fencing every activation as soon as a fence
+        /// arrives meanwhile rather than at the next turn, and tell whether
+        /// one did.
+        fn fencing<'a, I, S, Q, W>(
+            this: &'a mut Activator<I, S, $task, Q>,
+            work: W,
+        ) -> impl Future<Output = (W::Output, bool)> $($send)* + use<'a, I, S, Q, W>
+        where
+            I: GrainInterface<Key: Hash>,
+            Q: 'static,
+            S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
+            W: Future $($send)* + 'a,
+            $($bounds)*
+            $($mail)*
+        {
+            async move {
+                let mut work = core::pin::pin!(work);
+                let mut fenced = false;
+                let mut listening = true;
+                loop {
+                    let fences = &mut this.fences;
+                    let next = core::future::poll_fn(|cx| {
+                        if listening
+                            && let Poll::Ready(fence) = ChannelsOf::<S>::poll_recv(fences, cx)
+                        {
+                            return Poll::Ready(Err(fence));
+                        }
+                        work.as_mut().poll(cx).map(Ok)
+                    })
+                    .await;
+                    match next {
+                        Ok(output) => return (output, fenced),
+                        Err(Some(())) => {
+                            this.fence();
+                            fenced = true;
+                        }
+                        Err(None) => listening = false,
+                    }
+                }
+            }
+        }
+
         fn turn<I, S, Q>(
             this: &mut Activator<I, S, $task, Q>,
             silo: &'static S,
@@ -977,7 +1042,7 @@ macro_rules! dispatch {
             let activate = this.activate;
             let step: Step<I, S, Q, _, $task> = match plan {
                 Plan::Done => Step::Done,
-                Plan::Start(seed, mailbox, finished, stopper, replies) => {
+                Plan::Start(seed, active, replies) => {
                     let key = seed.key.clone();
                     let spawning = crate::delivery::$delivery::forward::<SpawnApi<$task>, S, _>(
                         silo,
@@ -989,7 +1054,7 @@ macro_rules! dispatch {
                             Envelope::internal(key, Run(activate(silo, of, inbox, lineage)).into())
                         },
                     );
-                    Step::Start(spawning, key, mailbox, finished, stopper, replies)
+                    Step::Start(spawning, key, active, replies)
                 }
                 Plan::Claim(key) => match encoded_key::<I, S>(silo, &key) {
                     Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, Q, _>(
@@ -1027,16 +1092,23 @@ macro_rules! dispatch {
             async move {
                 match step {
                     Step::Done => {}
-                    Step::Ask(asking) => asking.await,
-                    Step::Start(spawning, key, mailbox, finished, stopper, replies) => {
-                        match spawning.await {
-                            Ok(()) => {
-                                let fenced = this.absorb();
-                                this.started(key, mailbox, finished, stopper, &replies, fenced);
+                    Step::Ask(asking) => {
+                        let ((), _fenced) = fencing(this, asking).await;
+                    }
+                    Step::Start(spawning, key, active, replies) => {
+                        match fencing(this, spawning).await {
+                            (Ok(()), fenced) => {
+                                let fenced = this.absorb() || fenced;
+                                this.started(key, active, &replies, fenced);
                             }
-                            Err(seed) => {
-                                if let Some(key) = this.unstarted(silo, seed) {
-                                    release::<I, S>(silo, key).await;
+                            (Err(seed), fenced) => {
+                                let unclaimed = this.unstarted(silo, seed);
+                                if fenced {
+                                    this.fence();
+                                }
+                                if let Some(key) = unclaimed {
+                                    let ((), _fenced) =
+                                        fencing(this, release::<I, S>(silo, key)).await;
                                 }
                             }
                         }
@@ -1075,14 +1147,7 @@ macro_rules! dispatch {
 /// What a turn awaits once it planned.
 enum Step<I: GrainInterface, S: Silo, Q: 'static, W, A> {
     Done,
-    Start(
-        W,
-        I::Key,
-        Mailbox<I, S, Q>,
-        Finished<S>,
-        Stopper<S>,
-        Vec<Resolver<I, S, Q>>,
-    ),
+    Start(W, I::Key, Active<I, S, Q>, Vec<Resolver<I, S, Q>>),
     Ask(A),
 }
 
@@ -1091,6 +1156,7 @@ mod local_flavor {
     use super::ActivatorApi;
     use super::Box;
     use super::BufferOf;
+    use super::ChannelsOf;
     use super::Claim;
     use super::CodecOf;
     use super::Cx;
@@ -1109,6 +1175,7 @@ mod local_flavor {
     use super::NoReply;
     use super::PeerOf;
     use super::Plan;
+    use super::Poll;
     use super::Release;
     use super::Reply;
     use super::Route;
@@ -1123,6 +1190,7 @@ mod local_flavor {
     use super::encoded_key;
     use super::located;
     use super::spawn_detached;
+    use crate::binding::Channels as _;
 
     dispatch!(LocalHandle, LocalTask, local, [], [I::Key: Send,], []);
 }
@@ -1154,6 +1222,7 @@ mod shared_flavor {
     use super::NoReply;
     use super::PeerOf;
     use super::Plan;
+    use super::Poll;
     use super::Release;
     use super::Reply;
     use super::Resolver;
@@ -1171,6 +1240,7 @@ mod shared_flavor {
     use super::encoded_key;
     use super::located;
     use super::spawn_detached;
+    use crate::binding::Channels as _;
 
     dispatch!(
         Handle,

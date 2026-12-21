@@ -1,8 +1,75 @@
 //! Activation loops and the functions that register grains while a silo is
 //! built, stamped out for the local and the `Send` dispatch traits.
 
+use core::task::Context;
+use core::task::Poll;
+
+use crate::binding::Channels as _;
+use crate::binding::Silo;
+use crate::host::ChannelsOf;
+use crate::host::Finished;
+
 /// The message every activation handles first, when its grain asks to.
 const ACTIVATED: &str = <teatro::Activated as teatro::Message>::NAME;
+
+/// Where an activation learns that its silo was fenced, which it keeps
+/// knowing once it learnt it: nowhere when it holds no claim, nor once its
+/// activator can fence it no more.
+struct Fencing<S: Silo> {
+    fences: Option<Finished<S>>,
+    fenced: bool,
+}
+
+impl<S: Silo> Fencing<S> {
+    const fn new(fences: Option<Finished<S>>) -> Self {
+        Self {
+            fences,
+            fenced: false,
+        }
+    }
+
+    /// Whether the silo was fenced, without waiting.
+    fn fenced(&mut self) -> bool {
+        if !self.fenced
+            && let Some(fences) = &mut self.fences
+            && ChannelsOf::<S>::try_recv(fences).is_some()
+        {
+            self.fenced = true;
+        }
+        self.fenced
+    }
+
+    /// Ready once the silo was fenced.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.fenced {
+            return Poll::Ready(());
+        }
+        let Some(fences) = &mut self.fences else {
+            return Poll::Pending;
+        };
+        match ChannelsOf::<S>::poll_recv(fences, cx) {
+            Poll::Ready(Some(())) => {
+                self.fenced = true;
+                Poll::Ready(())
+            }
+            Poll::Ready(None) => {
+                self.fences = None;
+                Poll::Pending
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// What a batch of reads waits for.
+enum Batch<T> {
+    /// The silo was fenced.
+    Fenced,
+    /// A read finished.
+    Settled,
+    /// A request arrived, or the inbox is closed and empty.
+    Arrived(Option<T>),
+}
 
 /// `$future`, the turn on `$silo` of the request in `$envelope`, within its
 /// span.
@@ -43,7 +110,7 @@ macro_rules! flavor {
             use core::hash::Hash;
             use core::num::NonZeroUsize;
             use core::pin::{Pin, pin};
-            use core::task::Poll;
+            use core::task::{Context, Poll};
             use core::time::Duration;
 
             use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, select};
@@ -53,7 +120,7 @@ macro_rules! flavor {
             use teatro::system::{ETag, Load, Save, Saved, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
-            use super::ACTIVATED;
+            use super::{ACTIVATED, Batch, Fencing};
             use crate::activator::{Activator, Drain, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::cluster::CodecOf;
@@ -211,12 +278,15 @@ macro_rules! flavor {
 
             /// Run every read request that arrives while reads are running,
             /// alongside each other. Returns the write request that ended
-            /// the batch, if any.
+            /// the batch, if any. Once `fenced` is ready, telling that the
+            /// silo was fenced, the reads still running are abandoned, their
+            /// callers answered with no reply, and no more join.
             async fn read_batch<G, S, R>(
                 silo: &'static S,
                 grain: &G,
                 first: Turn<G, S>,
                 inbox: &mut Inbox<Of<G>, S, R>,
+                mut fenced: impl FnMut(&mut Context<'_>) -> Poll<()>,
             ) -> Option<Turn<G, S>>
             where
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
@@ -228,31 +298,38 @@ macro_rules! flavor {
                 let mut running = Reads { lone, joined: None };
                 loop {
                     let next = {
-                        let incoming = ChannelsOf::<S>::recv(inbox);
-                        match select(pin!(running.settle()), incoming).await {
-                            Either::Left(((), _)) => None,
-                            Either::Right((arrived, _)) => Some(arrived),
-                        }
+                        let mut settling = pin!(running.settle());
+                        poll_fn(|cx| {
+                            if fenced(cx).is_ready() {
+                                return Poll::Ready(Batch::Fenced);
+                            }
+                            if settling.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(Batch::Settled);
+                            }
+                            ChannelsOf::<S>::poll_recv(inbox, cx).map(Batch::Arrived)
+                        })
+                        .await
                     };
                     match next {
-                        None => {
+                        Batch::Fenced => return None,
+                        Batch::Settled => {
                             if running.idle() {
                                 return None;
                             }
                         }
-                        Some(Some(envelope)) => {
+                        Batch::Arrived(Some(envelope)) => {
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
                                 envelope.sink.fail();
                             } else if G::access(&envelope.request) == Access::Write {
-                                running.finish().await;
+                                running.finish(&mut fenced).await;
                                 return Some(envelope);
                             } else {
                                 running.push(turn!(silo, envelope, query_turn(silo, grain, envelope)));
                             }
                         }
-                        Some(None) => {
-                            running.finish().await;
+                        Batch::Arrived(None) => {
+                            running.finish(&mut fenced).await;
                             return None;
                         }
                     }
@@ -293,9 +370,20 @@ macro_rules! flavor {
                     .await;
                 }
 
-                async fn finish(&mut self) {
+                /// Wait until every read finished, or `fenced` is ready.
+                async fn finish(&mut self, fenced: &mut impl FnMut(&mut Context<'_>) -> Poll<()>) {
                     while !self.idle() {
-                        self.settle().await;
+                        let mut settling = pin!(self.settle());
+                        let abandoned = poll_fn(|cx| {
+                            if fenced(cx).is_ready() {
+                                return Poll::Ready(true);
+                            }
+                            settling.as_mut().poll(cx).map(|()| false)
+                        })
+                        .await;
+                        if abandoned {
+                            return;
+                        }
                     }
                 }
             }
@@ -461,6 +549,8 @@ macro_rules! flavor {
                 Flush,
                 /// The inbox is closed and empty.
                 Ended,
+                /// The silo was fenced: serve nothing more.
+                Fenced,
             }
 
             impl<I: GrainInterface, S: Silo, R> Next<I, S, R> {
@@ -469,6 +559,7 @@ macro_rules! flavor {
                         Self::Request(envelope) => Next::Request(envelope.into_mailbox()),
                         Self::Flush => Next::Flush,
                         Self::Ended => Next::Ended,
+                        Self::Fenced => Next::Fenced,
                     }
                 }
             }
@@ -478,6 +569,7 @@ macro_rules! flavor {
                 Arrived(Option<Envelope<I, S, R>>),
                 Asked(Option<Done<S>>),
                 Elapsed,
+                Fenced,
             }
 
             /// Whether an activation still listens for a request to
@@ -492,13 +584,15 @@ macro_rules! flavor {
             /// [`Next::Flush`] once `flush_at` passes first. Past the idle
             /// timeout of `I` without a request, or once asked to retire,
             /// the inbox is closed and only what was already queued comes,
-            /// then [`Next::Ended`].
+            /// then [`Next::Ended`]. Once `fence` tells that the silo was
+            /// fenced, [`Next::Fenced`] comes before anything queued.
             async fn next_request<I, S>(
                 silo: &'static S,
                 inbox: &mut Inbox<I, S, Mail<I, S>>,
                 closed: &mut bool,
                 flush_at: Option<Duration>,
                 retiring: &mut Retiring<S>,
+                fence: &mut Fencing<S>,
             ) -> Next<I, S, Mail<I, S>>
             where
                 I: GrainInterface<Key: Hash>,
@@ -516,6 +610,9 @@ macro_rules! flavor {
                     let mut timeout = pin!(wait.map(|wait| silo.binding().sleep(wait)));
                     let stop = &mut retiring.stop;
                     let woke = poll_fn(|cx| {
+                        if fence.poll(cx).is_ready() {
+                            return Poll::Ready(Woke::Fenced);
+                        }
                         if let Poll::Ready(next) = ChannelsOf::<S>::poll_recv(inbox, cx) {
                             return Poll::Ready(Woke::Arrived(next));
                         }
@@ -534,6 +631,7 @@ macro_rules! flavor {
                     .await;
                     match woke {
                         Woke::Arrived(next) => return next.map_or(Next::Ended, Next::Request),
+                        Woke::Fenced => return Next::Fenced,
                         Woke::Elapsed if flushing => return Next::Flush,
                         Woke::Asked(None) => retiring.listening = false,
                         Woke::Asked(Some(done)) => {
@@ -547,6 +645,71 @@ macro_rules! flavor {
                             *closed = true;
                         }
                     }
+                }
+            }
+
+            /// Load the grain `id`, or a new one when the store holds none:
+            /// `None` when it could not be read.
+            async fn load<G, S>(silo: &'static S, id: &GrainId<Of<G>>) -> Option<(G, Option<ETag>)>
+            where
+                G: Virtual,
+                S: Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                match store::<G, S, Load<G>>(silo, id, Load::new()).await {
+                    Ok(Some((grain, tag))) => Some((grain, Some(tag))),
+                    Ok(None) => Some((G::default(), None)),
+                    Err(_) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::error!(
+                            target: crate::trace::GRAIN,
+                            grain = Of::<G>::NAME,
+                            key = ?id.key(),
+                            "grain could not be loaded"
+                        );
+                        None
+                    }
+                }
+            }
+
+            /// Save the turns an ending activation deferred, if any; the
+            /// store may refuse them.
+            async fn save_deferred<G, S>(
+                silo: &'static S,
+                id: &GrainId<Of<G>>,
+                grain: G,
+                expected: Option<ETag>,
+                unsaved: &Unsaved,
+            ) where
+                G: Virtual,
+                S: Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                if unsaved.any() {
+                    let _saved_or_lost = save::<G, S>(silo, id, grain, expected).await;
+                }
+            }
+
+            /// Close `inbox` of a fenced activation, and answer `held` and
+            /// every request queued with no reply, as an activation ending
+            /// does: none is served any more.
+            fn refuse_queued<I, S, T>(
+                inbox: &mut Inbox<I, S, Mail<I, S>>,
+                held: Option<Envelope<I, S, T>>,
+            ) where
+                I: GrainInterface,
+                S: Route<I>,
+            {
+                if let Some(envelope) = held {
+                    envelope.sink.fail();
+                }
+                ChannelsOf::<S>::close(inbox);
+                while let Some(envelope) = ChannelsOf::<S>::try_recv(inbox) {
+                    envelope.sink.fail();
                 }
             }
 
@@ -564,24 +727,13 @@ macro_rules! flavor {
                 $($stored)*
                 $($activated)*
             {
-                let Lineage { after, done, generation, stop } = lineage;
+                let Lineage { after, done, generation, stop, fence } = lineage;
                 let mut retiring = Retiring::<S> { stop, listening: true, held: None };
+                let mut fence = Fencing::<S>::new(fence);
                 follow::<S>(after).await;
                 let id = GrainId::<Of<G>>::new(key.clone());
-                let loaded = store::<G, S, Load<G>>(silo, &id, Load::new()).await;
-                let (mut grain, mut tag) = match loaded {
-                    Ok(Some((grain, tag))) => (grain, Some(tag)),
-                    Ok(None) => (G::default(), None),
-                    Err(_) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::error!(
-                            target: crate::trace::GRAIN,
-                            grain = Of::<G>::NAME,
-                            ?key,
-                            "grain could not be loaded"
-                        );
-                        return end::<Of<G>, S>(silo, key, inbox, done, generation).await;
-                    }
+                let Some((mut grain, mut tag)) = load::<G, S>(silo, &id).await else {
+                    return end::<Of<G>, S>(silo, key, inbox, done, generation).await;
                 };
                 #[cfg(feature = "tracing")]
                 tracing::debug!(
@@ -596,7 +748,9 @@ macro_rules! flavor {
                 let mut closed = false;
                 let mut unsaved = Unsaved::default();
                 loop {
-                    let next = if unsaved.due(silo) {
+                    let next = if fence.fenced() {
+                        Next::Fenced
+                    } else if unsaved.due(silo) {
                         Next::Flush
                     } else if let Some(envelope) = held.take() {
                         Next::Request(envelope)
@@ -607,6 +761,7 @@ macro_rules! flavor {
                             &mut closed,
                             unsaved.until,
                             &mut retiring,
+                            &mut fence,
                         )
                         .await
                         .into_mailbox()
@@ -624,9 +779,12 @@ macro_rules! flavor {
                             }
                         }
                         Next::Ended => {
-                            if unsaved.any() {
-                                let _saved_or_lost = save::<G, S>(silo, &id, grain, tag).await;
-                            }
+                            save_deferred::<G, S>(silo, &id, grain, tag, &unsaved).await;
+                            break;
+                        }
+                        Next::Fenced => {
+                            refuse_queued::<Of<G>, S, _>(&mut inbox, held.take());
+                            save_deferred::<G, S>(silo, &id, grain, tag, &unsaved).await;
                             break;
                         }
                     };
@@ -635,7 +793,7 @@ macro_rules! flavor {
                         continue;
                     }
                     if G::access(&envelope.request) == Access::Read {
-                        held = read_batch(silo, &grain, envelope, &mut inbox).await;
+                        held = read_batch(silo, &grain, envelope, &mut inbox, |cx| fence.poll(cx)).await;
                         continue;
                     }
                     let turn = turn!(
@@ -979,7 +1137,7 @@ macro_rules! flavor {
                         continue;
                     }
                     if G::access(&envelope.request) == Access::Read {
-                        held = read_batch(silo, &grain, envelope, &mut inbox).await;
+                        held = read_batch(silo, &grain, envelope, &mut inbox, |_| Poll::Pending).await;
                         continue;
                     }
                     let _outcome_is_the_callers =
