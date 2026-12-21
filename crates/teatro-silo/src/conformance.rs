@@ -8905,6 +8905,7 @@ macro_rules! conformance_tests {
             drains_dropped_early_lose_nothing_unseen,
             messages_beyond_a_retiring_grains_mailbox_arrive_once,
             drains_past_their_window_give_up_what_they_still_hand_on,
+            drains_of_the_last_host_give_parked_messages_up_together,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
@@ -9010,8 +9011,6 @@ macro_rules! conformance_tests {
                 "open: dropping a drain's future drops the messages it was handing on unseen (drain lane D2)",
             messages_to_a_retired_grain_keep_their_order =>
                 "open: a message sent once the activation ended overtakes those still handed on (drain lane D2)",
-            drains_of_the_last_host_give_parked_messages_up_together =>
-                "open: a drain hands taken-in messages on one at a time, each waiting a response timeout (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {

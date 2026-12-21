@@ -337,13 +337,16 @@ macro_rules! flavor {
             /// Hand the messages queued in `inbox` for the grain `key`,
             /// while its activation retired from a draining silo, on to the
             /// grain's next activation, one after the other, so that they
-            /// reach it in the order they were sent; once `cutoff`, the end
-            /// of the drain's window, passed, give the others up.
+            /// reach it in the order they were sent. Each may wait for a
+            /// host until `window`, the end of the drain's window, or the
+            /// response timeout after the one before it left, whichever
+            /// comes first; once one waited that long, the others are given
+            /// up with it rather than each waiting in turn.
             async fn hand_parked<I, S>(
                 silo: &'static S,
                 key: I::Key,
                 mut inbox: Inbox<I, S, Mail<I, S>>,
-                cutoff: Option<Duration>,
+                window: Option<Duration>,
             )
             where
                 I: GrainInterface<Key: Hash>,
@@ -351,13 +354,22 @@ macro_rules! flavor {
                 $($reach)*
                 $($handback)*
             {
+                let next = || {
+                    let timeout = delivery::until(silo, None);
+                    window.map_or(timeout, |window| window.min(timeout))
+                };
+                let mut cutoff = next();
                 for envelope in leftovers::<I, S>(&mut inbox, None).await {
-                    if cutoff.is_some_and(|cutoff| silo.binding().now() >= cutoff) {
+                    if silo.binding().now() >= cutoff {
                         delivery::give_up::<I, S>(silo, envelope, None, Loss::Refused);
                         continue;
                     }
                     let parked = alloc::vec![envelope];
-                    delivery::hand_back::<I, S>(silo, key.clone(), parked, cutoff, Loss::Refused).await;
+                    let until = Some(cutoff);
+                    delivery::hand_back::<I, S>(silo, key.clone(), parked, until, Loss::Refused).await;
+                    if silo.binding().now() < cutoff {
+                        cutoff = next();
+                    }
                 }
             }
 
