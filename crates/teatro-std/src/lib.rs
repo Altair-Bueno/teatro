@@ -15,13 +15,9 @@
 
 extern crate alloc;
 
-mod channels;
-
 use core::time::Duration;
 use std::time::Instant;
 
-pub use channels::MAX_BOUNDED;
-pub use channels::StdChannels;
 pub use futures_executor::LocalPool;
 use futures_executor::LocalSpawner;
 use futures_executor::ThreadPool;
@@ -35,20 +31,9 @@ pub use teatro_silo::MemoryStores;
 use teatro_silo::SendTask;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
-
-/// A random correlation id from the operating system, for
-/// [`Joining::entropy`](teatro_silo::Joining::entropy). Falls back to the
-/// time since the Unix epoch when the operating system cannot provide one.
-#[must_use]
-pub fn entropy() -> u64 {
-    getrandom::u64().unwrap_or_else(|_| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_nanos() & u128::from(u64::MAX)).unwrap_or_default()
-            })
-    })
-}
+pub use teatro_tokio::MAX_BOUNDED;
+pub use teatro_tokio::StdChannels;
+pub use teatro_tokio::entropy;
 
 /// Runs activations on a thread pool.
 #[derive(Debug, Clone)]

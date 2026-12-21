@@ -3704,15 +3704,13 @@ dependencies = [
 name = "teatro-std"
 version = "0.1.0"
 dependencies = [
- "derive-where",
  "duplicate",
  "futures-executor",
  "futures-timer",
  "futures-util",
- "getrandom 0.4.4",
  "teatro",
  "teatro-silo",
- "tokio",
+ "teatro-tokio",
 ]
 
 [[package]]
@@ -3745,8 +3743,10 @@ dependencies = [
 name = "teatro-tokio"
 version = "0.1.0"
 dependencies = [
+ "derive-where",
  "duplicate",
  "futures-executor",
+ "getrandom 0.4.4",
  "opentelemetry",
  "opentelemetry_sdk",
  "postcard",
@@ -3754,7 +3754,6 @@ dependencies = [
  "teatro",
  "teatro-fixtures",
  "teatro-silo",
- "teatro-std",
  "tokio",
  "tracing",
  "tracing-opentelemetry",

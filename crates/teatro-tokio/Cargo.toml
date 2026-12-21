@@ -11,8 +11,9 @@ description = "Tokio binding and timer grains for teatro silos."
 [dependencies]
 teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true }
-teatro-std = { workspace = true }
-tokio = { workspace = true, features = ["rt", "time"] }
+derive-where = { workspace = true }
+getrandom = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }

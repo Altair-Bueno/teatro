@@ -28,25 +28,41 @@
 
 extern crate alloc;
 
+mod channels;
+
 use alloc::rc::Rc;
 use core::future::Future;
 use core::time::Duration;
 
+pub use channels::MAX_BOUNDED;
+pub use channels::StdChannels;
 use teatro_silo::Binding;
 use teatro_silo::LocalTask;
+pub use teatro_silo::MemoryStore;
+pub use teatro_silo::MemoryStores;
 use teatro_silo::SendTask;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
-pub use teatro_std::MemoryStore;
-pub use teatro_std::MemoryStores;
-pub use teatro_std::StdChannels;
-pub use teatro_std::entropy;
 use tokio::runtime::Handle;
 use tokio::runtime::TryCurrentError;
 use tokio::task::JoinHandle;
 use tokio::task::LocalSet;
 use tokio::time::Instant;
 use tokio::time::Sleep;
+
+/// A random correlation id from the operating system, for
+/// [`Joining::entropy`](teatro_silo::Joining::entropy). Falls back to the
+/// time since the Unix epoch when the operating system cannot provide one.
+#[must_use]
+pub fn entropy() -> u64 {
+    getrandom::u64().unwrap_or_else(|_| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos() & u128::from(u64::MAX)).unwrap_or_default()
+            })
+    })
+}
 
 /// The clock of the runtime behind a handle, read in that runtime's context
 /// so that paused time applies on every thread.
