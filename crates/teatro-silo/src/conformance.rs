@@ -3606,7 +3606,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             {
                 let steered = steer.as_mut().filter(|steer| {
                     steer.interface == frame.header.interface
-                        && matches!(frame.header.kind, Kind::Call(_) | Kind::Delivery)
+                        && matches!(frame.header.kind, Kind::Call(_))
                 });
                 if let Some(steer) = steered {
                     let _test_gone = B::Channels::try_send(&steer.seen, frame.header.kind);
@@ -4942,7 +4942,7 @@ pub async fn hosted_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
     assert!(answered, "{answers:?}");
     answers.sort_by_key(|&(_, kind, _)| match kind {
         Kind::Reply(id) | Kind::NoReply(id) | Kind::Call(id) => id,
-        Kind::Send | Kind::Outcome | Kind::NoOutcome | Kind::Delivery | Kind::Moved => 0,
+        Kind::Send | Kind::Outcome | Kind::NoOutcome | Kind::Moved => 0,
     });
     assert_eq!(
         answers,

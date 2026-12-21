@@ -602,7 +602,7 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
 /// awaiting it holds up.
 pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
     use teatro::system::Kind;
-    matches!(kind, Kind::Send | Kind::Call(_) | Kind::Delivery)
+    matches!(kind, Kind::Send | Kind::Call(_))
         && silo
             .network()
             .is_some_and(|network| network.in_flight.limit().is_some())

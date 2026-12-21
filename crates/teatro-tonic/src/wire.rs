@@ -60,7 +60,6 @@ fn kind(kind: Kind) -> (proto::Kind, u64) {
         Kind::NoReply(id) => (proto::Kind::NoReply, id),
         Kind::Outcome => (proto::Kind::Outcome, 0),
         Kind::NoOutcome => (proto::Kind::NoOutcome, 0),
-        Kind::Delivery => (proto::Kind::Delivery, 0),
         Kind::Moved => (proto::Kind::Moved, 0),
     }
 }
@@ -74,7 +73,6 @@ fn unkind(kind: i32, id: u64) -> Result<Kind, Status> {
         proto::Kind::NoReply => Kind::NoReply(id),
         proto::Kind::Outcome => Kind::Outcome,
         proto::Kind::NoOutcome => Kind::NoOutcome,
-        proto::Kind::Delivery => Kind::Delivery,
         proto::Kind::Moved => Kind::Moved,
     })
 }
@@ -222,7 +220,6 @@ mod tests {
             Kind::NoReply(7),
             Kind::Outcome,
             Kind::NoOutcome,
-            Kind::Delivery,
             Kind::Moved,
         ];
         for kind in kinds {

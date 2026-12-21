@@ -124,7 +124,6 @@ fn frames_keep_their_encoding() {
         Kind::NoReply(1),
         Kind::Outcome,
         Kind::NoOutcome,
-        Kind::Delivery,
         Kind::Moved,
     ]
     .into_iter()

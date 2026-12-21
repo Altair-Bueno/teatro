@@ -499,7 +499,6 @@ macro_rules! flavor {
                             | Kind::NoReply(_)
                             | Kind::Outcome
                             | Kind::NoOutcome
-                            | Kind::Delivery
                             | Kind::Moved,
                             _,
                         ) => Sink::ignore(),
@@ -510,7 +509,7 @@ macro_rules! flavor {
                         let payload = frame.payload.as_ref();
                         let to = frame.continuation.as_ref();
                         let request = match (header.kind, to) {
-                            (Kind::Send | Kind::Call(_) | Kind::Delivery, _) => {
+                            (Kind::Send | Kind::Call(_), _) => {
                                 <S as Route<I>>::Implements::decode_mail(codec, header.message, payload)
                                     .map(<S as Route<I>>::mail)
                             }
@@ -1013,7 +1012,7 @@ macro_rules! flavor {
                     let answer = match frame.header.kind {
                         Kind::Reply(id) => Answer { id, reply: Some(frame.payload) },
                         Kind::NoReply(id) => Answer { id, reply: None },
-                        Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome | Kind::Delivery => {
+                        Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome => {
                             let header = frame.header;
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                             let continuation = frame.continuation.clone();
@@ -1022,7 +1021,7 @@ macro_rules! flavor {
                             let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt)), None),
-                                    (None, Kind::Send | Kind::Outcome | Kind::NoOutcome | Kind::Delivery) => {
+                                    (None, Kind::Send | Kind::Outcome | Kind::NoOutcome) => {
                                         let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt));
                                         (Some(silo.binding().$method(relaying).is_ok()), None)
                                     }
@@ -1058,7 +1057,6 @@ macro_rules! flavor {
                                     | Kind::NoReply(_)
                                     | Kind::Outcome
                                     | Kind::NoOutcome
-                                    | Kind::Delivery
                                     | Kind::Moved,
                                     _,
                                 ) => {}

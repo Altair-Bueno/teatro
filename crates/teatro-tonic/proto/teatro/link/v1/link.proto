@@ -18,7 +18,8 @@ enum Kind {
   KIND_NO_REPLY = 3;
   KIND_OUTCOME = 4;
   KIND_NO_OUTCOME = 5;
-  KIND_DELIVERY = 6;
+  reserved 6;
+  reserved "KIND_DELIVERY";
   KIND_MOVED = 7;
 }
 

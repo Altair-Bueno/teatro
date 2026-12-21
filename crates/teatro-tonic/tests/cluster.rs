@@ -1161,7 +1161,7 @@ async fn frames_links_could_not_carry_are_reported() {
         interface: Fingerprint::interface::<TallyApi>(),
         version: TallyApi::VERSION,
         message: Fingerprint::message::<Bump>(),
-        kind: Kind::Delivery,
+        kind: Kind::NoOutcome,
         ttl: None,
         hops: 0,
         trace: None,
