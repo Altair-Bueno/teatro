@@ -29,6 +29,34 @@ new crate brings its own lock or cell types, add them to `clippy.toml`.
 Test fixtures follow the same rule: a fake that the test needs to observe or
 steer talks to the test over channels, and a stub that keeps state is a grain.
 
+## Three kinds of grain, and no more
+
+Every grain is one of the three kinds the engine maintains:
+
+- **virtual grains**, activated on demand and loaded from and saved to a
+  store (`host_virtual`, `host_stored`);
+- **stateless grains**, one activation per request (`host_stateless`);
+- **pinned grains**, started with their silo and living as long as it does
+  (`pin`, `pin_all`, `pool`).
+
+Do not add a fourth kind, nor a variant of one with its own lifecycle,
+hosting function or engine path. That includes a virtual grain that is never
+loaded or saved, a grain the engine treats specially by type, and lifecycle
+hooks or messages that exist for one grain type only.
+
+- **System features are ordinary grains of these kinds.** Timers, reminders,
+  the clock, stores, the directory, links: each is a virtual, stateless or
+  pinned grain that receives ordinary messages. What it needs from the
+  engine must be something every grain of its kind gets.
+- **Durability comes from the store the silo picks**, not from the kind of
+  grain. A virtual grain on a memory store loses its state when it leaves
+  its silo; one on a shared store keeps it. Do not build a second mechanism
+  to move one grain type's state.
+- When a feature seems to need a new kind, stop and ask before writing it.
+
+`host_unstored` is a known violation, added for the timer book; it is removed
+with the book and must not gain users.
+
 ## Configuration: no hardcoded defaults
 
 Every tunable value is configurable: capacities, timeouts, retry or attempt
