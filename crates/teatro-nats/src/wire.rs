@@ -95,3 +95,33 @@ pub(crate) fn encode<T>(
 ) -> Option<Vec<u8>> {
     teatro_silo::encode_growing(initial, limit, |buf| codec.encode(value, buf)).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use bytes::Bytes;
+
+    use super::Receipt;
+
+    #[test]
+    fn receipts_read_back_as_written() {
+        let receipts = [
+            Receipt::Accepted,
+            Receipt::Busy,
+            Receipt::Fenced(Duration::from_nanos(1_234_567_890)),
+            Receipt::Unreadable,
+        ];
+        for receipt in receipts {
+            let bytes = Bytes::from(receipt);
+            assert_eq!(Receipt::from(bytes.as_ref()), receipt);
+        }
+    }
+
+    #[test]
+    fn receipts_of_later_versions_read_as_unreadable() {
+        for bytes in [&b"fenced:soon"[..], b"fenced:", b"moved"] {
+            assert_eq!(Receipt::from(bytes), Receipt::Unreadable);
+        }
+    }
+}

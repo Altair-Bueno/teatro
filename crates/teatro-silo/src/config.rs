@@ -130,8 +130,9 @@ pub struct ClusterConfig {
     #[builder(into)]
     pub name: Option<String>,
     /// How long the directory keeps the silo's advertisements. A silo that
-    /// could not renew them for that long retires its virtual activations,
-    /// since another silo may have claimed their grains.
+    /// could not renew them for that long is fenced: its virtual
+    /// activations stop serving before its claims lapse, since another
+    /// silo may claim their grains then.
     #[builder(default = Duration::from_secs(30))]
     pub lease: Duration,
     /// How often the silo renews its advertisements; shorter than the

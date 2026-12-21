@@ -211,7 +211,9 @@ mod tests {
     use teatro::system::TraceContext;
 
     use super::Peer;
+    use super::fenced;
     use super::frame;
+    use super::lapse;
     use super::unframe;
     use crate::proto;
 
@@ -236,6 +238,14 @@ mod tests {
     fn across_the_wire(sent: Frame<Bytes, Peer>) -> Frame<Bytes, Peer> {
         let bytes = frame(sent).encode_to_vec();
         unframe(proto::Frame::decode(bytes.as_slice()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn fenced_silos_tell_when_their_claims_lapse() {
+        let lapse_in = Duration::from_millis(1_234);
+        assert_eq!(lapse(&fenced(lapse_in)), Some(lapse_in));
+        assert_eq!(lapse(&tonic::Status::aborted("aborted")), None);
+        assert_eq!(lapse(&tonic::Status::resource_exhausted("busy")), None);
     }
 
     #[test]
