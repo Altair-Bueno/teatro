@@ -139,6 +139,7 @@ impl EdgeSilo {
         reminders: &str,
         units: Vec<(DeviceId, SimulatedUnit)>,
     ) -> Result<Self, StartError> {
+        let seed = teatro_tokio::seed()?;
         let listener = Listener::bind(&deployment.tonic, entropy)?;
         let me = listener.me().clone();
         let mut boot = Boot::new();
@@ -163,7 +164,7 @@ impl EdgeSilo {
         let joining = Joining {
             me: me.clone(),
             codec: Postcard,
-            entropy,
+            seed,
             config: deployment.cluster.clone(),
             links: local::pin_all(&mut boot, HostConfig::default(), links),
             directory: local::pin_all(&mut boot, HostConfig::default(), etcd),

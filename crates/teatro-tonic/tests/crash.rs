@@ -245,7 +245,7 @@ async fn start(plan: Plan) -> Started {
     let joining = Joining {
         me: me.clone(),
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_tokio::seed().unwrap(),
         config: cluster,
         links,
         directory: directory.share().unwrap(),

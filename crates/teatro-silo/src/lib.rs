@@ -228,6 +228,8 @@ pub use host::Envelope;
 pub use host::Fencer;
 pub use host::Finished;
 pub use host::Host;
+pub use host::IdReceiver;
+pub use host::IdSender;
 pub use host::Inbox;
 pub use host::Mail;
 pub use host::Mailbox;

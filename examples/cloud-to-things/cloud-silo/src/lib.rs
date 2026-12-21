@@ -132,6 +132,7 @@ impl CloudSilo {
     ///
     /// When the silo cannot listen, reach etcd or join.
     pub async fn start(deployment: &Deployment) -> Result<Self, StartError> {
+        let seed = teatro_tokio::seed()?;
         let listener = Listener::bind(&deployment.tonic, entropy)?;
         let me = listener.me().clone();
         let mut boot = Boot::new();
@@ -159,7 +160,7 @@ impl CloudSilo {
         let joining = Joining {
             me: me.clone(),
             codec: Postcard,
-            entropy,
+            seed,
             config: deployment.cluster.clone(),
             links: shared::pin_all(&mut boot, config(), links),
             directory: shared::pin_all(&mut boot, config(), etcd),

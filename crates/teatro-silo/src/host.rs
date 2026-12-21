@@ -49,6 +49,13 @@ pub type ReplySender<S> = <ChannelsOf<S> as Channels>::Sender<Result<Reply, NoRe
 /// Receiving end of the channel carrying a reply back to its caller.
 pub type ReplyReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Result<Reply, NoReply>>;
 
+/// Sending end of the channel on which the calls grain tells a caller the
+/// correlation id of its call to another silo.
+pub type IdSender<S> = <ChannelsOf<S> as Channels>::Sender<u64>;
+
+/// Receiving end of an [`IdSender`]'s channel, read by the caller.
+pub type IdReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<u64>;
+
 /// Sending end of a grain's mailbox, carrying requests `R`.
 pub type Mailbox<I, S, R = <I as GrainInterface>::Request> =
     <ChannelsOf<S> as Channels>::Sender<Envelope<I, S, R>>;

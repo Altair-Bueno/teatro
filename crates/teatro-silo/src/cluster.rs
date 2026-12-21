@@ -573,7 +573,7 @@ where
 pub struct Network<S: Silo> {
     pub(crate) me: PeerOf<S>,
     pub(crate) codec: CodecOf<S>,
-    pub(crate) entropy: fn() -> u64,
+    pub(crate) seed: crate::seed::Seed,
     pub(crate) frame_limit: usize,
     pub(crate) max_forwards: u8,
     pub(crate) in_flight: crate::binding::Capacity,
@@ -684,9 +684,10 @@ pub struct Joining<S: Silo> {
     pub me: PeerOf<S>,
     /// The codec of its frames.
     pub codec: CodecOf<S>,
-    /// A source of random correlation ids for calls to other silos, such as
-    /// the operating system's or a hardware random number generator.
-    pub entropy: fn() -> u64,
+    /// The secret the silo draws the correlation ids of its calls to other
+    /// silos from, and spreads its retries with: drawn by the application
+    /// for this start of this silo alone, as [`Seed`](crate::Seed) tells.
+    pub seed: crate::seed::Seed,
     /// Settings of the silo's part in the cluster.
     pub config: ClusterConfig,
     /// Links to its peers, keyed by peer.

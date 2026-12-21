@@ -536,7 +536,7 @@ async fn start(
     let joining = Joining {
         me: ME,
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_tokio::seed().unwrap(),
         config: ClusterConfig::default(),
         links: shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(ME, vec![])),
         directory: shared::pin_all(&mut boot, config(), KitDirectory::new(ME)),
@@ -959,7 +959,7 @@ async fn silos_on_one_thread_are_reminded_until_they_forget(files: Scratch) {
             let joining = Joining {
                 me: ME,
                 codec: Postcard,
-                entropy: teatro_tokio::entropy,
+                seed: teatro_tokio::seed().unwrap(),
                 config: ClusterConfig::default(),
                 links: local::pin_all(&mut boot, config(), KitLink::<TokioLocal>::new(ME, vec![])),
                 directory: local::pin_all(&mut boot, config(), KitDirectory::new(ME)),

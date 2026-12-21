@@ -423,7 +423,7 @@ fn member(
     let joining = Joining {
         me,
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_tokio::seed().unwrap(),
         config,
         links,
         directory: directory.share().unwrap(),

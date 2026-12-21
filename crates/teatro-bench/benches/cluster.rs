@@ -318,7 +318,7 @@ fn start(
     let joining = Joining {
         me: me.clone(),
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_tokio::seed().unwrap(),
         config: ClusterConfig::default(),
         links: local::pin_all(&mut boot, config(), TonicLink::new(me.clone(), &settings)),
         directory: local::pin_all(&mut boot, config(), Always(elsewhere)),

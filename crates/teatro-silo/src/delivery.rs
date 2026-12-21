@@ -21,22 +21,38 @@ pub(crate) enum Handed {
 /// A place a request holds, or is about to be granted, among the requests
 /// on their way to a peer. Dropping it gives the place back, unless the
 /// request was handed to a link, whose answer gives it back unless the link
-/// took the request, which gives it back once the peer answered.
-pub(crate) struct Place<S: crate::binding::Silo> {
+/// took the request, which gives it back once the peer answered. The grant
+/// carries a `T`: an empty reply for a request, the correlation id for a
+/// call.
+pub(crate) struct Place<
+    S: crate::binding::Silo,
+    T: 'static = Result<crate::host::Reply, teatro::NoReply>,
+> {
     silo: &'static S,
     peer: Option<crate::cluster::PeerOf<S>>,
-    grant: Option<crate::host::ReplyReceiver<S>>,
+    grant: Option<<crate::host::ChannelsOf<S> as crate::binding::Channels>::Receiver<T>>,
 }
 
-impl<S: crate::binding::Silo> Place<S> {
+impl<S: crate::binding::Silo, T: 'static> Place<S, T> {
     /// The request is handed to a link: the peer whose place the link's
     /// answer gives back.
     fn hand(mut self) -> Option<crate::cluster::PeerOf<S>> {
         self.peer.take()
     }
+
+    /// The place, granted: what its grant carried, and the place, which no
+    /// longer waits for one.
+    fn seated(mut self, carried: T) -> (Place<S>, T) {
+        let place = Place {
+            silo: self.silo,
+            peer: self.peer.take(),
+            grant: None,
+        };
+        (place, carried)
+    }
 }
 
-impl<S: crate::binding::Silo> Drop for Place<S> {
+impl<S: crate::binding::Silo, T: 'static> Drop for Place<S, T> {
     fn drop(&mut self) {
         use crate::binding::Channels as _;
         let Some(peer) = self.peer.take() else {
@@ -795,28 +811,25 @@ macro_rules! delivery {
                 )
                 .await
                 .ok()?;
-                seat(silo, place, until).await.ok()
+                seat(silo, place, until).await.and_then(|(place, granted)| granted.is_ok().then_some(place))
             }
 
-            /// Wait until `place` is granted, or until `until`. Hands back
-            /// whether the grant was still awaited when the wait ended:
-            /// `true` when no grant came in time, `false` when it closed
-            /// unheard.
-            async fn seat<S>(silo: &'static S, mut place: Place<S>, until: Duration) -> Result<Place<S>, bool>
+            /// Wait until `place` is granted, or until `until`, and hand
+            /// back what its grant carried. `None` when no grant came in
+            /// time, or the grant closed unheard.
+            async fn seat<S, T>(silo: &'static S, mut place: Place<S, T>, until: Duration) -> Option<(Place<S>, T)>
             where
                 S: Silo,
+                T: 'static,
                 $($remote)*
             {
                 let wait = until.saturating_sub(silo.binding().now());
                 let timeout = silo.binding().sleep(wait);
-                let grant = place.grant.as_mut().ok_or(false)?;
+                let grant = place.grant.as_mut()?;
                 match select(ChannelsOf::<S>::recv(grant), pin!(timeout)).await {
-                    Either::Left((Some(Ok(_)), _)) => {}
-                    Either::Left((Some(Err(_)) | None, _)) => return Err(false),
-                    Either::Right(((), _)) => return Err(true),
+                    Either::Left((Some(carried), _)) => Some(place.seated(carried)),
+                    Either::Left((None, _)) | Either::Right(((), _)) => None,
                 }
-                place.grant = None;
-                Ok(place)
             }
 
             /// Give back the place a request took on its way to `peer`.
@@ -979,37 +992,28 @@ macro_rules! delivery {
                     (true, Some(continuation)) => Some(continuation),
                     (true, None) => return Offered::Failed((), sink),
                 };
-                let Some(entropy) = silo.network().map(|network| network.entropy) else {
+                if silo.network().is_none() {
                     return Offered::Failed((), sink);
-                };
+                }
                 let now = silo.binding().now();
                 let (kind, place) = match (sink.awaited(), terms.decode.or_else(|| sink.decoder())) {
                     (None, _) => (Kind::Send, None),
                     (Some(_), None) => return Offered::Failed((), sink),
                     (Some(reply), Some(decode)) => {
-                        let id = entropy();
                         let until = until(silo, terms.deadline);
-                        let kind = Kind::Call(id);
-                        let peer = boards(silo, kind).then(|| peer.clone());
+                        let peer = boards(silo, Kind::Call(0)).then(|| peer.clone());
                         let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
                         let place = Place { silo, peer: peer.clone(), grant: Some(granted) };
-                        let expect = Expect::<S> { id, reply, decode, until, peer, grant };
+                        let expect = Expect::<S> { reply, decode, until, peer, grant };
                         let expected =
                             to_pinned(silo, calls::<S>, (), expect, None, expected::<S>).await;
                         if expected.is_err() {
                             return Offered::Failed((), sink);
                         }
-                        let place = match seat(silo, place, until).await {
-                            Ok(place) => place,
-                            Err(awaited) => {
-                                if awaited {
-                                    let _forgotten =
-                                        to_pinned(silo, calls::<S>, (), Forget { id }, None, forgotten::<S>).await;
-                                }
-                                return Offered::Failed((), sink);
-                            }
+                        let Some((place, id)) = seat(silo, place, until).await else {
+                            return Offered::Failed((), sink);
                         };
-                        (kind, Some(place))
+                        (Kind::Call(id), Some(place))
                     }
                 };
                 let frame = Frame {

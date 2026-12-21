@@ -214,7 +214,7 @@ fn node(
     let joining = Joining {
         me,
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_tokio::seed().unwrap(),
         config: ClusterConfig::default(),
         links,
         directory: directory.share().unwrap(),

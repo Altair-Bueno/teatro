@@ -291,7 +291,11 @@ where
 /// Offer an item with `offer` until it is taken or the silo's delivery
 /// attempts run out, waiting longer after each failure.
 async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl FnMut() -> F) {
-    let seed = silo.network().map_or(0, |network| (network.entropy)());
+    let now = silo.binding().now().as_nanos();
+    let now = u64::try_from(now).unwrap_or(u64::MAX);
+    let seed = silo.network().map_or(0, |network| {
+        network.seed.mix(crate::seed::Domain::Pace, &[now])
+    });
     retry(
         silo.config(),
         seed,

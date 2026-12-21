@@ -85,6 +85,8 @@ pub enum Exit {
 /// Why a silo did not start.
 #[derive(Debug)]
 pub enum StartError {
+    /// The operating system gave it no random seed.
+    Seed(getrandom::Error),
     /// Its thread, runtime or socket failed.
     Io(std::io::Error),
     /// It could not join the directory.
@@ -100,6 +102,7 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Seed(_) => "the operating system gave the silo no random seed",
             Self::Io(_) => "the silo's thread, runtime or socket failed",
             Self::Directory(_) => "the silo could not join the directory",
             Self::Database(_) => "the silo's database did not open",
@@ -112,11 +115,18 @@ impl fmt::Display for StartError {
 impl Error for StartError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Seed(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Directory(error) => Some(error),
             Self::Database(error) => Some(error),
             Self::Refused | Self::Ended => None,
         }
+    }
+}
+
+impl From<getrandom::Error> for StartError {
+    fn from(error: getrandom::Error) -> Self {
+        Self::Seed(error)
     }
 }
 

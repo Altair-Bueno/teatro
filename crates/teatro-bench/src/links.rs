@@ -224,7 +224,7 @@ fn member(
     let joining = Joining {
         me,
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_silo::Seed::from_bytes([0x5e; 16]).child(u64::from(me)),
         config: ClusterConfig::default(),
         links,
         directory,

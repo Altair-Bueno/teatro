@@ -438,7 +438,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let joining = Joining {
         me: me.clone(),
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_tokio::seed().unwrap(),
         config: cluster,
         links,
         directory,

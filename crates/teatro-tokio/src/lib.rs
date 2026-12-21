@@ -67,9 +67,9 @@ pub fn seed() -> Result<teatro_silo::Seed, getrandom::Error> {
     Ok(teatro_silo::Seed::from_bytes(key))
 }
 
-/// A random correlation id from the operating system, for
-/// [`Joining::entropy`](teatro_silo::Joining::entropy). Falls back to the
-/// time since the Unix epoch when the operating system cannot provide one.
+/// A random number from the operating system. Falls back to the time since
+/// the Unix epoch when the operating system cannot provide one: draw a
+/// [`seed`] instead.
 #[must_use]
 pub fn entropy() -> u64 {
     getrandom::u64().unwrap_or_else(|_| {

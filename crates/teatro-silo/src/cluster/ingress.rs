@@ -917,7 +917,7 @@ macro_rules! flavor {
                 $($bounds)*
                 $($network)*
             {
-                let Joining { me, codec, entropy, config, links, directory } = joining;
+                let Joining { me, codec, seed, config, links, directory } = joining;
                 let (landing, landings) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let calls = crate::$flavor::pin_all(
                     boot,
@@ -926,6 +926,7 @@ macro_rules! flavor {
                         config.pending_calls.limit(),
                         config.in_flight.limit(),
                         (&landing, landings),
+                        seed.draws(crate::seed::Domain::CallId),
                     ),
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox);
@@ -964,7 +965,7 @@ macro_rules! flavor {
                 Network {
                     me,
                     codec,
-                    entropy,
+                    seed,
                     frame_limit: config.frame_limit,
                     max_forwards: config.max_forwards,
                     in_flight: config.in_flight,

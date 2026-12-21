@@ -23,8 +23,11 @@ struct Harness;
 impl teatro_silo::conformance::Harness for Harness {
     type Binding = Embassy<SUITE_CAPACITY, SUITE_CAPACITY>;
 
-    fn entropy() -> u64 {
-        getrandom::u64().unwrap_or_default()
+    fn seed() -> teatro_silo::Seed {
+        let mut key = [0; 16];
+        let filled = getrandom::fill(&mut key);
+        assert!(filled.is_ok(), "no random seed: {filled:?}");
+        teatro_silo::Seed::from_bytes(key)
     }
 
     fn run<F, T>(test: F)

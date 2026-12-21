@@ -765,6 +765,7 @@ dependencies = [
  "clap",
  "cloud-to-things-api",
  "etcd-client",
+ "getrandom 0.4.4",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",

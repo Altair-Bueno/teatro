@@ -778,7 +778,7 @@ fn build_with(
     let joining = Joining {
         me,
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_tokio::seed().unwrap(),
         config: cluster,
         links,
         directory,

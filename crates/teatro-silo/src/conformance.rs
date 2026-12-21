@@ -181,8 +181,9 @@ pub trait Harness: 'static {
     /// The binding under test.
     type Binding: Binding + SpawnLocal + Clone;
 
-    /// Random correlation ids for calls between the suite's silos.
-    fn entropy() -> u64;
+    /// The seed of a cluster of the suite: each of its silos draws ids from
+    /// a [`child`](crate::Seed::child) of it of its own.
+    fn seed() -> crate::Seed;
 
     /// Build a binding and run `test` on it to completion, driving every
     /// task the silo spawns meanwhile.
@@ -4037,7 +4038,7 @@ struct Wires<B: Binding> {
 /// How the suite's silos join their cluster.
 struct Joint<'a, B: Binding> {
     wires: &'a Wires<B>,
-    entropy: fn() -> u64,
+    seed: crate::Seed,
     config: ClusterConfig,
     tuning: Tuning,
     /// Where the silo's links hold its calls, when they do, and whether
@@ -4062,6 +4063,9 @@ struct Tuning {
     per_silo_stores: bool,
     /// The mailbox of the silos' views of the directory.
     directory: Capacity,
+    /// Whether every silo draws its ids from the suite's seed itself,
+    /// rather than from a child of it of its own.
+    one_seed: bool,
 }
 
 impl Tuning {
@@ -4074,7 +4078,18 @@ impl Tuning {
         delivery_attempts: Capacity::from_const(10),
         per_silo_stores: false,
         directory: Capacity::Unbounded,
+        one_seed: false,
     };
+
+    /// The seed silo `me` draws its ids from, in a cluster of the suite
+    /// started from `seed`.
+    fn seed(&self, seed: crate::Seed, me: KitPeer) -> crate::Seed {
+        if self.one_seed {
+            seed
+        } else {
+            seed.child(u64::from(me))
+        }
+    }
 
     /// The settings of the host of a silo's view of the directory.
     fn views(&self) -> HostConfig {
@@ -4135,7 +4150,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
     ) -> (&'static Self, Boot<Self>) {
         let Joint {
             wires,
-            entropy,
+            seed,
             config: ref cluster,
             tuning,
             ref hold,
@@ -4193,7 +4208,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let joining = Joining {
             me,
             codec: KitCodec,
-            entropy,
+            seed: tuning.seed(seed, me),
             config: cluster,
             links,
             directory,
@@ -4468,7 +4483,7 @@ fn steered_cluster<H: Harness>(
     };
     let joint = Joint {
         wires: &wires,
-        entropy: H::entropy,
+        seed: H::seed(),
         config,
         tuning,
         hold: hold.map(|hold| (hold, false)),
@@ -7519,7 +7534,7 @@ fn watched_with<H: Harness>(
     };
     let joint = Joint {
         wires: &wires,
-        entropy: H::entropy,
+        seed: H::seed(),
         config: ClusterConfig::default(),
         tuning,
         hold: None,

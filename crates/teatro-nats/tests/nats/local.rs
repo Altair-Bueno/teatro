@@ -276,7 +276,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     let joining = Joining {
         me: me.clone(),
         codec: Postcard,
-        entropy: teatro_tokio::entropy,
+        seed: teatro_tokio::seed().unwrap(),
         config: cluster,
         links: local::pin_all(
             &mut boot,

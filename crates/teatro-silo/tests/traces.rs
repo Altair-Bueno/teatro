@@ -33,8 +33,8 @@ struct Harness;
 impl kit::Harness for Harness {
     type Binding = TokioLocal;
 
-    fn entropy() -> u64 {
-        teatro_tokio::entropy()
+    fn seed() -> teatro_silo::Seed {
+        teatro_silo::Seed::from_bytes([0x7e; 16])
     }
 
     fn run<F, T>(test: F)
