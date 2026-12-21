@@ -30,7 +30,7 @@ tracing-opentelemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 teatro-tokio = { workspace = true }
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 

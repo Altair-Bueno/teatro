@@ -427,3 +427,226 @@ macro_rules! handlers {
 
 handlers!(LocalHandle, [], []);
 handlers!(Handle, [+ Send], [Self: Send,]);
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::future::Future;
+    use core::future::Pending;
+    use core::future::pending;
+    use core::task::Context;
+    use core::task::Poll;
+    use core::time::Duration;
+
+    use tokio::sync::mpsc;
+
+    use super::Calls;
+    use super::Expect;
+    use crate::binding::Binding;
+    use crate::binding::Capacity;
+    use crate::binding::Channels;
+    use crate::binding::Silo;
+    use crate::cluster::Cluster;
+    use crate::cluster::Standalone;
+    use crate::config::SiloConfig;
+    use crate::host::ChannelsOf;
+    use crate::seed::Domain;
+    use crate::seed::Seed;
+
+    const SEED: Seed = Seed::from_bytes([7; 16]);
+    const PEER: u8 = 2;
+
+    /// Channels over tokio's, which need no runtime.
+    struct Wires;
+
+    async fn reserve<T>(sender: &mpsc::Sender<T>) -> Option<mpsc::Permit<'_, T>> {
+        sender.reserve().await.ok()
+    }
+
+    impl Channels for Wires {
+        type Sender<T: 'static> = mpsc::Sender<T>;
+        type Receiver<T: 'static> = mpsc::Receiver<T>;
+        type Permit<'a, T: 'static> = mpsc::Permit<'a, T>;
+
+        fn channel<T: 'static>(capacity: Capacity) -> (Self::Sender<T>, Self::Receiver<T>) {
+            mpsc::channel(capacity.limit().unwrap_or(1 << 16))
+        }
+
+        fn try_send<T: 'static>(sender: &Self::Sender<T>, value: T) -> Result<(), T> {
+            sender.try_send(value).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(value)
+                | mpsc::error::TrySendError::Closed(value) => value,
+            })
+        }
+
+        fn reserve<T: 'static>(
+            sender: &Self::Sender<T>,
+        ) -> impl Future<Output = Option<Self::Permit<'_, T>>> {
+            reserve(sender)
+        }
+
+        fn try_reserve<T: 'static>(sender: &Self::Sender<T>) -> Option<Self::Permit<'_, T>> {
+            sender.try_reserve().ok()
+        }
+
+        fn send<T: 'static>(permit: Self::Permit<'_, T>, value: T) {
+            permit.send(value);
+        }
+
+        fn close<T: 'static>(receiver: &mut Self::Receiver<T>) {
+            receiver.close();
+        }
+
+        fn room<T: 'static>(sender: &Self::Sender<T>) -> Option<usize> {
+            (!sender.is_closed()).then(|| sender.capacity())
+        }
+
+        fn try_recv<T: 'static>(receiver: &mut Self::Receiver<T>) -> Option<T> {
+            receiver.try_recv().ok()
+        }
+
+        fn poll_recv<T: 'static>(
+            receiver: &mut Self::Receiver<T>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<T>> {
+            receiver.poll_recv(cx)
+        }
+    }
+
+    /// A binding whose clock stands still at its origin.
+    struct Still;
+
+    impl Binding for Still {
+        type Channels = Wires;
+        type Sleep = Pending<()>;
+
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn sleep(&self, _: Duration) -> Pending<()> {
+            pending()
+        }
+    }
+
+    struct Wire;
+
+    impl Cluster for Wire {
+        type Codec = Standalone;
+        type Buffer = Vec<u8>;
+        type Peer = u8;
+    }
+
+    struct Probe {
+        binding: Still,
+        config: SiloConfig,
+    }
+
+    impl Silo for Probe {
+        type Binding = Still;
+        type Cluster = Wire;
+
+        fn binding(&self) -> &Still {
+            &self.binding
+        }
+
+        fn config(&self) -> &SiloConfig {
+            &self.config
+        }
+    }
+
+    type Granted = <ChannelsOf<Probe> as Channels>::Receiver<u64>;
+
+    /// A silo to run the calls grain's turns on, and the grain, which lets
+    /// one call at a time travel to each peer.
+    fn calls() -> (&'static Probe, Calls<Probe>) {
+        let silo = Box::leak(Box::new(Probe {
+            binding: Still,
+            config: SiloConfig::default(),
+        }));
+        let (landing, landings) = ChannelsOf::<Probe>::channel(Capacity::Unbounded);
+        let calls = Calls::new(
+            None,
+            Some(1),
+            (&landing, landings),
+            SEED.draws(Domain::CallId),
+        );
+        (silo, calls)
+    }
+
+    /// Register a call to `peer`, or to no peer in particular, and hand
+    /// back where its grant arrives.
+    fn expect(calls: &mut Calls<Probe>, silo: &'static Probe, peer: Option<u8>) -> Granted {
+        let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
+        let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
+        calls.expect(
+            silo,
+            Expect {
+                reply,
+                decode: |_, _| None,
+                until: Duration::MAX,
+                peer,
+                grant,
+            },
+        );
+        granted
+    }
+
+    fn granted(granted: &mut Granted) -> Option<u64> {
+        ChannelsOf::<Probe>::try_recv(granted)
+    }
+
+    #[test]
+    fn call_ids_are_the_seeds_draws_in_order() {
+        let (silo, mut calls) = calls();
+        let ids: Vec<u64> = (0..3)
+            .map(|_| granted(&mut expect(&mut calls, silo, None)).unwrap())
+            .collect();
+        let mut draws = SEED.draws(Domain::CallId);
+        let expected: Vec<u64> = (0..3).map(|_| draws.draw()).collect();
+        assert_eq!(ids, expected);
+        assert!(ids.iter().all(|id| calls.pending.contains_key(id)));
+    }
+
+    #[test]
+    fn an_id_already_awaited_is_drawn_again() {
+        let (silo, mut calls) = calls();
+        let first = granted(&mut expect(&mut calls, silo, None)).unwrap();
+        calls.draws = SEED.draws(Domain::CallId);
+        let second = granted(&mut expect(&mut calls, silo, None)).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(calls.pending.len(), 2);
+    }
+
+    #[test]
+    fn a_caller_gone_before_its_grant_is_not_awaited() {
+        let (silo, mut calls) = calls();
+        let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
+        let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
+        drop(granted);
+        calls.expect(
+            silo,
+            Expect {
+                reply,
+                decode: |_, _| None,
+                until: Duration::MAX,
+                peer: None,
+                grant,
+            },
+        );
+        assert!(calls.pending.is_empty());
+    }
+
+    #[test]
+    fn a_caller_that_gave_up_waiting_for_a_place_is_no_longer_awaited() {
+        let (silo, mut calls) = calls();
+        let first = granted(&mut expect(&mut calls, silo, Some(PEER))).unwrap();
+        let mut queued = expect(&mut calls, silo, Some(PEER));
+        assert_eq!(granted(&mut queued), None, "one call at a time travels");
+        assert_eq!(calls.pending.len(), 2);
+        drop(queued);
+        calls.land(&PEER);
+        assert_eq!(calls.pending.keys().copied().collect::<Vec<_>>(), [first]);
+    }
+}
