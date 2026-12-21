@@ -48,7 +48,6 @@ use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
 use teatro_etcd::Presences;
 use teatro_etcd::Publisher;
-use teatro_etcd::Revoker;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::etcd;
 use teatro_silo::Boot;
@@ -338,6 +337,10 @@ fn fast() -> ClusterConfig {
 /// How long the silos of these tests wait for one etcd request.
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// The longest the silos of these tests wait before trying etcd or their
+/// topic again; with jitter a wait lasts up to twice that.
+const RETRY_MAX: Duration = Duration::from_secs(2);
+
 async fn connect(me: KitPeer, endpoint: &str, cluster: &str, config: &ClusterConfig) -> Etcd {
     connect_as(me, None, endpoint, cluster, config, REQUEST_TIMEOUT).await
 }
@@ -358,6 +361,7 @@ async fn connect_as(
         .request_timeout(request_timeout)
         .connect_timeout(Duration::from_millis(500))
         .ttl_margin(Duration::from_millis(2_000))
+        .retry_max(RETRY_MAX)
         .build();
     let config = ClusterConfig {
         name: name.map(String::from),
@@ -451,7 +455,6 @@ struct Side {
     fences: Option<mpsc::UnboundedReceiver<()>>,
     sightings: Sightings,
     gate: Option<Gate>,
-    revoker: Revoker,
 }
 
 impl Drop for Side {
@@ -572,7 +575,6 @@ async fn pair_on(
     )
     .await;
     let right_etcd = connect(RIGHT, server.endpoint(), &cluster, &config).await;
-    let (left_revoker, right_revoker) = (left_etcd.revoker(), right_etcd.revoker());
     let left_publisher = setup.publishing[0].then(|| left_etcd.publisher());
     let right_publisher = setup.publishing[1].then(|| right_etcd.publisher());
     let left_watch = left_etcd.lease_watch();
@@ -618,7 +620,6 @@ async fn pair_on(
             left: Side {
                 client: Client::new(left),
                 running: left_running,
-                revoker: left_revoker,
                 publishing: publishing(left_publisher, left),
                 fencing,
                 fences,
@@ -628,7 +629,6 @@ async fn pair_on(
             right: Side {
                 client: Client::new(right),
                 running: right_running,
-                revoker: right_revoker,
                 publishing: publishing(right_publisher, right),
                 fencing: None,
                 fences: None,
@@ -747,7 +747,7 @@ async fn presence_follows_leases(#[future(awt)] etcd: Option<EtcdServer>) {
     )
     .await;
     let mut presences: Presences<KitPeer, Postcard> = watcher.presence().await.unwrap();
-    let third = connect(
+    let _third = connect(
         THIRD,
         &pair.endpoint,
         &pair.cluster,
@@ -756,7 +756,7 @@ async fn presence_follows_leases(#[future(awt)] etcd: Option<EtcdServer>) {
     .await;
     let joined = next(&mut presences).await;
     assert_eq!(Change::from(joined), Change::Joined(THIRD));
-    third.revoke().await.unwrap();
+    revoke(&pair.endpoint, &pair.cluster, THIRD).await;
     let left = next(&mut presences).await;
     assert_eq!(Change::from(left), Change::Left(THIRD));
     assert!(left.revision() > joined.revision());
@@ -914,6 +914,29 @@ async fn leases(endpoint: &str, cluster: &str) -> Vec<i64> {
                 .map(|id| i64::from_be_bytes(*id))
         })
         .collect()
+}
+
+/// Revoke `silo`'s lease, as an operator would: through a client of its
+/// own, which waits for etcd as long as it takes, not through the silo's
+/// directory, whose requests give up after [`REQUEST_TIMEOUT`].
+async fn revoke(endpoint: &str, cluster: &str, silo: KitPeer) {
+    let mut etcd = etcd_client::Client::connect([endpoint], None)
+        .await
+        .unwrap();
+    let options = etcd_client::GetOptions::new().with_prefix();
+    let found = etcd
+        .get(format!("/teatro/{cluster}/silos/"), Some(options))
+        .await
+        .unwrap();
+    let lease = found
+        .kvs()
+        .iter()
+        .find_map(|kv| {
+            let (id, peer) = kv.value().split_first_chunk::<8>()?;
+            (postcard::from_bytes::<KitPeer>(peer).ok()? == silo).then(|| i64::from_be_bytes(*id))
+        })
+        .unwrap_or_else(|| panic!("silo {silo} holds no lease"));
+    etcd.lease_revoke(lease).await.unwrap();
 }
 
 /// Revoke every silo's lease, as an operator or a restore of etcd would.
@@ -1211,7 +1234,7 @@ async fn the_silos_topic_hears_silos_join_and_leave(#[future(awt)] etcd: Option<
         Change::from(sighting(sightings).await),
         Change::Joined(RIGHT)
     );
-    let third = connect(
+    let _third = connect(
         THIRD,
         &pair.endpoint,
         &pair.cluster,
@@ -1222,24 +1245,32 @@ async fn the_silos_topic_hears_silos_join_and_leave(#[future(awt)] etcd: Option<
         Change::from(sighting(sightings).await),
         Change::Joined(THIRD)
     );
-    third.revoke().await.unwrap();
+    revoke(&pair.endpoint, &pair.cluster, THIRD).await;
     assert_eq!(Change::from(sighting(sightings).await), Change::Left(THIRD));
 }
 
-/// The changes the left silo's [`Silos`] stream receives until it heard
-/// `count` of them or stays silent for longer than a refused publish takes.
+/// The distinct changes the left silo's [`Silos`] stream receives until it
+/// heard `count` of them, or until 30 seconds passed.
+///
+/// Once its topic takes events again, the publishing silo is at most one
+/// refused publish, [`RESPONSE_TIMEOUT`], and one wait before trying again,
+/// at most twice [`RETRY_MAX`], away from publishing the next one: the
+/// deadline leaves a loaded machine several times that.
 async fn heard_by_left(pair: &mut Pair, count: usize) -> Vec<Change> {
     let mut heard = Vec::new();
-    while heard.len() < count {
-        let next = poll_fn(|cx| TokioChannels::poll_recv(&mut pair.left.sightings, cx));
-        let Ok(Some(presence)) = tokio::time::timeout(RESPONSE_TIMEOUT * 2, next).await else {
-            break;
-        };
-        let change = Change::from(presence);
-        if !heard.contains(&change) {
-            heard.push(change);
+    let _gave_up = tokio::time::timeout(Duration::from_secs(30), async {
+        while heard.len() < count {
+            let next = poll_fn(|cx| TokioChannels::poll_recv(&mut pair.left.sightings, cx));
+            let Some(presence) = next.await else {
+                break;
+            };
+            let change = Change::from(presence);
+            if !heard.contains(&change) {
+                heard.push(change);
+            }
         }
-    }
+    })
+    .await;
     heard
 }
 
@@ -1257,10 +1288,10 @@ async fn presence_refused_by_a_full_topic_is_published_later(
         return;
     };
     let config = ClusterConfig::default();
-    let third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
+    let _third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
     tokio::time::sleep(RESPONSE_TIMEOUT * 2).await;
     drop(pair.left.gate.take());
-    third.revoke().await.unwrap();
+    revoke(&pair.endpoint, &pair.cluster, THIRD).await;
     let expected = [
         Change::Joined(LEFT),
         Change::Joined(RIGHT),
@@ -1380,7 +1411,7 @@ async fn one_silo_publishes_presence_at_a_time(#[future(awt)] etcd: Option<EtcdS
     heard(&mut pair, Change::Joined(LEFT)).await;
     heard_once(&mut pair, Change::Joined(RIGHT)).await;
     let config = ClusterConfig::default();
-    let third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
+    let _third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
     heard_once(&mut pair, Change::Joined(THIRD)).await;
     let (leaving, follower) = if leader == LEFT {
         (pair.left.running.drain(), RIGHT)
@@ -1393,7 +1424,7 @@ async fn one_silo_publishes_presence_at_a_time(#[future(awt)] etcd: Option<EtcdS
         presence_leader(&pair.endpoint, &pair.cluster).await,
         follower
     );
-    third.revoke().await.unwrap();
+    revoke(&pair.endpoint, &pair.cluster, THIRD).await;
     heard_once(&mut pair, Change::Left(THIRD)).await;
 }
 
@@ -1468,7 +1499,7 @@ async fn presence_resumes_after_etcd_compacts_its_history(#[future(awt)] etcd: O
     heard(&mut pair, Change::Joined(LEFT)).await;
     heard_once(&mut pair, Change::Joined(RIGHT)).await;
     let config = ClusterConfig::default();
-    let third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
+    let _third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
     let joined = heard_once(&mut pair, Change::Joined(THIRD)).await;
     let published = i64::try_from(joined.revision()).unwrap();
     let mut etcd = etcd_client::Client::connect([&pair.endpoint], None)
@@ -1504,7 +1535,7 @@ async fn presence_resumes_after_etcd_compacts_its_history(#[future(awt)] etcd: O
     heard(&mut pair, Change::Joined(follower)).await;
     let again = heard_once(&mut pair, Change::Joined(THIRD)).await;
     assert_eq!(again, joined);
-    third.revoke().await.unwrap();
+    revoke(&pair.endpoint, &pair.cluster, THIRD).await;
     heard_once(&mut pair, Change::Left(THIRD)).await;
 }
 
@@ -1526,7 +1557,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease(#[future(awt)] etcd: Opti
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert_eq!(ask(left, 9, Read).await, Ok((1, 1)));
-    pair.left.revoker.revoke().await.unwrap();
+    revoke(&pair.endpoint, &pair.cluster, LEFT).await;
     let revoked = Instant::now();
     while ask(left, 9, Read).await == Ok((1, 1)) {
         assert!(
