@@ -174,6 +174,17 @@ where
 macro_rules! silo {
     (
         @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
+        $field:ident: TimerApi<$target:ty> $(, $($rest:tt)*)?
+    ) => {
+        $crate::silo!(
+            @fields $head
+            [$($hosts)* $field: $crate::reexports::teatro_silo::TimerHosts<$target, Self>,]
+            [$($routes)* TimerApi<$target> => $field,]
+            $($($rest)*)?
+        );
+    };
+    (
+        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
         $field:ident: $interface:ty as $grain:ty $(, $($rest:tt)*)?
     ) => {
         $crate::silo!(

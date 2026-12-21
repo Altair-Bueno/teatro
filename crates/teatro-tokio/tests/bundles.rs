@@ -146,18 +146,18 @@ macro_rules! suite {
             use teatro::system::SpawnApi;
             use teatro::system::StoreApi;
             use teatro::system::SubscribersApi;
-            use teatro::system::TimerApi;
             use teatro::system::TopicApi;
             use teatro_silo::Boot;
             use teatro_silo::Client;
             use teatro_silo::Host;
-            use teatro_silo::HostConfig;
             use teatro_silo::Silo;
             use teatro_silo::SiloConfig;
             use teatro_silo::Standalone;
             use teatro_silo::Stored;
             use teatro_silo::StoredConfig;
             use teatro_silo::Subscribers;
+            use teatro_silo::TimerHosts;
+            use teatro_silo::TimersConfig;
             use teatro_silo::TopicConfig;
             use teatro_silo::TopicHosts;
             use teatro_silo::$flavor;
@@ -278,7 +278,7 @@ macro_rules! suite {
                 echoing: Stored<Subscribers<Chatter, ListenerApi, Echoed>, Self>,
                 quiet: TopicHosts<Quiet, Self>,
                 lamps: Stored<Lamp, Self, LampMail>,
-                lamp_timers: Host<TimerApi<LampApi, LampMail>, Self>,
+                lamp_timers: TimerHosts<LampApi, Self, LampMail>,
             }
 
             impl Silo for Node {
@@ -320,11 +320,7 @@ macro_rules! suite {
                     echoing,
                     quiet,
                     lamps: $flavor::host_stored(&mut boot, stored(), MemoryStores),
-                    lamp_timers: $flavor::pin_all(
-                        &mut boot,
-                        HostConfig::default(),
-                        teatro_tokio::Timers::default(),
-                    ),
+                    lamp_timers: $flavor::host_timers(&mut boot, TimersConfig::default()),
                 }));
                 assert!(boot.start(node).is_ok(), "the binding refused a grain");
                 node

@@ -16,7 +16,7 @@ use teatro_embassy::Embassy;
 use teatro_embassy::drive;
 
 /// Channel and task queue capacity above the suite's largest burst.
-const SUITE_CAPACITY: usize = 48;
+const SUITE_CAPACITY: usize = 50;
 
 struct Harness;
 
@@ -41,12 +41,7 @@ impl teatro_silo::conformance::Harness for Harness {
     }
 }
 
-impl teatro_silo::conformance::timers::TimerHarness for Harness {
-    type Timers = teatro_embassy::Timers<
-        teatro_silo::conformance::timers::BellApi,
-        teatro_silo::conformance::timers::BellMail,
-    >;
-}
+impl teatro_silo::conformance::timers::TimerHarness for Harness {}
 
 teatro_silo::conformance_tests!(Harness);
 

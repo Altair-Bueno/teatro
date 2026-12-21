@@ -44,6 +44,8 @@ use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
 use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
+use teatro_silo::TimerHosts;
+use teatro_silo::TimersConfig;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStores;
 use teatro_tokio::Tokio;
@@ -119,7 +121,7 @@ pub trait CounterApi {
     key = u32,
     placement = Anywhere,
     derive(Debug, Clone, Copy, PartialEq, Eq),
-    mailbox(derive(Debug)),
+    mailbox(derive(Debug, Clone)),
 )]
 pub trait PinnedApi {
     #[accepts]
@@ -383,6 +385,7 @@ pub struct Node {
     fixed: Host<PinnedApi, Self>,
     readers: Host<WorkerApi, Self>,
     drivers: Host<DriverApi, Self>,
+    timers: TimerHosts<PinnedApi, Self>,
 }
 
 impl Silo for Node {
@@ -405,6 +408,7 @@ teatro_silo::routes!(Node {
     PinnedApi => fixed,
     WorkerApi => readers,
     DriverApi => drivers,
+    TimerApi<PinnedApi> => timers,
 });
 
 #[must_use]
@@ -459,6 +463,7 @@ impl Rig {
             ),
             readers: shared::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             drivers: shared::host_stateless::<Driver, _>(&mut boot, HostConfig::default()),
+            timers: shared::host_timers(&mut boot, TimersConfig::default()),
         }));
         assert!(boot.start(node).is_ok(), "the binding refused a grain");
         Self {

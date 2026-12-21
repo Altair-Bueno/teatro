@@ -9,13 +9,13 @@
 //!   channels.
 //! - [`block_on`] lets synchronous code wait for a silo, such as a client
 //!   awaiting a reply.
-//! - [`MemoryStore`] and [`Timers`] are system grains kept in memory.
+//! - [`MemoryStore`] is a system grain kept in memory; timers are hosted with
+//!   [`host_timers`](teatro_silo::local::host_timers), on any binding.
 //! - [`entropy`] draws correlation ids for calls between silos.
 
 extern crate alloc;
 
 mod channels;
-mod timers;
 
 use core::time::Duration;
 use std::time::Instant;
@@ -35,7 +35,6 @@ pub use teatro_silo::MemoryStores;
 use teatro_silo::SendTask;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
-pub use timers::Timers;
 
 /// A random correlation id from the operating system, for
 /// [`Joining::entropy`](teatro_silo::Joining::entropy). Falls back to the

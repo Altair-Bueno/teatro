@@ -79,6 +79,7 @@ impl Default for SiloConfig {
 
 /// How a periodic timer spaces its deliveries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Pacing {
     /// Each delivery is due a period after the previous one was due, so
     /// timers on time do not drift. Deliveries missed while the timer could
@@ -90,12 +91,23 @@ pub enum Pacing {
     FixedDelay,
 }
 
-/// Settings of the timer grains.
+/// Settings of the timer grains: the [`Timers`](crate::Timers) grain each
+/// silo pins, and the [`ReminderBook`](crate::ReminderBook)s keeping the
+/// timers of each target grain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct TimersConfig {
-    /// How periodic timers space their deliveries.
+    /// How periodic timers started on this silo space their deliveries.
     #[builder(default = Pacing::FixedRate)]
     pub pacing: Pacing,
+    /// Settings of the host of the [`Timers`](crate::Timers) grain.
+    #[builder(default = HostConfig::builder().build())]
+    pub front: HostConfig,
+    /// Settings of the host of the books. A book that retires ends the
+    /// timers it keeps, so leave `idle` at `None`, and a silo that claims
+    /// the books of the grains it starts timers for keeps their timers
+    /// next to them, as `prefer_local` does by default.
+    #[builder(default = HostConfig::builder().build())]
+    pub books: HostConfig,
 }
 
 impl Default for TimersConfig {

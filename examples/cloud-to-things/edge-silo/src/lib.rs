@@ -36,7 +36,6 @@ use teatro::runtime::Postcard;
 use teatro::system::ReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
-use teatro::system::TimerApi;
 use teatro::system::TopicApi;
 use teatro_etcd::EtcdDirectory;
 use teatro_silo::Boot;
@@ -48,9 +47,9 @@ use teatro_silo::Network;
 use teatro_silo::Publisher;
 use teatro_silo::Running;
 use teatro_silo::StoredConfig;
+use teatro_silo::TimersConfig;
 use teatro_silo::Undeliverable;
 use teatro_silo::local;
-use teatro_tokio::Timers;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
 use teatro_tokio::entropy;
@@ -272,7 +271,7 @@ fn assemble(
         device_settings: local::pin_all(boot, config(), ConfiguredDevices(devices)),
         device_reminders: local::pin_all(boot, config(), reminders),
         sensors: local::host_stored(boot, bundle(), &store),
-        sensor_timers: local::pin_all(boot, config(), Timers::default()),
+        sensor_timers: local::host_timers(boot, TimersConfig::default()),
         telemetry: local::pin_all(boot, config(), Publisher::default()),
         telemetry_streams: local::host_remote(boot, grains()),
         gateways: local::host_remote(boot, grains()),

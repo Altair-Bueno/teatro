@@ -94,6 +94,7 @@ trait RoomApi {
 
 #[teatro::interface(private)]
 trait RoomTimers {
+    #[message(name = "test.hosting.room.dim")]
     fn dim();
     #[message(name = "test.hosting.room.wake")]
     fn wake();

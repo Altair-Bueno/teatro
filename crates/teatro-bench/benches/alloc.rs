@@ -1,21 +1,26 @@
 //! Allocations per message of the main paths, counted by `dhat`: local
 //! request-reply and one-way delivery to virtual stored, pinned and stateless
-//! grains, a request-reply across the in-memory links of two silos, and one
-//! topic publish to many subscribers.
+//! grains, a request-reply across the in-memory links of two silos, one
+//! topic publish to many subscribers, and starting a timer.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 #![expect(clippy::print_stdout, reason = "the harness prints its table")]
 
 use core::future::Future;
+use core::time::Duration;
 
 use dhat::Alloc;
 use dhat::HeapStats;
 use dhat::Profiler;
 use teatro::GrainId;
+use teatro::system::Start;
+use teatro::system::TimerApi;
 use teatro_bench::BenchConfig;
 use teatro_bench::links::Links;
 use teatro_bench::links::bump;
 use teatro_bench::links::read as read_remote;
+use teatro_bench::local::PinnedApi;
+use teatro_bench::local::Poke;
 use teatro_bench::local::Read;
 use teatro_bench::local::Rig;
 use teatro_bench::local::ViaPinned;
@@ -132,6 +137,66 @@ fn local(config: &BenchConfig, rows: &mut Vec<Row>) {
     rows.push(window.row("local/stateless/request_reply"));
 }
 
+/// Start the timer `name` of pinned grain `key`, due long after the
+/// benchmark ends.
+async fn start_timer(
+    client: teatro_silo::Client<teatro_bench::local::Node>,
+    key: u32,
+    name: &'static str,
+) {
+    let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(key), name));
+    let start = Start::new(Duration::from_secs(3600), None, Poke.into());
+    let asked = client.request(&timer, start).await.unwrap();
+    assert_eq!(asked.reply().await, Ok(()));
+}
+
+fn names(count: u64) -> &'static [&'static str] {
+    let names: Vec<&'static str> = (0..count)
+        .map(|n| &*Box::leak(format!("timer-{n}").into_boxed_str()))
+        .collect();
+    names.leak()
+}
+
+fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
+    let rig = Rig::start(config, None);
+    let client = rig.client;
+    let (warmup, messages) = (config.allocation_warmup, config.allocation_messages);
+    let window = rig.inside(async move {
+        let mut next = 1;
+        counted(warmup, messages, move |count| {
+            let first = next;
+            next += u32::try_from(count).unwrap();
+            async move {
+                for key in first..first + u32::try_from(count).unwrap() {
+                    start_timer(client, key, "first").await;
+                }
+            }
+        })
+        .await
+    });
+    rows.push(window.row("timers/start_on_a_new_target"));
+    let names = names(warmup + messages);
+    let window = rig.inside(async move {
+        start_timer(client, 0, "first").await;
+        let mut next = 0;
+        counted(warmup, messages, move |count| {
+            let first = next;
+            next += usize::try_from(count).unwrap();
+            async move {
+                for name in &names[first..next_of(first, count)] {
+                    start_timer(client, 0, name).await;
+                }
+            }
+        })
+        .await
+    });
+    rows.push(window.row("timers/start_another_on_the_same_target"));
+}
+
+fn next_of(first: usize, count: u64) -> usize {
+    first + usize::try_from(count).unwrap()
+}
+
 fn remote(config: &BenchConfig, rows: &mut Vec<Row>) {
     let links = Links::start(config);
     let client = links.remote;
@@ -208,6 +273,7 @@ fn main() {
     local(&config, &mut rows);
     remote(&config, &mut rows);
     topic(&config, &mut rows);
+    timers(&config, &mut rows);
     let cells: Vec<Vec<String>> = rows
         .iter()
         .filter(|row| {

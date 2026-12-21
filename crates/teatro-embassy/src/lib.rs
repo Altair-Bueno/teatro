@@ -8,7 +8,9 @@
 //! - Embassy tasks are allocated statically, so a silo cannot spawn one per
 //!   activation. The binding queues every activation to a [`Driver`] instead,
 //!   and a single embassy task runs them all with [`drive`].
-//! - [`MemoryStore`] and [`Timers`] are system grains kept in memory.
+//! - [`MemoryStore`] is a system grain kept in memory; timers are hosted with
+//!   [`host_timers`](teatro_silo::local::host_timers), on embassy's clock and
+//!   channels.
 //!
 //! The binding shares nothing across threads: its channels and driver are
 //! reference counted with [`Rc`](alloc::rc::Rc) and use no atomics, so the
@@ -47,7 +49,7 @@
 //! of `embassy-time`.
 //!
 //! The generic queue keeps one entry per waker. Size it for everything that
-//! may sleep at once: each armed [`Timers`] timer, each activation awaiting
+//! may sleep at once: each armed timer, each activation awaiting
 //! an idle timeout or a reply with its response timeout, each read turn
 //! awaiting a reply, each activation waiting for room in a full mailbox,
 //! plus the application's own timers. Over capacity, the queue wakes its
@@ -82,7 +84,6 @@
 extern crate alloc;
 
 mod channel;
-mod timers;
 
 use core::fmt;
 use core::time::Duration;
@@ -101,7 +102,6 @@ use teatro_silo::LocalTasks;
 pub use teatro_silo::MemoryStore;
 pub use teatro_silo::MemoryStores;
 use teatro_silo::SpawnLocal;
-pub use timers::Timers;
 
 /// Default capacity of every channel of an [`Embassy`] binding; see
 /// [Capacity](crate#capacity).

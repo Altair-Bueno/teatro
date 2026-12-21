@@ -32,9 +32,10 @@ use teatro_silo::HostConfig;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::TimerHosts;
+use teatro_silo::TimersConfig;
 use teatro_silo::shared;
 use teatro_std::Threads;
-use teatro_std::Timers;
 use teatro_std::block_on;
 
 #[teatro::interface(
@@ -106,7 +107,7 @@ struct Clocks {
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     ticks: Host<TickApi, Self>,
-    timers: Host<TimerApi<TickApi>, Self>,
+    timers: TimerHosts<TickApi, Self>,
 }
 
 impl Silo for Clocks {
@@ -136,11 +137,7 @@ fn clocks(binding: Threads) -> (&'static Clocks, Seen) {
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
-        timers: shared::pin_all(
-            &mut boot,
-            HostConfig::default(),
-            Timers::<TickApi>::default(),
-        ),
+        timers: shared::host_timers(&mut boot, TimersConfig::default()),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     (silo, seen)

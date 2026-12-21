@@ -20,8 +20,9 @@
 //! [`tokio::runtime::Builder`], with its timer enabled, and hand its
 //! [`Handle`] to the binding.
 //!
-//! [`Timers`] is a timer grain running on tokio's timer, and
-//! [`MemoryStore`] keeps grains in memory. Silos on either binding host the
+//! Timers, hosted with
+//! [`host_timers`](teatro_silo::local::host_timers), run on tokio's timer,
+//! and [`MemoryStore`] keeps grains in memory. Silos on either binding host the
 //! [`Spawner`](teatro_silo::Spawner) grain, through which activations and
 //! timers reach the binding's executor.
 
@@ -39,7 +40,6 @@ use teatro_silo::SpawnLocal;
 pub use teatro_std::MemoryStore;
 pub use teatro_std::MemoryStores;
 pub use teatro_std::StdChannels;
-pub use teatro_std::Timers;
 pub use teatro_std::entropy;
 use tokio::runtime::Handle;
 use tokio::runtime::TryCurrentError;

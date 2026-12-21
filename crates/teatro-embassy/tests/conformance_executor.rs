@@ -18,7 +18,7 @@ use teatro_embassy::Embassy;
 use teatro_embassy::Tasks;
 use teatro_embassy::drive;
 
-const SUITE_CAPACITY: usize = 48;
+const SUITE_CAPACITY: usize = 50;
 
 #[embassy_executor::task(pool_size = 64)]
 async fn silo(tasks: Tasks<SUITE_CAPACITY>) -> ! {
@@ -59,12 +59,7 @@ impl teatro_silo::conformance::Harness for Harness {
     }
 }
 
-impl teatro_silo::conformance::timers::TimerHarness for Harness {
-    type Timers = teatro_embassy::Timers<
-        teatro_silo::conformance::timers::BellApi,
-        teatro_silo::conformance::timers::BellMail,
-    >;
-}
+impl teatro_silo::conformance::timers::TimerHarness for Harness {}
 
 teatro_silo::conformance_tests!(Harness);
 

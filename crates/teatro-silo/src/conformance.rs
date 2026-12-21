@@ -96,6 +96,7 @@ use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Refused;
 use teatro::system::Release;
+use teatro::system::ReminderName;
 use teatro::system::Renew;
 use teatro::system::Save;
 use teatro::system::Saved;
@@ -115,6 +116,7 @@ use teatro::system::TraceContext;
 use teatro::system::Transmit;
 use teatro::system::Unsubscribe;
 
+use crate::ArmEncoded;
 use crate::Awaits;
 use crate::Binding;
 use crate::Boot;
@@ -124,6 +126,7 @@ use crate::Client;
 use crate::Cluster;
 use crate::ClusterConfig;
 use crate::Cx;
+use crate::Disarm;
 use crate::Fanout;
 use crate::FanoutApi;
 use crate::Host;
@@ -132,6 +135,7 @@ use crate::Joining;
 use crate::LocalTask;
 use crate::Loss;
 use crate::Network;
+use crate::Pacing;
 use crate::PoolConfig;
 use crate::Publisher;
 use crate::Route;
@@ -142,7 +146,8 @@ use crate::SiloConfig;
 use crate::SpawnLocal;
 use crate::Stream;
 use crate::Subscribers;
-use crate::Timers;
+use crate::TimerHosts;
+use crate::TimersConfig;
 use crate::Undeliverable;
 use crate::local;
 
@@ -1130,7 +1135,7 @@ pub struct Kit<B: Binding> {
     spawner: Host<SpawnApi<LocalTask>, Self>,
     counters: Host<CounterApi, Self, CounterMail>,
     counter_store: Host<StoreApi<Counter>, Self>,
-    counter_timers: Host<CounterTimers, Self>,
+    counter_timers: TimerHosts<CounterApi, Self, CounterMail>,
     workers: Host<WorkerApi, Self>,
     buses: Host<BusApi, Self>,
     echoes: Host<EchoApi, Self>,
@@ -1372,7 +1377,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             spawner: local::spawner(&mut boot, spawner),
             counters: local::host_virtual::<Counter, _>(&mut boot, counters),
             counter_store: local::pin_all(&mut boot, counter_store, KitStore::<Counter>::default()),
-            counter_timers: Host::nothing(),
+            counter_timers: TimerHosts::nothing(),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),
             echoes: local::pin_all(&mut boot, HostConfig::default(), Echo),
@@ -2399,6 +2404,62 @@ impl KitWire for () {
 
     fn read(bytes: &[u8]) -> Option<Self> {
         bytes.is_empty().then_some(())
+    }
+}
+
+impl KitWire for Disarm {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        out.get_mut(..8)?
+            .copy_from_slice(&self.name.get().to_le_bytes());
+        Some(8)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let name = u64::from_le_bytes(bytes.try_into().ok()?);
+        Some(Self {
+            name: ReminderName::from(name),
+        })
+    }
+}
+
+impl KitWire for ArmEncoded {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let at = Disarm { name: self.name }.write(out)?;
+        let at = at + self.due.write(out.get_mut(at..)?)?;
+        *out.get_mut(at)? = u8::from(self.period.is_some());
+        let period = self.period.unwrap_or_default();
+        let at = at + 1 + period.write(out.get_mut(at + 1..)?)?;
+        *out.get_mut(at)? = u8::from(self.pacing == Pacing::FixedDelay);
+        let at = at + 1;
+        out.get_mut(at..at + 8)?
+            .copy_from_slice(&self.message.to_le_bytes());
+        let at = at + 8;
+        out.get_mut(at..at + self.payload.len())?
+            .copy_from_slice(&self.payload);
+        Some(at + self.payload.len())
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let (name, bytes) = bytes.split_at_checked(8)?;
+        let (due, bytes) = bytes.split_at_checked(4)?;
+        let (periodic, bytes) = bytes.split_first()?;
+        let (period, bytes) = bytes.split_at_checked(4)?;
+        let (delayed, bytes) = bytes.split_first()?;
+        let (message, payload) = bytes.split_at_checked(8)?;
+        Some(Self {
+            name: Disarm::read(name)?.name,
+            due: Duration::read(due)?,
+            period: bool::read(&[*periodic])?
+                .then(|| Duration::read(period))
+                .flatten(),
+            pacing: if bool::read(&[*delayed])? {
+                Pacing::FixedDelay
+            } else {
+                Pacing::FixedRate
+            },
+            message: u64::from_le_bytes(message.try_into().ok()?),
+            payload: payload.to_vec(),
+        })
     }
 }
 
@@ -3553,11 +3614,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             ),
             counters,
             counter_store,
-            counter_timers: local::pin_all(
-                &mut boot,
-                config(),
-                Timers::<CounterApi, CounterMail, B::Channels>::default(),
-            ),
+            counter_timers: local::host_timers(&mut boot, TimersConfig::default()),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
             echoes: local::pin_all(&mut boot, config(), Echo),
@@ -4274,6 +4331,43 @@ pub async fn a_timer_started_again_replaces_the_schedule<H: Harness>(binding: H:
     assert!(
         gained / RESTARTED <= periods / 4 + 1,
         "the timer kept the first schedule's period"
+    );
+}
+
+/// A silo that drains leaves no timer of its own behind: a timer it ran,
+/// started again from the other silo, delivers only what the new start
+/// asked.
+pub async fn a_timer_started_again_after_its_silo_drained_fires_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let beat = |n| adding(TIMER_PERIOD, Some(TIMER_PERIOD), n);
+    time(right, 39, "beat", beat(1)).await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 39).await.is_ok_and(|n| n >= 1)
+        })
+        .await
+    );
+    running.drain().await;
+    time(left, 39, "beat", beat(RESTARTED)).await;
+    let periods = 10;
+    let gained = gained(&binding, left, 39, periods).await;
+    assert_eq!(
+        gained % RESTARTED,
+        0,
+        "the drained silo's timer still fires"
+    );
+    assert!(
+        gained / RESTARTED <= periods + 1,
+        "the timer fired more than once per period"
     );
 }
 
@@ -5797,6 +5891,7 @@ macro_rules! conformance_tests {
             a_timer_started_again_after_a_move_fires_once,
             a_timer_stopped_from_another_silo_stops,
             a_timer_started_again_replaces_the_schedule,
+            a_timer_started_again_after_its_silo_drained_fires_once,
             subscribers_hear_items_from_other_silos,
             items_for_unknown_subscribers_are_handed_over_again_when_lost,
             items_for_unknown_subscribers_are_handed_over_again_when_refused,

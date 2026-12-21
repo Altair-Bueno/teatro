@@ -33,16 +33,17 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
 use teatro_silo::Pacing;
+use teatro_silo::ReminderBookApi;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
+use teatro_silo::TimerHosts;
 use teatro_silo::TimersConfig;
 use teatro_silo::local;
 use teatro_silo::shared;
 use teatro_tokio::StdChannels;
-use teatro_tokio::Timers;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
 
@@ -118,7 +119,7 @@ struct Clocks<B: Binding, F: Future<Output = ()> + 'static> {
     config: SiloConfig,
     spawner: Host<SpawnApi<F>, Self>,
     ticks: Host<TickApi, Self>,
-    timers: Host<TimerApi<TickApi>, Self>,
+    timers: TimerHosts<TickApi, Self>,
 }
 
 impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
@@ -178,7 +179,25 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<TimerApi<TickApi>> for 
     }
 
     fn host(&self) -> &Host<TimerApi<TickApi>, Self> {
-        &self.timers
+        &self.timers.front
+    }
+}
+
+impl<B: Binding, F: Future<Output = ()> + 'static> Route<ReminderBookApi<TickApi>>
+    for Clocks<B, F>
+{
+    type Mail = <ReminderBookApi<TickApi> as GrainInterface>::Request;
+    type Implements = Also<ReminderBookApi<TickApi>, Infallible>;
+
+    fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
+        match request {
+            Also::Here(request) => request,
+            Also::There(never) => match never {},
+        }
+    }
+
+    fn host(&self) -> &Host<ReminderBookApi<TickApi>, Self> {
+        &self.timers.books
     }
 }
 
@@ -194,13 +213,9 @@ fn local_clocks(
         spawner: local::spawner(&mut boot, HostConfig::default()),
         ticks: local::pin_all(&mut boot, HostConfig::default(), ticks),
         timers: if timers {
-            local::pin_all(
-                &mut boot,
-                HostConfig::default(),
-                Timers::<TickApi>::default(),
-            )
+            local::host_timers(&mut boot, TimersConfig::default())
         } else {
-            Host::nothing()
+            TimerHosts::nothing()
         },
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -208,12 +223,12 @@ fn local_clocks(
 }
 
 fn shared_clocks(binding: Tokio, timers: bool) -> (&'static Clocks<Tokio, SendTask>, Seen) {
-    shared_clocks_with(binding, timers.then(Timers::<TickApi>::default))
+    shared_clocks_with(binding, timers.then(TimersConfig::default))
 }
 
 fn shared_clocks_with<B: Spawn + Binding<Channels = StdChannels, Sleep: Send> + Send + Sync>(
     binding: B,
-    timers: Option<Timers<TickApi>>,
+    timers: Option<TimersConfig>,
 ) -> (&'static Clocks<B, SendTask>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
@@ -222,8 +237,8 @@ fn shared_clocks_with<B: Spawn + Binding<Channels = StdChannels, Sleep: Send> + 
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
-        timers: timers.map_or_else(Host::nothing, |timers| {
-            shared::pin_all(&mut boot, HostConfig::default(), timers)
+        timers: timers.map_or_else(TimerHosts::nothing, |timers| {
+            shared::host_timers(&mut boot, timers)
         }),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -407,7 +422,7 @@ async fn ticks_by_the_clock(pacing: Pacing) -> u32 {
         inner: Tokio::current().unwrap(),
         lag: Duration::from_secs(2),
     };
-    let timers = Timers::<TickApi>::new(TimersConfig::builder().pacing(pacing).build());
+    let timers = TimersConfig::builder().pacing(pacing).build();
     let (silo, mut seen) = shared_clocks_with(binding, Some(timers));
     let client = Client::new(silo);
     start(client, "beat", every(10, Some(10))).await;

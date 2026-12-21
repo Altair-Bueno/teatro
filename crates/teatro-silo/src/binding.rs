@@ -280,10 +280,13 @@ pub trait Route<I: GrainInterface>: Silo {
 
 /// Implements [`Route`] for a silo, one interface per field that holds its
 /// [`Host`]. `as Grain` names the grain hosted there when it implements
-/// other interfaces too, with `Interfaces`. `TimerApi<Api, _>` routes the
-/// timers of `Api`, which hold what the silo's route of `Api` carries: the
-/// macro matches `TimerApi` by that name, and a timer route under any other
-/// spells its mail, `Mail<Api, Self>`.
+/// other interfaces too, with `Interfaces`. `TimerApi<Api, _>` routes a
+/// field holding the [`TimerHosts`](crate::TimerHosts) of `Api`, whose
+/// timers hold what the silo's route of `Api` carries: it routes their
+/// `TimerApi` and `ReminderBookApi`. `TimerApi<Api>` and `TimerApi<Api,
+/// Mail>` route timers that deliver the requests of `Api`, or `Mail`, the
+/// same way. The macro matches `TimerApi` by that name, and a timer route
+/// under any other routes both through paths such as `device_timers.front`.
 ///
 /// ```ignore
 /// routes!(Node {
@@ -510,9 +513,18 @@ macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; TimerApi<$target:ty, _> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
             @each [$($generics)*] $silo;
-            $crate::reexport::TimerApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)*
+            $crate::reexport::TimerApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . front,
+            $crate::ReminderBookApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . books,
+            $($($rest)*)?
         );
-        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    };
+    (@each [$($generics:tt)*] $silo:ty; TimerApi<$target:ty $(, $mail:ty)?> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(
+            @each [$($generics)*] $silo;
+            $crate::reexport::TimerApi<$target $(, $mail)?> => $field $(. $part)* . front,
+            $crate::ReminderBookApi<$target $(, $mail)?> => $field $(. $part)* . books,
+            $($($rest)*)?
+        );
     };
     (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(. $part:ident)* as $grain:ty $(, $($rest:tt)*)?) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {

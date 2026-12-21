@@ -541,9 +541,11 @@ trait PingerApi {
 
 #[teatro::interface(private)]
 trait PingerTimers {
+    #[message(name = "test.pinger.tick")]
     fn tick();
     #[message(name = "test.pinger.tock")]
     fn tock();
+    fn drift();
 }
 
 /// A grain for work-stealing executors with its interface, the lifecycle
@@ -585,6 +587,17 @@ impl<C: Send> Handle<Tick, C> for Pinger {
         _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         self.ticks += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<C: Send> Handle<Drift, C> for Pinger {
+    fn handle(
+        &mut self,
+        Drift: Drift,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.ticks += 100;
         ready(Ok(()))
     }
 }
@@ -677,7 +690,8 @@ impl<F: Fruit, C> LocalHandle<Activated, C> for Crate<F> {
 #[test]
 fn private_interfaces_are_named_after_their_module() {
     assert_eq!(PingerTimers::NAME, "interface::PingerTimers");
-    assert_eq!(Tick::NAME, "interface::PingerTimers.tick");
+    assert_eq!(Drift::NAME, "interface::PingerTimers.drift");
+    assert_eq!(Tick::NAME, "test.pinger.tick");
     assert_eq!(Tock::NAME, "test.pinger.tock");
 }
 
@@ -711,6 +725,18 @@ fn outcomes_reach_the_mailbox_but_callers_cannot_send_them() {
     accepts::<CounterApi, Add>();
     receives::<CounterApi, Add>();
     receives::<CounterApi, Got>();
+}
+
+impl Encode<Tick> for Bytes {
+    fn encode(&self, Tick: &Tick, _: &mut [u8]) -> Result<usize, ()> {
+        Ok(0)
+    }
+}
+
+impl Decode<Tick> for Bytes {
+    fn decode(&self, bytes: &[u8]) -> Result<Tick, ()> {
+        bytes.is_empty().then_some(Tick).ok_or(())
+    }
 }
 
 impl Encode<Tock> for Bytes {
@@ -775,15 +801,15 @@ fn named_private_messages_cross_silos_in_the_grains_mailbox() {
 /// moves: it never leaves its silo.
 #[test]
 fn unnamed_private_messages_stay_on_their_silo() {
-    let tick = Pinger::mail(Tick);
+    let drift = Pinger::mail(Drift);
     assert_eq!(
-        PingerImplements::encode_mail(&Bytes, &tick, &mut []).map(|(message, _)| message),
+        PingerImplements::encode_mail(&Bytes, &drift, &mut []).map(|(message, _)| message),
         None
     );
-    let decoded = PingerImplements::decode_mail(&Bytes, Fingerprint::message::<Tick>(), &[]);
+    let decoded = PingerImplements::decode_mail(&Bytes, Fingerprint::message::<Drift>(), &[]);
     assert!(matches!(decoded, Err(DecodeError::UnknownMessage)));
     let name = <PingerImplements as DecodeMail<Bytes>>::message_name;
-    assert_eq!(name(Fingerprint::message::<Tick>()), None);
+    assert_eq!(name(Fingerprint::message::<Drift>()), None);
 }
 
 #[test]

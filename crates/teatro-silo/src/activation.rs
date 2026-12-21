@@ -133,6 +133,7 @@ macro_rules! flavor {
             };
             pub use crate::cluster::$flavor::network;
             pub use crate::topic::$flavor::topic;
+            pub use crate::timers::$flavor::host_timers;
             use crate::placement::Placed;
             use crate::stored::{Stored, StoredConfig, Stores};
             use crate::spawner::{Refused, Spawner, spawn_detached};
@@ -1058,6 +1059,104 @@ macro_rules! flavor {
                 activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config)
             }
 
+            async fn run_unstored<G, S>(
+                silo: &'static S,
+                key: Key<G>,
+                mut inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
+                lineage: Lineage<S>,
+            ) where
+                G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                G::Mailbox: From<Mail<Of<G>, S>>,
+                S: Route<Of<G>> + Route<SpawnApi<$task>>,
+                Key<G>: Hash + Send,
+                $($activated)*
+            {
+                let Lineage { after, done, generation, stop, fence } = lineage;
+                let mut retiring = Retiring::<S> { stop, listening: true, held: None };
+                let mut fence = Fencing::<S>::new(fence);
+                follow::<S>(after).await;
+                let mut grain = G::default();
+                let mut held = G::activated()
+                    .map(|request| Envelope::request(key.clone(), request, Some(ACTIVATED)));
+                let mut closed = false;
+                loop {
+                    let next = if fence.fenced() {
+                        Next::Fenced
+                    } else if let Some(envelope) = held.take() {
+                        Next::Request(envelope)
+                    } else {
+                        next_request::<Of<G>, S>(silo, &mut inbox, &mut closed, None, &mut retiring, &mut fence)
+                            .await
+                            .into_mailbox()
+                    };
+                    let envelope = match next {
+                        Next::Request(envelope) => envelope,
+                        Next::Flush | Next::Ended => break,
+                        Next::Fenced => {
+                            refuse_queued::<Of<G>, S, _>(&mut inbox, held.take());
+                            break;
+                        }
+                    };
+                    if envelope.expired(silo) {
+                        envelope.sink.fail();
+                        continue;
+                    }
+                    if G::access(&envelope.request) == Access::Read {
+                        held = read_batch(silo, &grain, envelope, &mut inbox, |cx| fence.poll(cx)).await;
+                        continue;
+                    }
+                    let _outcome_is_the_callers =
+                        turn!(silo, envelope, unstored_turn(silo, &mut grain, envelope)).await;
+                }
+                drop(grain);
+                end::<Of<G>, S>(silo, key, inbox, done, generation).await;
+                drop(retiring);
+            }
+
+            fn activate_unstored<G, S>(
+                silo: &'static S,
+                key: Key<G>,
+                inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
+                lineage: Lineage<S>,
+            ) -> $task
+            where
+                G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                G::Mailbox: From<Mail<Of<G>, S>>,
+                S: Route<Of<G>> + Route<SpawnApi<$task>>,
+                Key<G>: Hash + Send,
+                $($extra)*
+                $($activated)*
+                $($pool)*
+            {
+                Box::pin(run_unstored::<G, S>(silo, key, inbox, lineage))
+            }
+
+            /// Host virtual grains of type `G` that live in memory only:
+            /// activated on demand and served to other silos, as
+            /// [`host_virtual`] does, but built with `Default` by every
+            /// activation and never loaded nor saved, so that `G` needs
+            /// no store and need not be `Send` where its silo shares
+            /// nothing across threads. What an activation holds ends with
+            /// it, dropped before its activator learns that it retired, as
+            /// the books of [`host_timers`] are.
+            pub fn host_unstored<G, S>(
+                boot: &mut Boot<S>,
+                config: HostConfig,
+            ) -> Host<Of<G>, S, Mail<Of<G>, S>>
+            where
+                G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Route<Of<G>, Mail = G::Mailbox> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
+                Key<G>: Hash + Send,
+                CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
+                $($extra)*
+                $($activated)*
+                $($pool)*
+            {
+                activated::<G, S>(boot, activate_unstored::<G, S>, Mode::PerKey, &config)
+            }
+
             async fn run_stateless<G, S>(silo: &'static S, mut inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>)
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
@@ -1248,6 +1347,43 @@ macro_rules! flavor {
 
                 fn host(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
                     host_virtual::<G, S>(boot, config)
+                }
+            }
+
+            /// A virtual grain that [`host_unstored`] can host on silo
+            /// `S`: the bound that lets code generic over the grain host
+            /// it.
+            pub trait HostUnstored<S: Silo>: Sized {
+                /// The interface of the grain.
+                type Interface: GrainInterface;
+
+                /// What the silo's route of the grain's interface carries.
+                type Mail: 'static;
+
+                /// See [`host_unstored`].
+                fn host(
+                    boot: &mut Boot<S>,
+                    config: HostConfig,
+                ) -> Host<Self::Interface, S, Self::Mail>;
+            }
+
+            impl<G, S> HostUnstored<S> for G
+            where
+                G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Route<Of<G>, Mail = G::Mailbox> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
+                Key<G>: Hash + Send,
+                CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
+                $($extra)*
+                $($activated)*
+                $($pool)*
+            {
+                type Interface = Of<G>;
+                type Mail = Mail<Of<G>, S>;
+
+                fn host(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
+                    host_unstored::<G, S>(boot, config)
                 }
             }
 

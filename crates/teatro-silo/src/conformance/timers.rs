@@ -1,13 +1,13 @@
-//! Scenarios for the timer grain of a binding.
+//! Scenarios for the timers of a binding: the [`Timers`](crate::Timers)
+//! and [`ReminderBook`](crate::ReminderBook) grains, on its channels and its
+//! clock.
 //!
-//! A binding that has one implements [`TimerHarness`] and expands
+//! A binding implements [`TimerHarness`] and expands
 //! [`timer_tests!`](crate::timer_tests) next to
 //! [`conformance_tests!`](crate::conformance_tests):
 //!
 //! ```ignore
-//! impl TimerHarness for Harness {
-//!     type Timers = my_binding::Timers<BellApi, BellMail>;
-//! }
+//! impl TimerHarness for Harness {}
 //!
 //! teatro_silo::timer_tests!(Harness);
 //! ```
@@ -35,10 +35,8 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
-use teatro::runtime::LocalDispatch;
 use teatro::system::LocalSetTimer;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
@@ -51,27 +49,19 @@ use super::KitStore;
 use crate::Binding;
 use crate::Boot;
 use crate::Client;
-use crate::Cx;
 use crate::Host;
 use crate::HostConfig;
 use crate::LocalTask;
-use crate::Responder;
 use crate::Silo;
 use crate::SiloConfig;
 use crate::SpawnLocal;
 use crate::Standalone;
+use crate::TimerHosts;
+use crate::TimersConfig;
 use crate::local;
 
 /// Runs the timer scenarios on a binding.
-pub trait TimerHarness: Harness {
-    /// The timer grain under test, pinned for every key.
-    type Timers: Pinned<Interface = TimerApi<BellApi, BellMail>>
-        + Default
-        + LocalDispatch<
-            Cx<Tower<Self::Binding>, TimerApi<BellApi, BellMail>>,
-            Responder<Tower<Self::Binding>, TimerApi<BellApi, BellMail>>,
-        >;
-}
+pub trait TimerHarness: Harness {}
 
 /// What a bell was struck with so far.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +170,7 @@ pub struct Tower<B: Binding> {
     spawner: Host<SpawnApi<LocalTask>, Self>,
     bells: Host<BellApi, Self, BellMail>,
     store: Host<StoreApi<Bell>, Self>,
-    timers: Host<TimerApi<BellApi, BellMail>, Self>,
+    timers: TimerHosts<BellApi, Self, BellMail>,
 }
 
 impl<B: Binding> fmt::Debug for Tower<B> {
@@ -223,7 +213,7 @@ const ATTEMPTS: u32 = 500;
 const BELL: u32 = 1;
 
 impl<B: Binding + SpawnLocal> Tower<B> {
-    fn start<H: TimerHarness<Binding = B>>(binding: B, idle: Option<Duration>) -> &'static Self {
+    fn start(binding: B, idle: Option<Duration>) -> &'static Self {
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -238,7 +228,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
                 HostConfig::default(),
                 KitStore::<Bell>::default(),
             ),
-            timers: local::pin_all(&mut boot, HostConfig::default(), H::Timers::default()),
+            timers: local::host_timers(&mut boot, TimersConfig::default()),
         }));
         assert!(
             boot.start(silo).is_ok(),
@@ -325,14 +315,14 @@ impl<B: Binding> Tower<B> {
 
 /// A timer with a period delivers again and again.
 pub async fn periodic_timers_keep_firing<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start::<H>(binding, None);
+    let silo = Tower::start(binding, None);
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 5).await;
 }
 
 /// A timer without a period delivers once, not before it is due.
 pub async fn timers_without_period_fire_once<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start::<H>(binding, None);
+    let silo = Tower::start(binding, None);
     let due = SETTLED;
     let earliest = silo.binding.now() + due;
     silo.once(BELL, "once", due, 1).await;
@@ -343,7 +333,7 @@ pub async fn timers_without_period_fire_once<H: TimerHarness>(binding: H::Bindin
 
 /// Starting a timer again replaces it, whether it has a period or not.
 pub async fn started_timers_replace_their_namesake<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start::<H>(binding, None);
+    let silo = Tower::start(binding, None);
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 3).await;
     silo.once(BELL, "beat", SETTLED * 100, 1).await;
@@ -355,7 +345,7 @@ pub async fn started_timers_replace_their_namesake<H: TimerHarness>(binding: H::
 
 /// A stopped timer delivers no more, and may be started again.
 pub async fn stopped_timers_stay_silent<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start::<H>(binding, None);
+    let silo = Tower::start(binding, None);
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 3).await;
     silo.timer(BELL, "beat", Stop).await;
@@ -366,7 +356,7 @@ pub async fn stopped_timers_stay_silent<H: TimerHarness>(binding: H::Binding) {
 
 /// Stopping a timer before it is due cancels its only delivery.
 pub async fn timers_stopped_before_they_are_due_never_fire<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start::<H>(binding, None);
+    let silo = Tower::start(binding, None);
     silo.once(BELL, "once", SETTLED, 1).await;
     silo.timer(BELL, "once", Stop).await;
     assert_eq!(silo.silent(BELL).await, 0);
@@ -374,7 +364,7 @@ pub async fn timers_stopped_before_they_are_due_never_fire<H: TimerHarness>(bind
 
 /// Stopping a timer that never started, or already ended, is answered.
 pub async fn stopping_absent_timers_is_harmless<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start::<H>(binding, None);
+    let silo = Tower::start(binding, None);
     silo.timer(BELL, "never", Stop).await;
     silo.once(BELL, "once", PERIOD, 1).await;
     silo.reaches(BELL, 1).await;
@@ -388,7 +378,7 @@ pub async fn stopping_absent_timers_is_harmless<H: TimerHarness>(binding: H::Bin
 pub async fn timers_are_told_apart_by_grain_and_name<H: TimerHarness>(binding: H::Binding) {
     const OTHER: u32 = 2;
     const CHIME: u32 = 10_000;
-    let silo = Tower::start::<H>(binding, None);
+    let silo = Tower::start(binding, None);
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.every(BELL, "chime", PERIOD, CHIME).await;
     silo.every(OTHER, "beat", PERIOD, 1).await;
@@ -411,7 +401,7 @@ pub async fn timers_are_told_apart_by_grain_and_name<H: TimerHarness>(binding: H
 /// A delivery activates its grain again when it retired meanwhile.
 pub async fn timers_wake_retired_grains<H: TimerHarness>(binding: H::Binding) {
     let idle = Duration::from_millis(50);
-    let silo = Tower::start::<H>(binding, Some(idle));
+    let silo = Tower::start(binding, Some(idle));
     silo.once(BELL, "first", Duration::ZERO, 1).await;
     silo.reaches(BELL, 1).await;
     silo.once(BELL, "wake", idle * 8, 1).await;
@@ -428,7 +418,7 @@ pub async fn timers_wake_retired_grains<H: TimerHarness>(binding: H::Binding) {
 /// A grain sets timers on itself, once or with a period, for messages
 /// only it takes.
 pub async fn grains_set_their_own_timers<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start::<H>(binding, None);
+    let silo = Tower::start(binding, None);
     let once = Ring {
         due: PERIOD,
         period: None,

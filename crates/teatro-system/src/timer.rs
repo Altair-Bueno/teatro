@@ -13,6 +13,7 @@ use teatro_core::Message;
 use teatro_core::NoReply;
 use teatro_core::OnSilo;
 use teatro_core::SiloOnly;
+use teatro_core::runtime::Decodes;
 use teatro_core::runtime::Embed;
 use teatro_core::runtime::Pick;
 
@@ -20,21 +21,26 @@ use teatro_core::runtime::Pick;
 /// interface's own requests, or what a grain that implements other
 /// interfaces too takes, such as a message of an interface only it knows.
 ///
-/// One timer is keyed by its target grain and a name. Timers live as long as
-/// the silo that runs them; use [`ReminderApi`](crate::ReminderApi) for
-/// deliveries that must survive restarts.
+/// One timer is keyed by its target grain and a name, and is one timer
+/// across the cluster: the grain behind this interface on each silo hands
+/// every start and stop to the one book that keeps the timers of the target
+/// grain, wherever the directory places it, first on the silo that asks. A
+/// grain that moved to another silo since it started a timer therefore
+/// replaces or stops that same timer, and a timer started again under its
+/// name replaces it wherever it ran. Every message a timer delivers can
+/// cross silos: grains start timers through [`LocalSetTimer`] and
+/// [`SetTimer`], which accept only messages their interface decodes from a
+/// frame.
 ///
-/// A timer runs on the silo where it was started, and each delivery goes
-/// where the grain is, as a one-way message: to its activation on this
-/// silo, or, encoded, to the silo that holds it; when no silo holds the
-/// grain, it is activated where the directory places it. A request whose
-/// message is never decoded from a frame, such as a `#[local]` one, reaches
-/// the grain only on this silo, and is dropped when another silo holds it,
-/// without a frame for the silo's undelivered hooks to hear of. Stopping or
-/// replacing a timer reaches the timers of the silo asked only: a grain that
-/// moved to another silo since it started a timer stops or replaces its
-/// namesake there, while the first keeps delivering until it is stopped where
-/// it runs, or that silo stops.
+/// Each delivery goes where the grain is, as a one-way message: to its
+/// activation on the book's silo, or, encoded, to the silo that holds it;
+/// when no silo holds the grain, it is activated where the directory places
+/// it.
+///
+/// Timers live in memory only: use [`ReminderApi`](crate::ReminderApi) for
+/// deliveries that must survive restarts. A book's timers end with its
+/// silo, when it drains, is fenced, crashes or stops; nothing starts them
+/// again until the grain does, and the next start places a new book.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.timer",
@@ -107,8 +113,13 @@ type StartOf<G> = Start<<G as teatro_core::Grain>::Interface, <G as Interfaces>:
 
 /// Capability: set timers that deliver messages of grain `G`'s own
 /// interfaces to the grain, including those of interfaces only `G`
-/// implements, which no other grain can send. They reach it on another
-/// silo only if they are decoded from frames, as [`TimerApi`] says.
+/// implements, which no other grain can send.
+///
+/// A timer may run on another silo than the grain and reach it there, so
+/// its message must be decoded from frames: a private message only if
+/// `#[message(name)]` names it, and never a `#[local]` one, refused at
+/// compile time as reminders refuse them, since the interface does not
+/// [`Decodes`] it. A silo without a network delivers it as it is.
 ///
 /// Every context that reaches the timers of `G`'s mailbox has it.
 pub trait LocalSetTimer<G: Interfaces>:
@@ -123,7 +134,8 @@ pub trait LocalSetTimer<G: Interfaces>:
         msg: M,
     ) -> impl Future<Output = Result<(), NoReply>>
     where
-        G::Implements: Pick<M, N>,
+        M: Message,
+        G::Implements: Pick<M, N, Interface: Decodes<M>>,
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
     {
         start_local(self, name, StartOf::<G>::new(due, None, G::mail(msg)))
@@ -139,7 +151,8 @@ pub trait LocalSetTimer<G: Interfaces>:
         msg: M,
     ) -> impl Future<Output = Result<(), NoReply>>
     where
-        G::Implements: Pick<M, N>,
+        M: Message,
+        G::Implements: Pick<M, N, Interface: Decodes<M>>,
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
     {
         start_local(
@@ -180,7 +193,8 @@ pub trait SetTimer<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: S
         msg: M,
     ) -> impl Future<Output = Result<(), NoReply>> + Send
     where
-        G::Implements: Pick<M, N>,
+        M: Message,
+        G::Implements: Pick<M, N, Interface: Decodes<M>>,
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
     {
         start_shared(self, name, StartOf::<G>::new(due, None, G::mail(msg)))
@@ -196,7 +210,8 @@ pub trait SetTimer<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: S
         msg: M,
     ) -> impl Future<Output = Result<(), NoReply>> + Send
     where
-        G::Implements: Pick<M, N>,
+        M: Message,
+        G::Implements: Pick<M, N, Interface: Decodes<M>>,
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
     {
         start_shared(
