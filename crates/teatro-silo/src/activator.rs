@@ -200,8 +200,10 @@ pub struct Evict<I: GrainInterface, S: Silo> {
     pub peer: PeerOf<S>,
 }
 
-/// Another silo found that `peer` holds `key`: remember it, unless the
-/// grain runs or is being placed here.
+/// Silo `from` found that `peer` holds `key`: remember it, when this silo
+/// knows `key` to live on `from`, and forget where it lives when `peer` is
+/// this silo. A notice from any other silo is ignored, as is one for a
+/// grain that runs or is being placed here.
 #[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.relocated", reply = ())]
@@ -210,6 +212,8 @@ pub struct Relocated<I: GrainInterface, S: Silo> {
     pub key: I::Key,
     /// The silo holding it.
     pub peer: PeerOf<S>,
+    /// The silo that sent the notice.
+    pub from: PeerOf<S>,
 }
 
 /// Wakes the activator for a fence. The silo could not renew its lease, so
@@ -802,17 +806,18 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
     }
 
-    fn relocated(&mut self, silo: &'static S, Relocated { key, peer }: Relocated<I, S>) {
-        match self.slots.get(&key) {
-            Some(Slot::Active(_) | Slot::Pending { .. }) => {}
-            Some(Slot::Elsewhere { .. }) | None => {
-                if matches!(self.slots.remove(&key), Some(Slot::Elsewhere { .. })) {
-                    self.remembered = self.remembered.saturating_sub(1);
-                }
-                if !is_me(silo, &peer) {
-                    self.remember(silo, key, peer);
-                }
-            }
+    fn relocated(&mut self, silo: &'static S, Relocated { key, peer, from }: Relocated<I, S>) {
+        let told_by_holder = matches!(
+            self.slots.get(&key),
+            Some(Slot::Elsewhere { peer: at, .. }) if *at == from
+        );
+        if !told_by_holder {
+            return;
+        }
+        self.slots.remove(&key);
+        self.remembered = self.remembered.saturating_sub(1);
+        if !is_me(silo, &peer) {
+            self.remember(silo, key, peer);
         }
     }
 

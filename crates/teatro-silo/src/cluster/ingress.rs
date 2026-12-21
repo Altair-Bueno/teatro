@@ -1313,7 +1313,7 @@ macro_rules! flavor {
                         Kind::Moved => {
                             let relocate = self.relocations.get(&frame.header.interface);
                             if let (Some(relocate), Some(holder)) = (relocate, frame.peer) {
-                                let _unread = relocate(silo, frame.key.as_ref(), holder);
+                                let _unread = relocate(silo, from, frame.key.as_ref(), holder);
                             }
                             took(receipt);
                             return;

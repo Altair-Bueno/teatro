@@ -510,10 +510,10 @@ pub struct Boot<S: Silo> {
     join: Option<Join<S>>,
 }
 
-/// Tells the activator of one interface that the grain whose encoded key
-/// is given lives on that peer; `false` when the key could not be read or
-/// the activator not reached.
-pub(crate) type Relocate<S> = fn(&'static S, &[u8], PeerOf<S>) -> bool;
+/// Tells the activator of one interface that the peer given first found
+/// that the grain whose encoded key is given lives on the peer given last;
+/// `false` when the key could not be read or the activator not reached.
+pub(crate) type Relocate<S> = fn(&'static S, PeerOf<S>, &[u8], PeerOf<S>) -> bool;
 
 /// Tells the activator of one interface how the silo's lease stands: the
 /// silo may no longer hold its claims, so its activations stop serving

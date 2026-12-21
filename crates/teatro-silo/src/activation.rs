@@ -997,9 +997,9 @@ macro_rules! flavor {
                 spawn_detached(silo, telling)
             }
 
-            /// Tell the activator of `I` that the grain with the encoded
-            /// key `key` lives on `peer`.
-            fn relocate<I, S>(silo: &'static S, key: &[u8], peer: crate::PeerOf<S>) -> bool
+            /// Tell the activator of `I` that `from` found that the grain
+            /// with the encoded key `key` lives on `peer`.
+            fn relocate<I, S>(silo: &'static S, from: crate::PeerOf<S>, key: &[u8], peer: crate::PeerOf<S>) -> bool
             where
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
@@ -1010,7 +1010,7 @@ macro_rules! flavor {
                 else {
                     return false;
                 };
-                tell_activator::<I, S, _>(silo, crate::activator::Relocated::<I, S> { key, peer })
+                tell_activator::<I, S, _>(silo, crate::activator::Relocated::<I, S> { key, peer, from })
             }
 
             /// Tell the activator of `I` how the silo's lease stands: it
