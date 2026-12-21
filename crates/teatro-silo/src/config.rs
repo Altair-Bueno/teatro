@@ -107,11 +107,22 @@ pub struct TimersConfig {
     /// holding its next deadline, which activates it again; one with
     /// nothing armed leaves nothing behind once it retires. A silo that
     /// claims the reminder grains of the grains it starts timers for keeps
-    /// their timers next to them, as `prefer_local` does by default. A
-    /// reminder grain saves its whole table after each turn that changed
-    /// it; `defer_turns` or `defer_for` batch those saves, which matters for
-    /// grains keeping many timers.
-    #[builder(default = HostConfig::builder().idle(Some(Duration::from_secs(60))).build())]
+    /// their timers next to them, as `prefer_local` does by default.
+    ///
+    /// A reminder grain saves its whole table at once after a turn that
+    /// starts, stops or ends a timer. A periodic firing only moves its
+    /// timer to its next deadline, and defers that save as `defer_turns`
+    /// and `defer_for` allow: by default it waits up to a minute, the
+    /// idle timeout, so that a grain that keeps firing saves at most once
+    /// a minute and one that idles out saves once as it retires, drains or
+    /// is fenced. The cost, with a durable store: a crash before the
+    /// deferred save loses it, and after the reload the firings made since
+    /// the last save repeat once, collapsed into one late firing. Periodic
+    /// timers are at least once.
+    #[builder(default = HostConfig::builder()
+        .idle(Some(Duration::from_secs(60)))
+        .defer_for(Some(Duration::from_secs(60)))
+        .build())]
     pub reminders: HostConfig,
     /// Settings of the host of the reminder grains' store.
     #[builder(default = HostConfig::builder().build())]

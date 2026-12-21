@@ -223,7 +223,13 @@ enum Told {
 /// `I`, as a table from each timer's name to when it is next due, how it
 /// repeats and the request it delivers. It is an ordinary stored virtual
 /// grain, saved by the store its host was given after each turn that
-/// changed its table, or later as its host defers turns.
+/// starts, stops or ends a timer. A periodic firing only moves its timer to
+/// the next deadline and defers its save as the host allows, so that the
+/// table is saved once as the grain retires, drains or is fenced, or within
+/// the host's `defer_for`. With a durable store, a crash before that save
+/// loses it, and after the reload the firings made since the last save
+/// repeat once, collapsed into one late firing: periodic timers are at least
+/// once.
 ///
 /// It tells the silo's [`Clock`](crate::Clock) its earliest deadline, and
 /// only that: the clock wakes it with [`Due`], which activates it again if
@@ -340,30 +346,48 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     }
 
     /// Schedule the timer `name` again after it fired at `now`, or remove
-    /// it when it fires once.
-    fn fired(&mut self, name: ReminderName, now: Duration) {
+    /// it when it fires once: what changed in the table.
+    fn fired(&mut self, name: ReminderName, now: Duration) -> Change {
         let Some(entry) = self.table.get_mut(&name) else {
-            return;
+            return Change::Nothing;
         };
-        match (entry.period, entry.due) {
-            (Some(period), Some(due)) => entry.due = next_due(entry.pacing, due, now, period),
-            _ => {
-                self.table.remove(&name);
-            }
+        if let (Some(period), Some(due)) = (entry.period, entry.due) {
+            entry.due = next_due(entry.pacing, due, now, period);
+            Change::Deadlines
+        } else {
+            self.table.remove(&name);
+            Change::Timers
         }
     }
 
     /// How the turn that left this table ends: cleared once empty, saved
-    /// when it changed, as late as the host's deferral allows, skipped
+    /// when it changed which timers exist, deferred as the host allows when
+    /// only periodic timers moved on to their next deadline, and skipped
     /// otherwise.
-    fn persistence(&self, changed: bool) -> teatro::Persistence {
-        if self.table.is_empty() {
-            teatro::Persistence::Clear
-        } else if changed {
-            teatro::Persistence::Defer
-        } else {
-            teatro::Persistence::Skip
+    fn persistence(&self, change: Change) -> teatro::Persistence {
+        match change {
+            _ if self.table.is_empty() => teatro::Persistence::Clear,
+            Change::Timers => teatro::Persistence::Save,
+            Change::Deadlines => teatro::Persistence::Defer,
+            Change::Nothing => teatro::Persistence::Skip,
         }
+    }
+}
+
+/// What a turn changed in a reminder grain's table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    /// Nothing.
+    Nothing,
+    /// Only the next deadlines of periodic timers that fired.
+    Deadlines,
+    /// Which timers exist, or what they deliver and when.
+    Timers,
+}
+
+impl From<bool> for Change {
+    fn from(changed: bool) -> Self {
+        if changed { Self::Timers } else { Self::Nothing }
     }
 }
 
@@ -630,7 +654,7 @@ macro_rules! flavor {
                     if told.is_err() {
                         reminders.restore(name, before);
                     }
-                    cx.persist(reminders.persistence(told.is_ok()));
+                    cx.persist(reminders.persistence(told.is_ok().into()));
                     told
                 }
 
@@ -703,7 +727,7 @@ macro_rules! flavor {
                     let removed = self.table.remove(&name).is_some();
                     let key = cx.id().key().clone();
                     let _kept_for_its_deadline = self.$flavor(cx.silo(), &key).await;
-                    cx.persist(self.persistence(removed));
+                    cx.persist(self.persistence(removed.into()));
                     Ok(())
                 }
             }
@@ -724,16 +748,16 @@ macro_rules! flavor {
                     let silo = cx.silo();
                     let key = cx.id().key().clone();
                     let due = self.due(silo.binding().now());
-                    let fired = !due.is_empty();
+                    let mut change = super::Change::Nothing;
                     for (name, request) in due {
                         if let Some(request) = request.of::<S, I>(silo) {
                             let _gone = crate::delivery::$flavor::deliver_anywhere::<I, S>(silo, key.clone(), request).await;
                         }
-                        self.fired(name, silo.binding().now());
+                        change = change.max(self.fired(name, silo.binding().now()));
                     }
                     self.told = super::Told::Unknown;
                     let _kept_for_its_deadline = self.$flavor(silo, &key).await;
-                    cx.persist(self.persistence(fired));
+                    cx.persist(self.persistence(change));
                     Ok(())
                 }
             }
@@ -852,6 +876,12 @@ macro_rules! flavor {
             /// `NatsStore` of `teatro-nats`. That is why `stores` has no
             /// default: the silo decides whether stops and firings follow a
             /// reminder grain to another silo.
+            ///
+            /// A periodic firing defers its save as `config.reminders`
+            /// allows, so a reminder grain saves once as it retires rather
+            /// than at every firing. With a durable store, a crash before
+            /// that save makes the firings since the last save repeat once
+            /// after the reload: periodic timers are at least once.
             ///
             /// The reminder grains are woken by the silo's clock, which the
             /// silo hosts with [`clock`](super::super::$flavor::clock) and
