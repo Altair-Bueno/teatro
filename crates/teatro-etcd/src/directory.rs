@@ -536,7 +536,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         self.codec.decode(bytes).map_err(|_undecodable| NoReply)
     }
 
-    async fn advertise(&self, advert: Advertise<B>) -> Result<Result<(), Lapsed>, Error>
+    /// Advertise, or withdraw with a zero lease. A silo whose lease ended
+    /// gets no reply, to either, until a renewal grants it another.
+    async fn advertise(&self, advert: Advertise<B>) -> Result<Result<(), Lapsed>, NoReply>
     where
         B: AsRef<[u8]>,
     {
@@ -548,13 +550,31 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             eligibility(&advert.eligible)
         );
         if advert.lease.is_zero() {
-            self.lease.within(client.delete(key, None)).await?;
-            return Ok(Ok(()));
+            let txn = Txn::new()
+                .when([Compare::lease(
+                    self.lease.presence.clone(),
+                    CompareOp::Equal,
+                    self.lease.id,
+                )])
+                .and_then([TxnOp::delete(key, None)]);
+            let response = self
+                .lease
+                .within(client.txn(txn))
+                .await
+                .map_err(|_unreachable| NoReply)?;
+            return if response.succeeded() {
+                Ok(Ok(()))
+            } else {
+                Err(NoReply)
+            };
         }
         let mut value = advert.version.to_be_bytes().to_vec();
         value.extend_from_slice(&self.lease.me);
         let put = PutOptions::new().with_lease(self.lease.id);
-        self.lease.within(client.put(key, value, Some(put))).await?;
+        self.lease
+            .within(client.put(key, value, Some(put)))
+            .await
+            .map_err(|_unreachable_or_lapsed| NoReply)?;
         Ok(Ok(()))
     }
 
@@ -721,8 +741,8 @@ duplicate! {
             async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [LocalQuery] [] [Advertise<B>] [Result<(), Lapsed>] [
-            let renewal = self.joined().map(|()| self.advertise(msg));
-            async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
+            let advertised = self.joined().map(|()| self.advertise(msg));
+            async move { advertised?.await }
         ];
         [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
@@ -733,8 +753,8 @@ duplicate! {
             async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [Query] [+ Send] [Advertise<B>] [Result<(), Lapsed>] [
-            let renewal = self.joined().map(|()| self.advertise(msg));
-            async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
+            let advertised = self.joined().map(|()| self.advertise(msg));
+            async move { advertised?.await }
         ];
         [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [Query] [+ Send] [Release<B>] [()] [self.release(msg)];

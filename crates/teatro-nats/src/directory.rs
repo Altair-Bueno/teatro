@@ -376,7 +376,8 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     }
 
     /// Advertise, or withdraw with a zero lease. A silo that left gets no
-    /// reply, to either.
+    /// reply, to either, nor does one whose session expired, to a
+    /// withdrawal, until a renewal starts another.
     async fn advertise(&mut self, advert: Advertise<Bytes>) -> Result<Result<(), Lapsed>, NoReply>
     where
         P: 'static,
@@ -393,6 +394,17 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             )
         };
         if advert.lease.is_zero() {
+            let id = self.session.running()?.id;
+            let stands = self
+                .ledger
+                .read(&self.ledger.session(id))
+                .await
+                .map_err(unconfirmed)?
+                .value
+                .is_some();
+            if !stands {
+                return Err(NoReply);
+            }
             let session = self.session.running_mut()?;
             let subject = subject(&self.ledger, session.id);
             session.adverts.remove(&subject);
