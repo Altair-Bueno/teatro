@@ -1255,6 +1255,9 @@ impl<B: Binding> fmt::Debug for Kit<B> {
 /// The timers that deliver a counter's mail.
 type CounterTimers = TimerApi<CounterApi, CounterMail>;
 
+/// The reminder grains that keep a counter's timers.
+type CounterReminders = crate::ReminderBookApi<CounterApi, CounterMail>;
+
 /// Counters listening to [`Ticks`].
 type TickCounters = SubscribersApi<Ticks, CounterApi, Heard>;
 
@@ -2859,6 +2862,9 @@ pub trait KitClaimsApi {
     #[accepts]
     #[local]
     fn presences(_: Presences);
+    #[accepts]
+    #[local]
+    fn holder(_: Holder);
 }
 
 /// Take the suite's directory down, or bring it back: while down, every
@@ -2933,6 +2939,21 @@ pub struct Presences {
 impl Message for Presences {
     const NAME: &'static str = "kit.claims.presences";
     type Reply = Vec<Presence<KitPeer>>;
+}
+
+/// Which silo holds the claim of the grain whose interface has fingerprint
+/// `interface` and whose encoded key is `key`, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    /// The grain's interface.
+    pub interface: Fingerprint,
+    /// The grain's encoded key.
+    pub key: Vec<u8>,
+}
+
+impl Message for Holder {
+    const NAME: &'static str = "kit.claims.holder";
+    type Reply = Option<KitPeer>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3325,6 +3346,17 @@ duplicate! {
             self.expire(now);
             self.join(asking, join, now);
             ready(Ok(()))
+        }
+    }
+
+    impl<S: Silo> handle_trait<Holder, Cx<S, KitClaimsApi>> for KitClaims {
+        fn handle(
+            &mut self,
+            Holder { interface, key }: Holder,
+            cx: &mut Cx<S, KitClaimsApi>,
+        ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> maybe_send {
+            self.expire(cx.silo().binding().now());
+            ready(Ok(self.holder(interface, &key)))
         }
     }
 
@@ -5346,6 +5378,73 @@ pub async fn a_timer_started_again_after_its_silo_drained_fires_once<H: Harness>
         gained / RESTARTED <= periods + 1,
         "the timer fired more than once per period"
     );
+}
+
+/// The silo holding the claim of the reminder grain of counter `key`, as
+/// the suite's directory tells `client`.
+async fn reminders_held<B: Binding>(client: Client<Kit<B>>, key: u32) -> Option<KitPeer> {
+    let holder = Holder {
+        interface: Fingerprint::interface::<CounterReminders>(),
+        key: counter_key(key),
+    };
+    directory(client, holder).await.ok().flatten()
+}
+
+/// A counter's timers, stopped from the silo that started them, leave no
+/// reminder grain behind: neither an activation holding a claim nor a
+/// stored table.
+pub async fn stopped_timers_leave_no_grain_no_claim_no_stored_value<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(
+        left,
+        40,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 40).await.is_ok_and(|n| n >= 1)
+        })
+        .await
+    );
+    assert!(
+        reminders_held(left, 40).await.is_some(),
+        "no reminder grain kept the timer"
+    );
+    time(left, 41, "once", adding(TIMER_PERIOD * 50, None, 1)).await;
+    time(left, 40, "beat", Stop).await;
+    time(left, 41, "once", Stop).await;
+    for key in [40, 41] {
+        assert!(
+            eventually(&binding, || async {
+                reminders_held(left, key).await.is_none()
+            })
+            .await,
+            "the reminder grain of counter {key} stayed with nothing armed"
+        );
+    }
+}
+
+/// A one-shot timer that fired leaves no reminder grain behind.
+pub async fn fired_one_shots_leave_nothing<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(left, 42, "once", adding(TIMER_PERIOD, None, 3)).await;
+    assert!(eventually(&binding, || async { count(right, 42).await == Ok(3) }).await);
+    assert!(
+        eventually(&binding, || async {
+            reminders_held(left, 42).await.is_none()
+        })
+        .await,
+        "the reminder grain stayed once its one-shot fired"
+    );
+    assert_eq!(count(right, 42).await, Ok(3));
 }
 
 /// Grains subscribed to a stream on either silo hear what either silo
@@ -8171,6 +8270,8 @@ macro_rules! conformance_tests {
             a_timer_stopped_from_another_silo_stops,
             a_timer_started_again_replaces_the_schedule,
             a_timer_started_again_after_its_silo_drained_fires_once,
+            stopped_timers_leave_no_grain_no_claim_no_stored_value,
+            fired_one_shots_leave_nothing,
             subscribers_hear_items_from_other_silos,
             items_for_unknown_subscribers_are_handed_over_again_when_lost,
             items_for_unknown_subscribers_are_handed_over_again_when_refused,

@@ -99,6 +99,11 @@ pub trait BellTimers {
     /// Suite message `kit.bell.strike`.
     #[message(name = "kit.bell.strike")]
     fn strike(n: u32);
+    /// Suite message `kit.bell.relay`: the bell strikes itself with `n`,
+    /// and, in the same turn, sets its timer `relayed` to strike it with
+    /// `n` again after [`PERIOD`].
+    #[message(name = "kit.bell.relay")]
+    fn relay(n: u32);
 }
 
 /// What a bell takes: the requests of [`BellApi`], [`Activated`] and those of
@@ -129,6 +134,16 @@ impl<C> LocalHandle<Strike, C> for Bell {
         self.struck.total += n;
         self.struck.activation = self.activations;
         ready(Ok(()))
+    }
+}
+
+impl<C: LocalSetTimer<Self>> LocalHandle<Relay, C> for Bell {
+    async fn handle(&mut self, Relay { n }: Relay, cx: &mut C) -> Result<(), Infallible> {
+        self.struck.total += n;
+        self.struck.activation = self.activations;
+        let relayed = cx.after("relayed", PERIOD, Strike { n }).await;
+        assert_eq!(relayed, Ok(()), "a bell could not set a timer as one fired");
+        Ok(())
     }
 }
 
@@ -214,6 +229,10 @@ const BELL: u32 = 1;
 
 impl<B: Binding + SpawnLocal> Tower<B> {
     fn start(binding: B, idle: Option<Duration>) -> &'static Self {
+        Self::start_with(binding, idle, TimersConfig::default())
+    }
+
+    fn start_with(binding: B, idle: Option<Duration>, timers: TimersConfig) -> &'static Self {
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -228,7 +247,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
                 HostConfig::default(),
                 KitStore::<Bell>::default(),
             ),
-            timers: local::host_timers(&mut boot, TimersConfig::default()),
+            timers: local::host_timers(&mut boot, timers),
         }));
         assert!(
             boot.start(silo).is_ok(),
@@ -258,8 +277,18 @@ impl<B: Binding> Tower<B> {
     }
 
     async fn once(&'static self, bell: u32, name: &'static str, due: Duration, strike: u32) {
-        let start = Start::new(due, None, Bell::mail(Strike { n: strike }));
-        self.timer(bell, name, start).await;
+        self.once_mail(bell, name, due, Bell::mail(Strike { n: strike }))
+            .await;
+    }
+
+    async fn once_mail(
+        &'static self,
+        bell: u32,
+        name: &'static str,
+        due: Duration,
+        mail: BellMail,
+    ) {
+        self.timer(bell, name, Start::new(due, None, mail)).await;
     }
 
     async fn ask<M>(&'static self, bell: u32, msg: M) -> Result<M::Reply, NoReply>
@@ -436,6 +465,33 @@ pub async fn grains_set_their_own_timers<H: TimerHarness>(binding: H::Binding) {
     silo.reaches(BELL, 4).await;
 }
 
+/// The reminder grain keeping a timer retires once idle, and the timer
+/// still fires, once, waking it.
+pub async fn armed_grains_idle_out_and_still_fire<H: TimerHarness>(binding: H::Binding) {
+    let idle = Duration::from_millis(20);
+    let timers = TimersConfig::builder()
+        .books(HostConfig::builder().idle(Some(idle)).build())
+        .build();
+    let silo = Tower::start_with(binding, None, timers);
+    silo.once(BELL, "late", idle * 10, 1).await;
+    silo.reaches(BELL, 1).await;
+    assert_eq!(silo.silent(BELL).await, 1);
+}
+
+/// A grain that, in the turn a firing caused, sets a timer of its own is
+/// answered at once: it waits for no timeout, and the new timer fires.
+pub async fn a_target_arming_during_its_firing_does_not_wait<H: TimerHarness>(binding: H::Binding) {
+    let silo = Tower::start(binding, None);
+    let started = silo.binding.now();
+    silo.once_mail(BELL, "relay", PERIOD, Bell::mail(Relay { n: 1 }))
+        .await;
+    silo.reaches(BELL, 2).await;
+    assert!(
+        silo.binding.now() - started < SETTLED * 5,
+        "setting a timer from a firing waited"
+    );
+}
+
 /// Expands one `#[test]` per timer scenario for a [`TimerHarness`].
 #[macro_export]
 macro_rules! timer_tests {
@@ -450,6 +506,8 @@ macro_rules! timer_tests {
             timers_are_told_apart_by_grain_and_name,
             timers_wake_retired_grains,
             grains_set_their_own_timers,
+            armed_grains_idle_out_and_still_fire,
+            a_target_arming_during_its_firing_does_not_wait,
         );
     };
     ($harness:ty; $($scenario:ident),* $(,)?) => {
