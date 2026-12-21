@@ -56,6 +56,7 @@ impl Cluster {
     async fn connect(&mut self, cluster: &ClusterConfig, ttl_margin: Option<Duration>) -> Member {
         self.incarnations += 1;
         let me = Peer {
+            name: "member".into(),
             incarnation: self.incarnations,
         };
         let settings = DirectoryConfig::builder()
@@ -164,7 +165,7 @@ impl DirectoryMember for Member {
     type Peer = Peer;
 
     fn peer(&self) -> Peer {
-        self.me
+        self.me.clone()
     }
 
     async fn renew(&mut self, lease: Duration) -> Result<Result<(), Lapsed>, NoReply> {

@@ -1,3 +1,7 @@
+use alloc::borrow::Cow;
+use alloc::borrow::ToOwned as _;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -7,28 +11,69 @@ use serde::Serialize;
 use teatro::runtime::Encode;
 use teatro::system::Frame;
 
-/// Address of a silo reached over NATS: the random number it drew when it
-/// started, which names the subject it listens on. A silo that restarts
-/// listens on another one, so nobody answers frames meant for its earlier
-/// run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Address of a silo reached over NATS: the name it goes by and the random
+/// number it drew when it started, which together name the subjects it
+/// listens on. A silo that restarts listens on others, so nobody answers
+/// frames meant for its earlier run.
+///
+/// A frame travels on `{prefix}.{to}.{incarnation}.{from}.{incarnation}`,
+/// naming its receiver and its sender, with incarnations in 16 hexadecimal
+/// digits; the receiver takes the sender from the subject.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Peer {
+    /// The name the silo goes by in the subjects of its links, from
+    /// [`LinkConfig::name`](crate::LinkConfig::name).
+    pub name: Cow<'static, str>,
     /// Random number the silo drew when it started.
     pub incarnation: u64,
 }
 
 impl Peer {
-    /// The subject the silo listens on, in the cluster of `prefix`.
-    pub(crate) fn subject(self, prefix: &str) -> String {
-        format!("{prefix}.{:016x}", self.incarnation)
+    /// The subject of frames from `from` to this silo, in the cluster of
+    /// `prefix`.
+    pub(crate) fn subject(&self, prefix: &str, from: &Self) -> String {
+        format!(
+            "{prefix}.{}.{:016x}.{}.{:016x}",
+            self.name, self.incarnation, from.name, from.incarnation
+        )
     }
+
+    /// The subjects of every frame to this silo, in the cluster of
+    /// `prefix`.
+    pub(crate) fn inbox(&self, prefix: &str) -> String {
+        format!("{prefix}.{}.{:016x}.*.*", self.name, self.incarnation)
+    }
+
+    /// The sender `subject`, a subject of frames to some silo, names;
+    /// `None` when it names none.
+    pub(crate) fn sender(subject: &str) -> Option<Self> {
+        let (rest, incarnation) = subject.rsplit_once('.')?;
+        let (_, name) = rest.rsplit_once('.')?;
+        if incarnation.len() != 16 || !named(name) {
+            return None;
+        }
+        Some(Self {
+            name: Cow::Owned(name.to_owned()),
+            incarnation: u64::from_str_radix(incarnation, 16).ok()?,
+        })
+    }
+}
+
+/// Whether `name` can name a silo in a subject: one token, with no dots,
+/// wildcards or white space.
+pub(crate) fn named(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| matches!(c, '.' | '*' | '>') || c.is_whitespace())
 }
 
 /// What one NATS message between silos carries, written with the codec of
 /// the links. All silos of a cluster must write it alike.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parcel {
-    /// The silo that sent it.
+    /// The silo that sent it, which must be the one its subject names:
+    /// silos refuse parcels naming another.
     pub from: Peer,
     /// The frame.
     pub frame: Frame<Bytes, Peer>,
@@ -47,6 +92,8 @@ pub(crate) enum Receipt {
     Fenced(Duration),
     /// It could not read the parcel.
     Unreadable,
+    /// The parcel named a sender other than its subject.
+    Refused,
 }
 
 /// How a fenced silo's receipt starts, before the nanoseconds until its
@@ -64,6 +111,7 @@ impl From<Receipt> for Bytes {
                 Self::from(fenced)
             }
             Receipt::Unreadable => Self::from_static(b"unreadable"),
+            Receipt::Refused => Self::from_static(b"refused"),
         }
     }
 }
@@ -75,6 +123,7 @@ impl From<&[u8]> for Receipt {
         match bytes {
             b"accepted" => Self::Accepted,
             b"busy" => Self::Busy,
+            b"refused" => Self::Refused,
             _ => bytes
                 .strip_prefix(FENCED)
                 .and_then(|nanos| core::str::from_utf8(nanos).ok()?.parse().ok())
@@ -102,7 +151,9 @@ mod tests {
 
     use bytes::Bytes;
 
+    use super::Peer;
     use super::Receipt;
+    use super::named;
 
     #[test]
     fn receipts_read_back_as_written() {
@@ -111,11 +162,50 @@ mod tests {
             Receipt::Busy,
             Receipt::Fenced(Duration::from_nanos(1_234_567_890)),
             Receipt::Unreadable,
+            Receipt::Refused,
         ];
         for receipt in receipts {
             let bytes = Bytes::from(receipt);
             assert_eq!(Receipt::from(bytes.as_ref()), receipt);
         }
+    }
+
+    #[test]
+    fn subjects_name_their_sender() {
+        let to = Peer {
+            name: "right".into(),
+            incarnation: 2,
+        };
+        let from = Peer {
+            name: "left".into(),
+            incarnation: u64::MAX,
+        };
+        let subject = to.subject("teatro.link", &from);
+        assert_eq!(
+            subject,
+            "teatro.link.right.0000000000000002.left.ffffffffffffffff"
+        );
+        assert_eq!(Peer::sender(&subject), Some(from));
+    }
+
+    #[test]
+    fn subjects_without_a_sender_name_none() {
+        for subject in [
+            "teatro.link.right.0000000000000002.left.2",
+            "teatro.link.right.0000000000000002.*.0000000000000002",
+            "teatro.link.right.0000000000000002.left.zzzzzzzzzzzzzzzz",
+            "0000000000000002",
+        ] {
+            assert_eq!(Peer::sender(subject), None, "{subject}");
+        }
+    }
+
+    #[test]
+    fn names_are_one_subject_token() {
+        for name in ["", "a.b", "*", ">", "a b"] {
+            assert!(!named(name), "{name:?}");
+        }
+        assert!(named("edge-7"));
     }
 
     #[test]

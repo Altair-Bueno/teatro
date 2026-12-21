@@ -64,7 +64,7 @@ impl Registry {
         self.claims
             .iter()
             .find(|(at, held, _)| *at == interface && held == key)
-            .map(|(_, _, holder)| *holder)
+            .map(|(_, _, holder)| holder.clone())
     }
 
     fn locate(&self, interface: Fingerprint, key: &[u8]) -> Option<Peer> {
@@ -78,7 +78,7 @@ impl Registry {
                             Eligible::Key(only) => only == key,
                         }
                 })
-                .map(|(_, _, peer, _)| *peer)
+                .map(|(_, _, peer, _)| peer.clone())
         })
     }
 }
@@ -101,7 +101,7 @@ where
     C: teatro::Activation<Interface = RegistryApi> + Send,
 {
     fn handle(&mut self, _: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
-        let asking = *cx.id().key();
+        let asking = cx.id().key().clone();
         self.claims.retain(|(_, _, holder)| *holder != asking);
         self.advertised.retain(|(_, _, peer, _)| *peer != asking);
         ready(Ok(()))
@@ -117,7 +117,7 @@ where
         advert: Advertise<Bytes>,
         cx: &mut C,
     ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> + Send {
-        let asking = *cx.id().key();
+        let asking = cx.id().key().clone();
         self.advertised
             .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
         if !advert.lease.is_zero() {
@@ -137,7 +137,7 @@ where
         claim: Claim<Bytes, Peer>,
         cx: &mut C,
     ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, NoReply>> + Send {
-        let asking = *cx.id().key();
+        let asking = cx.id().key().clone();
         let outcome = match self.holder(claim.interface, &claim.key) {
             Some(holder) if holder != asking => Err(Claimed(holder)),
             Some(_) => Ok(()),
@@ -159,7 +159,7 @@ where
         release: Release<Bytes>,
         cx: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        let asking = *cx.id().key();
+        let asking = cx.id().key().clone();
         self.claims.retain(|(at, key, holder)| {
             !(*at == release.interface && *key == release.key && *holder == asking)
         });
@@ -203,7 +203,7 @@ where
         msg: Renew,
         cx: &mut C,
     ) -> impl Future<Output = Result<<Renew as Message>::Reply, NoReply>> + Send {
-        let me = self.me;
+        let me = self.me.clone();
         async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }
 }
@@ -217,7 +217,7 @@ where
         msg: Leave,
         cx: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        let me = self.me;
+        let me = self.me.clone();
         async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }
 }
@@ -231,7 +231,7 @@ where
         msg: Advertise<Bytes>,
         cx: &mut C,
     ) -> impl Future<Output = Result<<Advertise<Bytes> as Message>::Reply, NoReply>> + Send {
-        let me = self.me;
+        let me = self.me.clone();
         async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }
 }
@@ -245,7 +245,7 @@ where
         msg: Claim<Bytes, Peer>,
         cx: &mut C,
     ) -> impl Future<Output = Result<<Claim<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
-        let me = self.me;
+        let me = self.me.clone();
         async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }
 }
@@ -259,7 +259,7 @@ where
         msg: Release<Bytes>,
         cx: &mut C,
     ) -> impl Future<Output = Result<<Release<Bytes> as Message>::Reply, NoReply>> + Send {
-        let me = self.me;
+        let me = self.me.clone();
         async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }
 }
@@ -273,7 +273,7 @@ where
         msg: Locate<Bytes, Peer>,
         cx: &mut C,
     ) -> impl Future<Output = Result<<Locate<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
-        let me = self.me;
+        let me = self.me.clone();
         async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
     }
 }

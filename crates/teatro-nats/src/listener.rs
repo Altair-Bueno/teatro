@@ -25,6 +25,7 @@ use crate::config::LinkConfig;
 use crate::wire::Parcel;
 use crate::wire::Peer;
 use crate::wire::Receipt;
+use crate::wire::named;
 
 /// Why a silo could not listen for its peers.
 #[derive(Debug)]
@@ -34,6 +35,8 @@ pub enum ListenError {
     Subscribe(async_nats::SubscribeError),
     /// The subscription could not be handed to the server.
     Flush(async_nats::client::FlushError),
+    /// The silo's [name](crate::LinkConfig::name) is not one subject token.
+    Name,
 }
 
 impl fmt::Display for ListenError {
@@ -41,6 +44,7 @@ impl fmt::Display for ListenError {
         f.write_str(match self {
             Self::Subscribe(_) => "subscribing failed",
             Self::Flush(_) => "flushing the subscription failed",
+            Self::Name => "the silo's name is not one subject token",
         })
     }
 }
@@ -50,6 +54,7 @@ impl core::error::Error for ListenError {
         match self {
             Self::Subscribe(error) => Some(error),
             Self::Flush(error) => Some(error),
+            Self::Name => None,
         }
     }
 }
@@ -76,24 +81,29 @@ impl<D> fmt::Debug for NatsListener<D> {
 }
 
 impl<D: Decode<Parcel>> NatsListener<D> {
-    /// Listen on `nats` as a new incarnation drawn from `entropy`, reading
-    /// frames with `codec`.
+    /// Listen on `nats` as a new incarnation drawn from `entropy` of the
+    /// silo named in `settings`, reading frames with `codec`.
     ///
     /// # Errors
     ///
-    /// When the NATS client cannot subscribe.
+    /// When the name is not one subject token, or the NATS client cannot
+    /// subscribe.
     pub async fn bind(
         nats: Nats,
         codec: D,
         settings: &LinkConfig,
         entropy: fn() -> u64,
     ) -> Result<Self, ListenError> {
+        if !named(&settings.name) {
+            return Err(ListenError::Name);
+        }
         let me = Peer {
+            name: settings.name.clone(),
             incarnation: entropy(),
         };
         let serving = settings.serving;
         let frames = nats
-            .subscribe(me.subject(&settings.prefix))
+            .subscribe(me.inbox(&settings.prefix))
             .await
             .map_err(ListenError::Subscribe)?;
         nats.flush().await.map_err(ListenError::Flush)?;
@@ -173,7 +183,8 @@ impl<D: Decode<Parcel>> NatsListener<D> {
     }
 }
 
-/// Hand the frame of `message` to `receive`, and answer how that went.
+/// Hand the frame of `message` to `receive`, from the sender its subject
+/// names, and answer how that went.
 async fn take<F>(
     nats: &Nats,
     codec: &impl Decode<Parcel>,
@@ -182,8 +193,10 @@ async fn take<F>(
 ) where
     F: Future<Output = Result<(), Declined>>,
 {
+    let sender = Peer::sender(&message.subject);
     let receipt = match codec.decode(&message.payload) {
         Err(_unreadable) => Receipt::Unreadable,
+        Ok(Parcel { from, .. }) if sender.as_ref() != Some(&from) => Receipt::Refused,
         Ok(Parcel { from, frame }) => match receive(from, frame).await {
             Ok(()) => Receipt::Accepted,
             Err(Declined::Busy) => Receipt::Busy,

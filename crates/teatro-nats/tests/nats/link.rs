@@ -111,7 +111,7 @@ async fn one_way_messages_follow_grains_whose_silo_went_away(#[future(awt)] nats
     let (left, right) = pair(&server, true).await;
     assert_eq!(ask(right.client, 4, bump(1)).await, Ok(1));
     assert_eq!(ask(left.client, 4, Read {}).await, Ok((1, 0)));
-    let gone = right.me;
+    let gone = right.me.clone();
     right.vanish().await;
     forget(left.client, gone, 4).await;
     let sent = left
@@ -149,7 +149,7 @@ async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
     ))
     .await;
     assert_eq!(ask(right.client, 4, bump(1)).await, Ok(1));
-    let gone = right.me;
+    let gone = right.me.clone();
     right.vanish().await;
     let claim = Claim::<Bytes, Peer>::new(Fingerprint::interface::<TallyApi>(), encoded(4));
     let claimed = left
@@ -224,6 +224,7 @@ async fn frames_links_could_not_carry_are_reported(#[future(awt)] nats: Option<S
     };
     let nobody = Peer {
         incarnation: only.me.incarnation.wrapping_add(1),
+        ..only.me.clone()
     };
     let taken = only
         .client

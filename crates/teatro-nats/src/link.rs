@@ -107,7 +107,7 @@ impl Shipment {
                 Receipt::Accepted => Fate::Arrived,
                 Receipt::Busy => Fate::Declined,
                 Receipt::Fenced(lapse_in) => Fate::Fenced(lapse_in),
-                Receipt::Unreadable => Fate::Unknown,
+                Receipt::Unreadable | Receipt::Refused => Fate::Unknown,
             },
             Err(error) => match error.kind() {
                 RequestErrorKind::NoResponders => Fate::Gone,
@@ -162,7 +162,7 @@ impl<D> NatsLink<D> {
             return Err(Refused);
         }
         let parcel = Parcel {
-            from: self.me,
+            from: self.me.clone(),
             frame,
         };
         let payload = encode(
@@ -175,8 +175,8 @@ impl<D> NatsLink<D> {
         let wait = parcel.frame.header.ttl.unwrap_or(wait);
         let shipment = Shipment {
             nats: self.nats.clone(),
+            subject: to.subject(&self.prefix, &self.me),
             to,
-            subject: to.subject(&self.prefix),
             frame: parcel.frame,
             payload: payload.into(),
             timeout: wait.saturating_add(self.timeout),
@@ -225,11 +225,11 @@ where
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> maybe_send {
         let silo = cx.silo();
         let binding = silo.binding();
-        let to = *cx.id().key();
+        let to = cx.id().key().clone();
         let wait = silo.config().response_timeout;
         let sent = self.transmit(to, frame, wait, |shipment| {
             let task = Box::pin(async move {
-                let to = shipment.to;
+                let to = shipment.to.clone();
                 let (fate, frame, elapsed) = shipment.deliver(binding).await;
                 Client::new(silo).settle_method(to, frame, fate, elapsed).await;
             });

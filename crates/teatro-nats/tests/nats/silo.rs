@@ -240,7 +240,7 @@ type Chores = (Upkeep, Publisher<Peer, Postcard>);
 /// The silo's view of the directory its cluster shares, and its chores.
 async fn directory(
     boot: &mut Boot<Node>,
-    me: Peer,
+    me: &Peer,
     nats: &async_nats::Client,
     shares: Shares,
     cluster: &ClusterConfig,
@@ -248,14 +248,14 @@ async fn directory(
 ) -> (Host<DirectoryApi<Bytes, Peer>, Node>, Option<Chores>) {
     let host = HostConfig::default();
     match shares {
-        Shares::Memory => (shared::pin_all(boot, host, View { me }), None),
+        Shares::Memory => (shared::pin_all(boot, host, View { me: me.clone() }), None),
         Shares::Etcd(endpoint) => {
             let settings = EtcdConfig::builder()
                 .endpoints(vec![endpoint])
                 .ttl_margin(LEASE)
                 .build();
             let directory = EtcdDirectory::connect(
-                &me,
+                me,
                 &Tokio::current().unwrap(),
                 Postcard,
                 teatro_tokio::entropy,
@@ -269,7 +269,7 @@ async fn directory(
         Shares::Nats(replicas) => {
             let (settings, timeout) =
                 settings.unwrap_or_else(|| (nats_directory(replicas), LEASE / 2));
-            let directory = open_directory(nats, me, cluster, &settings, timeout).await;
+            let directory = open_directory(nats, me.clone(), cluster, &settings, timeout).await;
             let chores = (directory.upkeep(), directory.publisher());
             (shared::pin_all(boot, host, directory), Some(chores))
         }
@@ -400,7 +400,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
         .await
         .unwrap();
-    let me = *listener.me();
+    let me = listener.me().clone();
     let (reminders, firings) = teatro_nats::reminders(
         async_nats::jetstream::new(nats.clone()),
         Postcard,
@@ -420,12 +420,12 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let links = shared::pin_all(
         &mut boot,
         config(),
-        NatsLink::new(nats.clone(), me, Postcard, &link),
+        NatsLink::new(nats.clone(), me.clone(), Postcard, &link),
     );
     let link_host = links.share().unwrap();
     let in_memory = matches!(shares, Shares::Memory);
     let cluster = joins.unwrap_or_else(cluster);
-    let (directory, chores) = directory(&mut boot, me, &nats, shares, &cluster, settings).await;
+    let (directory, chores) = directory(&mut boot, &me, &nats, shares, &cluster, settings).await;
     let directory_host = directory.share().unwrap();
     let publishes = watcher.is_some();
     let feed = shared::pin_all(&mut boot, config(), watcher.unwrap_or_default());
@@ -435,7 +435,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         shared::host_remote::<TallyApi, _>(&mut boot, tally_host.unwrap_or_default())
     };
     let joining = Joining {
-        me,
+        me: me.clone(),
         codec: Postcard,
         entropy: teatro_tokio::entropy,
         config: cluster,
@@ -469,7 +469,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     }));
     let client = Client::new(silo);
     if hosts && in_memory {
-        assert!(advertised(client, me).await, "{me:?} advertised no tallies");
+        assert!(advertised(client, &me).await, "{me:?} advertised nothing");
     }
     Started {
         silo,
@@ -511,11 +511,11 @@ pub(crate) fn encoded(key: u32) -> Bytes {
 }
 
 /// Whether the registry learnt in time of a silo hosting tallies.
-async fn advertised(client: Client<Node>, me: Peer) -> bool {
+async fn advertised(client: Client<Node>, me: &Peer) -> bool {
     eventually(|| async {
         let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, encoded(0));
         let asked = client
-            .request(&GrainId::<RegistryApi>::new(me), locate)
+            .request(&GrainId::<RegistryApi>::new(me.clone()), locate)
             .await;
         match asked {
             Ok(awaiting) => matches!(awaiting.reply().await, Ok(Some(_))),

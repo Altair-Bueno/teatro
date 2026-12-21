@@ -20,6 +20,9 @@ use teatro::system::Kind;
 use teatro_fixtures::NatsSetup;
 use teatro_fixtures::Scratch;
 use teatro_fixtures::ScratchSetup;
+use teatro_nats::LinkConfig;
+use teatro_nats::ListenError;
+use teatro_nats::NatsListener;
 use teatro_nats::Parcel;
 use teatro_nats::Peer;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -45,23 +48,32 @@ const RECEIPT: Duration = Duration::from_secs(1);
 
 /// The silo the hostile user runs, as it names itself.
 fn mallory() -> Peer {
-    Peer { incarnation: 77 }
+    Peer {
+        name: MALLORY.into(),
+        incarnation: 77,
+    }
 }
 
 /// The subject a frame from `from` to `to` travels on.
-fn subject(to: Peer, _from: Peer) -> String {
-    format!("teatro.link.{:016x}", to.incarnation)
+fn subject(to: &Peer, from: &Peer) -> String {
+    format!(
+        "teatro.link.{}.{:016x}.{}.{:016x}",
+        to.name, to.incarnation, from.name, from.incarnation
+    )
 }
 
 /// The subjects of every frame to `to`.
-fn listening(to: Peer) -> String {
-    format!("teatro.link.{:016x}", to.incarnation)
+fn listening(to: &Peer) -> String {
+    format!("teatro.link.{}.>", to.name)
 }
 
 /// What a deployment lets the silo named `name` publish and subscribe to on
 /// its links.
-fn permissions(_name: &str) -> (String, String) {
-    ("teatro.link.*".to_owned(), "teatro.link.*".to_owned())
+fn permissions(name: &str) -> (String, String) {
+    (
+        format!("teatro.link.*.*.{name}.*"),
+        format!("teatro.link.{name}.>"),
+    )
 }
 
 /// A private nats-server on which anonymous clients may do anything, and
@@ -172,18 +184,20 @@ async fn send(
     let request = Request::new()
         .payload(Bytes::copy_from_slice(&buf[..written]))
         .timeout(Some(RECEIPT));
-    nats.send_request(subject(*to, *sender), request)
+    nats.send_request(subject(to, sender), request)
         .await
         .ok()
         .map(|answer| answer.payload)
 }
 
-/// A silo hosting tallies and another one, both of anonymous users.
+/// A silo named `right` hosting tallies and another named `left`, both of
+/// anonymous users.
 async fn pair(server: &Server) -> (Started, Started) {
     let right = Box::pin(start(
         server,
         Plan {
             hosts: true,
+            link: LinkConfig::builder().name("right").build(),
             ..Plan::default()
         },
     ))
@@ -192,6 +206,7 @@ async fn pair(server: &Server) -> (Started, Started) {
         server,
         Plan {
             shared: Some(right.silo),
+            link: LinkConfig::builder().name("left").build(),
             ..Plan::default()
         },
     ))
@@ -209,7 +224,14 @@ async fn frames_naming_a_sender_other_than_their_subject_are_refused(
     let Some(server) = nats else { return };
     let (left, right) = pair(&server).await;
     let hostile = server.connect().await;
-    let receipt = send(&hostile, &right.me, &mallory(), left.me, bump_frame(9)).await;
+    let receipt = send(
+        &hostile,
+        &right.me,
+        &mallory(),
+        left.me.clone(),
+        bump_frame(9),
+    )
+    .await;
     assert_eq!(receipt.as_deref(), Some(&b"refused"[..]));
     assert_eq!(ask(right.client, 9, Read {}).await, Ok((0, 0)));
 }
@@ -245,7 +267,14 @@ async fn users_cannot_send_as_another_silo() {
     };
     let (left, right) = pair(&server).await;
     let (hostile, mut told) = log_in(&server).await;
-    let receipt = send(&hostile, &right.me, &left.me, left.me, bump_frame(9)).await;
+    let receipt = send(
+        &hostile,
+        &right.me,
+        &left.me,
+        left.me.clone(),
+        bump_frame(9),
+    )
+    .await;
     assert_eq!(receipt, None, "a frame sent as LEFT was answered");
     assert!(
         violated(&mut told, "Publish").await,
@@ -265,7 +294,7 @@ async fn users_cannot_read_another_silos_frames() {
     };
     let (left, right) = pair(&server).await;
     let (hostile, mut told) = log_in(&server).await;
-    let mut overheard = hostile.subscribe(listening(right.me)).await.unwrap();
+    let mut overheard = hostile.subscribe(listening(&right.me)).await.unwrap();
     hostile.flush().await.unwrap();
     assert_eq!(
         ask(left.client, 3, Bump { by: 1, failures: 0 }).await,
@@ -280,4 +309,19 @@ async fn users_cannot_read_another_silos_frames() {
         violated(&mut told, "Subscription").await,
         "the server did not refuse the subscription"
     );
+}
+
+/// A silo whose name is not one subject token does not listen.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_that_are_not_one_subject_token_are_refused(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    for name in ["", "edge.7", "edge-*", ">", "edge 7"] {
+        let settings = LinkConfig::builder().name(name).build();
+        let bound = NatsListener::bind(server.connect().await, Postcard, &settings, || 1).await;
+        assert!(
+            matches!(bound, Err(ListenError::Name)),
+            "{name:?}: {bound:?}"
+        );
+    }
 }

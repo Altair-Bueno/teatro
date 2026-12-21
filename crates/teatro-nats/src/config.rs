@@ -59,6 +59,20 @@ pub struct LinkConfig {
     /// by default. Clusters sharing NATS servers need one each.
     #[builder(into, default = Cow::Borrowed("teatro.link"))]
     pub prefix: Cow<'static, str>,
+    /// The name the silo goes by in the subjects of its links, `silo` by
+    /// default: one subject token, with no dots, wildcards or white space.
+    ///
+    /// NATS does not tell a silo who published a frame, so frames name
+    /// their sender in their subject, `{prefix}.{to}.*.{from}.*`. A
+    /// deployment that gives each silo a NATS user of its own, allowed to
+    /// publish only on `{prefix}.*.*.{name}.*` and to subscribe only to
+    /// `{prefix}.{name}.>`, keeps any silo from sending frames as another
+    /// or reading another's frames. Each user also needs to subscribe to
+    /// its inbox, `_INBOX.>` unless the client says otherwise, and to
+    /// answer requests, which `allow_responses` permits. Silos sharing a
+    /// name can send as each other.
+    #[builder(into, default = Cow::Borrowed("silo"))]
+    pub name: Cow<'static, str>,
     /// How many frames from peers the silo takes in at once, each until the
     /// mailbox of its grain took it; others wait in the NATS client. How
     /// many requests a silo sends to one peer at once is a setting of its

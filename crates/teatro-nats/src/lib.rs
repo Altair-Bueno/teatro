@@ -37,7 +37,9 @@
 //! frames with [`NatsListener::serve`], or [`NatsListener::serve_local`] when
 //! its grains stay on one thread. Silos need no address of their own:
 //! each only dials the NATS server. Frames travel over core NATS, without
-//! `JetStream`.
+//! `JetStream`, on subjects naming both their receiver and their sender,
+//! which NATS permissions can tie to the user of each silo, as
+//! [`LinkConfig::name`] says.
 
 #![expect(
     clippy::redundant_pub_crate,

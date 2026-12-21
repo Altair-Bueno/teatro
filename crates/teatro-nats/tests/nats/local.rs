@@ -148,7 +148,7 @@ impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Everywhere {
         _: Locate<Bytes, Peer>,
         _: &mut C,
     ) -> impl Future<Output = Result<Option<Peer>, NoReply>> {
-        ready(Ok(Some(self.holder)))
+        ready(Ok(Some(self.holder.clone())))
     }
 }
 
@@ -236,7 +236,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
         .await
         .unwrap();
-    let me = *listener.me();
+    let me = listener.me().clone();
     let (reminders, firings) = teatro_nats::reminders(
         async_nats::jetstream::new(nats.clone()),
         Postcard,
@@ -263,24 +263,24 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         .lease(LEASE)
         .renew_every(LEASE / 4)
         .build();
-    let (directory, chores) = if let Some(holder) = holder {
+    let (directory, chores) = if let Some(holder) = holder.clone() {
         let directory = Everywhere { holder };
         (local::pin_all(&mut boot, config(), directory), None)
     } else {
-        let directory = open_directory(jetstream, me, &cluster).await;
+        let directory = open_directory(jetstream, me.clone(), &cluster).await;
         let chores = (directory.upkeep(), directory.publisher());
         (local::pin_all(&mut boot, config(), directory), Some(chores))
     };
     let directory_host = directory.share().unwrap();
     let joining = Joining {
-        me,
+        me: me.clone(),
         codec: Postcard,
         entropy: teatro_tokio::entropy,
         config: cluster,
         links: local::pin_all(
             &mut boot,
             config(),
-            NatsLink::new(nats, me, Postcard, &link),
+            NatsLink::new(nats, me.clone(), Postcard, &link),
         ),
         directory,
     };
@@ -370,9 +370,9 @@ async fn silos_on_one_thread_announce_who_joins_and_leaves(#[future(awt)] nats: 
         .run_until(async {
             let mut first = Box::pin(edge(&server, &binding, None)).await;
             let second = Box::pin(edge(&server, &binding, None)).await;
-            let joined = first.feed.joined(second.me).await;
+            let joined = first.feed.joined(&second.me).await;
             second.running.drain().await;
-            assert!(first.feed.left(second.me).await > joined);
+            assert!(first.feed.left(&second.me).await > joined);
         })
         .await;
 }

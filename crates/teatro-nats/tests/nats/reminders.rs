@@ -222,7 +222,7 @@ async fn reminders_outlive_the_silo_that_registered_them(#[future(awt)] nats: Op
     )
     .await;
     arm(&registrar, Schedule::Once(Duration::from_secs(1)), 1, 0).await;
-    let gone = registrar.me;
+    let gone = registrar.me.clone();
     registrar.vanish().await;
     crate::silo::forget(survivor.client, gone, KEY).await;
     let _reminding = survivor.remind();

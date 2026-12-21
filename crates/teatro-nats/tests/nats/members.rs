@@ -1,5 +1,6 @@
 //! The directory kept in NATS, asked directly as several silos.
 
+use alloc::borrow::Cow;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -12,6 +13,7 @@ use rstest::rstest;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
@@ -37,8 +39,14 @@ use crate::server::Trio;
 use crate::server::nats;
 use crate::server::nats_cluster;
 
-const LEFT: Peer = Peer { incarnation: 1 };
-const RIGHT: Peer = Peer { incarnation: 2 };
+const LEFT: Peer = Peer {
+    name: Cow::Borrowed("left"),
+    incarnation: 1,
+};
+const RIGHT: Peer = Peer {
+    name: Cow::Borrowed("right"),
+    incarnation: 2,
+};
 
 const LEASE: Duration = Duration::from_secs(1);
 
@@ -154,7 +162,7 @@ async fn open(
 /// [`open`], again while a cluster has no leader yet, or lost it.
 async fn join(nats: async_nats::Client, me: Peer, settings: &DirectoryConfig) -> Member {
     for _ in 0..100 {
-        match open(&nats, me, settings).await {
+        match open(&nats, me.clone(), settings).await {
             Ok(member) => return member,
             Err(error) => eprintln!("{me:?} tries again: {error:?}"),
         }
@@ -258,8 +266,10 @@ async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
         .messages()
         .await
         .unwrap();
+    let mut buf = [0; 16];
+    let written = Postcard.encode(&LEFT, &mut buf).unwrap();
     while let Some(Ok(session)) = sessions.next().await {
-        if session.payload.as_ref() == [1] {
+        if session.payload.as_ref() == &buf[..written] {
             let sequence = session.info().unwrap().stream_sequence;
             ledger.delete_message(sequence).await.unwrap();
             break;
@@ -379,9 +389,10 @@ async fn contend(nats_cluster: Option<Trio>, lasting: Duration) -> usize {
         let nats = trio.connect().await;
         let tell = tell.clone();
         let mut me = Peer {
+            name: Cow::Borrowed("member"),
             incarnation: number + 1,
         };
-        let mut silo = join(nats.clone(), me, &hasty(3)).await;
+        let mut silo = join(nats.clone(), me.clone(), &hasty(3)).await;
         silos.push(tokio::spawn(async move {
             let mut confirmed = Instant::now();
             let mut turn = number;
@@ -395,12 +406,12 @@ async fn contend(nats_cluster: Option<Trio>, lasting: Duration) -> usize {
                 if silo.claim(&[key]).await != Ok(Ok(())) || confirmed.elapsed() >= LEASE {
                     continue;
                 }
-                tell.send(Belief::Holds(key, me)).unwrap();
+                tell.send(Belief::Holds(key, me.clone())).unwrap();
                 tokio::time::sleep(Duration::from_millis(turn % 40)).await;
-                tell.send(Belief::Lets(key, me)).unwrap();
+                tell.send(Belief::Lets(key, me.clone())).unwrap();
                 if turn % 23 == 0 {
                     me.incarnation += 100;
-                    silo = join(nats.clone(), me, &hasty(3)).await;
+                    silo = join(nats.clone(), me.clone(), &hasty(3)).await;
                     confirmed = Instant::now();
                 } else {
                     let _left_to_the_next_claim = silo.release(&[key]).await;
@@ -415,7 +426,7 @@ async fn contend(nats_cluster: Option<Trio>, lasting: Duration) -> usize {
         while let Some(belief) = told.recv().await {
             match belief {
                 Belief::Holds(key, silo) => {
-                    let before = holders.insert(key, silo);
+                    let before = holders.insert(key, silo.clone());
                     assert_eq!(before, None, "{silo:?} took {key} from its holder");
                     held += 1;
                 }
