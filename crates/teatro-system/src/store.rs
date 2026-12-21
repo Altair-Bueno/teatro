@@ -16,7 +16,8 @@ use teatro_core::Virtual;
 /// in-memory store may not encode at all. Entity tags give optimistic
 /// concurrency between activations.
 ///
-/// [`Load`] answers `None` only for a grain that was never stored. A store
+/// [`Load`] answers `None` only for a grain that was never stored, or was
+/// cleared since. A store
 /// holding a value it cannot read fails its turn instead, so the runtime
 /// sees [`NoReply`](teatro_core::NoReply) and never activates the grain:
 /// activating it from [`Default`] would overwrite the stored value at the
@@ -50,7 +51,8 @@ pub struct ETag(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Conflict;
 
-/// Load the grain; the reply is `None` if it was never saved.
+/// Load the grain; the reply is `None` if it was never saved, or was cleared
+/// since.
 #[derive_where(Default, Debug)]
 #[derive_where(skip_inner(Debug))]
 pub struct Load<G>(PhantomData<fn() -> G>);
@@ -76,7 +78,8 @@ impl<G: Virtual> Message for Load<G> {
 pub struct Save<G> {
     /// The grain to save.
     pub grain: G,
-    /// Tag returned by the last load or save; `None` for a new grain.
+    /// Tag returned by the last load or save; `None` for a grain never
+    /// stored, or cleared since.
     pub expected: Option<ETag>,
 }
 

@@ -186,7 +186,7 @@ macro_rules! flavor {
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
             use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
-            use teatro::system::{ETag, Load, Save, Saved, SpawnApi, StoreApi};
+            use teatro::system::{Clear, ETag, Load, Save, Saved, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
             use super::{ACTIVATED, Batch, Fenced, Fencing, Unfenced, Watch};
@@ -514,6 +514,32 @@ macro_rules! flavor {
                 }
             }
 
+            /// Delete the stored grain `id` if the store still holds
+            /// `expected`: `false` when it could not be deleted and the
+            /// activation must end.
+            async fn clear<G, S>(silo: &'static S, id: &GrainId<Of<G>>, expected: ETag) -> bool
+            where
+                G: Virtual,
+                S: Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                match store::<G, S, Clear<G>>(silo, id, Clear::new(expected)).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(_)) | Err(_) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::error!(
+                            target: crate::trace::GRAIN,
+                            grain = Of::<G>::NAME,
+                            key = ?id.key(),
+                            "grain could not be cleared"
+                        );
+                        false
+                    }
+                }
+            }
+
             /// Save the deferred turns of an activation. Returns the grain
             /// and its new tag, or `None` when they could not be saved and
             /// the activation must end.
@@ -564,9 +590,10 @@ macro_rules! flavor {
             }
 
             /// Run a write turn of a virtual grain and persist it as the
-            /// turn asked: saved before its reply, skipped, or deferred.
-            /// A failed turn is always saved. Returns the grain and its
-            /// tag, or `None` when the grain could not be saved and the
+            /// turn asked: saved before its reply, skipped, deferred, or
+            /// cleared before its reply. A failed turn is always saved.
+            /// Returns the grain and its tag, `None` once cleared, or
+            /// `None` when the grain could not be saved or cleared and the
             /// activation must end.
             async fn write_turn<G, S>(
                 silo: &'static S,
@@ -591,6 +618,17 @@ macro_rules! flavor {
                     Persistence::Skip => {
                         sink.complete(reply);
                         return Some((grain, expected));
+                    }
+                    Persistence::Clear => {
+                        if let Some(tag) = expected
+                            && !clear::<G, S>(silo, id, tag).await
+                        {
+                            sink.fail();
+                            return None;
+                        }
+                        *unsaved = Unsaved::default();
+                        sink.complete(reply);
+                        return Some((grain, None));
                     }
                     Persistence::Defer if deferral.defers() => {
                         sink.complete(reply);

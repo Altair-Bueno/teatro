@@ -22,6 +22,24 @@ pub enum Persistence {
     /// their callers saw them succeed. A runtime with no such bounds saves
     /// the turn as [`Save`](Self::Save) does.
     Defer,
+    /// Delete the stored grain before the reply leaves.
+    ///
+    /// The activation keeps running with the grain as the turn left it, as
+    /// one never stored: a later turn that saves, deferred or not, stores
+    /// it again as a new grain, and an activation that ends before one
+    /// leaves nothing stored, so the next activation starts from
+    /// [`Default`] as for a key never stored, its
+    /// [`Activated`](crate::Activated) turn included. A grain meant to stay
+    /// unstored must therefore not save that turn.
+    ///
+    /// The clear supersedes the deferred turns before it, which are never
+    /// saved. Clearing a grain the store does not hold, never stored or
+    /// cleared since, asks nothing of the store. A clear the store refuses
+    /// fails as a refused save does: the caller gets no reply and the
+    /// activation ends, leaving the stored grain as it was. A turn that
+    /// fails is saved regardless, and a read turn, which is never saved,
+    /// never clears either.
+    Clear,
 }
 
 /// Context capability: choose how the runtime persists the running write
