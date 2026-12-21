@@ -264,10 +264,7 @@ async fn lookups_spread_among_advertisers(#[future(awt)] nats: Option<Server>) {
 #[tokio::test]
 async fn left_silos_write_no_claims(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
-    let mut cluster = Cluster {
-        server,
-        incarnations: 0,
-    };
+    let mut cluster = Cluster::new(server);
     let mut left = cluster.open(1).await;
     assert_eq!(left.leave().await, Ok(()));
     let claimed = left.claim(Fingerprint::from(7), b"k").await;
