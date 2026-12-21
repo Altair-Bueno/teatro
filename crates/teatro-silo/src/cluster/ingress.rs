@@ -279,6 +279,7 @@ macro_rules! flavor {
             };
             use crate::config::HostConfig;
             use crate::delivery::$flavor as delivery;
+            use crate::delivery::Handed;
             use crate::host::{Boot, ChannelsOf, Continue, Envelope, Hooks, Host, Sink, Standing};
             use crate::placement::Placed;
             use crate::spawner::{Refused, spawn_detached};
@@ -332,14 +333,14 @@ macro_rules! flavor {
                 silo: &'static S,
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
-            ) -> bool
+            ) -> crate::delivery::Handed
             where
                 S: Silo,
                 $($bounds)*
             {
                 let deadline = frame.header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
                 let until = delivery::until(silo, deadline);
-                delivery::hand(silo, peer, frame, deadline, until).await == crate::delivery::Handed::Taken
+                delivery::hand(silo, peer, frame, deadline, until).await
             }
 
             /// Send on to `holder` a request whose grain moved there, unless
@@ -379,7 +380,7 @@ macro_rules! flavor {
                 let _spawner_full = spawn_detached(silo, send_frame(silo, origin.clone(), notice));
                 frame.header.hops += 1;
                 frame.peer = Some(origin.clone());
-                let taken = transmit(silo, holder, frame).await;
+                let taken = transmit(silo, holder, frame).await == Handed::Taken;
                 if !taken {
                     lose(silo, hooks, header, &origin, Loss::Unreachable);
                 }
@@ -489,12 +490,17 @@ macro_rules! flavor {
                         if header.kind == Kind::Send && header.hops > 0 && holder == from {
                             return Err(Loss::Lost);
                         }
-                        return if transmit(silo, holder, frame).await { Ok(()) } else { Err(Loss::Unreachable) };
+                        return match transmit(silo, holder, frame).await {
+                            Handed::Taken => Ok(()),
+                            Handed::Busy | Handed::Refused | Handed::Unconfirmed => Err(Loss::Unreachable),
+                        };
                     }
                     let mut onward = frame.clone();
                     onward.header.ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
-                    if transmit(silo, holder, onward).await {
-                        return Ok(());
+                    match transmit(silo, holder, onward).await {
+                        Handed::Taken => return Ok(()),
+                        Handed::Unconfirmed => return Err(Loss::Lost),
+                        Handed::Busy | Handed::Refused => {}
                     }
                     if !crate::delivery::wait_out(silo, Duration::ZERO, until).await {
                         return Err(Loss::Unreachable);
@@ -626,9 +632,16 @@ macro_rules! flavor {
                             delivery::Refusal::Remote(holder, at, (request, sink)) if retried => {
                                 let mut onward = frame.clone();
                                 onward.header.ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
-                                if transmit(silo, holder, onward).await {
-                                    sink.release();
-                                    return took(receipt);
+                                match transmit(silo, holder, onward).await {
+                                    Handed::Taken => {
+                                        sink.release();
+                                        return took(receipt);
+                                    }
+                                    Handed::Unconfirmed => {
+                                        lose(silo, hooks, header, &origin, Loss::Lost);
+                                        return took(receipt);
+                                    }
+                                    Handed::Busy | Handed::Refused => {}
                                 }
                                 if !crate::delivery::wait_out(silo, Duration::ZERO, until).await {
                                     lose(silo, hooks, header, &origin, Loss::Unreachable);
