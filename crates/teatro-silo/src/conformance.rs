@@ -3063,6 +3063,90 @@ duplicate! {
     }
 }
 
+/// Key of the counter whose claims a [`HeldDirectory`] holds.
+pub const CLAIMED: u32 = 17;
+
+/// A [`KitDirectory`] whose claims of counter [`CLAIMED`] wait at its
+/// [`SaveGate`], when it has one, telling the gate the key.
+#[derive(teatro::LocalDispatch)]
+#[dispatch(writes)]
+pub struct HeldDirectory<B: Binding> {
+    directory: KitDirectory,
+    gate: Option<SaveGate<B>>,
+}
+
+impl<B: Binding> fmt::Debug for HeldDirectory<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldDirectory")
+            .field("directory", &self.directory)
+            .field("gated", &self.gate.is_some())
+            .finish()
+    }
+}
+
+impl<B: Binding> HeldDirectory<B> {
+    /// The view of silo `me`, holding claims at `gate`, when given.
+    #[must_use]
+    pub const fn new(me: KitPeer, gate: Option<SaveGate<B>>) -> Self {
+        Self {
+            directory: KitDirectory::new(me),
+            gate,
+        }
+    }
+}
+
+impl<B: Binding> Grain for HeldDirectory<B> {
+    type Interface = DirectoryApi<Vec<u8>, KitPeer>;
+    type Error = NoReply;
+}
+
+impl<B: Binding> Pinned for HeldDirectory<B> {}
+
+impl<B, C> LocalHandle<Claim<Vec<u8>, KitPeer>, C> for HeldDirectory<B>
+where
+    B: Binding,
+    C: LocalOnSilo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>,
+{
+    async fn handle(
+        &mut self,
+        claim: Claim<Vec<u8>, KitPeer>,
+        cx: &mut C,
+    ) -> Result<Result<(), Claimed<KitPeer>>, NoReply> {
+        if claim.interface == Fingerprint::interface::<CounterApi>()
+            && <u32 as KitWire>::read(&claim.key) == Some(CLAIMED)
+            && let Some(gate) = &mut self.gate
+        {
+            let _test_gone = B::Channels::try_send(&gate.entered, CLAIMED);
+            let _released_or_gone = B::Channels::recv(&mut gate.release).await;
+        }
+        LocalHandle::handle(&mut self.directory, claim, cx).await
+    }
+}
+
+duplicate! {
+    [
+        message;
+        [Renew];
+        [Leave];
+        [Advertise<Vec<u8>>];
+        [Release<Vec<u8>>];
+        [Locate<Vec<u8>, KitPeer>];
+    ]
+    impl<B, C> LocalHandle<message, C> for HeldDirectory<B>
+    where
+        B: Binding,
+        KitDirectory: LocalHandle<message, C>,
+    {
+        fn handle(
+            &mut self,
+            msg: message,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<<message as Message>::Reply, NoReply>> {
+            LocalHandle::handle(&mut self.directory, msg, cx)
+        }
+    }
+}
+
 /// Where the reader of a frame tells its sender whether the silo took it.
 pub type KitReceipt<B> = <<B as Binding>::Channels as Channels>::Sender<bool>;
 
@@ -3324,7 +3408,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         idle: Option<Duration>,
         shared: Option<&'static Self>,
         joint: &Joint<'_, B>,
-        saves: Option<SaveGate<B>>,
+        (saves, claiming): (Option<SaveGate<B>>, Option<SaveGate<B>>),
     ) -> (&'static Self, Boot<Self>) {
         let Joint {
             wires,
@@ -3363,7 +3447,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             None => link,
         };
         let links = local::pin_all(&mut boot, config(), link);
-        let directory = local::pin_all(&mut boot, config(), KitDirectory::new(me));
+        let directory = local::pin_all(&mut boot, config(), HeldDirectory::<B>::new(me, claiming));
         let counters = HostConfig::builder()
             .idle(idle)
             .mailbox(tuning.tight.mailbox)
@@ -3574,14 +3658,20 @@ fn tuned_cluster<H: Harness>(
     saves: Option<SaveGate<H::Binding>>,
     hold: Option<KitHold<H::Binding>>,
 ) -> Pair<H::Binding> {
-    let gates = (saves, hold, None);
+    let gates = (saves, hold, None, None);
     steered_cluster::<H>(binding, roles, idle, config, tuning, gates)
 }
 
 /// The gates of [`steered_cluster`]: where the counters' store holds saves,
-/// where the links of [`LEFT`] hold its calls, and how [`RIGHT`] reads the
-/// frames from [`LEFT`], each when given.
-type Gates<B> = (Option<SaveGate<B>>, Option<KitHold<B>>, Option<Steer<B>>);
+/// where the links of [`LEFT`] hold its calls, how [`RIGHT`] reads the
+/// frames from [`LEFT`], and where the directory of [`RIGHT`] holds claims,
+/// each when given.
+type Gates<B> = (
+    Option<SaveGate<B>>,
+    Option<KitHold<B>>,
+    Option<Steer<B>>,
+    Option<SaveGate<B>>,
+);
 
 /// [`tuned_cluster`], [`RIGHT`] also reading the frames from [`LEFT`] as the
 /// steer of `gates` says, when given.
@@ -3591,7 +3681,7 @@ fn steered_cluster<H: Harness>(
     idle: Option<Duration>,
     config: ClusterConfig,
     tuning: Tuning,
-    (saves, hold, steer): Gates<H::Binding>,
+    (saves, hold, steer, claims): Gates<H::Binding>,
 ) -> Pair<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
@@ -3608,12 +3698,20 @@ fn steered_cluster<H: Harness>(
         tuning,
         hold,
     };
-    let (l, left_boot) = Kit::member(binding.clone(), LEFT, left, idle, None, &joint, saves);
+    let (l, left_boot) = Kit::member(
+        binding.clone(),
+        LEFT,
+        left,
+        idle,
+        None,
+        &joint,
+        (saves, None),
+    );
     let joint = Joint {
         hold: None,
         ..joint
     };
-    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, None);
+    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, (None, claims));
     assert!(
         left_boot.start(l).is_ok(),
         "the binding refused a suite grain"
@@ -4050,7 +4148,7 @@ async fn handing_over<H: Harness>(
         None,
         config,
         tuning,
-        (None, None, Some(steer)),
+        (None, None, Some(steer), None),
     );
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -4342,7 +4440,7 @@ fn gated_cluster<H: Harness>(binding: H::Binding) -> (Pair<H::Binding>, Gated<H:
         release: released,
     };
     let roles = (Role::Host, Role::Host);
-    let pair = tuned_cluster::<H>(binding, roles, None, config, tuning, Some(gate));
+    let pair = tuned_cluster::<H>(binding, roles, None, config, tuning, Some(gate), None);
     (pair, (entering, release))
 }
 
@@ -4446,6 +4544,77 @@ pub async fn fenced_activations_abandon_reads_and_save_deferred_turns<H: Harness
         ask::<_, CounterApi, _>(right, HELD, Activations).await,
         Ok(2)
     );
+}
+
+/// A fenced activation abandons the reads it is running, even with nothing
+/// queued behind them, and answers their callers with no reply.
+pub async fn fenced_activations_abandon_the_reads_they_run<H: Harness>(binding: H::Binding) {
+    let ((left, silo, running), _gated) = gated_cluster::<H>(binding.clone());
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    let slow = Slow {
+        duration: RESPONSE_TIMEOUT / 2,
+    };
+    let reading = right
+        .request_local(&GrainId::<CounterApi>::new(12), slow)
+        .await
+        .ok();
+    assert_eq!(count(right, 12).await, Ok(1));
+    running.fencer().fence();
+    assert_eq!(count(right, 12).await, Err(NoReply));
+    let read = match reading {
+        Some(awaiting) => awaiting.reply().await,
+        None => Ok(0),
+    };
+    assert_eq!(read, Err(NoReply));
+    assert!(eventually(&binding, || async move { count(right, 12).await == Ok(1) }).await);
+}
+
+/// A claim the directory answers once the silo was fenced may predate the
+/// fence: the silo claims the grain again before an activation serves it.
+pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .build();
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let claims = SaveGate {
+        entered,
+        release: released,
+    };
+    let gates = (None, None, None, Some(claims));
+    let roles = (Role::Host, Role::Host);
+    let (left, silo, running) =
+        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    let (added, claimed_again) = join(
+        ask::<_, CounterApi, _>(right, CLAIMED, Add(1)),
+        async move {
+            assert_eq!(
+                <H::Binding as Binding>::Channels::recv(&mut entering).await,
+                Some(CLAIMED),
+                "the grain was never claimed"
+            );
+            running.fencer().fence();
+            assert_eq!(count(right, 12).await, Err(NoReply));
+            let _first_claim_answered = <H::Binding as Binding>::Channels::try_send(&release, ());
+            let wait = RESPONSE_TIMEOUT / 4;
+            let again = crate::host::recv_within(silo, &mut entering, wait).await;
+            drop(release);
+            again
+        },
+    )
+    .await;
+    assert_eq!(
+        claimed_again,
+        Some(CLAIMED),
+        "a claim answered after the fence was not made again"
+    );
+    assert_eq!(added, Ok(1));
 }
 
 /// A grain whose activation a fence retired is claimed again by its next
@@ -4570,7 +4739,7 @@ fn lone<H: Harness>(binding: H::Binding) -> (&'static Kit<H::Binding>, KitInbox<
         tuning: Tuning::LOOSE,
         hold: None,
     };
-    let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint, None);
+    let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint, (None, None));
     assert!(
         boot.start(left).is_ok(),
         "the binding refused a suite grain"
@@ -5216,6 +5385,8 @@ macro_rules! conformance_tests {
             fenced_silos_claim_again_before_following_closed_activations,
             fenced_activations_fail_their_queued_requests,
             fenced_activations_abandon_reads_and_save_deferred_turns,
+            fenced_activations_abandon_the_reads_they_run,
+            claims_answered_after_a_fence_are_made_again,
             fenced_grains_are_served_again_once_claimed,
             activations_fenced_while_starting_serve_nothing,
             fences_pass_full_mailboxes,
