@@ -5060,6 +5060,73 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
     );
 }
 
+/// How long the drain of [`drains_past_their_window_answer_waiting_senders`]
+/// may take.
+const WINDOW: Duration = RETIRING;
+
+/// Drain the silo behind `running`, for at most [`WINDOW`].
+async fn drain_within<B: Binding>(binding: &B, running: &Running<Kit<B>>) {
+    let _cut_short = select(pin!(running.drain()), pin!(binding.sleep(WINDOW))).await;
+}
+
+/// A drain whose window passes while a grain still retires returns then,
+/// and answers every sender still waiting for the grain: a caller on
+/// another silo gets no reply at once, and a one-way message sent on the
+/// draining silo is reported undelivered, rather than either waiting for
+/// the activation or being dropped unseen.
+pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 52;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+    let grain = GrainId::<CounterApi>::new(key);
+    let busy = right
+        .request_local(
+            &grain,
+            Busy {
+                duration: WINDOW * 4,
+            },
+        )
+        .await
+        .ok();
+    let started = binding.now();
+    let ((posted, (asked, answered)), drained) = join(
+        async {
+            binding.sleep(WINDOW / 4).await;
+            let posted = right.post_local(&grain, Add(1)).await.is_ok();
+            let asked = ask::<_, CounterApi, _>(left, key, Add(1)).await;
+            (posted, (asked, binding.now().saturating_sub(started)))
+        },
+        async {
+            drain_within(&binding, &running).await;
+            binding.now().saturating_sub(started)
+        },
+    )
+    .await;
+    assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
+    assert!(posted, "the one-way message was refused at once");
+    assert_eq!(asked, Err(NoReply));
+    assert!(
+        answered < WINDOW * 2,
+        "the caller waited {answered:?} for its answer"
+    );
+    assert!(
+        eventually(&binding, || async { count(left, REFUSED).await == Ok(1) }).await,
+        "the one-way message given up was not reported"
+    );
+    assert_eq!(reply(busy).await, Ok(()));
+    assert!(settles_at(&binding, left, key, 5).await);
+    assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+}
+
 /// Ask the suite's directory, as [`LEFT`], with `msg`.
 async fn directory<B, M>(client: Client<Kit<B>>, msg: M) -> Result<M::Reply, NoReply>
 where
@@ -8503,6 +8570,8 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
+            drains_past_their_window_answer_waiting_senders =>
+                "open: a drain has no window; cutting it short drops the messages taken in unseen (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
