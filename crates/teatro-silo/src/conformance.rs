@@ -4586,6 +4586,32 @@ pub async fn failed_turns_on_other_silos_answer_no_reply<H: Harness>(binding: H:
     assert!(binding.now().saturating_sub(asked) < RESPONSE_TIMEOUT);
 }
 
+/// Silos that draw the same correlation ids, as silos started from one
+/// seed do, still answer each other's calls made at once: an id only
+/// needs to be unique among the calls its caller awaits.
+pub async fn silos_drawing_the_same_call_ids_answer_each_other<H: Harness>(binding: H::Binding) {
+    let tuning = Tuning {
+        one_seed: true,
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Host);
+    let config = ClusterConfig::default();
+    let (left, right, _running) =
+        tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(left, 21, Add(1)).await, Ok(1));
+    assert_eq!(ask::<_, CounterApi, _>(right, 22, Add(1)).await, Ok(1));
+    let crossed = join(
+        ask::<_, CounterApi, _>(right, 21, Add(2)),
+        ask::<_, CounterApi, _>(left, 22, Add(3)),
+    )
+    .await;
+    assert_eq!(crossed, (Ok(3), Ok(4)));
+    assert_eq!(ask::<_, CounterApi, _>(left, 21, Activations).await, Ok(1));
+    assert_eq!(ask::<_, CounterApi, _>(right, 22, Activations).await, Ok(1));
+}
+
 /// Silos that both may host a grain and both call it at once agree on
 /// one activation.
 pub async fn grains_have_one_activation_across_silos<H: Harness>(binding: H::Binding) {
@@ -9080,6 +9106,7 @@ macro_rules! conformance_tests {
             replies_cross_full_lanes_back_to_their_caller,
             senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_next_holder,
             senders_waiting_for_a_place_to_a_draining_silo_lose_nothing,
+            silos_drawing_the_same_call_ids_answer_each_other,
         );
         $crate::conformance_tests!(@open $harness;
             claims_answered_while_the_spawner_is_full_are_not_lost =>
