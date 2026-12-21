@@ -1,0 +1,46 @@
+---
+source: examples/cloud-to-things/api/tests/wire.rs
+expression: wire
+---
+_teatro.stream<devices/dead-letters> v1 83859e8d98eeebc6
+  55f5bf5110ed1424 one-way _teatro.stream.enlist
+  b3429b80ef3c6966 query   _teatro.topic.publish
+_teatro.stream<devices/telemetry> v1 4150d9a2f63102cc
+  55f5bf5110ed1424 one-way _teatro.stream.enlist
+  b3429b80ef3c6966 query   _teatro.topic.publish
+_teatro.subscribers<devices/dead-letters,hvac.support,hvac.support.command_lost> v1 524ab6ffd5584c38
+  90a6bbfd64a808c5 one-way _teatro.subscribers.subscribe
+  c35a91302d05e437 one-way _teatro.subscribers.unsubscribe
+  b3429b80ef3c6966 query   _teatro.topic.publish
+_teatro.subscribers<devices/telemetry,hvac.climate,hvac.climate.temperature_read> v1 30870449395c0f27
+  90a6bbfd64a808c5 one-way _teatro.subscribers.subscribe
+  c35a91302d05e437 one-way _teatro.subscribers.unsubscribe
+  b3429b80ef3c6966 query   _teatro.topic.publish
+devices/dead-letters v1 292d4c01ac824dde
+  b3429b80ef3c6966 query   _teatro.topic.publish
+devices/telemetry v1 4c2ed53c25d0e387
+  b3429b80ef3c6966 query   _teatro.topic.publish
+hvac.api v1 4f9e89c53d3ae9bf
+  5f3572604e9c6443 query   hvac.api.post_power
+hvac.climate v1 351943a65b5e069e
+  c6378498e81672c0 one-way hvac.climate.follow
+  879d78bc51d4dc29 query   hvac.climate.get_climate
+  bde129f2635d2cf3 one-way hvac.climate.temperature_read
+  838a01b7a7876e23 one-way hvac.climate.unfollow
+hvac.device v1 6804ec028d7bd769
+  88c9c1dc39b347d4 query   hvac.device.get_power
+  ba5d883c59ab2293 one-way hvac.device.set_power
+hvac.installation v1 d851e573f09b329b
+  61a4b1f24367508a query   hvac.installation.get_device_power
+  e2ca19d154b45813 outcome hvac.installation.power_reported
+  4eb61c5558d42a09 one-way hvac.installation.refresh_power
+  cd29bb20bca1ec0a one-way hvac.installation.set_device_power
+hvac.sensor v1 c1e4f2cb3a8b5699
+  597b91a286c74584 query   hvac.sensor.get_reading
+  65d4b05332753457 local   hvac.sensor.sample
+  38d65139f8a0738f one-way hvac.sensor.start_sampling
+  40d0cae3829327a3 one-way hvac.sensor.stop_sampling
+hvac.support v1 6e59fde0fded42d7
+  7aa192e4ef9e0226 one-way hvac.support.attend
+  fb271c5f2870fc94 one-way hvac.support.command_lost
+  0ee285d450decbc1 query   hvac.support.get_lost_commands

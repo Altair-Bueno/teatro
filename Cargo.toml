@@ -48,6 +48,7 @@ hashbrown = { version = "0.17.2", default-features = false, features = ["default
 hdrhistogram = { version = "7.6.0", default-features = false }
 hex = { version = "0.4.3", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
+insta = { version = "1.49.0", default-features = false }
 loole = { version = "0.6.0", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }

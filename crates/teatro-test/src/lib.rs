@@ -12,6 +12,43 @@
 //!     .replies(())
 //!     .run();
 //! ```
+//!
+//! # Pinning the wire
+//!
+//! A message is known on the wire by the hash of its name and an interface
+//! by the hash of its name and of the interfaces it is generic over, so
+//! renaming one, or the module of a private interface, leaves silos of
+//! another version unable to recognise it, and changing the type, order or
+//! number of a field leaves them reading other bytes. Nothing fails until
+//! the versions meet. [`WireCatalog`] and [`Encodings`] write both as text
+//! that a snapshot of the [`insta`](https://insta.rs) crate keeps in the
+//! repository, so that the change fails a test with a readable diff:
+//!
+//! ```ignore
+//! #[test]
+//! fn the_wire_keeps_its_identity() {
+//!     insta::assert_snapshot!(
+//!         WireCatalog::new()
+//!             .interface::<InstallationApi>()
+//!             .interface::<DeviceApi>()
+//!             .render()
+//!     );
+//! }
+//!
+//! #[test]
+//! fn the_wire_keeps_its_encoding() {
+//!     let encodings = Encodings::new(CodecCheck::builder().codec(Postcard).build())
+//!         .sample("set power", &SetPower { power: Power::On });
+//!     insta::assert_snapshot!(encodings.render());
+//! }
+//! ```
+//!
+//! The crate that runs them needs `insta` as a dev-dependency. The first run
+//! writes `*.snap.new` files; `cargo insta review` accepts them, or
+//! `INSTA_UPDATE=always cargo test` writes the snapshots outright, and the
+//! `.snap` files are committed. A deliberate change is accepted the same
+//! way, in the commit that makes it. With `CI` set, or `INSTA_UPDATE=no`, a
+//! missing or changed snapshot only fails the test.
 
 #![no_std]
 #![expect(
@@ -25,6 +62,7 @@ mod context;
 mod expect;
 mod host;
 mod script;
+mod snapshot;
 mod stage;
 mod wire;
 
@@ -32,6 +70,8 @@ pub use context::StageCx;
 pub use script::Due;
 pub use script::Effect;
 pub use script::Kind;
+pub use snapshot::Encodings;
+pub use snapshot::WireCatalog;
 pub use stage::Drive;
 pub use stage::Fired;
 pub use stage::Local;

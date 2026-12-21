@@ -1,0 +1,8 @@
+---
+source: crates/teatro-test/tests/system.rs
+expression: encodings.render()
+---
+publish: ac02
+enlist: b38991b7dcdafdddac0101
+subscribe: 0506
+unsubscribe: 05

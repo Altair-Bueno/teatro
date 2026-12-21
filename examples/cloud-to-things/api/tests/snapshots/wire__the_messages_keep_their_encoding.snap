@@ -1,0 +1,24 @@
+---
+source: examples/cloud-to-things/api/tests/wire.rs
+expression: encodings.render()
+---
+post power: 0901
+set device power: 0900
+get device power: 09
+refresh power: 09
+set power: 01
+get power: (empty)
+start sampling: 3c05
+stop sampling: (empty)
+get reading: (empty)
+follow: 09
+unfollow: 09
+get climate: (empty)
+attend: 09
+get lost commands: (empty)
+installation key: 01
+device key: 09
+dead letter: 01090180e2cfaa0605
+command lost: 01090180e2cfaa0605
+telemetry: ac02fc
+temperature read: 09ac02fc

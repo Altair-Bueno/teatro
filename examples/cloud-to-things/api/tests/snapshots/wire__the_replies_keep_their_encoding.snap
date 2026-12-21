@@ -1,0 +1,9 @@
+---
+source: examples/cloud-to-things/api/tests/wire.rs
+expression: encodings.render()
+---
+device power: 0101
+no device power: 00
+reading: 01ac02fc
+climate: 0109ac02fc
+lost commands: 0101090180e2cfaa0605

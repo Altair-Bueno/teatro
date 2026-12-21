@@ -1,0 +1,195 @@
+//! The wire identity of what teatro's own interfaces and frames put on the
+//! wire, pinned in snapshots: a silo of another version of teatro must
+//! recognise every fingerprint and read every byte.
+//!
+//! Run `cargo insta review` (or the tests with `INSTA_UPDATE=always`) to
+//! accept a change that is meant.
+
+use core::num::NonZeroU64;
+use core::num::NonZeroU128;
+use core::time::Duration;
+
+use serde::Deserialize;
+use serde::Serialize;
+use teatro::Anywhere;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
+use teatro::system::Continuation;
+use teatro::system::Delivery;
+use teatro::system::Enlist;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
+use teatro::system::Lapsed;
+use teatro::system::Presence;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
+use teatro::system::Silos;
+use teatro::system::StreamApi;
+use teatro::system::Subscribe;
+use teatro::system::SubscriberType;
+use teatro::system::SubscribersApi;
+use teatro::system::Topic;
+use teatro::system::TopicApi;
+use teatro::system::TraceContext;
+use teatro::system::Unsubscribe;
+use teatro_test::CodecCheck;
+use teatro_test::Encodings;
+use teatro_test::WireCatalog;
+
+enum Chatter {}
+
+impl Topic for Chatter {
+    const NAMESPACE: &'static str = "test.system.chatter";
+    type Key = u32;
+    type Item = u32;
+}
+
+#[teatro::interface(
+    name = "test.system.listener",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize),
+)]
+trait ListenerApi {
+    #[callback]
+    fn heard(item: u32);
+}
+
+impl From<(u8, u32)> for Heard {
+    fn from((_, item): (u8, u32)) -> Self {
+        Self { item }
+    }
+}
+
+impl Delivery<Chatter> for Heard {
+    type Context = u8;
+}
+
+#[test]
+fn the_interfaces_of_a_topic_keep_their_fingerprints() {
+    let wire = WireCatalog::new()
+        .interface::<TopicApi<Chatter>>()
+        .interface::<TopicApi<Silos<u8>>>()
+        .interface::<StreamApi<Chatter>>()
+        .interface::<SubscribersApi<Chatter, ListenerApi, Heard>>()
+        .render();
+
+    insta::assert_snapshot!(wire);
+}
+
+fn postcard() -> CodecCheck<Postcard> {
+    CodecCheck::builder().codec(Postcard).build()
+}
+
+fn header(kind: Kind) -> Header {
+    Header {
+        interface: Fingerprint::from(0x0123_4567_89ab_cdef),
+        version: 2,
+        message: Fingerprint::from(0xfedc_ba98_7654_3210),
+        kind,
+        ttl: Some(Duration::new(30, 5)),
+        hops: 1,
+        trace: Some(TraceContext {
+            trace: NonZeroU128::MIN.saturating_add(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f0f),
+            span: NonZeroU64::MIN.saturating_add(0x1112_1314_1516_1717),
+            flags: 1,
+        }),
+    }
+}
+
+fn frame(kind: Kind) -> Frame<Vec<u8>, u8> {
+    Frame {
+        header: header(kind),
+        key: vec![7],
+        payload: vec![1, 2, 3],
+        continuation: Some(Continuation {
+            interface: Fingerprint::from(0x1111_2222_3333_4444),
+            version: 3,
+            key: vec![8],
+            message: Fingerprint::from(0x5555_6666_7777_8888),
+            context: vec![9, 9],
+        }),
+        peer: Some(4),
+    }
+}
+
+#[test]
+fn frames_keep_their_encoding() {
+    let encodings = [
+        Kind::Send,
+        Kind::Call(1),
+        Kind::Reply(1),
+        Kind::NoReply(1),
+        Kind::Outcome,
+        Kind::NoOutcome,
+        Kind::Delivery,
+        Kind::Moved,
+    ]
+    .into_iter()
+    .fold(Encodings::new(postcard()), |encodings, kind| {
+        encodings.sample(&format!("{kind:?}"), &frame(kind))
+    })
+    .sample(
+        "bare frame",
+        &Frame::<Vec<u8>, u8> {
+            header: Header {
+                ttl: None,
+                trace: None,
+                ..header(Kind::Send)
+            },
+            key: vec![],
+            payload: vec![],
+            continuation: None,
+            peer: None,
+        },
+    );
+
+    insta::assert_snapshot!(encodings.render());
+}
+
+#[test]
+fn the_messages_of_a_topic_keep_their_encoding() {
+    let encodings = Encodings::new(postcard())
+        .sample("publish", &teatro::system::Publish::<Chatter>(300))
+        .sample(
+            "enlist",
+            &Enlist(SubscriberType::of::<Chatter, ListenerApi, Heard>()),
+        )
+        .sample(
+            "subscribe",
+            &Subscribe {
+                subscriber: 5_u32,
+                context: 6_u8,
+            },
+        )
+        .sample("unsubscribe", &Unsubscribe { subscriber: 5_u32 });
+
+    insta::assert_snapshot!(encodings.render());
+}
+
+#[test]
+fn what_silos_and_reminders_store_or_publish_keeps_its_encoding() {
+    let encodings = Encodings::new(postcard())
+        .sample(
+            "silo joined",
+            &Presence::Joined {
+                silo: 3_u8,
+                revision: 300,
+            },
+        )
+        .sample(
+            "silo left",
+            &Presence::Left {
+                silo: 3_u8,
+                revision: 300,
+            },
+        )
+        .sample("lease lapsed", &Lapsed)
+        .sample("reminder once", &Schedule::Once(Duration::new(60, 7)))
+        .sample("reminder every", &Schedule::Every(Duration::new(60, 7)))
+        .sample("reminder name", &ReminderName::new("water the plants"));
+
+    insta::assert_snapshot!(encodings.render());
+}

@@ -13,3 +13,8 @@ serde = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+insta = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+teatro = { workspace = true, features = ["macros", "postcard", "serde", "testing"] }

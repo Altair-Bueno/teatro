@@ -48,7 +48,10 @@ pub use crate::grain::Reads;
 pub use crate::grain::Respond;
 pub use crate::grain::Serve;
 pub use crate::grain::Writes;
+pub use crate::identity::Catalog;
 pub use crate::identity::Fingerprint;
+pub use crate::identity::MessageInfo;
+pub use crate::identity::Reach;
 #[cfg(feature = "postcard")]
 pub use crate::postcard::Postcard;
 pub use crate::wire::Codec;

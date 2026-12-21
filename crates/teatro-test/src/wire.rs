@@ -45,7 +45,7 @@ pub struct CodecCheck<D> {
 impl<D: Codec<Error: fmt::Debug>> CodecCheck<D> {
     /// The bytes `write` writes within the frame limit, or why they do not
     /// fit, as the failure of `what` called `name`.
-    fn encode(
+    pub(super) fn encode(
         &self,
         what: &str,
         name: &str,

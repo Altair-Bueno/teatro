@@ -472,6 +472,7 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     let accepts = accepts(&names, &entries);
     let holds = holds(&names, &entries);
     let wire = wire(&names, &entries);
+    let catalog = catalog(&names, &entries);
     let serves: TokenStream = [Turns::Declared, Turns::Reads, Turns::Writes]
         .into_iter()
         .flat_map(|turns| {
@@ -517,8 +518,38 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
 
         #wire
 
+        #catalog
+
         #serves
     })
+}
+
+/// `Catalog` of the interface, listing every message.
+fn catalog(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
+    let Names {
+        krate,
+        interface,
+        generics,
+        ..
+    } = names;
+    let runtime = quote!(#krate::runtime);
+    let (impl_generics, _, bounds) = generics.split_for_impl();
+    let each = entries.iter().map(|Entry { variant, read, .. }| {
+        let message = &variant.message;
+        let reach = match variant.wire {
+            Wire::Request => quote!(Request),
+            Wire::Outcome(_) => quote!(Outcome),
+            Wire::Local => quote!(Local),
+        };
+        quote! {
+            #runtime::MessageInfo::of::<#message>(#runtime::Reach::#reach, #read)
+        }
+    });
+    quote! {
+        impl #impl_generics #runtime::Catalog for #interface #bounds {
+            const MESSAGES: &'static [#runtime::MessageInfo] = &[#(#each),*];
+        }
+    }
 }
 
 /// `From` and `Accepts` of every message.

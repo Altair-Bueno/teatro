@@ -19,6 +19,7 @@ teatro-system = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+insta = { workspace = true }
 pollster = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-teatro = { workspace = true, features = ["macros", "postcard"] }
+serde = { workspace = true, features = ["derive", "std"] }
+teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
