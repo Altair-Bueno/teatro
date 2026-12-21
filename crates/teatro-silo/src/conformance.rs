@@ -2937,6 +2937,12 @@ struct KitLease {
 
 /// The grains each silo advertises, the activations each holds and the lease
 /// each silo's holdings hang from.
+///
+/// It records a silo as joined when its lease starts holding, as it joins or
+/// is first seen asking, or renews after its lease lapsed; and as left when
+/// its lease stops holding, as it leaves, lapses, runs out or is superseded
+/// by a silo of the same name. Lapses with time are noticed when the
+/// directory is next asked anything, [`Presences`] included.
 #[derive(Debug, Default, teatro::LocalDispatch, teatro::Dispatch)]
 pub struct KitClaims {
     advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
@@ -3004,23 +3010,50 @@ impl KitClaims {
             .map(|lease| lease.state)
     }
 
+    /// Where the lease of `asking` is kept, starting it in `state` if the
+    /// silo was not known.
+    fn find(&mut self, asking: KitPeer, state: KitLeaseState) -> usize {
+        if let Some(at) = self.leases.iter().position(|lease| lease.peer == asking) {
+            return at;
+        }
+        self.leases.push(KitLease {
+            peer: asking,
+            name: None,
+            until: None,
+            grace: self.grace,
+            state,
+        });
+        if state == KitLeaseState::Held {
+            self.announce(asking, true);
+        }
+        self.leases.len() - 1
+    }
+
     fn lease(&mut self, asking: KitPeer) -> &mut KitLease {
-        let grace = self.grace;
-        let at = self
-            .leases
-            .iter()
-            .position(|lease| lease.peer == asking)
-            .unwrap_or_else(|| {
-                self.leases.push(KitLease {
-                    peer: asking,
-                    name: None,
-                    until: None,
-                    grace,
-                    state: KitLeaseState::Held,
-                });
-                self.leases.len() - 1
-            });
+        let at = self.find(asking, KitLeaseState::Held);
         &mut self.leases[at]
+    }
+
+    /// Record that `silo` joined, or left.
+    fn announce(&mut self, silo: KitPeer, joined: bool) {
+        let revision = self.presences.last().map_or(1, |last| last.revision() + 1);
+        self.presences.push(if joined {
+            Presence::Joined { silo, revision }
+        } else {
+            Presence::Left { silo, revision }
+        });
+    }
+
+    /// Move the lease at `at` to `state`, announcing the silo when its lease
+    /// starts or stops holding.
+    fn enter(&mut self, at: usize, state: KitLeaseState) {
+        let lease = &mut self.leases[at];
+        let held = lease.state == KitLeaseState::Held;
+        lease.state = state;
+        let peer = lease.peer;
+        if held != (state == KitLeaseState::Held) {
+            self.announce(peer, !held);
+        }
     }
 
     fn drop_holdings(&mut self, peer: KitPeer) {
@@ -3029,46 +3062,44 @@ impl KitClaims {
     }
 
     fn expire(&mut self, now: Duration) {
-        let mut ended = Vec::new();
-        for lease in &mut self.leases {
+        for at in 0..self.leases.len() {
+            let lease = &self.leases[at];
             if lease.state == KitLeaseState::Held && lease.until.is_some_and(|until| until <= now) {
-                lease.state = KitLeaseState::Lapsed;
-                ended.push(lease.peer);
+                let peer = lease.peer;
+                self.enter(at, KitLeaseState::Lapsed);
+                self.drop_holdings(peer);
             }
-        }
-        for peer in ended {
-            self.drop_holdings(peer);
         }
     }
 
     fn join(&mut self, asking: KitPeer, join: Join, now: Duration) {
-        let mut superseded = Vec::new();
         if let Some(name) = &join.name {
-            for lease in &mut self.leases {
+            for at in 0..self.leases.len() {
+                let lease = &self.leases[at];
                 if lease.peer != asking
                     && lease.state != KitLeaseState::Left
                     && lease.name.as_ref() == Some(name)
                 {
-                    lease.state = KitLeaseState::Left;
-                    superseded.push(lease.peer);
+                    let peer = lease.peer;
+                    self.enter(at, KitLeaseState::Left);
+                    self.drop_holdings(peer);
                 }
             }
         }
-        for peer in superseded {
-            self.drop_holdings(peer);
-        }
-        let lease = self.lease(asking);
+        let at = self.find(asking, KitLeaseState::Held);
+        let lease = &mut self.leases[at];
         lease.name = join.name;
         lease.grace = join.renew_every;
         lease.until = Some(now + join.lease + lease.grace);
-        lease.state = KitLeaseState::Held;
+        self.enter(at, KitLeaseState::Held);
     }
 
     fn renew(&mut self, asking: KitPeer, lease: Duration, now: Duration) -> Result<(), Lapsed> {
-        let held = self.lease(asking);
+        let at = self.find(asking, KitLeaseState::Held);
+        let held = &mut self.leases[at];
         held.until = Some(now + lease + held.grace);
         if held.state == KitLeaseState::Lapsed {
-            held.state = KitLeaseState::Held;
+            self.enter(at, KitLeaseState::Held);
             Err(Lapsed)
         } else {
             Ok(())
@@ -3084,15 +3115,16 @@ impl KitClaims {
     }
 
     fn leave(&mut self, asking: KitPeer) {
-        self.lease(asking).state = KitLeaseState::Left;
+        let at = self.find(asking, KitLeaseState::Left);
+        self.enter(at, KitLeaseState::Left);
         self.drop_holdings(asking);
     }
 
     fn lapse(&mut self, asking: KitPeer) {
         self.drop_holdings(asking);
-        let lease = self.lease(asking);
-        if lease.state == KitLeaseState::Held {
-            lease.state = KitLeaseState::Lapsed;
+        let at = self.find(asking, KitLeaseState::Lapsed);
+        if self.leases[at].state == KitLeaseState::Held {
+            self.enter(at, KitLeaseState::Lapsed);
         }
     }
 
