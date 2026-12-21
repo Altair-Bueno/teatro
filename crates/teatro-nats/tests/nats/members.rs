@@ -144,7 +144,7 @@ async fn open(
         &me,
         &teatro_tokio::Tokio::current().unwrap(),
         Postcard,
-        teatro_tokio::entropy,
+        teatro_tokio::seed().unwrap(),
         &cluster(),
         settings,
     )
@@ -450,7 +450,7 @@ async fn streams_that_could_lose_claims_are_refused(#[future(awt)] nats: Option<
             &LEFT,
             &teatro_tokio::Tokio::current().unwrap(),
             Postcard,
-            teatro_tokio::entropy,
+            teatro_tokio::seed().unwrap(),
             &cluster(),
             &DirectoryConfig::builder().stream(name).build(),
         )

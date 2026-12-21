@@ -234,7 +234,7 @@ async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
             &me,
             &binding,
             Postcard,
-            teatro_tokio::entropy,
+            teatro_tokio::seed().unwrap(),
             &cluster,
             &etcd,
         )

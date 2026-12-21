@@ -60,6 +60,7 @@ use teatro_silo::BufferOf;
 use teatro_silo::CallsApi;
 use teatro_silo::Client as SiloClient;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Domain;
 use teatro_silo::Envelope;
 use teatro_silo::Mail;
 use teatro_silo::Mailbox;
@@ -69,6 +70,7 @@ use teatro_silo::ReplySender;
 use teatro_silo::Resolution;
 use teatro_silo::Resolver;
 use teatro_silo::Route;
+use teatro_silo::Seed;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
 use teatro_silo::pace::Pace;
@@ -226,6 +228,11 @@ const LEASE_NOT_FOUND: &str = "lease not found";
 /// What etcd answers when revoking a lease it does not know.
 const LEASE_GONE: &str = "requested lease not found";
 
+/// `time` in nanoseconds, for a mix of the seed.
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// The silo's etcd lease, which its claims, advertisements and presence
 /// key hang from.
 #[derive(Clone)]
@@ -345,7 +352,7 @@ pub struct EtcdDirectory<B, P, C> {
     retry_every: Duration,
     retry_max: Duration,
     retry_jitter: bool,
-    entropy: fn() -> u64,
+    seed: Seed,
     leaving: Vec<mpsc::UnboundedSender<()>>,
     types: PhantomData<fn() -> (B, P)>,
 }
@@ -365,8 +372,11 @@ impl<B, P, C> fmt::Debug for EtcdDirectory<B, P, C> {
 impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// Connect to etcd as silo `me`, grant the silo's lease and announce
     /// its presence. The directory waits on the clock of `binding`, the one
-    /// its silo runs on. `entropy` picks the lease id and spreads lookups
-    /// among the silos advertising a grain.
+    /// its silo runs on. The silo's `seed` picks the lease id and spreads
+    /// lookups among the silos advertising a grain. A lease etcd already
+    /// holds is taken as it is, so that connecting again with the same seed
+    /// keeps the silo's own lease; two silos from one seed therefore share
+    /// one lease, and either leaving drops what the other holds.
     ///
     /// With a [`name`](teatro_silo::ClusterConfig::name) that an earlier
     /// incarnation of the silo still holds, that incarnation's lease is
@@ -380,7 +390,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         me: &P,
         binding: &T,
         codec: C,
-        entropy: fn() -> u64,
+        seed: Seed,
         cluster: &ClusterConfig,
         config: &EtcdConfig,
     ) -> Result<Self, Error>
@@ -410,7 +420,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .map_or_else(|| silo.clone(), |name| hex::encode(name.as_bytes()));
         let lease = Lease {
             client: client.clone(),
-            id: i64::try_from(entropy() >> 1).map_or(1, |id| id.max(1)),
+            id: i64::try_from(seed.mix(Domain::Lease, &[]) >> 1).map_or(1, |id| id.max(1)),
             ttl: ttl_seconds(cluster.lease + cluster.renew_every + config.ttl_margin),
             timeout: config.request_timeout,
             presence: format!("{}{known_as}", keys.silos()),
@@ -427,7 +437,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             retry_every: config.retry_every,
             retry_max: config.retry_max,
             retry_jitter: config.retry_jitter,
-            entropy,
+            seed,
             leaving: Vec::new(),
             phase: Phase::Joined,
             types: PhantomData,
@@ -439,7 +449,8 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             self.retry_every,
             self.retry_max,
             self.retry_jitter,
-            (self.entropy)(),
+            self.seed
+                .mix(Domain::Pace, &[nanos(self.lease.timer.now())]),
         )
     }
 
@@ -686,7 +697,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                 .collect(),
             _ => Vec::new(),
         };
-        pick_advertiser(eligible, locate.version, (self.entropy)())
+        let inputs = [locate.interface.get(), nanos(self.lease.timer.now())];
+        let draw = self.seed.mix_bytes(Domain::Locate, &inputs, key);
+        pick_advertiser(eligible, locate.version, draw)
             .map(|peer| self.decode(peer))
             .transpose()
     }
@@ -1301,7 +1314,7 @@ mod tests {
             &me,
             &Tokio::current().unwrap(),
             Postcard,
-            teatro_tokio::entropy,
+            teatro_tokio::seed().unwrap(),
             &ClusterConfig::default(),
             &config,
         ))

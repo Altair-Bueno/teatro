@@ -54,7 +54,6 @@ use teatro_silo::TopicConfig;
 use teatro_silo::Undeliverable;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
-use teatro_tokio::entropy;
 use teatro_tonic::Listener;
 use teatro_tonic::Peer;
 use teatro_tonic::TonicLink;
@@ -147,7 +146,7 @@ impl CloudSilo {
             &me,
             &Tokio::new(Handle::current()),
             Postcard,
-            entropy,
+            seed,
             &deployment.cluster,
             &deployment.etcd,
         )

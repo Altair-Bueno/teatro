@@ -376,7 +376,7 @@ async fn connect_as(
             &me,
             &Tokio::current().unwrap(),
             Postcard,
-            teatro_tokio::entropy,
+            teatro_tokio::seed().unwrap(),
             &config,
             &etcd,
         )

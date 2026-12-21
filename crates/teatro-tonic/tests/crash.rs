@@ -215,7 +215,7 @@ async fn start(plan: Plan) -> Started {
         &me,
         &Tokio::current().unwrap(),
         Postcard,
-        teatro_tokio::entropy,
+        teatro_tokio::seed().unwrap(),
         &cluster,
         &etcd,
     )

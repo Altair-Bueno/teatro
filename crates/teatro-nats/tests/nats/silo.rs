@@ -259,7 +259,7 @@ async fn directory(
                 me,
                 &Tokio::current().unwrap(),
                 Postcard,
-                teatro_tokio::entropy,
+                teatro_tokio::seed().unwrap(),
                 cluster,
                 &settings,
             )
@@ -294,7 +294,7 @@ async fn open_directory(
             &me,
             &Tokio::current().unwrap(),
             Postcard,
-            teatro_tokio::entropy,
+            teatro_tokio::seed().unwrap(),
             cluster,
             settings,
         )

@@ -179,7 +179,7 @@ async fn connect(me: &Peer, endpoint: &str, cluster: &str) -> Etcd {
         me,
         &Tokio::current().unwrap(),
         Postcard,
-        teatro_tokio::entropy,
+        teatro_tokio::seed().unwrap(),
         &ClusterConfig::default(),
         &etcd,
     )

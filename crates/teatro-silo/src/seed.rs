@@ -65,6 +65,7 @@ enum Purpose {
     Mix,
     Child,
     Draws,
+    MixBytes,
 }
 
 impl Purpose {
@@ -73,6 +74,7 @@ impl Purpose {
             Self::Mix => 1,
             Self::Child => 2,
             Self::Draws => 3,
+            Self::MixBytes => 4,
         }
     }
 }
@@ -92,6 +94,18 @@ impl Seed {
     pub fn mix(&self, domain: Domain, inputs: &[u64]) -> u64 {
         let mut hasher = SipHasher24::new_with_key(&self.0);
         absorb(&mut hasher, Purpose::Mix, domain.label(), inputs);
+        hasher.finish()
+    }
+
+    /// [`mix`](Self::mix), also fixed by `bytes`, such as the encoded key
+    /// of a grain.
+    #[must_use]
+    pub fn mix_bytes(&self, domain: Domain, inputs: &[u64], bytes: &[u8]) -> u64 {
+        let mut hasher = SipHasher24::new_with_key(&self.0);
+        absorb(&mut hasher, Purpose::MixBytes, domain.label(), inputs);
+        let count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        hasher.write(&count.to_le_bytes());
+        hasher.write(bytes);
         hasher.finish()
     }
 

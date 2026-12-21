@@ -28,6 +28,9 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro_silo::Binding;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Domain;
+use teatro_silo::Draws;
+use teatro_silo::Seed;
 use teatro_silo::pace::Pace;
 use teatro_silo::pick_advertiser;
 
@@ -150,7 +153,8 @@ pub struct NatsDirectory<P, C> {
     me: Bytes,
     name: Option<String>,
     codec: C,
-    entropy: fn() -> u64,
+    seed: Seed,
+    sessions: Draws,
     ttl: Duration,
     coalesce: Duration,
     sweep_every: Duration,
@@ -179,6 +183,11 @@ impl<P: 'static, C: 'static> Grain for NatsDirectory<P, C> {
 
 impl<P: 'static, C: 'static> Pinned for NatsDirectory<P, C> {}
 
+/// `time` in nanoseconds, for a mix of the seed.
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn unconfirmed(error: async_nats::Error) -> NoReply {
     trace::cluster("answering a directory request", error);
     NoReply
@@ -186,13 +195,13 @@ fn unconfirmed(error: async_nats::Error) -> NoReply {
 
 async fn start(
     ledger: &Ledger,
-    entropy: fn() -> u64,
+    sessions: &mut Draws,
     me: &Bytes,
     name: Option<&str>,
     ttl: Duration,
     attempts: u32,
 ) -> Result<Running, async_nats::Error> {
-    let id = SessionId(entropy());
+    let id = SessionId(sessions.draw());
     let renewed = ledger.now();
     let sequence = ledger
         .write(&ledger.session(id), 0, me.clone(), Some(ttl))
@@ -237,9 +246,10 @@ async fn take_name(
 impl<P: 'static, C> NatsDirectory<P, C> {
     /// Open the directory kept in `jetstream` as silo `me`, creating its
     /// stream if missing, and start the silo's session. The directory waits on
-    /// the clock of `binding`, the one its silo runs on. `entropy` draws the
-    /// ids of sessions and spreads lookups among the silos advertising a
-    /// grain.
+    /// the clock of `binding`, the one its silo runs on. The silo's `seed`
+    /// draws the ids of its sessions, one after the other, and spreads
+    /// lookups among the silos advertising a grain: two silos from one seed
+    /// draw the same sessions, and the second fails to start.
     ///
     /// # Errors
     ///
@@ -252,7 +262,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         me: &P,
         binding: &B,
         codec: C,
-        entropy: fn() -> u64,
+        seed: Seed,
         cluster: &ClusterConfig,
         settings: &DirectoryConfig,
     ) -> Result<Self, DirectoryError>
@@ -268,7 +278,8 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let ttl = cluster.lease + cluster.renew_every + settings.ttl_margin + settings.coalesce;
         let name = cluster.name.clone();
         let attempts = settings.claim_attempts;
-        let session = start(&ledger, entropy, &me, name.as_deref(), ttl, attempts)
+        let mut sessions = seed.draws(Domain::Session);
+        let session = start(&ledger, &mut sessions, &me, name.as_deref(), ttl, attempts)
             .await
             .map_err(DirectoryError::Session)?;
         Ok(Self {
@@ -277,7 +288,8 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             me,
             name,
             codec,
-            entropy,
+            seed,
+            sessions,
             ttl,
             coalesce: settings.coalesce,
             sweep_every: settings.sweep_every,
@@ -315,7 +327,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 self.retry_every,
                 self.retry_max,
                 self.retry_jitter,
-                (self.entropy)(),
+                self.seed.mix(Domain::Pace, &[nanos(self.ledger.now())]),
             ),
             self.recheck_every,
         )
@@ -374,7 +386,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             self.ledger.end(session.id).await.map_err(unconfirmed)?;
             let started = start(
                 &self.ledger,
-                self.entropy,
+                &mut self.sessions,
                 &self.me,
                 self.name.as_deref(),
                 self.ttl,
@@ -565,7 +577,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .filter(|&&(_, session, _)| lives(session))
             .map(|&(version, _, peer)| (version, peer))
             .collect();
-        pick_advertiser(eligible, locate.version, (self.entropy)())
+        let inputs = [locate.interface.get(), nanos(self.ledger.now())];
+        let draw = self.seed.mix_bytes(Domain::Locate, &inputs, &locate.key);
+        pick_advertiser(eligible, locate.version, draw)
             .map(|peer| self.decode(peer))
             .transpose()
     }

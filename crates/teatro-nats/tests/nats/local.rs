@@ -211,7 +211,7 @@ async fn open_directory(
         &me,
         &teatro_tokio::Tokio::current().unwrap(),
         Postcard,
-        teatro_tokio::entropy,
+        teatro_tokio::seed().unwrap(),
         cluster,
         &nats_directory(1),
     )

@@ -58,7 +58,6 @@ use teatro_silo::Undeliverable;
 use teatro_silo::local;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
-use teatro_tokio::entropy;
 use teatro_tonic::Listener;
 use teatro_tonic::Peer;
 use teatro_tonic::TonicLink;
@@ -153,7 +152,7 @@ impl EdgeSilo {
             &me,
             &Tokio::new(binding.handle().clone()),
             Postcard,
-            entropy,
+            seed,
             &deployment.cluster,
             &deployment.etcd,
         )

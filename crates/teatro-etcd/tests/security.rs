@@ -34,11 +34,16 @@ fn config(endpoint: &str, credentials: Option<Credentials>) -> EtcdConfig {
 }
 
 async fn connect(me: u8, settings: &EtcdConfig) -> Result<Etcd, teatro_etcd::Error> {
+    let seed = teatro_tokio::seed();
+    assert!(seed.is_ok(), "no random seed: {seed:?}");
+    let Ok(seed) = seed else {
+        unreachable!("asserted above")
+    };
     Box::pin(EtcdDirectory::connect(
         &me,
         &Tokio::new(Handle::current()),
         Postcard,
-        teatro_tokio::entropy,
+        seed,
         &ClusterConfig::default(),
         settings,
     ))
