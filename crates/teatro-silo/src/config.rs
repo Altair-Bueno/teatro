@@ -215,7 +215,10 @@ pub struct HostConfig {
     /// `None` keeps it until the silo stops.
     #[builder(required, default = None)]
     pub idle: Option<Duration>,
-    /// Mailbox of each activation or pinned grain.
+    /// Mailbox of each activation or pinned grain. While the silo drains,
+    /// it also bounds how many senders of a virtual grain wait for its
+    /// activation to retire, or for the directory to say where the grain
+    /// lives; the others ask again later.
     #[builder(default = Capacity::Unbounded)]
     pub mailbox: Capacity,
     /// Mailbox of the interface's activator: how many senders may wait for

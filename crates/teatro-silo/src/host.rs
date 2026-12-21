@@ -391,7 +391,7 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
 
 /// Where an activator sends a sender: to the mailbox of an activation on
 /// this silo, or to the peer that holds the grain; or nowhere yet, as the
-/// silo is fenced.
+/// silo is fenced, or drains while no other silo may host the grain.
 pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>::Request> {
     /// The mailbox of an activation on this silo.
     Local(Mailbox<I, S, R>),
@@ -399,7 +399,9 @@ pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>
     Remote(PeerOf<S>),
     /// The silo is fenced, and claims no grain until it renewed its lease:
     /// another silo may take the grain over once its claims lapse, this
-    /// long from now.
+    /// long from now. A draining silo answers zero while no other silo may
+    /// host the grain yet, or while too many senders wait for it already:
+    /// the sender asks again after the silo's fenced retry.
     Fenced(Duration),
 }
 
@@ -696,8 +698,18 @@ impl<S: Silo> Running<S> {
     /// Retire every activation of the silo's virtual grains, as an idle
     /// timeout does: each closes its mailbox, handles the requests already
     /// queued, saves its deferred turns and ends. From then on the silo
-    /// starts no activation of them, and messages to them are handed back
-    /// undelivered.
+    /// starts no activation of them.
+    ///
+    /// A silo in a cluster sends messages to them, from its own grains and
+    /// from other silos, to the silo holding the grain, asking the
+    /// directory where that is without claiming the grain. A message for an
+    /// activation still retiring waits until it ended, then goes to the
+    /// grain's next activation on another silo; at most a mailbox's worth
+    /// of senders wait so per grain, and the others ask again. While no
+    /// other silo may host the grain, its senders ask again until their
+    /// message's deadline, then fail as for a fenced silo. Callers thus see
+    /// a pause, not an error. A standalone silo has nowhere to send them,
+    /// and hands them back undelivered.
     ///
     /// Resolves once every such activation ended. Pinned and stateless
     /// grains keep running, so that the last saves reach their stores.

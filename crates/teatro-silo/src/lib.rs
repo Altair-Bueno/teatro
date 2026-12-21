@@ -69,9 +69,12 @@
 //! [`Boot::start`] hands back a [`Running`] silo, whose
 //! [`drain`](Running::drain) retires every virtual activation the way an
 //! idle timeout does: each handles what was already queued, saves its
-//! deferred turns and ends. Meanwhile its activators start nothing new, so
-//! messages to virtual grains, including those that the last queued turns
-//! send, are handed back undelivered. Pinned and stateless grains keep
+//! deferred turns and ends. Meanwhile its activators start nothing new. In
+//! a cluster, messages to virtual grains, including those that the last
+//! queued turns send, go to the silo holding each grain once known, after
+//! its activation here ended; their senders wait for that, or until their
+//! deadline when no other silo may host the grain. A standalone silo hands
+//! them back undelivered. Pinned and stateless grains keep
 //! running, so stores stay reachable for the last saves. Stop the executor
 //! once the drain returns.
 //!

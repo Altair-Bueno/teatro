@@ -8017,10 +8017,9 @@ macro_rules! conformance_tests {
             places_to_all_peers_together_are_capped_and_shared,
             replies_cross_full_lanes_back_to_their_caller,
             senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_next_holder,
+            senders_waiting_for_a_place_to_a_draining_silo_lose_nothing,
         );
         $crate::conformance_tests!(@open $harness;
-            senders_waiting_for_a_place_to_a_draining_silo_lose_nothing =>
-                "open: a draining silo declines what senders waited a place for (drain lane D1/D2)",
             claims_answered_while_the_spawner_is_full_are_not_lost =>
                 "open: the directory's answer to a claim goes through the spawner, which drops it when full",
             calls_refused_while_the_spawner_is_full_are_answered =>
