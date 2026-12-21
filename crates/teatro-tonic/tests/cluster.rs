@@ -1383,24 +1383,46 @@ mod tls {
     use rcgen::IsCa;
     use rcgen::KeyPair;
     use teatro_tonic::Tls;
+    use tokio::sync::mpsc::UnboundedReceiver;
     use tonic::transport::Certificate;
     use tonic::transport::ClientTlsConfig;
     use tonic::transport::Identity;
     use tonic::transport::ServerTlsConfig;
 
+    use super::Boot;
     use super::Bump;
+    use super::Bytes;
     use super::Client;
+    use super::Encode;
+    use super::Fingerprint;
+    use super::Frame;
+    use super::GrainId;
+    use super::GrainInterface as _;
+    use super::Header;
+    use super::Kind;
+    use super::LinkApi;
     use super::Listener;
+    use super::Loss;
     use super::NoReply;
     use super::Node;
+    use super::Peer;
+    use super::Postcard;
     use super::RESPONSE_TIMEOUT;
+    use super::Read;
     use super::SocketAddr;
+    use super::TallyApi;
     use super::TonicConfig;
+    use super::Transmit;
+    use super::UnboundedSender;
+    use super::Undeliverable;
     use super::advertised;
     use super::anyone;
     use super::ask;
+    use super::build;
+    use super::eventually;
     use super::node_with;
     use super::serve;
+    use super::unbounded_channel;
 
     type Authority = CertifiedIssuer<'static, KeyPair>;
 
@@ -1410,29 +1432,230 @@ mod tls {
         CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
     }
 
-    fn identity(by: &Authority) -> Identity {
+    /// The names of the silos of these tests: they listen on, and are
+    /// reached at, 127.0.0.1, and their servers are asked for as
+    /// `localhost`.
+    const SILOS: [&str; 2] = ["localhost", "127.0.0.1"];
+
+    /// A certificate for `names`, signed `by`.
+    fn identity_for(by: &Authority, names: &[&str]) -> Identity {
         let key = KeyPair::generate().unwrap();
-        let params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let names = names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        let params = CertificateParams::new(names).unwrap();
         let certificate = params.signed_by(&key, by).unwrap();
         Identity::from_pem(certificate.pem(), key.serialize_pem())
     }
 
+    fn identity(by: &Authority) -> Identity {
+        identity_for(by, &SILOS)
+    }
+
     /// Settings of a silo trusting `trusted`, its certificates signed `by`.
     fn settings(trusted: &Authority, by: &Authority) -> TonicConfig {
+        settings_for(trusted, by, Some(&SILOS))
+    }
+
+    /// Settings of a silo trusting `trusted`, whose server presents a
+    /// certificate for [`SILOS`] and whose links one for `names`, or none,
+    /// all signed `by`.
+    fn settings_for(trusted: &Authority, by: &Authority, names: Option<&[&str]>) -> TonicConfig {
         let root = Certificate::from_pem(trusted.pem());
+        let mut client = ClientTlsConfig::new()
+            .ca_certificate(root.clone())
+            .domain_name("localhost");
+        if let Some(names) = names {
+            client = client.identity(identity_for(by, names));
+        }
         let tls = Tls {
             server: ServerTlsConfig::new()
                 .identity(identity(by))
-                .client_ca_root(root.clone()),
-            client: ClientTlsConfig::new()
-                .ca_certificate(root)
-                .identity(identity(by))
-                .domain_name("localhost"),
+                .client_ca_root(root)
+                .client_auth_optional(true),
+            client,
         };
         TonicConfig::builder()
             .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .tls(tls)
             .build()
+    }
+
+    /// The name a hostile peer's certificate carries.
+    const MALLORY: &str = "mallory.test";
+
+    /// A hostile silo, its certificate naming [`MALLORY`] and signed by
+    /// `trusted`, whose links name `me` as the sender of every frame, and
+    /// which tells `lost` of every frame its peers did not take.
+    fn hostile(
+        trusted: &Authority,
+        me: Peer,
+        hosts: bool,
+        lost: UnboundedSender<Undeliverable<Peer>>,
+    ) -> (&'static Node, Boot<Node>, TonicConfig) {
+        let settings = settings_for(trusted, trusted, Some(&[MALLORY]));
+        let (silo, boot) = build(me, hosts, None, &settings, Some(lost));
+        (silo, boot, settings)
+    }
+
+    /// The frame of a one-way [`Bump`] of tally `key` by one.
+    fn bump_frame(key: u32) -> Frame<Bytes, Peer> {
+        let mut buf = [0; 16];
+        let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
+        let key = Bytes::copy_from_slice(&buf[..written]);
+        let written = Encode::<Bump>::encode(&Postcard, &Bump { by: 1 }, &mut buf).unwrap();
+        Frame {
+            header: Header {
+                interface: Fingerprint::interface::<TallyApi>(),
+                version: TallyApi::VERSION,
+                message: Fingerprint::message::<Bump>(),
+                kind: Kind::Send,
+                ttl: None,
+                hops: 0,
+                trace: None,
+            },
+            key,
+            payload: Bytes::copy_from_slice(&buf[..written]),
+            continuation: None,
+            peer: None,
+        }
+    }
+
+    /// Hand `frame` to the links of `silo` for `to`.
+    async fn transmit(silo: &'static Node, to: &Peer, frame: Frame<Bytes, Peer>) {
+        let taken = Client::new(silo)
+            .request(
+                &GrainId::<LinkApi<Bytes, Peer>>::new(to.clone()),
+                Transmit(frame),
+            )
+            .await
+            .unwrap()
+            .reply()
+            .await;
+        assert_eq!(taken, Ok(Ok(())));
+    }
+
+    /// Whether `lost` hears within the response timeout that a frame of
+    /// `kind` was not taken.
+    async fn refused(lost: &mut UnboundedReceiver<Undeliverable<Peer>>, kind: Kind) -> bool {
+        tokio::time::timeout(RESPONSE_TIMEOUT, lost.recv())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|undeliverable| {
+                undeliverable.header.kind == kind && undeliverable.loss == Loss::Lost
+            })
+    }
+
+    /// A silo holding a certificate for one name cannot send frames as a
+    /// silo reached at another: its server's peer refuses them, while it
+    /// takes those the same certificate sends under its own name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn frames_naming_a_sender_the_certificate_does_not_name_are_refused() {
+        let trusted = authority();
+        let (left_settings, right_settings) =
+            (settings(&trusted, &trusted), settings(&trusted, &trusted));
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let victim = left_ear.me().clone();
+        let to = right_ear.me().clone();
+        let (left, left_boot) = node_with(victim.clone(), false, None, &left_settings);
+        let (right, right_boot) = node_with(to.clone(), true, Some(left), &right_settings);
+        let _left = serve(left, left_boot, left_ear);
+        let _right = serve(right, right_boot, right_ear);
+        let (lost, mut heard) = unbounded_channel();
+        let (forger, forger_boot, _) = hostile(&trusted, victim, false, lost.clone());
+        let _forger = forger_boot.start(forger).unwrap();
+        let honest = Peer {
+            endpoint: format!("https://{MALLORY}:1"),
+            incarnation: 1,
+        };
+        let (mallory, mallory_boot, _) = hostile(&trusted, honest, false, lost);
+        let _mallory = mallory_boot.start(mallory).unwrap();
+        transmit(forger, &to, bump_frame(9)).await;
+        assert!(
+            refused(&mut heard, Kind::Send).await,
+            "a frame naming LEFT as its sender was taken from MALLORY"
+        );
+        transmit(mallory, &to, bump_frame(9)).await;
+        let right = Client::new(right);
+        assert!(
+            eventually(|| async { ask(right, 9, Read).await.is_ok_and(|(count, _)| count > 0) })
+                .await,
+            "MALLORY's own frame was not taken"
+        );
+        assert_eq!(ask(right, 9, Read).await, Ok((1, 1)));
+    }
+
+    /// A frame over a connection whose client presented no certificate is
+    /// refused, even where the server lets such clients connect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn frames_over_connections_without_a_certificate_are_refused() {
+        let trusted = authority();
+        let (left_settings, right_settings) = (
+            settings_for(&trusted, &trusted, None),
+            settings(&trusted, &trusted),
+        );
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let to = right_ear.me().clone();
+        let (lost, mut heard) = unbounded_channel();
+        let (left, left_boot) = build(
+            left_ear.me().clone(),
+            false,
+            None,
+            &left_settings,
+            Some(lost),
+        );
+        let (right, right_boot) = node_with(to.clone(), true, None, &right_settings);
+        let _left = serve(left, left_boot, left_ear);
+        let _right = serve(right, right_boot, right_ear);
+        transmit(left, &to, bump_frame(4)).await;
+        assert!(
+            refused(&mut heard, Kind::Send).await,
+            "a frame from a client without a certificate was taken"
+        );
+        assert_eq!(ask(Client::new(right), 4, Read).await, Ok((0, 1)));
+    }
+
+    /// A notice that a grain moved, sent as the silo holding it by a silo
+    /// whose certificate names another, changes nothing: calls still go to
+    /// the holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn moved_notices_spoofed_as_the_holder_are_ignored() {
+        let trusted = authority();
+        let (left_settings, right_settings) =
+            (settings(&trusted, &trusted), settings(&trusted, &trusted));
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let (to, holder) = (left_ear.me().clone(), right_ear.me().clone());
+        let (left, left_boot) = node_with(to.clone(), false, None, &left_settings);
+        let (right, right_boot) = node_with(holder.clone(), true, Some(left), &right_settings);
+        let _left = serve(left, left_boot, left_ear);
+        let _right = serve(right, right_boot, right_ear);
+        let left = Client::new(left);
+        assert!(
+            advertised(left, &anyone()).await,
+            "no silo advertised tallies"
+        );
+        assert_eq!(ask(left, 5, Bump { by: 1 }).await, Ok(1));
+        let (lost, mut heard) = unbounded_channel();
+        let (forger, forger_boot, forger_settings) = hostile(&trusted, holder, true, lost);
+        let forger_ear = Listener::bind(&forger_settings, teatro_tokio::entropy).unwrap();
+        let elsewhere = forger_ear.me().clone();
+        let _forger = serve(forger, forger_boot, forger_ear);
+        let header = bump_frame(5).header;
+        let key = bump_frame(5).key;
+        let notice = Frame::moved(header, key, Bytes::new(), elsewhere);
+        transmit(forger, &to, notice).await;
+        let notice_refused = refused(&mut heard, Kind::Moved).await;
+        assert_eq!(
+            ask(left, 5, Bump { by: 1 }).await,
+            Ok(2),
+            "the call followed the forged notice"
+        );
+        assert!(notice_refused, "the forged notice was taken");
     }
 
     /// A silo calling one that hosts tallies over mutual TLS, the caller's
