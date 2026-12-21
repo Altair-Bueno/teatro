@@ -51,6 +51,22 @@ use tokio::task::LocalSet;
 use tokio::time::Instant;
 use tokio::time::Sleep;
 
+/// A [`Seed`](teatro_silo::Seed) of sixteen bytes from the operating
+/// system's random source, for the listener, the directory and the
+/// [`Joining`](teatro_silo::Joining) of one start of one silo. Draw it
+/// before anything else starts, and draw another for every silo and every
+/// start.
+///
+/// # Errors
+///
+/// When the operating system cannot provide random bytes: the silo must not
+/// start then, since nothing else gives it ids nobody else draws.
+pub fn seed() -> Result<teatro_silo::Seed, getrandom::Error> {
+    let mut key = [0; 16];
+    getrandom::fill(&mut key)?;
+    Ok(teatro_silo::Seed::from_bytes(key))
+}
+
 /// A random correlation id from the operating system, for
 /// [`Joining::entropy`](teatro_silo::Joining::entropy). Falls back to the
 /// time since the Unix epoch when the operating system cannot provide one.
