@@ -7,6 +7,7 @@ use teatro::GrainId;
 use teatro::GrainInterface as _;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
 use teatro::system::Claim;
 use teatro::system::Frame;
 use teatro::system::Header;
@@ -15,8 +16,10 @@ use teatro::system::LinkApi;
 use teatro::system::Loss;
 use teatro::system::Transmit;
 use teatro_nats::LinkConfig;
+use teatro_nats::NatsListener;
 use teatro_nats::Peer;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Domain;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::directory::RegistryApi;
@@ -344,4 +347,21 @@ async fn calls_to_a_fenced_silo_wait_for_the_next_activation(#[future(awt)] nats
         asked.elapsed()
     );
     assert_eq!(ask(left.client, 3, Read {}).await, Ok((2, 0)));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listeners_take_their_incarnation_from_their_seed(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let link = LinkConfig::default();
+    let seed = teatro_tokio::seed().unwrap();
+    let one = NatsListener::bind(server.connect().await, Postcard, &link, seed)
+        .await
+        .unwrap();
+    assert_eq!(one.me().incarnation, seed.mix(Domain::Incarnation, &[]));
+    let other = teatro_tokio::seed().unwrap();
+    let other = NatsListener::bind(server.connect().await, Postcard, &link, other)
+        .await
+        .unwrap();
+    assert_ne!(one.me().incarnation, other.me().incarnation);
 }
