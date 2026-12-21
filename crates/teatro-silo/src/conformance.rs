@@ -2418,6 +2418,26 @@ fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Kit<B>, Running<K
     Kit::running(binding, counters(None, 10, None), HostConfig::default())
 }
 
+/// A drain whose activation could not save the turns it deferred reports
+/// it, rather than ending cleanly while those turns are lost; the other
+/// activations save theirs.
+pub async fn drains_report_failed_final_saves<H: Harness>(binding: H::Binding) {
+    let (silo, running) = drainable(binding);
+    let client = Client::new(silo);
+    assert_eq!(
+        ask::<_, CounterApi, _>(client, CONFLICTING, Note { n: 1 }).await,
+        Ok(1)
+    );
+    assert_eq!(
+        ask::<_, CounterApi, _>(client, 1, Note { n: 2 }).await,
+        Ok(2)
+    );
+    let drained = running.drain(DrainConfig::default()).await;
+    assert!(!drained.is_clean(), "the lost turns went unreported");
+    assert_eq!(stored(client, CONFLICTING).await, Some(0));
+    assert_eq!(stored(client, 1).await, Some(2));
+}
+
 /// Draining saves deferred turns, without an idle timeout or a bound
 /// reached.
 pub async fn draining_saves_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
@@ -8582,6 +8602,8 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
+            drains_report_failed_final_saves =>
+                "open: a drain ignores a failed final save of a retiring activation (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
