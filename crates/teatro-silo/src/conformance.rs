@@ -128,26 +128,33 @@ use crate::CallsApi;
 use crate::Capacity;
 use crate::Channels;
 use crate::Client;
+use crate::ClockApi;
+use crate::ClockConfig;
 use crate::Cluster;
 use crate::ClusterConfig;
 use crate::Cx;
 use crate::Declined;
 use crate::Disarm;
+use crate::Due;
 use crate::Envelope;
 use crate::Fanout;
 use crate::FanoutApi;
 use crate::Host;
 use crate::HostConfig;
 use crate::Joining;
+use crate::Local;
 use crate::LocalTask;
 use crate::Loss;
 use crate::Mail;
 use crate::Mailbox;
+use crate::MemoryStores;
 use crate::Network;
+use crate::NotArmed;
 use crate::Pacing;
 use crate::PeerOf;
 use crate::PoolConfig;
 use crate::Publisher;
+use crate::Reminders;
 use crate::ReplyReceiver;
 use crate::ReplySender;
 use crate::Resolution;
@@ -158,6 +165,7 @@ use crate::SendChannels;
 use crate::Sends;
 use crate::Silo;
 use crate::SiloConfig;
+use crate::Slots;
 use crate::SpawnLocal;
 use crate::Stream;
 use crate::Subscribers;
@@ -1225,6 +1233,7 @@ pub struct Kit<B: Binding> {
     counters: Host<CounterApi, Self, CounterMail>,
     counter_store: Host<StoreApi<Counter>, Self>,
     counter_timers: TimerHosts<CounterApi, Self, CounterMail>,
+    clock: Host<ClockApi<Local>, Self>,
     workers: Host<WorkerApi, Self>,
     buses: Host<BusApi, Self>,
     tallies: Host<TallyApi, Self>,
@@ -1256,7 +1265,19 @@ impl<B: Binding> fmt::Debug for Kit<B> {
 type CounterTimers = TimerApi<CounterApi, CounterMail>;
 
 /// The reminder grains that keep a counter's timers.
-type CounterReminders = crate::ReminderBookApi<CounterApi, CounterMail>;
+type CounterReminders = crate::RemindersApi<CounterApi, CounterMail>;
+
+/// How long a reminder grain of the suite's cluster may idle before it
+/// retires.
+const REMINDER_IDLE: Duration = Duration::from_millis(100);
+
+/// The timers of the suite's cluster: their reminder grains retire after
+/// [`REMINDER_IDLE`].
+fn kit_timers() -> TimersConfig {
+    TimersConfig::builder()
+        .reminders(HostConfig::builder().idle(Some(REMINDER_IDLE)).build())
+        .build()
+}
 
 /// Counters listening to [`Ticks`].
 type TickCounters = SubscribersApi<Ticks, CounterApi, Heard>;
@@ -1366,6 +1387,7 @@ crate::routes!(impl<B: Binding> Kit<B> {
     CounterApi => counters as Counter,
     StoreApi<Counter> => counter_store,
     TimerApi<CounterApi, _> => counter_timers,
+    ClockApi<Local> => clock,
     WorkerApi => workers,
     BusApi => buses,
     TallyApi => tallies,
@@ -1472,6 +1494,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             counters: local::host_virtual::<Counter, _>(&mut boot, counters),
             counter_store: local::pin_all(&mut boot, counter_store, KitStore::<Counter>::default()),
             counter_timers: TimerHosts::nothing(),
+            clock: Host::nothing(),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),
             tallies: Host::nothing(),
@@ -2568,6 +2591,20 @@ impl KitWire for Option<Result<u32, NoReply>> {
     }
 }
 
+impl KitWire for Result<(), NotArmed> {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.is_ok().write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        Some(if bool::read(bytes)? {
+            Ok(())
+        } else {
+            Err(NotArmed)
+        })
+    }
+}
+
 impl KitWire for u32 {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         out.get_mut(..4)?.copy_from_slice(&self.to_le_bytes());
@@ -2699,7 +2736,7 @@ macro_rules! kit_wire {
 }
 
 kit_wire!(
-    units: Get, Fail, Erase, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek, Lend, Kept;
+    units: Get, Fail, Erase, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek, Lend, Kept, Due;
     numbers: Add { 0 }, Stash { n }, Note { n }, Poke { other }, Survey { other }, Listen { stream },
         Unlisten { stream }, Chime { n };
     durations: Slow { duration }, Busy { duration }, Plod { duration }, Arm { due },
@@ -4127,7 +4164,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             ),
             counters,
             counter_store,
-            counter_timers: local::host_timers(&mut boot, TimersConfig::default()),
+            counter_timers: local::host_timers(&mut boot, kit_timers(), MemoryStores),
+            clock: local::clock(&mut boot, ClockConfig::default()),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
             tallies: local::pin_all(&mut boot, config(), Tallies::default()),
@@ -5390,6 +5428,47 @@ async fn reminders_held<B: Binding>(client: Client<Kit<B>>, key: u32) -> Option<
     directory(client, holder).await.ok().flatten()
 }
 
+/// Whether the reminder grains' store of the silo of `client` holds a table
+/// for counter `key`.
+async fn reminders_stored<B: Binding>(client: Client<Kit<B>>, key: u32) -> bool {
+    let table = GrainId::<StoreApi<Reminders<CounterApi, CounterMail>>>::new(GrainId::new(key));
+    let loaded = match client.request_local(&table, Load::new()).await {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    };
+    assert!(loaded.is_ok(), "the reminder grains' store did not answer");
+    loaded.is_ok_and(|loaded| loaded.is_some())
+}
+
+/// How many grains the clock of the silo of `client` holds an entry for.
+async fn clock_slots<B: Binding>(client: Client<Kit<B>>) -> Result<usize, NoReply> {
+    let clock = GrainId::<ClockApi<Local>>::new(());
+    match client.request_local(&clock, Slots).await {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    }
+}
+
+/// Check that nothing is left of the reminder grain of counter `key` on the
+/// silo of `client`: no claim, no stored table, and no clock entry.
+async fn reminders_gone<B: Binding>(binding: &B, client: Client<Kit<B>>, key: u32) {
+    assert!(
+        eventually(binding, || async {
+            reminders_held(client, key).await.is_none()
+        })
+        .await,
+        "the reminder grain of counter {key} stayed with nothing armed"
+    );
+    assert!(
+        !reminders_stored(client, key).await,
+        "the reminder grain of counter {key} left its table stored"
+    );
+    assert!(
+        eventually(binding, || async { clock_slots(client).await == Ok(0) }).await,
+        "the clock kept an entry"
+    );
+}
+
 /// A counter's timers, stopped from the silo that started them, leave no
 /// reminder grain behind: neither an activation holding a claim nor a
 /// stored table.
@@ -5420,13 +5499,7 @@ pub async fn stopped_timers_leave_no_grain_no_claim_no_stored_value<H: Harness>(
     time(left, 40, "beat", Stop).await;
     time(left, 41, "once", Stop).await;
     for key in [40, 41] {
-        assert!(
-            eventually(&binding, || async {
-                reminders_held(left, key).await.is_none()
-            })
-            .await,
-            "the reminder grain of counter {key} stayed with nothing armed"
-        );
+        reminders_gone(&binding, left, key).await;
     }
 }
 
@@ -5437,13 +5510,7 @@ pub async fn fired_one_shots_leave_nothing<H: Harness>(binding: H::Binding) {
     advertised(&binding, left).await;
     time(left, 42, "once", adding(TIMER_PERIOD, None, 3)).await;
     assert!(eventually(&binding, || async { count(right, 42).await == Ok(3) }).await);
-    assert!(
-        eventually(&binding, || async {
-            reminders_held(left, 42).await.is_none()
-        })
-        .await,
-        "the reminder grain stayed once its one-shot fired"
-    );
+    reminders_gone(&binding, left, 42).await;
     assert_eq!(count(right, 42).await, Ok(3));
 }
 

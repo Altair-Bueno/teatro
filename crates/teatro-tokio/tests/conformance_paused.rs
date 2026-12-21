@@ -33,7 +33,9 @@ impl teatro_silo::conformance::Harness for Harness {
     }
 }
 
-impl teatro_silo::conformance::timers::TimerHarness for Harness {}
+impl teatro_silo::conformance::timers::TimerHarness for Harness {
+    const EXACT_CLOCK: bool = true;
+}
 
 teatro_silo::conformance_tests!(Harness);
 
