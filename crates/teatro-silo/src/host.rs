@@ -17,6 +17,7 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Mailboxes;
 use teatro::system::Continuation;
 
 use crate::activator::ActivatorApi;
@@ -55,6 +56,10 @@ pub type Inbox<I, S, R = <I as GrainInterface>::Request> =
 
 /// What the mailboxes of grains of `I` carry on silo `S`.
 pub type Mail<I, S> = <S as Route<I>>::Mail;
+
+/// A request of one of the interfaces whose messages [`Mail`] carries, as
+/// grains of `I` take it on any silo.
+pub(crate) type Implemented<I, S> = <<S as Route<I>>::Implements as Mailboxes>::Mail;
 
 /// What becomes of the outcome of a request whose caller does not await
 /// it: a message to another grain, or a frame back to another silo.

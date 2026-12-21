@@ -854,9 +854,8 @@ impl<S: Silo> Client<S> {
         local::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
 
-    /// Queue an already built request for `to`, as timers and reminders
-    /// do, waiting while its mailbox is full, as a future that stays on the
-    /// current thread.
+    /// Queue an already built request for `to`, waiting while its mailbox
+    /// is full, as a future that stays on the current thread.
     ///
     /// # Errors
     ///

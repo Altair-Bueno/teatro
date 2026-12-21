@@ -30,7 +30,7 @@ use teatro::system::Unregister;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
-use crate::cluster::encode_with;
+use crate::cluster::encode_mail;
 use crate::context::Cx;
 
 /// The registration of `mail`, a message of one of the interfaces of grain
@@ -45,13 +45,7 @@ where
     S: Silo,
     G: Interfaces<Implements: EncodeMail<CodecOf<S>>>,
 {
-    let network = silo.network()?;
-    let (message, _) = G::Implements::encode_mail(&network.codec, mail, &mut [])?;
-    let payload = encode_with(network.frame(silo), |buf| {
-        G::Implements::encode_mail(&network.codec, mail, buf)?
-            .1
-            .ok()
-    })?;
+    let (message, payload) = encode_mail::<S, G::Implements>(silo, mail)?;
     Some(Register {
         schedule,
         message,

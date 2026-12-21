@@ -37,6 +37,8 @@ use teatro::runtime::Codec;
 use teatro::runtime::Crosses;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
+use teatro::runtime::EncodeMail;
+use teatro::runtime::Fingerprint;
 use teatro::system::DirectoryApi;
 use teatro::system::IngressApi;
 use teatro::system::LinkApi;
@@ -158,6 +160,22 @@ where
     encode_growing(size.first, size.limit, |buf| write(buf).ok_or(()))
         .map(B::from)
         .ok()
+}
+
+/// The message in `mail`, a request of one of the interfaces of `T`, and
+/// its encoding; `None` when `silo` has no network, or the message is never
+/// decoded from a frame or cannot be encoded.
+pub(crate) fn encode_mail<S, T>(silo: &S, mail: &T::Mail) -> Option<(Fingerprint, BufferOf<S>)>
+where
+    S: Silo,
+    T: EncodeMail<CodecOf<S>>,
+{
+    let network = silo.network()?;
+    let (message, _) = T::encode_mail(&network.codec, mail, &mut [])?;
+    let payload = encode_with(network.frame(silo), |buf| {
+        T::encode_mail(&network.codec, mail, buf)?.1.ok()
+    })?;
+    Some((message, payload))
 }
 
 /// How a caller on silo `S` sends message `M` to grains of interface `I`

@@ -92,7 +92,7 @@ macro_rules! delivery {
             use core::time::Duration;
 
             use futures_util::future::{Either, select};
-            use teatro::runtime::{DecodeMail, Encode, Fingerprint};
+            use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
             use teatro::system::{Frame, Header, Kind, Refused, Transmit};
             use teatro::{GrainInterface, Message, Receives, Undelivered};
 
@@ -100,10 +100,10 @@ macro_rules! delivery {
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
                 Awaits, Board, BufferOf, CallsApi, CodecOf, Decoder, Expect, Forget, Land, PeerOf, Reach,
-                Sends, boards, calls, encode, links, routed,
+                Sends, boards, calls, encode, encode_mail, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
-            use crate::host::{ChannelsOf, Envelope, Mail, Resolved, Sink, Target, recv_within};
+            use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Resolved, Sink, Target, recv_within};
             use super::{Handed, Place};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
@@ -372,6 +372,74 @@ macro_rules! delivery {
                     crate::trace::undelivered::<J>(&to, None);
                 }
                 delivered.map_err(Refusal::into_value)
+            }
+
+            /// [`deliver_mail`], for a request in what grains of `J` take
+            /// on any silo, such as a timer's: when another silo holds the
+            /// grain, the request goes there encoded, as a one-way frame.
+            /// Hands `request` back when it went nowhere, including when
+            /// it cannot be encoded for the silo that holds the grain.
+            pub(crate) async fn deliver_anywhere<J, S>(
+                silo: &'static S,
+                key: J::Key,
+                request: Implemented<J, S>,
+            ) -> Result<(), Implemented<J, S>>
+            where
+                J: GrainInterface<Key: Hash>,
+                S: Route<J, Implements: EncodeMail<CodecOf<S>>>,
+                CodecOf<S>: Encode<J::Key>,
+                $($routed)*
+                $($remote)*
+            {
+                #[cfg(feature = "tracing")]
+                let to = key.clone();
+                let terms = Terms { deadline: None, decode: None };
+                let mut key = key;
+                let mut request = request;
+                for _attempt in 0..silo.config().resolve_attempts.get() {
+                    let delivered = deliver_to::<J, S, _, _>(
+                        silo,
+                        routed::<J, S>,
+                        key,
+                        request,
+                        None,
+                        false,
+                        |key, request| Envelope::request(key, S::mail(request), None),
+                    )
+                    .await;
+                    let (peer, at, mail) = match delivered {
+                        Ok(()) => return Ok(()),
+                        Err(Refusal::Refused(mail)) => {
+                            request = mail;
+                            break;
+                        }
+                        Err(Refusal::Remote(peer, at, mail)) => (peer, at, mail),
+                    };
+                    let encoded = silo.network().and_then(|network| {
+                        let at = encode(&network.codec, &at, network.frame(silo))?;
+                        Some((at, encode_mail::<S, S::Implements>(silo, &mail)?))
+                    });
+                    let Some((encoded, (message, payload))) = encoded else {
+                        request = mail;
+                        break;
+                    };
+                    let sink = Sink::ignore();
+                    match alloc::boxed::Box::pin(transmit_encoded::<S, J>(silo, peer.clone(), message, encoded, payload, sink, &terms)).await {
+                        Offered::Sent => return Ok(()),
+                        Offered::Failed((), _) => {
+                            request = mail;
+                            break;
+                        }
+                        Offered::Retry((), _) => {
+                            evict::<J, S>(silo, at.clone(), peer).await;
+                            key = at;
+                            request = mail;
+                        }
+                    }
+                }
+                #[cfg(feature = "tracing")]
+                crate::trace::undelivered::<J>(&to, None);
+                Err(request)
             }
 
             /// Queue `value`, wrapped into an envelope, for the pinned grain

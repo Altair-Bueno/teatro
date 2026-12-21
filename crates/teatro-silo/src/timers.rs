@@ -23,6 +23,9 @@ use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Pinned;
+use teatro::runtime::Encode;
+use teatro::runtime::EncodeMail;
+use teatro::system::LinkApi;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
@@ -38,13 +41,20 @@ use crate::binding::Route;
 use crate::binding::SendChannels;
 use crate::binding::SendTask;
 use crate::binding::Silo;
+use crate::cluster::BufferOf;
+use crate::cluster::CallsApi;
+use crate::cluster::CodecOf;
+use crate::cluster::PeerOf;
 use crate::config::Pacing;
 use crate::config::TimersConfig;
 use crate::context::Client;
 use crate::context::Cx;
 use crate::host::Envelope;
+use crate::host::Implemented;
 use crate::host::Mail;
 use crate::host::Mailbox;
+use crate::host::ReplyReceiver;
+use crate::host::ReplySender;
 use crate::host::Resolution;
 use crate::host::Resolver;
 
@@ -58,8 +68,9 @@ type TimerKey<I> = (GrainId<I>, &'static str);
 /// Each task listens on a channel of `C` whose only sender the grain drops
 /// to stop it. Periodic deliveries are spaced as the [`Pacing`] of the
 /// grain's [`TimersConfig`] says, and a delivery that finds the target's
-/// mailbox full waits for room, delaying the next ones. A `due` too far
-/// away to represent never fires.
+/// mailbox full waits for room, delaying the next ones. A delivery for a
+/// grain another silo holds goes there encoded with the silo's codec, as
+/// [`TimerApi`] says. A `due` too far away to represent never fires.
 ///
 /// One instance serves every timer of `I` on its silo: pin it for all keys.
 #[derive_where(Default)]
@@ -123,14 +134,15 @@ fn next_due(pacing: Pacing, due: Duration, now: Duration, period: Duration) -> O
 }
 
 macro_rules! run {
-    ($name:ident, $deliver:ident, [$($bounds:tt)*]) => {
+    ($name:ident, $flavor:ident, [$($bounds:tt)*]) => {
         impl<S, I, Q, C> Ticking<S, I, Q, C>
         where
-            S: Route<I>,
+            S: Route<I, Implements: EncodeMail<CodecOf<S>>>,
             I: GrainInterface<Key: Hash>,
             Q: Clone,
             C: Channels,
-            Mail<I, S>: From<Q>,
+            CodecOf<S>: Encode<I::Key>,
+            Implemented<I, S>: From<Q>,
             $($bounds)*
         {
             async fn $name(self) {
@@ -144,7 +156,6 @@ macro_rules! run {
                     mut halted,
                 } = self;
                 let fire = async {
-                    let client = Client::new(silo);
                     let mut at = silo.binding().now().checked_add(due);
                     loop {
                         let sleeping = sleep_until(silo.binding(), at);
@@ -152,9 +163,10 @@ macro_rules! run {
                             Some(sleeping) => sleeping.await,
                             None => pending().await,
                         }
-                        let _gone = client
-                            .$deliver(&target, <Mail<I, S> as From<Q>>::from(request.clone()))
-                            .await;
+                        let request = <Implemented<I, S> as From<Q>>::from(request.clone());
+                        let _gone =
+                            crate::delivery::$flavor::deliver_anywhere(silo, target.key().clone(), request)
+                                .await;
                         let Some(period) = period else { break };
                         at = at.and_then(|due| next_due(pacing, due, silo.binding().now(), period));
                     }
@@ -166,12 +178,12 @@ macro_rules! run {
     };
 }
 
-run!(run_local, deliver_mail_local, []);
-run!(run_shared, deliver_mail, [
+run!(run_local, local, []);
+run!(run_shared, shared, [
     S: Sync,
     I::Key: Send,
     Q: Send + Sync,
-    Mail<I, S>: Send,
+    Implemented<I, S>: Send,
     C::Receiver<Infallible>: Send,
     <S::Binding as Binding>::Channels: SendChannels,
     <S::Binding as Binding>::Sleep: Send,
@@ -181,6 +193,12 @@ run!(run_shared, deliver_mail, [
     Mailbox<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
     Resolution<I, S, Mail<I, S>>: Send,
     Resolver<I, S, Mail<I, S>>: Send,
+    ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Mailbox<CallsApi<S>, S>: Send,
+    Envelope<CallsApi<S>, S>: Send,
+    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 ]);
 
 impl<I: GrainInterface<Key: Hash>, Q, C: Channels> Timers<I, Q, C> {
@@ -215,11 +233,12 @@ impl<I: GrainInterface<Key: Hash>, Q, C: Channels> Timers<I, Q, C> {
 
 impl<S, I, Q, C> LocalHandle<Start<I, Q>, Cx<S, TimerApi<I, Q>>> for Timers<I, Q, C>
 where
-    S: Route<I> + Route<SpawnApi<LocalTask>>,
+    S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<SpawnApi<LocalTask>>,
     I: GrainInterface<Key: Hash>,
     Q: Clone + 'static,
     C: Channels,
-    Mail<I, S>: From<Q>,
+    CodecOf<S>: Encode<I::Key>,
+    Implemented<I, S>: From<Q>,
 {
     fn handle(
         &mut self,
@@ -239,7 +258,7 @@ where
 
 impl<S, I, Q, C> Handle<Start<I, Q>, Cx<S, TimerApi<I, Q>>> for Timers<I, Q, C>
 where
-    S: Route<I> + Route<SpawnApi<SendTask>> + Sync,
+    S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<SpawnApi<SendTask>> + Sync,
     <S::Binding as Binding>::Channels: SendChannels,
     <S::Binding as Binding>::Sleep: Send,
     I: GrainInterface<Key: Hash + Send + Sync>,
@@ -247,7 +266,8 @@ where
     C: Channels,
     C::Sender<Infallible>: Send,
     C::Receiver<Infallible>: Send,
-    Mail<I, S>: From<Q> + Send,
+    CodecOf<S>: Encode<I::Key>,
+    Implemented<I, S>: From<Q> + Send,
     Envelope<I, S, Mail<I, S>>: Send,
     Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
     Mailbox<I, S, Mail<I, S>>: Send,
@@ -260,6 +280,12 @@ where
     Resolver<I, S, Mail<I, S>>: Send,
     Resolution<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
     Resolver<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+    ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Mailbox<CallsApi<S>, S>: Send,
+    Envelope<CallsApi<S>, S>: Send,
+    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
     fn handle(
         &mut self,

@@ -23,6 +23,18 @@ use teatro_core::runtime::Pick;
 /// One timer is keyed by its target grain and a name. Timers live as long as
 /// the silo that runs them; use [`ReminderApi`](crate::ReminderApi) for
 /// deliveries that must survive restarts.
+///
+/// A timer runs on the silo where it was started, and each delivery goes
+/// where the grain is, as a one-way message: to its activation on this
+/// silo, or, encoded, to the silo that holds it; when no silo holds the
+/// grain, it is activated where the directory places it. A request whose
+/// message is never decoded from a frame, such as a `#[local]` one, reaches
+/// the grain only on this silo, and is dropped when another silo holds it,
+/// without a frame for the silo's undelivered hooks to hear of. Stopping or
+/// replacing a timer reaches the timers of the silo asked only: a grain that
+/// moved to another silo since it started a timer stops or replaces its
+/// namesake there, while the first keeps delivering until it is stopped where
+/// it runs, or that silo stops.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.timer",
@@ -94,8 +106,9 @@ type TimersOf<G> = TimerApi<<G as teatro_core::Grain>::Interface, <G as Interfac
 type StartOf<G> = Start<<G as teatro_core::Grain>::Interface, <G as Interfaces>::Mailbox>;
 
 /// Capability: set timers that deliver messages of grain `G`'s own
-/// interfaces to the running activation, including those of interfaces
-/// only `G` implements, which no other grain can send.
+/// interfaces to the grain, including those of interfaces only `G`
+/// implements, which no other grain can send. They reach it on another
+/// silo only if they are decoded from frames, as [`TimerApi`] says.
 ///
 /// Every context that reaches the timers of `G`'s mailbox has it.
 pub trait LocalSetTimer<G: Interfaces>:
