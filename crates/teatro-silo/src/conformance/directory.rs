@@ -372,6 +372,47 @@ pub async fn left_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluste
     );
 }
 
+/// A silo whose lease lapsed behind its back may still release and look
+/// grains up, but its withdrawals, advertisements and claims get no reply,
+/// withdrawals included: its advertisements went with the lease. Its first
+/// renewal reports [`Lapsed`], and grants another lease.
+pub async fn lapsed_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluster: H) {
+    let mut lapsed = cluster.open(1).await;
+    let mut other = cluster.open(2).await;
+    let any = Eligible::AnyKey;
+    assert_eq!(
+        lapsed.advertise(tallies(), 1, any.clone(), LEASE).await,
+        Ok(Ok(()))
+    );
+    assert_eq!(lapsed.claim(tallies(), b"j").await, Ok(Ok(())));
+    cluster.lapse().await;
+    assert_eq!(other.renew(LEASE).await, Ok(Err(Lapsed)));
+    assert_eq!(other.claim(tallies(), b"k").await, Ok(Ok(())));
+    let withdrawn = lapsed
+        .advertise(tallies(), 1, any.clone(), Duration::ZERO)
+        .await;
+    assert_eq!(withdrawn, Err(NoReply));
+    assert_eq!(lapsed.claim(tallies(), b"j").await, Err(NoReply));
+    assert_eq!(lapsed.release(tallies(), b"k").await, Ok(()));
+    assert_eq!(
+        lapsed.locate(tallies(), 1, b"k").await,
+        Ok(Some(other.peer()))
+    );
+    assert_eq!(lapsed.locate(tallies(), 1, b"j").await, Ok(None));
+    let advertised = lapsed.advertise(tallies(), 1, any, LEASE).await;
+    assert!(
+        matches!(advertised, Err(NoReply) | Ok(Err(Lapsed))),
+        "advertised under a lapsed lease: {advertised:?}"
+    );
+    let reported = if advertised == Err(NoReply) {
+        Ok(Err(Lapsed))
+    } else {
+        Ok(Ok(()))
+    };
+    assert_eq!(lapsed.renew(LEASE).await, reported);
+    assert_eq!(lapsed.renew(LEASE).await, Ok(Ok(())));
+}
+
 /// Ending a lease that already ended, as a drained silo does after an
 /// operator revoked it, succeeds.
 pub async fn ending_a_lease_already_gone_succeeds<H: DirectoryHarness>(mut cluster: H) {
@@ -453,6 +494,7 @@ macro_rules! directory_scenarios {
             ending_a_lease_already_gone_succeeds,
             left_silos_are_refused,
             left_silos_only_release_and_look_up,
+            lapsed_silos_only_release_and_look_up,
             restarted_silos_supersede_their_earlier_incarnation,
             claims_outlive_the_last_renewal
         );
