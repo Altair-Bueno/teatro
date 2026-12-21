@@ -380,11 +380,17 @@ macro_rules! flavor {
                 let _spawner_full = spawn_detached(silo, send_frame(silo, origin.clone(), notice));
                 frame.header.hops += 1;
                 frame.peer = Some(origin.clone());
-                let taken = transmit(silo, holder, frame).await == Handed::Taken;
-                if !taken {
-                    lose(silo, hooks, header, &origin, Loss::Unreachable);
+                match transmit(silo, holder, frame).await {
+                    Handed::Taken => true,
+                    Handed::Unconfirmed => {
+                        lose(silo, hooks, header, &origin, Loss::Lost);
+                        false
+                    }
+                    Handed::Busy | Handed::Refused => {
+                        lose(silo, hooks, header, &origin, Loss::Unreachable);
+                        false
+                    }
                 }
-                taken
             }
 
             /// Send on a frame for a grain of an interface this silo does
@@ -492,7 +498,8 @@ macro_rules! flavor {
                         }
                         return match transmit(silo, holder, frame).await {
                             Handed::Taken => Ok(()),
-                            Handed::Busy | Handed::Refused | Handed::Unconfirmed => Err(Loss::Unreachable),
+                            Handed::Unconfirmed => Err(Loss::Lost),
+                            Handed::Busy | Handed::Refused => Err(Loss::Unreachable),
                         };
                     }
                     let mut onward = frame.clone();
