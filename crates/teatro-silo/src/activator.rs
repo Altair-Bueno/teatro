@@ -625,17 +625,14 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     /// Answer `reply` with the mailbox kept for the messages of `active`,
-    /// retiring while the silo drains, made with room for `most` of them;
-    /// when it has no room left, tell `reply` to ask again.
+    /// retiring while the silo drains, made with room for `most` of them:
+    /// once it is full, a sender waits for room as it does for a full
+    /// mailbox, until its deadline.
     fn take_in(active: &mut Active<I, S, Q>, reply: &Resolver<I, S, Q>, most: Capacity) {
         let (parking, _) = active
             .parking
             .get_or_insert_with(|| ChannelsOf::<S>::channel(most));
-        if ChannelsOf::<S>::room(parking).is_some() {
-            let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Local(parking.clone()));
-        } else {
-            Self::ask_again(reply);
-        }
+        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Local(parking.clone()));
     }
 
     /// Add `reply` to the senders `parked`, at most `most` of them still

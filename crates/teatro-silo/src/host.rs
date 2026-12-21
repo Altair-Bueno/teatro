@@ -763,9 +763,10 @@ impl<S: Silo> Running<S> {
     /// directory where that is without claiming the grain. A message for an
     /// activation still retiring, its own last turns' messages to its grain
     /// included, is taken in at once, as many as the grain's mailbox holds
-    /// (the senders of the others ask again); once the activation ended,
-    /// the drain sends them on, in the order they came, to the grain's next
-    /// activation on another silo. While no other silo may host the grain,
+    /// (the senders of the others wait for room, as for a full mailbox);
+    /// once the activation ended, the drain sends them on, one after the
+    /// other in the order they came, to the grain's next activation on
+    /// another silo. While no other silo may host the grain,
     /// its senders ask again until their message's deadline, then fail as
     /// for a fenced silo. Callers thus see a pause, not an error. A
     /// standalone silo has nowhere to send them, and hands them back
