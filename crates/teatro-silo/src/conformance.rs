@@ -4807,6 +4807,38 @@ pub async fn undecodable_calls_answer_no_reply<H: Harness>(binding: H::Binding) 
     assert_eq!(count(client, 31).await, Ok(0));
 }
 
+/// Every grain a silo hosts, virtual or stateless, answers calls from
+/// other silos.
+pub async fn hosted_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
+    let (left, mut to_right) = lone::<H>(binding.clone());
+    let peek = Fingerprint::message::<Peek>();
+    from_right(left, raw::<MeterApi>(BUS, peek, Kind::Call(5), Vec::new())).await;
+    let total = Fingerprint::message::<Total>();
+    from_right(left, raw::<WorkerApi>(33, total, Kind::Call(6), Vec::new())).await;
+    let mut answers = Vec::new();
+    let answered = eventually(&binding, || {
+        while let Some((Receive { from, frame }, _)) =
+            <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut to_right)
+        {
+            answers.push((from, frame.header.kind, u32::read(frame.payload.as_ref())));
+        }
+        ready(answers.len() == 2)
+    })
+    .await;
+    assert!(answered, "{answers:?}");
+    answers.sort_by_key(|&(_, kind, _)| match kind {
+        Kind::Reply(id) | Kind::NoReply(id) | Kind::Call(id) => id,
+        Kind::Send | Kind::Outcome | Kind::NoOutcome | Kind::Delivery | Kind::Moved => 0,
+    });
+    assert_eq!(
+        answers,
+        [
+            (LEFT, Kind::Reply(5), Some(0)),
+            (LEFT, Kind::Reply(6), Some(0))
+        ]
+    );
+}
+
 /// One-way frames a silo cannot decode, or of an interface it does not
 /// serve to other silos, are dropped and reported, and nothing answers
 /// them.
@@ -4817,8 +4849,8 @@ pub async fn undecodable_one_way_frames_are_dropped<H: Harness>(binding: H::Bind
     from_right(left, raw::<CounterApi>(32, add, Kind::Send, Vec::new())).await;
     let total = Fingerprint::message::<Total>();
     from_right(left, raw::<CounterApi>(32, total, Kind::Send, Vec::new())).await;
-    let measure = Fingerprint::message::<Measure>();
-    from_right(left, raw::<MeterApi>(32, measure, Kind::Send, Vec::new())).await;
+    let get = Fingerprint::message::<Get>();
+    from_right(left, raw::<NobodyApi>(32, get, Kind::Send, Vec::new())).await;
     let counted = || async {
         (
             count(client, UNDECODABLE).await,
@@ -5405,6 +5437,7 @@ macro_rules! conformance_tests {
             items_for_remote_subscribers_are_handed_over_again_when_lost,
             items_for_unknown_subscribers_are_given_up_after_every_attempt,
             undecodable_calls_answer_no_reply,
+            hosted_grains_answer_other_silos,
             undecodable_one_way_frames_are_dropped,
             one_way_frames_the_holder_never_received_are_lost,
             one_way_frames_the_holder_never_received_are_lost_by_hosts,
