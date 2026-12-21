@@ -600,6 +600,18 @@ impl<D: Codec> Shared<D> {
 /// Shared handle to the codec that encodes grains and keys, handing out
 /// the store grains of a silo. Cloning it is cheap; every clone uses the
 /// same codec.
+///
+/// Whether a grain's state follows it to another silo depends on the rows
+/// the silo's [`Database`] reads, not on this store. Over rows that all
+/// silos share, as the cloud silo of the `cloud-to-things` example keeps
+/// them, a grain activated on another silo loads what it saved. Over a
+/// database file or memory that belongs to one silo, it starts from
+/// `Default` there, and its row waits in the old silo's database. That
+/// happens after a drain, a fence or a crash, and also after an ordinary
+/// idle retirement: a retired activation releases its claim, and the next
+/// message may activate the grain on another silo. Grains that cannot leave
+/// their silo, placed [`NextTo`](teatro::NextTo) a capability the silo pins
+/// or hosted on one silo only, are not affected.
 #[derive_where(Clone)]
 pub struct TursoStore<D> {
     shared: Arc<Shared<D>>,

@@ -115,6 +115,10 @@ struct Shared<D> {
 /// whose silo died is activated on another one with the state it saved.
 /// Cloning the store is cheap.
 ///
+/// Silos that open the same bucket all see its entries, so a grain's state
+/// follows it to whichever silo activates it next: after a drain, a fence, a
+/// crash or an idle retirement alike.
+///
 /// Every grain type shares the bucket. A grain's entry is named after the
 /// fingerprint of its interface, which leaves out the version, and its key,
 /// encoded with the codec and written in hex. Reading values written by an

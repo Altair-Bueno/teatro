@@ -39,6 +39,17 @@ type Key<G> = GrainId<<G as Grain>::Interface>;
 ///
 /// One instance serves every grain of type `G` on its silo: pin it for all
 /// keys.
+///
+/// The store belongs to its silo. In a cluster, a grain that is next
+/// activated on another silo starts from `Default` there, and its stored
+/// value waits in the memory of the silo that saved it. That happens after a
+/// drain, a fence or a crash, and also after an ordinary idle retirement:
+/// a retired activation releases its claim, and the next message may
+/// activate the grain on another silo. Grains that cannot leave their silo,
+/// placed [`NextTo`](teatro::NextTo) a capability the silo pins or hosted on
+/// one silo only, are not affected. To keep state across silos, hand the
+/// grains a store that all silos share, such as the `NatsStore` of
+/// `teatro-nats`.
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct MemoryStore<G: Virtual> {
@@ -55,6 +66,9 @@ impl<G: Virtual> fmt::Debug for MemoryStore<G> {
 }
 
 /// Hands out a new [`MemoryStore`] for each type of virtual grain.
+///
+/// Every silo that uses it has stores of its own: see [`MemoryStore`] for
+/// what that means for a grain activated on another silo.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStores;
 

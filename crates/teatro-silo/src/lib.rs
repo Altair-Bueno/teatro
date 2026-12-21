@@ -74,6 +74,18 @@
 //! send, are handed back undelivered. Pinned and stateless grains keep
 //! running, so stores stay reachable for the last saves. Stop the executor
 //! once the drain returns.
+//!
+//! What becomes of a virtual grain's state depends on its store. Silos that
+//! share the store, such as those opening one NATS key-value bucket, hand
+//! state over: a grain activated on another silo loads what it saved. A
+//! store of each silo's own, such as [`MemoryStores`] or a database file of
+//! one silo, does not: the grain starts from `Default` on the other silo and
+//! its stored value waits on the old one. This holds after a drain, a fence,
+//! a crash and an idle retirement, since a retired activation releases its
+//! claim and the next message may activate the grain on another silo. Grains
+//! that cannot leave their silo, placed [`NextTo`](teatro::NextTo) a
+//! capability or hosted on one silo only, are not affected. Teatro does not
+//! work around this: the store you pick sets what moves.
 #![no_std]
 #![expect(
     clippy::redundant_pub_crate,

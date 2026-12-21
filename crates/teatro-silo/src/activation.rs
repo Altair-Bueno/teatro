@@ -1141,6 +1141,17 @@ macro_rules! flavor {
             /// silo's spawner grain, and persisted through its
             /// `StoreApi<G>`.
             ///
+            /// What a grain's state does when the grain is next activated on
+            /// another silo depends on that store. If the silos share it, as
+            /// they do a NATS key-value bucket, the grain loads what it
+            /// saved. If each silo has its own, as with
+            /// [`MemoryStores`](crate::MemoryStores), the grain starts from
+            /// `Default` there and its stored value waits on the old silo.
+            /// This holds after a drain, a fence, a crash and an idle
+            /// retirement, because a retired activation releases its claim
+            /// and the next message may activate the grain on another silo.
+            /// Grains that cannot leave their silo are not affected.
+            ///
             /// A grain placed [`NextTo`](teatro::NextTo) a capability is only
             /// activated for keys the silo pins that capability for;
             /// messages to other keys are handed back undelivered.
@@ -1543,6 +1554,11 @@ macro_rules! flavor {
             ///
             /// The silo routes the interface of `G` and its `StoreApi`
             /// through the two hosts returned.
+            ///
+            /// The store `stores` hands out decides whether the state of a
+            /// grain follows it to another silo: it does only if the silos
+            /// share the store, and not with [`MemoryStores`](crate::MemoryStores)
+            /// or a database of one silo. See [`host_virtual`].
             pub fn host_stored<G, S, P>(
                 boot: &mut Boot<S>,
                 config: StoredConfig,
