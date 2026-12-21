@@ -4135,8 +4135,8 @@ pub async fn periodic_timers_reach_grains_on_other_silos<H: Harness>(binding: H:
     );
 }
 
-/// A timer stopped on the silo that set it delivers to its grain on another
-/// silo no more, and one stopped before it is due never does.
+/// A timer stopped from any silo, the one that set it or another, delivers
+/// to its grain no more, and one stopped before it is due never does.
 pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
@@ -4154,7 +4154,7 @@ pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Bin
         })
         .await
     );
-    time(left, 34, "beat", Stop).await;
+    time(right, 34, "beat", Stop).await;
     binding.sleep(TIMER_PERIOD * 10).await;
     let settled = count(right, 34).await;
     binding.sleep(TIMER_PERIOD * 10).await;
@@ -4163,6 +4163,118 @@ pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Bin
     time(left, 35, "once", Stop).await;
     binding.sleep(TIMER_PERIOD * 20).await;
     assert_eq!(count(right, 35).await, Ok(0), "the stopped timer fired");
+}
+
+/// What a timer started again adds to its counter at each delivery, unlike
+/// the timer it replaces.
+const RESTARTED: u32 = 1000;
+
+/// What counter `key`, on the silo of `client`, gains over `periods` periods
+/// of [`TIMER_PERIOD`], once a timer started again delivered to it and the
+/// deliveries already on their way from the one it replaced landed.
+async fn gained<B: Binding + SpawnLocal>(
+    binding: &B,
+    client: Client<Kit<B>>,
+    key: u32,
+    periods: u32,
+) -> u32 {
+    assert!(
+        eventually(binding, || async {
+            count(client, key).await.is_ok_and(|n| n >= RESTARTED)
+        })
+        .await,
+        "the timer started again never delivered"
+    );
+    binding.sleep(TIMER_PERIOD * 2).await;
+    let before = count(client, key).await;
+    binding.sleep(TIMER_PERIOD * periods).await;
+    let after = count(client, key).await;
+    assert!(
+        before.is_ok() && after.is_ok(),
+        "the counter did not answer"
+    );
+    after.unwrap_or(0).saturating_sub(before.unwrap_or(0))
+}
+
+/// A periodic timer started on one silo and started again on the other, as a
+/// grain that moved between them does, is one timer: only the second start
+/// delivers from then on, once per period.
+pub async fn a_timer_started_again_after_a_move_fires_once<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let beat = |n| adding(TIMER_PERIOD, Some(TIMER_PERIOD), n);
+    time(left, 36, "beat", beat(1)).await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 36).await.is_ok_and(|n| n >= 1)
+        })
+        .await
+    );
+    time(right, 36, "beat", beat(RESTARTED)).await;
+    let periods = 10;
+    let gained = gained(&binding, right, 36, periods).await;
+    assert_eq!(gained % RESTARTED, 0, "the timer started first still fires");
+    assert!(
+        gained / RESTARTED <= periods + 1,
+        "the timer fired more than once per period"
+    );
+}
+
+/// A periodic timer started on one silo is stopped from the other, as by a
+/// grain that moved between them, and delivers no more.
+pub async fn a_timer_stopped_from_another_silo_stops<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(
+        left,
+        37,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 37).await.is_ok_and(|n| n >= 1)
+        })
+        .await
+    );
+    time(right, 37, "beat", Stop).await;
+    binding.sleep(TIMER_PERIOD * 10).await;
+    let settled = count(right, 37).await;
+    binding.sleep(TIMER_PERIOD * 10).await;
+    assert_eq!(count(right, 37).await, settled, "the stopped timer fired");
+}
+
+/// A timer started again from another silo with another period replaces
+/// the first one's schedule wherever it ran: only the new schedule delivers.
+pub async fn a_timer_started_again_replaces_the_schedule<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(
+        left,
+        38,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 38).await.is_ok_and(|n| n >= 1)
+        })
+        .await
+    );
+    let slower = TIMER_PERIOD * 4;
+    time(right, 38, "beat", adding(slower, Some(slower), RESTARTED)).await;
+    let periods = 16;
+    let gained = gained(&binding, right, 38, periods).await;
+    assert_eq!(gained % RESTARTED, 0, "the first schedule still delivers");
+    assert!(
+        gained / RESTARTED <= periods / 4 + 1,
+        "the timer kept the first schedule's period"
+    );
 }
 
 /// Grains subscribed to a stream on either silo hear what either silo
@@ -5682,6 +5794,9 @@ macro_rules! conformance_tests {
             timers_follow_their_grain_to_another_silo,
             periodic_timers_reach_grains_on_other_silos,
             stopped_timers_stay_silent_across_silos,
+            a_timer_started_again_after_a_move_fires_once,
+            a_timer_stopped_from_another_silo_stops,
+            a_timer_started_again_replaces_the_schedule,
             subscribers_hear_items_from_other_silos,
             items_for_unknown_subscribers_are_handed_over_again_when_lost,
             items_for_unknown_subscribers_are_handed_over_again_when_refused,
