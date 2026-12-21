@@ -224,16 +224,17 @@ fn lone_with(
     before: Option<&'static Lone>,
     fanout: Fanout<Chatter, Lone, SendTask>,
 ) -> &'static Lone {
-    lone_spawning(before, fanout, HostConfig::default(), Capacity::Unbounded)
+    let per_task = SiloConfig::default().deliveries_per_task;
+    lone_spawning(before, fanout, HostConfig::default(), per_task)
 }
 
 /// [`lone_with`], whose spawner is hosted with `spawner` and whose topic
-/// backend hands an item to `in_flight` subscribers at once.
+/// backend hands an item to `per_task` subscribers from each task.
 fn lone_spawning(
     before: Option<&'static Lone>,
     fanout: Fanout<Chatter, Lone, SendTask>,
     spawner: HostConfig,
-    in_flight: Capacity,
+    per_task: Capacity,
 ) -> &'static Lone {
     let mut boot = Boot::new();
     let config = HostConfig::default;
@@ -258,7 +259,7 @@ fn lone_spawning(
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
-            .deliveries_in_flight(in_flight)
+            .deliveries_per_task(per_task)
             .build(),
         spawner: shared::spawner(&mut boot, spawner),
         listeners: shared::host_virtual::<Listener, _>(&mut boot, config()),
@@ -392,18 +393,18 @@ async fn a_full_spawner_delays_deliveries_to_subscribers_but_loses_none() {
         HostConfig::builder()
             .mailbox(Capacity::from_const(ROOM))
             .build(),
-        Capacity::Unbounded,
+        Capacity::from_const(3),
     );
     every_subscriber_hears_every_item(Client::new(silo)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subscribers_beyond_the_deliveries_in_flight_still_hear_every_item() {
+async fn subscribers_split_across_tasks_still_hear_every_item() {
     let silo = lone_spawning(
         None,
         Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
         HostConfig::default(),
-        Capacity::from_const(2),
+        Capacity::from_const(3),
     );
     every_subscriber_hears_every_item(Client::new(silo)).await;
 }

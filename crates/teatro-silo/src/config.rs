@@ -45,13 +45,12 @@ pub struct SiloConfig {
     #[builder(default = true)]
     pub delivery_retry_jitter: bool,
     /// How many subscribers of one type the topic backend hands one item to
-    /// at once, retries included; the others wait for one of them to finish.
-    /// A bound caps the memory and work of a publish to many subscribers, but
-    /// once that many subscribers are slow or failing, they hold back the
-    /// rest of the item's subscribers. [`Capacity::Unbounded`] hands it to all
-    /// of them at once.
-    #[builder(default = Capacity::Unbounded)]
-    pub deliveries_in_flight: Capacity,
+    /// from one task. An item for more subscribers is handed out by as many
+    /// tasks as it takes, which run in parallel where the binding allows;
+    /// every subscriber gets it at once either way. [`Capacity::Unbounded`]
+    /// hands it to all of them from a single task.
+    #[builder(default = Capacity::from_const(16))]
+    pub deliveries_per_task: Capacity,
     /// Size of the first buffer a key, message or reply is encoded into
     /// for another silo. Encoding doubles the buffer after each failure
     /// until it reaches the frame limit.
