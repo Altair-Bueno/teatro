@@ -5250,6 +5250,57 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
     assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
 }
 
+/// Messages to a grain retiring from a draining silo beyond what its
+/// mailbox holds wait for room, as for a full mailbox, then, beyond what
+/// may wait for the grain's next location, ask again; each reaches the
+/// grain's next activation once.
+pub async fn messages_beyond_a_retiring_grains_mailbox_arrive_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(20))
+        .build();
+    let (left, right, running) = tight_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        config,
+        Capacity::ONE,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 55;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    let grain = GrainId::<CounterApi>::new(key);
+    let busy = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    let (posted, ()) = join(
+        async {
+            binding.sleep(RETIRING / 4).await;
+            let mut posted = 0;
+            for _ in 0..QUEUED {
+                if right.post_local(&grain, Add(1)).await.is_ok() {
+                    posted += 1;
+                }
+            }
+            posted
+        },
+        async {
+            binding.sleep(RETIRING / 8).await;
+            drain_fully(&running).await;
+        },
+    )
+    .await;
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(posted, QUEUED, "one-way messages were undelivered");
+    assert!(settles_at(&binding, left, key, 4 + QUEUED).await);
+    assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+    assert_eq!(count(left, REFUSED).await, Ok(0));
+}
+
 /// A one-way message taken in for a grain retiring from a draining silo
 /// whose drain's caller stopped waiting for the drain, by dropping its
 /// future, is not lost unseen: the silo's undelivered hooks hear of it.
@@ -8637,6 +8688,7 @@ macro_rules! conformance_tests {
             drains_past_their_window_answer_waiting_senders,
             drains_report_failed_final_saves,
             drains_dropped_early_lose_nothing_unseen,
+            messages_beyond_a_retiring_grains_mailbox_arrive_once,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
