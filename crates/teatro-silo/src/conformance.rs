@@ -1370,6 +1370,36 @@ pub async fn reads_interleave<B: Binding + SpawnLocal>(binding: B) {
     );
 }
 
+/// A read that arrives after the first of a batch has ended still runs
+/// alongside the reads that joined it, and a write waits for all of them.
+pub async fn reads_join_a_batch_until_a_write<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, None);
+    let client = Client::new(silo);
+    assert_eq!(count(client, 1).await, Ok(0));
+    let slow = |after, duration| async move {
+        silo.binding().sleep(Duration::from_millis(after)).await;
+        let duration = Duration::from_millis(duration);
+        ask::<B, CounterApi, _>(client, 1, Slow { duration }).await
+    };
+    let late = async {
+        silo.binding().sleep(Duration::from_millis(80)).await;
+        let started = silo.binding().now();
+        let reply = count(client, 1).await;
+        (reply, silo.binding().now().saturating_sub(started))
+    };
+    let write = async {
+        silo.binding().sleep(Duration::from_millis(100)).await;
+        ask::<B, CounterApi, _>(client, 1, Add(1)).await
+    };
+    let ((short, long), ((late, waited), write)) =
+        join(join(slow(0, 40), slow(10, 300)), join(late, write)).await;
+    assert_eq!((short, long, late, write), (Ok(0), Ok(0), Ok(0), Ok(1)));
+    assert!(
+        waited < Duration::from_millis(150),
+        "read waited {waited:?}"
+    );
+}
+
 /// A grain pinned for every key knows in each read turn which grain it is
 /// asked as, whatever the turns running alongside.
 pub async fn overlapping_reads_know_their_grain<B: Binding + SpawnLocal>(binding: B) {
@@ -4359,6 +4389,7 @@ macro_rules! conformance_tests {
             unreadable_grains_are_never_activated,
             conflicting_saves_discard_the_turn,
             reads_interleave,
+            reads_join_a_batch_until_a_write,
             overlapping_reads_know_their_grain,
             pools_take_one_request_per_member,
             pool_members_outlast_failed_turns,

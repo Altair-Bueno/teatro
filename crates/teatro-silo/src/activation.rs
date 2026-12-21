@@ -42,11 +42,11 @@ macro_rules! flavor {
             use core::future::{Future as _, poll_fn};
             use core::hash::Hash;
             use core::num::NonZeroUsize;
-            use core::pin::pin;
+            use core::pin::{Pin, pin};
             use core::task::Poll;
             use core::time::Duration;
 
-            use futures_util::future::{Either, select};
+            use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, select};
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
             use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
@@ -224,38 +224,78 @@ macro_rules! flavor {
                 S: Silo,
                 R: 'static,
             {
-                let mut running = FuturesUnordered::new();
-                running.push(turn!(silo, first, query_turn(silo, grain, first)));
+                let lone = pin!(turn!(silo, first, query_turn(silo, grain, first)).fuse());
+                let mut running = Reads { lone, joined: None };
                 loop {
                     let next = {
                         let incoming = ChannelsOf::<S>::recv(inbox);
-                        match select(running.next(), incoming).await {
-                            Either::Left((done, _)) => Either::Left(done),
-                            Either::Right((arrived, _)) => Either::Right(arrived),
+                        match select(pin!(running.settle()), incoming).await {
+                            Either::Left(((), _)) => None,
+                            Either::Right((arrived, _)) => Some(arrived),
                         }
                     };
                     match next {
-                        Either::Left(Some(())) => {
-                            if running.is_empty() {
+                        None => {
+                            if running.idle() {
                                 return None;
                             }
                         }
-                        Either::Left(None) => return None,
-                        Either::Right(Some(envelope)) => {
+                        Some(Some(envelope)) => {
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
                                 envelope.sink.fail();
                             } else if G::access(&envelope.request) == Access::Write {
-                                while running.next().await.is_some() {}
+                                running.finish().await;
                                 return Some(envelope);
                             } else {
                                 running.push(turn!(silo, envelope, query_turn(silo, grain, envelope)));
                             }
                         }
-                        Either::Right(None) => {
-                            while running.next().await.is_some() {}
+                        Some(None) => {
+                            running.finish().await;
                             return None;
                         }
+                    }
+                }
+            }
+
+            /// The reads of a batch: the first runs in place, and a
+            /// [`FuturesUnordered`] holds the others only once a second read
+            /// joins while it runs.
+            struct Reads<'a, F> {
+                lone: Pin<&'a mut Fuse<F>>,
+                joined: Option<FuturesUnordered<F>>,
+            }
+
+            impl<F: Future<Output = ()>> Reads<'_, F> {
+                fn idle(&self) -> bool {
+                    self.lone.is_terminated() && self.joined.as_ref().is_none_or(FuturesUnordered::is_empty)
+                }
+
+                fn push(&mut self, read: F) {
+                    if self.lone.is_terminated() {
+                        self.lone.set(read.fuse());
+                    } else {
+                        self.joined.get_or_insert_with(FuturesUnordered::new).push(read);
+                    }
+                }
+
+                async fn settle(&mut self) {
+                    poll_fn(|cx| {
+                        if self.lone.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(());
+                        }
+                        match self.joined.as_mut().map(|joined| joined.poll_next_unpin(cx)) {
+                            Some(Poll::Ready(Some(()))) => Poll::Ready(()),
+                            _ => Poll::Pending,
+                        }
+                    })
+                    .await;
+                }
+
+                async fn finish(&mut self) {
+                    while !self.idle() {
+                        self.settle().await;
                     }
                 }
             }
