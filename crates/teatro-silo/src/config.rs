@@ -155,10 +155,12 @@ pub struct ClusterConfig {
     pub fence_margin: Duration,
     /// How long a message waits, at least, before its silo asks again where
     /// its grain lives, once the silo holding the grain refused it for
-    /// being fenced. The refusal tells when that silo's claims lapse, and
-    /// the message waits until then, then as long again each time the
-    /// directory still names that silo, until another silo takes the grain
-    /// over or the message's own deadline passes.
+    /// being fenced, or could not be reached. A fenced silo's refusal tells
+    /// when its claims lapse, and the message waits until then; it then
+    /// waits as long again each time the directory still names a silo that
+    /// refuses it or cannot be reached, until another silo takes the grain
+    /// over or the message's own deadline passes, or the response timeout
+    /// for a message without one.
     #[builder(default = Duration::from_secs(1))]
     pub fenced_retry: Duration,
     /// How many silos may forward a request whose grain moved on before it

@@ -1230,7 +1230,11 @@ macro_rules! links_side {
                 let silo = self.silo;
                 let boarded = crate::cluster::boards(silo, frame.header.kind).then(|| to.clone());
                 let mut frame = frame;
-                if matches!(fate, teatro::system::Fate::Fenced(_)) && crate::cluster::for_grain(frame.header.kind) {
+                let retried = matches!(
+                    fate,
+                    teatro::system::Fate::Fenced(_) | teatro::system::Fate::Unreachable | teatro::system::Fate::Gone
+                );
+                if retried && crate::cluster::for_grain(frame.header.kind) {
                     frame.header.ttl = frame.header.ttl.or(Some(silo.config().response_timeout));
                 }
                 let aftermath = silo.network().map(|network| {
@@ -1244,8 +1248,8 @@ macro_rules! links_side {
                     let Some(teatro::system::Aftermath { forget, redeliver, lost, retry }) = aftermath else {
                         return;
                     };
-                    if let Some((from, frame, lapse_in)) = retry {
-                        $flavor::retry(silo, from, frame, lapse_in).await;
+                    if let Some((from, frame, wait, loss)) = retry {
+                        $flavor::retry(silo, from, frame, wait, loss).await;
                     }
                     for (from, frame) in forget.into_iter().chain(redeliver) {
                         let _ingress_full = $flavor::to_pinned(

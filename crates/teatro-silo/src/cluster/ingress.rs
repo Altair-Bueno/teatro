@@ -414,13 +414,12 @@ macro_rules! flavor {
                 took(receipt);
             }
 
-            /// [`relay`], whatever becomes of the frame. A frame this silo
-            /// retries counts no forward, and may go back to the silo that
-            /// refused it.
+            /// [`relay`], whatever becomes of the frame: once given up, the
+            /// silo's hooks hear of it, and its outcome comes as none.
             async fn relay_on<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
-                mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
                 hooks: &'static [OnUndelivered<S>],
                 retried: bool,
             ) where
@@ -430,38 +429,76 @@ macro_rules! flavor {
                 let header = frame.header;
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                 let continuation = frame.continuation.clone().filter(|_| header.kind == Kind::Send);
-                let refuse = |loss| {
-                    lose(silo, hooks, header, &origin, loss);
-                    if let Some(continuation) = continuation {
-                        let _ingress_full = route(silo, outcome_frame::<S>(continuation, None, header.trace));
-                    }
+                let Err(loss) = relay_to(silo, from, frame, retried).await else {
+                    return;
                 };
+                lose(silo, hooks, header, &origin, loss);
+                if let Some(continuation) = continuation {
+                    let _ingress_full = route(silo, outcome_frame::<S>(continuation, None, header.trace));
+                }
+                if let Kind::Call(id) = header.kind {
+                    send_frame(silo, origin, answer_frame::<S>(header, id, None)).await;
+                }
+            }
+
+            /// Send `frame` on to the silo the directory names for its
+            /// grain. A frame this silo retries counts no forward, may go
+            /// back to the silo that refused it, and waits while the
+            /// directory or that silo does not answer, until its deadline.
+            async fn relay_to<S>(
+                silo: &'static S,
+                from: PeerOf<S>,
+                mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+                retried: bool,
+            ) -> Result<(), Loss>
+            where
+                S: Silo,
+                $($bounds)*
+            {
+                let header = frame.header;
                 let Some((me, limit)) = silo
                     .network()
                     .map(|network| (network.me.clone(), network.max_forwards))
                 else {
-                    return;
+                    return Ok(());
                 };
                 if header.hops >= limit {
-                    refuse(Loss::Forwarded);
-                    return;
+                    return Err(Loss::Forwarded);
                 }
-                let locate = Locate::new(header.interface, header.version, frame.key.clone());
-                let holder = ask_directory(silo, locate).await.flatten();
-                let Some(holder) = holder.filter(|holder| *holder != me) else {
-                    refuse(Loss::Unserved);
-                    return;
-                };
-                if !retried && header.kind == Kind::Send && header.hops > 0 && holder == from {
-                    refuse(Loss::Lost);
-                    return;
-                }
+                let deadline = header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
+                let until = delivery::until(silo, deadline);
                 if !retried {
                     frame.header.hops += 1;
                 }
-                frame.peer = Some(origin.clone());
-                if !transmit(silo, holder, frame).await {
-                    refuse(Loss::Unreachable);
+                frame.peer = Some(frame.peer.clone().unwrap_or_else(|| from.clone()));
+                loop {
+                    let locate = Locate::new(header.interface, header.version, frame.key.clone());
+                    let holder = match ask_directory(silo, locate).await {
+                        None if retried => {
+                            if crate::delivery::wait_out(silo, Duration::ZERO, until).await {
+                                continue;
+                            }
+                            return Err(Loss::Unreachable);
+                        }
+                        asked => asked.flatten().filter(|holder| *holder != me),
+                    };
+                    let Some(holder) = holder else {
+                        return Err(Loss::Unserved);
+                    };
+                    if !retried {
+                        if header.kind == Kind::Send && header.hops > 0 && holder == from {
+                            return Err(Loss::Lost);
+                        }
+                        return if transmit(silo, holder, frame).await { Ok(()) } else { Err(Loss::Unreachable) };
+                    }
+                    let mut onward = frame.clone();
+                    onward.header.ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
+                    if transmit(silo, holder, onward).await {
+                        return Ok(());
+                    }
+                    if !crate::delivery::wait_out(silo, Duration::ZERO, until).await {
+                        return Err(Loss::Unreachable);
+                    }
                 }
             }
 
@@ -587,7 +624,9 @@ macro_rules! flavor {
                         };
                         (key, value) = match refusal {
                             delivery::Refusal::Remote(holder, at, (request, sink)) if retried => {
-                                if transmit(silo, holder, frame.clone()).await {
+                                let mut onward = frame.clone();
+                                onward.header.ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
+                                if transmit(silo, holder, onward).await {
                                     sink.release();
                                     return took(receipt);
                                 }
@@ -1206,6 +1245,10 @@ macro_rules! flavor {
                                 match (self.inbound.get(&header.interface), header.kind) {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt, retried)), None),
                                     (None, Kind::Send | Kind::Outcome | Kind::NoOutcome) => {
+                                        let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, retried));
+                                        (Some(silo.binding().$method(relaying).is_ok()), None)
+                                    }
+                                    (None, Kind::Call(_)) if retried => {
                                         let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, retried));
                                         (Some(silo.binding().$method(relaying).is_ok()), None)
                                     }

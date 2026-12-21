@@ -466,9 +466,10 @@ macro_rules! delivery {
                 #[cfg(feature = "tracing")]
                 let to = key.clone();
                 let terms = Terms { deadline: None, decode: None };
+                let until = until(silo, None);
                 let mut key = key;
                 let mut request = request;
-                for _attempt in 0..silo.config().resolve_attempts.get() {
+                loop {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
                         routed::<J, S>,
@@ -508,6 +509,9 @@ macro_rules! delivery {
                             evict::<J, S>(silo, at.clone(), peer).await;
                             key = at;
                             request = mail;
+                            if !wait_out(silo, Duration::ZERO, until).await {
+                                break;
+                            }
                         }
                     }
                 }
@@ -517,8 +521,9 @@ macro_rules! delivery {
             }
 
             /// Hand what a fenced activation of the grain `key` still
-            /// queued back to the silo's delivery path, in order: each goes
-            /// to the grain's next activation once its activator knows
+            /// queued back to the silo's delivery path, all at once, so that
+            /// one that cannot go yet holds none of the others back: each
+            /// goes to the grain's next activation once its activator knows
             /// where that is, or is given up once its own deadline, or the
             /// response timeout from now, passed first.
             pub(crate) async fn hand_back<J, S>(
@@ -531,13 +536,11 @@ macro_rules! delivery {
                 $($routed)*
                 $($remote)*
             {
-                let leftovers: alloc::vec::Vec<_> = leftovers
-                    .into_iter()
-                    .map(|envelope| (until(silo, envelope.deadline), envelope))
-                    .collect();
-                for (until, envelope) in leftovers {
-                    hand_on::<J, S>(silo, key.clone(), envelope, until).await;
-                }
+                let handing = leftovers.into_iter().map(|envelope| {
+                    let until = until(silo, envelope.deadline);
+                    hand_on::<J, S>(silo, key.clone(), envelope, until)
+                });
+                futures_util::future::join_all(handing).await;
             }
 
             /// Hand `envelope` on to the grain `key`, asking its activator
@@ -1117,9 +1120,10 @@ macro_rules! delivery {
                 terms.deadline = deadline_of::<S, M>(silo, terms.deadline);
                 #[cfg(feature = "tracing")]
                 let to = key.clone();
+                let until = until(silo, terms.deadline);
                 let mut key = key;
                 let mut value = (msg, sink);
-                for _attempt in 0..silo.config().resolve_attempts.get() {
+                loop {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
                         routed::<J, S>,
@@ -1159,6 +1163,9 @@ macro_rules! delivery {
                             evict::<J, S>(silo, at.clone(), peer).await;
                             key = at;
                             value = (msg, sink);
+                            if !wait_out(silo, Duration::ZERO, until).await {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1320,9 +1327,10 @@ macro_rules! delivery {
                 let deadline = deadline_of::<S, M>(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let terms = Terms { deadline, decode: Some(answered::<S>) };
+                let until = until(silo, deadline);
                 let mut key = key;
                 let mut value = (mail, Sink::calling(sender, answered::<S>));
-                for _attempt in 0..silo.config().resolve_attempts.get() {
+                loop {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
                         routed::<J, S>,
@@ -1351,10 +1359,12 @@ macro_rules! delivery {
                             evict::<J, S>(silo, at.clone(), peer).await;
                             key = at;
                             value = (mail, sink);
+                            if !wait_out(silo, Duration::ZERO, until).await {
+                                return None;
+                            }
                         }
                     }
                 }
-                None
             }
 
             /// Send message `M`, encoded as `payload`, to the grain under the
@@ -1399,18 +1409,18 @@ macro_rules! delivery {
             }
 
             /// Deliver `frame` again, a request that the fenced peer `from`
-            /// refused, once the peer's claims lapsed `lapse_in` from now, or
-            /// once the silo's
-            /// [`fenced_retry`](crate::ClusterConfig::fenced_retry) passed if
-            /// that is later: through the silo's ingress, wherever its grain
-            /// lives then. A frame whose time runs out first is given up: a
-            /// call learns it has no reply, and the silo's undelivered hooks
-            /// hear of anything else.
+            /// refused, or that never reached it, once `wait` passed, or the
+            /// silo's [`fenced_retry`](crate::ClusterConfig::fenced_retry)
+            /// if that is longer: through the silo's ingress, wherever its
+            /// grain lives then. A frame whose time runs out first is given
+            /// up: a call learns it has no reply, and the silo's undelivered
+            /// hooks hear of anything else as `loss`.
             pub(crate) async fn retry<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
-                lapse_in: Duration,
+                wait: Duration,
+                loss: crate::cluster::Loss,
             ) where
                 S: Silo,
                 $($remote)*
@@ -1419,7 +1429,7 @@ macro_rules! delivery {
                 let Some((me, floor)) = silo.network().map(|network| (network.me.clone(), network.fenced_retry)) else {
                     return;
                 };
-                let wait = lapse_in.max(floor);
+                let wait = wait.max(floor);
                 silo.binding().sleep(wait).await;
                 let header = frame.header;
                 let origin = frame.peer.clone().unwrap_or(me);
@@ -1436,7 +1446,7 @@ macro_rules! delivery {
                         let _ingress_full = to_pinned(silo, ingress, (), unanswered, None, internal).await;
                     }
                     (None, _) => {
-                        let lost = Undeliverable { header, origin, loss: crate::cluster::Loss::Fenced };
+                        let lost = Undeliverable { header, origin, loss };
                         let _ingress_full = to_pinned(silo, ingress, (), lost, None, internal).await;
                     }
                 }

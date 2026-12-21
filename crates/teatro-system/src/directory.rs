@@ -74,6 +74,13 @@ pub enum Eligible<B> {
 /// The directory answers [`Lapsed`] when it finds that the lease ended
 /// since the last renewal, and grants another one, so the silo fences its
 /// activations at once.
+///
+/// A directory keeps what the silo claimed for at least the silo's renewal
+/// period past `lease`, counted from when it renewed the lease: a silo
+/// fenced once its lease went unconfirmed lets its activations serve what
+/// they queued until shortly before then, so a directory that let the
+/// claims go sooner would let another silo activate a grain the fenced one
+/// still serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Renew {
     /// How long the lease holds without renewal.
