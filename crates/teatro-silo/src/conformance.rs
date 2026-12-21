@@ -3851,6 +3851,9 @@ struct Tuning {
     ticks: TickLayout,
     /// How many times a topic item is offered.
     delivery_attempts: Capacity,
+    /// Whether each silo keeps the counters' saved state in a store of its
+    /// own, rather than all silos sharing one.
+    per_silo_stores: bool,
 }
 
 impl Tuning {
@@ -3861,6 +3864,7 @@ impl Tuning {
         defer_turns: Capacity::Unbounded,
         ticks: TickLayout::Everywhere,
         delivery_attempts: Capacity::from_const(10),
+        per_silo_stores: false,
     };
 
     /// The settings of a silo tuned so: the suite's response timeout, and
@@ -3925,9 +3929,15 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let cluster = cluster.clone();
         let mut boot = Boot::new();
         let config = HostConfig::default;
-        let counter_store = shared_or(shared.map(|other| &other.counter_store), || {
-            local::pin_all(&mut boot, config(), HeldStore::<B>::new(saves))
-        });
+        let own_counter_store =
+            |boot: &mut Boot<Self>| local::pin_all(boot, config(), HeldStore::<B>::new(saves));
+        let counter_store = if tuning.per_silo_stores {
+            own_counter_store(&mut boot)
+        } else {
+            shared_or(shared.map(|other| &other.counter_store), || {
+                own_counter_store(&mut boot)
+            })
+        };
         let meter_store = shared_or(shared.map(|other| &other.meter_store), || {
             local::pin_all(&mut boot, config(), KitStore::<Meter>::default())
         });
@@ -4371,6 +4381,58 @@ pub async fn drained_silos_hand_their_grains_over<H: Harness>(binding: H::Bindin
     running.drain().await;
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Add(1)).await, Ok(5));
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Activations).await, Ok(2));
+}
+
+/// [`draining_cluster`] of two hosts, each silo keeping the counters' saved
+/// state in a store of its own rather than sharing one.
+fn per_silo_cluster<H: Harness>(binding: H::Binding, idle: Option<Duration>) -> Pair<H::Binding> {
+    let tuning = Tuning {
+        per_silo_stores: true,
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Host);
+    tuned_cluster::<H>(
+        binding,
+        roles,
+        idle,
+        ClusterConfig::default(),
+        tuning,
+        None,
+        None,
+    )
+}
+
+/// With a store of each silo's own, a grain whose silo drained is next
+/// activated on another silo and starts from `Default` there: the state
+/// stays in the store of the silo that drained.
+/// [`drained_silos_hand_their_grains_over`] is the case of a shared store.
+pub async fn memory_stored_grains_start_fresh_after_their_silo_drained<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = per_silo_cluster::<H>(binding, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(right, 6, Add(4)).await, Ok(4));
+    running.drain().await;
+    assert_eq!(ask::<_, CounterApi, _>(left, 6, Add(1)).await, Ok(1));
+    assert_eq!(ask::<_, CounterApi, _>(left, 6, Activations).await, Ok(1));
+}
+
+/// With a store of each silo's own, a grain that idled out is next
+/// activated on the silo that calls it, which has no state for it: it
+/// starts from `Default` there, without any drain. The silo that calls
+/// claims the grain itself (`prefer_local`, the default).
+/// [`retired_grains_move_to_their_next_caller`] is the case of a shared
+/// store.
+pub async fn per_silo_stored_grains_may_start_fresh_after_idling_out<H: Harness>(
+    binding: H::Binding,
+) {
+    let idle = Duration::from_millis(20);
+    let (left, right, _running) = per_silo_cluster::<H>(binding.clone(), Some(idle));
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(right, 9, Add(4)).await, Ok(4));
+    binding.sleep(idle * 10).await;
+    assert_eq!(ask::<_, CounterApi, _>(left, 9, Add(1)).await, Ok(1));
+    assert_eq!(ask::<_, CounterApi, _>(left, 9, Activations).await, Ok(1));
 }
 
 /// Ask the suite's directory, as [`LEFT`], with `msg`.
@@ -6895,6 +6957,8 @@ macro_rules! conformance_tests {
             grains_have_one_activation_across_silos,
             retired_grains_move_to_their_next_caller,
             drained_silos_hand_their_grains_over,
+            memory_stored_grains_start_fresh_after_their_silo_drained,
+            per_silo_stored_grains_may_start_fresh_after_idling_out,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
