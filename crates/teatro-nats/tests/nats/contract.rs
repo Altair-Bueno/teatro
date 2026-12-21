@@ -257,3 +257,31 @@ async fn lookups_spread_among_advertisers(#[future(awt)] nats: Option<Server>) {
         "{seen:?}"
     );
 }
+
+/// A silo that left claims nothing: no claim of its ended session is
+/// written, to linger until the directory's upkeep sweeps it.
+#[rstest]
+#[tokio::test]
+async fn left_silos_write_no_claims(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let mut cluster = Cluster {
+        server,
+        incarnations: 0,
+    };
+    let mut left = cluster.open(1).await;
+    assert_eq!(left.leave().await, Ok(()));
+    let claimed = left.claim(Fingerprint::from(7), b"k").await;
+    assert_eq!(claimed, Err(NoReply));
+    let ledger = jetstream::new(cluster.server.connect().await)
+        .get_stream("teatro-directory")
+        .await
+        .unwrap();
+    let claims: Vec<String> = ledger
+        .info_with_subjects("teatro.directory.claim.>")
+        .await
+        .unwrap()
+        .map(|found| found.unwrap().0)
+        .collect()
+        .await;
+    assert_eq!(claims, Vec::<String>::new());
+}

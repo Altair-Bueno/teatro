@@ -348,6 +348,30 @@ pub async fn left_silos_are_refused<H: DirectoryHarness>(mut cluster: H) {
     assert_eq!(other.locate(tallies(), 1, b"k").await, Ok(None));
 }
 
+/// A silo that left may still release and look grains up, but advertises
+/// nothing again, not even a withdrawal: its advertisements went with it.
+pub async fn left_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let mut other = cluster.open(2).await;
+    for member in [&mut left, &mut other] {
+        let advertised = member
+            .advertise(tallies(), 1, Eligible::AnyKey, LEASE)
+            .await;
+        assert_eq!(advertised, Ok(Ok(())));
+    }
+    assert_eq!(left.claim(tallies(), b"k").await, Ok(Ok(())));
+    assert_eq!(left.leave().await, Ok(()));
+    let withdrawn = left
+        .advertise(tallies(), 1, Eligible::AnyKey, Duration::ZERO)
+        .await;
+    assert_eq!(withdrawn, Err(NoReply));
+    assert_eq!(left.release(tallies(), b"k").await, Ok(()));
+    assert_eq!(
+        left.locate(tallies(), 1, b"k").await,
+        Ok(Some(other.peer()))
+    );
+}
+
 /// Ending a lease that already ended, as a drained silo does after an
 /// operator revoked it, succeeds.
 pub async fn ending_a_lease_already_gone_succeeds<H: DirectoryHarness>(mut cluster: H) {
@@ -428,6 +452,7 @@ macro_rules! directory_scenarios {
             ended_leases_free_their_grains,
             ending_a_lease_already_gone_succeeds,
             left_silos_are_refused,
+            left_silos_only_release_and_look_up,
             restarted_silos_supersede_their_earlier_incarnation,
             claims_outlive_the_last_renewal
         );
