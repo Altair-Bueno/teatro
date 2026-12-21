@@ -22,6 +22,7 @@ use teatro::system::Eligible;
 use teatro::system::Lapsed;
 use teatro::system::Locate;
 use teatro::system::Release;
+use teatro::system::Renew;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
 use teatro_nats::DirectoryConfig;
@@ -98,9 +99,15 @@ impl Member {
     }
 
     /// Advertise once more, past the time advertisements share a renewal.
-    async fn renew(&mut self) -> Result<Result<(), Lapsed>, NoReply> {
+    async fn readvertise(&mut self) -> Result<Result<(), Lapsed>, NoReply> {
         tokio::time::sleep(Duration::from_millis(60)).await;
         self.advertise(1, Eligible::AnyKey, LEASE).await
+    }
+
+    /// Renew, past the time renewals are shared.
+    async fn renew(&mut self) -> Result<Result<(), Lapsed>, NoReply> {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        self.ask(Renew { lease: LEASE }).await
     }
 }
 
@@ -192,7 +199,7 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
     while started.elapsed() < Duration::from_secs(5) {
         renewing = Instant::now();
         assert_eq!(left.renew().await, Ok(Ok(())));
-        assert_eq!(right.renew().await, Ok(Ok(())));
+        assert_eq!(right.readvertise().await, Ok(Ok(())));
         let claimed = right.claim(b"k").await;
         if renewing.elapsed() < Duration::from_millis(2_000) {
             assert_eq!(claimed, Ok(Err(Claimed(LEFT))));
@@ -201,7 +208,7 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
     let silent = Instant::now();
     while right.claim(b"k").await != Ok(Ok(())) {
         assert!(silent.elapsed() < Duration::from_secs(30), "never free");
-        assert_eq!(right.renew().await, Ok(Ok(())));
+        assert_eq!(right.readvertise().await, Ok(Ok(())));
     }
     assert!(
         renewing.elapsed() > Duration::from_millis(2_000),

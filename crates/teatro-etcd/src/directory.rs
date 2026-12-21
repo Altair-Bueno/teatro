@@ -329,7 +329,8 @@ enum Phase {
 /// A lease that ended while etcd stayed reachable, revoked by an operator
 /// or lost with etcd's data, is granted again by the next renewal, which
 /// answers [`Lapsed`] so the silo fences at once. Until then claims fail,
-/// as etcd refuses keys under a lease it does not know.
+/// as etcd refuses keys under a lease it does not know, and advertisements
+/// and withdrawals get no reply: only a renewal starts the new lease.
 ///
 /// Peers of type `P` are written with the codec `C`; keys of type `B`
 /// are the cluster's encoded grain keys.

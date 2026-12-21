@@ -112,9 +112,10 @@ impl Message for Leave {
 /// `version`, for `lease`. The silo advertises again with every [`Renew`];
 /// a zero lease withdraws the advertisement.
 ///
-/// The directory may answer [`Lapsed`] too, when it finds that the silo's
-/// lease ended since the last renewal, so the silo fences its activations
-/// at once.
+/// A silo whose lease lapsed gets no reply to an advertisement, nor to a
+/// withdrawal, whichever directory it asks: only its next [`Renew`] answers
+/// [`Lapsed`], so the silo fences its activations at once, and grants it
+/// another lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advertise<B> {
     /// Interface the silo registered.

@@ -66,6 +66,15 @@ struct Running {
     adverts: BTreeSet<String>,
 }
 
+/// What a renewal does on finding the session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnLapse {
+    /// Start another session, and report [`Lapsed`].
+    Restart,
+    /// Leave the session as it is, and get no reply.
+    Refuse,
+}
+
 impl Session {
     const fn id(&self) -> SessionId {
         match self {
@@ -102,10 +111,11 @@ impl Session {
 ///
 /// A session that expired cannot be renewed. Its silo starts another one
 /// with the next renewal, which answers [`Lapsed`] so the silo fences
-/// at once; until then claims fail. Claims of the old session are void, even
-/// for the silo that made them. A session outlives the silo's own lease by a
-/// margin, so a silo cut off from NATS fences its activations before another
-/// silo may claim them.
+/// at once; until then claims fail, and advertisements and withdrawals get no
+/// reply, as only a renewal starts a session. Claims of the old session are
+/// void, even for the silo that made them. A session outlives the silo's own
+/// lease by a margin, so a silo cut off from NATS fences its activations before
+/// another silo may claim them.
 ///
 /// A silo that finished draining ends its session, instead of letting it
 /// expire, and its directory refuses claims and advertisements from then
@@ -332,9 +342,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         self.ledger.end(id).await
     }
 
-    /// Renew the session, or start another one if it ended. A silo that
-    /// left gets no reply.
-    async fn renew(&mut self) -> Result<Result<(), Lapsed>, NoReply> {
+    /// Renew the session. If it ended, start another one when `lapsed` says
+    /// to, or else get no reply. A silo that left gets no reply.
+    async fn renew(&mut self, lapsed: OnLapse) -> Result<Result<(), Lapsed>, NoReply> {
         let now = self.ledger.now();
         let session = self.session.running_mut()?;
         if now.saturating_sub(session.renewed) < self.coalesce {
@@ -358,6 +368,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 session.sequence = found.sequence;
                 continue;
             }
+            if lapsed == OnLapse::Refuse {
+                return Err(NoReply);
+            }
             self.ledger.end(session.id).await.map_err(unconfirmed)?;
             let started = start(
                 &self.ledger,
@@ -376,8 +389,8 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     }
 
     /// Advertise, or withdraw with a zero lease. A silo that left gets no
-    /// reply, to either, nor does one whose session expired, to a
-    /// withdrawal, until a renewal starts another.
+    /// reply, to either, nor does one whose session expired, until a renewal
+    /// starts another.
     async fn advertise(&mut self, advert: Advertise<Bytes>) -> Result<Result<(), Lapsed>, NoReply>
     where
         P: 'static,
@@ -415,7 +428,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 .ok();
             return Ok(Ok(()));
         }
-        let renewal = self.renew().await?;
+        let renewal = self.renew(OnLapse::Refuse).await?;
         let session = self.session.running_mut()?;
         let subject = subject(&self.ledger, session.id);
         if !session.adverts.contains(&subject) {
@@ -571,7 +584,7 @@ duplicate! {
         shared_bounds
     {
         async fn handle(&mut self, _: Renew, _: &mut X) -> Result<Result<(), Lapsed>, NoReply> {
-            self.renew().await
+            self.renew(OnLapse::Restart).await
         }
     }
 
