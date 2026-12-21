@@ -1481,3 +1481,54 @@ mod tls {
         assert_eq!(ask(right, 7, Bump { by: 3 }).await, Ok(3));
     }
 }
+
+/// A fenced silo's refusal crosses gRPC with how long until its claims
+/// lapse: a call sent to it meanwhile waits, asking again, and reaches the
+/// grain's next activation once the silo renewed its lease and claimed the
+/// grain again, rather than getting no reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_to_a_fenced_silo_wait_for_the_next_activation() {
+    let cluster = || {
+        ClusterConfig::builder()
+            .renew_every(Duration::from_millis(500))
+            .fence_margin(Duration::ZERO)
+            .fenced_retry(Duration::from_millis(20))
+            .build()
+    };
+    let (left_ear, right_ear) = (listener(), listener());
+    let (left, left_boot) = build_with(
+        left_ear.me().clone(),
+        false,
+        None,
+        &localhost(),
+        None,
+        HostConfig::default(),
+        cluster(),
+    );
+    let (right, right_boot) = build_with(
+        right_ear.me().clone(),
+        true,
+        Some(left),
+        &localhost(),
+        None,
+        HostConfig::default(),
+        cluster(),
+    );
+    let _left = serve(left, left_boot, left_ear);
+    let right = serve(right, right_boot, right_ear);
+    let left = Client::new(left);
+    assert!(
+        advertised(left, &anyone()).await,
+        "no silo advertised tallies"
+    );
+    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Ok(1));
+    right.fencer().fence();
+    let asked = Instant::now();
+    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Ok(2));
+    assert!(
+        asked.elapsed() >= Duration::from_millis(20),
+        "the call was not refused: {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(ask(left, 3, Read).await, Ok((2, 2)));
+}

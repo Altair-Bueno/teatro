@@ -16,6 +16,7 @@ use teatro::system::Loss;
 use teatro::system::Transmit;
 use teatro_nats::LinkConfig;
 use teatro_nats::Peer;
+use teatro_silo::ClusterConfig;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::directory::RegistryApi;
@@ -294,4 +295,52 @@ async fn links_recover_from_losing_nats(#[future(awt)] nats: Option<Server>) {
         "{:?}",
         ask(right.client, 5, Read {}).await
     );
+}
+
+/// A fenced silo's refusal crosses NATS with how long until its claims
+/// lapse: a call sent to it meanwhile waits, asking again, and reaches the
+/// grain's next activation once the silo renewed its lease and claimed the
+/// grain again, rather than getting no reply.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_to_a_fenced_silo_wait_for_the_next_activation(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let cluster = || {
+        Some(
+            ClusterConfig::builder()
+                .frame_limit(4 << 20)
+                .renew_every(Duration::from_millis(500))
+                .fence_margin(Duration::ZERO)
+                .fenced_retry(Duration::from_millis(20))
+                .build(),
+        )
+    };
+    let left = Box::pin(start(
+        &server,
+        Plan {
+            cluster: cluster(),
+            ..Plan::default()
+        },
+    ))
+    .await;
+    let right = Box::pin(start(
+        &server,
+        Plan {
+            hosts: true,
+            shared: Some(left.silo),
+            cluster: cluster(),
+            ..Plan::default()
+        },
+    ))
+    .await;
+    assert!(eventually(|| async { ask(left.client, 3, bump(1)).await == Ok(1) }).await);
+    right.fencer().fence();
+    let asked = Instant::now();
+    assert_eq!(ask(left.client, 3, bump(1)).await, Ok(2));
+    assert!(
+        asked.elapsed() >= Duration::from_millis(20),
+        "the call was not refused: {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(ask(left.client, 3, Read {}).await, Ok((2, 0)));
 }

@@ -45,6 +45,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Fencer;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -200,6 +201,11 @@ pub(crate) struct Started {
 }
 
 impl Started {
+    /// What fences the silo.
+    pub(crate) fn fencer(&self) -> Fencer<Node> {
+        self.running.fencer()
+    }
+
     /// Start delivering reminders; they stop with the sender.
     pub(crate) fn remind(&mut self) -> oneshot::Sender<()> {
         let (stop, stopped) = oneshot::channel();
