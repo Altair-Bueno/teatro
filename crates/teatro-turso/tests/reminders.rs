@@ -16,9 +16,6 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use duplicate::duplicate;
-use futures_executor::LocalPool;
-use futures_executor::ThreadPool;
-use futures_executor::block_on;
 use rstest::fixture;
 use rstest::rstest;
 use serde::Deserialize;
@@ -70,8 +67,6 @@ use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
-use teatro_silo::Spawn as _;
-use teatro_silo::SpawnLocal as _;
 use teatro_silo::conformance::KitClaims;
 use teatro_silo::conformance::KitClaimsApi;
 use teatro_silo::conformance::KitDirectory;
@@ -79,9 +74,9 @@ use teatro_silo::conformance::KitLink;
 use teatro_silo::conformance::KitPeer;
 use teatro_silo::local;
 use teatro_silo::shared;
-use teatro_std::Local;
-use teatro_std::StdChannels;
-use teatro_std::Threads;
+use teatro_tokio::StdChannels;
+use teatro_tokio::Tokio;
+use teatro_tokio::TokioLocal;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
@@ -318,8 +313,8 @@ impl Cluster for Wire {
 duplicate! {
 [
     silo_type binding_type task_type;
-    [Pool] [Threads] [SendTask];
-    [Lone] [Local] [LocalTask];
+    [Pool] [Tokio] [SendTask];
+    [Lone] [TokioLocal] [LocalTask];
 ]
 /// A silo alone in its cluster, keeping tallies and their reminders in
 /// SQLite.
@@ -378,14 +373,19 @@ struct Databases {
 
 /// The databases in `files`, opened once per test so silos started one
 /// after the other share them.
-fn database(files: &Scratch) -> Databases {
+async fn database(files: &Scratch) -> Databases {
     let open = |name: &str| {
         let path = files.path().join(name);
-        block_on(turso::Builder::new_local(path.to_str().unwrap()).build()).unwrap()
+        async move {
+            turso::Builder::new_local(path.to_str().unwrap())
+                .build()
+                .await
+                .unwrap()
+        }
     };
     Databases {
-        grains: open("grains.db"),
-        reminders: open("reminders.db"),
+        grains: open("grains.db").await,
+        reminders: open("reminders.db").await,
     }
 }
 
@@ -429,7 +429,7 @@ impl Started {
         };
         let silo = self.silo;
         let run: SendTask = Box::pin(firings.run(silo, shutdown));
-        assert!(self.silo.binding().spawn(run).is_ok());
+        let _detached = self.silo.binding().spawn(run);
         Reminding { _stop: stop }
     }
 
@@ -517,7 +517,7 @@ async fn start(
     clock: Option<Duration>,
     settings: &ReminderConfig,
 ) -> Started {
-    let binding = Threads::new(ThreadPool::new().unwrap());
+    let binding = Tokio::current().unwrap();
     let table = ReminderTable::new(&database.reminders, &ReminderTableConfig::default())
         .await
         .unwrap();
@@ -535,9 +535,9 @@ async fn start(
     let joining = Joining {
         me: ME,
         codec: Postcard,
-        entropy: teatro_std::entropy,
+        entropy: teatro_tokio::entropy,
         config: ClusterConfig::default(),
-        links: shared::pin_all(&mut boot, config(), KitLink::<Threads>::new(ME, vec![])),
+        links: shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(ME, vec![])),
         directory: shared::pin_all(&mut boot, config(), KitDirectory::new(ME)),
     };
     let network = shared::network(&mut boot, joining);
@@ -598,175 +598,168 @@ const fn millis(millis: u64) -> Duration {
 }
 
 #[rstest]
-fn one_shots_fire_once(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let mut silo = start(&database, None, &hasty()).await;
-        let _reminding = silo.remind();
-        let armed = Instant::now();
-        silo.arm(Schedule::Once(millis(300)), 1, 0).await;
-        assert!(silo.counts(1).await);
-        assert!(armed.elapsed() >= millis(300), "{:?}", armed.elapsed());
-        silo.sleep(millis(500)).await;
-        assert_eq!(silo.count().await, 1);
-        assert!(
-            silo.eventually(|| async { stored(&database).await == 0 })
-                .await
-        );
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_shots_fire_once(files: Scratch) {
+    let database = database(&files).await;
+    let mut silo = start(&database, None, &hasty()).await;
+    let _reminding = silo.remind();
+    let armed = Instant::now();
+    silo.arm(Schedule::Once(millis(300)), 1, 0).await;
+    assert!(silo.counts(1).await);
+    assert!(armed.elapsed() >= millis(300), "{:?}", armed.elapsed());
+    silo.sleep(millis(500)).await;
+    assert_eq!(silo.count().await, 1);
+    assert!(
+        silo.eventually(|| async { stored(&database).await == 0 })
+            .await
+    );
 }
 
 #[rstest]
-fn periodic_reminders_fire_until_forgotten(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let mut silo = start(&database, None, &hasty()).await;
-        let _reminding = silo.remind();
-        silo.arm(Schedule::Every(millis(100)), 1, 0).await;
-        assert!(silo.eventually(|| async { silo.count().await >= 3 }).await);
-        assert_eq!(silo.ask(Disarm {}).await, Ok(true));
-        silo.sleep(Duration::from_secs(1)).await;
-        let forgotten = silo.count().await;
-        silo.sleep(millis(500)).await;
-        assert_eq!(silo.count().await, forgotten);
-        assert_eq!(stored(&database).await, 0);
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_reminders_fire_until_forgotten(files: Scratch) {
+    let database = database(&files).await;
+    let mut silo = start(&database, None, &hasty()).await;
+    let _reminding = silo.remind();
+    silo.arm(Schedule::Every(millis(100)), 1, 0).await;
+    assert!(silo.eventually(|| async { silo.count().await >= 3 }).await);
+    assert_eq!(silo.ask(Disarm {}).await, Ok(true));
+    silo.sleep(Duration::from_secs(1)).await;
+    let forgotten = silo.count().await;
+    silo.sleep(millis(500)).await;
+    assert_eq!(silo.count().await, forgotten);
+    assert_eq!(stored(&database).await, 0);
 }
 
 #[rstest]
-fn registering_again_replaces_the_reminder(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let mut silo = start(&database, None, &hasty()).await;
-        silo.arm(Schedule::Once(Duration::ZERO), 100, 0).await;
-        assert_eq!(stored(&database).await, 1);
-        silo.arm(Schedule::Once(millis(100)), 1, 0).await;
-        assert_eq!(stored(&database).await, 1);
-        let _reminding = silo.remind();
-        assert!(silo.counts(1).await, "{}", silo.count().await);
-        silo.sleep(millis(300)).await;
-        assert_eq!(silo.count().await, 1);
-        assert!(
-            silo.eventually(|| async { stored(&database).await == 0 })
-                .await
-        );
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registering_again_replaces_the_reminder(files: Scratch) {
+    let database = database(&files).await;
+    let mut silo = start(&database, None, &hasty()).await;
+    silo.arm(Schedule::Once(Duration::ZERO), 100, 0).await;
+    assert_eq!(stored(&database).await, 1);
+    silo.arm(Schedule::Once(millis(100)), 1, 0).await;
+    assert_eq!(stored(&database).await, 1);
+    let _reminding = silo.remind();
+    assert!(silo.counts(1).await, "{}", silo.count().await);
+    silo.sleep(millis(300)).await;
+    assert_eq!(silo.count().await, 1);
+    assert!(
+        silo.eventually(|| async { stored(&database).await == 0 })
+            .await
+    );
 }
 
 #[rstest]
-fn reminders_schedules_cannot_express_are_refused(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let silo = start(&database, None, &hasty()).await;
-        for schedule in [
-            Schedule::Every(Duration::from_micros(1_500)),
-            Schedule::Every(Duration::from_micros(500)),
-            Schedule::Every(Duration::ZERO),
-            Schedule::Once(Duration::MAX),
-        ] {
-            let bump = Bump { by: 1, failures: 0 };
-            assert_eq!(silo.ask(Arm { schedule, bump }).await, Ok(false));
-        }
-        assert_eq!(silo.ask(ArmUnknown {}).await, Ok(false));
-        assert_eq!(stored(&database).await, 0);
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_schedules_cannot_express_are_refused(files: Scratch) {
+    let database = database(&files).await;
+    let silo = start(&database, None, &hasty()).await;
+    for schedule in [
+        Schedule::Every(Duration::from_micros(1_500)),
+        Schedule::Every(Duration::from_micros(500)),
+        Schedule::Every(Duration::ZERO),
+        Schedule::Once(Duration::MAX),
+    ] {
+        let bump = Bump { by: 1, failures: 0 };
+        assert_eq!(silo.ask(Arm { schedule, bump }).await, Ok(false));
+    }
+    assert_eq!(silo.ask(ArmUnknown {}).await, Ok(false));
+    assert_eq!(stored(&database).await, 0);
 }
 
 #[rstest]
-fn reminders_are_delivered_again_until_the_grain_answers(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let mut silo = start(&database, None, &hasty()).await;
-        let _reminding = silo.remind();
-        silo.arm(Schedule::Once(Duration::ZERO), 1, 3).await;
-        assert!(silo.counts(1).await);
-        assert_eq!(silo.ask(Read {}).await, Ok((1, 3)));
-        assert!(
-            silo.eventually(|| async { stored(&database).await == 0 })
-                .await
-        );
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_are_delivered_again_until_the_grain_answers(files: Scratch) {
+    let database = database(&files).await;
+    let mut silo = start(&database, None, &hasty()).await;
+    let _reminding = silo.remind();
+    silo.arm(Schedule::Once(Duration::ZERO), 1, 3).await;
+    assert!(silo.counts(1).await);
+    assert_eq!(silo.ask(Read {}).await, Ok((1, 3)));
+    assert!(
+        silo.eventually(|| async { stored(&database).await == 0 })
+            .await
+    );
 }
 
 #[rstest]
-fn reminders_are_given_up_after_the_last_attempt(files: Scratch) {
-    let database = database(&files);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_are_given_up_after_the_last_attempt(files: Scratch) {
+    let database = database(&files).await;
     let settings = ReminderConfig::builder()
         .retry_every(millis(50))
         .delivery_attempts(Capacity::from_const(2))
         .build();
-    block_on(async {
-        let mut silo = start(&database, None, &settings).await;
-        let _reminding = silo.remind();
-        silo.arm(Schedule::Once(Duration::ZERO), 1, u32::MAX).await;
-        let failed = || async { silo.ask(Read {}).await == Ok((0, 2)) };
-        assert!(silo.eventually(failed).await);
-        assert!(
-            silo.eventually(|| async { stored(&database).await == 0 })
-                .await
-        );
-        silo.sleep(millis(300)).await;
-        assert!(failed().await, "delivered after it was given up");
-    });
+    let mut silo = start(&database, None, &settings).await;
+    let _reminding = silo.remind();
+    silo.arm(Schedule::Once(Duration::ZERO), 1, u32::MAX).await;
+    let failed = || async { silo.ask(Read {}).await == Ok((0, 2)) };
+    assert!(silo.eventually(failed).await);
+    assert!(
+        silo.eventually(|| async { stored(&database).await == 0 })
+            .await
+    );
+    silo.sleep(millis(300)).await;
+    assert!(failed().await, "delivered after it was given up");
 }
 
 /// A periodic reminder given up waits for its next period instead.
 #[rstest]
-fn periodic_reminders_given_up_keep_their_pace(files: Scratch) {
-    let database = database(&files);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_reminders_given_up_keep_their_pace(files: Scratch) {
+    let database = database(&files).await;
     let settings = ReminderConfig::builder()
         .retry_every(millis(10))
         .delivery_attempts(Capacity::from_const(1))
         .build();
-    block_on(async {
-        let mut silo = start(&database, None, &settings).await;
-        let _reminding = silo.remind();
-        silo.arm(Schedule::Every(millis(100)), 1, 2).await;
-        let paced = || async {
-            silo.ask(Read {})
-                .await
-                .is_ok_and(|(count, failures)| count >= 1 && failures == 2)
-        };
-        assert!(silo.eventually(paced).await);
-        assert_eq!(stored(&database).await, 1);
-    });
+    let mut silo = start(&database, None, &settings).await;
+    let _reminding = silo.remind();
+    silo.arm(Schedule::Every(millis(100)), 1, 2).await;
+    let paced = || async {
+        silo.ask(Read {})
+            .await
+            .is_ok_and(|(count, failures)| count >= 1 && failures == 2)
+    };
+    assert!(silo.eventually(paced).await);
+    assert_eq!(stored(&database).await, 1);
 }
 
 /// The silo that registered the reminder stops before it is due; one
 /// started later on the same database delivers it.
 #[rstest]
-fn reminders_outlive_the_silo_that_registered_them(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let registrar = start(&database, None, &hasty()).await;
-        registrar.arm(Schedule::Once(millis(100)), 1, 0).await;
-        registrar.running.drain().await;
-        let mut survivor = start(&database, None, &hasty()).await;
-        let _reminding = survivor.remind();
-        assert!(survivor.counts(1).await);
-        assert!(
-            survivor
-                .eventually(|| async { stored(&database).await == 0 })
-                .await
-        );
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_outlive_the_silo_that_registered_them(files: Scratch) {
+    let database = database(&files).await;
+    let registrar = start(&database, None, &hasty()).await;
+    registrar.arm(Schedule::Once(millis(100)), 1, 0).await;
+    registrar.running.drain().await;
+    let mut survivor = start(&database, None, &hasty()).await;
+    let _reminding = survivor.remind();
+    assert!(survivor.counts(1).await);
+    assert!(
+        survivor
+            .eventually(|| async { stored(&database).await == 0 })
+            .await
+    );
 }
 
 /// The silo that registered the reminder stops and every handle on the
 /// database files is dropped; a silo started on the files opened again
 /// from disk delivers the one-shot, once.
 #[rstest]
-fn one_shots_survive_reopening_the_database_files(files: Scratch) {
-    let first_files = database(&files);
-    block_on(async {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_shots_survive_reopening_the_database_files(files: Scratch) {
+    let first_files = database(&files).await;
+    {
         let registrar = start(&first_files, None, &hasty()).await;
         registrar.arm(Schedule::Once(millis(100)), 1, 0).await;
         assert_eq!(stored(&first_files).await, 1);
         registrar.running.drain().await;
-    });
+    }
     drop(first_files);
-    let reopened = database(&files);
-    block_on(async {
+    let reopened = database(&files).await;
+    {
         assert_eq!(stored(&reopened).await, 1);
         let mut survivor = start(&reopened, None, &hasty()).await;
         let _reminding = survivor.remind();
@@ -778,26 +771,27 @@ fn one_shots_survive_reopening_the_database_files(files: Scratch) {
                 .eventually(|| async { stored(&reopened).await == 0 })
                 .await
         );
-    });
+    }
 }
 
 /// The same for a periodic reminder: the missed periods collapse into one
 /// late delivery, and the reminder keeps its pace.
 #[rstest]
-fn periodic_reminders_survive_reopening_the_database_files(files: Scratch) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_reminders_survive_reopening_the_database_files(files: Scratch) {
     const HOUR: Duration = Duration::from_hours(1);
-    let first_files = database(&files);
+    let first_files = database(&files).await;
     let start_of_day = Duration::from_hours(500_000);
-    let registered = block_on(async {
+    let registered = {
         let first = start(&first_files, Some(start_of_day), &hasty()).await;
         first.arm(Schedule::Every(HOUR), 1, 0).await;
         let registered = slot(&first_files).await;
         first.running.drain().await;
         registered
-    });
+    };
     drop(first_files);
-    let reopened = database(&files);
-    block_on(async {
+    let reopened = database(&files).await;
+    {
         assert_eq!(slot(&reopened).await, registered);
         let later = start_of_day + HOUR * 7 / 2;
         let mut second = start(&reopened, Some(later), &hasty()).await;
@@ -807,213 +801,206 @@ fn periodic_reminders_survive_reopening_the_database_files(files: Scratch) {
         assert_eq!(second.count().await, 1, "missed periods did not collapse");
         let three_hours = i64::try_from((HOUR * 3).as_millis()).unwrap();
         assert_eq!(slot(&reopened).await, registered + three_hours);
-    });
+    }
 }
 
 /// The test takes the firing as a silo would, and never settles it, as if
 /// that silo stopped while delivering it.
 #[rstest]
-fn firings_held_by_a_silo_that_stopped_are_delivered_again(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let mut silo = start(&database, None, &hasty()).await;
-        silo.arm(Schedule::Once(Duration::ZERO), 1, 0).await;
-        let _held = silo.take(millis(3_000)).await;
-        let _reminding = silo.remind();
-        silo.sleep(millis(300)).await;
-        assert_eq!(silo.count().await, 0, "delivered while another held it");
-        assert!(silo.counts(1).await);
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn firings_held_by_a_silo_that_stopped_are_delivered_again(files: Scratch) {
+    let database = database(&files).await;
+    let mut silo = start(&database, None, &hasty()).await;
+    silo.arm(Schedule::Once(Duration::ZERO), 1, 0).await;
+    let _held = silo.take(millis(3_000)).await;
+    let _reminding = silo.remind();
+    silo.sleep(millis(300)).await;
+    assert_eq!(silo.count().await, 0, "delivered while another held it");
+    assert!(silo.counts(1).await);
 }
 
 /// The reminder is removed and registered again while a firing of it is
 /// under way: settling that firing leaves the new one alone.
 #[rstest]
-fn firings_of_reminders_registered_again_settle_nothing(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let silo = start(&database, None, &hasty()).await;
-        silo.arm(Schedule::Once(Duration::ZERO), 1, 0).await;
-        let held = silo.take(millis(3_000)).await;
-        assert_eq!(silo.ask(Disarm {}).await, Ok(true));
-        assert_eq!(stored(&database).await, 0);
-        silo.arm(Schedule::Once(Duration::from_hours(1)), 1, 0)
-            .await;
-        silo.settle(held).await;
-        assert_eq!(stored(&database).await, 1);
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn firings_of_reminders_registered_again_settle_nothing(files: Scratch) {
+    let database = database(&files).await;
+    let silo = start(&database, None, &hasty()).await;
+    silo.arm(Schedule::Once(Duration::ZERO), 1, 0).await;
+    let held = silo.take(millis(3_000)).await;
+    assert_eq!(silo.ask(Disarm {}).await, Ok(true));
+    assert_eq!(stored(&database).await, 0);
+    silo.arm(Schedule::Once(Duration::from_hours(1)), 1, 0)
+        .await;
+    silo.settle(held).await;
+    assert_eq!(stored(&database).await, 1);
 }
 
 /// The turn takes longer than a silo may hold a firing without a word.
 #[rstest]
-fn slow_turns_are_not_delivered_again(files: Scratch) {
-    let database = database(&files);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_turns_are_not_delivered_again(files: Scratch) {
+    let database = database(&files).await;
     let settings = ReminderConfig::builder()
         .ack_wait(Duration::from_secs(1))
         .retry_every(millis(50))
         .build();
-    block_on(async {
-        let mut silo = start(&database, None, &settings).await;
-        let _reminding = silo.remind();
-        let nap = Nap { millis: 2_500 };
-        assert_eq!(silo.ask(ArmNap { nap }).await, Ok(true));
-        assert!(silo.counts(1).await);
-        assert!(
-            silo.eventually(|| async { stored(&database).await == 0 })
-                .await
-        );
-        silo.sleep(millis(1_500)).await;
-        assert_eq!(silo.count().await, 1);
-    });
+    let mut silo = start(&database, None, &settings).await;
+    let _reminding = silo.remind();
+    let nap = Nap { millis: 2_500 };
+    assert_eq!(silo.ask(ArmNap { nap }).await, Ok(true));
+    assert!(silo.counts(1).await);
+    assert!(
+        silo.eventually(|| async { stored(&database).await == 0 })
+            .await
+    );
+    silo.sleep(millis(1_500)).await;
+    assert_eq!(silo.count().await, 1);
 }
 
 /// What periods missed while no silo ran turn into: one late delivery, and
 /// then the reminder's own pace. The second silo's clock starts three and a
 /// half hours after the first one's.
 #[rstest]
-fn periodic_reminders_catch_up_once_after_downtime(files: Scratch) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_reminders_catch_up_once_after_downtime(files: Scratch) {
     const HOUR: Duration = Duration::from_hours(1);
-    let database = database(&files);
+    let database = database(&files).await;
     let start_of_day = Duration::from_hours(500_000);
-    block_on(async {
-        let first = start(&database, Some(start_of_day), &hasty()).await;
-        first.arm(Schedule::Every(HOUR), 1, 0).await;
-        let registered = slot(&database).await;
-        first.running.drain().await;
-        let later = start_of_day + HOUR * 7 / 2;
-        let mut second = start(&database, Some(later), &hasty()).await;
-        let _reminding = second.remind();
-        assert!(second.counts(1).await);
-        second.sleep(millis(300)).await;
-        assert_eq!(second.count().await, 1, "missed periods did not collapse");
-        let three_hours = i64::try_from((HOUR * 3).as_millis()).unwrap();
-        assert_eq!(slot(&database).await, registered + three_hours);
-    });
+    let first = start(&database, Some(start_of_day), &hasty()).await;
+    first.arm(Schedule::Every(HOUR), 1, 0).await;
+    let registered = slot(&database).await;
+    first.running.drain().await;
+    let later = start_of_day + HOUR * 7 / 2;
+    let mut second = start(&database, Some(later), &hasty()).await;
+    let _reminding = second.remind();
+    assert!(second.counts(1).await);
+    second.sleep(millis(300)).await;
+    assert_eq!(second.count().await, 1, "missed periods did not collapse");
+    let three_hours = i64::try_from((HOUR * 3).as_millis()).unwrap();
+    assert_eq!(slot(&database).await, registered + three_hours);
 }
 
 /// A grain reminds itself of a message of an interface only it implements:
 /// the silo decodes it into the grain's mailbox when it fires, and delivers
 /// it again until the grain answers.
 #[rstest]
-fn reminders_deliver_messages_only_their_grain_takes(files: Scratch) {
-    let database = database(&files);
-    block_on(async {
-        let mut silo = start(&database, None, &hasty()).await;
-        let _reminding = silo.remind();
-        let arm = ArmChime {
-            schedule: Schedule::Once(Duration::ZERO),
-            by: 3,
-            failures: 1,
-        };
-        assert_eq!(silo.ask(arm).await, Ok(true));
-        assert!(silo.counts(3).await);
-        assert_eq!(silo.ask(Read {}).await, Ok((3, 1)));
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_deliver_messages_only_their_grain_takes(files: Scratch) {
+    let database = database(&files).await;
+    let mut silo = start(&database, None, &hasty()).await;
+    let _reminding = silo.remind();
+    let arm = ArmChime {
+        schedule: Schedule::Once(Duration::ZERO),
+        by: 3,
+        failures: 1,
+    };
+    assert_eq!(silo.ask(arm).await, Ok(true));
+    assert!(silo.counts(3).await);
+    assert_eq!(silo.ask(Read {}).await, Ok((3, 1)));
 }
 
 /// A reminder's message keeps its time to live: one that expired before
 /// its turn is never handled, however often it is delivered.
 #[rstest]
-fn reminders_of_expired_messages_are_not_handled(files: Scratch) {
-    let database = database(&files);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reminders_of_expired_messages_are_not_handled(files: Scratch) {
+    let database = database(&files).await;
     let settings = ReminderConfig::builder()
         .retry_every(millis(50))
         .delivery_attempts(Capacity::from_const(2))
         .build();
-    block_on(async {
-        let mut silo = start(&database, None, &settings).await;
-        let _reminding = silo.remind();
-        assert_eq!(silo.ask(ArmLapse {}).await, Ok(true));
-        assert!(
-            silo.eventually(|| async { stored(&database).await == 0 })
-                .await
-        );
-        silo.sleep(millis(300)).await;
-        assert_eq!(silo.count().await, 0, "handled after it expired");
-    });
+    let mut silo = start(&database, None, &settings).await;
+    let _reminding = silo.remind();
+    assert_eq!(silo.ask(ArmLapse {}).await, Ok(true));
+    assert!(
+        silo.eventually(|| async { stored(&database).await == 0 })
+            .await
+    );
+    silo.sleep(millis(300)).await;
+    assert_eq!(silo.count().await, 0, "handled after it expired");
 }
 
 /// A silo keeping its grains on one thread registers and delivers
 /// reminders too.
 #[rstest]
-fn silos_on_one_thread_are_reminded_until_they_forget(files: Scratch) {
-    let database = database(&files);
-    let mut pool = LocalPool::new();
-    let binding = Local::new(pool.spawner());
+#[tokio::test]
+async fn silos_on_one_thread_are_reminded_until_they_forget(files: Scratch) {
+    let database = database(&files).await;
+    let binding = TokioLocal::current().unwrap();
     let settings = hasty();
-    let silo = pool.run_until(async {
-        let grains = Database::new(&database.grains, &DatabaseConfig::default())
-            .await
-            .unwrap();
-        let table = ReminderTable::new(&database.reminders, &ReminderTableConfig::default())
-            .await
-            .unwrap();
-        let known = Known::<TallyApi, Lone, LocalDelivery>::default().knowing::<Bump, _>();
-        let clock = WallClock::system(&binding);
-        let (reminders, firings) = teatro_turso::reminders(Postcard, clock, known, &settings);
-        let store = TursoStore::new(Postcard, &TursoConfig::default());
-        let mut boot = Boot::new();
-        let config = HostConfig::default;
-        let joining = Joining {
-            me: ME,
-            codec: Postcard,
-            entropy: teatro_std::entropy,
-            config: ClusterConfig::default(),
-            links: local::pin_all(&mut boot, config(), KitLink::<Local>::new(ME, vec![])),
-            directory: local::pin_all(&mut boot, config(), KitDirectory::new(ME)),
-        };
-        let network = local::network(&mut boot, joining);
-        let silo: &'static Lone = Box::leak(Box::new(Lone {
-            binding: binding.clone(),
-            config: SiloConfig::default(),
-            network: Some(network),
-            spawner: local::spawner(&mut boot, config()),
-            databases: local::pin_all(&mut boot, config(), grains),
-            tables: local::pin_all(&mut boot, config(), table),
-            tallies: local::host_virtual::<Tally, _>(&mut boot, config()),
-            tally_store: local::pin_all(&mut boot, config(), store.grain()),
-            reminders: local::pin_all(&mut boot, config(), reminders),
-            claims: local::pin_all(&mut boot, config(), KitClaims::default()),
-        }));
-        let _running = boot.start(silo).unwrap();
-        let run: LocalTask = Box::pin(firings.run(silo, core::future::pending()));
-        assert!(binding.spawn_local(run).is_ok());
-        silo
-    });
-    let client = Client::new(silo);
-    let to = &GrainId::<TallyApi>::new(KEY);
-    let read = || async move {
-        let awaiting = client
-            .request_local(to, Read {})
-            .await
-            .map_err(|_| NoReply)?;
-        awaiting.reply().await
-    };
-    pool.run_until(async {
-        let arm = Arm {
-            schedule: Schedule::Every(millis(100)),
-            bump: Bump { by: 1, failures: 1 },
-        };
-        let armed = client.request_local(to, arm).await.map_err(|_| NoReply);
-        assert_eq!(armed.unwrap().reply().await, Ok(true));
-        let mut reminded = false;
-        for _ in 0..250 {
-            if read().await.is_ok_and(|(count, _)| count >= 2) {
-                reminded = true;
-                break;
+    binding
+        .run_until(async {
+            let grains = Database::new(&database.grains, &DatabaseConfig::default())
+                .await
+                .unwrap();
+            let table = ReminderTable::new(&database.reminders, &ReminderTableConfig::default())
+                .await
+                .unwrap();
+            let known = Known::<TallyApi, Lone, LocalDelivery>::default().knowing::<Bump, _>();
+            let clock = WallClock::system(&binding);
+            let (reminders, firings) = teatro_turso::reminders(Postcard, clock, known, &settings);
+            let store = TursoStore::new(Postcard, &TursoConfig::default());
+            let mut boot = Boot::new();
+            let config = HostConfig::default;
+            let joining = Joining {
+                me: ME,
+                codec: Postcard,
+                entropy: teatro_tokio::entropy,
+                config: ClusterConfig::default(),
+                links: local::pin_all(&mut boot, config(), KitLink::<TokioLocal>::new(ME, vec![])),
+                directory: local::pin_all(&mut boot, config(), KitDirectory::new(ME)),
+            };
+            let network = local::network(&mut boot, joining);
+            let silo: &'static Lone = Box::leak(Box::new(Lone {
+                binding: binding.clone(),
+                config: SiloConfig::default(),
+                network: Some(network),
+                spawner: local::spawner(&mut boot, config()),
+                databases: local::pin_all(&mut boot, config(), grains),
+                tables: local::pin_all(&mut boot, config(), table),
+                tallies: local::host_virtual::<Tally, _>(&mut boot, config()),
+                tally_store: local::pin_all(&mut boot, config(), store.grain()),
+                reminders: local::pin_all(&mut boot, config(), reminders),
+                claims: local::pin_all(&mut boot, config(), KitClaims::default()),
+            }));
+            let _running = boot.start(silo).unwrap();
+            let run: LocalTask = Box::pin(firings.run(silo, core::future::pending()));
+            let _detached = binding.spawn_local(run);
+            let client = Client::new(silo);
+            let to = &GrainId::<TallyApi>::new(KEY);
+            let read = || async move {
+                let awaiting = client
+                    .request_local(to, Read {})
+                    .await
+                    .map_err(|_| NoReply)?;
+                awaiting.reply().await
+            };
+            let arm = Arm {
+                schedule: Schedule::Every(millis(100)),
+                bump: Bump { by: 1, failures: 1 },
+            };
+            let armed = client.request_local(to, arm).await.map_err(|_| NoReply);
+            assert_eq!(armed.unwrap().reply().await, Ok(true));
+            let mut reminded = false;
+            for _ in 0..250 {
+                if read().await.is_ok_and(|(count, _)| count >= 2) {
+                    reminded = true;
+                    break;
+                }
+                silo.binding().sleep(millis(20)).await;
             }
-            silo.binding().sleep(millis(20)).await;
-        }
-        assert!(reminded);
-        let disarm = client
-            .request_local(to, Disarm {})
-            .await
-            .map_err(|_| NoReply);
-        assert_eq!(disarm.unwrap().reply().await, Ok(true));
-        silo.binding().sleep(Duration::from_secs(1)).await;
-        let forgotten = read().await.unwrap();
-        silo.binding().sleep(millis(400)).await;
-        assert_eq!(read().await, Ok(forgotten));
-        assert_eq!(stored(&database).await, 0);
-    });
+            assert!(reminded);
+            let disarm = client
+                .request_local(to, Disarm {})
+                .await
+                .map_err(|_| NoReply);
+            assert_eq!(disarm.unwrap().reply().await, Ok(true));
+            silo.binding().sleep(Duration::from_secs(1)).await;
+            let forgotten = read().await.unwrap();
+            silo.binding().sleep(millis(400)).await;
+            assert_eq!(read().await, Ok(forgotten));
+            assert_eq!(stored(&database).await, 0);
+        })
+        .await;
 }

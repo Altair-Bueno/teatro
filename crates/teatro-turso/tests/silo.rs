@@ -10,7 +10,7 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use duplicate::duplicate;
-use futures_executor::ThreadPool;
+use futures_util::future::join_all;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Accepts;
@@ -44,10 +44,8 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::local;
 use teatro_silo::shared;
-use teatro_std::Local;
-use teatro_std::LocalPool;
-use teatro_std::Threads;
-use teatro_std::block_on;
+use teatro_tokio::Tokio;
+use teatro_tokio::TokioLocal;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
@@ -154,7 +152,7 @@ duplicate! {
 }
 
 struct Orchard {
-    binding: Threads,
+    binding: Tokio,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     apples: Host<TallyApi<Apples>, Self>,
@@ -165,10 +163,10 @@ struct Orchard {
 }
 
 impl Silo for Orchard {
-    type Binding = Threads;
+    type Binding = Tokio;
     type Cluster = teatro_silo::Standalone;
 
-    fn binding(&self) -> &Threads {
+    fn binding(&self) -> &Tokio {
         &self.binding
     }
 
@@ -187,12 +185,14 @@ teatro_silo::routes!(Orchard {
 });
 
 #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
-fn orchard(idle: Option<Duration>) -> Client<Orchard> {
-    let database = block_on(Database::memory(&DatabaseConfig::default())).expect("a database");
+async fn orchard(idle: Option<Duration>) -> Client<Orchard> {
+    let database = Database::memory(&DatabaseConfig::default())
+        .await
+        .expect("a database");
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let mut boot = Boot::new();
     let silo: &'static Orchard = Box::leak(Box::new(Orchard {
-        binding: Threads::new(ThreadPool::new().expect("a thread pool")),
+        binding: Tokio::current().expect("a tokio runtime"),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         apples: shared::host_virtual::<Tally<Apples>, _>(
@@ -212,52 +212,55 @@ fn orchard(idle: Option<Duration>) -> Client<Orchard> {
 }
 
 #[expect(clippy::expect_used, reason = "an undelivered request fails the test")]
-fn add<F: Fruit>(client: Client<Orchard>, key: u32, n: u64) -> Awaiting<Orchard, u64>
+async fn add<F: Fruit>(client: Client<Orchard>, key: u32, n: u64) -> Awaiting<Orchard, u64>
 where
     Orchard: Route<TallyApi<F>>,
     teatro_silo::Mail<TallyApi<F>, Orchard>: Send,
 {
     let sent = client.request(&GrainId::<TallyApi<F>>::new(key), Add { n });
-    block_on(sent).map_err(|_| NoReply).expect("delivered")
+    sent.await.map_err(|_| NoReply).expect("delivered")
 }
 
-fn tally_concurrently(client: Client<Orchard>) {
+async fn tally_concurrently(client: Client<Orchard>) {
     const KEYS: u32 = 16;
     const ROUNDS: u64 = 8;
     let mut apples = Vec::new();
     let mut pears = Vec::new();
     for _ in 0..ROUNDS {
         for key in 0..KEYS {
-            apples.push(add::<Apples>(client, key, 1));
-            pears.push(add::<Pears>(client, key, 2));
+            apples.push(add::<Apples>(client, key, 1).await);
+            pears.push(add::<Pears>(client, key, 2).await);
         }
     }
-    let apples: Vec<_> = apples.into_iter().map(|a| block_on(a.reply())).collect();
-    let pears: Vec<_> = pears.into_iter().map(|p| block_on(p.reply())).collect();
+    let apples = join_all(apples.into_iter().map(Awaiting::reply)).await;
+    let pears = join_all(pears.into_iter().map(Awaiting::reply)).await;
     assert!(apples.iter().all(Result::is_ok), "{apples:?}");
     assert!(pears.iter().all(Result::is_ok), "{pears:?}");
 
     for key in 0..KEYS {
-        assert_eq!(block_on(add::<Apples>(client, key, 0).reply()), Ok(ROUNDS));
         assert_eq!(
-            block_on(add::<Pears>(client, key, 0).reply()),
+            add::<Apples>(client, key, 0).await.reply().await,
+            Ok(ROUNDS)
+        );
+        assert_eq!(
+            add::<Pears>(client, key, 0).await.reply().await,
             Ok(2 * ROUNDS)
         );
     }
 }
 
-#[test]
-fn grains_of_two_types_save_at_once_through_one_database_grain() {
-    tally_concurrently(orchard(None));
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grains_of_two_types_save_at_once_through_one_database_grain() {
+    tally_concurrently(orchard(None).await).await;
 }
 
-#[test]
-fn activations_retiring_on_many_threads_lose_no_saves() {
-    tally_concurrently(orchard(Some(Duration::from_millis(1))));
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn activations_retiring_on_many_threads_lose_no_saves() {
+    tally_concurrently(orchard(Some(Duration::from_millis(1))).await).await;
 }
 
 struct Grove {
-    binding: Local,
+    binding: TokioLocal,
     config: SiloConfig,
     spawner: Host<SpawnApi<LocalTask>, Self>,
     apples: Host<TallyApi<Apples>, Self>,
@@ -266,10 +269,10 @@ struct Grove {
 }
 
 impl Silo for Grove {
-    type Binding = Local;
+    type Binding = TokioLocal;
     type Cluster = teatro_silo::Standalone;
 
-    fn binding(&self) -> &Local {
+    fn binding(&self) -> &TokioLocal {
         &self.binding
     }
 
@@ -310,16 +313,16 @@ async fn stored(client: Client<Grove>) -> Option<u64> {
 /// retires.
 const IDLE: Duration = Duration::from_millis(100);
 
-/// A local silo on `pool` keeping its apple tallies in SQLite.
+/// A local silo on the current runtime keeping its apple tallies in SQLite.
 #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
-fn grove(pool: &mut LocalPool) -> &'static Grove {
-    let database = pool
-        .run_until(Database::memory(&DatabaseConfig::default()))
+async fn grove() -> &'static Grove {
+    let database = Database::memory(&DatabaseConfig::default())
+        .await
         .expect("a database");
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let mut boot = Boot::new();
     let silo: &'static Grove = Box::leak(Box::new(Grove {
-        binding: Local::new(pool.spawner()),
+        binding: TokioLocal::current().expect("a tokio runtime"),
         config: SiloConfig::default(),
         spawner: local::spawner(&mut boot, HostConfig::default()),
         apples: local::host_virtual::<Tally<Apples>, _>(
@@ -333,38 +336,40 @@ fn grove(pool: &mut LocalPool) -> &'static Grove {
     silo
 }
 
-#[test]
-fn a_grain_that_clears_itself_leaves_nothing_in_sqlite_to_reload() {
-    let mut pool = LocalPool::new();
-    let silo = grove(&mut pool);
+#[tokio::test]
+async fn a_grain_that_clears_itself_leaves_nothing_in_sqlite_to_reload() {
+    let silo = grove().await;
     let client = Client::new(silo);
 
-    pool.run_until(async {
-        assert_eq!(ask(client, Add { n: 2 }).await, Ok(2));
-        assert_eq!(stored(client).await, Some(2));
-        assert_eq!(ask(client, Erase).await, Ok(2));
-        assert_eq!(stored(client).await, None);
-        assert_eq!(ask(client, Add { n: 3 }).await, Ok(5), "saved again");
-        assert_eq!(stored(client).await, Some(5));
-        assert_eq!(ask(client, Erase).await, Ok(5));
-        assert_eq!(stored(client).await, None);
-        silo.binding().sleep(IDLE * 3).await;
-        assert_eq!(stored(client).await, None);
-        assert_eq!(ask(client, Turns).await, Ok(1), "a new activation");
-        assert_eq!(ask(client, Add { n: 0 }).await, Ok(0));
-    });
+    silo.binding()
+        .run_until(async {
+            assert_eq!(ask(client, Add { n: 2 }).await, Ok(2));
+            assert_eq!(stored(client).await, Some(2));
+            assert_eq!(ask(client, Erase).await, Ok(2));
+            assert_eq!(stored(client).await, None);
+            assert_eq!(ask(client, Add { n: 3 }).await, Ok(5), "saved again");
+            assert_eq!(stored(client).await, Some(5));
+            assert_eq!(ask(client, Erase).await, Ok(5));
+            assert_eq!(stored(client).await, None);
+            silo.binding().sleep(IDLE * 3).await;
+            assert_eq!(stored(client).await, None);
+            assert_eq!(ask(client, Turns).await, Ok(1), "a new activation");
+            assert_eq!(ask(client, Add { n: 0 }).await, Ok(0));
+        })
+        .await;
 }
 
-#[test]
-fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
-    let mut pool = LocalPool::new();
-    let silo = grove(&mut pool);
+#[tokio::test]
+async fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
+    let silo = grove().await;
     let client = Client::new(silo);
 
-    pool.run_until(async {
-        assert_eq!(ask(client, Add { n: 2 }).await, Ok(2));
-        silo.binding().sleep(IDLE * 3).await;
-        assert_eq!(ask(client, Turns).await, Ok(1), "a new activation");
-        assert_eq!(ask(client, Add { n: 3 }).await, Ok(5));
-    });
+    silo.binding()
+        .run_until(async {
+            assert_eq!(ask(client, Add { n: 2 }).await, Ok(2));
+            silo.binding().sleep(IDLE * 3).await;
+            assert_eq!(ask(client, Turns).await, Ok(1), "a new activation");
+            assert_eq!(ask(client, Add { n: 3 }).await, Ok(5));
+        })
+        .await;
 }

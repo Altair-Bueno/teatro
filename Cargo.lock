@@ -3796,7 +3796,6 @@ dependencies = [
  "bon",
  "derive-where",
  "duplicate",
- "futures-executor",
  "futures-util",
  "pollster",
  "postcard",
@@ -3805,7 +3804,8 @@ dependencies = [
  "teatro",
  "teatro-fixtures",
  "teatro-silo",
- "teatro-std",
+ "teatro-tokio",
+ "tokio",
  "tracing",
  "turso",
 ]

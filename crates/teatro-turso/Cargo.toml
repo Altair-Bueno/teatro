@@ -24,14 +24,14 @@ turso = { workspace = true }
 [dev-dependencies]
 teatro = { workspace = true, features = ["postcard", "testing"] }
 teatro-silo = { workspace = true, features = ["conformance", "serde"] }
-teatro-std = { workspace = true }
+teatro-tokio = { workspace = true }
 teatro-fixtures = { workspace = true }
 duplicate = { workspace = true }
 rstest = { workspace = true }
-futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 pollster = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "std"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 
 [lints]
 workspace = true

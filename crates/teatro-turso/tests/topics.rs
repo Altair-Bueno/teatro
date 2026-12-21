@@ -7,7 +7,6 @@ use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
 
-use futures_executor::ThreadPool;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Accepts;
@@ -48,8 +47,7 @@ use teatro_silo::Standalone;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
 use teatro_silo::shared;
-use teatro_std::Threads;
-use teatro_std::block_on;
+use teatro_tokio::Tokio;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
@@ -157,7 +155,7 @@ impl<C> Query<Logged, C> for Listener {
 
 /// A silo with no peers.
 struct Lone {
-    binding: Threads,
+    binding: Tokio,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     databases: Host<DatabaseApi, Self>,
@@ -172,10 +170,10 @@ struct Lone {
 }
 
 impl Silo for Lone {
-    type Binding = Threads;
+    type Binding = Tokio;
     type Cluster = Standalone;
 
-    fn binding(&self) -> &Threads {
+    fn binding(&self) -> &Tokio {
         &self.binding
     }
 
@@ -206,7 +204,7 @@ async fn lone(path: &str) -> (&'static Lone, Running<Lone>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let silo: &'static Lone = Box::leak(Box::new(Lone {
-        binding: Threads::new(ThreadPool::new().unwrap()),
+        binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, config()),
         databases: shared::pin_all(&mut boot, config(), database),
@@ -261,23 +259,21 @@ async fn hears(silo: &'static Lone, key: u32, expected: &[(u32, u32)]) -> bool {
     false
 }
 
-#[test]
-fn subscriptions_are_kept_in_the_database_across_restarts() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscriptions_are_kept_in_the_database_across_restarts() {
     let path = std::env::temp_dir().join(format!("teatro-topics-{}.db", std::process::id()));
     let path = path.to_str().unwrap();
-    block_on(async {
-        let (silo, running) = lone(path).await;
-        let client = Client::new(silo);
-        assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
-        assert_eq!(ask(client, 2, Listen { stream: 5 }).await, Ok(true));
-        assert_eq!(ask(client, 2, Unlisten { stream: 5 }).await, Ok(true));
-        running.drain().await;
+    let (silo, running) = lone(path).await;
+    let client = Client::new(silo);
+    assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
+    assert_eq!(ask(client, 2, Listen { stream: 5 }).await, Ok(true));
+    assert_eq!(ask(client, 2, Unlisten { stream: 5 }).await, Ok(true));
+    running.drain().await;
 
-        let (silo, _running) = lone(path).await;
-        say(Client::new(silo), 5, 42).await;
-        assert!(hears(silo, 1, &[(10, 42)]).await);
-        assert_eq!(ask(Client::new(silo), 2, Logged).await, Ok(vec![]));
-    });
+    let (silo, _running) = lone(path).await;
+    say(Client::new(silo), 5, 42).await;
+    assert!(hears(silo, 1, &[(10, 42)]).await);
+    assert_eq!(ask(Client::new(silo), 2, Logged).await, Ok(vec![]));
     for suffix in ["", "-wal", "-shm"] {
         let _removed = std::fs::remove_file(format!("{path}{suffix}"));
     }
