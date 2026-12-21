@@ -652,6 +652,17 @@ mod tests {
     }
 
     #[test]
+    fn requests_that_may_have_arrived_forget_their_peer() {
+        for kind in [Kind::Send, Kind::Call(7), Kind::Outcome] {
+            let sent = frame(kind, None, Some(ORIGIN));
+            let Aftermath { forget, retry, .. } = aftermath(Fate::Unknown, sent.clone());
+            let notice = Frame::moved(sent.header, sent.key, EMPTY, ME);
+            assert_eq!(forget, Some((PEER, notice)), "{kind:?}");
+            assert_eq!(retry, None, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn expired_calls_that_never_reached_their_peer_have_no_reply() {
         let sent = frame(Kind::Call(7), Some(Duration::from_secs(1)), Some(ORIGIN));
         let Aftermath {
