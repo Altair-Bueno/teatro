@@ -164,6 +164,7 @@ pub use cluster::OnUndelivered;
 pub use cluster::PeerOf;
 pub use cluster::Replies;
 pub use cluster::Sends;
+pub use cluster::Serves;
 pub use cluster::Standalone;
 pub use cluster::Undeliverable;
 pub use cluster::Unencodable;

@@ -5,13 +5,18 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
+use core::hash::Hash;
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
 use teatro::Grain;
+use teatro::GrainInterface;
 use teatro::Pinned;
+use teatro::SiloOnly;
+use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
+use teatro::system::Eligible;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::IngressApi;
@@ -20,12 +25,17 @@ use teatro::system::Receive;
 use teatro::system::TraceContext;
 
 use super::BufferOf;
+use super::CodecOf;
 use super::Eligibility;
+use super::FrameSize;
 use super::Loss;
 use super::OnUndelivered;
 use super::PeerOf;
 use super::Undeliverable;
+use super::encode;
+use crate::binding::Route;
 use crate::binding::Silo;
+use crate::host::Boot;
 use crate::host::Envelope;
 use crate::host::Relocate;
 use crate::host::Reply;
@@ -138,6 +148,48 @@ pub(crate) struct Served<S: Silo> {
     pub(crate) eligibility: Eligibility<S>,
 }
 
+/// How a silo `S` whose tasks are `F` serves the grains of interface `I`
+/// it hosts, which `Self` places, to the other silos of its cluster.
+///
+/// Hosting a grain serves it once the silo joins a cluster: requests for it
+/// from other silos are decoded with the silo's codec and delivered, and
+/// the silo advertises the grains it may hold. A placement that lets a
+/// grain live on another silo therefore asks the codec to decode the key
+/// and every message of `I` that may cross silos; [`SiloOnly`] serves
+/// nothing, and asks nothing of the codec.
+pub trait Serves<S: Silo, I: GrainInterface, F> {
+    /// Serve the grains of `I` an activator hosts, advertising those the
+    /// placement lets the silo hold.
+    fn activated(boot: &mut Boot<S>);
+
+    /// Serve the grains of `I` the silo pins or pools, advertising the keys
+    /// they serve.
+    fn pinned(boot: &mut Boot<S>);
+}
+
+impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for SiloOnly {
+    fn activated(_: &mut Boot<S>) {}
+
+    fn pinned(_: &mut Boot<S>) {}
+}
+
+/// Which grains of `I` pinned or pooled on `silo` it advertises: the keys
+/// its host serves, encoded by `codec` in at most `size.limit` bytes.
+fn held<I, S>(silo: &'static S, codec: &CodecOf<S>, size: FrameSize) -> Vec<Eligible<BufferOf<S>>>
+where
+    I: GrainInterface<Key: Hash>,
+    S: Route<I>,
+    CodecOf<S>: Encode<I::Key>,
+{
+    let (keys, any) = Route::<I>::host(silo).pinned_keys();
+    if any {
+        return alloc::vec![Eligible::AnyKey];
+    }
+    keys.filter_map(|key| encode(codec, key, size))
+        .map(Eligible::Key)
+        .collect()
+}
+
 /// The grain behind the silo's [`IngressApi`]: links hand it every frame
 /// they read. It files replies with the silo's calls grain, and hands each
 /// request to a task of type `F` that delivers it to its grain, so a busy
@@ -191,14 +243,16 @@ macro_rules! flavor {
             use futures_util::future::{Either, select};
             use hashbrown::HashMap;
 
-            use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Fingerprint};
+            use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Encode, Fingerprint};
             use teatro::system::{
                 Advertise, Continuation, Frame, Header, IngressApi, Kind, Lapsed,
                 Leave, Locate, Receive, Renew, SpawnApi, Transmit,
             };
             use teatro::GrainInterface;
 
-            use super::{Ingress, PhantomData, Served, lose, outcome_frame, route, took};
+            use teatro::{Anywhere, NextTo, Worker};
+
+            use super::{Ingress, PhantomData, Served, Serves, held, lose, outcome_frame, route, took};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::{
                 Answer, BufferOf, Calls, CodecOf, Encoded, Joining, Loss, Network, OnUndelivered,
@@ -566,10 +620,10 @@ macro_rules! flavor {
             /// Serve the grains of `I` this silo hosts to other silos, once
             /// it joins a cluster: requests for them that links receive are
             /// decoded and delivered, and the silo advertises the grains of
-            /// `I` it may host.
-            pub(crate) fn serve<I, S>(boot: &mut Boot<S>)
+            /// `I` that `eligibility` names.
+            fn serve<I, S>(boot: &mut Boot<S>, eligibility: crate::cluster::Eligibility<S>)
             where
-                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
+                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
                 S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 CodecOf<S>: Decode<I::Key>,
@@ -580,16 +634,70 @@ macro_rules! flavor {
                     interface: Fingerprint::interface::<I>(),
                     version: I::VERSION,
                     inbound: received::<I, S>,
-                    eligibility: eligible::<I, S>,
+                    eligibility,
                 });
+            }
+
+            impl<S, I> Serves<S, I, $task> for Anywhere
+            where
+                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
+                $($bounds)*
+                $($inbound)*
+            {
+                fn activated(boot: &mut Boot<S>) {
+                    serve::<I, S>(boot, eligible::<I, S>);
+                }
+
+                fn pinned(boot: &mut Boot<S>) {
+                    serve::<I, S>(boot, held::<I, S>);
+                }
+            }
+
+            impl<S, I> Serves<S, I, $task> for Worker
+            where
+                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
+                $($bounds)*
+                $($inbound)*
+            {
+                fn activated(boot: &mut Boot<S>) {
+                    serve::<I, S>(boot, eligible::<I, S>);
+                }
+
+                fn pinned(boot: &mut Boot<S>) {
+                    serve::<I, S>(boot, held::<I, S>);
+                }
+            }
+
+            impl<S, I, C> Serves<S, I, $task> for NextTo<C>
+            where
+                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
+                $($bounds)*
+                $($inbound)*
+            {
+                fn activated(boot: &mut Boot<S>) {
+                    serve::<I, S>(boot, eligible::<I, S>);
+                }
+
+                fn pinned(boot: &mut Boot<S>) {
+                    serve::<I, S>(boot, held::<I, S>);
+                }
             }
 
             /// Join a cluster as `joining` describes: starts the silo's
             /// calls and ingress grains, and advertises the grains it
-            /// hosts once the silo starts. Every interface hosted with
-            /// `host_virtual`, `host_stateless` or a bundle built on them is
-            /// served to other silos, whichever order the silo hosts them
-            /// and joins in.
+            /// hosts once the silo starts. Every grain the silo hosts whose
+            /// placement lets it live on another silo is served to other
+            /// silos, as [`Serves`] tells, whichever order the silo hosts
+            /// them and joins in.
             pub fn network<S>(boot: &mut Boot<S>, joining: Joining<S>) -> Network<S>
             where
                 S: Route<SpawnApi<$task>>,

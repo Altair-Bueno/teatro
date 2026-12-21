@@ -96,7 +96,6 @@ macro_rules! flavor {
         $task:ty,
         [$($extra:tt)*],
         [$($activated:tt)*],
-        [$($served:tt)*],
         [$($spawner:tt)*],
         [$($reach:tt)*],
         [$($stored:tt)*],
@@ -117,14 +116,14 @@ macro_rules! flavor {
             use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, select};
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
-            use teatro::runtime::{Access, Decode, DecodeMail, DecodeRequest, Encode, Fingerprint, $dispatch};
+            use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
             use teatro::system::{ETag, Load, Save, Saved, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
             use super::{ACTIVATED, Batch, Fencing};
             use crate::activator::{Activator, Drain, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
-            use crate::cluster::CodecOf;
+            use crate::cluster::{CodecOf, Serves};
             use crate::config::{Deferral, HostConfig, Locating, PoolConfig};
             use crate::context::{Awaiting, Cx, Responder};
             use crate::delivery::$flavor as delivery;
@@ -844,7 +843,7 @@ macro_rules! flavor {
             where
                 G: teatro::Grain,
                 S: Silo,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
             {
                 <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::allows(silo, key)
             }
@@ -976,18 +975,16 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: teatro::Grain,
-                Of<G>: DecodeRequest<CodecOf<S>>,
-                S: Route<Of<G>, Implements: DecodeMail<CodecOf<S>>>,
+                S: Route<Of<G>>,
                 S: Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
                 Key<G>: Hash + Send,
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
-                $($served)*
             {
-                crate::cluster::$flavor::serve::<Of<G>, S>(boot);
+                <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::activated(boot);
                 activator_host::<Of<G>, S>(boot, activate, placed::<G, S>, mode, config)
             }
 
@@ -1046,18 +1043,16 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
-                Of<G>: DecodeRequest<CodecOf<S>>,
-                S: Route<Of<G>, Mail = G::Mailbox, Implements: DecodeMail<CodecOf<S>>>
+                S: Route<Of<G>, Mail = G::Mailbox>
                     + Route<StoreApi<G>>
                     + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
                 Key<G>: Hash + Send,
                 GrainId<Of<G>>: Hash,
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
-                $($served)*
                 $($stored)*
             {
                 activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config)
@@ -1111,16 +1106,14 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
-                Of<G>: DecodeRequest<CodecOf<S>>,
-                S: Route<Of<G>, Mail = G::Mailbox, Implements: DecodeMail<CodecOf<S>>>
+                S: Route<Of<G>, Mail = G::Mailbox>
                     + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
                 Key<G>: Hash + Send,
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
-                $($served)*
             {
                 activated::<G, S>(
                     boot,
@@ -1166,7 +1159,10 @@ macro_rules! flavor {
             }
 
             /// Host pinned grains, each serving the grain of its key, and
-            /// started once the silo is shared.
+            /// started once the silo is shared. Once the silo joins a
+            /// cluster, it serves them to other silos, advertising their
+            /// keys, unless their interface is placed
+            /// [`SiloOnly`](teatro::SiloOnly), as [`Serves`] tells.
             pub fn pin<G, S>(
                 boot: &mut Boot<S>,
                 config: HostConfig,
@@ -1174,11 +1170,13 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S>
             where
                 G: Pinned + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, $task>,
                 S: Silo,
                 S::Binding: $spawn,
                 Key<G>: Hash,
                 $($extra)*
             {
+                <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::pinned(boot);
                 let mut keys = HashMap::new();
                 for (key, grain) in grains {
                     let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
@@ -1191,7 +1189,10 @@ macro_rules! flavor {
             }
 
             /// Host one pinned grain serving every key of its interface,
-            /// started once the silo is shared.
+            /// started once the silo is shared. Once the silo joins a
+            /// cluster, it serves the grain to other silos, for every key,
+            /// unless its interface is placed
+            /// [`SiloOnly`](teatro::SiloOnly), as [`Serves`] tells.
             pub fn pin_all<G, S>(
                 boot: &mut Boot<S>,
                 config: HostConfig,
@@ -1199,11 +1200,13 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S>
             where
                 G: Pinned + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, $task>,
                 S: Silo,
                 S::Binding: $spawn,
                 Key<G>: Hash,
                 $($extra)*
             {
+                <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::pinned(boot);
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                 spawn_at_boot(boot, move |silo| pinned_task::<G, S>(silo, grain, inbox));
                 Host::pinned(HashMap::new(), Some(mailbox))
@@ -1228,18 +1231,16 @@ macro_rules! flavor {
             impl<G, S> HostVirtual<S> for G
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
-                Of<G>: DecodeRequest<CodecOf<S>>,
-                S: Route<Of<G>, Mail = G::Mailbox, Implements: DecodeMail<CodecOf<S>>>
+                S: Route<Of<G>, Mail = G::Mailbox>
                     + Route<StoreApi<G>>
                     + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
                 Key<G>: Hash + Send,
                 GrainId<Of<G>>: Hash,
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
-                $($served)*
                 $($stored)*
             {
                 type Interface = Of<G>;
@@ -1263,6 +1264,7 @@ macro_rules! flavor {
             impl<G, S> PinAll<S> for G
             where
                 G: Pinned + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, $task>,
                 S: Silo,
                 S::Binding: $spawn,
                 Key<G>: Hash,
@@ -1307,6 +1309,10 @@ macro_rules! flavor {
             /// when its grain asks to; if that turn fails, the request that
             /// started it is answered with no reply and the next one tries
             /// again. Members stay whatever their later turns return.
+            ///
+            /// Once the silo joins a cluster, it serves the pools to other
+            /// silos, advertising their keys, unless their interface is
+            /// placed [`SiloOnly`](teatro::SiloOnly), as [`Serves`] tells.
             pub fn pool<G, S>(
                 boot: &mut Boot<S>,
                 config: PoolConfig,
@@ -1314,12 +1320,14 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S>
             where
                 G: Pinned + Default + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, $task>,
                 S: Silo,
                 S::Binding: $spawn,
                 Key<G>: Hash,
                 $($extra)*
                 $($pool)*
             {
+                <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::pinned(boot);
                 let mut mailboxes = HashMap::new();
                 for key in keys {
                     let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
@@ -1460,7 +1468,6 @@ flavor!(
     [],
     [],
     [],
-    [],
     []
 );
 
@@ -1506,14 +1513,6 @@ flavor!(
         Envelope<crate::ActivatorApi<Of<G>, S, Mail<Of<G>, S>>, S>: Send,
         Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-    ],
-    [
-        Envelope<Of<G>, S, Mail<Of<G>, S>>: Send,
-        crate::host::Resolution<Of<G>, S, Mail<Of<G>, S>>: Send,
-        crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<crate::cluster::CallsApi<S>, S>: Send,
-        Envelope<crate::cluster::CallsApi<S>, S>: Send,
     ],
     [
         S: Sync,

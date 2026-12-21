@@ -21,6 +21,7 @@ pub use calls::Forget;
 pub use calls::Land;
 pub use ingress::Ingress;
 pub(crate) use ingress::Served;
+pub use ingress::Serves;
 pub(crate) use ingress::local;
 pub(crate) use ingress::outcome_frame;
 pub(crate) use ingress::route;
@@ -55,10 +56,10 @@ use crate::host::Reply;
 ///
 /// A silo that never leaves its process uses [`Standalone`].
 ///
-/// A silo serves every grain it hosts with `host_virtual`, `host_stateless`
-/// or a bundle built on them to the other silos of its cluster, so its
-/// codec decodes the key and every message of the grain's interface that
-/// may cross silos:
+/// A silo serves every grain it hosts whose placement lets it live on
+/// another silo to the other silos of its cluster, as [`Serves`] tells, so
+/// its codec decodes the key and every message of the grain's interface
+/// that may cross silos:
 ///
 /// ```
 /// use teatro::runtime::{Codec, Decode, Encode};
