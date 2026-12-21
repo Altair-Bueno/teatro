@@ -5185,6 +5185,80 @@ async fn drain_fully<S: Silo>(running: &Running<S>) {
     assert!(drained.is_clean(), "the drain ended {drained:?}");
 }
 
+/// A drain whose window passes while it hands the messages taken in for a
+/// retired grain on, its link still holding the first, gives the others
+/// up, each one-way message reported to the silo's undelivered hooks, and
+/// returns once that link answered: none is lost unseen.
+pub async fn drains_past_their_window_give_up_what_they_still_hand_on<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gates = (None, (None, Some(hold)), None, None, None);
+    let roles = (Role::Host, Role::Host);
+    let config = ClusterConfig::default();
+    let (left, right, running) =
+        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let deciding = pin!(async {
+        let Some(first) = <H::Binding as Binding>::Channels::recv(&mut decisions).await else {
+            return;
+        };
+        let ((), ()) = join(
+            async {
+                binding.sleep(RETIRING).await;
+                let _link_gone = <H::Binding as Binding>::Channels::try_send(&first, true);
+            },
+            async {
+                while let Some(decide) =
+                    <H::Binding as Binding>::Channels::recv(&mut decisions).await
+                {
+                    let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, true);
+                }
+            },
+        )
+        .await;
+    });
+    let scenario = pin!(async {
+        advertised(&binding, left).await;
+        let key = 56;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        let grain = GrainId::<CounterApi>::new(key);
+        let busy = right
+            .request_local(&grain, Busy { duration: RETIRING })
+            .await
+            .ok();
+        let window = RETIRING + RETIRING / 2;
+        let (posted, report) = join(
+            async {
+                binding.sleep(RETIRING / 4).await;
+                let mut posted = 0;
+                for _ in 0..QUEUED {
+                    if right.post_local(&grain, Add(1)).await.is_ok() {
+                        posted += 1;
+                    }
+                }
+                posted
+            },
+            running.drain(DrainConfig::builder().window(Some(window)).build()),
+        )
+        .await;
+        assert_eq!(reply(busy).await, Ok(()));
+        assert_eq!(posted, QUEUED, "one-way messages were refused at once");
+        assert!(!report.is_clean(), "the drain ended {report:?}");
+        let refused = QUEUED - 1;
+        let reported = eventually(&binding, || async {
+            count(left, REFUSED).await == Ok(refused)
+        })
+        .await;
+        assert!(reported, "the one-way messages given up were not reported");
+        assert!(settles_at(&binding, left, key, 5).await);
+        assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+    });
+    let Either::Left(((), _)) = select(scenario, deciding).await else {
+        unreachable!("the links of the draining silo outlive the scenario");
+    };
+}
+
 /// A drain whose window passes while a grain still retires returns then,
 /// and answers every sender still waiting for the grain: a caller on
 /// another silo gets no reply at once, and a one-way message sent on the
@@ -8790,6 +8864,8 @@ macro_rules! conformance_tests {
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
             replies_of_the_last_turns_leave_before_the_drain_returns =>
                 "open: replies to other silos leave through the spawner, and a drain does not wait for them (drain lane D2)",
+            drains_past_their_window_give_up_what_they_still_hand_on =>
+                "open: at its window a drain drops what it still hands on unseen (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
