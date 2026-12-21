@@ -23,9 +23,12 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::Persist;
+use teatro::Persistence;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
 use teatro::runtime::Postcard;
+use teatro::system::Load;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_silo::Awaiting;
@@ -76,6 +79,9 @@ trait TallyApi<F: Fruit> {
     /// Ask how many requests this activation has handled, this one included.
     #[message(name = "test.tally.turns")]
     fn turns() -> u64;
+    /// Delete the stored tally; the reply is the total the activation keeps.
+    #[message(name = "test.tally.erase")]
+    fn erase() -> u64;
 }
 
 #[derive(Serialize, Deserialize, LocalDispatch, Dispatch)]
@@ -131,6 +137,18 @@ duplicate! {
         ) -> impl Future<Output = Result<u64, Infallible>> {
             self.turns += 1;
             ready(Ok(self.turns))
+        }
+    }
+
+    impl<F: Fruit, C: Persist> handle_trait<Erase, C> for Tally<F> {
+        fn handle(
+            &mut self,
+            Erase: Erase,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<u64, Infallible>> {
+            self.turns += 1;
+            cx.persist(Persistence::Clear);
+            ready(Ok(self.total))
         }
     }
 }
@@ -279,13 +297,25 @@ where
     awaiting.reply().await
 }
 
-#[test]
-fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
-    const IDLE: Duration = Duration::from_millis(100);
-    let mut pool = LocalPool::new();
+/// The total SQLite holds for apple tally 1, if any.
+async fn stored(client: Client<Grove>) -> Option<u64> {
+    let store = GrainId::<StoreApi<Tally<Apples>>>::new(GrainId::new(1));
+    let awaiting = client.request_local(&store, Load::new()).await.ok()?;
+    let loaded = awaiting.reply().await;
+    assert!(loaded.is_ok(), "the store did not answer");
+    loaded.ok().flatten().map(|(tally, _)| tally.total)
+}
+
+/// How long an apple tally of a [`Grove`] waits for a request before it
+/// retires.
+const IDLE: Duration = Duration::from_millis(100);
+
+/// A local silo on `pool` keeping its apple tallies in SQLite.
+#[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+fn grove(pool: &mut LocalPool) -> &'static Grove {
     let database = pool
         .run_until(Database::memory(&DatabaseConfig::default()))
-        .unwrap();
+        .expect("a database");
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let mut boot = Boot::new();
     let silo: &'static Grove = Box::leak(Box::new(Grove {
@@ -300,6 +330,35 @@ fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
         databases: local::pin_all(&mut boot, HostConfig::default(), database),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    silo
+}
+
+#[test]
+fn a_grain_that_clears_itself_leaves_nothing_in_sqlite_to_reload() {
+    let mut pool = LocalPool::new();
+    let silo = grove(&mut pool);
+    let client = Client::new(silo);
+
+    pool.run_until(async {
+        assert_eq!(ask(client, Add { n: 2 }).await, Ok(2));
+        assert_eq!(stored(client).await, Some(2));
+        assert_eq!(ask(client, Erase).await, Ok(2));
+        assert_eq!(stored(client).await, None);
+        assert_eq!(ask(client, Add { n: 3 }).await, Ok(5), "saved again");
+        assert_eq!(stored(client).await, Some(5));
+        assert_eq!(ask(client, Erase).await, Ok(5));
+        assert_eq!(stored(client).await, None);
+        silo.binding().sleep(IDLE * 3).await;
+        assert_eq!(stored(client).await, None);
+        assert_eq!(ask(client, Turns).await, Ok(1), "a new activation");
+        assert_eq!(ask(client, Add { n: 0 }).await, Ok(0));
+    });
+}
+
+#[test]
+fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
+    let mut pool = LocalPool::new();
+    let silo = grove(&mut pool);
     let client = Client::new(silo);
 
     pool.run_until(async {
