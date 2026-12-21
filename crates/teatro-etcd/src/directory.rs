@@ -1223,14 +1223,100 @@ impl<P, C: Decode<P>> Publisher<P, C> {
 mod tests {
     use core::time::Duration;
 
+    use rstest::rstest;
     use teatro::runtime::Fingerprint;
+    use teatro::runtime::Postcard;
     use teatro::system::Eligible;
+    use teatro::system::Lapsed;
+    use teatro::system::Presence;
+    use teatro_fixtures::Etcd;
+    use teatro_fixtures::etcd;
+    use teatro_silo::ClusterConfig;
+    use teatro_tokio::Tokio;
 
+    use super::Bid;
+    use super::EtcdDirectory;
     use super::Keys;
     use super::eligibility;
     use super::record;
     use super::split_record;
     use super::ttl_seconds;
+    use crate::EtcdConfig;
+
+    type Directory = EtcdDirectory<Vec<u8>, u8, Postcard>;
+
+    async fn connect(me: u8, server: &Etcd) -> Directory {
+        let config = EtcdConfig::builder()
+            .endpoints(vec![server.endpoint().to_owned()])
+            .build();
+        Box::pin(Directory::connect(
+            &me,
+            &Tokio::current().unwrap(),
+            Postcard,
+            teatro_tokio::entropy,
+            &ClusterConfig::default(),
+            &config,
+        ))
+        .await
+        .unwrap()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_compaction_seen_once_resolved_by_another_leader_loses_no_silo_leaving(
+        #[future(awt)] etcd: Option<Etcd>,
+    ) {
+        let Some(server) = etcd else { return };
+        let first = connect(1, &server).await;
+        let second = connect(2, &server).await;
+        let keys = Keys::new("teatro", "default");
+        let mut admin = server.client().await.unwrap();
+        let rewound = admin
+            .put(keys.cursor(), 1_i64.to_be_bytes().to_vec(), None)
+            .await
+            .unwrap();
+        let head = rewound.header().unwrap().revision();
+        admin.compact(head, None).await.unwrap();
+
+        let mut leading = first.publisher();
+        let mut leading_etcd = first.lease.client.clone();
+        let Ok(Bid::Leading { from, .. }) = leading.bid(&mut leading_etcd).await else {
+            panic!("the first silo to bid leads");
+        };
+        leading.lead(&mut leading_etcd, from).await;
+
+        first.revoke().await.unwrap();
+        let mut successor = second.publisher();
+        let mut successor_etcd = second.lease.client.clone();
+        let (resynced, at) =
+            tokio::time::timeout(Duration::from_secs(10), successor.next(&mut successor_etcd))
+                .await
+                .unwrap();
+        assert!(
+            matches!(resynced, Presence::Joined { silo: 2, .. }),
+            "{resynced:?}"
+        );
+        successor.published(&mut successor_etcd, at).await;
+
+        let stood_by =
+            tokio::time::timeout(Duration::from_millis(500), leading.next(&mut leading_etcd)).await;
+        assert!(stood_by.is_err(), "published {stood_by:?} without leading");
+        assert_eq!(first.renew().await.unwrap(), Err(Lapsed));
+        second.leave().await.unwrap();
+
+        let mut heard = Vec::new();
+        while let Ok((presence, revision)) =
+            tokio::time::timeout(Duration::from_secs(5), leading.next(&mut leading_etcd)).await
+        {
+            leading.published(&mut leading_etcd, revision).await;
+            let gone = matches!(presence, Presence::Left { silo: 2, .. });
+            heard.push(presence);
+            if gone {
+                return;
+            }
+        }
+        panic!("the second silo leaving was lost, only heard {heard:?}");
+    }
 
     #[test]
     fn records_read_back_what_was_recorded() {
