@@ -376,17 +376,13 @@ async fn a_slow_subscriber_does_not_hold_back_the_others() {
     );
 }
 
-/// Hazard (TODO 36): the subscribers of a publish are started through the
-/// silo's spawner, and one that finds its mailbox full is dropped without a
-/// word, as is its item. The publisher still sees `Ok`.
-///
-/// On a current-thread runtime the spawner cannot drain its mailbox while the
-/// subscribers grain starts its tasks in one turn, so exactly as many
-/// subscribers are reached as the mailbox has room for. Which ones is not
-/// pinned down.
+/// Deliveries are started through the silo's spawner, which waits for room
+/// in its mailbox rather than dropping one. On a current-thread runtime the
+/// spawner cannot drain its mailbox while a turn hands it tasks, so a mailbox
+/// of room for one task fills with every publish.
 #[tokio::test]
-async fn a_full_spawner_drops_deliveries_to_subscribers_and_the_publisher_sees_ok() {
-    const ROOM: usize = 3;
+async fn a_full_spawner_delays_deliveries_to_subscribers_but_loses_none() {
+    const ROOM: usize = 1;
     const SUBSCRIBERS: u32 = 8;
     let keys: Vec<u32> = (1..=SUBSCRIBERS).collect();
     let client = Client::new(lone_spawning(
@@ -399,10 +395,15 @@ async fn a_full_spawner_drops_deliveries_to_subscribers_and_the_publisher_sees_o
     for key in &keys {
         assert_eq!(ask(client, *key, Listen { stream: 5 }).await, Ok(true));
     }
-    say(client, 5, 42).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let heard = heard_by(client, &keys).await;
-    let reached = heard.iter().filter(|items| !items.is_empty()).count();
-    assert_eq!(reached, ROOM);
-    assert!(heard.iter().all(|items| items.len() <= 1));
+    tokio::join!(
+        say(client, 5, 42),
+        say(client, 5, 43),
+        say(client, 5, 44),
+        say(client, 5, 45),
+    );
+    let every: Vec<_> = keys
+        .iter()
+        .map(|key| (42..=45).map(|item| (key * 10, item)).collect::<Vec<_>>())
+        .collect();
+    assert!(eventually(|| async { heard_by(client, &keys).await == every }).await);
 }

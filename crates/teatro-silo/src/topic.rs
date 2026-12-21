@@ -72,6 +72,7 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
+use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
@@ -101,8 +102,8 @@ use crate::host::Boot;
 use crate::host::Envelope;
 use crate::host::Host;
 use crate::host::Mail;
+use crate::host::Target;
 use crate::pace::Pace;
-use crate::spawner::spawn_detached;
 use crate::stored::Stored;
 use crate::stored::StoredConfig;
 
@@ -466,7 +467,9 @@ macro_rules! flavor {
         [$($frames:tt)*],
         [$($forward:tt)*],
         [$($deliver:tt)*],
-        [$($subscriber:tt)*]
+        [$($subscriber:tt)*],
+        [$($spawn:tt)*],
+        [$($spawning:tt)*]
     ) => {
         impl<T: Topic, S: Silo> Fanout<T, S, $task> {
             /// Also know the subscribers of interface `J` that receive items
@@ -596,6 +599,7 @@ macro_rules! flavor {
             CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
             $($common)*
             $($frames)*
+            $($spawn)*
         {
             fn query(
                 &self,
@@ -615,6 +619,7 @@ macro_rules! flavor {
             CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
             $($common)*
             $($frames)*
+            $($spawn)*
         {
             async fn query(
                 &self,
@@ -627,8 +632,8 @@ macro_rules! flavor {
                 for subscribers in types {
                     match self.types.get(&subscribers.interface) {
                         Some(forward) => {
-                            let _spawner_full =
-                                spawn_detached(silo, forward(silo, stream.clone(), item.clone()));
+                            let forwarding = forward(silo, stream.clone(), item.clone());
+                            let _spawner_gone = $flavor::spawn(silo, forwarding).await;
                         }
                         None => unknown.push(subscribers),
                     }
@@ -659,6 +664,7 @@ macro_rules! flavor {
             Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
             $($common)*
             $($deliver)*
+            $($spawn)*
         {
             async fn handle(
                 &mut self,
@@ -686,6 +692,7 @@ macro_rules! flavor {
             Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
             $($common)*
             $($deliver)*
+            $($spawn)*
         {
             fn handle(
                 &mut self,
@@ -706,6 +713,7 @@ macro_rules! flavor {
             Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
             $($common)*
             $($deliver)*
+            $($spawn)*
         {
             fn query(
                 &self,
@@ -713,30 +721,34 @@ macro_rules! flavor {
                 cx: &mut Cx<S, SubscribersApi<T, J, M>>,
             ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
                 let silo = cx.silo();
-                for (subscriber, context) in &self.subscribers {
-                    let subscriber = GrainId::<J>::new(subscriber.clone());
-                    let (context, item) = (context.clone(), item.clone());
-                    #[cfg(feature = "tracing")]
-                    let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
-                    let delivering = async move {
-                        insist(silo, || {
-                            let delivery = M::from((context.clone(), item.clone()));
-                            let asked = Client::new(silo).$request(&subscriber, delivery);
-                            async move {
-                                match asked.await {
-                                    Ok(awaiting) => awaiting.reply().await.is_ok(),
-                                    Err(_undelivered) => false,
+                async move {
+                    for (subscriber, context) in &self.subscribers {
+                        let subscriber = GrainId::<J>::new(subscriber.clone());
+                        let (context, item) = (context.clone(), item.clone());
+                        #[cfg(feature = "tracing")]
+                        let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
+                        let delivering = async move {
+                            insist(silo, || {
+                                let delivery = M::from((context.clone(), item.clone()));
+                                let asked = Client::new(silo).$request(&subscriber, delivery);
+                                async move {
+                                    match asked.await {
+                                        Ok(awaiting) => awaiting.reply().await.is_ok(),
+                                        Err(_undelivered) => false,
+                                    }
                                 }
-                            }
-                        })
-                        .await;
-                    };
-                    #[cfg(feature = "tracing")]
-                    let delivering = tracing::Instrument::instrument(delivering, span);
-                    let task: $task = Box::pin(delivering);
-                    let _spawner_full = spawn_detached(silo, task);
+                            })
+                            .await;
+                        };
+                        #[cfg(feature = "tracing")]
+                        let delivering = tracing::Instrument::instrument(delivering, span);
+                        let task: $task = Box::pin(delivering);
+                        if $flavor::spawn(silo, task).await.is_err() {
+                            return Err(NoReply);
+                        }
+                    }
+                    Ok(())
                 }
-                ready(Ok(()))
             }
         }
 
@@ -820,6 +832,31 @@ macro_rules! flavor {
             use crate::stored::{Stored, StoredConfig, Stores};
             use crate::tuple::{Append, Prepend};
             use super::*;
+
+            pub(crate) fn spawn<S, F>(
+                silo: &'static S,
+                task: F,
+            ) -> impl Future<Output = Result<(), F>> $($send)*
+            where
+                S: Route<SpawnApi<F>>,
+                F: Future<Output = ()> + 'static,
+                $($spawning)*
+            {
+                let spawner = match Route::<SpawnApi<F>>::host(silo).target(silo, &()) {
+                    Target::Grain(spawner) => Some(spawner.clone()),
+                    Target::Refused | Target::Activator(_) => None,
+                };
+                async move {
+                    let Some(spawner) = spawner else {
+                        return Err(task);
+                    };
+                    let until = crate::delivery::$flavor::until(silo, None);
+                    crate::delivery::$flavor::offer(silo, spawner, until, task, |task| {
+                        Envelope::internal((), Run(task).into()).into_mailbox()
+                    })
+                    .await
+                }
+            }
 
             /// Host the publisher and the streams of topic `T`, storing
             /// the streams and the subscribers added later in the grains
@@ -930,6 +967,8 @@ flavor!(
     [],
     [],
     [],
+    [],
+    [],
     []
 );
 
@@ -999,6 +1038,21 @@ flavor!(
         J::Key: Send,
         R::Context: Send,
         Self: Send,
+    ],
+    [
+        S: Sync,
+        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
+        Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+        crate::host::Mailbox<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+    ],
+    [
+        S: Sync,
+        F: Send,
+        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
+        Envelope<SpawnApi<F>, S, Mail<SpawnApi<F>, S>>: Send,
+        crate::host::Mailbox<SpawnApi<F>, S, Mail<SpawnApi<F>, S>>: Send,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
     ]
 );
 
