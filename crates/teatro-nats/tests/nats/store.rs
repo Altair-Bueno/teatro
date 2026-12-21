@@ -30,9 +30,18 @@ use teatro_nats::NatsStore;
 use teatro_nats::StoreConfig;
 use teatro_nats::StoreError;
 use teatro_nats::StoreGrain;
+use teatro_silo::HostConfig;
 
 use crate::server::Server;
 use crate::server::nats;
+use crate::silo::Plan;
+use crate::silo::Shares;
+use crate::silo::ask;
+use crate::silo::start;
+use crate::tally::Bump;
+use crate::tally::Erase;
+use crate::tally::Read;
+use crate::tally::Tally;
 
 macro_rules! grains {
     ($($grain:ident($state:ty), $api:ident => $name:literal;)*) => {
@@ -286,4 +295,41 @@ async fn buckets_that_forget_are_refused(#[future(awt)] nats: Option<Server>) {
         .unwrap();
     let opened = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
     assert!(matches!(opened, Err(BucketError::Expiring)), "{opened:?}");
+}
+
+/// Whether the bucket holds tally `key`.
+async fn holds_tally(store: &NatsStore<Postcard>, key: u32) -> bool {
+    turn::<Tally, _>(store, key, Load::new())
+        .await
+        .unwrap()
+        .is_some()
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grains_that_clear_themselves_leave_nothing_in_the_bucket_to_reload(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let idle = Duration::from_millis(200);
+    let plan = Plan {
+        hosts: true,
+        shares: Shares::Nats(1),
+        tallies: Some(HostConfig::builder().idle(Some(idle)).build()),
+        ..Plan::default()
+    };
+    let node = Box::pin(start(&server, plan)).await;
+    let store = counters(&server).await;
+    let bump = |by| Bump { by, failures: 0 };
+    assert_eq!(ask(node.client, 7, bump(2)).await, Ok(2));
+    assert!(holds_tally(&store, 7).await);
+    assert_eq!(ask(node.client, 7, Erase {}).await, Ok(2));
+    assert!(!holds_tally(&store, 7).await);
+    assert_eq!(ask(node.client, 7, bump(3)).await, Ok(5), "saved again");
+    assert!(holds_tally(&store, 7).await);
+    assert_eq!(ask(node.client, 7, Erase {}).await, Ok(5));
+    assert!(!holds_tally(&store, 7).await);
+    tokio::time::sleep(idle * 3).await;
+    assert!(!holds_tally(&store, 7).await);
+    assert_eq!(ask(node.client, 7, Read {}).await, Ok((0, 0)));
 }

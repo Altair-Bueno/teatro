@@ -13,6 +13,8 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::NoReply;
+use teatro::Persist;
+use teatro::Persistence;
 use teatro::Query;
 use teatro::Virtual;
 use teatro::system::Forget;
@@ -55,6 +57,8 @@ pub(crate) trait TallyApi {
     fn arm_chime(schedule: Schedule, by: u32, failures: u32) -> bool;
     /// Be reminded at once of `lapse`.
     fn arm_lapse() -> bool;
+    /// Delete the stored tally, and tell the count the activation keeps.
+    fn erase() -> u32;
 }
 
 /// What only a tally reminds itself of.
@@ -175,6 +179,13 @@ impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmUnknown, C> for Tal
         Ok(set_reminder_trait::<Self>::remind(cx, WAKE, soon, unknown)
             .await
             .is_ok())
+    }
+}
+
+impl<C: Persist> handle_trait<Erase, C> for Tally {
+    fn handle(&mut self, Erase {}: Erase, cx: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        cx.persist(Persistence::Clear);
+        ready(Ok(self.count))
     }
 }
 
