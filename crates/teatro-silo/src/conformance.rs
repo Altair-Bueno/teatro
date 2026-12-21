@@ -5464,6 +5464,48 @@ pub async fn calls_dropped_at_their_link_give_their_place_back_once_refused<H: H
     drop(kept);
 }
 
+/// Places given back while the mailbox of the silo's calls grain is full
+/// all come back.
+pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .in_flight(Capacity::from_const(2))
+        .calls_mailbox(Capacity::from_const(2))
+        .build();
+    let (left, _right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let soon = || binding.now().saturating_add(Duration::from_millis(50));
+    let first = crate::delivery::local::board(left, RIGHT, soon()).await;
+    let second = crate::delivery::local::board(left, RIGHT, soon()).await;
+    assert!(
+        first.is_some() && second.is_some(),
+        "the requests found no place"
+    );
+    let calls = crate::cluster::calls(left);
+    assert!(calls.is_some(), "the silo has no calls grain");
+    let mut filled = 0_u64;
+    while calls.is_some_and(|calls| {
+        calls
+            .try_deliver(
+                left,
+                (),
+                crate::cluster::Forget { id: filled },
+                |key, msg| crate::host::Envelope::internal(key, msg.into()),
+            )
+            .is_ok()
+    }) {
+        filled += 1;
+    }
+    assert!(filled > 0, "the calls grain took nothing");
+    drop((first, second));
+    let again = eventually(&binding, || async {
+        let first = crate::delivery::local::board(left, RIGHT, soon()).await;
+        let second = crate::delivery::local::board(left, RIGHT, soon()).await;
+        first.is_some() && second.is_some()
+    })
+    .await;
+    assert!(again, "a place given back to a full calls grain was lost");
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -5567,6 +5609,7 @@ macro_rules! conformance_tests {
             calls_beyond_those_awaited_take_no_place,
             calls_dropped_at_their_link_keep_their_place_until_it_settles,
             calls_dropped_at_their_link_give_their_place_back_once_refused,
+            places_given_back_to_a_full_calls_grain_come_back,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
