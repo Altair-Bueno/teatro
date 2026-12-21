@@ -18,7 +18,7 @@ use teatro_embassy::Embassy;
 use teatro_embassy::Tasks;
 use teatro_embassy::drive;
 
-const SUITE_CAPACITY: usize = 50;
+const SUITE_CAPACITY: usize = 64;
 
 #[embassy_executor::task(pool_size = 64)]
 async fn silo(tasks: Tasks<SUITE_CAPACITY>) -> ! {

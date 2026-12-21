@@ -397,6 +397,10 @@ pub enum Loss {
     /// A link took it, but the peer may never have received it, and it
     /// could not be sent anywhere else.
     Lost,
+    /// The silo holding its grain was fenced, and no silo took the grain
+    /// over before the frame's deadline, or before the response timeout
+    /// for a frame without one.
+    Fenced,
 }
 
 /// A frame that never reached its grain. The silo's network reports the

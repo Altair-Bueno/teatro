@@ -787,6 +787,50 @@ impl<C: teatro::Activation<Interface = BusApi>> LocalHandle<Sense, C> for Bus {
     }
 }
 
+/// Tallies a silo of the suite keeps in a pinned grain, which serves them
+/// even while the silo is fenced.
+#[teatro::interface(
+    name = "kit.tally",
+    version = 1,
+    key = u32,
+    placement = SiloOnly,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
+)]
+pub trait TallyApi {
+    /// Suite message `kit.tally.bump`: count one more.
+    #[local]
+    fn bump();
+    /// Suite message `kit.tally.tallied`.
+    #[query]
+    #[local]
+    fn tallied() -> u32;
+}
+
+/// Every tally of a silo, by key.
+#[derive(Debug, Default, teatro::LocalDispatch)]
+pub struct Tallies(BTreeMap<u32, u32>);
+
+impl Grain for Tallies {
+    type Interface = TallyApi;
+    type Error = Infallible;
+}
+
+impl Pinned for Tallies {}
+
+impl<C: teatro::Activation<Interface = TallyApi>> LocalHandle<Bump, C> for Tallies {
+    fn handle(&mut self, Bump: Bump, cx: &mut C) -> impl Future<Output = Result<(), Infallible>> {
+        *self.0.entry(*cx.id().key()).or_default() += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<C: teatro::Activation<Interface = TallyApi>> LocalQuery<Tallied, C> for Tallies {
+    fn query(&self, Tallied: Tallied, cx: &mut C) -> impl Future<Output = Result<u32, Infallible>> {
+        ready(Ok(self.0.get(cx.id().key()).copied().unwrap_or_default()))
+    }
+}
+
 /// A capability one pinned grain serves for every key.
 #[teatro::interface(
     name = "kit.echo",
@@ -1138,6 +1182,7 @@ pub struct Kit<B: Binding> {
     counter_timers: TimerHosts<CounterApi, Self, CounterMail>,
     workers: Host<WorkerApi, Self>,
     buses: Host<BusApi, Self>,
+    tallies: Host<TallyApi, Self>,
     echoes: Host<EchoApi, Self>,
     pool: Host<PoolApi, Self>,
     flaky_pool: Host<FlakyPoolApi, Self>,
@@ -1275,6 +1320,7 @@ crate::routes!(impl<B: Binding> Kit<B> {
     TimerApi<CounterApi, _> => counter_timers,
     WorkerApi => workers,
     BusApi => buses,
+    TallyApi => tallies,
     EchoApi => echoes,
     PoolApi => pool,
     FlakyPoolApi => flaky_pool,
@@ -1380,6 +1426,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             counter_timers: TimerHosts::nothing(),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),
+            tallies: Host::nothing(),
             echoes: local::pin_all(&mut boot, HostConfig::default(), Echo),
             pool: local::pool::<Member, _>(&mut boot, pool_config(), [POOL]),
             flaky_pool: local::pool::<Flaky, _>(&mut boot, pool_config(), [POOL]),
@@ -2745,6 +2792,19 @@ pub struct KitClaims {
     leases: Vec<KitLease>,
     hung: Vec<KitPeer>,
     down: bool,
+    grace: Duration,
+}
+
+impl KitClaims {
+    /// Claims whose silos keep them for `grace` past their lease, as
+    /// directories keep them for the silos' renewal period.
+    #[must_use]
+    pub fn new(grace: Duration) -> Self {
+        Self {
+            grace,
+            ..Self::default()
+        }
+    }
 }
 
 impl Grain for KitClaims {
@@ -2841,15 +2901,17 @@ impl KitClaims {
         for peer in superseded {
             self.drop_holdings(peer);
         }
+        let grace = self.grace;
         let lease = self.lease(asking);
         lease.name = join.name;
-        lease.until = Some(now + join.lease);
+        lease.until = Some(now + join.lease + grace);
         lease.state = KitLeaseState::Held;
     }
 
     fn renew(&mut self, asking: KitPeer, lease: Duration, now: Duration) -> Result<(), Lapsed> {
+        let grace = self.grace;
         let held = self.lease(asking);
-        held.until = Some(now + lease);
+        held.until = Some(now + lease + grace);
         if held.state == KitLeaseState::Lapsed {
             held.state = KitLeaseState::Held;
             Err(Lapsed)
@@ -3563,7 +3625,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             local::pin_all(&mut boot, config(), KitStore::<Meter>::default())
         });
         let claims = shared_or(shared.map(|other| &other.claims), || {
-            local::pin_all(&mut boot, config(), KitClaims::default())
+            local::pin_all(&mut boot, config(), KitClaims::new(cluster.renew_every))
         });
         let tick_store = shared_or(shared.map(|other| &other.tick_store), || {
             local::pin_all(&mut boot, config(), KitStore::<Stream<Ticks>>::default())
@@ -3617,6 +3679,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             counter_timers: local::host_timers(&mut boot, TimersConfig::default()),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
+            tallies: local::pin_all(&mut boot, config(), Tallies::default()),
             echoes: local::pin_all(&mut boot, config(), Echo),
             pool: local::pool::<Member, _>(&mut boot, pool_config(), [POOL]),
             flaky_pool: local::pool::<Flaky, _>(&mut boot, pool_config(), [POOL]),
@@ -3710,11 +3773,18 @@ pub const NEVER_RECEIVED: u32 = 96;
 /// their grain had no room for them until their deadline.
 pub const REFUSED: u32 = 95;
 
+/// The tally of each silo that counts the messages it gave up because the
+/// silo holding their grain was fenced and nobody took the grain over in
+/// time: a fenced silo itself counts them, so a [`Tallies`] grain keeps
+/// them rather than a counter.
+pub const FENCED: u32 = 94;
+
 /// Count every frame dropped for having been forwarded too often in counter
 /// [`LOST`], for failing to decode in [`UNDECODABLE`], for an interface the
 /// silo does not serve in [`UNSERVED`], for never reaching the silo
 /// holding its grain in [`NEVER_RECEIVED`], and for finding no room in its
-/// grain in [`REFUSED`].
+/// grain in [`REFUSED`]; tally every message given up for a fence in
+/// [`FENCED`].
 fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undeliverable<KitPeer>) {
     let tally = match undeliverable.loss {
         Loss::Forwarded => LOST,
@@ -3723,6 +3793,15 @@ fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undelive
         Loss::Lost => NEVER_RECEIVED,
         Loss::Refused => REFUSED,
         Loss::Unreachable => return,
+        Loss::Fenced => {
+            let tallied: LocalTask = Box::pin(async move {
+                let _uncounted = Client::new(silo)
+                    .post_local(&GrainId::<TallyApi>::new(FENCED), Bump)
+                    .await;
+            });
+            let _refused = silo.binding().spawn_local(tallied);
+            return;
+        }
     };
     let counted: LocalTask = Box::pin(async move {
         let _uncounted = Client::new(silo)
@@ -4711,13 +4790,16 @@ type Gated<B> = (
     <<B as Binding>::Channels as Channels>::Sender<()>,
 );
 
-/// The suite's two hosts, with a lease that outlasts the scenario, counters
-/// deferring up to a hundred turns, and their store holding at a
-/// [`SaveGate`].
+/// The suite's two hosts, with a lease that outlasts the scenario, fences
+/// that stop serving and senders that ask again within a few
+/// milliseconds, counters deferring up to a hundred turns, and their store
+/// holding at a [`SaveGate`].
 fn gated_cluster<H: Harness>(binding: H::Binding) -> (Pair<H::Binding>, Gated<H::Binding>) {
     let config = ClusterConfig::builder()
         .lease(Duration::from_secs(60))
         .renew_every(Duration::from_millis(10))
+        .fence_margin(FENCE_MARGIN)
+        .fenced_retry(FENCE_MARGIN)
         .build();
     let tuning = Tuning {
         defer_turns: Capacity::from_const(100),
@@ -4736,6 +4818,21 @@ fn gated_cluster<H: Harness>(binding: H::Binding) -> (Pair<H::Binding>, Gated<H:
 
 /// How many requests a scenario queues behind a turn still running.
 const QUEUED: u32 = 4;
+
+/// How long before its claims lapse a fenced silo of the fence scenarios
+/// stops serving, and how long their senders wait at least before asking
+/// again where a grain lives.
+const FENCE_MARGIN: Duration = Duration::from_millis(5);
+
+/// The reply `asked` awaits, if it was sent: no reply otherwise.
+async fn reply<B: Binding, T: 'static>(
+    asked: Option<crate::Awaiting<Kit<B>, T>>,
+) -> Result<T, NoReply> {
+    match asked {
+        Some(awaiting) => awaiting.reply().await,
+        None => Err(NoReply),
+    }
+}
 
 /// A fenced activation finishes the turn it is running and answers it, but
 /// fails every request queued behind it: none is served, and the grain
@@ -4993,6 +5090,220 @@ pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
     }
     running.fencer().fence();
     assert_eq!(count(right, 12).await, Err(NoReply));
+}
+
+/// A fenced activation serves the requests and one-way messages queued
+/// behind the turn it is running, as long as its claims hold: the window
+/// between the fence and the margin before they lapse.
+pub async fn fenced_activations_serve_their_queue_within_the_window<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    let held = GrainId::<CounterApi>::new(HELD);
+    let plod = Plod {
+        duration: Duration::ZERO,
+    };
+    let plodding = right.request_local(&held, plod).await.ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the plodding turn never saved"
+    );
+    let mut queued = Vec::new();
+    for _ in 0..QUEUED {
+        queued.push(right.request_local(&held, Add(1)).await.ok());
+        assert!(right.post_local(&held, Add(10)).await.is_ok());
+    }
+    let window = RESPONSE_TIMEOUT / 2;
+    let fenced = binding.now();
+    running.fencer().fence_within(window);
+    drop(release);
+    assert_eq!(reply(plodding).await, Ok(()));
+    for asked in queued {
+        assert!(
+            reply(asked).await.is_ok(),
+            "a queued request was not served"
+        );
+    }
+    assert!(
+        binding.now() < fenced + window,
+        "the queue was served only after the claims lapsed"
+    );
+    let total = 1 + QUEUED * 11;
+    assert!(
+        eventually(
+            &binding,
+            || async move { count(right, HELD).await == Ok(total) }
+        )
+        .await
+    );
+}
+
+/// A fenced activation lets the reads it is running finish, as long as its
+/// claims hold.
+pub async fn fenced_activations_finish_their_reads_within_the_window<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, silo, running), _gated) = gated_cluster::<H>(binding.clone());
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    let window = RESPONSE_TIMEOUT / 2;
+    let slow = Slow {
+        duration: window / 4,
+    };
+    let reading = right
+        .request_local(&GrainId::<CounterApi>::new(12), slow)
+        .await
+        .ok();
+    assert_eq!(count(right, 12).await, Ok(1));
+    running.fencer().fence_within(window);
+    assert_eq!(reply(reading).await, Ok(1));
+}
+
+/// What a fenced activation still queues when it must stop serving goes to
+/// the grain's next activation, on the silo that took the grain over: each
+/// request and one-way message once, and each request answered from there.
+/// The fenced silo serves none of them, nor anything else once its claims
+/// lapsed.
+pub async fn leftovers_reach_the_next_activation_on_another_silo<H: Harness>(binding: H::Binding) {
+    let ((l, silo, _running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(l), Client::new(silo));
+    advertised(&binding, left).await;
+    let held = GrainId::<CounterApi>::new(HELD);
+    let plod = Plod {
+        duration: Duration::ZERO,
+    };
+    let plodding = right.request_local(&held, plod).await.ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the plodding turn never saved"
+    );
+    let mut queued = Vec::new();
+    for _ in 0..QUEUED {
+        queued.push(left.request_local(&held, Add(1)).await.ok());
+        queued.push(right.request_local(&held, Add(1)).await.ok());
+        assert!(right.post_local(&held, Add(10)).await.is_ok());
+    }
+    let surveyed = right.request_local(&held, Activations).await.ok();
+    binding.sleep(RESPONSE_TIMEOUT / 10).await;
+    assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+    claim_as(left, LEFT, HELD).await;
+    let renewed = eventually(&binding, || async move {
+        directory(left, Leases).await == Ok(2)
+    })
+    .await;
+    assert!(renewed, "the silo whose lease lapsed never renewed it");
+    binding.sleep(RESPONSE_TIMEOUT / 10).await;
+    drop(release);
+    assert_eq!(reply(plodding).await, Ok(()));
+    for asked in queued {
+        assert!(
+            reply(asked).await.is_ok(),
+            "a leftover request had no reply"
+        );
+    }
+    assert_eq!(
+        reply(surveyed).await,
+        Ok(2),
+        "a leftover was served by the fenced activation"
+    );
+    let total = 1 + QUEUED * 12;
+    assert!(
+        eventually(
+            &binding,
+            || async move { count(left, HELD).await == Ok(total) }
+        )
+        .await
+    );
+    binding.sleep(RESPONSE_TIMEOUT / 10).await;
+    assert_eq!(count(left, HELD).await, Ok(total));
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, HELD, Activations).await,
+        Ok(2)
+    );
+}
+
+/// A fenced silo that stays cut off from the directory gives up on what its
+/// activations still queued once each message's own deadline passed: a
+/// request's caller gets no reply, and the silo's undelivered hooks hear of
+/// a one-way message.
+pub async fn leftovers_given_up_while_cut_off_are_reported<H: Harness>(binding: H::Binding) {
+    let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    let held = GrainId::<CounterApi>::new(HELD);
+    let plod = Plod {
+        duration: Duration::ZERO,
+    };
+    let plodding = right.request_local(&held, plod).await.ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the plodding turn never saved"
+    );
+    let asked = right.request_local(&held, Add(1)).await.ok();
+    assert!(right.post_local(&held, Add(10)).await.is_ok());
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    running.fencer().fence();
+    drop(release);
+    assert_eq!(reply(plodding).await, Ok(()));
+    assert_eq!(reply(asked).await, Err(NoReply));
+    let reported = eventually(&binding, || async move {
+        ask::<_, TallyApi, _>(right, FENCED, Tallied).await == Ok(1)
+    })
+    .await;
+    assert!(reported, "the one-way leftover was never reported");
+}
+
+/// Callers on a healthy silo never see the fence of the silo holding their
+/// grain: what they send meanwhile waits until that silo's claims lapse,
+/// then reaches the grain's next activation, on the silo that takes it
+/// over.
+pub async fn senders_wait_out_the_fence_of_the_silo_holding_their_grain<H: Harness>(
+    binding: H::Binding,
+) {
+    let lease = Duration::from_millis(100);
+    let config = ClusterConfig::builder()
+        .lease(lease)
+        .renew_every(Duration::from_millis(40))
+        .fence_margin(Duration::from_millis(10))
+        .fenced_retry(FENCE_MARGIN)
+        .build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    assert_eq!(count(left, 12).await, Ok(1));
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    let counter = GrainId::<CounterApi>::new(12);
+    let started = binding.now();
+    let mut asked = Vec::new();
+    let mut sent = 0;
+    while binding.now() < started + lease * 3 {
+        asked.push(left.request_local(&counter, Add(1)).await.ok());
+        assert!(
+            left.post_local(&counter, Add(100)).await.is_ok(),
+            "a one-way message was handed back"
+        );
+        sent += 1;
+        binding.sleep(Duration::from_millis(10)).await;
+    }
+    for asked in asked {
+        assert!(reply(asked).await.is_ok(), "a request had no reply");
+    }
+    let total = 1 + sent * 101;
+    let all_arrived = eventually(
+        &binding,
+        || async move { count(left, 12).await == Ok(total) },
+    )
+    .await;
+    assert!(all_arrived, "{:?} of {total}", count(left, 12).await);
+    assert_eq!(ask::<_, CounterApi, _>(left, 12, Activations).await, Ok(2));
 }
 
 /// A grain pooled on one silo, and one pinned there, answer callers on a
@@ -5877,6 +6188,11 @@ macro_rules! conformance_tests {
             fenced_grains_are_served_again_once_claimed,
             activations_fenced_while_starting_serve_nothing,
             fences_pass_full_mailboxes,
+            fenced_activations_serve_their_queue_within_the_window,
+            fenced_activations_finish_their_reads_within_the_window,
+            leftovers_reach_the_next_activation_on_another_silo,
+            leftovers_given_up_while_cut_off_are_reported,
+            senders_wait_out_the_fence_of_the_silo_holding_their_grain,
             grains_no_silo_hosts_are_undelivered,
             pooled_and_pinned_grains_answer_other_silos,
             capabilities_are_never_advertised,

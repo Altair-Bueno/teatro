@@ -692,6 +692,12 @@ impl<S: Silo> Fencer<S> {
             fence(self.silo);
         }
     }
+
+    /// [`fence`](Self::fence), for a silo whose claims lapse `window` from
+    /// now.
+    pub fn fence_within(&self, _window: Duration) {
+        self.fence();
+    }
 }
 
 enum Hosting<I: GrainInterface, S: Silo, R: 'static> {

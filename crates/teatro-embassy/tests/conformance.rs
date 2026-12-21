@@ -16,7 +16,7 @@ use teatro_embassy::Embassy;
 use teatro_embassy::drive;
 
 /// Channel and task queue capacity above the suite's largest burst.
-const SUITE_CAPACITY: usize = 50;
+const SUITE_CAPACITY: usize = 64;
 
 struct Harness;
 

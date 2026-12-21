@@ -136,8 +136,30 @@ pub struct ClusterConfig {
     pub lease: Duration,
     /// How often the silo renews its advertisements; shorter than the
     /// lease, so a renewal or two may fail without losing it.
+    ///
+    /// Directories keep a silo's claims for this long past its lease, at
+    /// least, so a silo fenced once its lease went unconfirmed still holds
+    /// them for this long: its activations keep serving what they queued
+    /// until [`fence_margin`](Self::fence_margin) before then.
     #[builder(default = Duration::from_secs(10))]
     pub renew_every: Duration,
+    /// How long before its claims lapse in the directory a fenced silo
+    /// stops serving, and hands what its activations still queue back to
+    /// its silo, which sends each message to the silo that takes the grain
+    /// over. It covers the time an activation takes to notice the deadline
+    /// and stop, under load. A turn running at the deadline still finishes:
+    /// the margin should outlast the slowest turn, and the store may refuse
+    /// what such a turn saves once another silo took the grain over.
+    #[builder(default = Duration::from_secs(2))]
+    pub fence_margin: Duration,
+    /// How long a message waits, at least, before its silo asks again where
+    /// its grain lives, once the silo holding the grain refused it for
+    /// being fenced. The refusal tells when that silo's claims lapse, and
+    /// the message waits until then, then as long again each time the
+    /// directory still names that silo, until another silo takes the grain
+    /// over or the message's own deadline passes.
+    #[builder(default = Duration::from_secs(1))]
+    pub fenced_retry: Duration,
     /// How many silos may forward a request whose grain moved on before it
     /// is answered with no reply.
     #[builder(default = 2)]
