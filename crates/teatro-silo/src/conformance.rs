@@ -4883,11 +4883,11 @@ pub async fn fenced_activations_hand_their_queued_requests_on<H: Harness>(bindin
     );
 }
 
-/// A fenced activation abandons the reads it is running once the fence's
-/// deadline passed, still saves the turns it deferred, and hands the
+/// A fenced activation lets the reads it is running finish, even past the
+/// fence's deadline, still saves the turns it deferred, and hands the
 /// requests queued behind the reads to the grain's next activation, which
 /// starts from what it saved.
-pub async fn fenced_activations_abandon_reads_and_save_deferred_turns<H: Harness>(
+pub async fn fenced_activations_finish_reads_and_save_deferred_turns<H: Harness>(
     binding: H::Binding,
 ) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
@@ -4913,7 +4913,7 @@ pub async fn fenced_activations_abandon_reads_and_save_deferred_turns<H: Harness
         "the fenced activation never saved its deferred turn"
     );
     drop(release);
-    assert_eq!(reply(reading).await, Err(NoReply));
+    assert_eq!(reply(reading).await, Ok(1));
     for asked in queued {
         assert!(reply(asked).await.is_ok(), "a queued request had no reply");
     }
@@ -4931,10 +4931,10 @@ pub async fn fenced_activations_abandon_reads_and_save_deferred_turns<H: Harness
     );
 }
 
-/// A fenced activation abandons the reads it is running once the fence's
-/// deadline passed, even with nothing queued behind them, and answers their
-/// callers with no reply.
-pub async fn fenced_activations_abandon_the_reads_they_run<H: Harness>(binding: H::Binding) {
+/// A fenced activation lets the reads it is running finish, even past the
+/// fence's deadline: each one's request went to the grain, so it could not
+/// be handed on, and its caller gets its reply.
+pub async fn fenced_activations_finish_the_reads_they_run<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), _gated) = gated_cluster::<H>(binding.clone());
     let right = Client::new(silo);
     advertised(&binding, Client::new(left)).await;
@@ -4952,7 +4952,7 @@ pub async fn fenced_activations_abandon_the_reads_they_run<H: Harness>(binding: 
         Some(awaiting) => awaiting.reply().await,
         None => Ok(0),
     };
-    assert_eq!(read, Err(NoReply));
+    assert_eq!(read, Ok(1));
     assert!(eventually(&binding, || async move { count(right, 12).await == Ok(1) }).await);
 }
 
@@ -6228,8 +6228,8 @@ macro_rules! conformance_tests {
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
             fenced_activations_hand_their_queued_requests_on,
-            fenced_activations_abandon_reads_and_save_deferred_turns,
-            fenced_activations_abandon_the_reads_they_run,
+            fenced_activations_finish_reads_and_save_deferred_turns,
+            fenced_activations_finish_the_reads_they_run,
             claims_answered_after_a_fence_are_made_again,
             fenced_grains_are_served_again_once_claimed,
             activations_fenced_while_starting_serve_nothing,
