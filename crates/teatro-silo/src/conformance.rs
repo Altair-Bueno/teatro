@@ -8391,6 +8391,7 @@ macro_rules! conformance_tests {
             requests_to_a_retiring_grain_wait_for_its_next_activation,
             draining_the_last_host_fails_only_at_the_deadline,
             one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it,
+            callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
@@ -8482,8 +8483,6 @@ macro_rules! conformance_tests {
                 "open: a drain returns before senders waiting for a grain's next location were sent on (drain lane D2)",
             last_turns_sending_to_their_own_grain_reach_its_next_activation =>
                 "open: a last turn sending to its own retiring grain waits until its deadline (drain lane D2)",
-            callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline =>
-                "open: a caller on another silo of a draining last host fails at its first retry (drain lane D2)",
             timers_whose_due_finds_their_silo_drained_still_fire =>
                 "open: a Due the clock cannot deliver is never sent again (reminder lane 4)",
             calls_are_answered_only_to_their_sender =>

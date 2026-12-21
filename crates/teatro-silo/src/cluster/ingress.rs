@@ -474,7 +474,8 @@ macro_rules! flavor {
             /// Send `frame` on to the silo the directory names for its
             /// grain. A frame this silo retries counts no forward, may go
             /// back to the silo that refused it, and waits while the
-            /// directory or that silo does not answer, until its deadline.
+            /// directory or that silo does not answer, or the directory
+            /// names no other silo for the grain, until its deadline.
             async fn relay_to<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
@@ -503,17 +504,13 @@ macro_rules! flavor {
                 frame.peer = Some(frame.peer.clone().unwrap_or_else(|| from.clone()));
                 loop {
                     let locate = Locate::new(header.interface, header.version, frame.key.clone());
-                    let holder = match ask_directory(silo, locate).await {
-                        None if retried => {
-                            if crate::delivery::wait_out(silo, Duration::ZERO, until).await {
-                                continue;
-                            }
-                            return Err(Loss::Unreachable);
+                    let asked = ask_directory(silo, locate).await;
+                    let answered = asked.is_some();
+                    let Some(holder) = asked.flatten().filter(|holder| *holder != me) else {
+                        if retried && crate::delivery::wait_out(silo, Duration::ZERO, until).await {
+                            continue;
                         }
-                        asked => asked.flatten().filter(|holder| *holder != me),
-                    };
-                    let Some(holder) = holder else {
-                        return Err(Loss::Unserved);
+                        return Err(if retried && !answered { Loss::Unreachable } else { Loss::Unserved });
                     };
                     if !retried {
                         if header.kind == Kind::Send && header.hops > 0 && holder == from {
