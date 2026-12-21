@@ -145,7 +145,8 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
 }
 
 /// The activation `generation` of `key` ended: the activator forgets it
-/// unless a newer one replaced it.
+/// unless a newer one replaced it, and tells a drain of the silo when the
+/// activation's turns it deferred were lost.
 #[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.retired", reply = ())]
@@ -154,6 +155,9 @@ pub struct Retired<I: GrainInterface> {
     pub key: I::Key,
     /// Which of its activations ended.
     pub generation: u64,
+    /// Whether it ended because the store did not save the turns it
+    /// deferred, or without saving them, losing them.
+    pub unsaved: bool,
 }
 
 /// Retire every activation and start no more: each activation holds a
@@ -202,12 +206,16 @@ pub enum DrainReport<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterfa
     /// retired, queued in this mailbox, which nothing sends to any more:
     /// each goes to the grain's next activation.
     Parked(I::Key, Inbox<I, S, Q>),
+    /// An activation of the grain `I::Key` ended without saving the turns
+    /// it deferred: they are lost.
+    Unsaved(I::Key),
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for DrainReport<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parked(key, _) => f.debug_tuple("Parked").field(key).finish_non_exhaustive(),
+            Self::Unsaved(key) => f.debug_tuple("Unsaved").field(key).finish(),
         }
     }
 }
@@ -1053,8 +1061,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     fn retired(
         &mut self,
         silo: &'static S,
-        Retired { key, generation }: Retired<I>,
+        Retired {
+            key,
+            generation,
+            unsaved,
+        }: Retired<I>,
     ) -> Plan<I, S, Q> {
+        if unsaved && let Some(report) = &self.report {
+            let _drain_gone = ChannelsOf::<S>::try_send(report, DrainReport::Unsaved(key.clone()));
+        }
         if let Some(Slot::Pending { previous, .. }) = self.slots.get_mut(&key)
             && previous
                 .as_ref()

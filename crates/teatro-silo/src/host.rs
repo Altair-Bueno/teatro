@@ -718,19 +718,25 @@ pub struct Drained {
     /// activations still running, and the futures of
     /// [`Boot::on_drain`] still pending, to the executor.
     pub cut_short: bool,
+    /// How many activations ended during the drain without saving the
+    /// turns they deferred, because the store refused or did not answer
+    /// the save: those turns are lost, although their callers saw them
+    /// succeed.
+    pub unsaved: usize,
 }
 
 impl Drained {
-    /// Whether the drain did all it had to.
+    /// Whether the drain did all it had to, and lost no deferred turn.
     #[must_use]
     pub const fn is_clean(&self) -> bool {
-        !self.cut_short
+        !self.cut_short && self.unsaved == 0
     }
 
     /// What two parts of one drain tell together.
     const fn and(self, other: Self) -> Self {
         Self {
             cut_short: self.cut_short || other.cut_short,
+            unsaved: self.unsaved.saturating_add(other.unsaved),
         }
     }
 }
@@ -773,7 +779,8 @@ impl<S: Silo> Running<S> {
     /// advertisements as the drain starts, keeps renewing its lease while
     /// activations retire, and ends the lease once they did, so other silos
     /// may take its grains at once. Draining again waits for the same
-    /// activations.
+    /// activations. The report counts the activations that ended without
+    /// saving the turns they deferred, as [`unsaved`](Drained::unsaved).
     ///
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,
@@ -810,6 +817,7 @@ impl<S: Silo> Running<S> {
                 let lapsed = pin!(silo.binding().sleep(left));
                 Drained {
                     cut_short: matches!(select(draining, lapsed).await, Either::Right(_)),
+                    ..Drained::default()
                 }
             };
             let (retired, hooked) = join(join_all(retiring), hooks).await;

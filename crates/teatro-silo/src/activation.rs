@@ -219,8 +219,8 @@ macro_rules! flavor {
             }
 
             /// Tell the activator of `I` that the activation `generation`
-            /// of `key` ended.
-            async fn retired<I, S>(silo: &'static S, key: I::Key, generation: u64)
+            /// of `key` ended, and whether it lost the turns it deferred.
+            async fn retired<I, S>(silo: &'static S, key: I::Key, generation: u64, unsaved: bool)
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
@@ -230,7 +230,7 @@ macro_rules! flavor {
                     return;
                 };
                 let until = delivery::until(silo, None);
-                let msg = Retired::<I> { key, generation };
+                let msg = Retired::<I> { key, generation, unsaved };
                 let _activator_gone = delivery::offer(silo, activator, until, msg, |msg| {
                     Envelope::internal((), msg.into())
                 })
@@ -288,6 +288,7 @@ macro_rules! flavor {
                 let mut lapse = pin!(left.map(|left| silo.binding().sleep(left)));
                 let mut handing = FuturesUnordered::new();
                 let mut reading = true;
+                let mut drained = Drained::default();
                 loop {
                     let next = poll_fn(|cx| {
                         if reading
@@ -312,20 +313,25 @@ macro_rules! flavor {
                         Some(Some(Some(DrainReport::Parked(key, inbox)))) => {
                             handing.push(hand_parked::<I, S>(silo, key, inbox, until));
                         }
+                        Some(Some(Some(DrainReport::Unsaved(_)))) => drained.unsaved += 1,
                         Some(Some(None)) => reading = false,
                         Some(None) => break,
-                        None => return Drained::default(),
+                        None => return drained,
                     }
                 }
                 let (done, overdue) = ChannelsOf::<S>::channel(Capacity::ONE);
                 if tell::<I, S, _>(silo, Overdue::<S> { done }).await {
                     crate::host::finished::<S>(overdue).await;
                 }
-                while let Some(DrainReport::Parked(_, inbox)) = ChannelsOf::<S>::try_recv(&mut reports) {
-                    give_up_parked::<I, S>(silo, inbox);
+                while let Some(report) = ChannelsOf::<S>::try_recv(&mut reports) {
+                    match report {
+                        DrainReport::Parked(_, inbox) => give_up_parked::<I, S>(silo, inbox),
+                        DrainReport::Unsaved(_) => drained.unsaved += 1,
+                    }
                 }
                 while let Some(Some(())) = handing.next().now_or_never() {}
-                Drained { cut_short: true }
+                drained.cut_short = true;
+                drained
             }
 
             /// Hand the messages queued in `inbox` for the grain `key`,
@@ -371,8 +377,9 @@ macro_rules! flavor {
 
             /// End an activation: refuse further requests, answer those
             /// still queued with no reply, let the activation following it
-            /// start, and tell its activator; then hand the `leftovers` a
-            /// fence left it back to the silo's delivery path.
+            /// start, and tell its activator, and whether it lost the turns
+            /// it deferred, `unsaved`; then hand the `leftovers` a fence
+            /// left it back to the silo's delivery path.
             async fn end<I, S>(
                 silo: &'static S,
                 key: I::Key,
@@ -380,6 +387,7 @@ macro_rules! flavor {
                 done: Done<S>,
                 generation: u64,
                 leftovers: Vec<Envelope<I, S, Mail<I, S>>>,
+                unsaved: bool,
             )
             where
                 I: GrainInterface<Key: Hash>,
@@ -391,7 +399,7 @@ macro_rules! flavor {
                 ChannelsOf::<S>::close(&mut inbox);
                 drop(inbox);
                 drop(done);
-                retired::<I, S>(silo, key, generation).await;
+                retired::<I, S>(silo, key, generation, unsaved).await;
                 if let Some(key) = handing {
                     delivery::hand_back::<I, S>(silo, key, leftovers, None, Loss::Fenced).await;
                 }
@@ -887,23 +895,23 @@ macro_rules! flavor {
             }
 
             /// Save the turns an ending activation deferred, if any; the
-            /// store may refuse them.
+            /// store may refuse them. Whether they were saved, or there
+            /// were none.
             async fn save_deferred<G, S>(
                 silo: &'static S,
                 id: &GrainId<Of<G>>,
                 grain: G,
                 expected: Option<ETag>,
                 unsaved: &Unsaved,
-            ) where
+            ) -> bool
+            where
                 G: Virtual,
                 S: Route<StoreApi<G>>,
                 Key<G>: Hash,
                 GrainId<Of<G>>: Hash,
                 $($stored)*
             {
-                if unsaved.any() {
-                    let _saved_or_lost = save::<G, S>(silo, id, grain, expected).await;
-                }
+                !unsaved.any() || save::<G, S>(silo, id, grain, expected).await.is_some()
             }
 
             /// What a fenced activation still holds once the fence's
@@ -947,7 +955,7 @@ macro_rules! flavor {
                 follow::<S>(after).await;
                 let id = GrainId::<Of<G>>::new(key.clone());
                 let Some((mut grain, mut tag)) = load::<G, S>(silo, &id).await else {
-                    return end::<Of<G>, S>(silo, key, inbox, done, generation, Vec::new()).await;
+                    return end::<Of<G>, S>(silo, key, inbox, done, generation, Vec::new(), false).await;
                 };
                 #[cfg(feature = "tracing")]
                 tracing::debug!(
@@ -962,7 +970,7 @@ macro_rules! flavor {
                 let mut held = None;
                 let mut closed = false;
                 let mut unsaved = Unsaved::default();
-                let leftovers = loop {
+                let (leftovers, lost) = loop {
                     if fence.absorb() || (fence.fenced() && !closed) {
                         ChannelsOf::<S>::close(&mut inbox);
                         closed = true;
@@ -986,25 +994,23 @@ macro_rules! flavor {
                     };
                     let envelope = match next {
                         Next::Request(envelope) => envelope,
-                        Next::Flush => {
-                            match flush::<G, S>(silo, &id, grain, tag, &mut unsaved).await {
-                                Some((saved, new_tag)) => {
-                                    grain = saved;
-                                    tag = new_tag;
-                                    continue;
-                                }
-                                None => break Vec::new(),
+                        Next::Flush => match flush::<G, S>(silo, &id, grain, tag, &mut unsaved).await {
+                            Some((saved, new_tag)) => {
+                                grain = saved;
+                                tag = new_tag;
+                                continue;
                             }
-                        }
+                            None => break (Vec::new(), true),
+                        },
                         Next::Ended => {
-                            save_deferred::<G, S>(silo, &id, grain, tag, &unsaved).await;
-                            break Vec::new();
+                            let saved = save_deferred::<G, S>(silo, &id, grain, tag, &unsaved).await;
+                            break (Vec::new(), !saved);
                         }
                         Next::Fenced if !fence.lapsed(silo) => continue,
                         Next::Fenced => {
                             let leftovers = leftovers::<Of<G>, S>(&mut inbox, held.take()).await;
-                            save_deferred::<G, S>(silo, &id, grain, tag, &unsaved).await;
-                            break leftovers;
+                            let saved = save_deferred::<G, S>(silo, &id, grain, tag, &unsaved).await;
+                            break (leftovers, !saved);
                         }
                     };
                     if envelope.expired(silo) {
@@ -1025,7 +1031,7 @@ macro_rules! flavor {
                             grain = kept;
                             tag = new_tag;
                         }
-                        None => break Vec::new(),
+                        None => break (Vec::new(), false),
                     }
                 };
                 #[cfg(feature = "tracing")]
@@ -1036,7 +1042,7 @@ macro_rules! flavor {
                     handed_back = leftovers.len(),
                     "grain retired"
                 );
-                end::<Of<G>, S>(silo, key, inbox, done, generation, leftovers).await;
+                end::<Of<G>, S>(silo, key, inbox, done, generation, leftovers, lost).await;
                 drop(retiring);
             }
 

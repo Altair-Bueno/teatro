@@ -2433,7 +2433,14 @@ pub async fn drains_report_failed_final_saves<H: Harness>(binding: H::Binding) {
         Ok(2)
     );
     let drained = running.drain(DrainConfig::default()).await;
-    assert!(!drained.is_clean(), "the lost turns went unreported");
+    assert_eq!(
+        drained,
+        Drained {
+            cut_short: false,
+            unsaved: 1
+        },
+        "the lost turns went unreported"
+    );
     assert_eq!(stored(client, CONFLICTING).await, Some(0));
     assert_eq!(stored(client, 1).await, Some(2));
 }
@@ -5141,7 +5148,13 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
         },
     )
     .await;
-    assert_eq!(report, Drained { cut_short: true });
+    assert_eq!(
+        report,
+        Drained {
+            cut_short: true,
+            unsaved: 0
+        }
+    );
     assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
     assert!(posted, "the one-way message was refused at once");
     assert_eq!(asked, Err(NoReply));
@@ -6344,6 +6357,7 @@ pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
             let retired = crate::activator::Retired::<CounterApi> {
                 key: 0,
                 generation: 0,
+                unsaved: false,
             };
             Envelope::internal((), retired.into())
         };
@@ -8503,6 +8517,7 @@ macro_rules! conformance_tests {
             drains_return_once_their_waiting_senders_are_answered,
             last_turns_sending_to_their_own_grain_reach_its_next_activation,
             drains_past_their_window_answer_waiting_senders,
+            drains_report_failed_final_saves,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
@@ -8602,8 +8617,6 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
-            drains_report_failed_final_saves =>
-                "open: a drain ignores a failed final save of a retiring activation (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
