@@ -514,20 +514,28 @@ macro_rules! delivery {
                 )
                 .await
                 .ok()?;
-                seat(silo, place, until).await
+                seat(silo, place, until).await.ok()
             }
 
-            /// Wait until `place` is granted, or until `until`. `None` when
-            /// no grant came in time.
-            async fn seat<S>(silo: &'static S, mut place: Place<S>, until: Duration) -> Option<Place<S>>
+            /// Wait until `place` is granted, or until `until`. Hands back
+            /// whether the grant was still awaited when the wait ended:
+            /// `true` when no grant came in time, `false` when it closed
+            /// unheard.
+            async fn seat<S>(silo: &'static S, mut place: Place<S>, until: Duration) -> Result<Place<S>, bool>
             where
                 S: Silo,
                 $($remote)*
             {
                 let wait = until.saturating_sub(silo.binding().now());
-                recv_within(silo, place.grant.as_mut()?, wait).await?.ok()?;
+                let timeout = silo.binding().sleep(wait);
+                let grant = place.grant.as_mut().ok_or(false)?;
+                match select(ChannelsOf::<S>::recv(grant), pin!(timeout)).await {
+                    Either::Left((Some(Ok(_)), _)) => {}
+                    Either::Left((Some(Err(_)) | None, _)) => return Err(false),
+                    Either::Right(((), _)) => return Err(true),
+                }
                 place.grant = None;
-                Some(place)
+                Ok(place)
             }
 
             /// Give back the place a request took on its way to `peer`.
@@ -707,10 +715,15 @@ macro_rules! delivery {
                         if expected.is_err() {
                             return Offered::Failed((), sink);
                         }
-                        let Some(place) = seat(silo, place, until).await else {
-                            let _forgotten =
-                                to_pinned(silo, calls::<S>, (), Forget { id }, None, forgotten::<S>).await;
-                            return Offered::Failed((), sink);
+                        let place = match seat(silo, place, until).await {
+                            Ok(place) => place,
+                            Err(awaited) => {
+                                if awaited {
+                                    let _forgotten =
+                                        to_pinned(silo, calls::<S>, (), Forget { id }, None, forgotten::<S>).await;
+                                }
+                                return Offered::Failed((), sink);
+                            }
                         };
                         (kind, Some(place))
                     }
