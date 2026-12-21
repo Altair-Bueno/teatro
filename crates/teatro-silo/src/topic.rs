@@ -731,35 +731,41 @@ macro_rules! flavor {
                 let silo = cx.silo();
                 let per_task = silo.config().deliveries_per_task.limit().unwrap_or(usize::MAX);
                 #[cfg(feature = "tracing")]
-                let stream = cx.id().key().clone();
+                let key = cx.id().key().clone();
                 let deliver = move |subscribers: Vec<(J::Key, M::Context)>, item: T::Item| -> $task {
                     let deliveries = async move {
                         let item = &item;
-                        stream::iter(subscribers)
-                            .for_each_concurrent(None, |(subscriber, context)| {
-                                let subscriber = GrainId::<J>::new(subscriber);
-                                #[cfg(feature = "tracing")]
-                                let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
-                                let delivering = insist(silo, move || {
-                                    let delivery = M::from((context.clone(), item.clone()));
-                                    let asked = Client::new(silo).$request(&subscriber, delivery);
-                                    async move {
-                                        match asked.await {
-                                            Ok(awaiting) => awaiting.reply().await.is_ok(),
-                                            Err(_undelivered) => false,
-                                        }
+                        let deliver_one = |(subscriber, context): (J::Key, M::Context)| {
+                            let subscriber = GrainId::<J>::new(subscriber);
+                            #[cfg(feature = "tracing")]
+                            let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
+                            let delivering = insist(silo, move || {
+                                let delivery = M::from((context.clone(), item.clone()));
+                                let asked = Client::new(silo).$request(&subscriber, delivery);
+                                async move {
+                                    match asked.await {
+                                        Ok(awaiting) => awaiting.reply().await.is_ok(),
+                                        Err(_undelivered) => false,
                                     }
-                                });
-                                #[cfg(feature = "tracing")]
-                                let delivering = tracing::Instrument::instrument(delivering, span);
-                                delivering
-                            })
-                            .await;
+                                }
+                            });
+                            #[cfg(feature = "tracing")]
+                            let delivering = tracing::Instrument::instrument(delivering, span);
+                            delivering
+                        };
+                        match <[_; 1]>::try_from(subscribers) {
+                            Ok([subscriber]) => Box::pin(deliver_one(subscriber)).await,
+                            Err(subscribers) => {
+                                stream::iter(subscribers)
+                                    .for_each_concurrent(None, deliver_one)
+                                    .await;
+                            }
+                        }
                     };
                     #[cfg(feature = "tracing")]
                     let deliveries = tracing::Instrument::instrument(
                         deliveries,
-                        crate::trace::detached::<SubscribersApi<T, J, M>, S>(silo, &stream, M::NAME),
+                        crate::trace::detached::<SubscribersApi<T, J, M>, S>(silo, &key, M::NAME),
                     );
                     Box::pin(deliveries)
                 };
