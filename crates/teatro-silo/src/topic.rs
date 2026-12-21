@@ -36,6 +36,8 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use derive_where::derive_where;
+use futures_util::StreamExt as _;
+use futures_util::stream;
 use hashbrown::HashMap;
 use teatro::Activation as _;
 use teatro::Anywhere;
@@ -727,14 +729,16 @@ macro_rules! flavor {
                 cx: &mut Cx<S, SubscribersApi<T, J, M>>,
             ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
                 let silo = cx.silo();
-                async move {
-                    for (subscriber, context) in &self.subscribers {
-                        let subscriber = GrainId::<J>::new(subscriber.clone());
-                        let (context, item) = (context.clone(), item.clone());
-                        #[cfg(feature = "tracing")]
-                        let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
-                        let delivering = async move {
-                            insist(silo, || {
+                let subscribers = self.subscribers.clone();
+                let deliveries = async move {
+                    let item = &item;
+                    let at_once = silo.config().deliveries_in_flight.limit();
+                    stream::iter(subscribers)
+                        .for_each_concurrent(at_once, |(subscriber, context)| {
+                            let subscriber = GrainId::<J>::new(subscriber);
+                            #[cfg(feature = "tracing")]
+                            let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
+                            let delivering = insist(silo, move || {
                                 let delivery = M::from((context.clone(), item.clone()));
                                 let asked = Client::new(silo).$request(&subscriber, delivery);
                                 async move {
@@ -743,17 +747,24 @@ macro_rules! flavor {
                                         Err(_undelivered) => false,
                                     }
                                 }
-                            })
-                            .await;
-                        };
-                        #[cfg(feature = "tracing")]
-                        let delivering = tracing::Instrument::instrument(delivering, span);
-                        let task: $task = Box::pin(delivering);
-                        if $flavor::spawn(silo, task).await.is_err() {
-                            return Err(NoReply);
-                        }
-                    }
-                    Ok(())
+                            });
+                            #[cfg(feature = "tracing")]
+                            let delivering = tracing::Instrument::instrument(delivering, span);
+                            delivering
+                        })
+                        .await;
+                };
+                #[cfg(feature = "tracing")]
+                let deliveries = tracing::Instrument::instrument(
+                    deliveries,
+                    crate::trace::detached::<SubscribersApi<T, J, M>, S>(silo, cx.id().key(), M::NAME),
+                );
+                let task = (!self.subscribers.is_empty()).then(|| -> $task { Box::pin(deliveries) });
+                async move {
+                    let Some(task) = task else {
+                        return Ok(());
+                    };
+                    $flavor::spawn(silo, task).await.map_err(|_spawner_gone| NoReply)
                 }
             }
         }

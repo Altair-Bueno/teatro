@@ -224,14 +224,16 @@ fn lone_with(
     before: Option<&'static Lone>,
     fanout: Fanout<Chatter, Lone, SendTask>,
 ) -> &'static Lone {
-    lone_spawning(before, fanout, HostConfig::default())
+    lone_spawning(before, fanout, HostConfig::default(), Capacity::Unbounded)
 }
 
-/// [`lone_with`], whose spawner is hosted with `spawner`.
+/// [`lone_with`], whose spawner is hosted with `spawner` and whose topic
+/// backend hands an item to `in_flight` subscribers at once.
 fn lone_spawning(
     before: Option<&'static Lone>,
     fanout: Fanout<Chatter, Lone, SendTask>,
     spawner: HostConfig,
+    in_flight: Capacity,
 ) -> &'static Lone {
     let mut boot = Boot::new();
     let config = HostConfig::default;
@@ -256,6 +258,7 @@ fn lone_spawning(
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
+            .deliveries_in_flight(in_flight)
             .build(),
         spawner: shared::spawner(&mut boot, spawner),
         listeners: shared::host_virtual::<Listener, _>(&mut boot, config()),
@@ -383,15 +386,31 @@ async fn a_slow_subscriber_does_not_hold_back_the_others() {
 #[tokio::test]
 async fn a_full_spawner_delays_deliveries_to_subscribers_but_loses_none() {
     const ROOM: usize = 1;
-    const SUBSCRIBERS: u32 = 8;
-    let keys: Vec<u32> = (1..=SUBSCRIBERS).collect();
-    let client = Client::new(lone_spawning(
+    let silo = lone_spawning(
         None,
         Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
         HostConfig::builder()
             .mailbox(Capacity::from_const(ROOM))
             .build(),
-    ));
+        Capacity::Unbounded,
+    );
+    every_subscriber_hears_every_item(Client::new(silo)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribers_beyond_the_deliveries_in_flight_still_hear_every_item() {
+    let silo = lone_spawning(
+        None,
+        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        HostConfig::default(),
+        Capacity::from_const(2),
+    );
+    every_subscriber_hears_every_item(Client::new(silo)).await;
+}
+
+async fn every_subscriber_hears_every_item(client: Client<Lone>) {
+    const SUBSCRIBERS: u32 = 8;
+    let keys: Vec<u32> = (1..=SUBSCRIBERS).collect();
     for key in &keys {
         assert_eq!(ask(client, *key, Listen { stream: 5 }).await, Ok(true));
     }
