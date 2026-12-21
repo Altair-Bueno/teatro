@@ -71,7 +71,7 @@ pub fn entropy() -> u64 {
 /// [`TokioLocal`], hosted with [`local::clock`](teatro_silo::local::clock),
 /// and [`Shared`](teatro_silo::Shared) for one on [`Tokio`], hosted with
 /// [`shared::clock`](teatro_silo::shared::clock).
-pub type TokioClock<K = teatro_silo::Local> = teatro_silo::Clock<K, StdChannels>;
+pub type TokioClock<K = teatro_silo::Local> = teatro_silo::Clock<K, TokioChannels>;
 
 /// The clock of the runtime behind a handle, read in that runtime's context
 /// so that paused time applies on every thread.
