@@ -17,7 +17,6 @@ teatro-macros = { path = "crates/teatro-macros", default-features = false }
 teatro-etcd = { path = "crates/teatro-etcd", default-features = false }
 teatro-fixtures = { path = "crates/teatro-fixtures" }
 teatro-silo = { path = "crates/teatro-silo", default-features = false }
-teatro-std = { path = "crates/teatro-std", default-features = false }
 teatro-system = { path = "crates/teatro-system", default-features = false }
 teatro-test = { path = "crates/teatro-test", default-features = false }
 teatro-tokio = { path = "crates/teatro-tokio", default-features = false }
@@ -41,7 +40,6 @@ embassy-time = { version = "0.5.2", default-features = false }
 embedded-hal-async = { version = "1.0.0", default-features = false }
 etcd-client = { version = "0.21.1", default-features = false }
 futures-executor = { version = "0.3.34", default-features = false }
-futures-timer = { version = "3.0.4", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher"] }
