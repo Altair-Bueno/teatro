@@ -88,6 +88,7 @@ mod tls {
     use rcgen::CertifiedIssuer;
     use rcgen::IsCa;
     use rcgen::KeyPair;
+    use teatro_etcd::ClientIdentity;
     use teatro_etcd::EtcdConfig;
     use teatro_etcd::EtcdTls;
     use teatro_fixtures::Etcd;
@@ -159,8 +160,12 @@ mod tls {
             .build();
         let trusted = EtcdTls::builder()
             .ca(pki.ca.clone())
-            .certificate(pki.client.0.clone())
-            .key(pki.client.1.clone())
+            .identity(
+                ClientIdentity::builder()
+                    .certificate(pki.client.0.clone())
+                    .key(pki.client.1.clone())
+                    .build(),
+            )
             .build();
         let ready = async |etcd: &Etcd| {
             let settings = config(etcd.endpoint(), Some(trusted.clone()));
@@ -184,8 +189,12 @@ mod tls {
         );
         let stranger = EtcdTls::builder()
             .ca(pki.ca.clone())
-            .certificate(pki.stranger.0.clone())
-            .key(pki.stranger.1.clone())
+            .identity(
+                ClientIdentity::builder()
+                    .certificate(pki.stranger.0.clone())
+                    .key(pki.stranger.1.clone())
+                    .build(),
+            )
             .build();
         assert!(
             connect(3, &config(server.endpoint(), Some(stranger)))
