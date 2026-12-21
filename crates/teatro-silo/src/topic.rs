@@ -633,7 +633,13 @@ macro_rules! flavor {
                     match self.types.get(&subscribers.interface) {
                         Some(forward) => {
                             let forwarding = forward(silo, stream.clone(), item.clone());
-                            let _spawner_gone = $flavor::spawn(silo, forwarding).await;
+                            let _spawner_gone = $flavor::spawn(silo, forwarding).await.inspect_err(|_| {
+                                #[cfg(feature = "tracing")]
+                                tracing::warn!(
+                                    target: crate::trace::TOPIC,
+                                    "topic item given up on: the spawner took no task"
+                                );
+                            });
                         }
                         None => unknown.push(subscribers),
                     }
