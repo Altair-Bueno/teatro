@@ -82,6 +82,7 @@ pub(crate) type Continue<S> = Box<dyn Proceed<S>>;
 enum Outcome<S: Silo> {
     Ignore,
     Await(ReplySender<S>),
+    Board(ReplySender<S>, &'static S, PeerOf<S>),
     Continue(&'static S, Continue<S>),
 }
 
@@ -90,6 +91,12 @@ impl<S: Silo> Outcome<S> {
         match self {
             Self::Ignore => {}
             Self::Await(sender) => {
+                let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
+            }
+            Self::Board(sender, silo, peer) => {
+                if !crate::delivery::took(&outcome) {
+                    crate::delivery::give_back(silo, peer);
+                }
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
             }
             Self::Continue(silo, next) => next.proceed(silo, outcome),
@@ -124,6 +131,16 @@ impl<S: Silo> Sink<S> {
         }
     }
 
+    /// A caller awaits whether a link takes a request that holds a place
+    /// among those on their way to `peer`: unless the link took it, the
+    /// place comes back.
+    pub(crate) const fn boarded(sender: ReplySender<S>, silo: &'static S, peer: PeerOf<S>) -> Self {
+        Self {
+            outcome: Some(Outcome::Board(sender, silo, peer)),
+            wire: false,
+        }
+    }
+
     /// The outcome becomes a message to another grain.
     pub(crate) fn then(silo: &'static S, next: Continue<S>) -> Self {
         Self {
@@ -150,14 +167,14 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn awaited(&self) -> Option<ReplySender<S>> {
         match &self.outcome {
             Some(Outcome::Await(sender)) => Some(sender.clone()),
-            Some(Outcome::Ignore | Outcome::Continue(..)) | None => None,
+            Some(Outcome::Ignore | Outcome::Board(..) | Outcome::Continue(..)) | None => None,
         }
     }
 
     /// Whether a caller awaits the reply.
     #[cfg(feature = "tracing")]
     const fn awaits(&self) -> bool {
-        matches!(self.outcome, Some(Outcome::Await(_)))
+        matches!(self.outcome, Some(Outcome::Await(_) | Outcome::Board(..)))
     }
 
     /// Whether the outcome becomes a message to another grain.
@@ -169,7 +186,7 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn continuation(&self) -> Option<Continuation<BufferOf<S>>> {
         match &self.outcome {
             Some(Outcome::Continue(silo, next)) => next.continuation(silo),
-            Some(Outcome::Ignore | Outcome::Await(_)) | None => None,
+            Some(Outcome::Ignore | Outcome::Await(_) | Outcome::Board(..)) | None => None,
         }
     }
 

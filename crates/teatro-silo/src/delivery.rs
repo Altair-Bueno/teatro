@@ -15,7 +15,8 @@ pub(crate) enum Handed {
 }
 
 /// A place a request holds, or is about to be granted, among the requests
-/// on their way to a peer. Dropping it gives the place back, unless a link
+/// on their way to a peer. Dropping it gives the place back, unless the
+/// request was handed to a link, whose answer gives it back unless the link
 /// took the request, which gives it back once the peer answered.
 pub(crate) struct Place<S: crate::binding::Silo> {
     silo: &'static S,
@@ -24,9 +25,10 @@ pub(crate) struct Place<S: crate::binding::Silo> {
 }
 
 impl<S: crate::binding::Silo> Place<S> {
-    /// A link took the request: it gives the place back.
-    fn taken(mut self) {
-        self.peer = None;
+    /// The request is handed to a link: the peer whose place the link's
+    /// answer gives back.
+    fn hand(mut self) -> Option<crate::cluster::PeerOf<S>> {
+        self.peer.take()
     }
 }
 
@@ -42,13 +44,31 @@ impl<S: crate::binding::Silo> Drop for Place<S> {
                 return;
             }
         }
-        if let Some(calls) = crate::cluster::calls(self.silo) {
-            let _calls_full =
-                calls.try_deliver(self.silo, (), crate::cluster::Land { peer }, |key, msg| {
-                    crate::host::Envelope::internal(key, msg.into())
-                });
-        }
+        give_back(self.silo, peer);
     }
+}
+
+/// Give back, without waiting, a place a request held among those on
+/// their way to `peer`.
+pub(crate) fn give_back<S: crate::binding::Silo>(
+    silo: &'static S,
+    peer: crate::cluster::PeerOf<S>,
+) {
+    if let Some(calls) = crate::cluster::calls(silo) {
+        let _calls_full = calls.try_deliver(silo, (), crate::cluster::Land { peer }, |key, msg| {
+            crate::host::Envelope::internal(key, msg.into())
+        });
+    }
+}
+
+/// Whether a link took the frame it answered with `outcome`.
+pub(crate) fn took(outcome: &Result<crate::host::Reply, teatro::NoReply>) -> bool {
+    outcome.as_ref().is_ok_and(|reply| {
+        reply
+            .0
+            .downcast_ref::<Result<(), teatro::system::Refused>>()
+            == Some(&Ok(()))
+    })
 }
 
 macro_rules! delivery {
@@ -482,22 +502,27 @@ macro_rules! delivery {
                     frame.header.ttl = Some(deadline.saturating_sub(silo.binding().now()));
                 }
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let handed = to_pinned(silo, links::<S>, peer.clone(), frame, Some(until), |key, frame| {
-                    Envelope::new(key, Transmit(frame).into(), Sink::awaiting(sender), None)
-                })
+                let handed = to_pinned(
+                    silo,
+                    links::<S>,
+                    peer.clone(),
+                    (frame, place),
+                    Some(until),
+                    move |key, (frame, place)| {
+                        let sink = match place.and_then(Place::hand) {
+                            Some(peer) => Sink::boarded(sender, silo, peer),
+                            None => Sink::awaiting(sender),
+                        };
+                        Envelope::new(key, Transmit(frame).into(), sink, None)
+                    },
+                )
                 .await;
                 let taken = handed.is_ok()
                     && Awaiting::<S, Result<(), Refused>>::new(silo, receiver)
                         .reply()
                         .await
                         == Ok(Ok(()));
-                if taken {
-                    if let Some(place) = place {
-                        place.taken();
-                    }
-                    return Handed::Taken;
-                }
-                Handed::Refused
+                if taken { Handed::Taken } else { Handed::Refused }
             }
 
             /// How a message travels: until when it is worth delivering, and
