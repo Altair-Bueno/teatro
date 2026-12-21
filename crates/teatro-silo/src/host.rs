@@ -28,6 +28,7 @@ use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::OnUndelivered;
 use crate::cluster::PeerOf;
+use crate::cluster::Served;
 use crate::config::Deferral;
 use crate::spawner::Refused;
 #[cfg(feature = "tracing")]
@@ -451,6 +452,7 @@ pub(crate) struct Hooks<S: Silo> {
     pub(crate) relocations: Vec<(Fingerprint, Relocate<S>)>,
     pub(crate) fences: Vec<Fence<S>>,
     pub(crate) undelivered: Vec<OnUndelivered<S>>,
+    pub(crate) served: Vec<Served<S>>,
 }
 
 /// Starts the silo's network once every host registered its hooks.
@@ -471,6 +473,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("relocations", &self.hooks.relocations.len())
             .field("fences", &self.hooks.fences.len())
             .field("undelivered", &self.hooks.undelivered.len())
+            .field("served", &self.hooks.served.len())
             .field("networked", &self.join.is_some())
             .finish()
     }
@@ -494,6 +497,7 @@ impl<S: Silo> Boot<S> {
                 relocations: Vec::new(),
                 fences: Vec::new(),
                 undelivered: Vec::new(),
+                served: Vec::new(),
             },
             join: None,
         }
@@ -507,6 +511,19 @@ impl<S: Silo> Boot<S> {
     /// Retire activations with `fence` when the silo loses its lease.
     pub(crate) fn on_fence(&mut self, fence: Fence<S>) {
         self.hooks.fences.push(fence);
+    }
+
+    /// Serve an interface to other silos once the silo joins a cluster,
+    /// unless a host of it was registered already.
+    pub(crate) fn serve(&mut self, served: Served<S>) {
+        let served_already = self
+            .hooks
+            .served
+            .iter()
+            .any(|other| other.interface == served.interface);
+        if !served_already {
+            self.hooks.served.push(served);
+        }
     }
 
     /// Call `hook` with every frame the silo's network drops: a request

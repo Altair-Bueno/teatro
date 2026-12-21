@@ -151,7 +151,6 @@ pub use cluster::CodecOf;
 pub use cluster::Decoder;
 pub use cluster::Directory;
 pub use cluster::Expect;
-pub use cluster::Exposed;
 pub use cluster::Forget;
 pub use cluster::FrameSize;
 pub use cluster::Ingress;

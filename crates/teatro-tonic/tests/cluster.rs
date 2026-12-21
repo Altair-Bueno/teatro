@@ -70,7 +70,6 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
-use teatro_silo::Exposed;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::Host;
@@ -771,12 +770,6 @@ fn build_with(
             Fanout::<Chatter, Node, SendTask>::default(),
         )
     };
-    let mut exposed = Exposed::new();
-    if hosts {
-        shared::expose::<TallyApi, Node>(&mut exposed);
-        shared::expose::<SubscribersApi<Chatter, TallyApi, Heard>, Node>(&mut exposed);
-    }
-    shared::expose::<StreamApi<Chatter>, Node>(&mut exposed);
     let joining = Joining {
         me,
         codec: Postcard,
@@ -785,7 +778,7 @@ fn build_with(
         links,
         directory,
     };
-    let network = shared::network(&mut boot, joining, exposed);
+    let network = shared::network(&mut boot, joining);
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()

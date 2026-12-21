@@ -36,12 +36,10 @@ use teatro::GrainId;
 use teatro::runtime::Postcard;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
-use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
 use teatro_etcd::EtcdDirectory;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::Exposed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -164,7 +162,7 @@ impl CloudSilo {
             links: shared::pin_all(&mut boot, config(), links),
             directory: shared::pin_all(&mut boot, config(), etcd),
         };
-        let network = shared::network(&mut boot, joining, exposed());
+        let network = shared::network(&mut boot, joining);
         let (undelivered, reports) = unbounded_channel();
         let silo = assemble(&mut boot, deployment, network, database, undelivered);
         let running = boot.start(silo)?;
@@ -203,23 +201,6 @@ impl CloudSilo {
         self.running.drain().await;
         self.tasks.shutdown().await;
     }
-}
-
-/// The interfaces the silo serves to others.
-fn exposed() -> Exposed<Cloud, SendTask> {
-    let mut exposed = Exposed::new();
-    shared::expose::<GatewayApi, Cloud>(&mut exposed);
-    shared::expose::<InstallationApi, Cloud>(&mut exposed);
-    shared::expose::<ClimateApi, Cloud>(&mut exposed);
-    shared::expose::<SupportApi, Cloud>(&mut exposed);
-    shared::expose::<FleetApi, Cloud>(&mut exposed);
-    shared::expose::<StreamApi<Telemetry>, Cloud>(&mut exposed);
-    shared::expose::<ClimateSubscribers, Cloud>(&mut exposed);
-    shared::expose::<StreamApi<DeadLetters>, Cloud>(&mut exposed);
-    shared::expose::<SupportSubscribers, Cloud>(&mut exposed);
-    shared::expose::<StreamApi<Silos<Peer>>, Cloud>(&mut exposed);
-    shared::expose::<FleetSubscribers, Cloud>(&mut exposed);
-    exposed
 }
 
 /// Host every grain of the silo.

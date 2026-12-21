@@ -40,7 +40,6 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Exposed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -217,11 +216,9 @@ fn start(
     let config = HostConfig::default;
     let mut boot = Boot::new();
     boot.on_undelivered(report);
-    let mut exposed = Exposed::new();
     let doublers = if elsewhere.is_some() {
         local::host_remote(&mut boot, config())
     } else {
-        local::expose::<DoublerApi, Node>(&mut exposed);
         local::host_stateless::<Doubler, _>(&mut boot, config())
     };
     let joining = Joining {
@@ -238,7 +235,7 @@ fn start(
         config: SiloConfig::builder()
             .response_timeout(RESPONSE_TIMEOUT)
             .build(),
-        network: local::network(&mut boot, joining, exposed),
+        network: local::network(&mut boot, joining),
         spawner: local::spawner(&mut boot, config()),
         doublers,
         lost,

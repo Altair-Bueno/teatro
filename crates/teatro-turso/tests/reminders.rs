@@ -61,7 +61,6 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
-use teatro_silo::Exposed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -533,8 +532,6 @@ async fn start(
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    let mut exposed = Exposed::new();
-    shared::expose::<TallyApi, Pool>(&mut exposed);
     let joining = Joining {
         me: ME,
         codec: Postcard,
@@ -543,7 +540,7 @@ async fn start(
         links: shared::pin_all(&mut boot, config(), KitLink::<Threads>::new(ME, vec![])),
         directory: shared::pin_all(&mut boot, config(), KitDirectory::new(ME)),
     };
-    let network = shared::network(&mut boot, joining, exposed);
+    let network = shared::network(&mut boot, joining);
     let silo: &'static Pool = Box::leak(Box::new(Pool {
         binding,
         config: SiloConfig::builder()
@@ -957,8 +954,6 @@ fn silos_on_one_thread_are_reminded_until_they_forget(files: Scratch) {
         let store = TursoStore::new(Postcard, &TursoConfig::default());
         let mut boot = Boot::new();
         let config = HostConfig::default;
-        let mut exposed = Exposed::new();
-        local::expose::<TallyApi, Lone>(&mut exposed);
         let joining = Joining {
             me: ME,
             codec: Postcard,
@@ -967,7 +962,7 @@ fn silos_on_one_thread_are_reminded_until_they_forget(files: Scratch) {
             links: local::pin_all(&mut boot, config(), KitLink::<Local>::new(ME, vec![])),
             directory: local::pin_all(&mut boot, config(), KitDirectory::new(ME)),
         };
-        let network = local::network(&mut boot, joining, exposed);
+        let network = local::network(&mut boot, joining);
         let silo: &'static Lone = Box::leak(Box::new(Lone {
             binding: binding.clone(),
             config: SiloConfig::default(),

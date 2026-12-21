@@ -19,8 +19,8 @@ pub use calls::CallsApi;
 pub use calls::Expect;
 pub use calls::Forget;
 pub use calls::Land;
-pub use ingress::Exposed;
 pub use ingress::Ingress;
+pub(crate) use ingress::Served;
 pub(crate) use ingress::local;
 pub(crate) use ingress::outcome_frame;
 pub(crate) use ingress::route;
@@ -54,10 +54,194 @@ use crate::host::Reply;
 /// The types a silo's frames carry across its links.
 ///
 /// A silo that never leaves its process uses [`Standalone`].
+///
+/// A silo serves every grain it hosts with `host_virtual`, `host_stateless`
+/// or a bundle built on them to the other silos of its cluster, so its
+/// codec decodes the key and every message of the grain's interface that
+/// may cross silos:
+///
+/// ```
+/// use teatro::runtime::{Codec, Decode, Encode};
+/// use teatro::system::{SpawnApi, StoreApi};
+/// use teatro_silo::{Boot, Cluster, Host, HostConfig, LocalTask, Silo, SiloConfig, local};
+/// use teatro_tokio::TokioLocal;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// trait LampApi {
+///     fn switch(on: bool);
+/// }
+///
+/// #[derive(Default, teatro::LocalDispatch)]
+/// struct Lamp;
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// impl teatro::Virtual for Lamp {}
+///
+/// impl<C> teatro::LocalHandle<Switch, C> for Lamp {
+///     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), teatro::NoReply> {
+///         Ok(())
+///     }
+/// }
+///
+/// struct Wire;
+///
+/// impl Codec for Wire {
+///     type Error = ();
+/// }
+///
+/// impl<T: ?Sized> Encode<T> for Wire {
+///     fn encode(&self, _: &T, _: &mut [u8]) -> Result<usize, ()> {
+///         Err(())
+///     }
+/// }
+///
+/// impl Decode<u8> for Wire {
+///     fn decode(&self, _: &[u8]) -> Result<u8, ()> {
+///         Err(())
+///     }
+/// }
+///
+/// impl Decode<Switch> for Wire {
+///     fn decode(&self, _: &[u8]) -> Result<Switch, ()> {
+///         Err(())
+///     }
+/// }
+///
+/// struct Lan;
+///
+/// impl Cluster for Lan {
+///     type Codec = Wire;
+///     type Buffer = Vec<u8>;
+///     type Peer = u8;
+/// }
+///
+/// struct Node {
+///     binding: TokioLocal,
+///     config: SiloConfig,
+///     spawner: Host<SpawnApi<LocalTask>, Self>,
+///     lamps: Host<LampApi, Self>,
+///     lamp_store: Host<StoreApi<Lamp>, Self>,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = TokioLocal;
+///     type Cluster = Lan;
+///
+///     fn binding(&self) -> &TokioLocal {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+/// }
+///
+/// teatro_silo::routes!(Node {
+///     SpawnApi<LocalTask> => spawner,
+///     LampApi => lamps,
+///     StoreApi<Lamp> => lamp_store,
+/// });
+///
+/// fn lamps(boot: &mut Boot<Node>) {
+///     let _ = local::host_virtual::<Lamp, Node>(boot, HostConfig::default());
+/// }
+/// ```
+///
+/// A codec that cannot decode a message of the grain's interface cannot
+/// host it:
+///
+/// ```compile_fail,E0277
+/// use teatro::runtime::{Codec, Decode, Encode};
+/// use teatro::system::{SpawnApi, StoreApi};
+/// use teatro_silo::{Boot, Cluster, Host, HostConfig, LocalTask, Silo, SiloConfig, local};
+/// use teatro_tokio::TokioLocal;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// trait LampApi {
+///     fn switch(on: bool);
+/// }
+///
+/// #[derive(Default, teatro::LocalDispatch)]
+/// struct Lamp;
+///
+/// impl teatro::Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// impl teatro::Virtual for Lamp {}
+///
+/// impl<C> teatro::LocalHandle<Switch, C> for Lamp {
+///     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), teatro::NoReply> {
+///         Ok(())
+///     }
+/// }
+///
+/// struct Wire;
+///
+/// impl Codec for Wire {
+///     type Error = ();
+/// }
+///
+/// impl<T: ?Sized> Encode<T> for Wire {
+///     fn encode(&self, _: &T, _: &mut [u8]) -> Result<usize, ()> {
+///         Err(())
+///     }
+/// }
+///
+/// impl Decode<u8> for Wire {
+///     fn decode(&self, _: &[u8]) -> Result<u8, ()> {
+///         Err(())
+///     }
+/// }
+///
+/// struct Lan;
+///
+/// impl Cluster for Lan {
+///     type Codec = Wire;
+///     type Buffer = Vec<u8>;
+///     type Peer = u8;
+/// }
+///
+/// struct Node {
+///     binding: TokioLocal,
+///     config: SiloConfig,
+///     spawner: Host<SpawnApi<LocalTask>, Self>,
+///     lamps: Host<LampApi, Self>,
+///     lamp_store: Host<StoreApi<Lamp>, Self>,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = TokioLocal;
+///     type Cluster = Lan;
+///
+///     fn binding(&self) -> &TokioLocal {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+/// }
+///
+/// teatro_silo::routes!(Node {
+///     SpawnApi<LocalTask> => spawner,
+///     LampApi => lamps,
+///     StoreApi<Lamp> => lamp_store,
+/// });
+///
+/// fn lamps(boot: &mut Boot<Node>) {
+///     let _ = local::host_virtual::<Lamp, Node>(boot, HostConfig::default());
+/// }
+/// ```
 pub trait Cluster: 'static {
     /// Encoding of keys, messages and replies on the wire. A clustered
-    /// silo can only register grains whose messages to grains on other
-    /// silos it can encode.
+    /// silo can only host grains whose messages from other silos it can
+    /// decode, and send messages to grains on other silos it can encode.
     type Codec: Codec + Send + Sync + 'static;
     /// Owned bytes of a frame: a `Vec<u8>`, or shared bytes.
     type Buffer: AsRef<[u8]> + From<Vec<u8>> + Clone + fmt::Debug + Send + Sync + 'static;

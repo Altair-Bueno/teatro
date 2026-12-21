@@ -41,7 +41,6 @@ use teatro::system::TopicApi;
 use teatro_etcd::EtcdDirectory;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::Exposed;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::LocalTask;
@@ -154,10 +153,6 @@ impl EdgeSilo {
         .await?;
         let lease_watch = etcd.lease_watch();
         let wired: Vec<_> = units.iter().map(|(device, _)| *device).collect();
-
-        let mut exposed = Exposed::new();
-        local::expose::<DeviceApi, Edge>(&mut exposed);
-        local::expose::<SensorApi, Edge>(&mut exposed);
         let links = TonicLink::new(me.clone(), &deployment.tonic);
         let joining = Joining {
             me: me.clone(),
@@ -167,7 +162,7 @@ impl EdgeSilo {
             links: local::pin_all(&mut boot, HostConfig::default(), links),
             directory: local::pin_all(&mut boot, HostConfig::default(), etcd),
         };
-        let network = local::network(&mut boot, joining, exposed);
+        let network = local::network(&mut boot, joining);
         let (silo, reports, firings) = assemble(
             &mut boot,
             binding.clone(),

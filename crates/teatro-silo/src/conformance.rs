@@ -124,7 +124,6 @@ use crate::Client;
 use crate::Cluster;
 use crate::ClusterConfig;
 use crate::Cx;
-use crate::Exposed;
 use crate::Fanout;
 use crate::FanoutApi;
 use crate::Host;
@@ -3458,16 +3457,6 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             Role::Host => local::host_virtual::<Counter, _>(&mut boot, counters),
             Role::Remote => local::host_remote::<CounterApi, _>(&mut boot, counters),
         };
-        let mut exposed = Exposed::new();
-        if role == Role::Host {
-            local::expose::<CounterApi, Self>(&mut exposed);
-        }
-        if tuning.ticks.streams(me) {
-            local::expose::<StreamApi<Ticks>, Self>(&mut exposed);
-        }
-        if tuning.ticks.counters(me) {
-            local::expose::<TickCounters, Self>(&mut exposed);
-        }
         let joining = Joining {
             me,
             codec: KitCodec,
@@ -3477,7 +3466,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             directory,
         };
         boot.on_undelivered(lost::<B>);
-        let network = local::network(&mut boot, joining, exposed);
+        let network = local::network(&mut boot, joining);
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config: tuning.silo(),

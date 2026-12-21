@@ -1,12 +1,12 @@
-//! The silo's ingress grain, and the functions that expose interfaces to
+//! The silo's ingress grain, and the functions that serve interfaces to
 //! other silos and join a cluster, stamped out for the local and the `Send`
 //! dispatch traits.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
+use core::marker::PhantomData;
 
-use derive_where::derive_where;
 use hashbrown::HashMap;
 use teatro::Grain;
 use teatro::Pinned;
@@ -31,16 +31,16 @@ use crate::host::Relocate;
 use crate::host::Reply;
 use crate::host::Sink;
 
-/// Builds the task that delivers one incoming frame to its grain, telling
+/// Starts the task that delivers one incoming frame to its grain, telling
 /// the hooks given when it drops the frame, and the receipt given whether
-/// the silo took it.
-pub(crate) type Inbound<S, F> = fn(
+/// the silo took it; `false` when the binding refused the task.
+pub(crate) type Inbound<S> = fn(
     &'static S,
     PeerOf<S>,
     Frame<BufferOf<S>, PeerOf<S>>,
     &'static [OnUndelivered<S>],
     Sink<S>,
-) -> F;
+) -> bool;
 
 /// Tell the sender of a frame waiting on `receipt` that the silo took it:
 /// its grain's mailbox holds it, or the silo answers for it from now on.
@@ -129,32 +129,13 @@ pub(crate) fn route<S: Silo>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<
         .is_ok()
 }
 
-/// The interfaces a silo serves to other silos, gathered while it is built
-/// and handed to `network`.
-#[derive_where(Default)]
-pub struct Exposed<S: Silo, F> {
-    pub(crate) inbound: HashMap<Fingerprint, Inbound<S, F>>,
-    pub(crate) adverts: Vec<(Fingerprint, u16, Eligibility<S>)>,
-}
-
-impl<S: Silo, F> fmt::Debug for Exposed<S, F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Exposed")
-            .field("interfaces", &self.inbound.len())
-            .field("adverts", &self.adverts.len())
-            .finish()
-    }
-}
-
-impl<S: Silo, F> Exposed<S, F> {
-    /// No interface exposed yet.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inbound: HashMap::new(),
-            adverts: Vec::new(),
-        }
-    }
+/// An interface a silo serves to other silos, registered by the host of
+/// its grains.
+pub(crate) struct Served<S: Silo> {
+    pub(crate) interface: Fingerprint,
+    pub(crate) version: u16,
+    pub(crate) inbound: Inbound<S>,
+    pub(crate) eligibility: Eligibility<S>,
 }
 
 /// The grain behind the silo's [`IngressApi`]: links hand it every frame
@@ -163,9 +144,10 @@ impl<S: Silo, F> Exposed<S, F> {
 /// grain never holds up the frames behind it. A call it cannot deliver is
 /// answered with no reply.
 pub struct Ingress<S: Silo, F> {
-    pub(crate) inbound: HashMap<Fingerprint, Inbound<S, F>>,
+    pub(crate) inbound: HashMap<Fingerprint, Inbound<S>>,
     pub(crate) relocations: HashMap<Fingerprint, Relocate<S>>,
     pub(crate) undelivered: &'static [OnUndelivered<S>],
+    pub(crate) tasks: PhantomData<fn() -> F>,
 }
 
 impl<S: Silo, F> fmt::Debug for Ingress<S, F> {
@@ -196,7 +178,7 @@ macro_rules! flavor {
         [$($inbound:tt)*],
         [$($network:tt)*]
     ) => {
-        /// Exposing interfaces and joining a cluster, for this flavor.
+        /// Serving interfaces and joining a cluster, for this flavor.
         pub(crate) mod $flavor {
             use alloc::boxed::Box;
             use alloc::vec::Vec;
@@ -216,7 +198,7 @@ macro_rules! flavor {
             };
             use teatro::GrainInterface;
 
-            use super::{Exposed, Ingress, lose, outcome_frame, route, took};
+            use super::{Ingress, PhantomData, Served, lose, outcome_frame, route, took};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::{
                 Answer, BufferOf, Calls, CodecOf, Encoded, Joining, Loss, Network, OnUndelivered,
@@ -561,31 +543,54 @@ macro_rules! flavor {
                 <I::Placement as Placed<S, I>>::eligible(silo, codec, size)
             }
 
-            /// Serve grains of `I` to other silos: requests for them that
-            /// links receive are decoded and delivered, and the silo
-            /// advertises the grains of `I` it may host once it starts.
-            pub fn expose<I, S>(exposed: &mut Exposed<S, $task>)
+            /// Start the task delivering a request, outcome or topic item
+            /// for a grain of `I` that arrived from `peer`.
+            fn received<I, S>(
+                silo: &'static S,
+                peer: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                hooks: &'static [OnUndelivered<S>],
+                receipt: Sink<S>,
+            ) -> bool
             where
-                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
+                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
                 S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
                 CodecOf<S>: Decode<I::Key>,
                 $($bounds)*
                 $($inbound)*
             {
-                let interface = Fingerprint::interface::<I>();
-                exposed.inbound.insert(interface, inbound::<I, S>);
-                exposed.adverts.push((interface, I::VERSION, eligible::<I, S>));
+                silo.binding().$method(inbound::<I, S>(silo, peer, frame, hooks, receipt)).is_ok()
             }
 
-            /// Join a cluster as `joining` describes, serving the
-            /// interfaces in `exposed`: starts the silo's calls and ingress
-            /// grains, and advertises the exposed interfaces once the silo
-            /// starts.
-            pub fn network<S>(
-                boot: &mut Boot<S>,
-                joining: Joining<S>,
-                exposed: Exposed<S, $task>,
-            ) -> Network<S>
+            /// Serve the grains of `I` this silo hosts to other silos, once
+            /// it joins a cluster: requests for them that links receive are
+            /// decoded and delivered, and the silo advertises the grains of
+            /// `I` it may host.
+            pub(crate) fn serve<I, S>(boot: &mut Boot<S>)
+            where
+                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+                CodecOf<S>: Decode<I::Key>,
+                $($bounds)*
+                $($inbound)*
+            {
+                boot.serve(Served {
+                    interface: Fingerprint::interface::<I>(),
+                    version: I::VERSION,
+                    inbound: received::<I, S>,
+                    eligibility: eligible::<I, S>,
+                });
+            }
+
+            /// Join a cluster as `joining` describes: starts the silo's
+            /// calls and ingress grains, and advertises the grains it
+            /// hosts once the silo starts. Every interface hosted with
+            /// `host_virtual`, `host_stateless` or a bundle built on them is
+            /// served to other silos, whichever order the silo hosts them
+            /// and joins in.
+            pub fn network<S>(boot: &mut Boot<S>, joining: Joining<S>) -> Network<S>
             where
                 S: Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
@@ -593,7 +598,6 @@ macro_rules! flavor {
                 $($network)*
             {
                 let Joining { me, codec, entropy, config, links, directory } = joining;
-                let Exposed { inbound, adverts } = exposed;
                 let calls = crate::$flavor::pin_all(
                     boot,
                     HostConfig::builder().mailbox(config.calls_mailbox).build(),
@@ -603,17 +607,25 @@ macro_rules! flavor {
                 let ingress = Host::pinned(HashMap::new(), Some(mailbox));
                 let (withdraw, withdrawn) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let (leave, left) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let membership = Membership {
-                    adverts,
-                    lease: config.lease,
-                    renew_every: config.renew_every,
-                };
+                let (lease, renew_every) = (config.lease, config.renew_every);
                 boot.join(move |silo, hooks| {
-                    let Hooks { relocations, fences, undelivered } = hooks;
+                    let Hooks { relocations, fences, undelivered, served } = hooks;
+                    let membership = Membership {
+                        adverts: served
+                            .iter()
+                            .map(|served| (served.interface, served.version, served.eligibility))
+                            .collect(),
+                        lease,
+                        renew_every,
+                    };
                     let grain = Ingress::<S, $task> {
-                        inbound,
+                        inbound: served
+                            .into_iter()
+                            .map(|served| (served.interface, served.inbound))
+                            .collect(),
                         relocations: relocations.into_iter().collect(),
                         undelivered: undelivered.leak(),
+                        tasks: PhantomData,
                     };
                     let ingress: $task = Box::pin(grain.run(silo, inbox));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
@@ -655,7 +667,7 @@ macro_rules! flavor {
                 crate::context::Awaiting::<S, M::Reply>::new(silo, receiver).reply().await.ok()
             }
 
-            /// Renew the silo's lease, then every exposed interface in
+            /// Renew the silo's lease, then every served interface in
             /// `adverts`, for `lease`, and report how the directory
             /// answered.
             async fn renew<S>(
@@ -671,7 +683,7 @@ macro_rules! flavor {
                 renewal.and(advertise(silo, adverts, lease).await)
             }
 
-            /// Advertise every exposed interface for `lease`, and report
+            /// Advertise every served interface for `lease`, and report
             /// how the directory answered.
             async fn advertise<S>(
                 silo: &'static S,
@@ -899,11 +911,12 @@ macro_rules! flavor {
                             let continuation = frame.continuation.clone();
                             let hooks = self.undelivered;
                             let declines = receipt.awaited().is_some() && !matches!(header.kind, Kind::Call(_));
-                            let (task, receipt): (Option<$task>, _) =
+                            let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt)), None),
                                     (None, Kind::Send | Kind::Outcome | Kind::NoOutcome | Kind::Delivery) => {
-                                        (Some(Box::pin(relay(silo, from, frame, hooks, receipt))), None)
+                                        let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt));
+                                        (Some(silo.binding().$method(relaying).is_ok()), None)
                                     }
                                     (
                                         None,
@@ -913,8 +926,8 @@ macro_rules! flavor {
                                         | Kind::Moved,
                                     ) => (None, Some(receipt)),
                                 };
-                            let loss = if task.is_some() { Loss::Refused } else { Loss::Unserved };
-                            if task.is_some_and(|task| silo.binding().$method(task).is_ok()) {
+                            let loss = if started.is_some() { Loss::Refused } else { Loss::Unserved };
+                            if started == Some(true) {
                                 return;
                             }
                             if !(loss == Loss::Refused && declines) {

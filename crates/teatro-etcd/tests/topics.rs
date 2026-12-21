@@ -48,7 +48,6 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
-use teatro_silo::Exposed;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::Host;
@@ -271,10 +270,6 @@ fn member(
     });
     let links = shared::pin_all(&mut boot, config(), KitLink::<Tokio>::new(me, peers));
     let directory = shared::pin_all(&mut boot, config(), etcd);
-    let mut exposed = Exposed::new();
-    shared::expose::<WatcherApi, Pool>(&mut exposed);
-    shared::expose::<StreamApi<Peers>, Pool>(&mut exposed);
-    shared::expose::<SubscribersApi<Peers, WatcherApi, Seen>, Pool>(&mut exposed);
     let joining = Joining {
         me,
         codec: Postcard,
@@ -283,7 +278,7 @@ fn member(
         links,
         directory: directory.share().unwrap(),
     };
-    let network = shared::network(&mut boot, joining, exposed);
+    let network = shared::network(&mut boot, joining);
     let silo: &'static Pool = Box::leak(Box::new(Pool {
         binding,
         config: SiloConfig::builder()

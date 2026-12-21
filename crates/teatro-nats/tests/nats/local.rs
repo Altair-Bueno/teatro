@@ -46,7 +46,6 @@ use teatro_nats::StoreConfig;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Exposed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -256,9 +255,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    let mut exposed = Exposed::new();
     let tallies = if holder.is_none() {
-        local::expose::<TallyApi, Edge>(&mut exposed);
         local::host_virtual::<Tally, _>(&mut boot, config())
     } else {
         local::host_remote::<TallyApi, _>(&mut boot, config())
@@ -290,7 +287,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     };
     let (seen, feed) = Feed::new();
     let watcher = Watcher::telling(seen);
-    let network = local::network(&mut boot, joining, exposed);
+    let network = local::network(&mut boot, joining);
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding: binding.clone(),
         config: SiloConfig::builder()

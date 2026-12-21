@@ -45,7 +45,6 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Exposed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -424,9 +423,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let directory_host = directory.share().unwrap();
     let publishes = watcher.is_some();
     let feed = shared::pin_all(&mut boot, config(), watcher.unwrap_or_default());
-    let mut exposed = Exposed::new();
     let tallies = if hosts {
-        shared::expose::<TallyApi, Node>(&mut exposed);
         shared::host_virtual::<Tally, _>(&mut boot, tally_host.unwrap_or_default())
     } else {
         shared::host_remote::<TallyApi, _>(&mut boot, tally_host.unwrap_or_default())
@@ -439,7 +436,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         links,
         directory,
     };
-    let network = shared::network(&mut boot, joining, exposed);
+    let network = shared::network(&mut boot, joining);
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()

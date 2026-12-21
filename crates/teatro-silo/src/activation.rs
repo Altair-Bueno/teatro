@@ -96,6 +96,7 @@ macro_rules! flavor {
         $task:ty,
         [$($extra:tt)*],
         [$($activated:tt)*],
+        [$($served:tt)*],
         [$($spawner:tt)*],
         [$($reach:tt)*],
         [$($stored:tt)*],
@@ -116,7 +117,7 @@ macro_rules! flavor {
             use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, select};
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
-            use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
+            use teatro::runtime::{Access, Decode, DecodeMail, DecodeRequest, Encode, Fingerprint, $dispatch};
             use teatro::system::{ETag, Load, Save, Saved, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
@@ -131,7 +132,7 @@ macro_rules! flavor {
                 Activate, Boot, ChannelsOf, Done, Envelope, Finished, Host, Inbox, Lineage, Mail, Reply,
                 Sink, Stop,
             };
-            pub use crate::cluster::$flavor::{expose, network};
+            pub use crate::cluster::$flavor::network;
             pub use crate::topic::$flavor::topic;
             use crate::placement::Placed;
             use crate::stored::{Stored, StoredConfig, Stores};
@@ -965,7 +966,8 @@ macro_rules! flavor {
             }
 
             /// Start the activator of `G`'s interface once the silo is
-            /// shared, and build the host that reaches it.
+            /// shared, serve it to other silos once the silo joins a
+            /// cluster, and build the host that reaches it.
             fn activated<G, S>(
                 boot: &mut Boot<S>,
                 activate: Activate<Of<G>, S, $task, Mail<Of<G>, S>>,
@@ -974,7 +976,8 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: teatro::Grain,
-                S: Route<Of<G>>,
+                Of<G>: DecodeRequest<CodecOf<S>>,
+                S: Route<Of<G>, Implements: DecodeMail<CodecOf<S>>>,
                 S: Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
@@ -982,7 +985,9 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
+                $($served)*
             {
+                crate::cluster::$flavor::serve::<Of<G>, S>(boot);
                 activator_host::<Of<G>, S>(boot, activate, placed::<G, S>, mode, config)
             }
 
@@ -1002,9 +1007,9 @@ macro_rules! flavor {
             }
 
             /// Reach grains of `I` that other silos host: the silo runs
-            /// none of them, and sends every message to the silo the
-            /// directory names. Without a network, messages to them are
-            /// handed back undelivered.
+            /// none of them, serves none to other silos, and sends every
+            /// message to the silo the directory names. Without a network,
+            /// messages to them are handed back undelivered.
             pub fn host_remote<I, S>(boot: &mut Boot<S>, config: HostConfig) -> Host<I, S, Mail<I, S>>
             where
                 I: GrainInterface<Key: Hash + Send>,
@@ -1025,6 +1030,13 @@ macro_rules! flavor {
             /// activated for keys the silo pins that capability for;
             /// messages to other keys are handed back undelivered.
             ///
+            /// Once the silo joins a cluster with [`network`], it serves
+            /// the grains to other silos: it advertises those its placement
+            /// allows it to host, and decodes the requests for them that
+            /// its links receive with the silo's codec, which must
+            /// therefore decode every message of the interface that may
+            /// cross silos.
+            ///
             /// The silo's route of `G`'s interface carries `G`'s mailbox:
             /// a grain deriving `Interfaces` is routed `as Grain`, so that
             /// the silo decodes every message the grain stores for itself.
@@ -1034,7 +1046,10 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
-                S: Route<Of<G>, Mail = G::Mailbox> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
+                Of<G>: DecodeRequest<CodecOf<S>>,
+                S: Route<Of<G>, Mail = G::Mailbox, Implements: DecodeMail<CodecOf<S>>>
+                    + Route<StoreApi<G>>
+                    + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash + Send,
@@ -1042,6 +1057,7 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
+                $($served)*
                 $($stored)*
             {
                 activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config)
@@ -1083,7 +1099,8 @@ macro_rules! flavor {
 
             /// Host stateless grains of type `G`: a fresh activation for
             /// every request, started through the silo's spawner grain,
-            /// never stored.
+            /// never stored. Once the silo joins a cluster, it serves them
+            /// to other silos, as [`host_virtual`] does.
             ///
             /// The silo's route of `G`'s interface carries `G`'s mailbox:
             /// a grain deriving `Interfaces` is routed `as Grain`, so that
@@ -1094,13 +1111,16 @@ macro_rules! flavor {
             ) -> Host<Of<G>, S, Mail<Of<G>, S>>
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
-                S: Route<Of<G>, Mail = G::Mailbox> + Route<SpawnApi<$task>>,
+                Of<G>: DecodeRequest<CodecOf<S>>,
+                S: Route<Of<G>, Mail = G::Mailbox, Implements: DecodeMail<CodecOf<S>>>
+                    + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash + Send,
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
+                $($served)*
             {
                 activated::<G, S>(
                     boot,
@@ -1208,7 +1228,10 @@ macro_rules! flavor {
             impl<G, S> HostVirtual<S> for G
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
-                S: Route<Of<G>, Mail = G::Mailbox> + Route<StoreApi<G>> + Route<SpawnApi<$task>>,
+                Of<G>: DecodeRequest<CodecOf<S>>,
+                S: Route<Of<G>, Mail = G::Mailbox, Implements: DecodeMail<CodecOf<S>>>
+                    + Route<StoreApi<G>>
+                    + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>>,
                 Key<G>: Hash + Send,
@@ -1216,6 +1239,7 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
+                $($served)*
                 $($stored)*
             {
                 type Interface = Of<G>;
@@ -1436,6 +1460,7 @@ flavor!(
     [],
     [],
     [],
+    [],
     []
 );
 
@@ -1481,6 +1506,14 @@ flavor!(
         Envelope<crate::ActivatorApi<Of<G>, S, Mail<Of<G>, S>>, S>: Send,
         Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
+    ],
+    [
+        Envelope<Of<G>, S, Mail<Of<G>, S>>: Send,
+        crate::host::Resolution<Of<G>, S, Mail<Of<G>, S>>: Send,
+        crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
+        crate::host::Mailbox<crate::cluster::CallsApi<S>, S>: Send,
+        Envelope<crate::cluster::CallsApi<S>, S>: Send,
     ],
     [
         S: Sync,

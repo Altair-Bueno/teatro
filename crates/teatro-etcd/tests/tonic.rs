@@ -41,7 +41,6 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Exposed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -211,10 +210,6 @@ fn node(
     } else {
         shared::host_remote::<TallyApi, _>(&mut boot, host())
     };
-    let mut exposed = Exposed::new();
-    if hosts {
-        shared::expose::<TallyApi, Node>(&mut exposed);
-    }
     let joining = Joining {
         me,
         codec: Postcard,
@@ -223,7 +218,7 @@ fn node(
         links,
         directory: directory.share().unwrap(),
     };
-    let network = shared::network(&mut boot, joining, exposed);
+    let network = shared::network(&mut boot, joining);
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
