@@ -54,9 +54,6 @@ hooks or messages that exist for one grain type only.
   to move one grain type's state.
 - When a feature seems to need a new kind, stop and ask before writing it.
 
-`host_unstored` is a known violation, added for the timer book; it is removed
-with the book and must not gain users.
-
 ## Configuration: no hardcoded defaults
 
 Every tunable value is configurable: capacities, timeouts, retry or attempt
