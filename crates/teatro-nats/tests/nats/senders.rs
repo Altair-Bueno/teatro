@@ -214,6 +214,28 @@ async fn frames_naming_a_sender_other_than_their_subject_are_refused(
     assert_eq!(ask(right.client, 9, Read {}).await, Ok((0, 0)));
 }
 
+/// A notice that a grain moved, sent as the silo holding it on a subject
+/// naming another sender, is refused: calls still go to the holder.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moved_notices_spoofed_as_the_holder_are_refused(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let (left, right) = pair(&server).await;
+    assert_eq!(
+        ask(left.client, 5, Bump { by: 1, failures: 0 }).await,
+        Ok(1)
+    );
+    let hostile = server.connect().await;
+    let bump = bump_frame(5);
+    let notice = Frame::moved(bump.header, bump.key, Bytes::new(), mallory());
+    let receipt = send(&hostile, &left.me, &mallory(), right.me.clone(), notice).await;
+    assert_eq!(receipt.as_deref(), Some(&b"refused"[..]));
+    assert_eq!(
+        ask(left.client, 5, Bump { by: 1, failures: 0 }).await,
+        Ok(2)
+    );
+}
+
 /// A user cannot publish frames on the subject of another silo's frames:
 /// the server refuses them, and the frames it sends as itself arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
