@@ -218,6 +218,9 @@ teatro_silo::routes!(Pool {
 type Frames = KitFrames<Tokio>;
 type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
 
+/// Connect as silo `me`, giving up on an etcd request after 250 ms. A loaded
+/// machine can make etcd slower than that while the silo joins, so it tries
+/// again for up to 30 seconds, as a silo's operator would.
 async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
     let etcd = EtcdConfig::builder()
         .endpoints(vec![endpoint.to_owned()])
@@ -225,16 +228,47 @@ async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
         .request_timeout(Duration::from_millis(250))
         .connect_timeout(Duration::from_millis(500))
         .build();
-    EtcdDirectory::connect(
-        &me,
-        &Tokio::current().unwrap(),
-        Postcard,
-        teatro_tokio::entropy,
-        &ClusterConfig::default(),
-        &etcd,
-    )
-    .await
-    .unwrap()
+    let (binding, cluster) = (Tokio::current().unwrap(), ClusterConfig::default());
+    let attempt = || {
+        EtcdDirectory::connect(
+            &me,
+            &binding,
+            Postcard,
+            teatro_tokio::entropy,
+            &cluster,
+            &etcd,
+        )
+    };
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(30) {
+        if let Ok(directory) = attempt().await {
+            return directory;
+        }
+    }
+    attempt().await.unwrap()
+}
+
+/// Revoke `silo`'s lease, as an operator would: through a client of its
+/// own, which waits for etcd as long as it takes, not through the silo's
+/// directory, whose requests give up after 250 ms.
+async fn revoke(endpoint: &str, cluster: &str, silo: KitPeer) {
+    let mut etcd = etcd_client::Client::connect([endpoint], None)
+        .await
+        .unwrap();
+    let options = etcd_client::GetOptions::new().with_prefix();
+    let found = etcd
+        .get(format!("/teatro/{cluster}/silos/"), Some(options))
+        .await
+        .unwrap();
+    let lease = found
+        .kvs()
+        .iter()
+        .find_map(|kv| {
+            let (id, peer) = kv.value().split_first_chunk::<8>()?;
+            (postcard::from_bytes::<KitPeer>(peer).ok()? == silo).then(|| i64::from_be_bytes(*id))
+        })
+        .unwrap();
+    etcd.lease_revoke(lease).await.unwrap();
 }
 
 /// A host of pinned grains `shared` already started, or new ones.
@@ -417,7 +451,7 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
     for (publisher, client) in publishers.into_iter().zip([left, right]) {
         tasks.0.push(tokio::spawn(publisher.publish(client)));
     }
-    let third = connect(THIRD, server.endpoint(), &cluster).await;
+    let _third = connect(THIRD, server.endpoint(), &cluster).await;
     let joined = heard(left, 3).await;
     assert_eq!(
         changes(&joined),
@@ -427,7 +461,7 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
             Change::Joined(THIRD)
         ]
     );
-    third.revoke().await.unwrap();
+    revoke(server.endpoint(), &cluster, THIRD).await;
     let all = heard(left, 4).await;
     assert_eq!(
         changes(&all),

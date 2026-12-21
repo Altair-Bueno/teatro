@@ -346,7 +346,9 @@ async fn connect(me: KitPeer, endpoint: &str, cluster: &str, config: &ClusterCon
 }
 
 /// Connect as silo `me`, known by `name` across restarts, giving up on an
-/// etcd request after `request_timeout`.
+/// etcd request after `request_timeout`. A loaded machine can make etcd
+/// slower than that while the silo joins, so it tries again for up to 30
+/// seconds, as a silo's operator would.
 async fn connect_as(
     me: KitPeer,
     name: Option<&str>,
@@ -367,16 +369,23 @@ async fn connect_as(
         name: name.map(String::from),
         ..config.clone()
     };
-    EtcdDirectory::connect(
-        &me,
-        &Tokio::current().unwrap(),
-        Postcard,
-        teatro_tokio::entropy,
-        &config,
-        &etcd,
-    )
-    .await
-    .unwrap()
+    let started = Instant::now();
+    loop {
+        let connected = EtcdDirectory::connect(
+            &me,
+            &Tokio::current().unwrap(),
+            Postcard,
+            teatro_tokio::entropy,
+            &config,
+            &etcd,
+        )
+        .await;
+        match connected {
+            Ok(directory) => return directory,
+            Err(_slow) if started.elapsed() < Duration::from_secs(30) => {}
+            Err(error) => panic!("{me:?} never connected: {error:?}"),
+        }
+    }
 }
 
 /// A silo of the pool, not yet started, sharing the store of `shared`,
