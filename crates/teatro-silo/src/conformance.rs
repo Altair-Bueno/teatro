@@ -5185,6 +5185,45 @@ async fn drain_fully<S: Silo>(running: &Running<S>) {
     assert!(drained.is_clean(), "the drain ended {drained:?}");
 }
 
+/// Messages a sender sends to a grain retiring from a draining silo, then
+/// once its activation ended, reach the grain's next activation in the
+/// order they were sent: the later ones do not overtake those taken in.
+pub async fn messages_to_a_retired_grain_keep_their_order<H: Harness>(binding: H::Binding) {
+    let ((left, right, running), deciding) = held_first_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = pin!(async {
+        advertised(&binding, left).await;
+        let key = 58;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        let grain = GrainId::<CounterApi>::new(key);
+        let busy = right
+            .request_local(&grain, Busy { duration: RETIRING })
+            .await
+            .ok();
+        let (asked, ()) = join(
+            async {
+                binding.sleep(RETIRING / 4).await;
+                for _ in 0..QUEUED {
+                    assert!(right.post_local(&grain, Add(1)).await.is_ok());
+                }
+                binding.sleep(RETIRING).await;
+                ask::<_, CounterApi, _>(right, key, Add(1)).await
+            },
+            drain_fully(&running),
+        )
+        .await;
+        assert_eq!(reply(busy).await, Ok(()));
+        assert_eq!(
+            asked,
+            Ok(4 + QUEUED + 1),
+            "the later call overtook the messages taken in"
+        );
+    });
+    let Either::Left(((), _)) = select(scenario, pin!(deciding)).await else {
+        unreachable!("the links of the draining silo outlive the scenario");
+    };
+}
+
 /// The suite's two hosts, whose [`RIGHT`] silo's links hold the first frame
 /// it sends for [`RETIRING`], and take every frame. The future returned
 /// decides for those links, and must run alongside the scenario.
@@ -8926,6 +8965,8 @@ macro_rules! conformance_tests {
                 "open: replies to other silos leave through the spawner, and a drain does not wait for them (drain lane D2)",
             drains_dropped_while_handing_on_lose_nothing_unseen =>
                 "open: dropping a drain's future drops the messages it was handing on unseen (drain lane D2)",
+            messages_to_a_retired_grain_keep_their_order =>
+                "open: a message sent once the activation ended overtakes those still handed on (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {

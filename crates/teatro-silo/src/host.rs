@@ -766,7 +766,8 @@ impl<S: Silo> Running<S> {
     /// (the senders of the others wait for room, as for a full mailbox);
     /// once the activation ended, the drain sends them on, one after the
     /// other in the order they came, to the grain's next activation on
-    /// another silo. While no other silo may host the grain,
+    /// another silo; a message sent once the activation ended may overtake
+    /// them. While no other silo may host the grain,
     /// its senders ask again until their message's deadline, then fail as
     /// for a fenced silo. Callers thus see a pause, not an error. A
     /// standalone silo has nowhere to send them, and hands them back
