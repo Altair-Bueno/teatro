@@ -47,6 +47,24 @@ fn other_inputs_mix_to_other_values() {
 }
 
 #[test]
+fn other_bytes_mix_to_other_values() {
+    let mixed = [
+        SEED.mix_bytes(Domain::Locate, &[7], b""),
+        SEED.mix_bytes(Domain::Locate, &[7], b"k"),
+        SEED.mix_bytes(Domain::Locate, &[7], b"j"),
+        SEED.mix_bytes(Domain::Locate, &[7], b"kk"),
+        SEED.mix_bytes(Domain::Locate, &[8], b"k"),
+        SEED.mix(Domain::Locate, &[7]),
+    ];
+    let distinct: HashSet<u64> = mixed.into_iter().collect();
+    assert_eq!(distinct.len(), mixed.len(), "{mixed:?}");
+    assert_eq!(
+        SEED.mix_bytes(Domain::Locate, &[7], b"k"),
+        SEED.mix_bytes(Domain::Locate, &[7], b"k")
+    );
+}
+
+#[test]
 fn every_domain_mixes_and_draws_apart() {
     let mixed: HashSet<u64> = DOMAINS
         .iter()

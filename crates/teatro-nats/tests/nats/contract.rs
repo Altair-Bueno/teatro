@@ -24,9 +24,12 @@ use teatro::system::Renew;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
 use teatro_nats::DirectoryConfig;
+use teatro_nats::DirectoryError;
 use teatro_nats::NatsDirectory;
 use teatro_nats::Peer;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Domain;
+use teatro_silo::Seed;
 use teatro_silo::conformance::directory::DirectoryHarness;
 use teatro_silo::conformance::directory::DirectoryMember;
 use teatro_silo::conformance::directory::LEASE;
@@ -52,8 +55,25 @@ impl Cluster {
     }
 
     /// Open the directory as a silo of `cluster` would, with its session
-    /// outlasting the silo's lease by `ttl_margin` when given.
+    /// outlasting the silo's lease by `ttl_margin` when given, from a fresh
+    /// seed: the server is real, so its sessions must not repeat.
     async fn connect(&mut self, cluster: &ClusterConfig, ttl_margin: Option<Duration>) -> Member {
+        let seed = teatro_tokio::seed().unwrap();
+        let (me, directory) = self.connect_seeded(cluster, ttl_margin, seed).await;
+        Member {
+            me,
+            directory: Stage::with(directory.unwrap(), ()),
+        }
+    }
+
+    /// Open the directory as [`connect`](Self::connect) does, as a new
+    /// silo drawing session ids from `seed`.
+    async fn connect_seeded(
+        &mut self,
+        cluster: &ClusterConfig,
+        ttl_margin: Option<Duration>,
+        seed: Seed,
+    ) -> (Peer, Result<Directory, DirectoryError>) {
         self.incarnations += 1;
         let me = Peer {
             name: "member".into(),
@@ -68,18 +88,16 @@ impl Cluster {
             &me,
             &self.binding,
             Postcard,
-            teatro_tokio::entropy,
+            seed,
             cluster,
             &settings,
         )
-        .await
-        .unwrap();
-        Member {
-            me,
-            directory: Stage::with(directory, ()),
-        }
+        .await;
+        (me, directory)
     }
 }
+
+type Directory = NatsDirectory<Peer, Postcard>;
 
 /// One silo's directory, asked without a silo around it.
 struct Member {
@@ -135,6 +153,13 @@ impl DirectoryHarness for Cluster {
     }
 
     async fn leases(&mut self) -> Option<usize> {
+        Some(self.sessions().await.len())
+    }
+}
+
+impl Cluster {
+    /// The subjects of the sessions the directory holds.
+    async fn sessions(&self) -> Vec<String> {
         let ledger = jetstream::new(self.server.connect().await)
             .get_stream("teatro-directory")
             .await
@@ -146,7 +171,7 @@ impl DirectoryHarness for Cluster {
             .map(|found| found.unwrap().0)
             .collect()
             .await;
-        let mut held = 0;
+        let mut held = Vec::new();
         for session in sessions {
             let last = ledger.get_last_raw_message_by_subject(&session).await;
             let live = last.is_ok_and(|last| {
@@ -154,10 +179,10 @@ impl DirectoryHarness for Cluster {
                     && last.headers.get("Teatro-Gone").is_none()
             });
             if live {
-                held += 1;
+                held.push(session);
             }
         }
-        Some(held)
+        held
     }
 }
 
@@ -282,4 +307,48 @@ async fn left_silos_write_no_claims(#[future(awt)] nats: Option<Server>) {
         .collect()
         .await;
     assert_eq!(claims, Vec::<String>::new());
+}
+
+/// A silo's sessions are the ones its seed draws: the first when it
+/// opens, and the next when it starts again after its session lapsed.
+#[rstest]
+#[tokio::test]
+async fn sessions_are_drawn_from_the_seed_and_again_after_a_lapse(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let mut cluster = Cluster::new(server);
+    let seed = teatro_tokio::seed().unwrap();
+    let (me, directory) = cluster
+        .connect_seeded(&ClusterConfig::default(), None, seed)
+        .await;
+    let mut member = Member {
+        me,
+        directory: Stage::with(directory.unwrap(), ()),
+    };
+    let mut drawn = seed.draws(Domain::Session);
+    let subject = |id: u64| format!("teatro.directory.session.{id:016x}");
+    let first = subject(drawn.draw());
+    assert_eq!(cluster.sessions().await, core::slice::from_ref(&first));
+    cluster.lapse().await;
+    assert_eq!(member.renew(LEASE).await, Ok(Err(Lapsed)));
+    let second = subject(drawn.draw());
+    assert_ne!(first, second);
+    assert_eq!(cluster.sessions().await, [second]);
+}
+
+/// A second silo started from the seed of a running one draws the running
+/// one's session, which exists already: it fails to start rather than
+/// share it.
+#[rstest]
+#[tokio::test]
+async fn silos_from_one_seed_are_refused_a_shared_session(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let mut cluster = Cluster::new(server);
+    let seed = teatro_tokio::seed().unwrap();
+    let config = ClusterConfig::default();
+    let (_, first) = cluster.connect_seeded(&config, None, seed).await;
+    let _first = first.unwrap();
+    let (_, again) = cluster.connect_seeded(&config, None, seed).await;
+    assert!(again.is_err(), "two silos run one session");
 }
