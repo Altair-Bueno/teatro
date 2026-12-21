@@ -988,6 +988,76 @@ impl<C> LocalHandle<Ping, C> for Flaky {
     }
 }
 
+/// A pool that grains on any silo may borrow from.
+#[teatro::interface(
+    name = "kit.lending",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
+)]
+pub trait LendingApi {
+    /// Suite message `kit.lending.lend`: answer how many turns the member
+    /// has run.
+    fn lend() -> u32;
+}
+
+/// A member of the pool behind [`LendingApi`].
+#[derive(Debug, Default, teatro::LocalDispatch)]
+pub struct Lender {
+    turns: u32,
+}
+
+impl Grain for Lender {
+    type Interface = LendingApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Lender {}
+
+impl<C> LocalHandle<Lend, C> for Lender {
+    fn handle(&mut self, Lend: Lend, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        self.turns += 1;
+        ready(Ok(self.turns))
+    }
+}
+
+/// Grains pinned to one silo that grains on any silo may reach.
+#[teatro::interface(
+    name = "kit.keeper",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug)),
+)]
+pub trait KeeperApi {
+    /// Suite message `kit.keeper.kept`: answer what the grain keeps.
+    #[query]
+    fn kept() -> u32;
+}
+
+/// A pinned grain keeping a number.
+#[derive(Debug, teatro::LocalDispatch)]
+pub struct Keeper(u32);
+
+impl Grain for Keeper {
+    type Interface = KeeperApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Keeper {}
+
+impl<C> LocalQuery<Kept, C> for Keeper {
+    fn query(&self, Kept: Kept, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(self.0))
+    }
+}
+
+/// The key of the suite's [`Keeper`], and what it keeps.
+const KEPT: u32 = 21;
+
 /// The settings of the suite's pools.
 fn pool_config() -> PoolConfig {
     PoolConfig::builder().members(MEMBERS).build()
@@ -1067,6 +1137,8 @@ pub struct Kit<B: Binding> {
     pool: Host<PoolApi, Self>,
     flaky_pool: Host<FlakyPoolApi, Self>,
     meters: Host<MeterApi, Self>,
+    lending: Host<LendingApi, Self>,
+    keepers: Host<KeeperApi, Self>,
     meter_store: Host<StoreApi<Meter>, Self>,
     nobody: Host<NobodyApi, Self>,
     claims: Host<KitClaimsApi, Self>,
@@ -1202,6 +1274,8 @@ crate::routes!(impl<B: Binding> Kit<B> {
     PoolApi => pool,
     FlakyPoolApi => flaky_pool,
     MeterApi => meters,
+    LendingApi => lending,
+    KeeperApi => keepers,
     StoreApi<Meter> => meter_store,
     NobodyApi => nobody,
     KitClaimsApi => claims,
@@ -1305,6 +1379,8 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             pool: local::pool::<Member, _>(&mut boot, pool_config(), [POOL]),
             flaky_pool: local::pool::<Flaky, _>(&mut boot, pool_config(), [POOL]),
             meters: local::host_virtual::<Meter, _>(&mut boot, HostConfig::default()),
+            lending: Host::nothing(),
+            keepers: Host::nothing(),
             meter_store: local::pin_all(
                 &mut boot,
                 HostConfig::default(),
@@ -2365,7 +2441,7 @@ macro_rules! kit_wire {
 }
 
 kit_wire!(
-    units: Get, Fail, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek;
+    units: Get, Fail, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek, Lend, Kept;
     numbers: Add { 0 }, Stash { n }, Note { n }, Poke { other }, Survey { other }, Listen { stream },
         Unlisten { stream }, Chime { n };
     durations: Slow { duration }, Busy { duration }, Plod { duration }, Arm { due },
@@ -3457,6 +3533,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             Role::Host => local::host_virtual::<Counter, _>(&mut boot, counters),
             Role::Remote => local::host_remote::<CounterApi, _>(&mut boot, counters),
         };
+        let (lending, keepers) = Self::lent(&mut boot, role);
         let joining = Joining {
             me,
             codec: KitCodec,
@@ -3487,6 +3564,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             pool: local::pool::<Member, _>(&mut boot, pool_config(), [POOL]),
             flaky_pool: local::pool::<Flaky, _>(&mut boot, pool_config(), [POOL]),
             meters: local::host_virtual::<Meter, _>(&mut boot, config()),
+            lending,
+            keepers,
             meter_store,
             nobody: Host::nothing(),
             claims,
@@ -3499,6 +3578,22 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             network: Some(network),
         }));
         (silo, boot)
+    }
+
+    /// The pool and the pinned grain other silos reach: hosted here as
+    /// `role` says, or reached on another silo.
+    fn lent(boot: &mut Boot<Self>, role: Role) -> (Host<LendingApi, Self>, Host<KeeperApi, Self>) {
+        let config = HostConfig::default;
+        match role {
+            Role::Host => (
+                local::pool::<Lender, _>(boot, pool_config(), [POOL]),
+                local::pin(boot, config(), [(KEPT, Keeper(KEPT))]),
+            ),
+            Role::Remote => (
+                local::host_remote::<LendingApi, _>(boot, config()),
+                local::host_remote::<KeeperApi, _>(boot, config()),
+            ),
+        }
     }
 
     /// Deliver every frame arriving on `frames` to `silo`, each in a task
@@ -4694,6 +4789,36 @@ pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
     assert_eq!(count(right, 12).await, Err(NoReply));
 }
 
+/// A grain pooled on one silo, and one pinned there, answer callers on a
+/// silo that reaches them remotely.
+pub async fn pooled_and_pinned_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
+    let (left, _right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let left = Client::new(left);
+    advertised(&binding, left).await;
+    let answered = eventually(&binding, || async {
+        ask::<_, LendingApi, _>(left, POOL, Lend).await.is_ok()
+    })
+    .await;
+    assert!(answered, "the pool on the other silo never answered");
+    assert_eq!(ask::<_, KeeperApi, _>(left, KEPT, Kept).await, Ok(KEPT));
+}
+
+/// Capabilities pinned or pooled on a silo are never advertised to the
+/// cluster.
+pub async fn capabilities_are_never_advertised<H: Harness>(binding: H::Binding) {
+    let (left, _right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let left = Client::new(left);
+    advertised(&binding, left).await;
+    for interface in [
+        Fingerprint::interface::<EchoApi>(),
+        Fingerprint::interface::<BusApi>(),
+        Fingerprint::interface::<PoolApi>(),
+    ] {
+        let located = directory(left, Locate::new(interface, 1, counter_key(BUS))).await;
+        assert_eq!(located, Ok(None));
+    }
+}
+
 /// A message to a grain no silo of the cluster hosts is handed back.
 pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
@@ -5412,6 +5537,8 @@ macro_rules! conformance_tests {
             activations_fenced_while_starting_serve_nothing,
             fences_pass_full_mailboxes,
             grains_no_silo_hosts_are_undelivered,
+            pooled_and_pinned_grains_answer_other_silos,
+            capabilities_are_never_advertised,
             frames_forwarded_too_often_are_reported,
             outcomes_cross_silos,
             failed_turns_on_other_silos_answer_no_outcome,
