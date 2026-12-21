@@ -37,7 +37,18 @@ type Directory = EtcdDirectory<Vec<u8>, u8, Postcard>;
 /// Silos sharing a directory on a private etcd.
 struct Cluster {
     server: Etcd,
+    binding: Tokio,
     incarnations: u8,
+}
+
+impl Cluster {
+    fn new(server: Etcd) -> Self {
+        Self {
+            server,
+            binding: Tokio::current().unwrap(),
+            incarnations: 0,
+        }
+    }
 }
 
 /// One silo's directory, asked without a silo around it.
@@ -61,29 +72,26 @@ impl Member {
 impl DirectoryHarness for Cluster {
     type Peer = u8;
     type Member = Member;
+    type Binding = Tokio;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
 
     async fn open(&mut self, silo: u8) -> Member {
-        self.incarnations += 1;
-        let me = self.incarnations;
-        let config = EtcdConfig::builder()
-            .endpoints(vec![self.server.endpoint().to_owned()])
+        let cluster = ClusterConfig::builder()
+            .name(format!("silo-{silo}"))
             .build();
-        let directory = Box::pin(Directory::connect(
-            &me,
-            &Tokio::current().unwrap(),
-            Postcard,
-            teatro_tokio::entropy,
-            &ClusterConfig::builder()
-                .name(format!("silo-{silo}"))
-                .build(),
-            &config,
-        ))
-        .await
-        .unwrap();
-        Member {
-            me,
-            directory: Stage::with(directory, ()),
-        }
+        self.connect(&cluster, None).await
+    }
+
+    async fn open_renewing(&mut self, silo: u8, lease: Duration, renew_every: Duration) -> Member {
+        let cluster = ClusterConfig::builder()
+            .name(format!("silo-{silo}"))
+            .lease(lease)
+            .renew_every(renew_every)
+            .build();
+        self.connect(&cluster, Some(Duration::ZERO)).await
     }
 
     /// Revoke every lease, as an operator would.
@@ -97,6 +105,33 @@ impl DirectoryHarness for Cluster {
     async fn leases(&mut self) -> Option<usize> {
         let mut client = self.server.client().await.unwrap();
         Some(client.leases().await.unwrap().leases().len())
+    }
+}
+
+impl Cluster {
+    /// Open the directory as a silo of `cluster` would, with etcd's lease
+    /// outlasting the silo's by `ttl_margin` when given.
+    async fn connect(&mut self, cluster: &ClusterConfig, ttl_margin: Option<Duration>) -> Member {
+        self.incarnations += 1;
+        let me = self.incarnations;
+        let config = EtcdConfig::builder()
+            .endpoints(vec![self.server.endpoint().to_owned()])
+            .maybe_ttl_margin(ttl_margin)
+            .build();
+        let directory = Box::pin(Directory::connect(
+            &me,
+            &self.binding,
+            Postcard,
+            teatro_tokio::entropy,
+            cluster,
+            &config,
+        ))
+        .await
+        .unwrap();
+        Member {
+            me,
+            directory: Stage::with(directory, ()),
+        }
     }
 }
 
@@ -161,10 +196,7 @@ macro_rules! contract {
         #[tokio::test]
         async fn $scenario(#[future(awt)] etcd: Option<Etcd>) {
             let Some(server) = etcd else { return };
-            let cluster = Cluster {
-                server,
-                incarnations: 0,
-            };
+            let cluster = Cluster::new(server);
             teatro_silo::conformance::directory::$scenario(cluster).await;
         }
     )*};
@@ -178,10 +210,7 @@ teatro_silo::directory_scenarios!(contract);
 #[tokio::test]
 async fn lookups_spread_among_advertisers(#[future(awt)] etcd: Option<Etcd>) {
     let Some(server) = etcd else { return };
-    let mut cluster = Cluster {
-        server,
-        incarnations: 0,
-    };
+    let mut cluster = Cluster::new(server);
     let mut left = cluster.open(1).await;
     let mut right = cluster.open(2).await;
     let tallies = Fingerprint::from(7);
@@ -203,10 +232,7 @@ async fn lookups_spread_among_advertisers(#[future(awt)] etcd: Option<Etcd>) {
 #[tokio::test]
 async fn advertisements_under_a_lapsed_lease_get_no_reply(#[future(awt)] etcd: Option<Etcd>) {
     let Some(server) = etcd else { return };
-    let mut cluster = Cluster {
-        server,
-        incarnations: 0,
-    };
+    let mut cluster = Cluster::new(server);
     let mut left = cluster.open(1).await;
     let tallies = Fingerprint::from(7);
     cluster.lapse().await;

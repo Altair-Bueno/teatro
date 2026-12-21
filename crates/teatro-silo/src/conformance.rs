@@ -2877,6 +2877,10 @@ pub struct Join {
     pub name: Option<String>,
     /// How long the lease holds without renewal.
     pub lease: Duration,
+    /// How often the silo renews its lease, as
+    /// [`ClusterConfig::renew_every`] gives it: its claims are kept for
+    /// this long past the lease.
+    pub renew_every: Duration,
 }
 
 /// How many leases the directory holds: one for each silo that joined, or
@@ -2897,6 +2901,7 @@ struct KitLease {
     peer: KitPeer,
     name: Option<String>,
     until: Option<Duration>,
+    grace: Duration,
     state: KitLeaseState,
 }
 
@@ -2914,7 +2919,8 @@ pub struct KitClaims {
 
 impl KitClaims {
     /// Claims whose silos keep them for `grace` past their lease, as
-    /// directories keep them for the silos' renewal period.
+    /// directories keep them for the silos' renewal period, unless a silo
+    /// gave its own renewal period as it [`Join`]ed.
     #[must_use]
     pub fn new(grace: Duration) -> Self {
         Self {
@@ -2968,6 +2974,7 @@ impl KitClaims {
     }
 
     fn lease(&mut self, asking: KitPeer) -> &mut KitLease {
+        let grace = self.grace;
         let at = self
             .leases
             .iter()
@@ -2977,6 +2984,7 @@ impl KitClaims {
                     peer: asking,
                     name: None,
                     until: None,
+                    grace,
                     state: KitLeaseState::Held,
                 });
                 self.leases.len() - 1
@@ -3018,17 +3026,16 @@ impl KitClaims {
         for peer in superseded {
             self.drop_holdings(peer);
         }
-        let grace = self.grace;
         let lease = self.lease(asking);
         lease.name = join.name;
-        lease.until = Some(now + join.lease + grace);
+        lease.grace = join.renew_every;
+        lease.until = Some(now + join.lease + lease.grace);
         lease.state = KitLeaseState::Held;
     }
 
     fn renew(&mut self, asking: KitPeer, lease: Duration, now: Duration) -> Result<(), Lapsed> {
-        let grace = self.grace;
         let held = self.lease(asking);
-        held.until = Some(now + lease + grace);
+        held.until = Some(now + lease + held.grace);
         if held.state == KitLeaseState::Lapsed {
             held.state = KitLeaseState::Held;
             Err(Lapsed)

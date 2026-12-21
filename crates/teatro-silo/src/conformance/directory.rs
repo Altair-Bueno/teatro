@@ -21,8 +21,8 @@
 //!
 //! The scenarios ask each silo's directory directly, with no silo around
 //! it, and only assert what [`DirectoryApi`] promises: which silo a lookup
-//! picks among those it may is the backend's policy, and leases that
-//! expire with time are left to the backend's own tests.
+//! picks among those it may is the backend's policy, and so is when a
+//! lease no longer renewed expires, once it held as long as it must.
 //!
 //! [`DirectoryApi`]: teatro::system::DirectoryApi
 
@@ -37,6 +37,8 @@ use teatro::system::Claimed;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
 
+use crate::Binding;
+
 /// What renewals and advertisements of the scenarios last: long enough
 /// that nothing they hold expires during a scenario.
 pub const LEASE: Duration = Duration::from_secs(60);
@@ -48,12 +50,28 @@ pub trait DirectoryHarness {
     type Peer: fmt::Debug + Clone + PartialEq;
     /// One silo's directory.
     type Member: DirectoryMember<Peer = Self::Peer>;
+    /// The clock the scenarios read and wait on.
+    type Binding: Binding;
+
+    /// The clock the scenarios read and wait on.
+    fn binding(&self) -> &Self::Binding;
 
     /// Open the directory as silo `silo` would, starting it under that
     /// name, as [`ClusterConfig::name`](crate::ClusterConfig::name) gives
     /// it: an earlier incarnation of the same name is superseded, and
     /// everything it held goes with it.
     fn open(&mut self, silo: u8) -> impl Future<Output = Self::Member>;
+
+    /// Open the directory as [`open`](Self::open) does, for a silo whose
+    /// [`ClusterConfig`](crate::ClusterConfig) sets `lease` and
+    /// `renew_every`, with any margin the backend keeps claims for past
+    /// them as small as it can be configured.
+    fn open_renewing(
+        &mut self,
+        silo: u8,
+        lease: Duration,
+        renew_every: Duration,
+    ) -> impl Future<Output = Self::Member>;
 
     /// End the lease of every silo of the cluster behind their backs, as an
     /// operator would, returning once the backend has dropped them.
@@ -364,6 +382,33 @@ pub async fn restarted_silos_supersede_their_earlier_incarnation<H: DirectoryHar
     );
 }
 
+/// A silo keeps its claims for its lease and renewal period, at least,
+/// from when it asked for its last renewal that the directory confirmed:
+/// a silo fenced for want of renewals counts on them until then. When the
+/// directory lets them go later is its own.
+pub async fn claims_outlive_the_last_renewal<H: DirectoryHarness>(mut cluster: H) {
+    let lease = Duration::from_secs(2);
+    let renew_every = Duration::from_secs(1);
+    let mut left = cluster.open_renewing(1, lease, renew_every).await;
+    let mut right = cluster.open(2).await;
+    assert_eq!(left.claim(tallies(), b"k").await, Ok(Ok(())));
+    let clock = cluster.binding();
+    clock.sleep(renew_every).await;
+    let asked = clock.now();
+    assert_eq!(left.renew(lease).await, Ok(Ok(())));
+    let lapse = asked + lease + renew_every;
+    while clock.now() < lapse {
+        let taken = right.claim(tallies(), b"k").await;
+        if taken == Ok(Ok(())) {
+            let early = lapse.saturating_sub(clock.now());
+            assert!(early.is_zero(), "the claims lapsed {early:?} early");
+            return;
+        }
+        assert_eq!(taken, Ok(Err(Claimed(left.peer()))));
+        clock.sleep(renew_every / 20).await;
+    }
+}
+
 /// Expands `$tests!` with the scenarios of
 /// [`conformance::directory`](crate::conformance::directory) that every
 /// directory runs, for a backend to wrap each in a test.
@@ -383,7 +428,8 @@ macro_rules! directory_scenarios {
             ended_leases_free_their_grains,
             ending_a_lease_already_gone_succeeds,
             left_silos_are_refused,
-            restarted_silos_supersede_their_earlier_incarnation
+            restarted_silos_supersede_their_earlier_incarnation,
+            claims_outlive_the_last_renewal
         );
     };
 }

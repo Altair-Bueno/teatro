@@ -89,6 +89,7 @@ async fn lapse(client: Client<Lone>, peer: KitPeer) {
 }
 
 struct Cluster {
+    binding: Tokio,
     silos: Vec<(u8, Member, Running<Lone>)>,
     claims: Option<&'static Lone>,
 }
@@ -96,6 +97,7 @@ struct Cluster {
 impl Cluster {
     fn start() -> Self {
         Self {
+            binding: Tokio::new(tokio::runtime::Handle::current()),
             silos: Vec::new(),
             claims: None,
         }
@@ -121,8 +123,17 @@ impl Member {
 impl DirectoryHarness for Cluster {
     type Peer = KitPeer;
     type Member = Member;
+    type Binding = Tokio;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
 
     async fn open(&mut self, silo: u8) -> Member {
+        self.open_renewing(silo, LEASE, Duration::ZERO).await
+    }
+
+    async fn open_renewing(&mut self, silo: u8, lease: Duration, renew_every: Duration) -> Member {
         let me = KitPeer::try_from(self.silos.len() + 1).unwrap();
         let mut boot = Boot::new();
         let config = HostConfig::default;
@@ -143,7 +154,8 @@ impl DirectoryHarness for Cluster {
         let client = Client::new(silo_host);
         let join = Join {
             name: Some(format!("silo-{silo}")),
-            lease: LEASE,
+            lease,
+            renew_every,
         };
         let joined = client
             .request(&GrainId::<KitClaimsApi>::new(me), join)

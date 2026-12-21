@@ -30,6 +30,7 @@ use teatro_silo::ClusterConfig;
 use teatro_silo::conformance::directory::DirectoryHarness;
 use teatro_silo::conformance::directory::DirectoryMember;
 use teatro_silo::conformance::directory::LEASE;
+use teatro_tokio::Tokio;
 
 use crate::server::Server;
 use crate::server::nats;
@@ -37,7 +38,46 @@ use crate::server::nats;
 /// Silos sharing a directory on a private nats-server.
 struct Cluster {
     server: Server,
+    binding: Tokio,
     incarnations: u64,
+}
+
+impl Cluster {
+    fn new(server: Server) -> Self {
+        Self {
+            server,
+            binding: Tokio::current().unwrap(),
+            incarnations: 0,
+        }
+    }
+
+    /// Open the directory as a silo of `cluster` would, with its session
+    /// outlasting the silo's lease by `ttl_margin` when given.
+    async fn connect(&mut self, cluster: &ClusterConfig, ttl_margin: Option<Duration>) -> Member {
+        self.incarnations += 1;
+        let me = Peer {
+            incarnation: self.incarnations,
+        };
+        let settings = DirectoryConfig::builder()
+            .coalesce(Duration::ZERO)
+            .maybe_ttl_margin(ttl_margin)
+            .build();
+        let directory = NatsDirectory::open(
+            jetstream::new(self.server.connect().await),
+            &me,
+            &self.binding,
+            Postcard,
+            teatro_tokio::entropy,
+            cluster,
+            &settings,
+        )
+        .await
+        .unwrap();
+        Member {
+            me,
+            directory: Stage::with(directory, ()),
+        }
+    }
 }
 
 /// One silo's directory, asked without a silo around it.
@@ -59,30 +99,26 @@ impl Member {
 impl DirectoryHarness for Cluster {
     type Peer = Peer;
     type Member = Member;
+    type Binding = Tokio;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
 
     async fn open(&mut self, silo: u8) -> Member {
-        self.incarnations += 1;
-        let me = Peer {
-            incarnation: self.incarnations,
-        };
-        let settings = DirectoryConfig::builder().coalesce(Duration::ZERO).build();
-        let directory = NatsDirectory::open(
-            jetstream::new(self.server.connect().await),
-            &me,
-            &teatro_tokio::Tokio::current().unwrap(),
-            Postcard,
-            teatro_tokio::entropy,
-            &ClusterConfig::builder()
-                .name(format!("silo-{silo}"))
-                .build(),
-            &settings,
-        )
-        .await
-        .unwrap();
-        Member {
-            me,
-            directory: Stage::with(directory, ()),
-        }
+        let cluster = ClusterConfig::builder()
+            .name(format!("silo-{silo}"))
+            .build();
+        self.connect(&cluster, None).await
+    }
+
+    async fn open_renewing(&mut self, silo: u8, lease: Duration, renew_every: Duration) -> Member {
+        let cluster = ClusterConfig::builder()
+            .name(format!("silo-{silo}"))
+            .lease(lease)
+            .renew_every(renew_every)
+            .build();
+        self.connect(&cluster, Some(Duration::ZERO)).await
     }
 
     /// End every session, as an operator purging them would.
@@ -190,10 +226,7 @@ macro_rules! contract {
         #[tokio::test]
         async fn $scenario(#[future(awt)] nats: Option<Server>) {
             let Some(server) = nats else { return };
-            let cluster = Cluster {
-                server,
-                incarnations: 0,
-            };
+            let cluster = Cluster::new(server);
             teatro_silo::conformance::directory::$scenario(cluster).await;
         }
     )*};
@@ -207,10 +240,7 @@ teatro_silo::directory_scenarios!(contract);
 #[tokio::test]
 async fn lookups_spread_among_advertisers(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
-    let mut cluster = Cluster {
-        server,
-        incarnations: 0,
-    };
+    let mut cluster = Cluster::new(server);
     let mut left = cluster.open(1).await;
     let mut right = cluster.open(2).await;
     let tallies = Fingerprint::from(7);
