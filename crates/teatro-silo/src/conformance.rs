@@ -5185,21 +5185,18 @@ async fn drain_fully<S: Silo>(running: &Running<S>) {
     assert!(drained.is_clean(), "the drain ended {drained:?}");
 }
 
-/// A drain whose window passes while it hands the messages taken in for a
-/// retired grain on, its link still holding the first, gives the others
-/// up, each one-way message reported to the silo's undelivered hooks, and
-/// returns once that link answered: none is lost unseen.
-pub async fn drains_past_their_window_give_up_what_they_still_hand_on<H: Harness>(
+/// The suite's two hosts, whose [`RIGHT`] silo's links hold the first frame
+/// it sends for [`RETIRING`], and take every frame. The future returned
+/// decides for those links, and must run alongside the scenario.
+fn held_first_cluster<H: Harness>(
     binding: H::Binding,
-) {
+) -> (Pair<H::Binding>, impl Future<Output = ()>) {
     let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let gates = (None, (None, Some(hold)), None, None, None);
     let roles = (Role::Host, Role::Host);
     let config = ClusterConfig::default();
-    let (left, right, running) =
-        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
-    let (left, right) = (Client::new(left), Client::new(right));
-    let deciding = pin!(async {
+    let pair = steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
+    let deciding = async move {
         let Some(first) = <H::Binding as Binding>::Channels::recv(&mut decisions).await else {
             return;
         };
@@ -5217,7 +5214,69 @@ pub async fn drains_past_their_window_give_up_what_they_still_hand_on<H: Harness
             },
         )
         .await;
+    };
+    (pair, deciding)
+}
+
+/// One-way messages taken in for a grain retiring from a draining silo,
+/// which the drain was handing on when its caller dropped its future,
+/// each reach the grain's next activation or the silo's undelivered hooks:
+/// none is lost unseen.
+pub async fn drains_dropped_while_handing_on_lose_nothing_unseen<H: Harness>(binding: H::Binding) {
+    let ((left, right, running), deciding) = held_first_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = pin!(async {
+        advertised(&binding, left).await;
+        let key = 57;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        let grain = GrainId::<CounterApi>::new(key);
+        let busy = right
+            .request_local(&grain, Busy { duration: RETIRING })
+            .await
+            .ok();
+        let (posted, _gave_up) = join(
+            async {
+                binding.sleep(RETIRING / 4).await;
+                let mut posted = 0;
+                for _ in 0..QUEUED {
+                    if right.post_local(&grain, Add(1)).await.is_ok() {
+                        posted += 1;
+                    }
+                }
+                posted
+            },
+            select(
+                pin!(running.drain(DrainConfig::default())),
+                pin!(binding.sleep(RETIRING + RETIRING / 2)),
+            ),
+        )
+        .await;
+        assert_eq!(reply(busy).await, Ok(()));
+        assert_eq!(posted, QUEUED, "one-way messages were refused at once");
+        let seen = eventually(&binding, || async {
+            let arrived = count(left, key).await.map_or(0, |count| count - 4);
+            let refused = count(left, REFUSED).await.unwrap_or(0);
+            arrived + refused == QUEUED
+        })
+        .await;
+        assert!(seen, "one-way messages were lost unseen");
+        assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
     });
+    let Either::Left(((), _)) = select(scenario, pin!(deciding)).await else {
+        unreachable!("the links of the draining silo outlive the scenario");
+    };
+}
+
+/// A drain whose window passes while it hands the messages taken in for a
+/// retired grain on, its link still holding the first, gives the others
+/// up, each one-way message reported to the silo's undelivered hooks, and
+/// returns once that link answered: none is lost unseen.
+pub async fn drains_past_their_window_give_up_what_they_still_hand_on<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), deciding) = held_first_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(right));
+    let deciding = pin!(deciding);
     let scenario = pin!(async {
         advertised(&binding, left).await;
         let key = 56;
@@ -8865,6 +8924,8 @@ macro_rules! conformance_tests {
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
             replies_of_the_last_turns_leave_before_the_drain_returns =>
                 "open: replies to other silos leave through the spawner, and a drain does not wait for them (drain lane D2)",
+            drains_dropped_while_handing_on_lose_nothing_unseen =>
+                "open: dropping a drain's future drops the messages it was handing on unseen (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
