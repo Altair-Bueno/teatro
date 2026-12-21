@@ -1123,51 +1123,6 @@ async fn taken<S: Silo>(mut receipt: ReplyReceiver<S>) -> Result<(), Declined> {
     }
 }
 
-impl<S: Silo> Client<S> {
-    /// Hand `frame`, as if received from `from`, to the silo's ingress,
-    /// waiting only while its mailbox is full.
-    pub(crate) fn hand_in_local(
-        self,
-        from: PeerOf<S>,
-        frame: Frame<BufferOf<S>, PeerOf<S>>,
-    ) -> impl Future<Output = Result<(), Frame<BufferOf<S>, PeerOf<S>>>> + use<S> {
-        let received = local::to_pinned(
-            self.silo,
-            crate::cluster::ingress::<S>,
-            (),
-            Receive { from, frame },
-            None,
-            ignored_into,
-        );
-        async move { received.await.map_err(|Receive { frame, .. }| frame) }
-    }
-
-    /// [`hand_in_local`](Self::hand_in_local), as a future that moves
-    /// between threads.
-    pub(crate) fn hand_in(
-        self,
-        from: PeerOf<S>,
-        frame: Frame<BufferOf<S>, PeerOf<S>>,
-    ) -> impl Future<Output = Result<(), Frame<BufferOf<S>, PeerOf<S>>>> + Send + use<S>
-    where
-        S: Sync,
-        ChannelsOf<S>: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-    {
-        let received = shared::to_pinned(
-            self.silo,
-            crate::cluster::ingress::<S>,
-            (),
-            Receive { from, frame },
-            None,
-            ignored_into,
-        );
-        async move { received.await.map_err(|Receive { frame, .. }| frame) }
-    }
-}
-
 macro_rules! links_side {
     (
         $receive:ident, $undelivered:ident, $settle:ident, $flavor:ident,

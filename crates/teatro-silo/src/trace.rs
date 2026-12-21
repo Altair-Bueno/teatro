@@ -187,3 +187,23 @@ pub(crate) fn detached<I: GrainInterface, S: Silo>(
     follow(silo, &sent, &Span::current());
     sent
 }
+
+/// [`detached`], for the grain `key` of an interface this silo knows only by
+/// its fingerprint, `to`.
+pub(crate) fn detached_to<S: Silo>(
+    silo: &S,
+    to: teatro::runtime::Fingerprint,
+    key: &dyn fmt::Debug,
+    request: &'static str,
+) -> Span {
+    let sent = tracing::debug_span!(
+        target: MESSAGE,
+        parent: None,
+        "tell",
+        to = %format_args!("{:#018x}", to.get()),
+        ?key,
+        request,
+    );
+    follow(silo, &sent, &Span::current());
+    sent
+}

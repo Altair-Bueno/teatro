@@ -28,7 +28,10 @@ pub enum Kind {
     NoOutcome,
     /// An item published on a topic, for the grain keeping one type of its
     /// subscribers. The silo sending it may not know that type, nor where it
-    /// is hosted, so a silo that does not serve it passes it on.
+    /// is hosted, so a silo that does not serve it passes it on. Silos still
+    /// receive and pass these on, but `teatro-silo` no longer sends them: it
+    /// hands such an item over in a [`Call`](Self::Call), which it retries
+    /// until the reply comes back.
     Delivery,
     /// The grain the frame names lives on the silo in [`Frame::peer`]:
     /// the receiver's view of it was stale.

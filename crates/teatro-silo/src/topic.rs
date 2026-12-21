@@ -7,17 +7,17 @@
 //!   own silo.
 //! - [`Fanout`] serves [`FanoutApi`] on every silo: it passes an item on to the
 //!   [`Subscribers`] of each type. Types the silo knows get it as a typed
-//!   message; the others get it in a
-//!   [`Kind::Delivery`](teatro::system::Kind::Delivery) frame, which finds its
-//!   way to a silo that knows them.
+//!   request; the others get it encoded, in a request to the silo the directory
+//!   names for their [`Subscribers`] grain.
 //! - [`Subscribers`] is the virtual grain behind [`SubscribersApi`]: it keeps
 //!   the subscribers of one type and sends each of them every item.
 //!
 //! A [`Subscribers`] grain or a subscriber that does not take an item is
 //! offered it again, as often as
-//! [`delivery_attempts`](crate::SiloConfig::delivery_attempts) says. The
-//! attempts live in the memory of the silo making them. Delivery frames are
-//! sent once.
+//! [`delivery_attempts`](crate::SiloConfig::delivery_attempts) says, whether
+//! it lives on this silo or another, and whether this silo knows its type or
+//! not: an attempt succeeds once its reply arrives. The attempts live in the
+//! memory of the silo making them.
 //!
 //! Streams and subscribers are saved through the silo's stores like any other
 //! virtual grain, with or without a network, so subscriptions last as long as
@@ -69,9 +69,6 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Delivery;
 use teatro::system::Enlist;
-use teatro::system::Frame;
-use teatro::system::Header;
-use teatro::system::Kind;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::Spawn as Run;
@@ -248,8 +245,10 @@ type Forward<T, S, F> = fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) ->
 /// Pin one on each silo, serving every key, that knows every type of
 /// subscriber the silo hosts or reaches.
 ///
-/// A silo without a network refuses subscribers of types its fanout does not
-/// know, as their items would go nowhere.
+/// Items for subscribers of a type it does not know go, encoded, to the silo
+/// the directory names for their [`Subscribers`] grain, retried as items for
+/// known types are. A silo without a network refuses subscribers of types its
+/// fanout does not know, as their items would go nowhere.
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Fanout<T: Topic, S: Silo, F> {
@@ -271,47 +270,22 @@ impl<T: Topic, S: Silo, F: 'static> Grain for Fanout<T, S, F> {
 
 impl<T: Topic, S: Silo, F: 'static> Pinned for Fanout<T, S, F> {}
 
-/// The frame carrying `item` of stream `key` to the subscribers of a type
-/// this silo does not know; `None` when the silo has no network or cannot
-/// encode it.
-#[cfg_attr(feature = "tracing", tracing::instrument(
-    target = "teatro::message",
-    level = "debug",
-    name = "tell",
-    skip_all,
-    fields(
-        to = %format_args!("{:#018x}", subscribers.interface.get()),
-        key = ?key,
-        request = <Publish<T> as Message>::NAME,
-    ),
-))]
-fn delivery_frame<S, T>(
+/// Stream `key` and `item`, encoded for the subscribers of types this silo
+/// does not know; `None` when the silo has no network or cannot encode them.
+fn encoded<S, T>(
     silo: &'static S,
-    subscribers: SubscriberType,
     key: &T::Key,
     item: &Publish<T>,
-) -> Option<Frame<BufferOf<S>, PeerOf<S>>>
+) -> Option<(BufferOf<S>, BufferOf<S>)>
 where
     S: Silo,
     T: Topic,
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
 {
     let network = silo.network()?;
-    Some(Frame {
-        header: Header {
-            interface: subscribers.interface,
-            version: subscribers.version,
-            message: Fingerprint::message::<Publish<T>>(),
-            kind: Kind::Delivery,
-            ttl: None,
-            hops: 0,
-            trace: crate::cluster::sender(silo),
-        },
-        key: encode(&network.codec, key, network.frame(silo))?,
-        payload: encode(&network.codec, item, network.frame(silo))?,
-        continuation: None,
-        peer: None,
-    })
+    let key = encode(&network.codec, key, network.frame(silo))?;
+    let item = encode(&network.codec, item, network.frame(silo))?;
+    Some((key, item))
 }
 
 /// Offer an item with `offer` until it is taken or the silo's delivery
@@ -461,7 +435,6 @@ macro_rules! flavor {
         $caller:ident,
         $on_silo:ident,
         $subscriptions:ident,
-        $receive:ident,
         $request:ident,
         $task:ty,
         [$($send:tt)*],
@@ -646,17 +619,32 @@ macro_rules! flavor {
                         None => unknown.push(subscribers),
                     }
                 }
-                let Some(me) = silo.network().map(|network| network.me.clone()) else {
+                if unknown.is_empty() {
+                    return Ok(());
+                }
+                let Some((key, payload)) = encoded(silo, &stream, &Publish(item)) else {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        target: crate::trace::TOPIC,
+                        "topic item given up on: it could not be encoded"
+                    );
                     return Ok(());
                 };
-                let item = Publish(item);
-                let frames: Vec<_> = unknown
-                    .into_iter()
-                    .filter_map(|subscribers| delivery_frame(silo, subscribers, &stream, &item))
-                    .collect();
-                let client = Client::new(silo);
-                for frame in frames {
-                    let _ingress_gone = client.$receive(me.clone(), frame).await;
+                for subscribers in unknown {
+                    let handing = $flavor::hand_over::<S, Publish<T>>(silo, subscribers, key.clone(), payload.clone());
+                    #[cfg(feature = "tracing")]
+                    let handing = tracing::Instrument::instrument(
+                        handing,
+                        crate::trace::detached_to(silo, subscribers.interface, &stream, <Publish<T> as Message>::NAME),
+                    );
+                    let handing: $task = Box::pin(handing);
+                    let _spawner_gone = $flavor::spawn(silo, handing).await.inspect_err(|_| {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(
+                            target: crate::trace::TOPIC,
+                            "topic item given up on: the spawner took no task"
+                        );
+                    });
                 }
                 Ok(())
             }
@@ -885,6 +873,34 @@ macro_rules! flavor {
                 }
             }
 
+            /// Hand message `M`, encoded as `payload`, to the subscribers of
+            /// type `subscribers` of the stream encoded as `key`, which this
+            /// silo does not know, on the silo the directory names for
+            /// them: a request whose reply confirms it, offered as often as
+            /// the silo's delivery attempts allow.
+            pub(crate) fn hand_over<S, M>(
+                silo: &'static S,
+                subscribers: SubscriberType,
+                key: BufferOf<S>,
+                payload: BufferOf<S>,
+            ) -> impl Future<Output = ()> $($send)*
+            where
+                S: Silo,
+                M: Message,
+                $($frames)*
+            {
+                let to = (subscribers.interface, subscribers.version);
+                insist(silo, move || {
+                    let called = crate::delivery::$flavor::call_unrouted::<S, M>(silo, to, key.clone(), payload.clone());
+                    async move {
+                        match called.await {
+                            Some(awaiting) => awaiting.reply().await.is_ok(),
+                            None => false,
+                        }
+                    }
+                })
+            }
+
             /// Host the publisher and the streams of topic `T`, storing
             /// the streams and the subscribers added later in the grains
             /// `stores` hands out. Add each type of subscriber with
@@ -986,7 +1002,6 @@ flavor!(
     LocalCaller,
     LocalOnSilo,
     LocalSubscriptions,
-    hand_in_local,
     request_local,
     LocalTask,
     [],
@@ -1007,7 +1022,6 @@ flavor!(
     Caller,
     OnSilo,
     Subscriptions,
-    hand_in,
     request,
     SendTask,
     [+ Send],
@@ -1017,10 +1031,17 @@ flavor!(
         T::Item: Send,
     ],
     [
+        S: Sync,
         crate::host::ChannelsOf<S>: crate::binding::SendChannels,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
-        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        crate::host::ReplySender<S>: Send,
+        crate::host::ReplyReceiver<S>: Send,
+        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
+        Envelope<crate::CallsApi<S>, S>: Send,
+        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        crate::host::Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
         T::Item: Sync,

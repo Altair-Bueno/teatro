@@ -82,7 +82,8 @@ macro_rules! delivery {
         [$($routed:tt)*],
         [$($forward:tt)*],
         [$($remote:tt)*],
-        [$($pinned:tt)*]
+        [$($pinned:tt)*],
+        [$($directory:tt)*]
     ) => {
         #[doc = $doc]
         pub(crate) mod $flavor {
@@ -424,7 +425,8 @@ macro_rules! delivery {
                         break;
                     };
                     let sink = Sink::ignore();
-                    match alloc::boxed::Box::pin(transmit_encoded::<S, J>(silo, peer.clone(), message, encoded, payload, sink, &terms)).await {
+                    let to = (Fingerprint::interface::<J>(), J::VERSION, message);
+                    match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
                         Offered::Sent => return Ok(()),
                         Offered::Failed((), _) => {
                             request = mail;
@@ -638,20 +640,21 @@ macro_rules! delivery {
                 let Some((key, payload)) = encoded else {
                     return Offered::Failed(msg, sink);
                 };
-                let message = Fingerprint::message::<M>();
-                match transmit_encoded::<S, J>(silo, peer, message, key, payload, sink, terms).await {
+                let to = (Fingerprint::interface::<J>(), J::VERSION, Fingerprint::message::<M>());
+                match transmit_encoded::<S>(silo, peer, to, key, payload, sink, terms).await {
                     Offered::Sent => Offered::Sent,
                     Offered::Retry((), sink) => Offered::Retry(msg, sink),
                     Offered::Failed((), sink) => Offered::Failed(msg, sink),
                 }
             }
 
-            /// Send the message with fingerprint `message`, already encoded
-            /// with its key, to a grain of `J` on `peer`.
-            async fn transmit_encoded<S, J>(
+            /// Send a message, already encoded with its key, to a grain on
+            /// `peer`: `to` holds the fingerprint and version of its
+            /// interface and the fingerprint of the message.
+            async fn transmit_encoded<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
-                message: Fingerprint,
+                (interface, version, message): (Fingerprint, u16, Fingerprint),
                 key: BufferOf<S>,
                 payload: BufferOf<S>,
                 sink: Sink<S>,
@@ -659,7 +662,6 @@ macro_rules! delivery {
             ) -> Offered<(), S>
             where
                 S: Silo,
-                J: GrainInterface,
                 $($remote)*
             {
                 let continuation = match (sink.continues(), sink.continuation()) {
@@ -697,8 +699,8 @@ macro_rules! delivery {
                 };
                 let frame = Frame {
                     header: Header {
-                        interface: Fingerprint::interface::<J>(),
-                        version: J::VERSION,
+                        interface,
+                        version,
                         message,
                         kind,
                         ttl: terms.deadline.map(|deadline| deadline.saturating_sub(now)),
@@ -1038,7 +1040,8 @@ macro_rules! delivery {
                         .network()
                         .and_then(|network| encode(&network.codec, &at, network.frame(silo)))?;
                     let payload = payload.clone();
-                    match alloc::boxed::Box::pin(transmit_encoded::<S, J>(silo, peer.clone(), message, encoded, payload, sink, &terms)).await {
+                    let to = (Fingerprint::interface::<J>(), J::VERSION, message);
+                    match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
                         Offered::Sent => return Some(Awaiting::called(silo, receiver)),
                         Offered::Failed((), _) => return None,
                         Offered::Retry((), sink) => {
@@ -1049,6 +1052,47 @@ macro_rules! delivery {
                     }
                 }
                 None
+            }
+
+            /// Send message `M`, encoded as `payload`, to the grain under the
+            /// encoded `key` of an interface this silo does not route, known
+            /// by its fingerprint and version in `to`: to the silo the
+            /// directory names for that grain, returning its outcome to
+            /// await. `None` when no other silo holds the grain, or the
+            /// message went nowhere.
+            pub(crate) async fn call_unrouted<S, M>(
+                silo: &'static S,
+                (interface, version): (Fingerprint, u16),
+                key: BufferOf<S>,
+                payload: BufferOf<S>,
+            ) -> Option<Awaiting<S, ()>>
+            where
+                S: Silo,
+                M: Message,
+                $($remote)*
+                $($directory)*
+            {
+                let me = silo.network()?.me.clone();
+                let locate = teatro::system::Locate::new(interface, version, key.clone());
+                let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+                to_pinned(silo, crate::cluster::directory::<S>, (), locate, None, |key, locate| {
+                    Envelope::new(key, locate.into(), Sink::awaiting(sender), None)
+                })
+                .await
+                .ok()?;
+                let holder = Awaiting::<S, Option<PeerOf<S>>>::new(silo, receiver).reply().await.ok()??;
+                if holder == me {
+                    return None;
+                }
+                let deadline = deadline_of::<S, M>(silo, None);
+                let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let terms = Terms { deadline, decode: Some(answered::<S>) };
+                let to = (interface, version, Fingerprint::message::<M>());
+                let sink = Sink::awaiting(sender);
+                match transmit_encoded::<S>(silo, holder, to, key, payload, sink, &terms).await {
+                    Offered::Sent => Some(Awaiting::called(silo, receiver)),
+                    Offered::Retry((), _) | Offered::Failed((), _) => None,
+                }
             }
 
             /// Reads any reply as an answer, whatever it holds.
@@ -1063,6 +1107,7 @@ delivery!(
     "Delivery whose futures stay on the current thread.",
     local,
     crate::binding::Channels => reserve,
+    [],
     [],
     [],
     [],
@@ -1121,5 +1166,9 @@ delivery!(
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         Envelope<J, S, R>: Send,
         crate::host::Mailbox<J, S, R>: Send,
+    ],
+    [
+        Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        crate::host::Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ]
 );
