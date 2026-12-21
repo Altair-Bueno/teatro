@@ -3754,6 +3754,8 @@ dependencies = [
  "protoc-bin-vendored",
  "rcgen",
  "rstest",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "teatro",
  "teatro-etcd",

@@ -9,7 +9,7 @@ publish = false
 description = "gRPC links between teatro silos, on tonic."
 
 [features]
-tls = ["tonic/tls-ring"]
+tls = ["tonic/tls-ring", "dep:rustls-pki-types", "dep:rustls-webpki"]
 tracing = ["dep:tracing"]
 
 [dependencies]
@@ -20,6 +20,8 @@ bytes = { workspace = true, features = ["std"] }
 duplicate = { workspace = true }
 futures-util = { workspace = true }
 prost = { workspace = true, features = ["std", "derive"] }
+rustls-pki-types = { workspace = true, optional = true }
+rustls-webpki = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }

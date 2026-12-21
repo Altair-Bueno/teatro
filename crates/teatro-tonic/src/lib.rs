@@ -39,6 +39,8 @@ mod proto {
 }
 
 #[cfg(feature = "tls")]
+pub use config::Senders;
+#[cfg(feature = "tls")]
 pub use config::Tls;
 pub use config::TonicConfig;
 pub use link::TonicLink;

@@ -61,6 +61,8 @@ protoc-bin-vendored = { version = "3.3.0", default-features = false }
 quote = { version = "1.0.47", default-features = false }
 rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "pem", "ring"] }
 rstest = { version = "0.29.1", default-features = false }
+rustls-pki-types = { version = "1.16.0", default-features = false }
+rustls-webpki = { version = "0.103.17", default-features = false }
 rustyline = { version = "19.0.0", default-features = false }
 serde = { version = "1.0.230", default-features = false }
 syn = { version = "3.0.10", default-features = false }

@@ -1382,6 +1382,7 @@ mod tls {
     use rcgen::CertifiedIssuer;
     use rcgen::IsCa;
     use rcgen::KeyPair;
+    use teatro_tonic::Senders;
     use teatro_tonic::Tls;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tonic::transport::Certificate;
@@ -1617,6 +1618,31 @@ mod tls {
             "a frame from a client without a certificate was taken"
         );
         assert_eq!(ask(Client::new(right), 4, Read).await, Ok((0, 1)));
+    }
+
+    /// A server told to believe the senders frames name takes frames from
+    /// clients presenting no certificate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn servers_believing_named_senders_take_frames_without_a_certificate() {
+        let trusted = authority();
+        let left_settings = settings_for(&trusted, &trusted, None);
+        let right_settings = TonicConfig {
+            senders: Senders::Named,
+            ..settings(&trusted, &trusted)
+        };
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let to = right_ear.me().clone();
+        let (left, left_boot) = node_with(left_ear.me().clone(), false, None, &left_settings);
+        let (right, right_boot) = node_with(to.clone(), true, None, &right_settings);
+        let _left = serve(left, left_boot, left_ear);
+        let _right = serve(right, right_boot, right_ear);
+        transmit(left, &to, bump_frame(4)).await;
+        let right = Client::new(right);
+        assert!(
+            eventually(|| async { ask(right, 4, Read).await == Ok((1, 1)) }).await,
+            "the frame was not taken"
+        );
     }
 
     /// A notice that a grain moved, sent as the silo holding it by a silo

@@ -32,6 +32,8 @@ use tonic_health::pb::health_server::HealthServer;
 use tonic_health::server::HealthReporter;
 use tonic_health::server::HealthService;
 
+#[cfg(feature = "tls")]
+use crate::config::Senders;
 use crate::config::TonicConfig;
 use crate::proto::Accepted;
 use crate::proto::Delivery;
@@ -82,6 +84,7 @@ pub struct Listener {
     keepalive: Option<Duration>,
     #[cfg(feature = "tls")]
     tls: Option<tonic::transport::ServerTlsConfig>,
+    gate: Gate,
 }
 
 impl fmt::Debug for Listener {
@@ -119,11 +122,17 @@ impl Listener {
             .clone()
             .unwrap_or_else(|| format!("{scheme}://{address}"));
         let reporter = HealthReporter::new();
+        let incarnation = entropy();
         Ok(Self {
             socket: listener,
             me: Peer {
                 endpoint,
-                incarnation: entropy(),
+                incarnation,
+            },
+            gate: Gate {
+                incarnation,
+                #[cfg(feature = "tls")]
+                certified: settings.tls.is_some() && settings.senders == Senders::Certified,
             },
             reporter,
             max_message: settings.max_message,
@@ -173,9 +182,13 @@ impl Listener {
     /// Serve frames from peers to `silo` until `shutdown` resolves.
     ///
     /// Frames for an earlier incarnation of this silo are answered with
-    /// `FAILED_PRECONDITION`. Every other frame is answered once the silo
-    /// took it, as [`Client::receive`] says: once the mailbox of the grain
-    /// it is for holds it, with `RESOURCE_EXHAUSTED` when the silo
+    /// `FAILED_PRECONDITION`. With TLS, and unless the settings say
+    /// `Senders::Named`, frames over a connection
+    /// whose client presented no certificate are answered with
+    /// `UNAUTHENTICATED`, and frames naming a sender the certificate is not
+    /// valid for with `PERMISSION_DENIED`. Every other frame is answered once
+    /// the silo took it, as [`Client::receive`] says: once the mailbox of the
+    /// grain it is for holds it, with `RESOURCE_EXHAUSTED` when the silo
     /// [declined](teatro_silo::Declined::Busy) it, or with `ABORTED` and
     /// how long until its claims lapse when it is
     /// [fenced](teatro_silo::Declined::Fenced).
@@ -197,8 +210,8 @@ impl Listener {
         ReplySender<S>: Send,
         ReplyReceiver<S>: Send,
     {
-        let incarnation = self.me.incarnation;
-        self.run(Ingress { silo, incarnation }, shutdown).await
+        let gate = self.gate;
+        self.run(Ingress { silo, gate }, shutdown).await
     }
 
     /// [`serve`](Self::serve), for a silo keeping its grains on the current
@@ -218,7 +231,7 @@ impl Listener {
         S: Silo<Binding: SpawnLocal, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
         let (arrivals, mut arrived) = unbounded_channel();
-        let incarnation = self.me.incarnation;
+        let gate = self.gate;
         let hand_over = async {
             while let Some(Arrival { from, frame, taken }) = arrived.recv().await {
                 let _refused_answers_busy = silo.binding().spawn_local(Box::pin(async move {
@@ -226,10 +239,7 @@ impl Listener {
                 }));
             }
         };
-        let forwarder = Forwarder {
-            arrivals,
-            incarnation,
-        };
+        let forwarder = Forwarder { arrivals, gate };
         let (served, ()) = tokio::join!(self.run(forwarder, shutdown), hand_over);
         served
     }
@@ -260,16 +270,58 @@ impl Listener {
     }
 }
 
-/// The sender and the frame of `delivery`, when it is addressed to this
-/// `incarnation` of the silo.
-fn open(delivery: Delivery, incarnation: u64) -> Result<(Peer, Frame<Bytes, Peer>), Status> {
-    let Delivery { frame, from, to } = delivery;
-    if to != incarnation {
+/// What a silo's server checks of a frame before its ingress sees it.
+#[derive(Debug, Clone, Copy)]
+struct Gate {
+    /// The incarnation of the silo frames must be addressed to.
+    incarnation: u64,
+    /// Whether a frame's sender must be one its client certificate is valid
+    /// for.
+    #[cfg(feature = "tls")]
+    certified: bool,
+}
+
+/// The sender and the frame of `request`, when `gate` lets it through.
+fn open(request: Request<Delivery>, gate: Gate) -> Result<(Peer, Frame<Bytes, Peer>), Status> {
+    #[cfg(feature = "tls")]
+    let certificates = request.peer_certs();
+    let Delivery { frame, from, to } = request.into_inner();
+    if to != gate.incarnation {
         return Err(Status::failed_precondition("the silo restarted"));
     }
-    let from = from.ok_or_else(|| Status::invalid_argument("no sender"))?;
+    let from = Peer::from(from.ok_or_else(|| Status::invalid_argument("no sender"))?);
+    #[cfg(feature = "tls")]
+    if gate.certified {
+        certified(certificates.as_deref().map(Vec::as_slice), &from)?;
+    }
     let frame = frame.ok_or_else(|| Status::invalid_argument("no frame"))?;
-    Ok((from.into(), wire::unframe(frame)?))
+    Ok((from, wire::unframe(frame)?))
+}
+
+/// Whether the first of the client's `certificates` is valid for the host
+/// of the endpoint of `from`.
+#[cfg(feature = "tls")]
+fn certified(
+    certificates: Option<&[rustls_pki_types::CertificateDer<'static>]>,
+    from: &Peer,
+) -> Result<(), Status> {
+    let leaf = certificates
+        .and_then(<[_]>::first)
+        .ok_or_else(|| Status::unauthenticated("no client certificate"))?;
+    let refused = || Status::permission_denied("the client certificate does not name the sender");
+    let endpoint = from
+        .endpoint
+        .parse::<tonic::codegen::http::Uri>()
+        .map_err(|_unparsable| refused())?;
+    let host = endpoint.host().ok_or_else(refused)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|bracketed| bracketed.strip_suffix(']'))
+        .unwrap_or(host);
+    let name = rustls_pki_types::ServerName::try_from(host).map_err(|_unnamable| refused())?;
+    webpki::EndEntityCert::try_from(leaf)
+        .and_then(|certificate| certificate.verify_is_valid_for_subject_name(&name))
+        .map_err(|_unnamed| refused())
 }
 
 fn busy() -> Status {
@@ -296,13 +348,13 @@ struct Arrival {
 /// task that serves it.
 struct Forwarder {
     arrivals: UnboundedSender<Arrival>,
-    incarnation: u64,
+    gate: Gate,
 }
 
 #[tonic::async_trait]
 impl Link for Forwarder {
     async fn deliver(&self, request: Request<Delivery>) -> Result<Response<Accepted>, Status> {
-        let (from, frame) = open(request.into_inner(), self.incarnation)?;
+        let (from, frame) = open(request, self.gate)?;
         let (taken, accepted) = oneshot::channel();
         self.arrivals
             .send(Arrival { from, frame, taken })
@@ -318,7 +370,7 @@ impl Link for Forwarder {
 /// The link service, handing frames to the ingress of `silo`.
 struct Ingress<S: 'static> {
     silo: &'static S,
-    incarnation: u64,
+    gate: Gate,
 }
 
 #[tonic::async_trait]
@@ -333,7 +385,7 @@ where
     ReplyReceiver<S>: Send,
 {
     async fn deliver(&self, request: Request<Delivery>) -> Result<Response<Accepted>, Status> {
-        let (from, frame) = open(request.into_inner(), self.incarnation)?;
+        let (from, frame) = open(request, self.gate)?;
         Client::new(self.silo)
             .receive(from, frame)
             .await

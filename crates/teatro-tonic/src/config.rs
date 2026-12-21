@@ -17,6 +17,25 @@ pub struct Tls {
     pub client: ClientTlsConfig,
 }
 
+/// How a silo's server with TLS tells which silo sent a frame.
+#[cfg(feature = "tls")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Senders {
+    /// A frame counts as sent by the silo it names only when the client
+    /// certificate of its connection is valid for the host of that silo's
+    /// endpoint: a DNS name or an IP address among the certificate's
+    /// subject alternative names. Other frames are refused, and so are
+    /// frames over connections whose client presented no certificate.
+    ///
+    /// The certificate binds the host only: silos sharing a host, or a
+    /// name, can still send as each other.
+    Certified,
+    /// A frame counts as sent by the silo it names, as without TLS: for
+    /// servers whose clients present no certificate.
+    Named,
+}
+
 /// Settings of a silo's gRPC links: where the silo listens and how it is
 /// reached. How many requests may be on their way to a peer at once is a
 /// setting of the silo's cluster,
@@ -46,4 +65,9 @@ pub struct TonicConfig {
     /// TLS for the server and the links; none by default.
     #[cfg(feature = "tls")]
     pub tls: Option<Tls>,
+    /// How the server tells which silo sent a frame when it has TLS;
+    /// [`Senders::Certified`] by default.
+    #[cfg(feature = "tls")]
+    #[builder(default = Senders::Certified)]
+    pub senders: Senders,
 }
