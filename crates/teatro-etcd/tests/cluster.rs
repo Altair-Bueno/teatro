@@ -1576,7 +1576,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease(#[future(awt)] etcd: Opti
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(ask(right, 9, Bump { by: 1 }).await, Ok(2));
+    assert_eq!(takes_over(right).await, Ok(2));
 }
 
 #[rstest]
