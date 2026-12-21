@@ -7377,7 +7377,7 @@ const FILLABLE: usize = 1024;
 /// capped by what the binding's channels hold, whatever `in_flight` allows
 /// each peer: with every place out, a request to any peer waits, and a
 /// place that comes back from one peer goes to a request waiting for
-/// another. A binding whose channels hold more than [`FILLABLE`] values
+/// another. A binding whose channels hold more than `FILLABLE` values
 /// caps nothing a silo can reach, and has nothing to check.
 pub async fn places_to_all_peers_together_are_capped_and_shared<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder()
