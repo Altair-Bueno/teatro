@@ -217,20 +217,43 @@ pub trait Silo: Sized + 'static {
     }
 
     /// The distributed trace `span` is part of, for the messages sent from it
-    /// to carry. `None`, the default, when nobody keeps such traces.
+    /// to carry. `None` when nobody keeps such traces.
+    ///
+    /// By default, `None`; with the `opentelemetry` feature, the
+    /// OpenTelemetry trace of the span, as
+    /// [`trace::opentelemetry::context`](crate::trace::opentelemetry::context)
+    /// finds it.
     #[cfg(feature = "tracing")]
-    fn trace_context(&self, _span: &tracing::Span) -> Option<TraceContext> {
-        None
+    fn trace_context(&self, span: &tracing::Span) -> Option<TraceContext> {
+        #[cfg(feature = "opentelemetry")]
+        return crate::trace::opentelemetry::context(span);
+        #[cfg(not(feature = "opentelemetry"))]
+        {
+            let _ = span;
+            None
+        }
     }
 
     /// Make `span`, just created, part of the distributed trace of the span
     /// `sender`, whose message it is about: as its child, or linked to it.
     ///
     /// Asked whenever `sender` is no parent of `span` already: it is on
-    /// another silo, or does not wait for what it sent. Does nothing by
-    /// default.
+    /// another silo, or does not wait for what it sent.
+    ///
+    /// By default, does nothing; with the `opentelemetry` feature, makes
+    /// `span` a child of `sender` in OpenTelemetry, as
+    /// [`trace::opentelemetry::adopt`](crate::trace::opentelemetry::adopt)
+    /// does. Such a child is no parent for the `tracing` subscriber, which
+    /// keeps parents open while their children live.
     #[cfg(feature = "tracing")]
-    fn continue_trace(&self, _span: &tracing::Span, _sender: TraceContext) {}
+    fn continue_trace(&self, span: &tracing::Span, sender: TraceContext) {
+        #[cfg(feature = "opentelemetry")]
+        crate::trace::opentelemetry::adopt(span, sender);
+        #[cfg(not(feature = "opentelemetry"))]
+        {
+            let _ = (span, sender);
+        }
+    }
 }
 
 /// The silo hosts, or knows how to reach, grains of interface `I`.

@@ -11,6 +11,7 @@ description = "Executor-agnostic silo engine for teatro: activations, turns and 
 [features]
 conformance = []
 serde = ["dep:serde", "teatro/serde"]
+opentelemetry = ["tracing", "dep:opentelemetry", "dep:tracing-opentelemetry"]
 tracing = ["dep:tracing"]
 
 [dependencies]
@@ -21,17 +22,24 @@ derive-where = { workspace = true }
 duplicate = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
+opentelemetry = { workspace = true, features = ["trace"], optional = true }
 serde = { workspace = true, features = ["alloc", "derive"], optional = true }
 tracing = { workspace = true, features = ["attributes"], optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 teatro-tokio = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
+opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 
 [[test]]
 name = "traces"
 required-features = ["conformance", "tracing"]
+
+[[test]]
+name = "opentelemetry"
+required-features = ["opentelemetry"]
 
 [lints]
 workspace = true

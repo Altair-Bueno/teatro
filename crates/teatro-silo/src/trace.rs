@@ -14,6 +14,9 @@ use tracing::field::Empty;
 
 use crate::binding::Silo;
 
+#[cfg(feature = "opentelemetry")]
+pub mod opentelemetry;
+
 /// Messages between grains, and the turns handling them.
 pub(crate) const MESSAGE: &str = "teatro::message";
 /// Activations and their stored state.

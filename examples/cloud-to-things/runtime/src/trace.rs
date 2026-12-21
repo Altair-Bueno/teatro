@@ -15,18 +15,9 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use core::error::Error;
-use core::num::NonZeroU64;
-use core::num::NonZeroU128;
 use core::time::Duration;
 
 use clap::Args;
-use opentelemetry::Context;
-use opentelemetry::trace::SpanContext;
-use opentelemetry::trace::SpanId;
-use opentelemetry::trace::TraceContextExt as _;
-use opentelemetry::trace::TraceFlags;
-use opentelemetry::trace::TraceId;
-use opentelemetry::trace::TraceState;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::LogExporter;
@@ -37,9 +28,6 @@ use opentelemetry_sdk::logs::BatchLogProcessor;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::trace::BatchSpanProcessor;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use teatro::system::TraceContext;
-use tracing::Span;
-use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -141,29 +129,4 @@ impl Tracing {
         events?;
         Ok(())
     }
-}
-
-/// The trace `span` is part of, for messages to carry.
-#[must_use]
-pub fn context(span: &Span) -> Option<TraceContext> {
-    let context = span.context();
-    let context = context.span().span_context().clone();
-    Some(TraceContext {
-        trace: NonZeroU128::new(u128::from_be_bytes(context.trace_id().to_bytes()))?,
-        span: NonZeroU64::new(u64::from_be_bytes(context.span_id().to_bytes()))?,
-        flags: context.trace_flags().to_u8(),
-    })
-}
-
-/// Make `span` a child of `sender`, so that messages nobody waits for show in
-/// the trace of whoever sent them.
-pub fn adopt(span: &Span, sender: TraceContext) {
-    let sender = SpanContext::new(
-        TraceId::from(sender.trace.get()),
-        SpanId::from(sender.span.get()),
-        TraceFlags::new(sender.flags),
-        true,
-        TraceState::NONE,
-    );
-    let _nobody_traces = span.set_parent(Context::new().with_remote_span_context(sender));
 }

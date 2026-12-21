@@ -31,7 +31,6 @@ pub mod reexports {
     pub use teatro_silo;
     pub use teatro_tonic;
     pub use tokio;
-    pub use tracing;
 }
 
 use core::error::Error;
@@ -276,21 +275,6 @@ macro_rules! silo {
 
             fn network(&self) -> Option<&$crate::reexports::teatro_silo::Network<Self>> {
                 Some(&self.network)
-            }
-
-            fn trace_context(
-                &self,
-                span: &$crate::reexports::tracing::Span,
-            ) -> Option<$crate::reexports::teatro::system::TraceContext> {
-                $crate::trace::context(span)
-            }
-
-            fn continue_trace(
-                &self,
-                span: &$crate::reexports::tracing::Span,
-                sender: $crate::reexports::teatro::system::TraceContext,
-            ) {
-                $crate::trace::adopt(span, sender);
             }
         }
 

@@ -56,6 +56,14 @@
 //! Messages, replies and virtual grains must be `Send`, so that the same
 //! queues serve both kinds of executor.
 //!
+//! # Features
+//!
+//! - `tracing` instruments the engine with spans and events of the `tracing`
+//!   crate.
+//! - `opentelemetry` implements the trace hooks of [`Silo`] with OpenTelemetry,
+//!   so that the spans of different silos form one trace. It implies `tracing`
+//!   and needs `std`, so it is not for embedded targets.
+//!
 //! # Shutdown
 //!
 //! [`Boot::start`] hands back a [`Running`] silo, whose
@@ -106,7 +114,7 @@ mod stored;
 mod timers;
 mod topic;
 #[cfg(feature = "tracing")]
-mod trace;
+pub mod trace;
 mod tuple;
 
 pub use activation::local;
