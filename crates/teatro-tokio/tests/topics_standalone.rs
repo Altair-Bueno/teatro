@@ -17,10 +17,12 @@ use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::Pinned;
 use teatro::Query;
 use teatro::runtime::Decodes;
 use teatro::system::Delivery;
 use teatro::system::Publish;
+use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
@@ -32,6 +34,7 @@ use teatro_fixtures::Patience;
 use teatro_fixtures::eventually;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
+use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Fanout;
@@ -39,14 +42,17 @@ use teatro_silo::FanoutApi;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Publisher;
+use teatro_silo::Refused;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::Spawn;
 use teatro_silo::Standalone;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
+use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
 
 /// Numbers said on channels keyed by number.
@@ -225,16 +231,37 @@ fn lone_with(
     fanout: Fanout<Chatter, Lone, SendTask>,
 ) -> &'static Lone {
     let per_task = SiloConfig::default().deliveries_per_task;
-    lone_spawning(before, fanout, HostConfig::default(), per_task)
+    lone_spawning(
+        before,
+        fanout,
+        HostConfig::default(),
+        per_task,
+        SiloConfig::default().spawn_timeout,
+    )
 }
 
 /// [`lone_with`], whose spawner is hosted with `spawner` and whose topic
-/// backend hands an item to `per_task` subscribers from each task.
+/// backend hands an item to `per_task` subscribers from each task, waiting
+/// `spawn_timeout` for the spawner to take a task.
 fn lone_spawning(
     before: Option<&'static Lone>,
     fanout: Fanout<Chatter, Lone, SendTask>,
     spawner: HostConfig,
     per_task: Capacity,
+    spawn_timeout: Option<Duration>,
+) -> &'static Lone {
+    lone_hosting(before, fanout, per_task, spawn_timeout, |boot| {
+        shared::spawner(boot, spawner)
+    })
+}
+
+/// [`lone_spawning`], whose spawner grain `spawner` hosts.
+fn lone_hosting(
+    before: Option<&'static Lone>,
+    fanout: Fanout<Chatter, Lone, SendTask>,
+    per_task: Capacity,
+    spawn_timeout: Option<Duration>,
+    spawner: impl FnOnce(&mut Boot<Lone>) -> Host<SpawnApi<SendTask>, Lone>,
 ) -> &'static Lone {
     let mut boot = Boot::new();
     let config = HostConfig::default;
@@ -260,8 +287,9 @@ fn lone_spawning(
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
             .deliveries_per_task(per_task)
+            .spawn_timeout(spawn_timeout)
             .build(),
-        spawner: shared::spawner(&mut boot, spawner),
+        spawner: spawner(&mut boot),
         listeners: shared::host_virtual::<Listener, _>(&mut boot, config()),
         listener_store,
         chatter: shared::pin_all(&mut boot, config(), Publisher::<Chatter>::default()),
@@ -394,8 +422,126 @@ async fn a_full_spawner_delays_deliveries_to_subscribers_but_loses_none() {
             .mailbox(Capacity::from_const(ROOM))
             .build(),
         Capacity::from_const(3),
+        SiloConfig::default().spawn_timeout,
     );
     every_subscriber_hears_every_item(Client::new(silo)).await;
+}
+
+/// What the test tells its [`Gated`] spawner.
+enum Gate {
+    /// Start every task as it arrives.
+    Open,
+    /// Hold every task from the next one on.
+    Shut,
+}
+
+/// A spawner that holds each task, and the turn that carries it, while its
+/// gate is shut, so that its mailbox fills up.
+#[derive(Dispatch)]
+struct Gated {
+    gate: <StdChannels as Channels>::Receiver<Gate>,
+    open: bool,
+}
+
+impl Grain for Gated {
+    type Interface = SpawnApi<SendTask>;
+    type Error = Refused;
+}
+
+impl Pinned for Gated {}
+
+impl Handle<Run<SendTask>, Cx<Lone, SpawnApi<SendTask>>> for Gated {
+    fn handle(
+        &mut self,
+        Run(task): Run<SendTask>,
+        cx: &mut Cx<Lone, SpawnApi<SendTask>>,
+    ) -> impl Future<Output = Result<(), Refused>> + Send {
+        while let Some(told) = StdChannels::try_recv(&mut self.gate) {
+            self.open = matches!(told, Gate::Open);
+        }
+        async move {
+            while !self.open {
+                let told = StdChannels::recv(&mut self.gate).await;
+                self.open = told.is_none_or(|told| matches!(told, Gate::Open));
+            }
+            Spawn::spawn(cx.silo().binding(), task).map_err(|_task| Refused)
+        }
+    }
+}
+
+/// A started silo whose spawner has room for one task and whose fanout waits
+/// `spawn_timeout` for it, and the gate that shuts and opens the spawner.
+fn lone_gated(
+    spawn_timeout: Option<Duration>,
+) -> (&'static Lone, <StdChannels as Channels>::Sender<Gate>) {
+    let (gate, held) = StdChannels::channel(Capacity::Unbounded);
+    let silo = lone_hosting(
+        None,
+        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        Capacity::from_const(1),
+        spawn_timeout,
+        |boot| {
+            let mailbox = HostConfig::builder()
+                .mailbox(Capacity::from_const(1))
+                .build();
+            shared::pin_all(
+                boot,
+                mailbox,
+                Gated {
+                    gate: held,
+                    open: true,
+                },
+            )
+        },
+    );
+    (silo, gate)
+}
+
+/// With the spawner shut, three items are published: the spawner holds the
+/// task of the first, its mailbox the task of the second, and the fanout
+/// waits for room to hand it the third. The publisher gets its answer
+/// at once: it does not wait for the deliveries.
+async fn publish_into_a_full_spawner(
+    client: Client<Lone>,
+    gate: &<StdChannels as Channels>::Sender<Gate>,
+) {
+    assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
+    assert!(StdChannels::try_send(gate, Gate::Shut).is_ok());
+    for item in [41, 42, 43] {
+        say(client, 5, item).await;
+    }
+}
+
+/// The fanout stops waiting for a spawner that stays full once its
+/// [`spawn_timeout`](SiloConfig::spawn_timeout) lapses: the publisher still
+/// gets its answer, and the subscribers never hear that item.
+#[tokio::test(start_paused = true)]
+async fn a_spawner_that_stays_full_costs_the_fanout_its_item_after_the_spawn_timeout() {
+    const SPAWN_TIMEOUT: Duration = Duration::from_secs(1);
+    let (silo, gate) = lone_gated(Some(SPAWN_TIMEOUT));
+    let client = Client::new(silo);
+    publish_into_a_full_spawner(client, &gate).await;
+    tokio::time::sleep(SPAWN_TIMEOUT * 2).await;
+    assert!(StdChannels::try_send(&gate, Gate::Open).is_ok());
+    let heard = vec![(10, 41), (10, 42)];
+    assert!(eventually(|| async { heard_by(client, &[1]).await == [heard.clone()] }).await);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(heard_by(client, &[1]).await, [heard]);
+}
+
+/// Without a spawn timeout the fanout waits for the spawner however long it
+/// takes, past the response timeout that bounds every reply, and loses
+/// nothing.
+#[tokio::test(start_paused = true)]
+async fn a_fanout_without_a_spawn_timeout_waits_for_a_full_spawner_without_limit() {
+    let (silo, gate) = lone_gated(None);
+    let client = Client::new(silo);
+    publish_into_a_full_spawner(client, &gate).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(heard_by(client, &[1]).await, [vec![]]);
+    assert!(StdChannels::try_send(&gate, Gate::Open).is_ok());
+    let heard = vec![(10, 41), (10, 42), (10, 43)];
+    assert!(eventually(|| async { heard_by(client, &[1]).await == [heard.clone()] }).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -405,6 +551,7 @@ async fn subscribers_split_across_tasks_still_hear_every_item() {
         Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
         HostConfig::default(),
         Capacity::from_const(3),
+        SiloConfig::default().spawn_timeout,
     );
     every_subscriber_hears_every_item(Client::new(silo)).await;
 }

@@ -148,6 +148,33 @@ macro_rules! delivery {
                 }
             }
 
+            /// [`offer`], waiting `timeout` from now for room, or without
+            /// limit when `timeout` is `None`.
+            pub(crate) async fn offer_for<S, T, U>(
+                silo: &'static S,
+                mailbox: SenderOf<S, T>,
+                timeout: Option<Duration>,
+                value: U,
+                wrap: impl FnOnce(U) -> T,
+            ) -> Result<(), U>
+            where
+                S: Silo,
+                T: 'static,
+                $($offer)*
+            {
+                let Some(timeout) = timeout else {
+                    return match <ChannelsOf<S> as $trait>::$reserve(&mailbox).await {
+                        Some(permit) => {
+                            ChannelsOf::<S>::send(permit, wrap(value));
+                            Ok(())
+                        }
+                        None => Err(value),
+                    };
+                };
+                let until = silo.binding().now().saturating_add(timeout);
+                offer(silo, mailbox, until, value, wrap).await
+            }
+
             /// The mailbox of the activation of `key`, as its activator
             /// answers before `until`.
             async fn resolve<J, S, R>(

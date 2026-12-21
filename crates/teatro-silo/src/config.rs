@@ -13,6 +13,12 @@ pub struct SiloConfig {
     /// in a full mailbox before the message is handed back undelivered.
     #[builder(default = Duration::from_secs(30))]
     pub response_timeout: Duration,
+    /// How long a topic's fanout waits for room in the spawner's mailbox to
+    /// hand it a task that delivers an item to subscribers. When it lapses
+    /// the item is given up for those subscribers and a warning is logged;
+    /// `None` waits without limit.
+    #[builder(required, default = Some(Duration::from_secs(30)))]
+    pub spawn_timeout: Option<Duration>,
     /// How many activations of a virtual grain a request may be offered
     /// to: the one its activator named, and more if each ended before the
     /// request reached it, as an idle activation does. Activations ending

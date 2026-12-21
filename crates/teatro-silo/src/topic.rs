@@ -877,8 +877,8 @@ macro_rules! flavor {
                     let Some(spawner) = spawner else {
                         return Err(task);
                     };
-                    let until = crate::delivery::$flavor::until(silo, None);
-                    crate::delivery::$flavor::offer(silo, spawner, until, task, |task| {
+                    let timeout = silo.config().spawn_timeout;
+                    crate::delivery::$flavor::offer_for(silo, spawner, timeout, task, |task| {
                         Envelope::internal((), Run(task).into()).into_mailbox()
                     })
                     .await
