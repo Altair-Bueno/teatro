@@ -5164,6 +5164,51 @@ pub async fn fenced_activations_finish_their_reads_within_the_window<H: Harness>
     assert_eq!(reply(reading).await, Ok(1));
 }
 
+/// A fenced activation serves what it queued only until the fence's
+/// deadline, the margin before its claims lapse: the turn it runs then
+/// finishes, and what is still queued goes to the grain's next activation.
+pub async fn fenced_activations_stop_serving_at_the_deadline<H: Harness>(binding: H::Binding) {
+    let plod = Duration::from_millis(80);
+    let margin = Duration::from_millis(100);
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .fence_margin(margin)
+        .fenced_retry(FENCE_MARGIN)
+        .build();
+    let (left, silo, running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let right = Client::new(silo);
+    advertised(&binding, Client::new(left)).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
+    let counter = GrainId::<CounterApi>::new(12);
+    let mut plodding = Vec::new();
+    let mut surveyed = Vec::new();
+    for _ in 0..4 {
+        plodding.push(
+            right
+                .request_local(&counter, Plod { duration: plod })
+                .await
+                .ok(),
+        );
+        surveyed.push(right.request_local(&counter, Activations).await.ok());
+    }
+    running.fencer().fence_within(plod * 11 / 4 + margin);
+    for asked in plodding {
+        assert_eq!(reply(asked).await, Ok(()));
+    }
+    let mut served = Vec::new();
+    for asked in surveyed {
+        served.push(reply(asked).await);
+    }
+    assert_eq!(
+        served,
+        [Ok(1), Ok(1), Ok(2), Ok(2)],
+        "which activation served each"
+    );
+    assert!(eventually(&binding, || async move { count(right, 12).await == Ok(5) }).await);
+}
+
 /// What a fenced activation still queues when it must stop serving goes to
 /// the grain's next activation, on the silo that took the grain over: each
 /// request and one-way message once, and each request answered from there.
@@ -6191,6 +6236,7 @@ macro_rules! conformance_tests {
             fences_pass_full_mailboxes,
             fenced_activations_serve_their_queue_within_the_window,
             fenced_activations_finish_their_reads_within_the_window,
+            fenced_activations_stop_serving_at_the_deadline,
             leftovers_reach_the_next_activation_on_another_silo,
             leftovers_given_up_while_cut_off_are_reported,
             senders_wait_out_the_fence_of_the_silo_holding_their_grain,
