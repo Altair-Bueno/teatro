@@ -4011,8 +4011,9 @@ struct Tuning {
     ticks: TickLayout,
     /// How many times a topic item is offered.
     delivery_attempts: Capacity,
-    /// Whether each silo keeps the counters' saved state in a store of its
-    /// own, rather than all silos sharing one.
+    /// Whether each silo keeps the counters' saved state, and the tables of
+    /// their reminder grains, in stores of its own, rather than all silos
+    /// sharing them.
     per_silo_stores: bool,
     /// The mailbox of the silos' views of the directory.
     directory: Capacity,
@@ -4164,7 +4165,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             ),
             counters,
             counter_store,
-            counter_timers: local::host_timers(&mut boot, kit_timers(), MemoryStores),
+            counter_timers: Self::timers(&mut boot, tuning.per_silo_stores, shared),
             clock: local::clock(&mut boot, ClockConfig::default()),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
@@ -4191,6 +4192,23 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
 
     /// The pool and the pinned grain other silos reach: hosted here as
     /// `role` says, or reached on another silo.
+    /// The counters' timers: their reminder grains keep their tables in the
+    /// store of `shared` when given, unless `per_silo_stores`.
+    fn timers(
+        boot: &mut Boot<Self>,
+        per_silo_stores: bool,
+        shared: Option<&'static Self>,
+    ) -> TimerHosts<CounterApi, Self, CounterMail> {
+        let mut timers = local::host_timers(boot, kit_timers(), MemoryStores);
+        if !per_silo_stores
+            && let Some(store) =
+                shared.and_then(|other| other.counter_timers.reminders.store.share())
+        {
+            timers.reminders.store = store;
+        }
+        timers
+    }
+
     fn lent(boot: &mut Boot<Self>, role: Role) -> (Host<LendingApi, Self>, Host<KeeperApi, Self>) {
         let config = HostConfig::default;
         match role {
@@ -5512,6 +5530,83 @@ pub async fn fired_one_shots_leave_nothing<H: Harness>(binding: H::Binding) {
     assert!(eventually(&binding, || async { count(right, 42).await == Ok(3) }).await);
     reminders_gone(&binding, left, 42).await;
     assert_eq!(count(right, 42).await, Ok(3));
+}
+
+/// Due of the timer the stop scenarios arm on [`LEFT`]: long after its
+/// reminder grain idled out.
+const IDLED_OUT_DUE: Duration = Duration::from_millis(600);
+
+/// Arm a one-shot on [`LEFT`] for counter `key`, let its reminder grain
+/// idle out, then stop the timer from [`RIGHT`]: the stop is answered, and
+/// a reminder grain on [`RIGHT`] took it.
+async fn stop_from_right_after_idling_out<B: Binding + SpawnLocal>(
+    binding: &B,
+    (left, right): (Client<Kit<B>>, Client<Kit<B>>),
+    key: u32,
+) {
+    time(left, key, "once", adding(IDLED_OUT_DUE, None, 1)).await;
+    assert_eq!(reminders_held(left, key).await, Some(LEFT));
+    assert!(
+        eventually(binding, || async {
+            reminders_held(left, key).await.is_none()
+        })
+        .await,
+        "the reminder grain did not idle out"
+    );
+    time(right, key, "once", Stop).await;
+    assert_eq!(reminders_held(left, key).await, Some(RIGHT));
+}
+
+/// A known limitation of stores of each silo's own: once a reminder grain
+/// idled out, a stop taken by another silo misses the timer, whose table
+/// stayed in the store of the silo that armed it, and the timer still fires
+/// once there.
+pub async fn stops_from_another_silo_miss_timers_kept_in_per_silo_stores<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, _running) = per_silo_cluster::<H>(binding.clone(), None);
+    let clients = (Client::new(left), Client::new(right));
+    stop_from_right_after_idling_out(&binding, clients, 50).await;
+    binding.sleep(IDLED_OUT_DUE).await;
+    assert!(
+        eventually(&binding, || async { count(clients.0, 50).await == Ok(1) }).await,
+        "the timer the stop missed did not fire"
+    );
+    binding.sleep(IDLED_OUT_DUE).await;
+    assert_eq!(count(clients.0, 50).await, Ok(1), "the timer fired twice");
+}
+
+/// With a store all silos share, a stop taken by another silo after the
+/// reminder grain idled out finds the timer, and nothing fires.
+pub async fn stops_from_another_silo_win_with_a_shared_store<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let clients = (Client::new(left), Client::new(right));
+    stop_from_right_after_idling_out(&binding, clients, 51).await;
+    binding.sleep(IDLED_OUT_DUE * 2).await;
+    assert_eq!(count(clients.0, 51).await, Ok(0), "the stopped timer fired");
+    reminders_gone(&binding, clients.0, 51).await;
+}
+
+/// A timer whose reminder grain's silo drained before it was due still
+/// fires, from the table a shared store kept, although the `Due` of the
+/// drained silo's clock found no reminder grain to wake.
+pub async fn timers_whose_due_finds_their_silo_drained_still_fire<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    time(right, 52, "once", adding(TIMER_PERIOD * 30, None, 1)).await;
+    assert_eq!(reminders_held(right, 52).await, Some(RIGHT));
+    running.drain().await;
+    binding.sleep(TIMER_PERIOD * 60).await;
+    assert!(
+        eventually(&binding, || async { count(left, 52).await == Ok(1) }).await,
+        "the timer was never woken after its Due was lost"
+    );
 }
 
 /// Grains subscribed to a stream on either silo hear what either silo
@@ -8339,6 +8434,8 @@ macro_rules! conformance_tests {
             a_timer_started_again_after_its_silo_drained_fires_once,
             stopped_timers_leave_no_grain_no_claim_no_stored_value,
             fired_one_shots_leave_nothing,
+            stops_from_another_silo_miss_timers_kept_in_per_silo_stores,
+            stops_from_another_silo_win_with_a_shared_store,
             subscribers_hear_items_from_other_silos,
             items_for_unknown_subscribers_are_handed_over_again_when_lost,
             items_for_unknown_subscribers_are_handed_over_again_when_refused,
@@ -8387,6 +8484,8 @@ macro_rules! conformance_tests {
                 "open: a last turn sending to its own retiring grain waits until its deadline (drain lane D2)",
             callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline =>
                 "open: a caller on another silo of a draining last host fails at its first retry (drain lane D2)",
+            timers_whose_due_finds_their_silo_drained_still_fire =>
+                "open: a Due the clock cannot deliver is never sent again (reminder lane 4)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
