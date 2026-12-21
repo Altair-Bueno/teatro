@@ -5185,6 +5185,49 @@ async fn drain_fully<S: Silo>(running: &Running<S>) {
     assert!(drained.is_clean(), "the drain ended {drained:?}");
 }
 
+/// A drain of the last silo that may host a grain gives up the messages
+/// taken in for it within one response timeout of the activation's end,
+/// all of them together, rather than one response timeout per message.
+pub async fn drains_of_the_last_host_give_parked_messages_up_together<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(20))
+        .build();
+    let (_left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let right = Client::new(right);
+    let key = 59;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
+    let grain = GrainId::<CounterApi>::new(key);
+    let busy = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    let started = binding.now();
+    let (posted, ()) = join(
+        async {
+            binding.sleep(RETIRING / 4).await;
+            let mut posted = 0;
+            for _ in 0..QUEUED {
+                if right.post_local(&grain, Add(1)).await.is_ok() {
+                    posted += 1;
+                }
+            }
+            posted
+        },
+        drain_fully(&running),
+    )
+    .await;
+    let took = binding.now().saturating_sub(started);
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(posted, QUEUED, "one-way messages were refused at once");
+    assert!(
+        took < RETIRING + RESPONSE_TIMEOUT * 2,
+        "the drain took {took:?}"
+    );
+}
+
 /// Messages a sender sends to a grain retiring from a draining silo, then
 /// once its activation ended, reach the grain's next activation in the
 /// order they were sent: the later ones do not overtake those taken in.
@@ -8967,6 +9010,8 @@ macro_rules! conformance_tests {
                 "open: dropping a drain's future drops the messages it was handing on unseen (drain lane D2)",
             messages_to_a_retired_grain_keep_their_order =>
                 "open: a message sent once the activation ended overtakes those still handed on (drain lane D2)",
+            drains_of_the_last_host_give_parked_messages_up_together =>
+                "open: a drain hands taken-in messages on one at a time, each waiting a response timeout (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
