@@ -4735,6 +4735,62 @@ pub async fn requests_to_a_retiring_grain_wait_for_its_next_activation<H: Harnes
     );
 }
 
+/// A one-way message from a draining silo to a grain it retired, which no
+/// silo holds yet, reaches the grain on the other silo even while that
+/// silo still remembers the grain on the draining one: it is not sent back
+/// and lost.
+pub async fn one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let (remembered, staying) = (47, 48);
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, remembered, Add(4)).await,
+        Ok(4)
+    );
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, remembered, Add(1)).await,
+        Ok(5)
+    );
+    let busy = right
+        .request_local(
+            &GrainId::<CounterApi>::new(staying),
+            Busy {
+                duration: RETIRING * 2,
+            },
+        )
+        .await
+        .ok();
+    let (relayed, ()) = join(
+        async {
+            binding.sleep(RETIRING / 2).await;
+            ask::<_, EchoApi, _>(
+                right,
+                1,
+                Relay {
+                    to: remembered,
+                    n: 1,
+                },
+            )
+            .await
+        },
+        running.drain(),
+    )
+    .await;
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(relayed, Ok(true));
+    assert!(settles_at(&binding, left, remembered, 6).await);
+    assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+}
+
 /// When no other silo may host a grain, a sender on its draining silo
 /// waits for one until its message's deadline, and fails only then.
 pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(binding: H::Binding) {
@@ -7941,6 +7997,7 @@ macro_rules! conformance_tests {
             last_turns_of_a_draining_silo_reach_their_grains_elsewhere,
             requests_to_a_retiring_grain_wait_for_its_next_activation,
             draining_the_last_host_fails_only_at_the_deadline,
+            one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
