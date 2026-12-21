@@ -3861,6 +3861,7 @@ pub struct KitLink<B: Binding> {
     me: KitPeer,
     peers: Vec<(KitPeer, KitFrames<B>)>,
     hold: Option<KitHold<B>>,
+    every: bool,
 }
 
 impl<B: Binding> fmt::Debug for KitLink<B> {
@@ -3886,6 +3887,7 @@ impl<B: Binding> KitLink<B> {
             me,
             peers,
             hold: None,
+            every: false,
         }
     }
 
@@ -3895,6 +3897,19 @@ impl<B: Binding> KitLink<B> {
     pub fn holding(self, hold: KitHold<B>) -> Self {
         Self {
             hold: Some(hold),
+            ..self
+        }
+    }
+
+    /// These links, holding each call and one-way frame until the test
+    /// decides at `hold` whether they take it, and when `every`, every
+    /// other frame too, replies included, as a test that cuts the silo off
+    /// at some point does.
+    #[must_use]
+    pub fn severing(self, hold: KitHold<B>, every: bool) -> Self {
+        Self {
+            hold: Some(hold),
+            every,
             ..self
         }
     }
@@ -3975,7 +3990,7 @@ duplicate! {
             let held = self
                 .hold
                 .as_ref()
-                .filter(|_| matches!(frame.header.kind, Kind::Call(_) | Kind::Send))
+                .filter(|_| self.every || matches!(frame.header.kind, Kind::Call(_) | Kind::Send))
                 .map(|hold| {
                     let (decide, decided) = B::Channels::channel(Capacity::ONE);
                     let _test_gone = B::Channels::try_send(hold, decide);
@@ -4025,8 +4040,9 @@ struct Joint<'a, B: Binding> {
     entropy: fn() -> u64,
     config: ClusterConfig,
     tuning: Tuning,
-    /// Where the silo's links hold its calls, when they do.
-    hold: Option<KitHold<B>>,
+    /// Where the silo's links hold its calls, when they do, and whether
+    /// they hold every frame, replies included.
+    hold: Option<(KitHold<B>, bool)>,
 }
 
 /// Capacities and settings of the suite's cluster silos.
@@ -4157,7 +4173,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         peers.extend(wires.third.clone().map(|third| (THIRD, third)));
         let link = KitLink::<B>::new(me, peers);
         let link = match hold {
-            Some(hold) => link.holding(hold.clone()),
+            Some((hold, every)) => link.severing(hold.clone(), *every),
             None => link,
         };
         let links = local::pin_all(&mut boot, config(), link);
@@ -4419,10 +4435,10 @@ fn tuned_cluster<H: Harness>(
 }
 
 /// The gates of [`steered_cluster`]: where the counters' store holds saves,
-/// where the links of [`LEFT`], then those of [`RIGHT`], hold their calls
-/// and one-way frames, how [`RIGHT`] reads the frames from [`LEFT`], where
-/// the directory of [`RIGHT`] holds claims, and where the spawner of
-/// [`RIGHT`] holds tasks, each when given.
+/// where the links of [`LEFT`] hold its calls and one-way frames, then
+/// where those of [`RIGHT`] hold every frame, how [`RIGHT`] reads the
+/// frames from [`LEFT`], where the directory of [`RIGHT`] holds claims, and
+/// where the spawner of [`RIGHT`] holds tasks, each when given.
 type Gates<B> = (
     Option<SaveGate<B>>,
     (Option<KitHold<B>>, Option<KitHold<B>>),
@@ -4455,7 +4471,7 @@ fn steered_cluster<H: Harness>(
         entropy: H::entropy,
         config,
         tuning,
-        hold,
+        hold: hold.map(|hold| (hold, false)),
     };
     let (l, left_boot) = Kit::member(
         binding.clone(),
@@ -4467,7 +4483,7 @@ fn steered_cluster<H: Harness>(
         (saves, None, None),
     );
     let joint = Joint {
-        hold: right_hold,
+        hold: right_hold.map(|hold| (hold, true)),
         ..joint
     };
     let gates = (None, claims, spawns);
@@ -4948,6 +4964,81 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
     );
 }
 
+/// Where a scenario cuts [`RIGHT`] off.
+type Sever<B> = <<B as Binding>::Channels as Channels>::Sender<()>;
+
+/// The suite's two hosts, whose [`RIGHT`] silo is cut off once told so on
+/// the [`Sever`] returned: until then its links take every frame, and from
+/// then on they refuse every one, replies included, as those of a silo
+/// whose executor stopped would. The future returned decides for those
+/// links, and must run alongside the scenario; it never ends.
+fn severable_cluster<H: Harness>(
+    binding: H::Binding,
+) -> (
+    Pair<H::Binding>,
+    Sever<H::Binding>,
+    impl Future<Output = ()>,
+) {
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (sever, mut severed) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let gates = (None, (None, Some(hold)), None, None, None);
+    let roles = (Role::Host, Role::Host);
+    let config = ClusterConfig::default();
+    let pair = steered_cluster::<H>(binding, roles, None, config, Tuning::LOOSE, gates);
+    let deciding = async move {
+        let mut cut = false;
+        while let Some(decide) = <H::Binding as Binding>::Channels::recv(&mut decisions).await {
+            cut |= <H::Binding as Binding>::Channels::try_recv(&mut severed).is_some();
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, !cut);
+        }
+    };
+    (pair, sever, deciding)
+}
+
+/// The replies of a grain's last turns on a draining silo to callers on
+/// another silo leave the silo before the drain returns, so that stopping
+/// the executor once it returned loses none of them.
+pub async fn replies_of_the_last_turns_leave_before_the_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), sever, deciding) = severable_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = pin!(async {
+        advertised(&binding, left).await;
+        let key = 53;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+        let busy = right
+            .request_local(
+                &GrainId::<CounterApi>::new(key),
+                Busy { duration: RETIRING },
+            )
+            .await
+            .ok();
+        let (asked, ()) = join(
+            async {
+                binding.sleep(RETIRING / 8).await;
+                ask::<_, CounterApi, _>(left, key, Add(1)).await
+            },
+            async {
+                binding.sleep(RETIRING / 4).await;
+                drain_fully(&running).await;
+                let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+            },
+        )
+        .await;
+        assert_eq!(reply(busy).await, Ok(()));
+        assert_eq!(
+            asked,
+            Ok(6),
+            "the reply of a last turn had not left when the drain returned"
+        );
+    });
+    let Either::Left(((), _)) = select(scenario, pin!(deciding)).await else {
+        unreachable!("the links of the draining silo outlive the scenario");
+    };
+}
+
 /// A drain returns only once every sender waiting on the draining silo for
 /// a grain's next location was answered and sent on, so that stopping the
 /// executor once it returned loses none of them: here the links of the
@@ -4955,21 +5046,9 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
 pub async fn drains_return_once_their_waiting_senders_are_answered<H: Harness>(
     binding: H::Binding,
 ) {
-    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (sever, mut severed) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
-    let gates = (None, (None, Some(hold)), None, None, None);
-    let roles = (Role::Host, Role::Host);
-    let config = ClusterConfig::default();
-    let (left, right, running) =
-        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
+    let ((left, right, running), sever, deciding) = severable_cluster::<H>(binding.clone());
     let (left, right) = (Client::new(left), Client::new(right));
-    let deciding = pin!(async move {
-        let mut cut = false;
-        while let Some(decide) = <H::Binding as Binding>::Channels::recv(&mut decisions).await {
-            cut |= <H::Binding as Binding>::Channels::try_recv(&mut severed).is_some();
-            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, !cut);
-        }
-    });
+    let deciding = pin!(deciding);
     let scenario = pin!(async {
         advertised(&binding, left).await;
         let key = 49;
@@ -5168,6 +5247,45 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
     );
     assert_eq!(reply(busy).await, Ok(()));
     assert!(settles_at(&binding, left, key, 5).await);
+    assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+}
+
+/// A one-way message taken in for a grain retiring from a draining silo
+/// whose drain's caller stopped waiting for the drain, by dropping its
+/// future, is not lost unseen: the silo's undelivered hooks hear of it.
+pub async fn drains_dropped_early_lose_nothing_unseen<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 54;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    let grain = GrainId::<CounterApi>::new(key);
+    let busy = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    let (posted, _gave_up) = join(
+        async {
+            binding.sleep(RETIRING / 4).await;
+            right.post_local(&grain, Add(1)).await.is_ok()
+        },
+        select(
+            pin!(running.drain(DrainConfig::default())),
+            pin!(binding.sleep(RETIRING / 2)),
+        ),
+    )
+    .await;
+    assert!(posted, "the one-way message was refused at once");
+    assert_eq!(reply(busy).await, Ok(()));
+    let seen = eventually(&binding, || async { count(left, REFUSED).await == Ok(1) }).await;
+    assert!(seen, "the one-way message was lost unseen");
+    assert!(settles_at(&binding, left, key, 4).await);
     assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
 }
 
@@ -8617,6 +8735,10 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
+            replies_of_the_last_turns_leave_before_the_drain_returns =>
+                "open: replies to other silos leave through the spawner, and a drain does not wait for them (drain lane D2)",
+            drains_dropped_early_lose_nothing_unseen =>
+                "open: dropping a drain's future drops the messages taken in for retiring grains unseen (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
