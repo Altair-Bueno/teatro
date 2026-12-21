@@ -412,6 +412,9 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     drained: Option<Done<S>>,
     /// Where the drain hears what it must still do, held with `drained`.
     report: Option<DrainReporter<I, S, Q>>,
+    /// Mailboxes kept for the messages of retiring grains that no drain
+    /// took, given up by the end of the turn.
+    abandoned: Vec<Inbox<I, S, Q>>,
     /// Where the silo's fences, and the renewals that lift them, arrive,
     /// read before every turn.
     fences: StandingReceiver<S>,
@@ -469,6 +472,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             overdue: false,
             drained: None,
             report: None,
+            abandoned: Vec::new(),
             fences,
             lapse: None,
         }
@@ -1026,14 +1030,19 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Hand the drain the mailbox `parking` kept for the messages of `key`
     /// while its activation retired. Without a drain to take it, as once
-    /// the drain's future was dropped, they are dropped with it: their
-    /// callers get no reply, and one-way messages are lost.
-    fn hand_parked(&self, key: I::Key, parking: Option<Parking<I, S, Q>>) {
+    /// the drain's future was dropped, they are given up by the end of the
+    /// turn.
+    fn hand_parked(&mut self, key: I::Key, parking: Option<Parking<I, S, Q>>) {
         let Some((_, inbox)) = parking else {
             return;
         };
-        if let Some(report) = &self.report {
-            let _drain_gone = ChannelsOf::<S>::try_send(report, DrainReport::Parked(key, inbox));
+        let parked = DrainReport::Parked(key, inbox);
+        let unread = match &self.report {
+            Some(report) => ChannelsOf::<S>::try_send(report, parked).err(),
+            None => Some(parked),
+        };
+        if let Some(DrainReport::Parked(_, inbox)) = unread {
+            self.abandoned.push(inbox);
         }
     }
 
@@ -1042,20 +1051,23 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// sender waiting for the directory, and let the drain go.
     fn overdue(&mut self) {
         self.overdue = true;
-        let report = self.report.take();
+        let mut parked = Vec::new();
         for (key, slot) in &mut self.slots {
             match slot {
                 Slot::Active(active) => {
-                    if let (Some(report), Some((_, inbox))) = (&report, active.parking.take()) {
-                        let parked = DrainReport::Parked(key.clone(), inbox);
-                        let _drain_gone = ChannelsOf::<S>::try_send(report, parked);
+                    if let Some(parking) = active.parking.take() {
+                        parked.push((key.clone(), parking));
                     }
                 }
                 Slot::Pending { parked, .. } => parked.clear(),
                 Slot::Elsewhere { .. } => {}
             }
         }
+        for (key, parking) in parked {
+            self.hand_parked(key, Some(parking));
+        }
         self.drained = None;
+        self.report = None;
     }
 
     fn retired(
@@ -1465,6 +1477,13 @@ macro_rules! dispatch {
             $($bounds)*
             $($mail)*
         {
+            for mut inbox in this.abandoned.drain(..) {
+                ChannelsOf::<S>::close(&mut inbox);
+                while let Some(envelope) = ChannelsOf::<S>::try_recv(&mut inbox) {
+                    let loss = crate::cluster::Loss::Refused;
+                    crate::delivery::$delivery::give_up::<I, S>(silo, envelope, None, loss);
+                }
+            }
             let activate = this.activate;
             let step: Step<I, S, Q, _, $task> = match plan {
                 Plan::Done => Step::Done,

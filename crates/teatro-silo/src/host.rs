@@ -787,8 +787,8 @@ impl<S: Silo> Running<S> {
     /// it gives up what still waits for a retiring grain, stops waiting
     /// for the futures of [`Boot::on_drain`], ends the lease, and returns
     /// [cut short](Drained::cut_short). Dropping the future instead leaves
-    /// the activations retiring, and drops the messages taken in for them
-    /// unseen.
+    /// the activations retiring; the messages taken in for them are given
+    /// up as each ends, as at the window, and the lease is not ended.
     ///
     /// The future is not `Send`: await it where the silo was built, or in
     /// the program's main task.
