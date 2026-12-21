@@ -67,20 +67,6 @@ pub fn seed() -> Result<teatro_silo::Seed, getrandom::Error> {
     Ok(teatro_silo::Seed::from_bytes(key))
 }
 
-/// A random number from the operating system. Falls back to the time since
-/// the Unix epoch when the operating system cannot provide one: draw a
-/// [`seed`] instead.
-#[must_use]
-pub fn entropy() -> u64 {
-    getrandom::u64().unwrap_or_else(|_| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_nanos() & u128::from(u64::MAX)).unwrap_or_default()
-            })
-    })
-}
-
 /// The clock of a silo on either binding: the one grain of the silo that
 /// sleeps, on tokio's timer, until the deadlines of the reminder grains
 /// keeping its timers. `K` is [`Local`](teatro_silo::Local) for a silo on

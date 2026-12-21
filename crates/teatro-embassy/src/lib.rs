@@ -40,6 +40,16 @@
 //! # fn main() {}
 //! ```
 //!
+//! # Seed
+//!
+//! A silo that joins a cluster draws its ids from a
+//! [`Seed`](teatro_silo::Seed). This crate draws none: fill sixteen bytes
+//! from the board's hardware random number generator through its HAL,
+//! fail the start if the generator reports an error, and pass them to
+//! [`Seed::from_bytes`](teatro_silo::Seed::from_bytes). The bytes must
+//! differ on every boot of every board: a weak generator or an image cloned
+//! with its seed gives silos the same ids.
+//!
 //! # Timer queue
 //!
 //! The driver runs many activations inside one embassy task, and polls each
