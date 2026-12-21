@@ -7319,6 +7319,172 @@ pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(bindi
     assert!(again, "a place given back to a full calls grain was lost");
 }
 
+/// More callers than there are places among the requests on their way to
+/// another silo, behind a calls grain with a small mailbox, wait for a
+/// place, and each is served once: none is lost, refused or served twice.
+pub async fn senders_beyond_every_place_wait_and_are_served_once<H: Harness>(binding: H::Binding) {
+    const CALLS: u32 = 16;
+    let config = ClusterConfig::builder()
+        .in_flight(Capacity::from_const(2))
+        .calls_mailbox(Capacity::from_const(2))
+        .build();
+    let (left, right, _running) = tight_cluster::<H>(
+        binding.clone(),
+        Role::Remote,
+        Role::Host,
+        None,
+        config,
+        Capacity::from_const(2),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let calls = join_all((0..CALLS).map(|_| ask::<_, CounterApi, _>(left, 64, Add(1)))).await;
+    assert!(calls.iter().all(Result::is_ok), "{calls:?}");
+    let mut counts: Vec<u32> = calls.into_iter().flatten().collect();
+    counts.sort_unstable();
+    assert_eq!(counts, (1..=CALLS).collect::<Vec<_>>());
+    assert_eq!(count(right, 64).await, Ok(CALLS));
+    for tally in [REFUSED, NEVER_RECEIVED] {
+        assert_eq!(count(right, tally).await, Ok(0), "tally {tally}");
+    }
+}
+
+/// The most places a silo hands out among the requests on their way to
+/// all its peers together, when its binding bounds them closely enough to
+/// fill: what its channels hold.
+const FILLABLE: usize = 1024;
+
+/// Places among the requests on their way to all peers together are
+/// capped by what the binding's channels hold, whatever `in_flight` allows
+/// each peer: with every place out, a request to any peer waits, and a
+/// place that comes back from one peer goes to a request waiting for
+/// another. A binding whose channels hold more than [`FILLABLE`] values
+/// caps nothing a silo can reach, and has nothing to check.
+pub async fn places_to_all_peers_together_are_capped_and_shared<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .in_flight(Capacity::Unbounded)
+        .build();
+    let (left, _right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let room = left
+        .network()
+        .and_then(|network| <H::Binding as Binding>::Channels::room(&network.landing));
+    let Some(total) = room.filter(|room| *room <= FILLABLE) else {
+        return;
+    };
+    let soon = || binding.now().saturating_add(Duration::from_millis(50));
+    let mut held = Vec::new();
+    for at in 0..total {
+        let peer = if at == 0 { GONE } else { RIGHT };
+        held.push(crate::delivery::local::board(left, peer, soon()).await);
+    }
+    assert!(
+        held.iter().all(Option::is_some),
+        "a place within the cap was refused"
+    );
+    assert!(
+        crate::delivery::local::board(left, GONE, soon())
+            .await
+            .is_none(),
+        "a request found a place beyond the cap"
+    );
+    let later = binding.now().saturating_add(RESPONSE_TIMEOUT / 2);
+    let (seated, ()) = join(crate::delivery::local::board(left, GONE, later), async {
+        binding.sleep(Duration::from_millis(20)).await;
+        drop(held.pop());
+    })
+    .await;
+    assert!(
+        seated.is_some(),
+        "a place that came back from one peer never went to a request for another"
+    );
+}
+
+/// The reply to a call crosses back to its caller's silo while every place
+/// among the requests on their way there is taken: replies take no place,
+/// so it arrives once, and the places stay with the requests holding them.
+pub async fn replies_cross_full_lanes_back_to_their_caller<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .in_flight(Capacity::from_const(2))
+        .build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let (client, host) = (Client::new(left), Client::new(right));
+    advertised(&binding, client).await;
+    let soon = || binding.now().saturating_add(Duration::from_millis(50));
+    let first = crate::delivery::local::board(right, LEFT, soon()).await;
+    let second = crate::delivery::local::board(right, LEFT, soon()).await;
+    assert!(
+        first.is_some() && second.is_some(),
+        "the requests back to the caller found no place"
+    );
+    assert_eq!(ask::<_, CounterApi, _>(client, 65, Add(1)).await, Ok(1));
+    assert_eq!(count(host, 65).await, Ok(1), "the call was handled twice");
+    assert!(
+        crate::delivery::local::board(right, LEFT, soon())
+            .await
+            .is_none(),
+        "the reply gave a place back it never took"
+    );
+    drop((first, second));
+}
+
+/// One-way messages from [`LEFT`], sent in bursts while every request to
+/// [`RIGHT`] must wait for the only place on its way there, keep coming
+/// while [`RIGHT`], cut off from the directory, fences itself and its
+/// claims lapse: each reaches the grain once, on [`RIGHT`] until its
+/// fence's deadline and on [`LEFT`] once it took the grain over, none is
+/// reported undelivered, and no sender gets its message back.
+pub async fn senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_next_holder<
+    H: Harness,
+>(
+    binding: H::Binding,
+) {
+    const BURST: u32 = 3;
+    let lease = Duration::from_millis(100);
+    let config = ClusterConfig::builder()
+        .lease(lease)
+        .renew_every(Duration::from_millis(40))
+        .fence_margin(Duration::from_millis(10))
+        .fenced_retry(FENCE_MARGIN)
+        .in_flight(Capacity::ONE)
+        .build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 67, Add(1)).await, Ok(1));
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    let counter = GrainId::<CounterApi>::new(67);
+    let started = binding.now();
+    let mut sent = 0;
+    while binding.now() < started + lease * 3 {
+        let burst = join_all((0..BURST).map(|_| left.post_local(&counter, Add(1)))).await;
+        assert!(
+            burst.iter().all(Result::is_ok),
+            "a sender got its message back"
+        );
+        sent += BURST;
+        binding.sleep(Duration::from_millis(10)).await;
+    }
+    let total = 1 + sent;
+    let all_arrived = eventually(
+        &binding,
+        || async move { count(left, 67).await == Ok(total) },
+    )
+    .await;
+    assert!(all_arrived, "{:?} of {total}", count(left, 67).await);
+    assert_eq!(ask::<_, CounterApi, _>(left, 67, Activations).await, Ok(2));
+    for tally in [REFUSED, NEVER_RECEIVED] {
+        assert_eq!(count(left, tally).await, Ok(0), "tally {tally}");
+    }
+    assert_eq!(
+        ask::<_, TallyApi, _>(left, FENCED, Tallied).await,
+        Ok(0),
+        "a message was given up for the fence"
+    );
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -7457,6 +7623,10 @@ macro_rules! conformance_tests {
             one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost,
             one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost_by_hosts,
             calls_their_link_never_confirmed_ask_the_directory_again,
+            senders_beyond_every_place_wait_and_are_served_once,
+            places_to_all_peers_together_are_capped_and_shared,
+            replies_cross_full_lanes_back_to_their_caller,
+            senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_next_holder,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
