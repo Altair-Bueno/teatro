@@ -11,6 +11,13 @@ pub struct SiloConfig {
     /// How long an awaited reply may take before it resolves to
     /// [`NoReply`](teatro::NoReply), and how long a sender waits for room
     /// in a full mailbox before the message is handed back undelivered.
+    ///
+    /// It also bounds how long a sender waits for the link to another silo
+    /// to answer whether it took a frame. A message whose link has not
+    /// answered by then is handed back and never sent again, but the link
+    /// may still deliver it: handed back then means "not confirmed". Its
+    /// place among the requests on their way to that silo comes back once
+    /// the link answers, and settles the frame if it took it.
     #[builder(default = Duration::from_secs(30))]
     pub response_timeout: Duration,
     /// How long a topic's fanout waits for room in the spawner's mailbox to
@@ -133,7 +140,9 @@ pub struct ClusterConfig {
     /// How many requests may be on their way to one peer at once, until
     /// the peer took each into its grain's mailbox or refused it. A sender
     /// beyond it waits for one of them to land, until its message's
-    /// deadline or the response timeout.
+    /// deadline or the response timeout. Requests to all peers together
+    /// are also bounded by what an unbounded channel of the binding holds,
+    /// such as `N` values on embassy, so that every place can come back.
     #[builder(default = Capacity::from_const(64))]
     pub in_flight: Capacity,
     /// Mailbox of the grain that files replies from other silos and keeps

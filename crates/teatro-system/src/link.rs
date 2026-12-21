@@ -303,6 +303,15 @@ impl Fate {
 ///
 /// Links need not keep frames in order, and senders cannot rely on it.
 ///
+/// A sender waits for a link's answer to [`Transmit`] until its silo's
+/// response timeout. Only a [`Refused`] tells it the frame did not leave,
+/// and only then does the silo try again, possibly elsewhere. A link that
+/// has not answered by then may still take the frame and deliver it, so
+/// the silo never sends it again: the sender gets its message back, which
+/// then means "not confirmed" rather than "not delivered". The place the
+/// request holds among those on their way to the peer stays taken until the
+/// link answers, and, if it took the frame, settles it.
+///
 /// A link bounds the time a frame spends in transit: it maps
 /// [`Header::ttl`] onto the transport's own expiry (the MQTT 5 message
 /// expiry interval, a Kafka record's timestamp). It does not subtract the
@@ -325,7 +334,10 @@ pub trait LinkApi<B: 'static, P: Clone + Eq + fmt::Debug + 'static> {
     fn transmit(_: Transmit<B, P>);
 }
 
-/// Hand a frame to the transport.
+/// Hand a frame to the transport. A link answers once the transport took
+/// the frame, or with [`Refused`] once it will not: an answer that comes
+/// after the sender's response timeout leaves the sender unsure whether
+/// the frame left, as [`LinkApi`] tells.
 #[derive(Debug)]
 pub struct Transmit<B, P>(pub Frame<B, P>);
 

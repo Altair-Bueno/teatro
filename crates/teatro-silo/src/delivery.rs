@@ -10,8 +10,12 @@ pub(crate) enum Handed {
     /// Too many requests stayed on their way to its peer until its
     /// deadline.
     Busy,
-    /// The link refused it.
+    /// The link refused it, or it never reached the link: it did not
+    /// leave.
     Refused,
+    /// The link did not answer before the response timeout: it may still
+    /// take the frame, so the frame is not sent again.
+    Unconfirmed,
 }
 
 /// A place a request holds, or is about to be granted, among the requests
@@ -538,7 +542,9 @@ macro_rules! delivery {
             /// Hand `frame` to the link to `peer` and wait until it took or
             /// refused it, or until `until`: first, for a request, until
             /// fewer requests than the silo allows are on their way to
-            /// `peer`, then until the link has room for it.
+            /// `peer`, then until the link has room for it; then for the
+            /// link's answer, until the response timeout, after which the
+            /// link may still take the frame.
             pub(crate) async fn hand<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -577,7 +583,7 @@ macro_rules! delivery {
                 if let (Some(deadline), Some(_)) = (deadline, frame.header.ttl) {
                     frame.header.ttl = Some(deadline.saturating_sub(silo.binding().now()));
                 }
-                let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let (sender, mut receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let handed = to_pinned(
                     silo,
                     links::<S>,
@@ -593,12 +599,17 @@ macro_rules! delivery {
                     },
                 )
                 .await;
-                let taken = handed.is_ok()
-                    && Awaiting::<S, Result<(), Refused>>::new(silo, receiver)
-                        .reply()
-                        .await
-                        == Ok(Ok(()));
-                if taken { Handed::Taken } else { Handed::Refused }
+                if handed.is_err() {
+                    return Handed::Refused;
+                }
+                let wait = silo.config().response_timeout;
+                let answer = recv_within(silo, &mut receiver, wait).await;
+                let answer = answer.and_then(Result::ok);
+                match answer.as_ref().and_then(|reply| reply.0.downcast_ref::<Result<(), Refused>>()) {
+                    Some(Ok(())) => Handed::Taken,
+                    Some(Err(Refused)) => Handed::Refused,
+                    None => Handed::Unconfirmed,
+                }
             }
 
             /// How a message travels: until when it is worth delivering, and
@@ -614,8 +625,9 @@ macro_rules! delivery {
                 Sent,
                 /// Its link refused it: the grain may live elsewhere now.
                 Retry(M, Sink<S>),
-                /// It cannot cross a link, or the peer stayed too busy for
-                /// it until its deadline.
+                /// It cannot cross a link, the peer stayed too busy for it
+                /// until its deadline, or its link did not answer before
+                /// the response timeout and may still deliver it.
                 Failed(M, Sink<S>),
             }
 
@@ -731,10 +743,10 @@ macro_rules! delivery {
                     let _forgotten =
                         to_pinned(silo, calls::<S>, (), Forget { id }, None, forgotten::<S>).await;
                 }
-                if handed == Handed::Busy {
-                    return Offered::Failed((), sink);
+                match handed {
+                    Handed::Refused => Offered::Retry((), sink),
+                    Handed::Taken | Handed::Busy | Handed::Unconfirmed => Offered::Failed((), sink),
                 }
-                Offered::Retry((), sink)
             }
 
             fn expected<S: Silo>(key: (), msg: Expect<S>) -> Envelope<CallsApi<S>, S> {
