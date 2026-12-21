@@ -473,10 +473,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             codec: self.codec.clone(),
             retry_every: self.retry_every,
             pace: self.pace(),
-            stream: None,
-            pending: VecDeque::new(),
-            compacted: false,
-            peer: PhantomData,
+            role: Role::StandingBy { resync_below: None },
         }
     }
 
@@ -936,18 +933,28 @@ pub struct Publisher<P, C> {
     codec: C,
     retry_every: Duration,
     pace: Pace,
-    stream: Option<WatchStream>,
-    pending: VecDeque<(Presence<P>, i64)>,
-    compacted: bool,
-    peer: PhantomData<fn() -> P>,
+    role: Role<P>,
+}
+
+/// Whether a silo's [`Publisher`] publishes presence or stands by.
+enum Role<P> {
+    /// Another silo publishes, or none does yet. `resync_below` is the
+    /// oldest revision etcd kept when it compacted its history under this
+    /// silo's watch: a bid that would resume below it announces the silos
+    /// registered now instead.
+    StandingBy { resync_below: Option<i64> },
+    /// This silo publishes the events of `stream`, `pending` first.
+    Leading {
+        stream: Box<WatchStream>,
+        pending: VecDeque<(Presence<P>, i64)>,
+    },
 }
 
 impl<P, C> fmt::Debug for Publisher<P, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Publisher")
             .field("lease", &self.lease.id)
-            .field("leading", &self.stream.is_some())
-            .field("pending", &self.pending.len())
+            .field("leading", &matches!(self.role, Role::Leading { .. }))
             .finish_non_exhaustive()
     }
 }
@@ -1009,7 +1016,13 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             .first()
             .and_then(|kv| kv.value().first_chunk::<8>())
             .map(|revision| i64::from_be_bytes(*revision));
-        if let Some(published) = published.filter(|_| !self.compacted) {
+        let compacted = |published: &i64| match self.role {
+            Role::StandingBy {
+                resync_below: Some(below),
+            } => published + 1 < below,
+            Role::StandingBy { resync_below: None } | Role::Leading { .. } => false,
+        };
+        if let Some(published) = published.filter(|published| !compacted(published)) {
             return Ok(Bid::Leading {
                 from: published + 1,
                 registered: Vec::new(),
@@ -1089,42 +1102,34 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             .await
         {
             Ok(stream) => {
+                #[cfg(feature = "tracing")]
+                tracing::info!(target: "teatro::cluster", from, "publishing silo presence");
                 self.pace.reset();
-                self.stream = Some(stream);
+                self.role = Role::Leading {
+                    stream: Box::new(stream),
+                    pending: VecDeque::new(),
+                };
             }
             Err(_unreachable) => self.lease.timer.sleep(self.pace.wait()).await,
         }
     }
 
-    fn step_down(&mut self) {
-        self.pending.clear();
-        self.stream = None;
+    /// Stand by, remembering where etcd compacted its history if that is
+    /// why.
+    fn step_down(&mut self, resync_below: Option<i64>) {
+        self.role = Role::StandingBy { resync_below };
     }
 
     /// The next silo to join or leave, with the revision it happened at,
     /// once this silo leads and still did when it returned.
     async fn next(&mut self, client: &mut Client) -> (Presence<P>, i64) {
         loop {
-            if let Some(next) = self.pending.pop_front() {
-                if matches!(self.leading(client).await, Ok(true)) {
-                    return next;
-                }
-                self.step_down();
-                continue;
-            }
-            let Some(stream) = &mut self.stream else {
+            let Role::Leading { stream, pending } = &mut self.role else {
                 match self.bid(client).await {
                     Ok(Bid::Leading { from, registered }) => {
                         self.lead(client, from).await;
-                        if self.stream.is_some() {
-                            #[cfg(feature = "tracing")]
-                            tracing::info!(
-                                target: "teatro::cluster",
-                                from,
-                                "publishing silo presence"
-                            );
-                            self.compacted = false;
-                            self.pending.extend(registered);
+                        if let Role::Leading { pending, .. } = &mut self.role {
+                            pending.extend(registered);
                         }
                     }
                     Ok(Bid::Standing(revision)) => Box::pin(self.stand_by(client, revision)).await,
@@ -1132,13 +1137,20 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 }
                 continue;
             };
+            if let Some(next) = pending.pop_front() {
+                if matches!(self.leading(client).await, Ok(true)) {
+                    return next;
+                }
+                self.step_down(None);
+                continue;
+            }
             match stream.message().await {
                 Ok(Some(response)) if !response.canceled() => {
                     self.pace.reset();
                     for event in response.events() {
                         if let Some(presence) = presence_of(event, &self.codec) {
                             let revision = i64::try_from(presence.revision()).unwrap_or(0);
-                            self.pending.push_back((presence, revision));
+                            pending.push_back((presence, revision));
                         }
                     }
                 }
@@ -1148,11 +1160,10 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                         target: "teatro::cluster",
                         "etcd compacted silo presence not published yet"
                     );
-                    self.compacted = true;
-                    self.step_down();
+                    self.step_down(Some(response.compact_revision()));
                 }
                 _ => {
-                    self.step_down();
+                    self.step_down(None);
                     self.lease.timer.sleep(self.pace.wait()).await;
                 }
             }
@@ -1171,7 +1182,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             self.lease.within(client.txn(txn)).await,
             Ok(response) if response.succeeded()
         ) {
-            self.step_down();
+            self.step_down(None);
         }
     }
 
@@ -1212,7 +1223,9 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 self.pace.reset();
                 self.published(&mut etcd, revision).await;
             } else {
-                self.pending.push_front((presence, revision));
+                if let Role::Leading { pending, .. } = &mut self.role {
+                    pending.push_front((presence, revision));
+                }
                 self.lease.timer.sleep(self.pace.wait()).await;
             }
         }
