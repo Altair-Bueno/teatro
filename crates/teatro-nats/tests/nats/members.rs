@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use async_nats::jetstream;
 use async_nats::jetstream::stream;
+use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use rstest::rstest;
@@ -106,12 +107,6 @@ impl Member {
         .await
     }
 
-    /// Advertise once more, past the time advertisements share a renewal.
-    async fn readvertise(&mut self) -> Result<Result<(), Lapsed>, NoReply> {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        self.advertise(1, Eligible::AnyKey, LEASE).await
-    }
-
     /// Renew, past the time renewals are shared.
     async fn renew(&mut self) -> Result<Result<(), Lapsed>, NoReply> {
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -195,36 +190,134 @@ async fn end_sessions(server: &Server) {
         .unwrap();
 }
 
+/// How long a session of [`hasty`] lasts at least past the renewal that
+/// wrote it.
+fn session() -> Duration {
+    let (cluster, directory) = (cluster(), hasty(1));
+    cluster.lease + cluster.renew_every + directory.ttl_margin + directory.coalesce
+}
+
+/// A renewal as [`Member::renew`] makes it: when it was sent, what it
+/// answered, and when.
+async fn renewal(member: &mut Member) -> (Instant, Result<Result<(), Lapsed>, NoReply>, Instant) {
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let sent = Instant::now();
+    let renewed = member.ask(Renew { lease: LEASE }).await;
+    (sent, renewed, Instant::now())
+}
+
+/// Claim `key` as `member`, again while the directory does not answer.
+async fn claimed(member: &mut Member, key: u8) {
+    let asked = Instant::now();
+    loop {
+        match member.claim(&[key]).await {
+            Ok(claimed) => return assert_eq!(claimed, Ok(())),
+            Err(NoReply) => assert!(asked.elapsed() < Duration::from_secs(60), "never claimed"),
+        }
+    }
+}
+
+/// A session stands from its last renewal for at least [`session`], so
+/// anything answered before then finds the claims of that session standing;
+/// anything sent after, may not. Requests to NATS may take up to their
+/// timeout under load and fail: the test reasons only from the renewals it
+/// saw confirmed, and from when it sent and heard back.
 #[rstest]
 #[tokio::test]
 async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (mut left, mut right) = pair(&server).await;
-    assert_eq!(left.advertise(1, Eligible::AnyKey, LEASE).await, Ok(Ok(())));
-    let started = Instant::now();
-    assert_eq!(left.claim(b"k").await, Ok(Ok(())));
-    let mut renewing = Instant::now();
-    while started.elapsed() < Duration::from_secs(5) {
-        renewing = Instant::now();
-        assert_eq!(left.renew().await, Ok(Ok(())));
-        assert_eq!(right.readvertise().await, Ok(Ok(())));
-        let claimed = right.claim(b"k").await;
-        if renewing.elapsed() < Duration::from_millis(2_000) {
-            assert_eq!(claimed, Ok(Err(Claimed(LEFT))));
+    let session = session();
+    let mut key = 0;
+    claimed(&mut left, key).await;
+    let mut since = Instant::now();
+    let mut renewed = None::<Instant>;
+    let mut refused_late = false;
+    while !refused_late {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the claim was never checked a session after it was made"
+        );
+        let (sent, renewed_now, answered) = renewal(&mut left).await;
+        match renewed_now {
+            Ok(Ok(())) => renewed = Some(sent),
+            Ok(Err(Lapsed)) => {
+                assert!(
+                    renewed.is_none_or(|renewed| answered >= renewed + session),
+                    "the session lapsed {:?} after it was renewed",
+                    renewed.map(|renewed| answered - renewed)
+                );
+                key += 1;
+                claimed(&mut left, key).await;
+                (since, renewed) = (Instant::now(), None);
+                continue;
+            }
+            Err(NoReply) => {}
+        }
+        let _either_way = renewal(&mut right).await;
+        let asked = Instant::now();
+        if let Ok(claim) = right.claim(&[key]).await
+            && let Some(renewed) = renewed
+            && Instant::now() < renewed + session
+        {
+            assert_eq!(claim, Err(Claimed(LEFT)));
+            refused_late = asked > since + session * 2;
         }
     }
-    let silent = Instant::now();
-    while right.claim(b"k").await != Ok(Ok(())) {
-        assert!(silent.elapsed() < Duration::from_secs(30), "never free");
-        assert_eq!(right.readvertise().await, Ok(Ok(())));
+    let renewed = renewed.unwrap();
+    let ledger = ledger(&server).await;
+    let claim = format!("teatro.directory.claim.0000000000000007.k{key:02x}");
+    let claim = ledger
+        .get_last_raw_message_by_subject(&claim)
+        .await
+        .unwrap();
+    let (holder, _) = claim.payload.split_first_chunk::<8>().unwrap();
+    let holder = format!(
+        "teatro.directory.session.{:016x}",
+        u64::from_be_bytes(*holder)
+    );
+    loop {
+        let _either_way = renewal(&mut right).await;
+        let ended = ended(&ledger, &holder).await;
+        match right.claim(&[key]).await {
+            Ok(Ok(())) => break,
+            Ok(Err(Claimed(peer))) => {
+                assert_eq!(peer, LEFT);
+                assert!(!ended, "refused after the session holding the claim ended");
+            }
+            Err(NoReply) => {}
+        }
+        assert!(renewed.elapsed() < Duration::from_secs(60), "never free");
     }
     assert!(
-        renewing.elapsed() > Duration::from_millis(2_000),
-        "{:?}",
-        renewing.elapsed()
+        renewed.elapsed() >= session,
+        "taken over {:?} after the last renewal",
+        renewed.elapsed()
     );
-    assert_eq!(left.locate(1, b"k").await, Ok(Some(RIGHT)));
-    assert_eq!(left.locate(1, b"other").await, Ok(Some(RIGHT)));
+    loop {
+        let (sent, renewed_now, _) = renewal(&mut right).await;
+        let advertised = right.advertise(1, Eligible::AnyKey, LEASE).await;
+        let (here, other) = (left.locate(1, &[key]).await, left.locate(1, b"other").await);
+        if (renewed_now, advertised) == (Ok(Ok(())), Ok(Ok(())))
+            && let (Ok(here), Ok(other)) = (here, other)
+            && Instant::now() < sent + session
+        {
+            assert_eq!((here, other), (Some(RIGHT), Some(RIGHT)));
+            break;
+        }
+        assert!(renewed.elapsed() < Duration::from_secs(120), "never found");
+    }
+}
+
+/// Whether the session at `subject` surely ended: it expired, was ended,
+/// or left nothing.
+async fn ended(ledger: &stream::Stream, subject: &str) -> bool {
+    match ledger.get_last_raw_message_by_subject(subject).await {
+        Ok(last) => ["Teatro-Gone", "Nats-Marker-Reason"]
+            .iter()
+            .any(|header| last.headers.get(*header).is_some()),
+        Err(error) => error.kind() == LastRawMessageErrorKind::NoMessageFound,
+    }
 }
 
 /// Claims made before a lapse belong to nobody, the silo that made them
