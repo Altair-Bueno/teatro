@@ -758,8 +758,9 @@ impl<S: Silo> Fencer<S> {
     /// its lease ended: another silo may claim its grains now. Every
     /// activation of its virtual grains stops serving at once: it finishes
     /// the write turn it is running, which cannot be interrupted and whose
-    /// save the store may refuse, abandons the reads it is running,
-    /// answering them with no reply, saves the turns it deferred, and hands
+    /// save the store may refuse, and the reads it is running, whose
+    /// requests went to the grain already, saves the turns it deferred,
+    /// and hands
     /// every request and one-way message still queued for it back to the
     /// silo, which sends each to the grain's next activation once the
     /// directory names it: on the silo that took the grain over, or here

@@ -357,8 +357,9 @@ macro_rules! flavor {
             /// alongside each other. Returns the write request that ended
             /// the batch, if any. Once `fence` tells that the silo was
             /// fenced, `inbox` takes no more requests; once its deadline
-            /// passed, the reads still running are abandoned, their callers
-            /// answered with no reply, and no more join.
+            /// passed, no more join, and the reads still running finish,
+            /// as a write turn running then does: each one's request went
+            /// to the grain and cannot be handed on.
             async fn read_batch<G, S, R, W>(
                 silo: &'static S,
                 grain: &G,
@@ -393,7 +394,10 @@ macro_rules! flavor {
                     };
                     match next {
                         Batch::Closing => ChannelsOf::<S>::close(inbox),
-                        Batch::Fenced => return None,
+                        Batch::Fenced => {
+                            running.finish().await;
+                            return None;
+                        }
                         Batch::Settled => {
                             if running.idle() {
                                 return None;
@@ -404,14 +408,14 @@ macro_rules! flavor {
                             if envelope.expired(silo) {
                                 envelope.sink.fail();
                             } else if G::access(&envelope.request) == Access::Write {
-                                running.finish(silo, fence).await;
+                                running.finish().await;
                                 return Some(envelope);
                             } else {
                                 running.push(turn!(silo, envelope, query_turn(silo, grain, envelope)));
                             }
                         }
                         Batch::Arrived(None) => {
-                            running.finish(silo, fence).await;
+                            running.finish().await;
                             return None;
                         }
                     }
@@ -452,23 +456,13 @@ macro_rules! flavor {
                     .await;
                 }
 
-                /// Wait until every read finished, or the deadline of a fence
-                /// passed.
-                async fn finish<S: Silo>(&mut self, silo: &'static S, fence: &mut impl Watch<S>) {
+                /// Wait until every read finished: a read that started is
+                /// never cut off, not even past the deadline of a fence, as
+                /// its request was handed to the grain and cannot be handed
+                /// on again.
+                async fn finish(&mut self) {
                     while !self.idle() {
-                        let mut settling = pin!(self.settle());
-                        let abandoned = poll_fn(|cx| {
-                            while let Poll::Ready(fenced) = fence.watch(silo, cx) {
-                                if let Fenced::Lapsed = fenced {
-                                    return Poll::Ready(true);
-                                }
-                            }
-                            settling.as_mut().poll(cx).map(|()| false)
-                        })
-                        .await;
-                        if abandoned {
-                            return;
-                        }
+                        self.settle().await;
                     }
                 }
             }
