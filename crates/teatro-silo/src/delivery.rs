@@ -529,12 +529,15 @@ macro_rules! delivery {
             /// queued back to the silo's delivery path, all at once, so that
             /// one that cannot go yet holds none of the others back: each
             /// goes to the grain's next activation once its activator knows
-            /// where that is, or is given up once its own deadline, or the
-            /// response timeout from now, passed first.
+            /// where that is, or is given up as `loss` once its own
+            /// deadline, the response timeout from now, or `cutoff`, passed
+            /// first.
             pub(crate) async fn hand_back<J, S>(
                 silo: &'static S,
                 key: J::Key,
                 leftovers: alloc::vec::Vec<Envelope<J, S, Mail<J, S>>>,
+                cutoff: Option<Duration>,
+                loss: crate::cluster::Loss,
             ) where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
@@ -543,19 +546,22 @@ macro_rules! delivery {
             {
                 let handing = leftovers.into_iter().map(|envelope| {
                     let until = until(silo, envelope.deadline);
-                    hand_on::<J, S>(silo, key.clone(), envelope, until)
+                    let until = cutoff.map_or(until, |cutoff| until.min(cutoff));
+                    hand_on::<J, S>(silo, key.clone(), envelope, until, loss)
                 });
                 futures_util::future::join_all(handing).await;
             }
 
             /// Hand `envelope` on to the grain `key`, asking its activator
             /// again whenever it does not know where the grain lives yet,
-            /// or the silo it names did not take it, until `until`.
+            /// or the silo it names did not take it, until `until`, then
+            /// give it up as `loss`.
             async fn hand_on<J, S>(
                 silo: &'static S,
                 key: J::Key,
                 envelope: Envelope<J, S, Mail<J, S>>,
                 until: Duration,
+                loss: crate::cluster::Loss,
             ) where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
@@ -583,7 +589,7 @@ macro_rules! delivery {
                                 Crossed::Sent => return,
                                 Crossed::Unconfirmed(envelope) => {
                                     evict::<J, S>(silo, at, peer).await;
-                                    give_up::<J, S>(silo, envelope, None);
+                                    give_up::<J, S>(silo, envelope, None, loss);
                                     return;
                                 }
                                 Crossed::Unfit(envelope) => envelope,
@@ -604,7 +610,7 @@ macro_rules! delivery {
                             }
                             None => None,
                         };
-                        give_up::<J, S>(silo, envelope, message);
+                        give_up::<J, S>(silo, envelope, message, loss);
                         return;
                     }
                 }
@@ -699,8 +705,8 @@ macro_rules! delivery {
             /// Give up on `envelope`, sent a message `message` when known:
             /// its caller gets no reply, its outcome comes as none, and the
             /// silo's undelivered hooks hear of a one-way message, as a
-            /// frame from this silo lost to a fence.
-            fn give_up<J, S>(silo: &'static S, envelope: Envelope<J, S, Mail<J, S>>, message: Option<Fingerprint>)
+            /// frame from this silo lost for `loss`.
+            pub(crate) fn give_up<J, S>(silo: &'static S, envelope: Envelope<J, S, Mail<J, S>>, message: Option<Fingerprint>, loss: crate::cluster::Loss)
             where
                 J: GrainInterface,
                 S: Route<J>,
@@ -723,7 +729,7 @@ macro_rules! delivery {
                     let lost = teatro::system::Undeliverable {
                         header,
                         origin: network.me.clone(),
-                        loss: crate::cluster::Loss::Fenced,
+                        loss,
                     };
                     let _ingress_full = network.ingress.try_deliver(silo, (), lost, |key, lost| {
                         Envelope::internal(key, lost.into())

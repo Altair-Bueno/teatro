@@ -70,6 +70,7 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
+use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::Host;
@@ -1110,7 +1111,7 @@ async fn drained_silos_report_not_serving() {
         eventually(|| async { health(&address, link).await == Some(ServingStatus::Serving) }).await
     );
     assert_eq!(health(&address, "").await, Some(ServingStatus::Serving));
-    running.drain().await;
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
     assert_eq!(health(&address, "").await, Some(ServingStatus::NotServing));
     assert_eq!(
         health(&address, link).await,

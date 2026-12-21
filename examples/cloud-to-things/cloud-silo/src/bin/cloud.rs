@@ -19,6 +19,7 @@ use cloud_to_things_runtime::args::CloudLogin;
 use cloud_to_things_runtime::args::ClusterArgs;
 use cloud_to_things_runtime::shell::shell;
 use cloud_to_things_runtime::trace::TraceArgs;
+use teatro_silo::Drained;
 use tokio::sync::mpsc::unbounded_channel;
 
 /// Run a cloud silo: it hosts the API, the installations and everything that
@@ -68,8 +69,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let name = name.as_deref().unwrap_or("cloud");
         shell(silo.client(), &silo.me, format!("{name}> "), events).await?
     };
-    if exit == Exit::ShutDown {
-        silo.shut_down().await;
+    let drained = if exit == Exit::ShutDown {
+        silo.shut_down().await
+    } else {
+        Drained::default()
+    };
+    tracing.finish().await?;
+    if drained.is_clean() {
+        Ok(())
+    } else {
+        Err(format!("the silo's drain ended {drained:?}").into())
     }
-    tracing.finish().await
 }

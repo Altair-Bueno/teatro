@@ -98,6 +98,9 @@ pub trait ActivatorApi<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInter
     fn drain(_: Drain<I, S, Q>);
     #[accepts]
     #[local]
+    fn overdue(_: Overdue<S>);
+    #[accepts]
+    #[local]
     fn settled(_: Settled<I, S>);
     #[accepts]
     #[local]
@@ -172,6 +175,24 @@ pub struct Drain<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>:
 impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Drain<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Drain")
+    }
+}
+
+/// The window of the silo's drain passed: hand the drain, to give them up,
+/// the messages taken in for activations still retiring, drop every sender
+/// still waiting for the directory, and from then on drop every sender to
+/// a grain whose activation still retires, or whose location is being
+/// asked for. The activator drops `done` once it did.
+#[derive(Message)]
+#[message(name = "_teatro.activator.overdue", reply = ())]
+pub struct Overdue<S: Silo> {
+    /// Dropped once the activator did.
+    pub done: Done<S>,
+}
+
+impl<S: Silo> fmt::Debug for Overdue<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Overdue")
     }
 }
 
@@ -284,8 +305,10 @@ type Parking<I, S, Q> = (Mailbox<I, S, Q>, Inbox<I, S, Q>);
 /// that closed its mailbox may still take a request a sender had room
 /// reserved for. While the silo drains, senders queue their messages in
 /// `parking`, made for the first of them, as many as the grain's mailbox
-/// holds, until the activation ended: the drain then hands them to where
-/// the grain lives next.
+/// holds, until the activation ended or the drain's window passed: the
+/// drain then hands them to where the grain lives next, or gives them up.
+/// The list of senders a retiring slot keeps has no time limit of its own
+/// but that window.
 struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     mailbox: Mailbox<I, S, Q>,
     finished: Finished<S>,
@@ -372,6 +395,9 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     remembered: usize,
     generations: u64,
     draining: bool,
+    /// Whether the window of the drain passed: senders to grains still
+    /// retiring, or whose location is being asked for, are dropped.
+    overdue: bool,
     /// Held while draining, until every activation ended and its claim's
     /// release reached the directory, and no sender waits for the
     /// directory to say where a grain lives.
@@ -432,6 +458,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             remembered: 0,
             generations: 0,
             draining: false,
+            overdue: false,
             drained: None,
             report: None,
             fences,
@@ -551,7 +578,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let patience = silo.config().response_timeout;
         let ttl = self.locating.ttl;
         let most = self.mailbox;
+        let overdue = self.overdue;
         match self.slots.get_mut(&key) {
+            Some(Slot::Active(_) | Slot::Pending { .. }) if overdue => return Plan::Done,
             Some(Slot::Active(active)) => {
                 Self::take_in(active, &reply, most);
                 return Plan::Done;
@@ -1000,6 +1029,27 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
     }
 
+    /// The window of the drain passed: hand the drain the messages taken
+    /// in for the activations still retiring, to give them up, drop every
+    /// sender waiting for the directory, and let the drain go.
+    fn overdue(&mut self) {
+        self.overdue = true;
+        let report = self.report.take();
+        for (key, slot) in &mut self.slots {
+            match slot {
+                Slot::Active(active) => {
+                    if let (Some(report), Some((_, inbox))) = (&report, active.parking.take()) {
+                        let parked = DrainReport::Parked(key.clone(), inbox);
+                        let _drain_gone = ChannelsOf::<S>::try_send(report, parked);
+                    }
+                }
+                Slot::Pending { parked, .. } => parked.clear(),
+                Slot::Elsewhere { .. } => {}
+            }
+        }
+        self.drained = None;
+    }
+
     fn retired(
         &mut self,
         silo: &'static S,
@@ -1153,6 +1203,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Fence, I, S, Q
     for Activator<I, S, F, Q>
 {
     fn decide(&mut self, _: &'static S, Fence: Fence) -> Plan<I, S, Q> {
+        Plan::Done
+    }
+}
+
+impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Overdue<S>, I, S, Q>
+    for Activator<I, S, F, Q>
+{
+    fn decide(&mut self, _: &'static S, Overdue { done }: Overdue<S>) -> Plan<I, S, Q> {
+        self.overdue();
+        drop(done);
         Plan::Done
     }
 }

@@ -42,6 +42,8 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Local;
@@ -212,20 +214,23 @@ impl EdgeSilo {
         Client::new(self.silo)
     }
 
-    /// End the silo as `exit` says.
-    pub async fn end(self, exit: Exit) {
-        if exit == Exit::ShutDown {
+    /// End the silo as `exit` says, telling how its drain went when it
+    /// drained.
+    pub async fn end(self, exit: Exit) -> Drained {
+        let drained = if exit == Exit::ShutDown {
             let _reminding_ended = self.stop_reminding.send(());
             let _reminded = self.reminding.await;
-            self.running.drain().await;
+            self.running.drain(DrainConfig::default()).await
         } else {
             self.reminding.abort();
             let _aborted = self.reminding.await;
-        }
+            Drained::default()
+        };
         for task in self.beside {
             task.abort();
             let _aborted = task.await;
         }
+        drained
     }
 }
 

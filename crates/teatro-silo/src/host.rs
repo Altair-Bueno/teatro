@@ -10,6 +10,7 @@ use core::time::Duration;
 
 use derive_where::derive_where;
 use futures_util::future::Either;
+use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
 use hashbrown::HashMap;
@@ -30,6 +31,7 @@ use crate::cluster::OnUndelivered;
 use crate::cluster::PeerOf;
 use crate::cluster::Served;
 use crate::config::Deferral;
+use crate::config::DrainConfig;
 use crate::spawner::Refused;
 #[cfg(feature = "tracing")]
 use crate::trace::Cause;
@@ -507,6 +509,7 @@ pub(crate) type Activate<I, S, F, Q> =
 pub struct Boot<S: Silo> {
     starts: Vec<Start<S>>,
     drains: Vec<DrainHook<S>>,
+    retiring: Vec<RetireHook<S>>,
     drained: Vec<DrainHook<S>>,
     hooks: Hooks<S>,
     join: Option<Join<S>>,
@@ -540,11 +543,17 @@ type Start<S> = Box<dyn FnOnce(&'static S) -> Result<(), Refused>>;
 /// Drains the activations of one interface.
 type DrainHook<S> = Box<dyn Fn(&'static S) -> Pin<Box<dyn Future<Output = ()>>>>;
 
+/// Retires the activations of one interface, for a drain that may take
+/// until the instant given, and tells how that went.
+type RetireHook<S> =
+    Box<dyn Fn(&'static S, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>>;
+
 impl<S: Silo> fmt::Debug for Boot<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Boot")
             .field("pending", &self.starts.len())
             .field("drains", &self.drains.len())
+            .field("retiring", &self.retiring.len())
             .field("drained", &self.drained.len())
             .field("relocations", &self.hooks.relocations.len())
             .field("fences", &self.hooks.fences.len())
@@ -568,6 +577,7 @@ impl<S: Silo> Boot<S> {
         Self {
             starts: Vec::new(),
             drains: Vec::new(),
+            retiring: Vec::new(),
             drained: Vec::new(),
             hooks: Hooks {
                 relocations: Vec::new(),
@@ -636,6 +646,19 @@ impl<S: Silo> Boot<S> {
             .push(Box::new(move |silo| Box::pin(drain(silo))));
     }
 
+    /// Run `retire` whenever the silo drains, to retire the activations of
+    /// one interface by the instant it is given, if any, and report how
+    /// that went.
+    pub(crate) fn on_retire<F>(
+        &mut self,
+        retire: impl Fn(&'static S, Option<Duration>) -> F + 'static,
+    ) where
+        F: Future<Output = Drained> + 'static,
+    {
+        self.retiring
+            .push(Box::new(move |silo, until| Box::pin(retire(silo, until))));
+    }
+
     /// Run `drained` once a drain retired every activation, as the silo
     /// then holds nothing the cluster must know about.
     pub(crate) fn on_drained<F>(&mut self, drained: impl Fn(&'static S) -> F + 'static)
@@ -670,6 +693,7 @@ impl<S: Silo> Boot<S> {
         Ok(Running {
             silo,
             drains: self.drains,
+            retiring: self.retiring,
             drained: self.drained,
             fences,
         })
@@ -680,14 +704,42 @@ impl<S: Silo> Boot<S> {
 pub struct Running<S: Silo> {
     silo: &'static S,
     drains: Vec<DrainHook<S>>,
+    retiring: Vec<RetireHook<S>>,
     drained: Vec<DrainHook<S>>,
     fences: Vec<Fence<S>>,
+}
+
+/// How a [drain](Running::drain) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[must_use = "a drain cut short gave messages up"]
+pub struct Drained {
+    /// Whether the drain's [window](DrainConfig::window) passed first: it
+    /// gave up what still waited for a retiring grain, and left the
+    /// activations still running, and the futures of
+    /// [`Boot::on_drain`] still pending, to the executor.
+    pub cut_short: bool,
+}
+
+impl Drained {
+    /// Whether the drain did all it had to.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        !self.cut_short
+    }
+
+    /// What two parts of one drain tell together.
+    const fn and(self, other: Self) -> Self {
+        Self {
+            cut_short: self.cut_short || other.cut_short,
+        }
+    }
 }
 
 impl<S: Silo> fmt::Debug for Running<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Running")
             .field("drains", &self.drains.len())
+            .field("retiring", &self.retiring.len())
             .field("drained", &self.drained.len())
             .field("fences", &self.fences.len())
             .finish_non_exhaustive()
@@ -721,26 +773,55 @@ impl<S: Silo> Running<S> {
     /// advertisements as the drain starts, keeps renewing its lease while
     /// activations retire, and ends the lease once they did, so other silos
     /// may take its grains at once. Draining again waits for the same
-    /// activations. Bound the wait by racing it against a timer: dropping
-    /// the future leaves the activations retiring, and drops the messages
-    /// taken in for them.
+    /// activations.
+    ///
+    /// The drain takes at most `config`'s
+    /// [window](DrainConfig::window), when it has one: once that passed,
+    /// it gives up what still waits for a retiring grain, stops waiting
+    /// for the futures of [`Boot::on_drain`], ends the lease, and returns
+    /// [cut short](Drained::cut_short). Dropping the future instead leaves
+    /// the activations retiring, and drops the messages taken in for them
+    /// unseen.
     ///
     /// The future is not `Send`: await it where the silo was built, or in
     /// the program's main task.
-    pub fn drain(&self) -> impl Future<Output = ()> + use<S> {
-        let draining: Vec<_> = self.drains.iter().map(|drain| drain(self.silo)).collect();
-        let drained: Vec<_> = self
-            .drained
+    pub fn drain(&self, config: DrainConfig) -> impl Future<Output = Drained> + use<S> {
+        let silo = self.silo;
+        let until = config
+            .window
+            .map(|window| silo.binding().now().saturating_add(window));
+        let retiring: Vec<_> = self
+            .retiring
             .iter()
-            .map(|drained| drained(self.silo))
+            .map(|retire| retire(silo, until))
             .collect();
+        let draining: Vec<_> = self.drains.iter().map(|drain| drain(silo)).collect();
+        let drained: Vec<_> = self.drained.iter().map(|drained| drained(silo)).collect();
         async move {
             #[cfg(feature = "tracing")]
             tracing::info!(target: crate::trace::CLUSTER, "silo draining");
-            join_all(draining).await;
+            let hooks = async move {
+                let draining = pin!(join_all(draining));
+                let Some(until) = until else {
+                    draining.await;
+                    return Drained::default();
+                };
+                let left = until.saturating_sub(silo.binding().now());
+                let lapsed = pin!(silo.binding().sleep(left));
+                Drained {
+                    cut_short: matches!(select(draining, lapsed).await, Either::Right(_)),
+                }
+            };
+            let (retired, hooked) = join(join_all(retiring), hooks).await;
+            let report = retired.into_iter().fold(hooked, Drained::and);
             join_all(drained).await;
             #[cfg(feature = "tracing")]
-            tracing::info!(target: crate::trace::CLUSTER, "silo drained");
+            if report.is_clean() {
+                tracing::info!(target: crate::trace::CLUSTER, "silo drained");
+            } else {
+                tracing::warn!(target: crate::trace::CLUSTER, ?report, "silo drained, cut short");
+            }
+            report
         }
     }
 

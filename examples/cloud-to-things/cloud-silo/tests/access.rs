@@ -213,7 +213,7 @@ async fn an_edge_silo_serves_a_device_with_the_login_of_an_edge(#[future(awt)] e
             )
             .await;
             let still = ask::<DeviceApi, _, _>(cloud.client(), DeviceId(1), GetPower).await;
-            edge.end(Exit::ShutDown).await;
+            assert!(edge.end(Exit::ShutDown).await.is_clean());
             (
                 power.is_ok(),
                 followed.is_ok(),
@@ -222,6 +222,6 @@ async fn an_edge_silo_serves_a_device_with_the_login_of_an_edge(#[future(awt)] e
             )
         }))
         .await;
-    cloud.shut_down().await;
+    assert!(cloud.shut_down().await.is_clean());
     assert_eq!(served, (true, true, true, true));
 }

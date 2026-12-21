@@ -45,6 +45,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::DrainConfig;
 use teatro_silo::Fencer;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
@@ -218,7 +219,7 @@ impl Started {
 
     /// Drain, which leaves the cluster, but keep running.
     pub(crate) async fn leave(&self) {
-        self.running.drain().await;
+        assert!(self.running.drain(DrainConfig::default()).await.is_clean());
     }
 
     /// Stop publishing presence, for good.
@@ -228,7 +229,7 @@ impl Started {
 
     /// Stop answering peers, as a silo that went away.
     pub(crate) async fn vanish(self) {
-        self.running.drain().await;
+        assert!(self.running.drain(DrainConfig::default()).await.is_clean());
         self.hang_up.send(()).unwrap();
         self.serving.await.unwrap();
     }

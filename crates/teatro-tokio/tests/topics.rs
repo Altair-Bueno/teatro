@@ -44,6 +44,7 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
+use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::Host;
@@ -685,7 +686,7 @@ async fn items_published_while_no_silo_runs_their_subscribers_arrive_later() {
     say(left, 9, 1).await;
     assert!(eventually(|| async { heard(right, 1).await == [(10, 1)] }).await);
 
-    right_running.drain().await;
+    assert!(right_running.drain(DrainConfig::default()).await.is_clean());
     right_reading.abort();
     assert!(right_reading.await.is_err());
     say(left, 9, 2).await;

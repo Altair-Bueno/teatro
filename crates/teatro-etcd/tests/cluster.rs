@@ -56,6 +56,7 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -826,7 +827,13 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdSe
         directory(right, locate(tallies(), 1, &encoded(6))).await,
         Ok(Some(LEFT))
     );
-    pair.left.running.drain().await;
+    assert!(
+        pair.left
+            .running
+            .drain(DrainConfig::default())
+            .await
+            .is_clean()
+    );
     assert_eq!(ask(right, 6, Bump { by: 1 }).await, Ok(5));
     assert_eq!(ask(right, 6, Read).await, Ok((5, 2)));
     assert_eq!(
@@ -1218,7 +1225,13 @@ async fn drained_silos_revoke_their_lease(#[future(awt)] etcd: Option<EtcdServer
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 6, Bump { by: 1 }).await, Ok(1));
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
-    pair.left.running.drain().await;
+    assert!(
+        pair.left
+            .running
+            .drain(DrainConfig::default())
+            .await
+            .is_clean()
+    );
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 1);
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 0);
 }
@@ -1423,11 +1436,11 @@ async fn one_silo_publishes_presence_at_a_time(#[future(awt)] etcd: Option<EtcdS
     let _third = connect(THIRD, &pair.endpoint, &pair.cluster, &config).await;
     heard_once(&mut pair, Change::Joined(THIRD)).await;
     let (leaving, follower) = if leader == LEFT {
-        (pair.left.running.drain(), RIGHT)
+        (pair.left.running.drain(DrainConfig::default()), RIGHT)
     } else {
-        (pair.right.running.drain(), LEFT)
+        (pair.right.running.drain(DrainConfig::default()), LEFT)
     };
-    leaving.await;
+    assert!(leaving.await.is_clean());
     heard_once(&mut pair, Change::Left(leader)).await;
     assert_eq!(
         presence_leader(&pair.endpoint, &pair.cluster).await,
@@ -1472,11 +1485,11 @@ async fn presence_published_again_keeps_its_revision(#[future(awt)] etcd: Option
     .await
     .unwrap();
     let leaving = if leader == LEFT {
-        pair.left.running.drain()
+        pair.left.running.drain(DrainConfig::default())
     } else {
-        pair.right.running.drain()
+        pair.right.running.drain(DrainConfig::default())
     };
-    leaving.await;
+    assert!(leaving.await.is_clean());
     let again = heard(&mut pair, Change::Joined(THIRD)).await;
     assert_eq!(again, joined);
     let left = heard_once(&mut pair, Change::Left(leader)).await;
@@ -1536,11 +1549,11 @@ async fn presence_resumes_after_etcd_compacts_its_history(#[future(awt)] etcd: O
         .revision();
     etcd.compact(now, None).await.unwrap();
     let (leaving, follower) = if leader == LEFT {
-        (pair.left.running.drain(), RIGHT)
+        (pair.left.running.drain(DrainConfig::default()), RIGHT)
     } else {
-        (pair.right.running.drain(), LEFT)
+        (pair.right.running.drain(DrainConfig::default()), LEFT)
     };
-    leaving.await;
+    assert!(leaving.await.is_clean());
     heard(&mut pair, Change::Joined(follower)).await;
     let again = heard_once(&mut pair, Change::Joined(THIRD)).await;
     assert_eq!(again, joined);
@@ -1593,7 +1606,13 @@ async fn drained_silos_are_not_fenced(#[future(awt)] etcd: Option<EtcdServer>) {
     let left = pair.left.client;
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
-    pair.left.running.drain().await;
+    assert!(
+        pair.left
+            .running
+            .drain(DrainConfig::default())
+            .await
+            .is_clean()
+    );
     let mut fences = pair.left.fences.take().unwrap();
     let watched = tokio::time::timeout(config.lease, fences.recv()).await;
     assert_eq!(watched, Ok(None), "the drained silo was fenced");

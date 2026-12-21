@@ -58,6 +58,7 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
+use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -733,7 +734,13 @@ async fn reminders_outlive_the_silo_that_registered_them(files: Scratch) {
     let database = database(&files).await;
     let registrar = start(&database, None, &hasty()).await;
     registrar.arm(Schedule::Once(millis(100)), 1, 0).await;
-    registrar.running.drain().await;
+    assert!(
+        registrar
+            .running
+            .drain(DrainConfig::default())
+            .await
+            .is_clean()
+    );
     let mut survivor = start(&database, None, &hasty()).await;
     let _reminding = survivor.remind();
     assert!(survivor.counts(1).await);
@@ -755,7 +762,13 @@ async fn one_shots_survive_reopening_the_database_files(files: Scratch) {
         let registrar = start(&first_files, None, &hasty()).await;
         registrar.arm(Schedule::Once(millis(100)), 1, 0).await;
         assert_eq!(stored(&first_files).await, 1);
-        registrar.running.drain().await;
+        assert!(
+            registrar
+                .running
+                .drain(DrainConfig::default())
+                .await
+                .is_clean()
+        );
     }
     drop(first_files);
     let reopened = database(&files).await;
@@ -786,7 +799,7 @@ async fn periodic_reminders_survive_reopening_the_database_files(files: Scratch)
         let first = start(&first_files, Some(start_of_day), &hasty()).await;
         first.arm(Schedule::Every(HOUR), 1, 0).await;
         let registered = slot(&first_files).await;
-        first.running.drain().await;
+        assert!(first.running.drain(DrainConfig::default()).await.is_clean());
         registered
     };
     drop(first_files);
@@ -870,7 +883,7 @@ async fn periodic_reminders_catch_up_once_after_downtime(files: Scratch) {
     let first = start(&database, Some(start_of_day), &hasty()).await;
     first.arm(Schedule::Every(HOUR), 1, 0).await;
     let registered = slot(&database).await;
-    first.running.drain().await;
+    assert!(first.running.drain(DrainConfig::default()).await.is_clean());
     let later = start_of_day + HOUR * 7 / 2;
     let mut second = start(&database, Some(later), &hasty()).await;
     let _reminding = second.remind();

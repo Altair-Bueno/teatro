@@ -34,6 +34,7 @@ use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cx;
+use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::Host;
@@ -268,7 +269,7 @@ async fn subscriptions_are_kept_in_the_database_across_restarts() {
     assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
     assert_eq!(ask(client, 2, Listen { stream: 5 }).await, Ok(true));
     assert_eq!(ask(client, 2, Unlisten { stream: 5 }).await, Ok(true));
-    running.drain().await;
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
 
     let (silo, _running) = lone(path).await;
     say(Client::new(silo), 5, 42).await;

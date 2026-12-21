@@ -41,6 +41,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -372,7 +373,13 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdSe
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(right, key, Bump { by: 4 }).await, Ok(4));
     assert_eq!(holder(left, key).await, Some(pair.right.me.clone()));
-    pair.right.running.drain().await;
+    assert!(
+        pair.right
+            .running
+            .drain(DrainConfig::default())
+            .await
+            .is_clean()
+    );
     assert_eq!(ask(left, key, Bump { by: 1 }).await, Ok(5));
     assert_eq!(ask(left, key, Read).await, Ok((5, 2)));
     assert_eq!(holder(left, key).await, Some(pair.left.me.clone()));

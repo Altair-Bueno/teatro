@@ -277,6 +277,32 @@ impl Default for HostConfig {
     }
 }
 
+/// Settings of a drain of a silo, as [`Running::drain`](crate::Running::drain)
+/// takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct DrainConfig {
+    /// How long the drain may take from when it starts, as the window of
+    /// [`Fencer::fence_within`](crate::Fencer::fence_within) bounds a
+    /// fence; `None` waits until every activation retired.
+    ///
+    /// Once it passed, the drain gives up what still waits for a retiring
+    /// grain: the messages taken in for it, and the senders waiting for
+    /// the directory to say where it lives. Their callers get no reply, the
+    /// silo's [undelivered](crate::Boot::on_undelivered) hooks hear of the
+    /// one-way messages, and later senders to a grain still retiring are
+    /// handed back undelivered. The drain then returns, reporting that it
+    /// was cut short, while the activations still running are left to the
+    /// executor.
+    #[builder(required, default = None)]
+    pub window: Option<Duration>,
+}
+
+impl Default for DrainConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
 /// When the deferred turns of a virtual activation are saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Deferral {

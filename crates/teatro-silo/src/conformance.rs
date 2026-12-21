@@ -135,6 +135,8 @@ use crate::ClusterConfig;
 use crate::Cx;
 use crate::Declined;
 use crate::Disarm;
+use crate::DrainConfig;
+use crate::Drained;
 use crate::Due;
 use crate::Envelope;
 use crate::Fanout;
@@ -2360,7 +2362,7 @@ pub async fn clears_supersede_deferred_turns<B: Binding + SpawnLocal>(binding: B
     assert_eq!(stored(client, 1).await, None);
     silo.binding().sleep(Duration::from_millis(200)).await;
     assert_eq!(stored(client, 1).await, None);
-    running.drain().await;
+    drain_fully(&running).await;
     assert_eq!(stored(client, 1).await, None);
 }
 
@@ -2377,7 +2379,7 @@ pub async fn deferred_turns_after_a_clear_store_the_grain_again<B: Binding + Spa
         Ok(3)
     );
     assert_eq!(stored(client, 1).await, None);
-    running.drain().await;
+    drain_fully(&running).await;
     assert_eq!(stored(client, 1).await, Some(3));
 }
 
@@ -2426,7 +2428,7 @@ pub async fn draining_saves_deferred_turns<B: Binding + SpawnLocal>(binding: B) 
         Ok(2)
     );
     assert_eq!(stored(client, 1).await, Some(0));
-    running.drain().await;
+    drain_fully(&running).await;
     assert_eq!(stored(client, 1).await, Some(2));
 }
 
@@ -2450,7 +2452,7 @@ pub async fn draining_handles_queued_requests<B: Binding + SpawnLocal>(binding: 
             },
             async {
                 silo.binding().sleep(Duration::from_millis(30)).await;
-                running.drain().await;
+                drain_fully(&running).await;
             },
         ),
     )
@@ -2473,7 +2475,7 @@ pub async fn draining_outlasts_the_response_timeout<B: Binding + SpawnLocal>(bin
         ask::<B, CounterApi, _>(client, 1, Busy { duration: long }),
         async {
             silo.binding().sleep(Duration::from_millis(20)).await;
-            running.drain().await;
+            drain_fully(&running).await;
         },
     )
     .await;
@@ -2485,7 +2487,7 @@ pub async fn drained_grains_refuse_requests<B: Binding + SpawnLocal>(binding: B)
     let (silo, running) = drainable(binding);
     let client = Client::new(silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
-    running.drain().await;
+    drain_fully(&running).await;
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Add(1)).await,
         Err(NoReply)
@@ -2501,8 +2503,8 @@ pub async fn drained_grains_refuse_requests<B: Binding + SpawnLocal>(binding: B)
 /// Draining a silo without activations, or draining it again, returns.
 pub async fn draining_twice_returns<B: Binding + SpawnLocal>(binding: B) {
     let (_silo, running) = drainable(binding);
-    running.drain().await;
-    running.drain().await;
+    drain_fully(&running).await;
+    drain_fully(&running).await;
 }
 
 /// A drain started after an abandoned one, while a turn runs, still waits
@@ -2523,13 +2525,13 @@ pub async fn draining_after_an_abandoned_drain_waits<B: Binding + SpawnLocal>(bi
     );
     let (busy, ()) = join(busy, async {
         silo.binding().sleep(Duration::from_millis(10)).await;
-        let abandoned = pin!(running.drain());
+        let abandoned = pin!(running.drain(DrainConfig::default()));
         let _gave_up = select(
             abandoned,
             pin!(silo.binding().sleep(Duration::from_millis(20))),
         )
         .await;
-        running.drain().await;
+        drain_fully(&running).await;
         assert_eq!(stored(client, 1).await, Some(2));
     })
     .await;
@@ -4570,7 +4572,7 @@ pub async fn drained_silos_hand_their_grains_over<H: Harness>(binding: H::Bindin
     );
     let (left, right) = (Client::new(left), Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 6, Add(4)).await, Ok(4));
-    running.drain().await;
+    drain_fully(&running).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Add(1)).await, Ok(5));
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Activations).await, Ok(2));
 }
@@ -4604,7 +4606,7 @@ pub async fn memory_stored_grains_start_fresh_after_their_silo_drained<H: Harnes
     let (left, right, running) = per_silo_cluster::<H>(binding, None);
     let (left, right) = (Client::new(left), Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 6, Add(4)).await, Ok(4));
-    running.drain().await;
+    drain_fully(&running).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Add(1)).await, Ok(1));
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Activations).await, Ok(1));
 }
@@ -4678,7 +4680,7 @@ pub async fn calls_from_other_silos_during_a_drain_get_their_reply<H: Harness>(
         },
         async {
             binding.sleep(RETIRING / 8).await;
-            running.drain().await;
+            drain_fully(&running).await;
         },
     )
     .await;
@@ -4727,7 +4729,7 @@ pub async fn pinned_grains_reach_moved_grains_while_their_silo_drains<H: Harness
             let again = ask::<_, EchoApi, _>(right, 1, Relay { to: moved, n: 1 }).await;
             (moved_on, first, again, binding.now().saturating_sub(sent))
         },
-        running.drain(),
+        drain_fully(&running),
     )
     .await;
     let (moved_on, first, again, took) = relayed;
@@ -4768,7 +4770,7 @@ pub async fn last_turns_of_a_draining_silo_reach_their_grains_elsewhere<H: Harne
         .request_local(&grain, Poke { other: retired })
         .await
         .ok();
-    running.drain().await;
+    drain_fully(&running).await;
     assert_eq!(reply(busy).await, Ok(()));
     assert_eq!(
         reply(poke).await,
@@ -4795,7 +4797,7 @@ pub async fn requests_to_a_retiring_grain_wait_for_its_next_activation<H: Harnes
         ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
         Ok(1)
     );
-    let ((), asked) = join(running.drain(), async move {
+    let ((), asked) = join(drain_fully(&running), async move {
         assert_eq!(
             <H::Binding as Binding>::Channels::recv(&mut entering).await,
             Some(HELD),
@@ -4871,7 +4873,7 @@ pub async fn one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it
             )
             .await
         },
-        running.drain(),
+        drain_fully(&running),
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
@@ -4907,7 +4909,7 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
         },
         async {
             binding.sleep(RETIRING / 8).await;
-            running.drain().await;
+            drain_fully(&running).await;
         },
     )
     .await;
@@ -4960,7 +4962,7 @@ pub async fn drains_return_once_their_waiting_senders_are_answered<H: Harness>(
             },
             async {
                 binding.sleep(RETIRING / 8).await;
-                running.drain().await;
+                drain_fully(&running).await;
                 let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
             },
         )
@@ -5002,7 +5004,7 @@ pub async fn last_turns_sending_to_their_own_grain_reach_its_next_activation<H: 
         .ok();
     let poke = right.request_local(&grain, Poke { other: key }).await.ok();
     let started = binding.now();
-    running.drain().await;
+    drain_fully(&running).await;
     let held = binding.now().saturating_sub(started);
     assert_eq!(reply(busy).await, Ok(()));
     assert_eq!(
@@ -5048,7 +5050,7 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
         },
         async {
             binding.sleep(RETIRING / 8).await;
-            running.drain().await;
+            drain_fully(&running).await;
         },
     )
     .await;
@@ -5065,8 +5067,16 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
 const WINDOW: Duration = RETIRING;
 
 /// Drain the silo behind `running`, for at most [`WINDOW`].
-async fn drain_within<B: Binding>(binding: &B, running: &Running<Kit<B>>) {
-    let _cut_short = select(pin!(running.drain()), pin!(binding.sleep(WINDOW))).await;
+async fn drain_within<B: Binding>(running: &Running<Kit<B>>) -> Drained {
+    let config = DrainConfig::builder().window(Some(WINDOW)).build();
+    running.drain(config).await
+}
+
+/// Drain the silo behind `running` with no window, and check that the
+/// drain did all it had to.
+async fn drain_fully<S: Silo>(running: &Running<S>) {
+    let drained = running.drain(DrainConfig::default()).await;
+    assert!(drained.is_clean(), "the drain ended {drained:?}");
 }
 
 /// A drain whose window passes while a grain still retires returns then,
@@ -5098,7 +5108,7 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
         .await
         .ok();
     let started = binding.now();
-    let ((posted, (asked, answered)), drained) = join(
+    let ((posted, (asked, answered)), (report, drained)) = join(
         async {
             binding.sleep(WINDOW / 4).await;
             let posted = right.post_local(&grain, Add(1)).await.is_ok();
@@ -5106,11 +5116,12 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
             (posted, (asked, binding.now().saturating_sub(started)))
         },
         async {
-            drain_within(&binding, &running).await;
-            binding.now().saturating_sub(started)
+            let report = drain_within(&running).await;
+            (report, binding.now().saturating_sub(started))
         },
     )
     .await;
+    assert_eq!(report, Drained { cut_short: true });
     assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
     assert!(posted, "the one-way message was refused at once");
     assert_eq!(asked, Err(NoReply));
@@ -5498,7 +5509,7 @@ pub async fn a_timer_started_again_after_its_silo_drained_fires_once<H: Harness>
         })
         .await
     );
-    running.drain().await;
+    drain_fully(&running).await;
     time(left, 39, "beat", beat(RESTARTED)).await;
     let periods = 10;
     let gained = gained(&binding, left, 39, periods).await;
@@ -5678,7 +5689,7 @@ pub async fn timers_whose_due_finds_their_silo_drained_still_fire<H: Harness>(bi
     let (left, right) = (Client::new(left), Client::new(right));
     time(right, 52, "once", adding(TIMER_PERIOD * 30, None, 1)).await;
     assert_eq!(reminders_held(right, 52).await, Some(RIGHT));
-    running.drain().await;
+    drain_fully(&running).await;
     binding.sleep(TIMER_PERIOD * 60).await;
     assert!(
         eventually(&binding, || async { count(left, 52).await == Ok(1) }).await,
@@ -5869,7 +5880,7 @@ pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H:
     );
     let left = Client::new(left);
     advertised(&binding, left).await;
-    running.drain().await;
+    drain_fully(&running).await;
     let interface = Fingerprint::interface::<CounterApi>();
     let located = directory(left, Locate::new(interface, 1, counter_key(0))).await;
     assert_eq!(located, Ok(None));
@@ -8316,7 +8327,7 @@ pub async fn senders_waiting_for_a_place_to_a_draining_silo_lose_nothing<H: Harn
         join_all((0..POSTS).map(|_| left.post_local(&counter, Add(1)))),
         async {
             binding.sleep(Duration::from_millis(20)).await;
-            running.drain().await;
+            drain_fully(&running).await;
         },
     )
     .await;
@@ -8471,6 +8482,7 @@ macro_rules! conformance_tests {
             callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline,
             drains_return_once_their_waiting_senders_are_answered,
             last_turns_sending_to_their_own_grain_reach_its_next_activation,
+            drains_past_their_window_answer_waiting_senders,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
@@ -8570,8 +8582,6 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
-            drains_past_their_window_answer_waiting_senders =>
-                "open: a drain has no window; cutting it short drops the messages taken in unseen (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {

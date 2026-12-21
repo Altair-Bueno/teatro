@@ -179,6 +179,11 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
     } else {
         shell(client, &silo.me, format!("{name}> "), events).await?
     };
-    silo.end(exit).await;
-    tracing.finish().await
+    let drained = silo.end(exit).await;
+    tracing.finish().await?;
+    if drained.is_clean() {
+        Ok(())
+    } else {
+        Err(format!("the silo's drain ended {drained:?}").into())
+    }
 }

@@ -40,6 +40,8 @@ use teatro::system::SubscribersApi;
 use teatro_etcd::EtcdDirectory;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -196,10 +198,12 @@ impl CloudSilo {
     }
 
     /// Hand the silo's grains over to its peers and leave the cluster. If
-    /// etcd cannot be told, the silo leaves once its lease ends.
-    pub async fn shut_down(mut self) {
-        self.running.drain().await;
+    /// etcd cannot be told, the silo leaves once its lease ends. Tells how
+    /// the drain went.
+    pub async fn shut_down(mut self) -> Drained {
+        let drained = self.running.drain(DrainConfig::default()).await;
         self.tasks.shutdown().await;
+        drained
     }
 }
 

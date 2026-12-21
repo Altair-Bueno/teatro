@@ -45,6 +45,7 @@ use teatro_nats::StoreConfig;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
+use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -371,7 +372,13 @@ async fn silos_on_one_thread_announce_who_joins_and_leaves(#[future(awt)] nats: 
             let mut first = Box::pin(edge(&server, &binding, None)).await;
             let second = Box::pin(edge(&server, &binding, None)).await;
             let joined = first.feed.joined(&second.me).await;
-            second.running.drain().await;
+            assert!(
+                second
+                    .running
+                    .drain(DrainConfig::default())
+                    .await
+                    .is_clean()
+            );
             assert!(first.feed.left(&second.me).await > joined);
         })
         .await;
