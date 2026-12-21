@@ -6,7 +6,7 @@ use teatro_bench::adapters::AsyncChannel;
 use teatro_bench::adapters::Emulated;
 use teatro_bench::adapters::Loole;
 use teatro_bench::bench_channels;
-use teatro_std::StdChannels;
+use teatro_tokio::StdChannels;
 
 teatro_bench::use_jemalloc!();
 

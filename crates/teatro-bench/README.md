@@ -82,8 +82,8 @@ priming) is outside the measured span.
 
 The groups below run on the multi-threaded tokio binding with four worker
 threads unless the name says otherwise. `delivery` and `fanout` in
-`silo.rs` also run on the thread-pool and current-thread bindings and on
-alternative channels.
+`silo.rs` also run on the current-thread binding and on alternative
+channels.
 
 ### `benches/silo.rs` (existing)
 
@@ -278,8 +278,8 @@ run uses jemalloc.
 - Cross-silo delivery of `Send` grains over gRPC: the in-tree fixture for gRPC
   without etcd (`teatro-tonic/tests/local.rs`) hosts local grains, so the gRPC
   benchmark runs on the current-thread binding.
-- New groups on the thread-pool binding and on alternative channel adapters:
-  those are covered by `delivery` and `fanout` in `silo.rs` only.
+- New groups on alternative channel adapters: those are covered by `delivery`
+  and `fanout` in `silo.rs` only.
 - Stateless one-way messages: stateless grains are read-only.
 - The cost of tracing, turso or other stores: their crates are not
   dependencies of this one.

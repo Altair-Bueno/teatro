@@ -3563,7 +3563,6 @@ dependencies = [
  "teatro",
  "teatro-fixtures",
  "teatro-silo",
- "teatro-std",
  "teatro-tokio",
  "teatro-tonic",
  "tikv-jemallocator",

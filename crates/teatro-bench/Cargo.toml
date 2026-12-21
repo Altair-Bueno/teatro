@@ -31,10 +31,8 @@ tikv-jemallocator = { workspace = true }
 dhat = { workspace = true }
 hdrhistogram = { workspace = true }
 teatro-fixtures = { workspace = true }
-teatro-std = { workspace = true }
 teatro-tonic = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
-futures-executor = { workspace = true, features = ["std", "thread-pool"] }
 futures-util = { workspace = true, features = ["alloc"] }
 postcard = { workspace = true, features = ["alloc"] }
 

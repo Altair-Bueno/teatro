@@ -18,7 +18,7 @@ use teatro_fixtures::channels;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::SendChannels;
-use teatro_std::StdChannels;
+use teatro_tokio::StdChannels;
 
 fn bounded(n: usize) -> Capacity {
     Capacity::Bounded(NonZeroUsize::new(n).unwrap())

@@ -1,5 +1,5 @@
 //! Delivery to a local grain and topic fan-out, on the multi-threaded tokio
-//! binding, the thread-pool binding and the single-threaded tokio binding.
+//! binding and the single-threaded tokio binding.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 #![expect(
@@ -430,22 +430,6 @@ fn drive_local_with<C, F: Future>(
     runtime.block_on(binding.inner().clone().run_until(future))
 }
 
-fn start_threads(config: &BenchConfig) -> (teatro_std::Threads, futures_executor::ThreadPool) {
-    let pool = futures_executor::ThreadPool::builder()
-        .pool_size(config.workers.get())
-        .create()
-        .unwrap();
-    (teatro_std::Threads::new(pool.clone()), pool)
-}
-
-fn drive_threads<F: Future>(
-    _: &futures_executor::ThreadPool,
-    _: &teatro_std::Threads,
-    future: F,
-) -> F::Output {
-    teatro_std::block_on(future)
-}
-
 flavour!(
     tokio_multi_thread,
     "tokio_multi_thread",
@@ -459,25 +443,6 @@ flavour!(
     post,
     start_tokio,
     drive_tokio,
-    {
-        topic Chatter => chatter,
-        stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
-    },
-);
-
-flavour!(
-    std_threads,
-    "std_threads",
-    teatro_std::Threads,
-    futures_executor::ThreadPool,
-    teatro_silo::SendTask,
-    shared,
-    Handle,
-    Subscriptions,
-    request,
-    post,
-    start_threads,
-    drive_threads,
     {
         topic Chatter => chatter,
         stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
@@ -585,7 +550,6 @@ fn main() {
     let config = BenchConfig::from_env();
     let mut criterion = config.criterion();
     tokio_multi_thread(&mut criterion, &config);
-    std_threads(&mut criterion, &config);
     tokio_current_thread(&mut criterion, &config);
     tokio_multi_thread_async_channel(&mut criterion, &config);
     tokio_multi_thread_loole(&mut criterion, &config);
