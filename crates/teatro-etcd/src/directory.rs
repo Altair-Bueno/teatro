@@ -209,8 +209,8 @@ fn connect_options(config: &EtcdConfig) -> ConnectOptions {
         if let Some(ca) = tls.ca() {
             client = client.ca_certificate(Certificate::from_pem(ca));
         }
-        if let (Some(certificate), Some(key)) = (tls.certificate(), tls.key()) {
-            client = client.identity(Identity::from_pem(certificate, key));
+        if let Some(identity) = tls.identity() {
+            client = client.identity(Identity::from_pem(identity.certificate(), identity.key()));
         }
         if let Some(domain) = tls.domain() {
             client = client.domain_name(domain);

@@ -100,7 +100,7 @@ impl fmt::Debug for Credentials {
 }
 
 /// TLS towards etcd: the authority to trust and, for etcd started with
-/// `--client-cert-auth`, the silo's own certificate. All in PEM.
+/// `--client-cert-auth`, the silo's own identity. All in PEM.
 #[cfg(feature = "tls")]
 #[derive(Clone, PartialEq, Eq, bon::Builder)]
 pub struct EtcdTls {
@@ -108,12 +108,8 @@ pub struct EtcdTls {
     /// platform's roots are not used.
     #[builder(into)]
     ca: Option<String>,
-    /// The silo's client certificate.
-    #[builder(into)]
-    certificate: Option<String>,
-    /// The private key of the client certificate.
-    #[builder(into)]
-    key: Option<String>,
+    /// The silo's client certificate and its private key.
+    identity: Option<ClientIdentity>,
     /// Name etcd's certificate must carry, when it differs from the
     /// endpoint's host.
     #[builder(into)]
@@ -128,16 +124,10 @@ impl EtcdTls {
         self.ca.as_deref()
     }
 
-    /// Client certificate, in PEM.
+    /// The silo's client certificate and its private key.
     #[must_use]
-    pub fn certificate(&self) -> Option<&str> {
-        self.certificate.as_deref()
-    }
-
-    /// Private key of the client certificate, in PEM.
-    #[must_use]
-    pub fn key(&self) -> Option<&str> {
-        self.key.as_deref()
+    pub const fn identity(&self) -> Option<&ClientIdentity> {
+        self.identity.as_ref()
     }
 
     /// Name etcd's certificate must carry.
@@ -147,13 +137,47 @@ impl EtcdTls {
     }
 }
 
+/// A client certificate and its private key, in PEM, that the silo shows
+/// etcd started with `--client-cert-auth`.
+#[cfg(feature = "tls")]
+#[derive(Clone, PartialEq, Eq, bon::Builder)]
+pub struct ClientIdentity {
+    /// The silo's client certificate.
+    #[builder(into)]
+    certificate: String,
+    /// The private key of the client certificate.
+    #[builder(into)]
+    key: String,
+}
+
+#[cfg(feature = "tls")]
+impl ClientIdentity {
+    /// Client certificate, in PEM.
+    #[must_use]
+    pub fn certificate(&self) -> &str {
+        &self.certificate
+    }
+
+    /// Private key of the client certificate, in PEM.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+#[cfg(feature = "tls")]
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentity").finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "tls")]
 impl fmt::Debug for EtcdTls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EtcdTls")
             .field("ca", &self.ca.is_some())
-            .field("certificate", &self.certificate.is_some())
-            .field("key", &self.key.as_ref().map(|_| "<redacted>"))
+            .field("identity", &self.identity)
             .field("domain", &self.domain)
             .finish()
     }

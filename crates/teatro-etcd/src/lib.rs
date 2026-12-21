@@ -20,6 +20,8 @@ mod config;
 mod directory;
 mod timer;
 
+#[cfg(feature = "tls")]
+pub use config::ClientIdentity;
 pub use config::Credentials;
 pub use config::EtcdConfig;
 #[cfg(feature = "tls")]
