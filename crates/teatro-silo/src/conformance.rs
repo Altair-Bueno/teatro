@@ -3232,9 +3232,9 @@ pub type KitWired = Receive<Vec<u8>, KitPeer>;
 /// its reader tells whether the silo took it.
 pub type KitFrames<B> = <<B as Binding>::Channels as Channels>::Sender<(KitWired, KitReceipt<B>)>;
 
-/// Where a [`KitLink`] that holds calls tells, for each call frame, where
-/// to decide whether it takes the frame: `true` takes it, and `false` or
-/// dropping the sender refuses it.
+/// Where a [`KitLink`] that holds requests tells, for each call or one-way
+/// frame, where to decide whether it takes the frame: `true` takes it, and
+/// `false` or dropping the sender refuses it.
 pub type KitHold<B> = <<B as Binding>::Channels as Channels>::Sender<KitReceipt<B>>;
 
 /// A silo's links to its peers: each frame goes straight into the channel
@@ -3273,8 +3273,8 @@ impl<B: Binding> KitLink<B> {
         }
     }
 
-    /// These links, holding each call frame until the test decides at
-    /// `hold` whether they take it.
+    /// These links, holding each call and one-way frame until the test
+    /// decides at `hold` whether they take it.
     #[must_use]
     pub fn holding(self, hold: KitHold<B>) -> Self {
         Self {
@@ -3357,7 +3357,7 @@ duplicate! {
             let held = self
                 .hold
                 .as_ref()
-                .filter(|_| matches!(frame.header.kind, Kind::Call(_)))
+                .filter(|_| matches!(frame.header.kind, Kind::Call(_) | Kind::Send))
                 .map(|hold| {
                     let (decide, decided) = B::Channels::channel(Capacity::ONE);
                     let _test_gone = B::Channels::try_send(hold, decide);
@@ -5464,6 +5464,99 @@ pub async fn calls_dropped_at_their_link_give_their_place_back_once_refused<H: H
     drop(kept);
 }
 
+/// The suite's two silos, [`LEFT`] reaching the counters [`RIGHT`] hosts
+/// with at most two requests on their way at once, through links that hold
+/// each request until the test decides; a request to add one to `counter`,
+/// a call when `call`, whose link holds it past the response timeout and
+/// then takes it. Checks that its sender got it back, that while the link
+/// held it one place was free, that exactly one frame of it reached the
+/// link and was handled, and that its place came back.
+async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, call: bool) {
+    let config = ClusterConfig::builder()
+        .in_flight(Capacity::from_const(2))
+        .build();
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let roles = (Role::Remote, Role::Host);
+    let (left, right, _running) = tuned_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        config,
+        Tuning::LOOSE,
+        None,
+        Some(hold),
+    );
+    let (client, host) = (Client::new(left), Client::new(right));
+    advertised(&binding, client).await;
+    let id = GrainId::<CounterApi>::new(counter);
+    let soon = || binding.now().saturating_add(Duration::from_millis(50));
+    let sent = async {
+        if call {
+            client.request_local(&id, Add(1)).await.is_ok()
+        } else {
+            client.post_local(&id, Add(1)).await.is_ok()
+        }
+    };
+    let waited = async {
+        let decide = <H::Binding as Binding>::Channels::recv(&mut decisions).await;
+        binding.sleep(RESPONSE_TIMEOUT * 2).await;
+        let first = crate::delivery::local::board(left, RIGHT, soon()).await;
+        let second = crate::delivery::local::board(left, RIGHT, soon()).await;
+        (decide, first.is_some() && second.is_none())
+    };
+    let (sent, (decide, one_free)) = join(sent, waited).await;
+    assert!(
+        !sent,
+        "a request its link never answered for was not handed back"
+    );
+    assert!(one_free, "the held request did not keep exactly its place");
+    let Some(decide) = decide else {
+        unreachable!("the request never reached its link");
+    };
+    let taken = <H::Binding as Binding>::Channels::try_send(&decide, true);
+    assert!(taken.is_ok(), "the link stopped holding the request");
+    assert!(
+        eventually(&binding, || async { count(host, counter).await == Ok(1) }).await,
+        "the request its link took was not handled once: {:?}",
+        count(host, counter).await
+    );
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    let again = <H::Binding as Binding>::Channels::try_recv(&mut decisions);
+    assert!(
+        again.is_none(),
+        "a second frame of the request reached its link"
+    );
+    assert_eq!(
+        count(host, counter).await,
+        Ok(1),
+        "the request was handled twice"
+    );
+    let back = eventually(&binding, || async {
+        let first = crate::delivery::local::board(left, RIGHT, soon()).await;
+        let second = crate::delivery::local::board(left, RIGHT, soon()).await;
+        first.is_some() && second.is_some()
+    })
+    .await;
+    assert!(back, "the place of the held request never came back");
+}
+
+/// A call whose link does not answer before the response timeout is handed
+/// back to its caller and never sent again, though the link may still take
+/// it, and its place comes back once the link settles it.
+pub async fn calls_held_by_their_link_past_the_timeout_leave_once<H: Harness>(binding: H::Binding) {
+    held_past_the_timeout::<H>(binding, 57, true).await;
+}
+
+/// A one-way message whose link does not answer before the response
+/// timeout is handed back to its sender and never sent again, though the
+/// link may still take it, and its place comes back once the link settles
+/// it.
+pub async fn one_way_messages_held_by_their_link_past_the_timeout_leave_once<H: Harness>(
+    binding: H::Binding,
+) {
+    held_past_the_timeout::<H>(binding, 58, false).await;
+}
+
 /// Places given back while the mailbox of the silo's calls grain is full
 /// all come back.
 pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(binding: H::Binding) {
@@ -5610,6 +5703,8 @@ macro_rules! conformance_tests {
             calls_dropped_at_their_link_keep_their_place_until_it_settles,
             calls_dropped_at_their_link_give_their_place_back_once_refused,
             places_given_back_to_a_full_calls_grain_come_back,
+            calls_held_by_their_link_past_the_timeout_leave_once,
+            one_way_messages_held_by_their_link_past_the_timeout_leave_once,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
