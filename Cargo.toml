@@ -65,6 +65,7 @@ rustls-pki-types = { version = "1.16.0", default-features = false }
 rustls-webpki = { version = "0.103.17", default-features = false }
 rustyline = { version = "19.0.0", default-features = false }
 serde = { version = "1.0.230", default-features = false }
+siphasher = { version = "1.0.5", default-features = false }
 syn = { version = "3.0.10", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
 tikv-jemallocator = { version = "0.8.0", default-features = false }
