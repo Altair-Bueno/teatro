@@ -135,6 +135,10 @@ macro_rules! delivery {
                 T: 'static,
                 $($offer)*
             {
+                if let Some(permit) = ChannelsOf::<S>::try_reserve(&mailbox) {
+                    ChannelsOf::<S>::send(permit, wrap(value));
+                    return Ok(());
+                }
                 match reserve(silo, &mailbox, until).await {
                     Some(permit) => {
                         ChannelsOf::<S>::send(permit, wrap(value));
@@ -238,6 +242,10 @@ macro_rules! delivery {
                         Some(Resolved::Remote(peer)) => return Err(Refusal::Remote(peer, key, value)),
                         Some(Resolved::Local(mailbox)) => mailbox,
                     };
+                    if let Some(permit) = ChannelsOf::<S>::try_reserve(&mailbox) {
+                        ChannelsOf::<S>::send(permit, wrap(key, value));
+                        return Ok(());
+                    }
                     if let Some(permit) = reserve(silo, &mailbox, until).await {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
                         return Ok(());
