@@ -89,6 +89,7 @@ use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Load;
+use teatro::system::LocalSetTimer;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Locate;
 use teatro::system::Publish;
@@ -99,11 +100,14 @@ use teatro::system::Renew;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::SpawnApi;
+use teatro::system::Start;
+use teatro::system::Stop;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
 use teatro::system::SubscribersApi;
+use teatro::system::TimerApi;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 #[cfg(feature = "tracing")]
@@ -139,6 +143,7 @@ use crate::SiloConfig;
 use crate::SpawnLocal;
 use crate::Stream;
 use crate::Subscribers;
+use crate::Timers;
 use crate::Undeliverable;
 use crate::local;
 
@@ -218,7 +223,7 @@ impl From<(u32, u32)> for Heard {
     key = u32,
     placement = Anywhere,
     derive(Debug, Clone, Copy, PartialEq, Eq),
-    mailbox(derive(Debug)),
+    mailbox(derive(Debug, Clone)),
 )]
 pub trait CounterApi {
     #[accepts]
@@ -263,14 +268,31 @@ pub trait CounterApi {
     /// context is the counter's own key.
     #[callback]
     fn heard(counter: u32, item: u32);
+    /// Suite message `kit.counter.arm`: the counter adds 2 to its count
+    /// after `due`, on a timer of its own called `chime`.
+    fn arm(due: Duration);
 }
 
-/// What a counter takes: the requests of [`CounterApi`] and [`Activated`].
+/// What only a counter's timers deliver to it, which no other grain can
+/// send.
+#[teatro::interface(
+    private,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone))
+)]
+pub trait CounterChimes {
+    /// Suite message `kit.counter.chime`.
+    #[message(name = "kit.counter.chime")]
+    fn chime(n: u32);
+}
+
+/// What a counter takes: the requests of [`CounterApi`], [`Activated`] and
+/// those of [`CounterChimes`].
 pub type CounterMail = <Counter as Interfaces>::Mailbox;
 
 /// State of a counter.
 #[derive(Debug, Default, Clone, PartialEq, Eq, teatro::LocalDispatch, Interfaces)]
-#[interfaces(LifecycleApi)]
+#[interfaces(LifecycleApi, CounterChimes)]
 pub struct Counter {
     count: u32,
     activations: u32,
@@ -335,6 +357,25 @@ impl<B: Binding> LocalHandle<Plod, Cx<Kit<B>, CounterApi>> for Counter {
         cx.silo().binding().sleep(duration).await;
         self.count += 1;
         Ok(())
+    }
+}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Arm, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
+        &mut self,
+        Arm { due }: Arm,
+        cx: &mut Cx<Kit<B>, CounterApi>,
+    ) -> Result<(), ()> {
+        LocalSetTimer::<Self>::after(cx, "chime", due, Chime { n: 2 })
+            .await
+            .map_err(|NoReply| ())
+    }
+}
+
+impl<C> LocalHandle<Chime, C> for Counter {
+    fn handle(&mut self, Chime { n }: Chime, _: &mut C) -> impl Future<Output = Result<(), ()>> {
+        self.count += n;
+        ready(Ok(()))
     }
 }
 
@@ -1009,6 +1050,7 @@ pub struct Kit<B: Binding> {
     spawner: Host<SpawnApi<LocalTask>, Self>,
     counters: Host<CounterApi, Self, CounterMail>,
     counter_store: Host<StoreApi<Counter>, Self>,
+    counter_timers: Host<CounterTimers, Self>,
     workers: Host<WorkerApi, Self>,
     buses: Host<BusApi, Self>,
     echoes: Host<EchoApi, Self>,
@@ -1032,6 +1074,9 @@ impl<B: Binding> fmt::Debug for Kit<B> {
         f.write_str("Kit")
     }
 }
+
+/// The timers that deliver a counter's mail.
+type CounterTimers = TimerApi<CounterApi, CounterMail>;
 
 /// Counters listening to [`Ticks`].
 type TickCounters = SubscribersApi<Ticks, CounterApi, Heard>;
@@ -1100,6 +1145,7 @@ crate::routes!(impl<B: Binding> Kit<B> {
     SpawnApi<LocalTask> => spawner,
     CounterApi => counters as Counter,
     StoreApi<Counter> => counter_store,
+    TimerApi<CounterApi, _> => counter_timers,
     WorkerApi => workers,
     BusApi => buses,
     EchoApi => echoes,
@@ -1202,6 +1248,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             spawner: local::spawner(&mut boot, spawner),
             counters: local::host_virtual::<Counter, _>(&mut boot, counters),
             counter_store: local::pin_all(&mut boot, counter_store, KitStore::<Counter>::default()),
+            counter_timers: Host::nothing(),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),
             echoes: local::pin_all(&mut boot, HostConfig::default(), Echo),
@@ -2270,8 +2317,8 @@ macro_rules! kit_wire {
 kit_wire!(
     units: Get, Fail, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek;
     numbers: Add { 0 }, Stash { n }, Note { n }, Poke { other }, Survey { other }, Listen { stream },
-        Unlisten { stream };
-    durations: Slow { duration }, Busy { duration }, Plod { duration },
+        Unlisten { stream }, Chime { n };
+    durations: Slow { duration }, Busy { duration }, Plod { duration }, Arm { due },
 );
 
 impl KitWire for Enlist {
@@ -3266,6 +3313,11 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             ),
             counters,
             counter_store,
+            counter_timers: local::pin_all(
+                &mut boot,
+                config(),
+                Timers::<CounterApi, CounterMail, B::Channels>::default(),
+            ),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
             echoes: local::pin_all(&mut boot, config(), Echo),
@@ -3705,6 +3757,105 @@ pub async fn outcomes_reach_grains_on_other_silos<H: Harness>(binding: H::Bindin
         ask::<_, CounterApi, _>(right, 26, LastReport).await
     );
     assert_eq!(ask::<_, CounterApi, _>(left, 26, Activations).await, Ok(1));
+}
+
+/// Time between deliveries of the suite's periodic timers.
+const TIMER_PERIOD: Duration = Duration::from_millis(10);
+
+/// Ask the timer `name` of counter `key`, on the silo of `client`, with
+/// `msg`.
+async fn time<B, M>(client: Client<Kit<B>>, key: u32, name: &'static str, msg: M)
+where
+    B: Binding + SpawnLocal,
+    M: Message<Reply = ()>,
+    CounterTimers: Accepts<M>,
+{
+    let timer = GrainId::<CounterTimers>::new((GrainId::new(key), name));
+    let reply = match client.request_local(&timer, msg).await {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    };
+    assert_eq!(reply, Ok(()), "the timer grain did not answer");
+}
+
+/// A timer adding `n` to its counter after `due`, then every `period`.
+fn adding(due: Duration, period: Option<Duration>, n: u32) -> Start<CounterApi, CounterMail> {
+    Start::new(due, period, Counter::mail(Add(n)))
+}
+
+/// A timer set on one silo for a grain another silo holds delivers there.
+pub async fn timers_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(left, 31, "once", adding(TIMER_PERIOD, None, 3)).await;
+    assert!(eventually(&binding, || async { count(right, 31).await == Ok(3) }).await);
+    assert_eq!(ask::<_, CounterApi, _>(right, 31, Activations).await, Ok(1));
+}
+
+/// A timer a grain started for a message only it takes follows the grain
+/// to the silo that holds it by the time the timer fires.
+pub async fn timers_follow_their_grain_to_another_silo<H: Harness>(binding: H::Binding) {
+    let idle = Duration::from_millis(20);
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle));
+    let (left, right) = (Client::new(left), Client::new(right));
+    let armed = ask::<_, CounterApi, _>(left, 32, Arm { due: idle * 25 }).await;
+    assert_eq!(armed, Ok(()));
+    binding.sleep(idle * 10).await;
+    claim_as(right, RIGHT, 32).await;
+    binding.sleep(idle * 20).await;
+    assert!(eventually(&binding, || async { count(right, 32).await == Ok(2) }).await);
+}
+
+/// A periodic timer set on one silo keeps delivering to its grain on
+/// another.
+pub async fn periodic_timers_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(
+        left,
+        33,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 33).await.is_ok_and(|n| n >= 3)
+        })
+        .await
+    );
+}
+
+/// A timer stopped on the silo that set it delivers to its grain on another
+/// silo no more, and one stopped before it is due never does.
+pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(
+        left,
+        34,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 34).await.is_ok_and(|n| n >= 1)
+        })
+        .await
+    );
+    time(left, 34, "beat", Stop).await;
+    binding.sleep(TIMER_PERIOD * 10).await;
+    let settled = count(right, 34).await;
+    binding.sleep(TIMER_PERIOD * 10).await;
+    assert_eq!(count(right, 34).await, settled, "the stopped timer fired");
+    time(left, 35, "once", adding(TIMER_PERIOD * 5, None, 1)).await;
+    time(left, 35, "once", Stop).await;
+    binding.sleep(TIMER_PERIOD * 20).await;
+    assert_eq!(count(right, 35).await, Ok(0), "the stopped timer fired");
 }
 
 /// Grains subscribed to a stream on either silo hear what either silo
@@ -4622,6 +4773,10 @@ macro_rules! conformance_tests {
             outcomes_cross_silos,
             failed_turns_on_other_silos_answer_no_outcome,
             outcomes_reach_grains_on_other_silos,
+            timers_reach_grains_on_other_silos,
+            timers_follow_their_grain_to_another_silo,
+            periodic_timers_reach_grains_on_other_silos,
+            stopped_timers_stay_silent_across_silos,
             subscribers_hear_items_from_other_silos,
             undecodable_calls_answer_no_reply,
             undecodable_one_way_frames_are_dropped,
