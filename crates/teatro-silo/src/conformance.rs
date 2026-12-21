@@ -4830,6 +4830,138 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
     );
 }
 
+/// A drain returns only once every sender waiting on the draining silo for
+/// a grain's next location was answered and sent on, so that stopping the
+/// executor once it returned loses none of them.
+pub async fn drains_return_once_their_waiting_senders_are_answered<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 49;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+    let busy = right
+        .request_local(
+            &GrainId::<CounterApi>::new(key),
+            Busy { duration: RETIRING },
+        )
+        .await
+        .ok();
+    let asking = pin!(async {
+        binding.sleep(RETIRING / 4).await;
+        ask::<_, CounterApi, _>(left, key, Add(1)).await
+    });
+    let draining = pin!(async {
+        binding.sleep(RETIRING / 8).await;
+        running.drain().await;
+    });
+    let answered_first = match select(asking, draining).await {
+        Either::Left((asked, draining)) => {
+            draining.await;
+            asked == Ok(6)
+        }
+        Either::Right(((), asking)) => {
+            let _answered_late = asking.await;
+            false
+        }
+    };
+    assert_eq!(reply(busy).await, Ok(()));
+    assert!(
+        answered_first,
+        "the drain returned while a sender still waited for the grain's next location"
+    );
+}
+
+/// A grain's last turn on a draining silo that sends to the grain itself
+/// gets its message to the grain's next activation on another silo, and
+/// does not hold the drain until the message's deadline.
+pub async fn last_turns_sending_to_their_own_grain_reach_its_next_activation<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 50;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    let grain = GrainId::<CounterApi>::new(key);
+    let busy = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    let poke = right.request_local(&grain, Poke { other: key }).await.ok();
+    let started = binding.now();
+    running.drain().await;
+    let held = binding.now().saturating_sub(started);
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(
+        reply(poke).await,
+        Ok(()),
+        "the last turn's message to its own grain was undelivered"
+    );
+    assert!(
+        held < RESPONSE_TIMEOUT,
+        "the drain was held {held:?} by a last turn sending to its own grain"
+    );
+    assert!(settles_at(&binding, left, key, 5).await);
+}
+
+/// A call from another silo to a grain whose only host drains waits for a
+/// host until its message's deadline, and fails only then, with no reply,
+/// rather than at its first retry.
+pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(20))
+        .build();
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 51;
+    assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(1));
+    let busy = right
+        .request_local(
+            &GrainId::<CounterApi>::new(key),
+            Busy { duration: RETIRING },
+        )
+        .await
+        .ok();
+    let ((added, waited), ()) = join(
+        async {
+            binding.sleep(RETIRING / 4).await;
+            let sent = binding.now();
+            let added = ask::<_, CounterApi, _>(left, key, Add(1)).await;
+            (added, binding.now().saturating_sub(sent))
+        },
+        async {
+            binding.sleep(RETIRING / 8).await;
+            running.drain().await;
+        },
+    )
+    .await;
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(added, Err(NoReply));
+    assert!(
+        waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
+        "the caller gave up after {waited:?}"
+    );
+}
+
 /// Ask the suite's directory, as [`LEFT`], with `msg`.
 async fn directory<B, M>(client: Client<Kit<B>>, msg: M) -> Result<M::Reply, NoReply>
 where
@@ -8081,6 +8213,12 @@ macro_rules! conformance_tests {
                 "open: the directory's answer to a claim goes through the spawner, which drops it when full",
             calls_refused_while_the_spawner_is_full_are_answered =>
                 "open: a refused call's answer goes through the spawner, which drops it when full",
+            drains_return_once_their_waiting_senders_are_answered =>
+                "open: a drain returns before senders waiting for a grain's next location were sent on (drain lane D2)",
+            last_turns_sending_to_their_own_grain_reach_its_next_activation =>
+                "open: a last turn sending to its own retiring grain waits until its deadline (drain lane D2)",
+            callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline =>
+                "open: a caller on another silo of a draining last host fails at its first retry (drain lane D2)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
