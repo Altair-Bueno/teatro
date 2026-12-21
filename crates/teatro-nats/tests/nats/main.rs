@@ -23,6 +23,7 @@ mod local;
 mod members;
 mod presence;
 mod reminders;
+mod senders;
 mod server;
 mod silo;
 mod store;
