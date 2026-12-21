@@ -6120,6 +6120,82 @@ pub async fn one_way_messages_held_by_their_link_past_the_timeout_leave_once<H: 
     held_past_the_timeout::<H>(binding, 58, false).await;
 }
 
+/// A one-way frame that came back from a silo the directory no longer
+/// names for its grain, and that [`LEFT`] in role `role` sends on through
+/// links that take it and never answer, is reported lost by [`LEFT`] and
+/// not sent again.
+async fn unconfirmed_on_its_way_to_the_holder<H: Harness>(
+    binding: H::Binding,
+    role: Role,
+    key: u32,
+) {
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (left, right, _running) = tuned_cluster::<H>(
+        binding.clone(),
+        (role, Role::Host),
+        None,
+        ClusterConfig::default(),
+        Tuning::LOOSE,
+        None,
+        Some(hold),
+    );
+    let (silo, left, right) = (left, Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    claim_as(right, RIGHT, key).await;
+    came_back(silo, GONE, key).await;
+    let decide = <H::Binding as Binding>::Channels::recv(&mut decisions).await;
+    let Some(decide) = decide else {
+        unreachable!("the frame never reached its link");
+    };
+    binding.sleep(RESPONSE_TIMEOUT * 2).await;
+    let taken = <H::Binding as Binding>::Channels::try_send(&decide, true);
+    assert!(taken.is_ok(), "the link stopped holding the frame");
+    let observed = async {
+        let settled = eventually(&binding, || async {
+            count(left, NEVER_RECEIVED).await == Ok(1) && count(right, key).await == Ok(1)
+        })
+        .await;
+        binding.sleep(RESPONSE_TIMEOUT).await;
+        (
+            settled,
+            count(left, NEVER_RECEIVED).await,
+            count(right, key).await,
+        )
+    };
+    let granting = async {
+        while let Some(decide) = <H::Binding as Binding>::Channels::recv(&mut decisions).await {
+            let _taken = <H::Binding as Binding>::Channels::try_send(&decide, true);
+        }
+    };
+    let observed = match select(pin!(observed), pin!(granting)).await {
+        Either::Left((observed, _)) => Some(observed),
+        Either::Right(_) => None,
+    };
+    assert_eq!(
+        observed,
+        Some((true, Ok(1), Ok(1))),
+        "the frame was not reported lost exactly once, or was sent again"
+    );
+}
+
+/// A one-way frame its link took and never answered for, on its way from a
+/// silo not hosting the grain's interface to the silo holding the grain, is
+/// reported lost, and never sent again.
+pub async fn one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    unconfirmed_on_its_way_to_the_holder::<H>(binding, Role::Remote, 61).await;
+}
+
+/// A one-way frame its link took and never answered for, on its way from a
+/// silo hosting the grain's interface to the silo holding the grain, is
+/// reported lost, and never sent again.
+pub async fn one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost_by_hosts<H: Harness>(
+    binding: H::Binding,
+) {
+    unconfirmed_on_its_way_to_the_holder::<H>(binding, Role::Host, 62).await;
+}
+
 /// Places given back while the mailbox of the silo's calls grain is full
 /// all come back.
 pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(binding: H::Binding) {
@@ -6278,6 +6354,8 @@ macro_rules! conformance_tests {
             places_given_back_to_a_full_calls_grain_come_back,
             calls_held_by_their_link_past_the_timeout_leave_once,
             one_way_messages_held_by_their_link_past_the_timeout_leave_once,
+            one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost,
+            one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost_by_hosts,
         );
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
