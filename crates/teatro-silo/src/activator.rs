@@ -228,7 +228,9 @@ pub(crate) enum Mode {
 /// The latest activation of a key: its mailbox, the channel that ends when
 /// it does, the one that asks it to retire, and whether a fence retired it:
 /// the silo may no longer hold the grain, so nothing more is handed to it
-/// nor to an activation following it. A fence reaches it through `fence`.
+/// nor to an activation following it. A fence reaches it through `fence`,
+/// and the activation it follows through `before`: one that closed its
+/// mailbox may still take a request a sender had room reserved for.
 struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     mailbox: Mailbox<I, S, Q>,
     finished: Finished<S>,
@@ -236,6 +238,7 @@ struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     stopper: Stopper<S>,
     fenced: bool,
     fence: Option<Done<S>>,
+    before: Option<Done<S>>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
@@ -251,9 +254,9 @@ impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
         (self.finished, predecessor)
     }
 
-    /// Tell it that the silo was fenced.
+    /// Tell it, and the activation it follows, that the silo was fenced.
     fn fence(&mut self) {
-        if let Some(fence) = &self.fence {
+        for fence in [&self.fence, &self.before].into_iter().flatten() {
             let _fenced_already_or_ended = ChannelsOf::<S>::try_send(fence, ());
         }
         self.fenced = true;
@@ -504,6 +507,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             stopper,
             fenced: false,
             fence,
+            before: previous
+                .as_ref()
+                .and_then(|previous| previous.fence.clone()),
         };
         let seed = Seed {
             key,
@@ -559,6 +565,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                     stopper: previous.stopper,
                     fenced: previous.fenced,
                     fence: previous.fence,
+                    before: None,
                 }),
             );
             return None;
