@@ -874,9 +874,14 @@ pub trait EchoApi {
     #[query]
     #[local]
     fn name(after: Duration) -> u32;
+    /// Suite message `kit.echo.relay`: send counter `to` [`Add`] of `n`
+    /// one way, answering whether it left.
+    #[local]
+    fn relay(to: u32, n: u32) -> bool;
 }
 
-/// Answers [`Name`] with its key, after a while, in read turns.
+/// Answers [`Name`] with its key, after a while, in read turns, and
+/// relays [`Relay`] to its counter.
 #[derive(Debug, teatro::LocalDispatch)]
 pub struct Echo;
 
@@ -895,6 +900,17 @@ impl<B: Binding> LocalQuery<Name, Cx<Kit<B>, EchoApi>> for Echo {
     ) -> Result<u32, Infallible> {
         cx.silo().binding().sleep(after).await;
         Ok(*cx.id().key())
+    }
+}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Relay, Cx<Kit<B>, EchoApi>> for Echo {
+    async fn handle(
+        &mut self,
+        Relay { to, n }: Relay,
+        cx: &mut Cx<Kit<B>, EchoApi>,
+    ) -> Result<bool, Infallible> {
+        let sent = LocalMessenger::send(cx, &GrainId::<CounterApi>::new(to), Add(n)).await;
+        Ok(sent.is_ok())
     }
 }
 
@@ -4522,6 +4538,242 @@ pub async fn per_silo_stored_grains_may_start_fresh_after_idling_out<H: Harness>
     assert_eq!(ask::<_, CounterApi, _>(left, 9, Activations).await, Ok(1));
 }
 
+/// How long the busy turn lasts that keeps a grain of the drain scenarios
+/// retiring.
+const RETIRING: Duration = Duration::from_millis(100);
+
+/// Whether counter `key`, seen from `client`, comes to count `total`, and
+/// still does a while later.
+async fn settles_at<B: Binding>(binding: &B, client: Client<Kit<B>>, key: u32, total: u32) -> bool {
+    let reached = eventually(
+        binding,
+        || async move { count(client, key).await == Ok(total) },
+    )
+    .await;
+    binding.sleep(RETIRING).await;
+    reached && count(client, key).await == Ok(total)
+}
+
+/// A call from another silo to a grain whose silo drains reaches the
+/// grain's next activation and gets its reply, and one-way messages sent
+/// meanwhile each arrive once, without waiting to ask again.
+pub async fn calls_from_other_silos_during_a_drain_get_their_reply<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::default();
+    let fenced_retry = config.fenced_retry;
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 41;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+    let grain = GrainId::<CounterApi>::new(key);
+    let busy = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    let ((posted, called, took), ()) = join(
+        async {
+            binding.sleep(RETIRING / 4).await;
+            let sent = binding.now();
+            let mut posted = 0;
+            for _ in 0..QUEUED {
+                if left.post_local(&grain, Add(1)).await.is_ok() {
+                    posted += 1;
+                }
+            }
+            let called = ask::<_, CounterApi, _>(left, key, Add(1)).await;
+            (posted, called, binding.now().saturating_sub(sent))
+        },
+        async {
+            binding.sleep(RETIRING / 8).await;
+            running.drain().await;
+        },
+    )
+    .await;
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(posted, QUEUED, "one-way messages were undelivered");
+    assert_eq!(called, Ok(5 + QUEUED + 1));
+    assert!(
+        took < fenced_retry,
+        "the senders waited {took:?} to ask again"
+    );
+    assert!(settles_at(&binding, left, key, 5 + QUEUED + 1).await);
+    assert_eq!(ask::<_, CounterApi, _>(left, key, Activations).await, Ok(2));
+    assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+    assert_eq!(count(left, REFUSED).await, Ok(0));
+}
+
+/// A pinned grain on a draining silo reaches a virtual grain that already
+/// moved to another silo, through its new location once learnt, without
+/// waiting to ask again.
+pub async fn pinned_grains_reach_moved_grains_while_their_silo_drains<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::default();
+    let fenced_retry = config.fenced_retry;
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let (moved, staying) = (42, 43);
+    assert_eq!(ask::<_, CounterApi, _>(right, moved, Add(4)).await, Ok(4));
+    let busy = right
+        .request_local(
+            &GrainId::<CounterApi>::new(staying),
+            Busy {
+                duration: RETIRING * 2,
+            },
+        )
+        .await
+        .ok();
+    let (relayed, ()) = join(
+        async {
+            binding.sleep(RETIRING / 2).await;
+            let moved_on = ask::<_, CounterApi, _>(left, moved, Add(1)).await;
+            let sent = binding.now();
+            let first = ask::<_, EchoApi, _>(right, 1, Relay { to: moved, n: 1 }).await;
+            let again = ask::<_, EchoApi, _>(right, 1, Relay { to: moved, n: 1 }).await;
+            (moved_on, first, again, binding.now().saturating_sub(sent))
+        },
+        running.drain(),
+    )
+    .await;
+    let (moved_on, first, again, took) = relayed;
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(moved_on, Ok(5));
+    assert_eq!((first, again), (Ok(true), Ok(true)));
+    assert!(took < fenced_retry, "the pinned grain waited {took:?}");
+    assert!(settles_at(&binding, left, moved, 7).await);
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, moved, Activations).await,
+        Ok(2)
+    );
+}
+
+/// The last turns of a grain retiring from a draining silo reach another
+/// grain of that silo that already retired, at its next activation on
+/// another silo.
+pub async fn last_turns_of_a_draining_silo_reach_their_grains_elsewhere<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let (last, retired) = (44, 45);
+    assert_eq!(ask::<_, CounterApi, _>(right, retired, Add(4)).await, Ok(4));
+    let grain = GrainId::<CounterApi>::new(last);
+    let busy = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    let poke = right
+        .request_local(&grain, Poke { other: retired })
+        .await
+        .ok();
+    running.drain().await;
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(
+        reply(poke).await,
+        Ok(()),
+        "the last turn's message was undelivered"
+    );
+    assert!(settles_at(&binding, left, retired, 5).await);
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, retired, Activations).await,
+        Ok(2)
+    );
+}
+
+/// Requests reaching a grain while its activation on a draining silo still
+/// retires, held by its last save, wait for it to end, and the grain's next
+/// activation, on another silo, answers each of them once.
+pub async fn requests_to_a_retiring_grain_wait_for_its_next_activation<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
+        Ok(1)
+    );
+    let ((), asked) = join(running.drain(), async move {
+        assert_eq!(
+            <H::Binding as Binding>::Channels::recv(&mut entering).await,
+            Some(HELD),
+            "the retiring activation never saved"
+        );
+        let (here, there, ()) = futures_util::future::join3(
+            ask::<_, CounterApi, _>(right, HELD, Add(1)),
+            ask::<_, CounterApi, _>(left, HELD, Add(1)),
+            async move {
+                binding.sleep(RESPONSE_TIMEOUT / 10).await;
+                drop(release);
+            },
+        )
+        .await;
+        (here, there)
+    })
+    .await;
+    assert!(
+        matches!(asked, (Ok(2), Ok(3)) | (Ok(3), Ok(2))),
+        "the waiting requests were answered {asked:?}"
+    );
+    assert_eq!(count(left, HELD).await, Ok(3));
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, HELD, Activations).await,
+        Ok(2)
+    );
+}
+
+/// When no other silo may host a grain, a sender on its draining silo
+/// waits for one until its message's deadline, and fails only then.
+pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(20))
+        .build();
+    let (_left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let right = Client::new(right);
+    let key = 46;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
+    let busy = right
+        .request_local(
+            &GrainId::<CounterApi>::new(key),
+            Busy { duration: RETIRING },
+        )
+        .await
+        .ok();
+    let ((added, waited), ()) = join(
+        async {
+            binding.sleep(RETIRING / 4).await;
+            let sent = binding.now();
+            let added = ask::<_, CounterApi, _>(right, key, Add(1)).await;
+            (added, binding.now().saturating_sub(sent))
+        },
+        async {
+            binding.sleep(RETIRING / 8).await;
+            running.drain().await;
+        },
+    )
+    .await;
+    assert_eq!(reply(busy).await, Ok(()));
+    assert_eq!(added, Err(NoReply));
+    assert!(
+        waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
+        "the sender gave up after {waited:?}"
+    );
+}
+
 /// Ask the suite's directory, as [`LEFT`], with `msg`.
 async fn directory<B, M>(client: Client<Kit<B>>, msg: M) -> Result<M::Reply, NoReply>
 where
@@ -7684,6 +7936,11 @@ macro_rules! conformance_tests {
             drained_silos_hand_their_grains_over,
             memory_stored_grains_start_fresh_after_their_silo_drained,
             per_silo_stored_grains_may_start_fresh_after_idling_out,
+            calls_from_other_silos_during_a_drain_get_their_reply,
+            pinned_grains_reach_moved_grains_while_their_silo_drains,
+            last_turns_of_a_draining_silo_reach_their_grains_elsewhere,
+            requests_to_a_retiring_grain_wait_for_its_next_activation,
+            draining_the_last_host_fails_only_at_the_deadline,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
