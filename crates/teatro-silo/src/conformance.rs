@@ -5894,6 +5894,31 @@ async fn succession<H: Harness>(
     }
 }
 
+/// Make the spawner of `silo`, whose mailbox holds one task, hold a task
+/// as `holds` asks it to, and fill its mailbox, so that the next task
+/// waits for room, or is refused when given without waiting.
+async fn hold_the_spawner<B: Binding + SpawnLocal>(
+    silo: &'static Kit<B>,
+    holds: &<B::Channels as Channels>::Sender<()>,
+    held: &mut <B::Channels as Channels>::Receiver<()>,
+) {
+    let idle = || -> LocalTask { Box::pin(async {}) };
+    let _held = B::Channels::try_send(holds, ());
+    assert!(
+        crate::spawner::spawn_detached(silo, idle()),
+        "the spawner took no task"
+    );
+    assert_eq!(
+        B::Channels::recv(held).await,
+        Some(()),
+        "the spawner never held its task"
+    );
+    assert!(
+        crate::spawner::spawn_detached(silo, idle()),
+        "the spawner had no room left"
+    );
+}
+
 /// A gate whose holder is gone: nothing reaches it, and nothing is let
 /// through.
 fn closed_gate<B: Binding>() -> Gated<B> {
@@ -5921,21 +5946,7 @@ impl<B: Binding + SpawnLocal> Succession<B> {
     /// Make the spawner of [`RIGHT`], whose mailbox holds one task, hold a
     /// task, and fill its mailbox, so that the next task waits for room.
     async fn hold_the_spawner(&mut self) {
-        let idle = || -> LocalTask { Box::pin(async {}) };
-        let _held = B::Channels::try_send(&self.holds, ());
-        assert!(
-            crate::spawner::spawn_detached(self.right, idle()),
-            "the spawner took no task"
-        );
-        assert_eq!(
-            B::Channels::recv(&mut self.held).await,
-            Some(()),
-            "the spawner never held its task"
-        );
-        assert!(
-            crate::spawner::spawn_detached(self.right, idle()),
-            "the spawner had no room left"
-        );
+        hold_the_spawner(self.right, &self.holds, &mut self.held).await;
     }
 
     /// Let the spawner of [`RIGHT`] go, and every save through.
@@ -6201,6 +6212,15 @@ type Watched<B> = (&'static Kit<B>, KitInbox<B>, KitInbox<B>);
 /// [`lone`], also reaching [`THIRD`]: the frames [`LEFT`] sends to
 /// [`RIGHT`], then those it sends to [`THIRD`], which no silo reads either.
 fn watched<H: Harness>(binding: H::Binding) -> Watched<H::Binding> {
+    watched_with::<H>(binding, Tuning::LOOSE, (None, None, None))
+}
+
+/// [`watched`], [`LEFT`] tuned as `tuning` says and holding at `gates`.
+fn watched_with<H: Harness>(
+    binding: H::Binding,
+    tuning: Tuning,
+    gates: MemberGates<H::Binding>,
+) -> Watched<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -6216,10 +6236,9 @@ fn watched<H: Harness>(binding: H::Binding) -> Watched<H::Binding> {
         wires: &wires,
         entropy: H::entropy,
         config: ClusterConfig::default(),
-        tuning: Tuning::LOOSE,
+        tuning,
         hold: None,
     };
-    let gates = (None, None, None);
     let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint, gates);
     assert!(
         boot.start(left).is_ok(),
@@ -7485,6 +7504,120 @@ pub async fn senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_n
     );
 }
 
+/// One-way messages from [`LEFT`] waiting for the only place on their way
+/// to a busy counter on [`RIGHT`] while [`RIGHT`] drains all reach the
+/// grain once, on the silo that takes it over, and none is reported
+/// undelivered. Open: the draining silo declines what it can no longer
+/// serve, and [`LEFT`] reports it refused.
+pub async fn senders_waiting_for_a_place_to_a_draining_silo_lose_nothing<H: Harness>(
+    binding: H::Binding,
+) {
+    const POSTS: u32 = 4;
+    let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
+    let (left, right, running) = tight_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        config,
+        Capacity::ONE,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 66, Add(1)).await, Ok(1));
+    let counter = GrainId::<CounterApi>::new(66);
+    let busy = RESPONSE_TIMEOUT / 4;
+    assert!(
+        left.post_local(&counter, Busy { duration: busy })
+            .await
+            .is_ok()
+    );
+    binding.sleep(Duration::from_millis(10)).await;
+    assert!(left.post_local(&counter, Add(1)).await.is_ok());
+    let (posts, ()) = join(
+        join_all((0..POSTS).map(|_| left.post_local(&counter, Add(1)))),
+        async {
+            binding.sleep(Duration::from_millis(20)).await;
+            running.drain().await;
+        },
+    )
+    .await;
+    assert!(
+        posts.iter().all(Result::is_ok),
+        "a sender got its message back"
+    );
+    let total = 2 + POSTS;
+    let arrived = eventually(&binding, || async { stored(left, 66).await == Some(total) }).await;
+    assert!(
+        arrived,
+        "{:?} of {total} stored, {:?} reported refused",
+        stored(left, 66).await,
+        count(left, REFUSED).await,
+    );
+    for tally in [REFUSED, NEVER_RECEIVED] {
+        assert_eq!(count(left, tally).await, Ok(0), "tally {tally}");
+    }
+}
+
+/// A request to a grain no silo holds yet is served while the silo's
+/// spawner has no room: the directory's answer to the grain's claim still
+/// reaches the activator. Open: the answer goes through the spawner, which
+/// refuses it, and the request waits until its deadline.
+pub async fn claims_answered_while_the_spawner_is_full_are_not_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    let capacities = (Capacity::ONE, Capacity::Unbounded);
+    let mut succession = succession::<H>(binding.clone(), capacities).await;
+    let right = Client::new(succession.right);
+    succession.hold_the_spawner().await;
+    let (added, _running) = join(ask::<_, CounterApi, _>(right, UNCLAIMED, Add(1)), async {
+        binding.sleep(RESPONSE_TIMEOUT / 10).await;
+        succession.release()
+    })
+    .await;
+    assert_eq!(added, Ok(1), "the request was not served");
+}
+
+/// A call from another silo to an interface this silo does not serve is
+/// answered with no reply at once, even while the silo's spawner has no
+/// room. Open: the answer goes through the spawner, which refuses it, and
+/// the caller waits until its own timeout.
+pub async fn calls_refused_while_the_spawner_is_full_are_answered<H: Harness>(binding: H::Binding) {
+    let tuning = Tuning {
+        tight: Tight {
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (spawn_entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (unhold, spawn_released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered: spawn_entered,
+        release: spawn_released,
+    };
+    let (left, mut to_right, _) =
+        watched_with::<H>(binding.clone(), tuning, (None, None, Some(spawns)));
+    hold_the_spawner(left, &holds, &mut held).await;
+    let get = Fingerprint::message::<Get>();
+    from_right(left, raw::<NobodyApi>(1, get, Kind::Call(9), Vec::new())).await;
+    let mut answers = Vec::new();
+    let answered = eventually(&binding, || {
+        while let Some((Receive { from, frame }, _)) =
+            <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut to_right)
+        {
+            answers.push((from, frame.header.kind));
+        }
+        ready(!answers.is_empty())
+    })
+    .await;
+    drop(unhold);
+    assert!(answered, "the call was never answered");
+    assert_eq!(answers, [(LEFT, Kind::NoReply(9))]);
+}
+
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 #[macro_export]
 macro_rules! conformance_tests {
@@ -7628,6 +7761,25 @@ macro_rules! conformance_tests {
             replies_cross_full_lanes_back_to_their_caller,
             senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_next_holder,
         );
+        $crate::conformance_tests!(@open $harness;
+            senders_waiting_for_a_place_to_a_draining_silo_lose_nothing =>
+                "open: a draining silo declines what senders waited a place for (drain lane D1/D2)",
+            claims_answered_while_the_spawner_is_full_are_not_lost =>
+                "open: the directory's answer to a claim goes through the spawner, which drops it when full",
+            calls_refused_while_the_spawner_is_full_are_answered =>
+                "open: a refused call's answer goes through the spawner, which drops it when full",
+        );
+    };
+    (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
+        $(
+            #[test]
+            #[ignore = $reason]
+            fn $scenario() {
+                <$harness as $crate::conformance::Harness>::run(
+                    $crate::conformance::$scenario::<$harness>,
+                );
+            }
+        )*
     };
     (@cluster $harness:ty; $($scenario:ident),* $(,)?) => {
         $(
