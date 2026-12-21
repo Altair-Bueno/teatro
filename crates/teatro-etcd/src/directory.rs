@@ -307,6 +307,13 @@ impl Revoker {
     }
 }
 
+/// Whether the silo is in the cluster, or left it for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Joined,
+    Left,
+}
+
 /// A silo's view of a cluster directory kept in etcd: the pinned grain
 /// behind [`DirectoryApi`].
 ///
@@ -329,7 +336,7 @@ impl Revoker {
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 #[dispatch(reads(Renew, Advertise<B>))]
 pub struct EtcdDirectory<B, P, C> {
-    left: bool,
+    phase: Phase,
     lease: Lease,
     keys: Keys,
     codec: C,
@@ -421,7 +428,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             retry_jitter: config.retry_jitter,
             entropy,
             leaving: Vec::new(),
-            left: false,
+            phase: Phase::Joined,
             types: PhantomData,
         })
     }
@@ -513,6 +520,15 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         })
     }
 
+    /// Refuse a silo that left: it renews, advertises and claims nothing
+    /// any more.
+    fn joined(&self) -> Result<(), NoReply> {
+        match self.phase {
+            Phase::Joined => Ok(()),
+            Phase::Left => Err(NoReply),
+        }
+    }
+
     fn decode(&self, bytes: &[u8]) -> Result<P, NoReply>
     where
         C: Decode<P>,
@@ -576,9 +592,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         B: AsRef<[u8]>,
         C: Decode<P>,
     {
-        if self.left {
-            return Err(NoReply);
-        }
+        self.joined()?;
         let mut client = self.lease.client.clone();
         let key = self.keys.claim(claim.interface, claim.key.as_ref());
         let put = PutOptions::new().with_lease(self.lease.id);
@@ -703,24 +717,24 @@ duplicate! {
         query_trait maybe_send message reply body;
         [LocalQuery] [] [Renew] [Result<(), Lapsed>] [
             let Renew { lease: _ } = msg;
-            let renewal = (!self.left).then(|| self.renew());
-            async move { renewal.ok_or(NoReply)?.await.map_err(|_unconfirmed| NoReply) }
+            let renewal = self.joined().map(|()| self.renew());
+            async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [LocalQuery] [] [Advertise<B>] [Result<(), Lapsed>] [
-            let renewal = (!self.left || msg.lease.is_zero()).then(|| self.advertise(msg));
-            async move { renewal.ok_or(NoReply)?.await.map_err(|_unconfirmed| NoReply) }
+            let renewal = self.joined().map(|()| self.advertise(msg));
+            async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
         [LocalQuery] [] [Locate<B, P>] [Option<P>] [self.locate(msg)];
         [Query] [+ Send] [Renew] [Result<(), Lapsed>] [
             let Renew { lease: _ } = msg;
-            let renewal = (!self.left).then(|| self.renew());
-            async move { renewal.ok_or(NoReply)?.await.map_err(|_unconfirmed| NoReply) }
+            let renewal = self.joined().map(|()| self.renew());
+            async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [Query] [+ Send] [Advertise<B>] [Result<(), Lapsed>] [
-            let renewal = (!self.left || msg.lease.is_zero()).then(|| self.advertise(msg));
-            async move { renewal.ok_or(NoReply)?.await.map_err(|_unconfirmed| NoReply) }
+            let renewal = self.joined().map(|()| self.advertise(msg));
+            async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
         [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [Query] [+ Send] [Release<B>] [()] [self.release(msg)];
@@ -759,7 +773,7 @@ duplicate! {
             Leave: Leave,
             _: &mut X,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.left = true;
+            self.phase = Phase::Left;
             let left = self.leave();
             async move { left.await.map_err(|_unconfirmed| NoReply) }
         }

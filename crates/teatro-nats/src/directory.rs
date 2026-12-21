@@ -47,7 +47,16 @@ use crate::wire::encode;
 
 /// The silo's current session, or its last one if it left.
 #[derive(Debug)]
-struct Session {
+enum Session {
+    /// The silo runs it, and renews it.
+    Running(Running),
+    /// The silo ended it to leave the cluster, for good.
+    Left { id: SessionId },
+}
+
+/// A session the silo runs.
+#[derive(Debug)]
+struct Running {
     id: SessionId,
     /// The last renewal confirmed.
     sequence: u64,
@@ -55,8 +64,31 @@ struct Session {
     renewed: Duration,
     /// The advertisements made in this session.
     adverts: BTreeSet<String>,
-    /// Whether the silo ended it to leave the cluster.
-    left: bool,
+}
+
+impl Session {
+    const fn id(&self) -> SessionId {
+        match self {
+            Self::Running(running) => running.id,
+            Self::Left { id } => *id,
+        }
+    }
+
+    /// The session the silo runs; a silo that left gets no reply.
+    const fn running(&self) -> Result<&Running, NoReply> {
+        match self {
+            Self::Running(running) => Ok(running),
+            Self::Left { .. } => Err(NoReply),
+        }
+    }
+
+    /// Like [`running`](Self::running), to change it.
+    const fn running_mut(&mut self) -> Result<&mut Running, NoReply> {
+        match self {
+            Self::Running(running) => Ok(running),
+            Self::Left { .. } => Err(NoReply),
+        }
+    }
 }
 
 /// A silo's view of a cluster directory kept in a `JetStream` stream: the
@@ -149,7 +181,7 @@ async fn start(
     name: Option<&str>,
     ttl: Duration,
     attempts: u32,
-) -> Result<Session, async_nats::Error> {
+) -> Result<Running, async_nats::Error> {
     let id = SessionId(entropy());
     let renewed = ledger.now();
     let sequence = ledger
@@ -160,12 +192,11 @@ async fn start(
         take_name(ledger, name, id, attempts).await?;
     }
     enroll(ledger, id, me, attempts).await?;
-    Ok(Session {
+    Ok(Running {
         id,
         sequence,
         renewed,
         adverts: BTreeSet::new(),
-        left: false,
     })
 }
 
@@ -232,7 +263,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .map_err(DirectoryError::Session)?;
         Ok(Self {
             ledger,
-            session,
+            session: Session::Running(session),
             me,
             name,
             codec,
@@ -296,43 +327,39 @@ impl<P: 'static, C> NatsDirectory<P, C> {
 
     /// End the session for good, as a silo that finished draining does.
     async fn leave(&mut self) -> Result<(), async_nats::Error> {
-        self.session.left = true;
-        self.ledger.end(self.session.id).await
+        let id = self.session.id();
+        self.session = Session::Left { id };
+        self.ledger.end(id).await
     }
 
-    /// Renew the session, or start another one if it ended. Fails for a silo
-    /// that left.
-    async fn renew(&mut self) -> Result<Result<(), Lapsed>, async_nats::Error> {
-        if self.session.left {
-            return Err("the silo left the cluster".into());
-        }
-        if self.ledger.now().saturating_sub(self.session.renewed) < self.coalesce {
+    /// Renew the session, or start another one if it ended. A silo that
+    /// left gets no reply.
+    async fn renew(&mut self) -> Result<Result<(), Lapsed>, NoReply> {
+        let now = self.ledger.now();
+        let session = self.session.running_mut()?;
+        if now.saturating_sub(session.renewed) < self.coalesce {
             return Ok(Ok(()));
         }
-        let subject = self.ledger.session(self.session.id);
+        let subject = self.ledger.session(session.id);
         for _ in 0..self.attempts {
             let sent = self.ledger.now();
             let renewed = self
                 .ledger
-                .write(
-                    &subject,
-                    self.session.sequence,
-                    self.me.clone(),
-                    Some(self.ttl),
-                )
-                .await?;
+                .write(&subject, session.sequence, self.me.clone(), Some(self.ttl))
+                .await
+                .map_err(unconfirmed)?;
             if let Ok(sequence) = renewed {
-                self.session.sequence = sequence;
-                self.session.renewed = sent;
+                session.sequence = sequence;
+                session.renewed = sent;
                 return Ok(Ok(()));
             }
-            let found = self.ledger.read(&subject).await?;
-            if found.value.is_some() && found.sequence > self.session.sequence {
-                self.session.sequence = found.sequence;
+            let found = self.ledger.read(&subject).await.map_err(unconfirmed)?;
+            if found.value.is_some() && found.sequence > session.sequence {
+                session.sequence = found.sequence;
                 continue;
             }
-            self.ledger.end(self.session.id).await?;
-            self.session = start(
+            self.ledger.end(session.id).await.map_err(unconfirmed)?;
+            let started = start(
                 &self.ledger,
                 self.entropy,
                 &self.me,
@@ -340,52 +367,63 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 self.ttl,
                 self.attempts,
             )
-            .await?;
+            .await
+            .map_err(unconfirmed)?;
+            self.session = Session::Running(started);
             return Ok(Err(Lapsed));
         }
-        Err("the session keeps changing".into())
+        Err(unconfirmed("the session keeps changing".into()))
     }
 
-    async fn advertise(
-        &mut self,
-        advert: Advertise<Bytes>,
-    ) -> Result<Result<(), Lapsed>, async_nats::Error>
+    /// Advertise, or withdraw with a zero lease. A silo that left gets no
+    /// reply, to either.
+    async fn advertise(&mut self, advert: Advertise<Bytes>) -> Result<Result<(), Lapsed>, NoReply>
     where
         P: 'static,
     {
-        let session = |id: SessionId| {
+        let subject = |ledger: &Ledger, id: SessionId| {
             let eligible = match &advert.eligible {
                 Eligible::AnyKey => String::from("any"),
                 Eligible::Key(key) => format!("k{}", hex::encode(key)),
             };
             let interface = advert.interface.get();
-            format!("{interface:016x}.{:016x}.{eligible}", id.0)
+            ledger.under(
+                "advert",
+                &format!("{interface:016x}.{:016x}.{eligible}", id.0),
+            )
         };
         if advert.lease.is_zero() {
-            let subject = self.ledger.under("advert", &session(self.session.id));
-            self.session.adverts.remove(&subject);
-            self.ledger.erase(&subject, None).await?.ok();
+            let session = self.session.running_mut()?;
+            let subject = subject(&self.ledger, session.id);
+            session.adverts.remove(&subject);
+            self.ledger
+                .erase(&subject, None)
+                .await
+                .map_err(unconfirmed)?
+                .ok();
             return Ok(Ok(()));
         }
         let renewal = self.renew().await?;
-        let subject = self.ledger.under("advert", &session(self.session.id));
-        if !self.session.adverts.contains(&subject) {
+        let session = self.session.running_mut()?;
+        let subject = subject(&self.ledger, session.id);
+        if !session.adverts.contains(&subject) {
             let mut value = advert.version.to_be_bytes().to_vec();
-            value.extend_from_slice(&signed(self.session.id, &self.me));
-            let found = self.ledger.read(&subject).await?;
+            value.extend_from_slice(&signed(session.id, &self.me));
+            let found = self.ledger.read(&subject).await.map_err(unconfirmed)?;
             self.ledger
                 .write(&subject, found.sequence, value.into(), None)
-                .await?
-                .map_err(|Outdated| "the advertisement changed meanwhile")?;
-            self.session.adverts.insert(subject);
+                .await
+                .map_err(unconfirmed)?
+                .map_err(|Outdated| unconfirmed("the advertisement changed meanwhile".into()))?;
+            session.adverts.insert(subject);
         }
         Ok(renewal)
     }
 
     /// Confirm a claim just made: it only counts if the session did not end
     /// before, as another silo may have taken the grain over then.
-    async fn confirm(&self) -> Result<Result<(), Claimed<P>>, NoReply> {
-        let session = self.ledger.session(self.session.id);
+    async fn confirm(&self, id: SessionId) -> Result<Result<(), Claimed<P>>, NoReply> {
+        let session = self.ledger.session(id);
         let found = self.ledger.read(&session).await.map_err(unconfirmed)?;
         if found.value.is_some() {
             Ok(Ok(()))
@@ -398,10 +436,11 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     where
         C: Decode<P>,
     {
+        let id = self.session.running()?.id;
         let subject = self
             .ledger
             .under("claim", &self.suffix(claim.interface, &claim.key)?);
-        let mine = signed(self.session.id, &self.me);
+        let mine = signed(id, &self.me);
         let mut expected = 0;
         for _ in 0..self.attempts {
             let written = self
@@ -410,7 +449,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 .await
                 .map_err(unconfirmed)?;
             if written.is_ok() {
-                return self.confirm().await;
+                return self.confirm(id).await;
             }
             let held = self.ledger.read(&subject).await.map_err(unconfirmed)?;
             expected = held.sequence;
@@ -418,8 +457,8 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 continue;
             };
             let (session, peer) = signature(&value).ok_or(NoReply)?;
-            if session == self.session.id {
-                return self.confirm().await;
+            if session == id {
+                return self.confirm(id).await;
             }
             if peer == self.me {
                 self.ledger.end(session).await.map_err(unconfirmed)?;
@@ -439,7 +478,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .value
             .as_deref()
             .and_then(signature)
-            .is_some_and(|(session, _)| session == self.session.id);
+            .is_some_and(|(session, _)| session == self.session.id());
         if mine {
             let _taken_over = self
                 .ledger
@@ -520,10 +559,7 @@ duplicate! {
         shared_bounds
     {
         async fn handle(&mut self, _: Renew, _: &mut X) -> Result<Result<(), Lapsed>, NoReply> {
-            if self.session.left {
-                return Err(NoReply);
-            }
-            self.renew().await.map_err(unconfirmed)
+            self.renew().await
         }
     }
 
@@ -549,10 +585,7 @@ duplicate! {
             advert: Advertise<Bytes>,
             _: &mut X,
         ) -> Result<Result<(), Lapsed>, NoReply> {
-            if self.session.left && !advert.lease.is_zero() {
-                return Err(NoReply);
-            }
-            self.advertise(advert).await.map_err(unconfirmed)
+            self.advertise(advert).await
         }
     }
 
