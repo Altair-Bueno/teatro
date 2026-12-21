@@ -52,8 +52,8 @@ use teatro_silo::Stream;
 use teatro_silo::Subscribers;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 
 /// Numbers said on channels keyed by number.
 enum Chatter {}
@@ -439,7 +439,7 @@ enum Gate {
 /// gate is shut, so that its mailbox fills up.
 #[derive(Dispatch)]
 struct Gated {
-    gate: <StdChannels as Channels>::Receiver<Gate>,
+    gate: <TokioChannels as Channels>::Receiver<Gate>,
     open: bool,
 }
 
@@ -456,12 +456,12 @@ impl Handle<Run<SendTask>, Cx<Lone, SpawnApi<SendTask>>> for Gated {
         Run(task): Run<SendTask>,
         cx: &mut Cx<Lone, SpawnApi<SendTask>>,
     ) -> impl Future<Output = Result<(), Refused>> + Send {
-        while let Some(told) = StdChannels::try_recv(&mut self.gate) {
+        while let Some(told) = TokioChannels::try_recv(&mut self.gate) {
             self.open = matches!(told, Gate::Open);
         }
         async move {
             while !self.open {
-                let told = StdChannels::recv(&mut self.gate).await;
+                let told = TokioChannels::recv(&mut self.gate).await;
                 self.open = told.is_none_or(|told| matches!(told, Gate::Open));
             }
             Spawn::spawn(cx.silo().binding(), task).map_err(|_task| Refused)
@@ -473,8 +473,8 @@ impl Handle<Run<SendTask>, Cx<Lone, SpawnApi<SendTask>>> for Gated {
 /// `spawn_timeout` for it, and the gate that shuts and opens the spawner.
 fn lone_gated(
     spawn_timeout: Option<Duration>,
-) -> (&'static Lone, <StdChannels as Channels>::Sender<Gate>) {
-    let (gate, held) = StdChannels::channel(Capacity::Unbounded);
+) -> (&'static Lone, <TokioChannels as Channels>::Sender<Gate>) {
+    let (gate, held) = TokioChannels::channel(Capacity::Unbounded);
     let silo = lone_hosting(
         None,
         Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
@@ -503,10 +503,10 @@ fn lone_gated(
 /// at once: it does not wait for the deliveries.
 async fn publish_into_a_full_spawner(
     client: Client<Lone>,
-    gate: &<StdChannels as Channels>::Sender<Gate>,
+    gate: &<TokioChannels as Channels>::Sender<Gate>,
 ) {
     assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
-    assert!(StdChannels::try_send(gate, Gate::Shut).is_ok());
+    assert!(TokioChannels::try_send(gate, Gate::Shut).is_ok());
     for item in [41, 42, 43] {
         say(client, 5, item).await;
     }
@@ -522,7 +522,7 @@ async fn a_spawner_that_stays_full_costs_the_fanout_its_item_after_the_spawn_tim
     let client = Client::new(silo);
     publish_into_a_full_spawner(client, &gate).await;
     tokio::time::sleep(SPAWN_TIMEOUT * 2).await;
-    assert!(StdChannels::try_send(&gate, Gate::Open).is_ok());
+    assert!(TokioChannels::try_send(&gate, Gate::Open).is_ok());
     let heard = vec![(10, 41), (10, 42)];
     assert!(eventually(|| async { heard_by(client, &[1]).await == [heard.clone()] }).await);
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -539,7 +539,7 @@ async fn a_fanout_without_a_spawn_timeout_waits_for_a_full_spawner_without_limit
     publish_into_a_full_spawner(client, &gate).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(heard_by(client, &[1]).await, [vec![]]);
-    assert!(StdChannels::try_send(&gate, Gate::Open).is_ok());
+    assert!(TokioChannels::try_send(&gate, Gate::Open).is_ok());
     let heard = vec![(10, 41), (10, 42), (10, 43)];
     assert!(eventually(|| async { heard_by(client, &[1]).await == [heard.clone()] }).await);
 }

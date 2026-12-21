@@ -43,8 +43,8 @@ use teatro_silo::TimerHosts;
 use teatro_silo::TimersConfig;
 use teatro_silo::local;
 use teatro_silo::shared;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 use teatro_tokio::TokioLocal;
 
 #[teatro::interface(
@@ -242,7 +242,7 @@ fn shared_clocks(binding: Tokio, timers: bool) -> (&'static Clocks<Tokio, SendTa
     shared_clocks_with(binding, timers.then(TimersConfig::default))
 }
 
-fn shared_clocks_with<B: Spawn + Binding<Channels = StdChannels, Sleep: Send> + Send + Sync>(
+fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> + Send + Sync>(
     binding: B,
     timers: Option<TimersConfig>,
 ) -> (&'static Clocks<B, SendTask>, Seen) {
@@ -415,7 +415,7 @@ struct Lagging {
 }
 
 impl Binding for Lagging {
-    type Channels = StdChannels;
+    type Channels = TokioChannels;
     type Sleep = tokio::time::Sleep;
 
     fn now(&self) -> Duration {

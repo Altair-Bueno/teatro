@@ -35,7 +35,7 @@ use core::future::Future;
 use core::time::Duration;
 
 pub use channels::MAX_BOUNDED;
-pub use channels::StdChannels;
+pub use channels::TokioChannels;
 use teatro_silo::Binding;
 use teatro_silo::LocalTask;
 pub use teatro_silo::MemoryStore;
@@ -136,7 +136,7 @@ impl Tokio {
 }
 
 impl Binding for Tokio {
-    type Channels = StdChannels;
+    type Channels = TokioChannels;
     type Sleep = Sleep;
 
     fn now(&self) -> Duration {
@@ -222,7 +222,7 @@ impl TokioLocal {
 }
 
 impl Binding for TokioLocal {
-    type Channels = StdChannels;
+    type Channels = TokioChannels;
     type Sleep = Sleep;
 
     fn now(&self) -> Duration {

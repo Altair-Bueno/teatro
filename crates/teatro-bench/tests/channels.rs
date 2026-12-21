@@ -18,7 +18,7 @@ use teatro_fixtures::channels;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::SendChannels;
-use teatro_tokio::StdChannels;
+use teatro_tokio::TokioChannels;
 
 fn bounded(n: usize) -> Capacity {
     Capacity::Bounded(NonZeroUsize::new(n).unwrap())
@@ -170,6 +170,6 @@ macro_rules! conformance {
     };
 }
 
-conformance!(tokio, StdChannels);
+conformance!(tokio, TokioChannels);
 conformance!(async_channel, Emulated<AsyncChannel>);
 conformance!(loole, Emulated<Loole>);

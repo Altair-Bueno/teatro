@@ -57,8 +57,8 @@ use teatro_silo::conformance::KitLink;
 use teatro_silo::conformance::KitPeer;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 
 use crate::BenchConfig;
 
@@ -195,8 +195,8 @@ teatro_silo::routes!(Pool {
 });
 
 type Receipt = teatro_silo::conformance::KitReceipt<Tokio>;
-type Frames = <StdChannels as Channels>::Sender<(Receive<Vec<u8>, KitPeer>, Receipt)>;
-type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, Receipt)>;
+type Frames = <TokioChannels as Channels>::Sender<(Receive<Vec<u8>, KitPeer>, Receipt)>;
+type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, Receipt)>;
 
 fn member(
     binding: Tokio,
@@ -247,11 +247,11 @@ fn member(
 fn read_frames(runtime: &tokio::runtime::Runtime, silo: &'static Pool, mut frames: Inbox) {
     runtime.spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
-            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+            poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
             tokio::spawn(async move {
                 let taken = Client::new(silo).receive(from, frame).await;
-                let _sender_gone = StdChannels::try_send(&receipt, taken);
+                let _sender_gone = TokioChannels::try_send(&receipt, taken);
             });
         }
     });
@@ -340,8 +340,8 @@ impl Links {
     pub fn start(config: &BenchConfig) -> Self {
         let runtime = crate::local::multi_thread(config.workers.get());
         let binding = Tokio::new(runtime.handle().clone());
-        let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
-        let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+        let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
+        let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
         let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
         let (left, left_boot) = member(
             binding.clone(),

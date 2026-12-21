@@ -37,8 +37,8 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 use teatro_silo::Client;
 use teatro_silo::SendTask;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 
 teatro_bench::use_jemalloc!();
 
@@ -500,17 +500,17 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
     group.finish();
 }
 
-fn task(sink: <StdChannels as teatro_silo::Channels>::Sender<()>) -> SendTask {
+fn task(sink: <TokioChannels as teatro_silo::Channels>::Sender<()>) -> SendTask {
     Box::pin(async move {
-        let _receiver_gone = StdChannels::try_send(&sink, ());
+        let _receiver_gone = TokioChannels::try_send(&sink, ());
     })
 }
 
-type Completions = <StdChannels as teatro_silo::Channels>::Receiver<()>;
+type Completions = <TokioChannels as teatro_silo::Channels>::Receiver<()>;
 
 async fn completed(receiver: &mut Completions, count: usize) {
     for _ in 0..count {
-        let next = poll_fn(|cx| StdChannels::poll_recv(receiver, cx)).await;
+        let next = poll_fn(|cx| TokioChannels::poll_recv(receiver, cx)).await;
         assert_eq!(next, Some(()));
     }
 }
@@ -522,7 +522,7 @@ fn spawner(criterion: &mut Criterion, config: &BenchConfig) {
     let batch = config.spawns.get();
     let mut group = criterion.benchmark_group(format!("spawner/{BINDING}"));
     elements(&mut group, batch);
-    let (sink, receiver) = StdChannels::channel::<()>(Capacity::Unbounded);
+    let (sink, receiver) = TokioChannels::channel::<()>(Capacity::Unbounded);
     let mut receiver = Some(receiver);
     let spawner = GrainId::<SpawnApi<SendTask>>::new(());
     group.bench_function(format!("via_grain/{batch}_tasks"), |bencher| {

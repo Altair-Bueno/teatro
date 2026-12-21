@@ -15,8 +15,8 @@ use teatro_bench::topic::publish;
 use teatro_bench::topic::start;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 
 teatro_bench::use_jemalloc!();
 
@@ -31,7 +31,7 @@ fn throughput(criterion: &mut Criterion, config: &BenchConfig) {
             .enable_all()
             .build()
             .unwrap();
-        let (sink, inbox) = StdChannels::channel::<()>(Capacity::Unbounded);
+        let (sink, inbox) = TokioChannels::channel::<()>(Capacity::Unbounded);
         let client = start(Tokio::new(runtime.handle().clone()), sink);
         let members = u32::try_from(subscribers).unwrap();
         let primed = runtime.spawn(async move {

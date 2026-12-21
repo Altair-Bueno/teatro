@@ -71,8 +71,8 @@ use teatro_silo::conformance::KitPeer;
 use teatro_silo::conformance::KitReceipt;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::io::BufReader;
 use tokio::net::TcpListener;
@@ -144,10 +144,10 @@ impl<C: Send> Query<Read, C> for Tally {
 }
 
 type Feed = TopicApi<Silos<KitPeer>>;
-type Seen = <StdChannels as Channels>::Sender<Presence<KitPeer>>;
-type Sightings = <StdChannels as Channels>::Receiver<Presence<KitPeer>>;
-type Gate = <StdChannels as Channels>::Sender<NoReply>;
-type Gated = <StdChannels as Channels>::Receiver<NoReply>;
+type Seen = <TokioChannels as Channels>::Sender<Presence<KitPeer>>;
+type Sightings = <TokioChannels as Channels>::Receiver<Presence<KitPeer>>;
+type Gate = <TokioChannels as Channels>::Sender<NoReply>;
+type Gated = <TokioChannels as Channels>::Receiver<NoReply>;
 
 /// The silo's stream of silo presence, handing every item to the test once
 /// its gate lets it: every error sent through the gate fails one item, and
@@ -180,10 +180,10 @@ impl<C> handle_trait<Publish<Silos<KitPeer>>, C> for Watcher {
     ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
         let Self { seen, gated } = self;
         async move {
-            if let Some(failure) = poll_fn(|cx| StdChannels::poll_recv(gated, cx)).await {
+            if let Some(failure) = poll_fn(|cx| TokioChannels::poll_recv(gated, cx)).await {
                 return Err(failure);
             }
-            let _gone = StdChannels::try_send(seen, presence);
+            let _gone = TokioChannels::try_send(seen, presence);
             Ok(())
         }
     }
@@ -260,7 +260,7 @@ teatro_silo::routes!(Pool {
 });
 
 type Frames = KitFrames<Tokio>;
-type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
+type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
 
 /// Forwards connections to `endpoint` until aborted, which cuts every
 /// connection it carries.
@@ -388,8 +388,8 @@ fn member(
     config: ClusterConfig,
 ) -> (&'static Pool, Boot<Pool>, Sightings, Gate) {
     let mut boot = Boot::new();
-    let (seen, sightings) = StdChannels::channel(Capacity::Unbounded);
-    let (gate, gated) = StdChannels::channel(Capacity::Unbounded);
+    let (seen, sightings) = TokioChannels::channel(Capacity::Unbounded);
+    let (gate, gated) = TokioChannels::channel(Capacity::Unbounded);
     let feed = shared::pin_all(
         &mut boot,
         HostConfig::builder().mailbox(Capacity::ONE).build(),
@@ -433,11 +433,11 @@ fn member(
 fn read(silo: &'static Pool, mut frames: Inbox) {
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
-            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+            poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
             tokio::spawn(async move {
                 let taken = Client::new(silo).receive(from, frame).await;
-                let _sender_gone = StdChannels::try_send(&receipt, taken);
+                let _sender_gone = TokioChannels::try_send(&receipt, taken);
             });
         }
     });
@@ -559,8 +559,8 @@ async fn pair_on(
         }
     };
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
-    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
     let mut left_etcd = connect_as(
         LEFT,
@@ -1095,7 +1095,7 @@ async fn earlier_incarnation() {
     )
     .await;
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_me, frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_me, frames) = TokioChannels::channel(Capacity::Unbounded);
     let (silo, boot, _sightings, _) = member(
         binding,
         THIRD,
@@ -1231,7 +1231,7 @@ async fn the_silos_topic_hears_silos_join_and_leave(#[future(awt)] etcd: Option<
 async fn heard_by_left(pair: &mut Pair, count: usize) -> Vec<Change> {
     let mut heard = Vec::new();
     while heard.len() < count {
-        let next = poll_fn(|cx| StdChannels::poll_recv(&mut pair.left.sightings, cx));
+        let next = poll_fn(|cx| TokioChannels::poll_recv(&mut pair.left.sightings, cx));
         let Ok(Some(presence)) = tokio::time::timeout(RESPONSE_TIMEOUT * 2, next).await else {
             break;
         };
@@ -1290,7 +1290,7 @@ async fn presence_its_topic_fails_to_take_is_published_again(
         return;
     };
     let gate = pair.left.gate.take().unwrap();
-    assert!(StdChannels::try_send(&gate, NoReply).is_ok());
+    assert!(TokioChannels::try_send(&gate, NoReply).is_ok());
     drop(gate);
     let expected = [Change::Joined(LEFT), Change::Joined(RIGHT)];
     let heard = heard_by_left(&mut pair, expected.len()).await;
@@ -1324,7 +1324,7 @@ async fn presence_leader(endpoint: &str, cluster: &str) -> KitPeer {
 async fn either(pair: &mut Pair) -> Presence<KitPeer> {
     poll_fn(|cx| {
         for sightings in [&mut pair.left.sightings, &mut pair.right.sightings] {
-            if let Poll::Ready(Some(presence)) = StdChannels::poll_recv(sightings, cx) {
+            if let Poll::Ready(Some(presence)) = TokioChannels::poll_recv(sightings, cx) {
                 return Poll::Ready(presence);
             }
         }
@@ -1562,7 +1562,7 @@ async fn drained_silos_are_not_fenced(#[future(awt)] etcd: Option<EtcdServer>) {
 async fn sighting(sightings: &mut Sightings) -> Presence<KitPeer> {
     tokio::time::timeout(
         Duration::from_secs(30),
-        poll_fn(|cx| StdChannels::poll_recv(sightings, cx)),
+        poll_fn(|cx| TokioChannels::poll_recv(sightings, cx)),
     )
     .await
     .unwrap()

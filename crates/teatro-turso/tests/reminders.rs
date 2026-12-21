@@ -74,8 +74,8 @@ use teatro_silo::conformance::KitLink;
 use teatro_silo::conformance::KitPeer;
 use teatro_silo::local;
 use teatro_silo::shared;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 use teatro_tokio::TokioLocal;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
@@ -416,16 +416,16 @@ struct Started {
 
 /// Stops the firings of a silo when dropped.
 struct Reminding {
-    _stop: <StdChannels as Channels>::Sender<()>,
+    _stop: <TokioChannels as Channels>::Sender<()>,
 }
 
 impl Started {
     /// Deliver the silo's reminders until the returned value drops.
     fn remind(&mut self) -> Reminding {
         let firings = self.firings.take().unwrap();
-        let (stop, mut stopped) = StdChannels::channel::<()>(Capacity::ONE);
+        let (stop, mut stopped) = TokioChannels::channel::<()>(Capacity::ONE);
         let shutdown = async move {
-            let _stopped = poll_fn(|cx| StdChannels::poll_recv(&mut stopped, cx)).await;
+            let _stopped = poll_fn(|cx| TokioChannels::poll_recv(&mut stopped, cx)).await;
         };
         let silo = self.silo;
         let run: SendTask = Box::pin(firings.run(silo, shutdown));

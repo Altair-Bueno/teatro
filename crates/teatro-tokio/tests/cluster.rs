@@ -64,8 +64,8 @@ use teatro_silo::conformance::KitPeer;
 use teatro_silo::conformance::KitReceipt;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 use tracing::Instrument as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -187,7 +187,7 @@ teatro_silo::routes!(Pool {
 });
 
 type Frames = KitFrames<Tokio>;
-type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
+type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
 
 /// A silo of the pool, not yet started, sharing the store and directory
 /// backend of `shared` when given.
@@ -240,11 +240,11 @@ fn member(
 fn read(silo: &'static Pool, mut frames: Inbox) {
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
-            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+            poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
             tokio::spawn(async move {
                 let taken = Client::new(silo).receive(from, frame).await;
-                let _sender_gone = StdChannels::try_send(&receipt, taken);
+                let _sender_gone = TokioChannels::try_send(&receipt, taken);
             });
         }
     });
@@ -254,8 +254,8 @@ fn read(silo: &'static Pool, mut frames: Inbox) {
 /// tallies.
 fn pool(left_hosts: bool, right_hosts: bool) -> (Client<Pool>, Client<Pool>) {
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
-    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
     let (left, left_boot) = member(binding.clone(), LEFT, left_hosts, None, peers());
     let (right, right_boot) = member(binding, RIGHT, right_hosts, Some(left), peers());
@@ -320,7 +320,7 @@ async fn replies_carry_the_trace_context_of_their_call() {
         flags: 1,
     });
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_left, mut left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_left, mut left_frames) = TokioChannels::channel(Capacity::Unbounded);
     let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)]);
     let _running = boot.start(silo).unwrap();
     let mut buf = [0; 16];
@@ -343,7 +343,7 @@ async fn replies_carry_the_trace_context_of_their_call() {
         peer: None,
     };
     assert!(Client::new(silo).receive(LEFT, call).await.is_ok());
-    let answered = poll_fn(|cx| StdChannels::poll_recv(&mut left_frames, cx));
+    let answered = poll_fn(|cx| TokioChannels::poll_recv(&mut left_frames, cx));
     let (Receive { frame, .. }, _) = tokio::time::timeout(Duration::from_secs(2), answered)
         .await
         .unwrap()
@@ -376,7 +376,7 @@ async fn send_grains_have_one_activation_across_silos() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_with_local_messages_from_other_silos_get_no_reply() {
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_left, mut left_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_left, mut left_frames) = TokioChannels::channel(Capacity::Unbounded);
     let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)]);
     let _running = boot.start(silo).unwrap();
     let mut buf = [0; 16];
@@ -397,7 +397,7 @@ async fn calls_with_local_messages_from_other_silos_get_no_reply() {
         peer: None,
     };
     assert!(Client::new(silo).receive(LEFT, call).await.is_ok());
-    let answered = poll_fn(|cx| StdChannels::poll_recv(&mut left_frames, cx));
+    let answered = poll_fn(|cx| TokioChannels::poll_recv(&mut left_frames, cx));
     let (Receive { frame, .. }, _receipt) = tokio::time::timeout(Duration::from_secs(2), answered)
         .await
         .unwrap()

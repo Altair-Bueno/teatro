@@ -6,14 +6,14 @@ use teatro_bench::adapters::AsyncChannel;
 use teatro_bench::adapters::Emulated;
 use teatro_bench::adapters::Loole;
 use teatro_bench::bench_channels;
-use teatro_tokio::StdChannels;
+use teatro_tokio::TokioChannels;
 
 teatro_bench::use_jemalloc!();
 
 fn main() {
     let config = BenchConfig::from_env();
     let mut criterion = config.criterion();
-    bench_channels::<StdChannels>(&mut criterion, "std", &config);
+    bench_channels::<TokioChannels>(&mut criterion, "tokio", &config);
     bench_channels::<Emulated<AsyncChannel>>(
         &mut criterion,
         "async_channel_emulated_reserve",

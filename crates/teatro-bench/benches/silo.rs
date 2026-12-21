@@ -69,7 +69,7 @@ macro_rules! flavour {
             use teatro_silo::TopicHosts;
             use teatro_silo::$flavor;
             use teatro_tokio::MemoryStores;
-            use teatro_tokio::StdChannels;
+            use teatro_tokio::TokioChannels;
             use teatro::$handle;
 
 
@@ -139,7 +139,7 @@ macro_rules! flavour {
             impl teatro::Virtual for Echo {}
 
 
-            type Sink = <StdChannels as teatro_silo::Channels>::Sender<()>;
+            type Sink = <TokioChannels as teatro_silo::Channels>::Sender<()>;
             type ListenerCx = teatro_silo::Cx<Node, ListenerApi>;
 
             impl $handle<Listen, ListenerCx> for Listener {
@@ -164,7 +164,7 @@ macro_rules! flavour {
                     _: Heard,
                     cx: &mut ListenerCx,
                 ) -> impl Future<Output = Result<(), NoReply>> {
-                    let _receiver_gone = StdChannels::try_send(&cx.silo().sink, ());
+                    let _receiver_gone = TokioChannels::try_send(&cx.silo().sink, ());
                     ready(Ok(()))
                 }
             }
@@ -260,15 +260,15 @@ macro_rules! flavour {
                 assert_eq!(asked.reply().await, Ok(()));
             }
 
-            async fn heard(receiver: &mut <StdChannels as teatro_silo::Channels>::Receiver<()>, n: usize) {
+            async fn heard(receiver: &mut <TokioChannels as teatro_silo::Channels>::Receiver<()>, n: usize) {
                 for _ in 0..n {
-                    let received = core::future::poll_fn(|cx| StdChannels::poll_recv(receiver, cx)).await;
+                    let received = core::future::poll_fn(|cx| TokioChannels::poll_recv(receiver, cx)).await;
                     assert_eq!(received, Some(()));
                 }
             }
 
             fn delivery(criterion: &mut Criterion, config: &BenchConfig, binding: &$binding, env: &$env) {
-                let (sink, receiver) = StdChannels::channel::<()>(Capacity::Unbounded);
+                let (sink, receiver) = TokioChannels::channel::<()>(Capacity::Unbounded);
                 let node = start_node(binding.clone(), sink);
                 let client = Client::new(node);
 
@@ -322,7 +322,7 @@ macro_rules! flavour {
                 let mut fanout = criterion.benchmark_group(concat!("fanout/", $name));
                 fanout.measurement_time(config.measurement_time);
                 for &subscribers in &config.subscribers {
-                    let (sink, mut receiver) = StdChannels::channel::<()>(Capacity::Unbounded);
+                    let (sink, mut receiver) = TokioChannels::channel::<()>(Capacity::Unbounded);
                     let node = start_node(binding.clone(), sink);
                     let client = Client::new(node);
                     $drive(env, binding, async {

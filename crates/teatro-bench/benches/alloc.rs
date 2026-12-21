@@ -31,8 +31,8 @@ use teatro_bench::report::table;
 use teatro_bench::topic;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 
 #[global_allocator]
 static ALLOCATOR: Alloc = Alloc;
@@ -234,7 +234,7 @@ async fn publish_all(
 fn topic(config: &BenchConfig, rows: &mut Vec<Row>) {
     for &subscribers in &config.subscribers {
         let runtime = multi_thread(config.workers.get());
-        let (sink, inbox) = StdChannels::channel::<()>(Capacity::Unbounded);
+        let (sink, inbox) = TokioChannels::channel::<()>(Capacity::Unbounded);
         let client = topic::start(Tokio::new(runtime.handle().clone()), sink);
         let members = u32::try_from(subscribers).unwrap();
         let publishes = (config.allocation_messages / u64::from(members)).max(1);

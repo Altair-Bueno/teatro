@@ -67,8 +67,8 @@ use teatro_silo::conformance::KitPeer;
 use teatro_silo::conformance::KitReceipt;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 use tokio::task::JoinHandle;
 
 type Peers = Silos<KitPeer>;
@@ -216,7 +216,7 @@ teatro_silo::routes!(Pool {
 });
 
 type Frames = KitFrames<Tokio>;
-type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
+type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
 
 async fn connect(me: KitPeer, endpoint: &str, cluster: &str) -> Etcd {
     let etcd = EtcdConfig::builder()
@@ -310,11 +310,11 @@ fn member(
 fn read(silo: &'static Pool, mut frames: Inbox) {
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
-            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+            poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
             tokio::spawn(async move {
                 let taken = Client::new(silo).receive(from, frame).await;
-                let _sender_gone = StdChannels::try_send(&receipt, taken);
+                let _sender_gone = TokioChannels::try_send(&receipt, taken);
             });
         }
     });
@@ -391,8 +391,8 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
     };
     let cluster = String::from("topics");
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
-    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
     let left_etcd = connect(LEFT, server.endpoint(), &cluster).await;
     let right_etcd = connect(RIGHT, server.endpoint(), &cluster).await;

@@ -65,8 +65,8 @@ use teatro_silo::conformance::KitPeer;
 use teatro_silo::conformance::KitReceipt;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 use tokio::task::JoinHandle;
 
 /// Numbers said on channels keyed by number.
@@ -320,7 +320,7 @@ teatro_silo::routes!(Pool {
 });
 
 type Frames = KitFrames<Tokio>;
-type Inbox = <StdChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
+type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;
 
 /// A host of pinned grains `shared` already started, or new ones.
 fn share<I: GrainInterface>(
@@ -486,11 +486,11 @@ fn member(
 fn read(silo: &'static Pool, mut frames: Inbox) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
-            poll_fn(|cx| StdChannels::poll_recv(&mut frames, cx)).await
+            poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
             tokio::spawn(async move {
                 let taken = Client::new(silo).receive(from, frame).await;
-                let _sender_gone = StdChannels::try_send(&receipt, taken);
+                let _sender_gone = TokioChannels::try_send(&receipt, taken);
             });
         }
     })
@@ -499,8 +499,8 @@ fn read(silo: &'static Pool, mut frames: Inbox) -> JoinHandle<()> {
 /// Two started silos.
 fn pool() -> (Client<Pool>, Client<Pool>) {
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
-    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
     let (left, left_boot) = member(binding.clone(), LEFT, Role::Whole, None, peers());
     let (right, right_boot) = member(binding, RIGHT, Role::Whole, Some(left), peers());
@@ -603,8 +603,8 @@ async fn grains_hear_silos_join_and_leave() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_pass_items_on_to_types_of_subscriber_they_do_not_know() {
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
-    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
 
     let (old, old_boot) = member(binding.clone(), RIGHT, Role::Streaming, None, peers());
@@ -663,9 +663,9 @@ async fn items_their_subscriber_always_fails_are_dropped_in_the_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn items_published_while_no_silo_runs_their_subscribers_arrive_later() {
     let binding = Tokio::new(tokio::runtime::Handle::current());
-    let (to_left, left_frames) = StdChannels::channel(Capacity::Unbounded);
-    let (to_right, right_frames) = StdChannels::channel(Capacity::Unbounded);
-    let (to_third, third_frames) = StdChannels::channel(Capacity::Unbounded);
+    let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let (to_third, third_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || {
         vec![
             (LEFT, to_left.clone()),

@@ -22,7 +22,7 @@ use tokio::sync::mpsc::Sender;
 /// nothing until it is used.
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
-pub struct StdChannels(());
+pub struct TokioChannels(());
 
 /// The largest capacity of a tokio channel: the permit limit of tokio's
 /// semaphore, `usize::MAX >> 3`, above which `mpsc::channel` panics.
@@ -32,7 +32,7 @@ async fn reserve<T>(sender: &Sender<T>) -> Option<Permit<'_, T>> {
     sender.reserve().await.ok()
 }
 
-impl Channels for StdChannels {
+impl Channels for TokioChannels {
     type Sender<T: 'static> = Sender<T>;
     type Receiver<T: 'static> = Receiver<T>;
     type Permit<'a, T: 'static> = Permit<'a, T>;
@@ -87,7 +87,7 @@ impl Channels for StdChannels {
     }
 }
 
-impl SendChannels for StdChannels {
+impl SendChannels for TokioChannels {
     fn reserve_send<T: Send + 'static>(
         sender: &Self::Sender<T>,
     ) -> impl Future<Output = Option<Self::Permit<'_, T>>> + Send {

@@ -35,15 +35,15 @@ use teatro_silo::Standalone;
 use teatro_silo::TimerHosts;
 use teatro_silo::TimersConfig;
 use teatro_silo::shared;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 
 teatro_bench::use_jemalloc!();
 
 const BINDING: &str = "tokio_multi_thread";
 
-type Sink = <StdChannels as teatro_silo::Channels>::Sender<()>;
-type Inbox = <StdChannels as teatro_silo::Channels>::Receiver<()>;
+type Sink = <TokioChannels as teatro_silo::Channels>::Sender<()>;
+type Inbox = <TokioChannels as teatro_silo::Channels>::Receiver<()>;
 
 #[teatro::interface(
     name = "bench.ticks",
@@ -75,7 +75,7 @@ impl<C> Handle<Tick, C> for Ticks {
         _: Tick,
         _: &mut C,
     ) -> impl Future<Output = Result<u32, Infallible>> + Send {
-        let _receiver_gone = StdChannels::try_send(&self.sink, ());
+        let _receiver_gone = TokioChannels::try_send(&self.sink, ());
         ready(Ok(0))
     }
 }
@@ -137,7 +137,7 @@ async fn stop_all(client: Client<Node>, names: &[&'static str]) {
 
 async fn ticked(inbox: &mut Inbox, count: usize) {
     for _ in 0..count {
-        let tick = poll_fn(|cx| StdChannels::poll_recv(inbox, cx)).await;
+        let tick = poll_fn(|cx| TokioChannels::poll_recv(inbox, cx)).await;
         assert_eq!(tick, Some(()));
     }
 }
@@ -148,7 +148,7 @@ fn timers(criterion: &mut Criterion, config: &BenchConfig) {
         .enable_all()
         .build()
         .unwrap();
-    let (sink, inbox) = StdChannels::channel::<()>(Capacity::Unbounded);
+    let (sink, inbox) = TokioChannels::channel::<()>(Capacity::Unbounded);
     let mut boot = Boot::new();
     let node: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::new(runtime.handle().clone()),

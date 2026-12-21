@@ -44,8 +44,8 @@ use teatro_silo::TopicConfig;
 use teatro_silo::TopicHosts;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStores;
-use teatro_tokio::StdChannels;
 use teatro_tokio::Tokio;
+use teatro_tokio::TokioChannels;
 
 pub enum Chatter {}
 
@@ -89,8 +89,8 @@ impl Grain for Listener {
 
 impl Virtual for Listener {}
 
-pub type Sink = <StdChannels as teatro_silo::Channels>::Sender<()>;
-pub type Inbox = <StdChannels as teatro_silo::Channels>::Receiver<()>;
+pub type Sink = <TokioChannels as teatro_silo::Channels>::Sender<()>;
+pub type Inbox = <TokioChannels as teatro_silo::Channels>::Receiver<()>;
 type ListenerCx = teatro_silo::Cx<Node, ListenerApi>;
 
 impl Handle<Listen, ListenerCx> for Listener {
@@ -114,7 +114,7 @@ impl Handle<Heard, ListenerCx> for Listener {
         _: Heard,
         cx: &mut ListenerCx,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        let _receiver_gone = StdChannels::try_send(&cx.silo().sink, ());
+        let _receiver_gone = TokioChannels::try_send(&cx.silo().sink, ());
         ready(Ok(()))
     }
 }
@@ -169,7 +169,7 @@ pub fn start(binding: Tokio, sink: Sink) -> Client<Node> {
 
 pub async fn heard(inbox: &mut Inbox, count: usize) {
     for _ in 0..count {
-        let received = poll_fn(|cx| StdChannels::poll_recv(inbox, cx)).await;
+        let received = poll_fn(|cx| TokioChannels::poll_recv(inbox, cx)).await;
         assert_eq!(received, Some(()));
     }
 }
