@@ -71,12 +71,13 @@
 //! idle timeout does: each handles what was already queued, saves its
 //! deferred turns and ends. Meanwhile its activators start nothing new. In
 //! a cluster, messages to virtual grains, including those that the last
-//! queued turns send, go to the silo holding each grain once known, after
-//! its activation here ended; their senders wait for that, or until their
-//! deadline when no other silo may host the grain. A standalone silo hands
-//! them back undelivered. Pinned and stateless grains keep
-//! running, so stores stay reachable for the last saves. Stop the executor
-//! once the drain returns.
+//! queued turns send, go to the silo holding each grain once known; those
+//! for an activation still retiring are taken in and sent on, in order,
+//! once it ended. Senders wait until their deadline when no other silo may
+//! host the grain. A standalone silo hands them back undelivered. Pinned
+//! and stateless grains keep running, so stores stay reachable for the
+//! last saves. Stop the executor once the drain returns: by then what it
+//! took in has left the silo.
 //!
 //! What becomes of a virtual grain's state depends on its store. Silos that
 //! share the store, such as those opening one NATS key-value bucket, hand
@@ -138,6 +139,9 @@ pub use activation::shared;
 pub use activator::Activator;
 pub use activator::ActivatorApi;
 pub use activator::Drain;
+pub use activator::DrainReport;
+pub use activator::DrainReporter;
+pub use activator::DrainReports;
 pub use activator::Evict;
 pub use activator::Fence;
 pub use activator::Relocated;

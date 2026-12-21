@@ -703,22 +703,27 @@ impl<S: Silo> Running<S> {
     /// A silo in a cluster sends messages to them, from its own grains and
     /// from other silos, to the silo holding the grain, asking the
     /// directory where that is without claiming the grain. A message for an
-    /// activation still retiring waits until it ended, then goes to the
-    /// grain's next activation on another silo; at most a mailbox's worth
-    /// of senders wait so per grain, and the others ask again. While no
-    /// other silo may host the grain, its senders ask again until their
-    /// message's deadline, then fail as for a fenced silo. Callers thus see
-    /// a pause, not an error. A standalone silo has nowhere to send them,
-    /// and hands them back undelivered.
+    /// activation still retiring, its own last turns' messages to its grain
+    /// included, is taken in at once, as many as the grain's mailbox holds
+    /// (the senders of the others ask again); once the activation ended,
+    /// the drain sends them on, in the order they came, to the grain's next
+    /// activation on another silo. While no other silo may host the grain,
+    /// its senders ask again until their message's deadline, then fail as
+    /// for a fenced silo. Callers thus see a pause, not an error. A
+    /// standalone silo has nowhere to send them, and hands them back
+    /// undelivered.
     ///
-    /// Resolves once every such activation ended. Pinned and stateless
-    /// grains keep running, so that the last saves reach their stores.
-    /// A silo in a cluster withdraws its advertisements as the drain
-    /// starts, keeps renewing its lease while activations retire, and ends
-    /// the lease once they did, so other silos may take its grains at once.
-    /// Draining again waits for the same activations. Bound the wait by
-    /// racing it against a timer: dropping the future leaves the
-    /// activations retiring.
+    /// Resolves once every such activation ended, every message taken in
+    /// for them was handed to the link of the silo holding the grain next,
+    /// or given up, and no sender waits for the directory to say where a
+    /// grain lives. Pinned and stateless grains keep running, so that the
+    /// last saves reach their stores. A silo in a cluster withdraws its
+    /// advertisements as the drain starts, keeps renewing its lease while
+    /// activations retire, and ends the lease once they did, so other silos
+    /// may take its grains at once. Draining again waits for the same
+    /// activations. Bound the wait by racing it against a timer: dropping
+    /// the future leaves the activations retiring, and drops the messages
+    /// taken in for them.
     ///
     /// The future is not `Send`: await it where the silo was built, or in
     /// the program's main task.

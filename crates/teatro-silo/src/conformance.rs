@@ -4385,17 +4385,18 @@ fn tuned_cluster<H: Harness>(
     saves: Option<SaveGate<H::Binding>>,
     hold: Option<KitHold<H::Binding>>,
 ) -> Pair<H::Binding> {
-    let gates = (saves, hold, None, None, None);
+    let gates = (saves, (hold, None), None, None, None);
     steered_cluster::<H>(binding, roles, idle, config, tuning, gates)
 }
 
 /// The gates of [`steered_cluster`]: where the counters' store holds saves,
-/// where the links of [`LEFT`] hold its calls, how [`RIGHT`] reads the
-/// frames from [`LEFT`], where the directory of [`RIGHT`] holds claims, and
-/// where the spawner of [`RIGHT`] holds tasks, each when given.
+/// where the links of [`LEFT`], then those of [`RIGHT`], hold their calls
+/// and one-way frames, how [`RIGHT`] reads the frames from [`LEFT`], where
+/// the directory of [`RIGHT`] holds claims, and where the spawner of
+/// [`RIGHT`] holds tasks, each when given.
 type Gates<B> = (
     Option<SaveGate<B>>,
-    Option<KitHold<B>>,
+    (Option<KitHold<B>>, Option<KitHold<B>>),
     Option<Steer<B>>,
     Option<SaveGate<B>>,
     Option<SpawnGate<B>>,
@@ -4409,7 +4410,7 @@ fn steered_cluster<H: Harness>(
     idle: Option<Duration>,
     config: ClusterConfig,
     tuning: Tuning,
-    (saves, hold, steer, claims, spawns): Gates<H::Binding>,
+    (saves, (hold, right_hold), steer, claims, spawns): Gates<H::Binding>,
 ) -> Pair<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
@@ -4437,7 +4438,7 @@ fn steered_cluster<H: Harness>(
         (saves, None, None),
     );
     let joint = Joint {
-        hold: None,
+        hold: right_hold,
         ..joint
     };
     let gates = (None, claims, spawns);
@@ -4920,52 +4921,61 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
 
 /// A drain returns only once every sender waiting on the draining silo for
 /// a grain's next location was answered and sent on, so that stopping the
-/// executor once it returned loses none of them.
+/// executor once it returned loses none of them: here the links of the
+/// draining silo refuse every frame from the moment the drain returned.
 pub async fn drains_return_once_their_waiting_senders_are_answered<H: Harness>(
     binding: H::Binding,
 ) {
-    let (left, right, running) = draining_cluster::<H>(
-        binding.clone(),
-        Role::Host,
-        Role::Host,
-        None,
-        ClusterConfig::default(),
-    );
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (sever, mut severed) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let gates = (None, (None, Some(hold)), None, None, None);
+    let roles = (Role::Host, Role::Host);
+    let config = ClusterConfig::default();
+    let (left, right, running) =
+        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
     let (left, right) = (Client::new(left), Client::new(right));
-    advertised(&binding, left).await;
-    let key = 49;
-    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
-    assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
-    let busy = right
-        .request_local(
-            &GrainId::<CounterApi>::new(key),
-            Busy { duration: RETIRING },
+    let deciding = pin!(async move {
+        let mut cut = false;
+        while let Some(decide) = <H::Binding as Binding>::Channels::recv(&mut decisions).await {
+            cut |= <H::Binding as Binding>::Channels::try_recv(&mut severed).is_some();
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, !cut);
+        }
+    });
+    let scenario = pin!(async {
+        advertised(&binding, left).await;
+        let key = 49;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+        let busy = right
+            .request_local(
+                &GrainId::<CounterApi>::new(key),
+                Busy { duration: RETIRING },
+            )
+            .await
+            .ok();
+        let (asked, ()) = join(
+            async {
+                binding.sleep(RETIRING / 4).await;
+                ask::<_, CounterApi, _>(left, key, Add(1)).await
+            },
+            async {
+                binding.sleep(RETIRING / 8).await;
+                running.drain().await;
+                let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+            },
         )
-        .await
-        .ok();
-    let asking = pin!(async {
-        binding.sleep(RETIRING / 4).await;
-        ask::<_, CounterApi, _>(left, key, Add(1)).await
+        .await;
+        assert_eq!(reply(busy).await, Ok(()));
+        assert_eq!(
+            asked,
+            Ok(6),
+            "the drain returned while a sender still waited for the grain's next location"
+        );
+        assert!(settles_at(&binding, left, key, 6).await);
     });
-    let draining = pin!(async {
-        binding.sleep(RETIRING / 8).await;
-        running.drain().await;
-    });
-    let answered_first = match select(asking, draining).await {
-        Either::Left((asked, draining)) => {
-            draining.await;
-            asked == Ok(6)
-        }
-        Either::Right(((), asking)) => {
-            let _answered_late = asking.await;
-            false
-        }
+    let Either::Left(((), _)) = select(scenario, deciding).await else {
+        unreachable!("the links of the draining silo outlive the scenario");
     };
-    assert_eq!(reply(busy).await, Ok(()));
-    assert!(
-        answered_first,
-        "the drain returned while a sender still waited for the grain's next location"
-    );
 }
 
 /// A grain's last turn on a draining silo that sends to the grain itself
@@ -5676,7 +5686,7 @@ async fn handing_over<H: Harness>(
         None,
         config,
         tuning,
-        (None, None, Some(steer), None, None),
+        (None, (None, None), Some(steer), None, None),
     );
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -6124,7 +6134,7 @@ pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H
         entered,
         release: released,
     };
-    let gates = (None, None, None, Some(claims), None);
+    let gates = (None, (None, None), None, Some(claims), None);
     let roles = (Role::Host, Role::Host);
     let (left, silo, running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
@@ -6578,7 +6588,7 @@ async fn succession<H: Harness>(
         entered: spawn_entered,
         release: spawn_released,
     };
-    let gates = (Some(saves), None, None, Some(claims), Some(spawns));
+    let gates = (Some(saves), (None, None), None, Some(claims), Some(spawns));
     let roles = (Role::Host, Role::Host);
     let (left, right, running) =
         steered_cluster::<H>(binding.clone(), roles, Some(IDLE), config, tuning, gates);
@@ -8392,6 +8402,8 @@ macro_rules! conformance_tests {
             draining_the_last_host_fails_only_at_the_deadline,
             one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it,
             callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline,
+            drains_return_once_their_waiting_senders_are_answered,
+            last_turns_sending_to_their_own_grain_reach_its_next_activation,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             silos_that_lose_their_lease_fence_their_grains,
@@ -8479,10 +8491,6 @@ macro_rules! conformance_tests {
                 "open: the directory's answer to a claim goes through the spawner, which drops it when full",
             calls_refused_while_the_spawner_is_full_are_answered =>
                 "open: a refused call's answer goes through the spawner, which drops it when full",
-            drains_return_once_their_waiting_senders_are_answered =>
-                "open: a drain returns before senders waiting for a grain's next location were sent on (drain lane D2)",
-            last_turns_sending_to_their_own_grain_reach_its_next_activation =>
-                "open: a last turn sending to its own retiring grain waits until its deadline (drain lane D2)",
             timers_whose_due_finds_their_silo_drained_still_fire =>
                 "open: a Due the clock cannot deliver is never sent again (reminder lane 4)",
             calls_are_answered_only_to_their_sender =>

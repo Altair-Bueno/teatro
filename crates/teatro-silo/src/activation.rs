@@ -190,7 +190,7 @@ macro_rules! flavor {
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
             use super::{ACTIVATED, Batch, Fenced, Fencing, Unfenced, Watch};
-            use crate::activator::{Activator, Drain, Mode, Retired};
+            use crate::activator::{Activator, Drain, DrainReport, Mode, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::cluster::{CodecOf, Serves};
             use crate::config::{Deferral, HostConfig, Locating, PoolConfig};
@@ -237,19 +237,22 @@ macro_rules! flavor {
                 .await;
             }
 
-            /// Drain the activator of `I`: see
-            /// [`Running::drain`](crate::Running::drain).
+            /// Drain the activator of `I`, handing what reached its grains
+            /// while their activations retired on to their next
+            /// activations: see [`Running::drain`](crate::Running::drain).
             async fn drain<I, S>(silo: &'static S)
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
                 $($reach)*
+                $($handback)*
             {
                 let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
                     return;
                 };
                 let (done, finished) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let mut msg = Drain::<S> { done };
+                let (report, mut reports) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+                let mut msg = Drain::<I, S, Mail<I, S>> { done, report };
                 loop {
                     let until = delivery::until(silo, None);
                     let offered =
@@ -263,7 +266,48 @@ macro_rules! flavor {
                         Err(refused) => msg = refused,
                     }
                 }
-                crate::host::finished::<S>(finished).await;
+                let mut finished = pin!(crate::host::finished::<S>(finished).fuse());
+                let mut handing = FuturesUnordered::new();
+                let mut reading = true;
+                loop {
+                    let next = poll_fn(|cx| {
+                        if reading
+                            && let Poll::Ready(report) = ChannelsOf::<S>::poll_recv(&mut reports, cx)
+                        {
+                            return Poll::Ready(Some(report));
+                        }
+                        while let Poll::Ready(Some(())) = handing.poll_next_unpin(cx) {}
+                        let ended = finished.is_terminated() || finished.as_mut().poll(cx).is_ready();
+                        if ended && !reading && handing.is_empty() {
+                            return Poll::Ready(None);
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+                    match next {
+                        Some(Some(DrainReport::Parked(key, inbox))) => {
+                            handing.push(hand_parked::<I, S>(silo, key, inbox));
+                        }
+                        Some(None) => reading = false,
+                        None => return,
+                    }
+                }
+            }
+
+            /// Hand the messages queued in `inbox` for the grain `key`,
+            /// while its activation retired from a draining silo, on to the
+            /// grain's next activation, one after the other, so that they
+            /// reach it in the order they were sent.
+            async fn hand_parked<I, S>(silo: &'static S, key: I::Key, mut inbox: Inbox<I, S, Mail<I, S>>)
+            where
+                I: GrainInterface<Key: Hash>,
+                S: Route<I>,
+                $($reach)*
+                $($handback)*
+            {
+                for envelope in leftovers::<I, S>(&mut inbox, None).await {
+                    delivery::hand_back::<I, S>(silo, key.clone(), alloc::vec![envelope]).await;
+                }
             }
 
             /// End an activation: refuse further requests, answer those
@@ -1006,7 +1050,6 @@ macro_rules! flavor {
                     ))
                 });
                 if mode == Mode::PerKey {
-                    boot.on_drain(drain::<I, S>);
                     boot.on_fence(fence::<I, S>);
                 }
                 boot.on_moved(Fingerprint::interface::<I>(), relocate::<I, S>);
@@ -1186,7 +1229,9 @@ macro_rules! flavor {
                 $($stored)*
                 $($handback)*
             {
-                activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config)
+                let host = activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config);
+                boot.on_drain(drain::<Of<G>, S>);
+                host
             }
 
             async fn run_stateless<G, S>(silo: &'static S, mut inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>)
