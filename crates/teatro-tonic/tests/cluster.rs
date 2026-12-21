@@ -679,7 +679,7 @@ fn localhost() -> TonicConfig {
 }
 
 fn listener() -> Listener {
-    Listener::bind(&localhost(), teatro_tokio::entropy).unwrap()
+    Listener::bind(&localhost(), teatro_tokio::seed().unwrap()).unwrap()
 }
 
 /// A silo known to its cluster as `me`, not yet started, sharing the store
@@ -1558,8 +1558,8 @@ mod tls {
         let trusted = authority();
         let (left_settings, right_settings) =
             (settings(&trusted, &trusted), settings(&trusted, &trusted));
-        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
-        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::seed().unwrap()).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::seed().unwrap()).unwrap();
         let victim = left_ear.me().clone();
         let to = right_ear.me().clone();
         let (left, left_boot) = node_with(victim.clone(), false, None, &left_settings);
@@ -1599,8 +1599,8 @@ mod tls {
             settings_for(&trusted, &trusted, None),
             settings(&trusted, &trusted),
         );
-        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
-        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::seed().unwrap()).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::seed().unwrap()).unwrap();
         let to = right_ear.me().clone();
         let (lost, mut heard) = unbounded_channel();
         let (left, left_boot) = build(
@@ -1631,8 +1631,8 @@ mod tls {
             senders: Senders::Named,
             ..settings(&trusted, &trusted)
         };
-        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
-        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::seed().unwrap()).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::seed().unwrap()).unwrap();
         let to = right_ear.me().clone();
         let (left, left_boot) = node_with(left_ear.me().clone(), false, None, &left_settings);
         let (right, right_boot) = node_with(to.clone(), true, None, &right_settings);
@@ -1654,8 +1654,8 @@ mod tls {
         let trusted = authority();
         let (left_settings, right_settings) =
             (settings(&trusted, &trusted), settings(&trusted, &trusted));
-        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
-        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::seed().unwrap()).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::seed().unwrap()).unwrap();
         let (to, holder) = (left_ear.me().clone(), right_ear.me().clone());
         let (left, left_boot) = node_with(to.clone(), false, None, &left_settings);
         let (right, right_boot) = node_with(holder.clone(), true, Some(left), &right_settings);
@@ -1669,7 +1669,7 @@ mod tls {
         assert_eq!(ask(left, 5, Bump { by: 1 }).await, Ok(1));
         let (lost, mut heard) = unbounded_channel();
         let (forger, forger_boot, forger_settings) = hostile(&trusted, holder, true, lost);
-        let forger_ear = Listener::bind(&forger_settings, teatro_tokio::entropy).unwrap();
+        let forger_ear = Listener::bind(&forger_settings, teatro_tokio::seed().unwrap()).unwrap();
         let elsewhere = forger_ear.me().clone();
         let _forger = serve(forger, forger_boot, forger_ear);
         let header = bump_frame(5).header;
@@ -1690,8 +1690,8 @@ mod tls {
     fn pair(trusted: &Authority, caller: &Authority) -> (Client<Node>, Client<Node>) {
         let left_settings = settings(trusted, caller);
         let right_settings = settings(trusted, trusted);
-        let left_ear = Listener::bind(&left_settings, teatro_tokio::entropy).unwrap();
-        let right_ear = Listener::bind(&right_settings, teatro_tokio::entropy).unwrap();
+        let left_ear = Listener::bind(&left_settings, teatro_tokio::seed().unwrap()).unwrap();
+        let right_ear = Listener::bind(&right_settings, teatro_tokio::seed().unwrap()).unwrap();
         assert!(right_ear.me().endpoint.starts_with("https://"));
         let (left, left_boot) = node_with(left_ear.me().clone(), false, None, &left_settings);
         let (right, right_boot) =

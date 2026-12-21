@@ -12,10 +12,12 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
+use teatro_silo::Domain;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
 use teatro_silo::ReplyReceiver;
 use teatro_silo::ReplySender;
+use teatro_silo::Seed;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
@@ -99,13 +101,14 @@ impl fmt::Debug for Listener {
 }
 
 impl Listener {
-    /// Listen where `settings` say, as a new incarnation drawn from
-    /// `entropy`.
+    /// Listen where `settings` say, as the incarnation `seed` fixes: one
+    /// no other silo and no other start of this one has, as long as each
+    /// draws a seed of its own.
     ///
     /// # Errors
     ///
     /// When the address cannot be bound.
-    pub fn bind(settings: &TonicConfig, entropy: fn() -> u64) -> io::Result<Self> {
+    pub fn bind(settings: &TonicConfig, seed: Seed) -> io::Result<Self> {
         let listener = std::net::TcpListener::bind(settings.bind)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -122,7 +125,7 @@ impl Listener {
             .clone()
             .unwrap_or_else(|| format!("{scheme}://{address}"));
         let reporter = HealthReporter::new();
-        let incarnation = entropy();
+        let incarnation = seed.mix(Domain::Incarnation, &[]);
         Ok(Self {
             socket: listener,
             me: Peer {

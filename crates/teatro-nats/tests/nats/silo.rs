@@ -398,7 +398,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         directory: settings,
         tallies: tally_host,
     } = plan;
-    let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
+    let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
         .await
         .unwrap();
     let me = listener.me().clone();

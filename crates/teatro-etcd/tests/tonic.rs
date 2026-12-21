@@ -261,7 +261,7 @@ async fn side(
     hosts: bool,
     shared: Option<&'static Node>,
 ) -> (&'static Node, Side) {
-    let listener = Listener::bind(&tonic_config(), teatro_tokio::entropy).unwrap();
+    let listener = Listener::bind(&tonic_config(), teatro_tokio::seed().unwrap()).unwrap();
     let me = listener.me().clone();
     let etcd = connect(&me, endpoint, cluster).await;
     let (silo, boot) = node(me.clone(), hosts, shared, etcd);

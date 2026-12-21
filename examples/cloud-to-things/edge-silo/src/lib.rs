@@ -140,7 +140,7 @@ impl EdgeSilo {
         units: Vec<(DeviceId, SimulatedUnit)>,
     ) -> Result<Self, StartError> {
         let seed = teatro_tokio::seed()?;
-        let listener = Listener::bind(&deployment.tonic, entropy)?;
+        let listener = Listener::bind(&deployment.tonic, seed)?;
         let me = listener.me().clone();
         let mut boot = Boot::new();
         boot.on_undelivered(Edge::report);

@@ -234,7 +234,7 @@ fn known() -> Known<TallyApi, Edge, LocalDelivery> {
 async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> Started {
     let nats = server.connect().await;
     let link = LinkConfig::default();
-    let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::entropy)
+    let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
         .await
         .unwrap();
     let me = listener.me().clone();

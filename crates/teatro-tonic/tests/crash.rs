@@ -204,7 +204,7 @@ fn tonic_config() -> TonicConfig {
 /// Start the silo `plan` describes on this runtime, serving its frames
 /// over gRPC until the runtime ends.
 async fn start(plan: Plan) -> Started {
-    let listener = Listener::bind(&tonic_config(), teatro_tokio::entropy).unwrap();
+    let listener = Listener::bind(&tonic_config(), teatro_tokio::seed().unwrap()).unwrap();
     let me = listener.me().clone();
     let cluster = ClusterConfig::builder().maybe_name(plan.name).build();
     let etcd = EtcdConfig::builder()

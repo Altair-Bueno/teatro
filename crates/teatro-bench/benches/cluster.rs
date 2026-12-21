@@ -306,7 +306,7 @@ fn start(
     let settings = TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .build();
-    let listener = Listener::bind(&settings, teatro_tokio::entropy).unwrap();
+    let listener = Listener::bind(&settings, teatro_tokio::seed().unwrap()).unwrap();
     let me = listener.me().clone();
     let config = || HostConfig::builder().location_ttl(None).build();
     let mut boot = Boot::new();

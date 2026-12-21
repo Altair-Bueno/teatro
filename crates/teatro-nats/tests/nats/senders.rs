@@ -25,6 +25,7 @@ use teatro_nats::ListenError;
 use teatro_nats::NatsListener;
 use teatro_nats::Parcel;
 use teatro_nats::Peer;
+use teatro_silo::Seed;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -318,7 +319,8 @@ async fn names_that_are_not_one_subject_token_are_refused(#[future(awt)] nats: O
     let Some(server) = nats else { return };
     for name in ["", "edge.7", "edge-*", ">", "edge 7"] {
         let settings = LinkConfig::builder().name(name).build();
-        let bound = NatsListener::bind(server.connect().await, Postcard, &settings, || 1).await;
+        let seed = Seed::from_bytes([1; 16]);
+        let bound = NatsListener::bind(server.connect().await, Postcard, &settings, seed).await;
         assert!(
             matches!(bound, Err(ListenError::Name)),
             "{name:?}: {bound:?}"

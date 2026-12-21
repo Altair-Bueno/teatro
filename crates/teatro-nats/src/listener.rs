@@ -14,10 +14,12 @@ use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
+use teatro_silo::Domain;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
 use teatro_silo::ReplyReceiver;
 use teatro_silo::ReplySender;
+use teatro_silo::Seed;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 
@@ -81,8 +83,10 @@ impl<D> fmt::Debug for NatsListener<D> {
 }
 
 impl<D: Decode<Parcel>> NatsListener<D> {
-    /// Listen on `nats` as a new incarnation drawn from `entropy` of the
-    /// silo named in `settings`, reading frames with `codec`.
+    /// Listen on `nats` as the silo named in `settings`, in the incarnation
+    /// `seed` fixes, reading frames with `codec`. The name and incarnation
+    /// are the silo's whole address, so every silo and every start of one
+    /// needs a seed of its own.
     ///
     /// # Errors
     ///
@@ -92,14 +96,14 @@ impl<D: Decode<Parcel>> NatsListener<D> {
         nats: Nats,
         codec: D,
         settings: &LinkConfig,
-        entropy: fn() -> u64,
+        seed: Seed,
     ) -> Result<Self, ListenError> {
         if !named(&settings.name) {
             return Err(ListenError::Name);
         }
         let me = Peer {
             name: settings.name.clone(),
-            incarnation: entropy(),
+            incarnation: seed.mix(Domain::Incarnation, &[]),
         };
         let serving = settings.serving;
         let frames = nats
