@@ -263,11 +263,20 @@ async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
 }
 
 /// Rather than looking among some of them only.
+///
+/// The silo is not renewed while a thousand advertisements are written, which
+/// takes longer than [`hasty`]'s three-second session on a loaded machine,
+/// and a silo whose session lapsed is rightly found nowhere: its session
+/// outlasts the test instead.
 #[rstest]
 #[tokio::test]
 async fn lookups_fail_among_more_silos_than_nats_hands_out(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
-    let (mut left, _right) = pair(&server).await;
+    let lasting = DirectoryConfig {
+        ttl_margin: Duration::from_secs(120),
+        ..hasty(1)
+    };
+    let mut left = join(server.connect().await, LEFT, &lasting).await;
     let any = Eligible::AnyKey;
     assert_eq!(left.advertise(1, any, LEASE).await, Ok(Ok(())));
     let jetstream = jetstream::new(server.connect().await);
