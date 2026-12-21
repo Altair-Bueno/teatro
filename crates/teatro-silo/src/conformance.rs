@@ -3645,6 +3645,81 @@ duplicate! {
     }
 }
 
+/// The gates of one silo of the suite's cluster: where its counters'
+/// store holds saves, where its view of the directory holds claims, and
+/// where its spawner holds tasks, each when given.
+type MemberGates<B> = (
+    Option<SaveGate<B>>,
+    Option<SaveGate<B>>,
+    Option<SpawnGate<B>>,
+);
+
+/// Where a [`HeldSpawner`] is told to hold the next task it is handed,
+/// tells that it holds one, and is let go.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
+pub struct SpawnGate<B: Binding> {
+    /// Each value asks to hold the next task.
+    pub holds: <B::Channels as Channels>::Receiver<()>,
+    /// Told as a task is held.
+    pub entered: <B::Channels as Channels>::Sender<()>,
+    /// Lets one held task through per value.
+    pub release: <B::Channels as Channels>::Receiver<()>,
+}
+
+/// The spawner of the suite's cluster silos: it starts each task it is
+/// handed on the binding, holding the next one, without starting any
+/// other meanwhile, each time its [`SpawnGate`] asks it to.
+#[derive(teatro::LocalDispatch)]
+pub struct HeldSpawner<B: Binding> {
+    gate: Option<SpawnGate<B>>,
+}
+
+impl<B: Binding> fmt::Debug for HeldSpawner<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldSpawner")
+            .field("gated", &self.gate.is_some())
+            .finish()
+    }
+}
+
+impl<B: Binding> HeldSpawner<B> {
+    /// A spawner holding tasks at `gate`, when given.
+    #[must_use]
+    pub const fn new(gate: Option<SpawnGate<B>>) -> Self {
+        Self { gate }
+    }
+}
+
+impl<B: Binding> Grain for HeldSpawner<B> {
+    type Interface = SpawnApi<LocalTask>;
+    type Error = crate::spawner::Refused;
+}
+
+impl<B: Binding> Pinned for HeldSpawner<B> {}
+
+impl<B: Binding + SpawnLocal>
+    LocalHandle<teatro::system::Spawn<LocalTask>, Cx<Kit<B>, SpawnApi<LocalTask>>>
+    for HeldSpawner<B>
+{
+    async fn handle(
+        &mut self,
+        teatro::system::Spawn(task): teatro::system::Spawn<LocalTask>,
+        cx: &mut Cx<Kit<B>, SpawnApi<LocalTask>>,
+    ) -> Result<(), crate::spawner::Refused> {
+        if let Some(gate) = &mut self.gate
+            && B::Channels::try_recv(&mut gate.holds).is_some()
+        {
+            let _test_gone = B::Channels::try_send(&gate.entered, ());
+            let _released_or_gone = B::Channels::recv(&mut gate.release).await;
+        }
+        cx.silo()
+            .binding()
+            .spawn_local(task)
+            .map_err(|_task| crate::spawner::Refused)
+    }
+}
+
 /// Where the reader of a frame tells its sender whether the silo took it,
 /// or why not.
 pub type KitReceipt<B> = <<B as Binding>::Channels as Channels>::Sender<Result<(), Declined>>;
@@ -3854,6 +3929,8 @@ struct Tuning {
     /// Whether each silo keeps the counters' saved state in a store of its
     /// own, rather than all silos sharing one.
     per_silo_stores: bool,
+    /// The mailbox of the silos' views of the directory.
+    directory: Capacity,
 }
 
 impl Tuning {
@@ -3865,7 +3942,13 @@ impl Tuning {
         ticks: TickLayout::Everywhere,
         delivery_attempts: Capacity::from_const(10),
         per_silo_stores: false,
+        directory: Capacity::Unbounded,
     };
+
+    /// The settings of the host of a silo's view of the directory.
+    fn views(&self) -> HostConfig {
+        HostConfig::builder().mailbox(self.directory).build()
+    }
 
     /// The settings of a silo tuned so: the suite's response timeout, and
     /// short waits between attempts to deliver a topic item.
@@ -3917,7 +4000,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         idle: Option<Duration>,
         shared: Option<&'static Self>,
         joint: &Joint<'_, B>,
-        (saves, claiming): (Option<SaveGate<B>>, Option<SaveGate<B>>),
+        (saves, claiming, spawns): MemberGates<B>,
     ) -> (&'static Self, Boot<Self>) {
         let Joint {
             wires,
@@ -3963,7 +4046,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             None => link,
         };
         let links = local::pin_all(&mut boot, config(), link);
-        let directory = local::pin_all(&mut boot, config(), HeldDirectory::<B>::new(me, claiming));
+        let views = tuning.views();
+        let directory = local::pin_all(&mut boot, views, HeldDirectory::<B>::new(me, claiming));
         let counters = HostConfig::builder()
             .idle(idle)
             .mailbox(tuning.tight.mailbox)
@@ -3988,9 +4072,10 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config: tuning.silo(),
-            spawner: local::spawner(
+            spawner: local::pin_all(
                 &mut boot,
                 HostConfig::builder().mailbox(tuning.tight.spawner).build(),
+                HeldSpawner::<B>::new(spawns),
             ),
             counters,
             counter_store,
@@ -4196,19 +4281,20 @@ fn tuned_cluster<H: Harness>(
     saves: Option<SaveGate<H::Binding>>,
     hold: Option<KitHold<H::Binding>>,
 ) -> Pair<H::Binding> {
-    let gates = (saves, hold, None, None);
+    let gates = (saves, hold, None, None, None);
     steered_cluster::<H>(binding, roles, idle, config, tuning, gates)
 }
 
 /// The gates of [`steered_cluster`]: where the counters' store holds saves,
 /// where the links of [`LEFT`] hold its calls, how [`RIGHT`] reads the
-/// frames from [`LEFT`], and where the directory of [`RIGHT`] holds claims,
-/// each when given.
+/// frames from [`LEFT`], where the directory of [`RIGHT`] holds claims, and
+/// where the spawner of [`RIGHT`] holds tasks, each when given.
 type Gates<B> = (
     Option<SaveGate<B>>,
     Option<KitHold<B>>,
     Option<Steer<B>>,
     Option<SaveGate<B>>,
+    Option<SpawnGate<B>>,
 );
 
 /// [`tuned_cluster`], [`RIGHT`] also reading the frames from [`LEFT`] as the
@@ -4219,7 +4305,7 @@ fn steered_cluster<H: Harness>(
     idle: Option<Duration>,
     config: ClusterConfig,
     tuning: Tuning,
-    (saves, hold, steer, claims): Gates<H::Binding>,
+    (saves, hold, steer, claims, spawns): Gates<H::Binding>,
 ) -> Pair<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
@@ -4244,13 +4330,14 @@ fn steered_cluster<H: Harness>(
         idle,
         None,
         &joint,
-        (saves, None),
+        (saves, None, None),
     );
     let joint = Joint {
         hold: None,
         ..joint
     };
-    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, (None, claims));
+    let gates = (None, claims, spawns);
+    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, gates);
     assert!(
         left_boot.start(l).is_ok(),
         "the binding refused a suite grain"
@@ -4888,7 +4975,7 @@ async fn handing_over<H: Harness>(
         None,
         config,
         tuning,
-        (None, None, Some(steer), None),
+        (None, None, Some(steer), None, None),
     );
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -5336,7 +5423,7 @@ pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H
         entered,
         release: released,
     };
-    let gates = (None, None, None, Some(claims));
+    let gates = (None, None, None, Some(claims), None);
     let roles = (Role::Host, Role::Host);
     let (left, silo, running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
@@ -5716,6 +5803,344 @@ pub async fn senders_wait_out_the_fence_of_the_silo_holding_their_grain<H: Harne
     assert_eq!(ask::<_, CounterApi, _>(left, 12, Activations).await, Ok(2));
 }
 
+/// How long a counter of the succession scenarios goes without a request
+/// before it retires.
+const IDLE: Duration = Duration::from_millis(20);
+
+/// The counter of the scenarios fenced while their activator waits, whose
+/// activation serves a queue meanwhile.
+const QUEUEING: u32 = 12;
+
+/// The counter the activator of the succession scenarios is about to
+/// claim when a fence lands.
+const UNCLAIMED: u32 = 71;
+
+/// What [`succession`] sets up: the suite's two hosts; where the test
+/// learns which save reached the counters' store, and lets each through;
+/// where it asks the spawner of [`RIGHT`] to hold its next task, learns
+/// that it holds one, and lets it go; and where it learns which claim
+/// reached the directory of [`RIGHT`], and lets each through.
+struct Succession<B: Binding> {
+    left: &'static Kit<B>,
+    right: &'static Kit<B>,
+    running: Running<Kit<B>>,
+    saves: Gated<B>,
+    holds: <B::Channels as Channels>::Sender<()>,
+    held: <B::Channels as Channels>::Receiver<()>,
+    unhold: <B::Channels as Channels>::Sender<()>,
+    claims: Gated<B>,
+}
+
+/// The suite's two hosts, with a lease that outlasts the scenario, fences
+/// that stop serving and senders that ask again within a few
+/// milliseconds; counters retiring after [`IDLE`] and deferring up to a
+/// hundred turns, their store holding at a [`SaveGate`]; [`RIGHT`] with a
+/// spawner whose mailbox holds `spawner` tasks and that holds them at a
+/// [`SpawnGate`], and a view of the directory whose mailbox holds
+/// `directory` requests and that holds its claims at a [`SaveGate`].
+async fn succession<H: Harness>(
+    binding: H::Binding,
+    (spawner, directory): (Capacity, Capacity),
+) -> Succession<H::Binding> {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .fence_margin(FENCE_MARGIN)
+        .fenced_retry(FENCE_MARGIN)
+        .build();
+    let tuning = Tuning {
+        tight: Tight {
+            spawner,
+            ..Tight::LOOSE
+        },
+        defer_turns: Capacity::from_const(100),
+        directory,
+        ..Tuning::LOOSE
+    };
+    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let (claim_entered, claiming) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (claim, claimed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let claims = SaveGate {
+        entered: claim_entered,
+        release: claimed,
+    };
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (spawn_entered, held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (unhold, spawn_released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered: spawn_entered,
+        release: spawn_released,
+    };
+    let gates = (Some(saves), None, None, Some(claims), Some(spawns));
+    let roles = (Role::Host, Role::Host);
+    let (left, right, running) =
+        steered_cluster::<H>(binding.clone(), roles, Some(IDLE), config, tuning, gates);
+    advertised(&binding, Client::new(left)).await;
+    Succession {
+        left,
+        right,
+        running,
+        saves: (entering, release),
+        holds,
+        held,
+        unhold,
+        claims: (claiming, claim),
+    }
+}
+
+/// A gate whose holder is gone: nothing reaches it, and nothing is let
+/// through.
+fn closed_gate<B: Binding>() -> Gated<B> {
+    let (_entered, entering) = B::Channels::channel(Capacity::ONE);
+    let (release, _released) = B::Channels::channel(Capacity::ONE);
+    (entering, release)
+}
+
+impl<B: Binding + SpawnLocal> Succession<B> {
+    /// Retire counter [`HELD`] after a deferred turn, and hold its
+    /// activation while it saves that turn, which holds the counters'
+    /// store.
+    async fn retire_held(&mut self) {
+        assert_eq!(
+            ask::<_, CounterApi, _>(Client::new(self.right), HELD, Note { n: 1 }).await,
+            Ok(1)
+        );
+        assert_eq!(
+            B::Channels::recv(&mut self.saves.0).await,
+            Some(HELD),
+            "the retiring activation never saved its deferred turn"
+        );
+    }
+
+    /// Make the spawner of [`RIGHT`], whose mailbox holds one task, hold a
+    /// task, and fill its mailbox, so that the next task waits for room.
+    async fn hold_the_spawner(&mut self) {
+        let idle = || -> LocalTask { Box::pin(async {}) };
+        let _held = B::Channels::try_send(&self.holds, ());
+        assert!(
+            crate::spawner::spawn_detached(self.right, idle()),
+            "the spawner took no task"
+        );
+        assert_eq!(
+            B::Channels::recv(&mut self.held).await,
+            Some(()),
+            "the spawner never held its task"
+        );
+        assert!(
+            crate::spawner::spawn_detached(self.right, idle()),
+            "the spawner had no room left"
+        );
+    }
+
+    /// Let the spawner of [`RIGHT`] go, and every save through.
+    fn release(self) -> Running<Kit<B>> {
+        let _let_go = B::Channels::try_send(&self.unhold, ());
+        drop(self.saves);
+        drop(self.claims);
+        self.running
+    }
+}
+
+/// A request that started an activation of [`HELD`] while the one before
+/// it was still saving, and while a fence landed: served by an activation
+/// started after the fence lifted when `lifted`, and served by none while
+/// the silo stays cut off from the directory. The activation started
+/// while the silo was fenced serves nothing: the counter is activated only
+/// twice, and stores only what its first activation saved when the fence
+/// stays.
+async fn started_while_fenced<H: Harness>(binding: H::Binding, spawning: bool, lifted: bool) {
+    let spawner = if spawning {
+        Capacity::ONE
+    } else {
+        Capacity::Unbounded
+    };
+    let capacities = (spawner, Capacity::Unbounded);
+    let mut succession = succession::<H>(binding.clone(), capacities).await;
+    let (left, right) = (Client::new(succession.left), Client::new(succession.right));
+    succession.retire_held().await;
+    if !lifted {
+        assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    }
+    if spawning {
+        succession.hold_the_spawner().await;
+    }
+    let fencer = succession.running.fencer();
+    let (added, _running) = join(ask::<_, CounterApi, _>(right, HELD, Add(1)), async {
+        binding.sleep(RESPONSE_TIMEOUT / 10).await;
+        fencer.fence();
+        binding.sleep(RESPONSE_TIMEOUT / 10).await;
+        succession.release()
+    })
+    .await;
+    if lifted {
+        assert_eq!(added, Ok(2), "the request was not served once");
+        assert!(
+            eventually(
+                &binding,
+                || async move { count(right, HELD).await == Ok(2) }
+            )
+            .await
+        );
+        assert_eq!(
+            ask::<_, CounterApi, _>(right, HELD, Activations).await,
+            Ok(2)
+        );
+    } else {
+        assert_eq!(added, Err(NoReply), "a fenced silo served the request");
+        binding.sleep(RESPONSE_TIMEOUT / 10).await;
+        assert_eq!(stored(right, HELD).await, Some(1));
+    }
+}
+
+/// An activation that the spawner starts only after a fence landed serves
+/// nothing, not even the request that started it, while the silo stays cut
+/// off from the directory.
+pub async fn activations_started_while_fenced_serve_nothing<H: Harness>(binding: H::Binding) {
+    started_while_fenced::<H>(binding, true, false).await;
+}
+
+/// A request that started an activation which the spawner starts only after
+/// a fence landed is served once, by the grain's next activation, once the
+/// fence lifted.
+pub async fn requests_that_started_activations_while_fenced_are_served_once<H: Harness>(
+    binding: H::Binding,
+) {
+    started_while_fenced::<H>(binding, true, true).await;
+}
+
+/// An activation following one that is still ending serves nothing once
+/// a fence landed, while the silo stays cut off from the directory.
+pub async fn activations_following_one_still_ending_serve_nothing_once_fenced<H: Harness>(
+    binding: H::Binding,
+) {
+    started_while_fenced::<H>(binding, false, false).await;
+}
+
+/// A request queued for an activation that follows one still ending when a
+/// fence lands is served once, by the grain's next activation, once the
+/// fence lifted; never by two activations at once.
+pub async fn requests_queued_behind_an_ending_activation_are_served_once_fenced<H: Harness>(
+    binding: H::Binding,
+) {
+    started_while_fenced::<H>(binding, false, true).await;
+}
+
+/// A fence that lands while the activator of counters waits for room at
+/// the spawner, when `spawning`, or at the directory, reaches the
+/// activations at once: the one running a turn serves nothing queued
+/// behind it, which the grain's next activation serves.
+async fn fenced_while_the_activator_waits<H: Harness>(binding: H::Binding, spawning: bool) {
+    let capacities = if spawning {
+        (Capacity::ONE, Capacity::Unbounded)
+    } else {
+        (Capacity::Unbounded, Capacity::ONE)
+    };
+    let mut succession = succession::<H>(binding.clone(), capacities).await;
+    let silo = succession.right;
+    let right = Client::new(silo);
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, QUEUEING, Add(1)).await,
+        Ok(1)
+    );
+    let counter = GrainId::<CounterApi>::new(QUEUEING);
+    let busy = RESPONSE_TIMEOUT / 2;
+    let started = binding.now();
+    let running = right
+        .request_local(&counter, Busy { duration: busy })
+        .await
+        .ok();
+    let mut surveyed = Vec::new();
+    for _ in 0..QUEUED {
+        assert!(right.post_local(&counter, Stash { n: 1 }).await.is_ok());
+        surveyed.push(right.request_local(&counter, Activations).await.ok());
+    }
+    let mut unjam = None;
+    let waiting: LocalTask = if spawning {
+        succession.retire_held().await;
+        succession.hold_the_spawner().await;
+        Box::pin(async move {
+            let _held = ask::<_, CounterApi, _>(right, HELD, Add(1)).await;
+        })
+    } else {
+        let (mut claiming, claimed) =
+            core::mem::replace(&mut succession.claims, closed_gate::<H::Binding>());
+        let jammed = async move {
+            assert_eq!(
+                <H::Binding as Binding>::Channels::recv(&mut claiming).await,
+                Some(CLAIMED),
+                "the claim never reached the directory"
+            );
+            let view = crate::cluster::directory(silo);
+            let locate = || Locate::new(Fingerprint::interface::<CounterApi>(), 1, counter_key(0));
+            while view.is_some_and(|view| {
+                view.try_deliver(silo, (), locate(), |key, msg| {
+                    Envelope::message(key, msg, crate::host::Sink::ignore(), None)
+                })
+                .is_ok()
+            }) {}
+            let _unclaimed = ask::<_, CounterApi, _>(right, UNCLAIMED, Add(1)).await;
+        };
+        unjam = Some(claimed);
+        Box::pin(async move {
+            let _claimed = join(ask::<_, CounterApi, _>(right, CLAIMED, Add(1)), jammed).await;
+        })
+    };
+    let fencer = succession.running.fencer();
+    let saves = core::mem::replace(&mut succession.saves, closed_gate::<H::Binding>());
+    let (_waited, _running) = join(waiting, async {
+        binding.sleep(Duration::from_millis(10)).await;
+        drop(saves);
+        assert!(
+            binding.now() < started + busy,
+            "the busy turn ended before the fence"
+        );
+        fencer.fence();
+        binding.sleep(busy).await;
+        drop(unjam);
+        succession.release()
+    })
+    .await;
+    assert_eq!(reply(running).await, Ok(()));
+    let mut served = Vec::new();
+    for asked in surveyed {
+        served.push(reply(asked).await);
+    }
+    assert_eq!(
+        served,
+        [Ok(2), Ok(2), Ok(2), Ok(2)],
+        "which activation served each"
+    );
+    let total = 1 + QUEUED;
+    assert!(
+        eventually(&binding, || async move {
+            count(right, QUEUEING).await == Ok(total)
+        })
+        .await
+    );
+}
+
+/// A fence that lands while the activator waits for room at the spawner
+/// reaches the activations at once.
+pub async fn fences_reach_activations_while_their_activator_waits_for_the_spawner<H: Harness>(
+    binding: H::Binding,
+) {
+    fenced_while_the_activator_waits::<H>(binding, true).await;
+}
+
+/// A fence that lands while the activator waits for room at the directory
+/// reaches the activations at once.
+pub async fn fences_reach_activations_while_their_activator_waits_for_the_directory<H: Harness>(
+    binding: H::Binding,
+) {
+    fenced_while_the_activator_waits::<H>(binding, false).await;
+}
+
 /// A grain pooled on one silo, and one pinned there, answer callers on a
 /// silo that reaches them remotely.
 pub async fn pooled_and_pinned_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
@@ -5794,7 +6219,8 @@ fn watched<H: Harness>(binding: H::Binding) -> Watched<H::Binding> {
         tuning: Tuning::LOOSE,
         hold: None,
     };
-    let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint, (None, None));
+    let gates = (None, None, None);
+    let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint, gates);
     assert!(
         boot.start(left).is_ok(),
         "the binding refused a suite grain"
@@ -6979,6 +7405,12 @@ macro_rules! conformance_tests {
             leftovers_reach_the_next_activation_on_another_silo,
             leftovers_given_up_while_cut_off_are_reported,
             senders_wait_out_the_fence_of_the_silo_holding_their_grain,
+            activations_started_while_fenced_serve_nothing,
+            requests_that_started_activations_while_fenced_are_served_once,
+            activations_following_one_still_ending_serve_nothing_once_fenced,
+            requests_queued_behind_an_ending_activation_are_served_once_fenced,
+            fences_reach_activations_while_their_activator_waits_for_the_spawner,
+            fences_reach_activations_while_their_activator_waits_for_the_directory,
             grains_no_silo_hosts_are_undelivered,
             pooled_and_pinned_grains_answer_other_silos,
             capabilities_are_never_advertised,
