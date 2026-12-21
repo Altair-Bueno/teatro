@@ -1015,7 +1015,7 @@ impl<C> LocalHandle<Refuse, C> for Member {
     }
 }
 
-/// A pool whose members open their resource only once counter [`SWITCH`]
+/// A pool whose members open their resource only once counter `SWITCH`
 /// counts above zero.
 #[teatro::interface(
     name = "kit.pool.flaky",
@@ -1031,7 +1031,7 @@ pub trait FlakyPoolApi {
     fn ping();
 }
 
-/// A pool member whose first turn fails while counter [`SWITCH`] is zero.
+/// A pool member whose first turn fails while counter `SWITCH` is zero.
 #[derive(Debug, Default, teatro::LocalDispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 pub struct Flaky;

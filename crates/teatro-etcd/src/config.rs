@@ -13,7 +13,7 @@ use core::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct EtcdConfig {
     /// etcd endpoints, such as `http://etcd.teatro.svc:2379`, or
-    /// `https://…` with [`tls`](Self::tls).
+    /// `https://…` with `tls`.
     #[builder(into)]
     pub endpoints: Vec<String>,
     /// First segment of every key the directory writes; `teatro` by

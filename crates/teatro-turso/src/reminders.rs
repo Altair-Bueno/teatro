@@ -776,7 +776,7 @@ type Wake<S> = <ChannelsOf<S> as Channels>::Sender<()>;
 /// What [`Firings`] hears registrations on.
 type Woken<S> = <ChannelsOf<S> as Channels>::Receiver<()>;
 
-/// The reminders of grains of interface `I` kept in the [`Database`] of
+/// The reminders of grains of interface `I` kept in the [`Database`](crate::Database) of
 /// silo `S`: the grain for the silo to pin for all keys, and the firings for
 /// it to deliver once started.
 ///
@@ -821,7 +821,7 @@ where
 }
 
 /// The [`ReminderApi`] grain of grains of interface `I`, keeping their
-/// reminders in the [`Database`] of silo `S`, from [`reminders`]. One
+/// reminders in the [`Database`](crate::Database) of silo `S`, from [`reminders`]. One
 /// pinned instance serves every reminder of `I` on its silo.
 ///
 /// It refuses messages its [`Known`] does not list, periods that are not
