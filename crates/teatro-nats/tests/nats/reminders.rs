@@ -282,6 +282,9 @@ async fn firings_nobody_delivers_collapse_into_one(#[future(awt)] nats: Option<S
     assert_eq!(stored(&server).await, 2, "the schedule and one firing");
 }
 
+/// The reminder falls due while NATS is down. A crash that came later than
+/// that, as on a loaded machine, tested nothing: the test tries again with
+/// another tally.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_shots_survive_nats_crashing(#[future(awt)] nats: Option<Server>) {
@@ -290,12 +293,36 @@ async fn one_shots_survive_nats_crashing(#[future(awt)] nats: Option<Server>) {
     };
     let mut silo = alone(&server).await;
     let _reminding = silo.remind();
-    arm(&silo, Schedule::Once(Duration::from_secs(1)), 1, 0).await;
-    server.crash().await;
+    let due = Duration::from_secs(1);
+    let mut key = KEY;
+    loop {
+        let armed = Instant::now();
+        let arm = || Arm {
+            schedule: Schedule::Once(due),
+            bump: Bump { by: 1, failures: 0 },
+        };
+        assert!(eventually(|| async { ask(silo.client, key, arm()).await == Ok(true) }).await);
+        server.crash().await;
+        if armed.elapsed() < due {
+            break;
+        }
+        assert!(
+            key < KEY + 10,
+            "NATS never crashed before the reminder fell due"
+        );
+        server.restart().await;
+        key += 1;
+    }
     tokio::time::sleep(millis(1_500)).await;
-    assert_eq!(count(&silo).await, 0);
+    assert_eq!(
+        ask(silo.client, key, Read {}).await.map(|(count, _)| count),
+        Ok(0)
+    );
     server.restart().await;
-    assert!(counts(&silo, 1).await, "the overdue reminder never came");
+    assert!(
+        eventually(|| async { ask(silo.client, key, Read {}).await == Ok((1, 0)) }).await,
+        "the overdue reminder never came"
+    );
 }
 
 /// What a missed period turns into: one late delivery, and then the pace
