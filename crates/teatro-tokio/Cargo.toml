@@ -21,6 +21,7 @@ teatro-fixtures = { workspace = true }
 teatro-silo = { workspace = true, features = ["conformance", "opentelemetry"] }
 duplicate = { workspace = true }
 futures-executor = { workspace = true, features = ["std"] }
+futures-util = { workspace = true, features = ["alloc"] }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }
 postcard = { workspace = true }

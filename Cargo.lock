@@ -3726,6 +3726,7 @@ dependencies = [
  "derive-where",
  "duplicate",
  "futures-executor",
+ "futures-util",
  "getrandom 0.4.4",
  "opentelemetry",
  "opentelemetry_sdk",
