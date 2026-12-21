@@ -121,6 +121,7 @@ macro_rules! suite {
         $module:ident,
         $binding:ty,
         $task:ty,
+        $kind:ty,
         $flavor:ident,
         $handle:ident,
         $query:ident,
@@ -279,6 +280,7 @@ macro_rules! suite {
                 quiet: TopicHosts<Quiet, Self>,
                 lamps: Stored<Lamp, Self, LampMail>,
                 lamp_timers: TimerHosts<LampApi, Self, LampMail>,
+                clock: Host<teatro_silo::ClockApi<$kind>, Self>,
             }
 
             impl Silo for Node {
@@ -298,6 +300,7 @@ macro_rules! suite {
                 SpawnApi<$task> => spawner,
                 stored LampApi as Lamp => lamps,
                 TimerApi<LampApi, _> => lamp_timers,
+                teatro_silo::ClockApi<$kind> => clock,
                 $($routes)*
             });
 
@@ -320,7 +323,8 @@ macro_rules! suite {
                     echoing,
                     quiet,
                     lamps: $flavor::host_stored(&mut boot, stored(), MemoryStores),
-                    lamp_timers: $flavor::host_timers(&mut boot, TimersConfig::default()),
+                    lamp_timers: $flavor::host_timers(&mut boot, TimersConfig::default(), teatro_silo::MemoryStores),
+                    clock: $flavor::clock(&mut boot, teatro_silo::ClockConfig::default()),
                 }));
                 assert!(boot.start(node).is_ok(), "the binding refused a grain");
                 node
@@ -391,6 +395,7 @@ suite!(
     shared_bundles,
     teatro_tokio::Tokio,
     teatro_silo::SendTask,
+    teatro_silo::Shared,
     shared,
     Handle,
     Query,
@@ -418,6 +423,7 @@ suite!(
     local_bundles,
     teatro_tokio::TokioLocal,
     teatro_silo::LocalTask,
+    teatro_silo::Local,
     local,
     LocalHandle,
     LocalQuery,

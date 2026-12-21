@@ -1,6 +1,6 @@
-//! Scenarios for the timers of a binding: the [`Timers`](crate::Timers)
-//! and [`ReminderBook`](crate::ReminderBook) grains, on its channels and its
-//! clock.
+//! Scenarios for the timers of a binding: the [`Timers`](crate::Timers) and
+//! [`Reminders`](crate::Reminders) grains and the silo's [`Clock`](crate::Clock), on
+//! its channels and its clock.
 //!
 //! A binding implements [`TimerHarness`] and expands
 //! [`timer_tests!`](crate::timer_tests) next to

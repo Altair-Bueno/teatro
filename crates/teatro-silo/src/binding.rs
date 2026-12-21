@@ -287,16 +287,18 @@ pub trait Route<I: GrainInterface>: Silo {
 /// other interfaces too, with `Interfaces`. `TimerApi<Api, _>` routes a
 /// field holding the [`TimerHosts`](crate::TimerHosts) of `Api`, whose
 /// timers hold what the silo's route of `Api` carries: it routes their
-/// `TimerApi` and `ReminderBookApi`. `TimerApi<Api>` and `TimerApi<Api,
+/// `TimerApi`, `RemindersApi` and the reminder grains' `StoreApi`, next to the
+/// silo's `ClockApi` routed on its own line. `TimerApi<Api>` and `TimerApi<Api,
 /// Mail>` route timers that deliver the requests of `Api`, or `Mail`, the
 /// same way. The macro matches `TimerApi` by that name, and a timer route
-/// under any other routes both through paths such as `device_timers.front`.
+/// under any other routes each through paths such as `device_timers.front`.
 ///
 /// ```ignore
 /// routes!(Node {
 ///     CounterApi => counters,
 ///     SpawnApi<SendTask> => spawner,
 ///     DeviceApi => devices as Device,
+///     ClockApi<Shared> => clock,
 ///     TimerApi<DeviceApi, _> => device_timers,
 /// });
 /// routes!(impl<B: Binding> Kit<B> {
@@ -518,7 +520,8 @@ macro_rules! routes {
         $crate::routes!(
             @each [$($generics)*] $silo;
             $crate::reexport::TimerApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . front,
-            $crate::ReminderBookApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . books,
+            $crate::RemindersApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . reminders . grains,
+            $crate::reexport::StoreApi<$crate::Reminders<$target, <$silo as $crate::Route<$target>>::Mail>> => $field $(. $part)* . reminders . store,
             $($($rest)*)?
         );
     };
@@ -526,7 +529,8 @@ macro_rules! routes {
         $crate::routes!(
             @each [$($generics)*] $silo;
             $crate::reexport::TimerApi<$target $(, $mail)?> => $field $(. $part)* . front,
-            $crate::ReminderBookApi<$target $(, $mail)?> => $field $(. $part)* . books,
+            $crate::RemindersApi<$target $(, $mail)?> => $field $(. $part)* . reminders . grains,
+            $crate::reexport::StoreApi<$crate::Reminders<$target $(, $mail)?>> => $field $(. $part)* . reminders . store,
             $($($rest)*)?
         );
     };

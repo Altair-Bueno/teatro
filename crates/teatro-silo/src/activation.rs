@@ -203,6 +203,7 @@ macro_rules! flavor {
             pub use crate::cluster::$flavor::network;
             pub use crate::topic::$flavor::topic;
             pub use crate::timers::$flavor::host_timers;
+            pub use crate::clock::$flavor::clock;
             use crate::placement::Placed;
             use crate::stored::{Stored, StoredConfig, Stores};
             use crate::spawner::{Refused, Spawner, spawn_detached};

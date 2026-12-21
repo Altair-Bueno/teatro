@@ -35,10 +35,13 @@ use teatro::Worker;
 use teatro::system::SpawnApi;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
 use teatro_silo::Cx;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
@@ -386,6 +389,7 @@ pub struct Node {
     readers: Host<WorkerApi, Self>,
     drivers: Host<DriverApi, Self>,
     timers: TimerHosts<PinnedApi, Self>,
+    clock: Host<ClockApi<Shared>, Self>,
 }
 
 impl Silo for Node {
@@ -409,6 +413,7 @@ teatro_silo::routes!(Node {
     WorkerApi => readers,
     DriverApi => drivers,
     TimerApi<PinnedApi> => timers,
+    ClockApi<Shared> => clock,
 });
 
 #[must_use]
@@ -463,7 +468,8 @@ impl Rig {
             ),
             readers: shared::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             drivers: shared::host_stateless::<Driver, _>(&mut boot, HostConfig::default()),
-            timers: shared::host_timers(&mut boot, TimersConfig::default()),
+            timers: shared::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
+            clock: shared::clock(&mut boot, ClockConfig::default()),
         }));
         assert!(boot.start(node).is_ok(), "the binding refused a grain");
         Self {

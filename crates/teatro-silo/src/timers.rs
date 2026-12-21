@@ -1,40 +1,34 @@
 //! Timers of grains, made of ordinary grains.
 //!
 //! - [`Timers`] serves [`TimerApi`] on every silo: grains start and stop their
-//!   timers through it, and it hands each start or stop to the book of the
-//!   target grain.
-//! - [`ReminderBook`] is the virtual grain behind [`ReminderBookApi`], one per
-//!   target grain, placed wherever the directory says: it keeps every timer of
-//!   its grain, whichever silo started it, and runs each as a task of its own
-//!   silo.
+//!   timers through it, and it hands each start or stop to the reminder grain
+//!   of the target grain.
+//! - [`Reminders`] is the stored virtual grain behind [`RemindersApi`], one per
+//!   target grain, placed wherever the directory says: its state is the table
+//!   of every timer of its grain, whichever silo started it.
+//! - The silo's [`Clock`](crate::Clock) tells a reminder grain with [`Due`]
+//!   when its earliest timer is due, and the reminder grain then delivers what
+//!   is due to its grain as one-way messages.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::convert::Infallible;
+use core::any::Any;
 use core::fmt;
-use core::future::Future;
-use core::future::pending;
-use core::future::poll_fn;
-use core::future::ready;
 use core::hash::Hash;
+use core::hash::Hasher;
 use core::marker::PhantomData;
-use core::pin::pin;
 use core::time::Duration;
 
 use derive_where::derive_where;
-use duplicate::duplicate;
-use futures_util::future::select;
+use futures_util::FutureExt as _;
 use hashbrown::HashMap;
-use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::InterfaceId;
 use teatro::LocalDispatch;
-use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -44,38 +38,33 @@ use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
 use teatro::system::ReminderName;
 use teatro::system::Start;
-use teatro::system::Stop;
 use teatro::system::TimerApi;
 
-use crate::binding::Binding;
-use crate::binding::Capacity;
-use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::clock::ClockApi;
 use crate::cluster::CodecOf;
 use crate::cluster::encode_mail;
 use crate::config::Pacing;
 use crate::config::TimersConfig;
-use crate::context::Cx;
 use crate::host::Host;
 use crate::host::Implemented;
+use crate::stored::Stored;
 
-/// The timers of one grain of interface `I`, delivering requests `Q`: the
-/// book that [`Timers`] hands every start and stop of a timer of that grain
-/// to, from whichever silo, so that a timer is one timer across the cluster.
+/// The reminder grain of one grain of interface `I`, delivering requests
+/// `Q`: it keeps every timer of that grain, which [`Timers`] hands it from
+/// whichever silo, so that a timer is one timer across the cluster.
 ///
-/// A book is keyed by its grain's key and placed wherever the directory
-/// says, first on the silo that asks for it. It keeps its timers in memory
-/// only: they end with its activation, when its silo drains, is fenced or
-/// stops, and nothing starts them again until the grain does.
+/// A reminder grain is keyed by its grain's key and placed wherever the
+/// directory says, first on the silo that asks for it.
 #[teatro::interface(
-    name = "_teatro.reminder.book",
+    name = "_teatro.reminders",
     version = 1,
     key = I::Key,
     placement = Anywhere,
     params = &[InterfaceId::of::<I>()],
 )]
-pub trait ReminderBookApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
+pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
     #[accepts]
     #[local]
     fn arm(_: Arm<Q>);
@@ -83,12 +72,21 @@ pub trait ReminderBookApi<I: GrainInterface, Q: 'static = <I as GrainInterface>:
     fn arm_encoded(_: ArmEncoded);
     #[accepts]
     fn disarm(_: Disarm);
+    #[accepts]
+    fn due(_: Due);
 }
 
-/// Start or replace the timer `name`: deliver `request` to the book's grain
-/// after `due`, then every `period`, spaced as `pacing` says. A book on the
-/// silo that started the timer takes it as it is; one on another silo
-/// takes it as an [`ArmEncoded`].
+/// The reminder grain did not keep the timer: the silo's clock wakes as
+/// many grains as it may, or the request came encoded and this silo cannot
+/// decode it. The grain keeps the timers it had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NotArmed;
+
+/// Start or replace the timer `name`: deliver `request` to the reminder
+/// grain's grain after `due`, then every `period`, spaced as `pacing` says.
+/// A reminder grain on the silo that started the timer takes it as it is;
+/// one on another silo takes it as an [`ArmEncoded`].
 pub struct Arm<Q> {
     /// The timer.
     pub name: ReminderName,
@@ -114,14 +112,14 @@ impl<Q> fmt::Debug for Arm<Q> {
 }
 
 impl<Q: 'static> Message for Arm<Q> {
-    const NAME: &'static str = "_teatro.reminder.book.arm";
-    type Reply = ();
+    const NAME: &'static str = "_teatro.reminders.arm";
+    type Reply = Result<(), NotArmed>;
 }
 
-/// [`Arm`], crossing to the silo that holds the book: its request travels
-/// as the message whose fingerprint is `message`, encoded as `payload`, and
-/// that silo decodes it with its route of the grain's interface. A book
-/// that cannot decode it answers no reply and keeps the timer it had.
+/// [`Arm`], crossing to the silo that holds the reminder grain: its request
+/// travels as the message whose fingerprint is `message`, encoded as
+/// `payload`, and that silo decodes it with its route of the grain's
+/// interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ArmEncoded {
@@ -141,8 +139,8 @@ pub struct ArmEncoded {
 }
 
 impl Message for ArmEncoded {
-    const NAME: &'static str = "_teatro.reminder.book.arm_encoded";
-    type Reply = ();
+    const NAME: &'static str = "_teatro.reminders.arm_encoded";
+    type Reply = Result<(), NotArmed>;
 }
 
 /// Stop the timer `name`, if it is running.
@@ -154,55 +152,267 @@ pub struct Disarm {
 }
 
 impl Message for Disarm {
-    const NAME: &'static str = "_teatro.reminder.book.disarm";
+    const NAME: &'static str = "_teatro.reminders.disarm";
     type Reply = ();
 }
 
-/// The grain behind [`ReminderBookApi`]: the timers of one grain of
-/// interface `I`, each running as a task that the silo's spawner grain
-/// starts, and ending when stopped, replaced or when this grain is dropped,
-/// as it is when its activation ends. Requests are cloned for each
-/// delivery, or decoded again when they came encoded.
-///
-/// Each task listens on a channel of `C` whose only sender the book drops
-/// to stop it. Periodic deliveries are spaced as each timer's [`Pacing`]
-/// says, and a delivery that finds the target's mailbox full waits for
-/// room, delaying the next ones. A delivery for a grain another silo holds
-/// goes there encoded with the silo's codec, as [`TimerApi`] says. A `due`
-/// too far away to represent never fires.
-///
-/// Hosted with [`local::host_timers`](crate::local::host_timers) or
-/// [`shared::host_timers`](crate::shared::host_timers), which keep it in
-/// memory only.
-#[derive_where(Default)]
-#[derive(LocalDispatch, Dispatch)]
-pub struct ReminderBook<I: GrainInterface, Q, C: Channels> {
-    running: HashMap<ReminderName, C::Sender<Infallible>>,
-    requests: PhantomData<fn() -> (I, Q)>,
+/// Deliver the timers that are due: what the silo's clock sends a reminder
+/// grain when its earliest timer comes due. It carries nothing: the grain
+/// looks at its own table, so a `Due` with nothing due, sent twice, late or
+/// by another silo's clock, delivers nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Due;
+
+impl Message for Due {
+    const NAME: &'static str = "_teatro.reminders.due";
+    type Reply = ();
 }
 
-impl<I: GrainInterface, Q, C: Channels> fmt::Debug for ReminderBook<I, Q, C> {
+/// What a timer delivers: the request as its silo started it, or the
+/// message it crossed as, decoded again for each delivery.
+#[derive(Clone)]
+enum Request<Q> {
+    Typed(Q),
+    Encoded(Fingerprint, Vec<u8>),
+}
+
+impl<Q: Clone> Request<Q> {
+    /// The request for grains of `I` on `silo`; `None` when it came
+    /// encoded and `silo` cannot decode it.
+    fn of<S, I>(&self, silo: &S) -> Option<Implemented<I, S>>
+    where
+        S: Route<I, Implements: DecodeMail<CodecOf<S>>>,
+        I: GrainInterface,
+        Implemented<I, S>: From<Q>,
+    {
+        match self {
+            Self::Typed(request) => Some(request.clone().into()),
+            Self::Encoded(message, payload) => {
+                let network = silo.network()?;
+                <S as Route<I>>::Implements::decode_mail(&network.codec, *message, payload).ok()
+            }
+        }
+    }
+}
+
+/// One timer of a reminder grain's table.
+#[derive(Clone)]
+struct Entry<Q> {
+    /// When it is next due; `None` when that is too far away to represent,
+    /// and it never fires.
+    due: Option<Duration>,
+    period: Option<Duration>,
+    pacing: Pacing,
+    request: Request<Q>,
+}
+
+/// What this activation of a reminder grain last told the silo's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Told {
+    /// Nothing yet: the clock may hold any deadline for the grain, or none.
+    #[default]
+    Unknown,
+    /// The clock holds no entry for the grain.
+    Nothing,
+    /// The clock wakes the grain at this deadline.
+    At(Duration),
+}
+
+/// The grain behind [`RemindersApi`]: the timers of one grain of interface
+/// `I`, as a table from each timer's name to when it is next due, how it
+/// repeats and the request it delivers. It is an ordinary stored virtual
+/// grain, saved by the store its host was given after each turn that
+/// changed its table, or later as its host defers turns.
+///
+/// It tells the silo's [`Clock`](crate::Clock) its earliest deadline, and
+/// only that: the clock wakes it with [`Due`], which activates it again if
+/// it retired meanwhile, and it then delivers each timer that is due to its
+/// grain as a one-way message, where the grain lives, encoded for the silo
+/// that holds it when another does. Periodic deliveries are spaced as each
+/// timer's [`Pacing`] says. Requests are cloned for each delivery, or
+/// decoded again when they came encoded.
+///
+/// Once its table is empty it ends its turn by clearing its stored value
+/// and forgetting its entry in the clock, so a grain without timers leaves
+/// no stored value, no clock entry, and, once it idles out, no activation
+/// nor claim.
+///
+/// Its table lives where its host's store keeps it, and follows it to
+/// another silo only when that store is shared. With
+/// [`MemoryStores`](crate::MemoryStores), each silo's store is its own: a
+/// reminder grain activated on another silo after its silo drained, was
+/// fenced or crashed starts with an empty table, and the timers it kept are
+/// lost, as any grain kept in memory is. One that idled out keeps its table
+/// and its clock entry on its first silo, and is activated there again by
+/// that clock; if another silo starts or stops one of its timers
+/// meanwhile, that silo activates a reminder grain of its own, with an
+/// empty table, so the first silo's timers still fire, and a timer started
+/// again there fires from both.
+///
+/// A copy of the grain, such as a store keeps, forgets what the activation
+/// told the clock.
+///
+/// Hosted with [`local::host_timers`](crate::local::host_timers) or
+/// [`shared::host_timers`](crate::shared::host_timers).
+#[derive_where(Default)]
+#[derive(LocalDispatch, Dispatch)]
+pub struct Reminders<I: GrainInterface, Q = <I as GrainInterface>::Request> {
+    table: HashMap<ReminderName, Entry<Q>>,
+    told: Told,
+    interface: PhantomData<fn() -> I>,
+}
+
+impl<I: GrainInterface, Q: Clone> Clone for Reminders<I, Q> {
+    fn clone(&self) -> Self {
+        Self {
+            table: self.table.clone(),
+            told: Told::Unknown,
+            interface: PhantomData,
+        }
+    }
+}
+
+impl<I: GrainInterface, Q> fmt::Debug for Reminders<I, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReminderBook")
-            .field("running", &self.running.len())
+        f.debug_struct("Reminders")
+            .field("timers", &self.table.len())
+            .field("told", &self.told)
             .finish()
     }
 }
 
-impl<I: GrainInterface, Q: 'static, C: Channels> Grain for ReminderBook<I, Q, C> {
-    type Interface = ReminderBookApi<I, Q>;
+impl<I: GrainInterface, Q: 'static> Grain for Reminders<I, Q> {
+    type Interface = RemindersApi<I, Q>;
     type Error = NoReply;
 }
 
-impl<I: GrainInterface, Q: 'static, C: Channels> Virtual for ReminderBook<I, Q, C> {}
+impl<I: GrainInterface, Q: 'static> Virtual for Reminders<I, Q> {}
+
+fn next_due(pacing: Pacing, due: Duration, now: Duration, period: Duration) -> Option<Duration> {
+    match pacing {
+        Pacing::FixedDelay => now.checked_add(period),
+        Pacing::FixedRate => due
+            .checked_add(period)
+            .filter(|at| *at > now)
+            .or_else(|| now.checked_add(period)),
+    }
+}
+
+impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
+    /// The deadline the clock should hold for this grain, if any.
+    fn earliest(&self) -> Option<Duration> {
+        self.table.values().filter_map(|entry| entry.due).min()
+    }
+
+    /// What the clock should hold for this grain, when it does not know it
+    /// yet.
+    fn untold(&self) -> Option<Told> {
+        let wanted = self.earliest().map_or(Told::Nothing, Told::At);
+        (self.told != wanted).then_some(wanted)
+    }
+
+    /// Put `entry` under `name`, returning the one it replaces.
+    fn put(&mut self, name: ReminderName, entry: Entry<Q>) -> Option<Entry<Q>> {
+        self.table.insert(name, entry)
+    }
+
+    /// Put back what [`put`](Self::put) replaced.
+    fn restore(&mut self, name: ReminderName, before: Option<Entry<Q>>) {
+        match before {
+            Some(before) => {
+                self.table.insert(name, before);
+            }
+            None => {
+                self.table.remove(&name);
+            }
+        }
+    }
+
+    /// The timers due at `now`, with what each delivers.
+    fn due(&self, now: Duration) -> Vec<(ReminderName, Request<Q>)> {
+        self.table
+            .iter()
+            .filter(|(_, entry)| entry.due.is_some_and(|due| due <= now))
+            .map(|(name, entry)| (*name, entry.request.clone()))
+            .collect()
+    }
+
+    /// Schedule the timer `name` again after it fired at `now`, or remove
+    /// it when it fires once.
+    fn fired(&mut self, name: ReminderName, now: Duration) {
+        let Some(entry) = self.table.get_mut(&name) else {
+            return;
+        };
+        match (entry.period, entry.due) {
+            (Some(period), Some(due)) => entry.due = next_due(entry.pacing, due, now, period),
+            _ => {
+                self.table.remove(&name);
+            }
+        }
+    }
+
+    /// How the turn that left this table ends: cleared once empty, saved
+    /// when it changed, as late as the host's deferral allows, skipped
+    /// otherwise.
+    fn persistence(&self, changed: bool) -> teatro::Persistence {
+        if self.table.is_empty() {
+            teatro::Persistence::Clear
+        } else if changed {
+            teatro::Persistence::Defer
+        } else {
+            teatro::Persistence::Skip
+        }
+    }
+}
+
+/// How the silo's clock tells the reminder grain of interface `J` and key
+/// `key` that it is due.
+struct Waking<S: 'static, J: GrainInterface> {
+    silo: &'static S,
+    key: J::Key,
+}
+
+/// [`Arm`] with its request encoded for the silo that holds the reminder
+/// grain; `None` when this silo cannot encode it.
+fn encoded<S, I, Q>(silo: &S, arm: Arm<Q>) -> Option<ArmEncoded>
+where
+    S: Route<I, Implements: EncodeMail<CodecOf<S>>>,
+    I: GrainInterface,
+    Implemented<I, S>: From<Q>,
+{
+    let Arm {
+        name,
+        due,
+        period,
+        pacing,
+        request,
+    } = arm;
+    let mail = Implemented::<I, S>::from(request);
+    let (message, payload) = encode_mail::<S, <S as Route<I>>::Implements>(silo, &mail)?;
+    Some(ArmEncoded {
+        name,
+        due,
+        period,
+        pacing,
+        message: message.get(),
+        payload: payload.as_ref().to_vec(),
+    })
+}
 
 /// The grain behind [`TimerApi`] on one silo, the way grains of interface
-/// `I` start and stop their timers: it hands each to the
-/// [`ReminderBook`] of the target grain, wherever the directory places it,
-/// and answers once the book did, so a grain that started a timer and then
-/// stops it, or moved to another silo since, reaches the same timer. A
-/// start whose request this silo cannot encode for another silo holding
-/// the book is answered with no reply, as one no book took.
+/// `I` start and stop their timers: it hands each to the [`Reminders`]
+/// grain of the target grain, wherever the directory places it, and answers
+/// once that grain did, so a grain that started a timer and then stops it,
+/// or moved to another silo since, reaches the same timer. A start the
+/// reminder grain did not keep, or whose request this silo cannot encode
+/// for another silo holding the reminder grain, is answered with no reply.
+///
+/// It stays because grains reach their timers through
+/// [`LocalSetTimer`](teatro::system::LocalSetTimer), a capability of their
+/// context that calls a grain pinned on their silo, and because a typed
+/// request crosses to a reminder grain on another silo only encoded with
+/// the starting silo's codec.
 ///
 /// One instance serves every timer of `I` on its silo: hosted by
 /// [`local::host_timers`](crate::local::host_timers) or
@@ -256,19 +466,21 @@ impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
 /// [`local::host_timers`](crate::local::host_timers) and
 /// [`shared::host_timers`](crate::shared::host_timers).
 ///
-/// A silo holds one as a field and routes both hosts in one line, `Q` being
-/// what the silo's route of `I` carries:
+/// A silo holds one as a field and routes its hosts in one line, `Q` being
+/// what the silo's route of `I` carries, next to the route of the silo's
+/// clock:
 ///
 /// ```ignore
 /// teatro_silo::routes!(Node {
+///     ClockApi<Local> => clock,
 ///     TimerApi<LampApi, _> => lamp_timers,
 /// });
 /// ```
 pub struct TimerHosts<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
     /// The host of [`TimerApi`].
     pub front: Host<TimerApi<I, Q>, S>,
-    /// The host of [`ReminderBookApi`].
-    pub books: Host<ReminderBookApi<I, Q>, S>,
+    /// The hosts of [`RemindersApi`] and of its store.
+    pub reminders: Stored<Reminders<I, Q>, S>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> TimerHosts<I, S, Q> {
@@ -277,7 +489,10 @@ impl<I: GrainInterface, S: Silo, Q: 'static> TimerHosts<I, S, Q> {
     pub const fn nothing() -> Self {
         Self {
             front: Host::nothing(),
-            books: Host::nothing(),
+            reminders: Stored {
+                grains: Host::nothing(),
+                store: Host::nothing(),
+            },
         }
     }
 }
@@ -286,365 +501,312 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for TimerHosts<I, S, Q> 
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TimerHosts")
             .field("front", &self.front)
-            .field("books", &self.books)
+            .field("reminders", &self.reminders)
             .finish()
-    }
-}
-
-/// What a timer delivers: the request as its silo started it, or the
-/// message it crossed as, decoded again for each delivery.
-enum Request<Q> {
-    Typed(Q),
-    Encoded(Fingerprint, Vec<u8>),
-}
-
-impl<Q: Clone> Request<Q> {
-    /// The request for grains of `I` on `silo`; `None` when it came
-    /// encoded and `silo` cannot decode it.
-    fn of<S, I>(&self, silo: &S) -> Option<Implemented<I, S>>
-    where
-        S: Route<I, Implements: DecodeMail<CodecOf<S>>>,
-        I: GrainInterface,
-        Implemented<I, S>: From<Q>,
-    {
-        match self {
-            Self::Typed(request) => Some(request.clone().into()),
-            Self::Encoded(message, payload) => {
-                let network = silo.network()?;
-                <S as Route<I>>::Implements::decode_mail(&network.codec, *message, payload).ok()
-            }
-        }
-    }
-}
-
-/// [`Arm`] with its request encoded for the silo that holds the book;
-/// `None` when this silo cannot encode it.
-fn encoded<S, I, Q>(silo: &S, arm: Arm<Q>) -> Option<ArmEncoded>
-where
-    S: Route<I, Implements: EncodeMail<CodecOf<S>>>,
-    I: GrainInterface,
-    Implemented<I, S>: From<Q>,
-{
-    let Arm {
-        name,
-        due,
-        period,
-        pacing,
-        request,
-    } = arm;
-    let mail = Implemented::<I, S>::from(request);
-    let (message, payload) = encode_mail::<S, <S as Route<I>>::Implements>(silo, &mail)?;
-    Some(ArmEncoded {
-        name,
-        due,
-        period,
-        pacing,
-        message: message.get(),
-        payload: payload.as_ref().to_vec(),
-    })
-}
-
-struct Ticking<S: 'static, I: GrainInterface, Q, C: Channels> {
-    silo: &'static S,
-    target: I::Key,
-    due: Duration,
-    period: Option<Duration>,
-    pacing: Pacing,
-    request: Request<Q>,
-    halted: C::Receiver<Infallible>,
-}
-
-fn sleep_until<B: Binding>(binding: &B, at: Option<Duration>) -> Option<B::Sleep> {
-    at.map(|at| binding.sleep(at.saturating_sub(binding.now())))
-}
-
-fn next_due(pacing: Pacing, due: Duration, now: Duration, period: Duration) -> Option<Duration> {
-    match pacing {
-        Pacing::FixedDelay => now.checked_add(period),
-        Pacing::FixedRate => due
-            .checked_add(period)
-            .filter(|at| *at > now)
-            .or_else(|| now.checked_add(period)),
-    }
-}
-
-impl<I: GrainInterface, Q, C: Channels> ReminderBook<I, Q, C> {
-    fn disarm(&mut self, name: ReminderName) {
-        self.running.remove(&name);
-    }
-
-    /// Replace the timer `name` with one delivering `request`, returning
-    /// the task to run it.
-    fn arm<S: Silo>(
-        &mut self,
-        cx: &Cx<S, ReminderBookApi<I, Q>>,
-        name: ReminderName,
-        (due, period, pacing): (Duration, Option<Duration>, Pacing),
-        request: Request<Q>,
-    ) -> Ticking<S, I, Q, C>
-    where
-        Q: 'static,
-    {
-        self.disarm(name);
-        let (halt, halted) = C::channel(Capacity::ONE);
-        self.running.insert(name, halt);
-        Ticking {
-            silo: cx.silo(),
-            target: cx.id().key().clone(),
-            due,
-            period,
-            pacing,
-            request,
-            halted,
-        }
-    }
-}
-
-duplicate! {
-    [
-        handle_trait maybe_send shared_bounds sender_bounds;
-        [LocalHandle] [] [] [];
-        [Handle] [+ Send] [+ Send + Sync] [C::Sender<Infallible>: Send,];
-    ]
-    impl<A, I, Q, C> handle_trait<Disarm, A> for ReminderBook<I, Q, C>
-    where
-        A: teatro::Activation<Interface = ReminderBookApi<I, Q>>,
-        I: GrainInterface<Key: Hash shared_bounds>,
-        Q: 'static,
-        C: Channels,
-        sender_bounds
-    {
-        fn handle(
-            &mut self,
-            Disarm { name }: Disarm,
-            _: &mut A,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.disarm(name);
-            ready(Ok(()))
-        }
     }
 }
 
 macro_rules! flavor {
     (
         $flavor:ident,
-        $spawn_name:ident,
         $handle:ident,
         $task:ty,
-        $deliver:ident,
-        $host:ident,
+        $kind:ty,
+        $request:ident,
+        $post:ident,
         [$($send:tt)*],
-        [$($ticking:tt)*],
-        [$($spawn:tt)*],
-        [$($book:tt)*],
+        [$($wake:tt)*],
+        [$($reminders:tt)*],
         [$($front:tt)*]
     ) => {
-        impl<S, I, Q, C> Ticking<S, I, Q, C>
+        impl<S, J> crate::clock::Wake<$kind> for Waking<S, J>
         where
-            S: Route<I, Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>>>,
-            I: GrainInterface<Key: Hash>,
-            Q: Clone,
-            C: Channels,
-            CodecOf<S>: teatro::runtime::Encode<I::Key>,
-            Implemented<I, S>: From<Q>,
-            $($ticking)*
+            S: Route<J>,
+            J: teatro::Receives<Due> + GrainInterface<Key: Hash, Placement: crate::cluster::Sends<S, J, Due>>,
+            $($wake)*
         {
-            async fn $flavor(self) {
-                let Self {
-                    silo,
-                    target,
-                    due,
-                    period,
-                    pacing,
-                    request,
-                    mut halted,
-                } = self;
-                let fire = async {
-                    let mut at = silo.binding().now().checked_add(due);
-                    loop {
-                        let sleeping = sleep_until(silo.binding(), at);
-                        match sleeping {
-                            Some(sleeping) => sleeping.await,
-                            None => pending().await,
-                        }
-                        if let Some(request) = request.of::<S, I>(silo) {
-                            let _gone = crate::delivery::$flavor::deliver_anywhere(
-                                silo,
-                                target.clone(),
-                                request,
-                            )
-                            .await;
-                        }
-                        let Some(period) = period else { break };
-                        at = at.and_then(|due| next_due(pacing, due, silo.binding().now(), period));
-                    }
-                };
-                let halt = poll_fn(|cx| C::poll_recv(&mut halted, cx));
-                let _stopped = select(pin!(fire), pin!(halt)).await;
+            fn due(&self) -> $task {
+                let told = crate::context::Client::new(self.silo).$post::<J, Due>(&GrainId::<J>::new(self.key.clone()), Due);
+                Box::pin(told.map(drop))
             }
 
-            /// Hand this timer's task to the silo's spawner grain.
-            fn $spawn_name(self) -> impl Future<Output = Result<(), NoReply>> $($send)*
+            fn hash_into(&self, mut state: &mut dyn Hasher) {
+                self.key.hash(&mut state);
+            }
+
+            fn same(&self, other: &dyn Any) -> bool {
+                other.downcast_ref::<Self>().is_some_and(|other| other.key == self.key)
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
+            /// Tell the silo's clock what it does not know yet of this
+            /// grain's earliest deadline.
+            async fn $flavor<S>(&mut self, silo: &'static S, key: &I::Key) -> Result<(), NotArmed>
             where
-                S: Route<teatro::system::SpawnApi<$task>>,
+                S: Route<crate::clock::ClockApi<$kind>> + Route<RemindersApi<I, Q>> + Route<I>,
+                I::Key: Hash,
                 Q: 'static,
-                $($spawn)*
+                RemindersApi<I, Q>: GrainInterface<Key = I::Key>,
+                Waking<S, RemindersApi<I, Q>>: crate::clock::Wake<$kind>,
+                $($reminders)*
             {
-                let silo = self.silo;
-                let task: $task = Box::pin(self.$flavor());
-                let spawner = GrainId::<teatro::system::SpawnApi<$task>>::new(());
-                let started = crate::context::Client::new(silo)
-                    .$deliver(&spawner, teatro::system::Spawn(task).into());
-                async move {
-                    let _refused = started.await;
-                    Ok(())
-                }
-            }
-        }
-
-        impl<S, I, Q, C> $handle<Arm<Q>, Cx<S, ReminderBookApi<I, Q>>> for ReminderBook<I, Q, C>
-        where
-            S: Route<I, Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>>>
-                + Route<teatro::system::SpawnApi<$task>>,
-            I: GrainInterface<Key: Hash>,
-            Q: Clone + 'static,
-            C: Channels,
-            CodecOf<S>: teatro::runtime::Encode<I::Key>,
-            Implemented<I, S>: From<Q>,
-            $($ticking)*
-            $($spawn)*
-            $($book)*
-        {
-            fn handle(
-                &mut self,
-                Arm { name, due, period, pacing, request }: Arm<Q>,
-                cx: &mut Cx<S, ReminderBookApi<I, Q>>,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                self.arm(cx, name, (due, period, pacing), Request::Typed(request)).$spawn_name()
-            }
-        }
-
-        impl<S, I, Q, C> $handle<ArmEncoded, Cx<S, ReminderBookApi<I, Q>>> for ReminderBook<I, Q, C>
-        where
-            S: Route<I, Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>>>
-                + Route<teatro::system::SpawnApi<$task>>,
-            I: GrainInterface<Key: Hash>,
-            Q: Clone + 'static,
-            C: Channels,
-            CodecOf<S>: teatro::runtime::Encode<I::Key>,
-            Implemented<I, S>: From<Q>,
-            $($ticking)*
-            $($spawn)*
-            $($book)*
-        {
-            fn handle(
-                &mut self,
-                armed: ArmEncoded,
-                cx: &mut Cx<S, ReminderBookApi<I, Q>>,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                let ArmEncoded { name, due, period, pacing, message, payload } = armed;
-                let request = Request::Encoded(Fingerprint::from(message), payload);
-                let decodes = request.of::<S, I>(cx.silo()).is_some();
-                let spawned = decodes.then(|| self.arm(cx, name, (due, period, pacing), request).$spawn_name());
-                async move {
-                    match spawned {
-                        Some(spawned) => spawned.await,
-                        None => Err(NoReply),
+                let Some(wanted) = self.untold() else {
+                    return Ok(());
+                };
+                let at = match wanted {
+                    Told::At(at) => Some(at),
+                    Told::Nothing | Told::Unknown => None,
+                };
+                let wake: Box<<$kind as crate::clock::ClockFlavor>::Wake> =
+                    Box::new(Waking::<S, RemindersApi<I, Q>> { silo, key: key.clone() });
+                let clock = GrainId::<crate::clock::ClockApi<$kind>>::new(());
+                let asked = crate::context::Client::new(silo)
+                    .$request::<ClockApi<$kind>, _>(&clock, crate::clock::WakeAt::<$kind> { at, wake })
+                    .await;
+                let told = match asked {
+                    Ok(awaiting) => awaiting.reply().await,
+                    Err(_) => Err(NoReply),
+                };
+                match told {
+                    Ok(Ok(())) => {
+                        self.told = wanted;
+                        Ok(())
                     }
+                    Ok(Err(crate::clock::ClockFull)) | Err(NoReply) => Err(NotArmed),
                 }
-            }
-        }
-
-        impl<S, I, Q> $handle<Start<I, Q>, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
-        where
-            S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<ReminderBookApi<I, Q>>,
-            I: GrainInterface<Key: Hash>,
-            Q: 'static,
-            CodecOf<S>: teatro::runtime::Encode<I::Key>
-                + teatro::runtime::Encode<ArmEncoded>
-                + teatro::runtime::Encode<Disarm>
-                + teatro::runtime::Decode<()>,
-            Implemented<I, S>: From<Q>,
-            $($front)*
-        {
-            fn handle(
-                &mut self,
-                start: Start<I, Q>,
-                cx: &mut Cx<S, TimerApi<I, Q>>,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                let (target, name) = cx.id().key().clone();
-                $flavor::arm::<S, I, Q>(cx.silo(), target.key().clone(), self.arm(name, start))
-            }
-        }
-
-        impl<S, I, Q> $handle<Stop, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
-        where
-            S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<ReminderBookApi<I, Q>>,
-            I: GrainInterface<Key: Hash>,
-            Q: 'static,
-            CodecOf<S>: teatro::runtime::Encode<I::Key>
-                + teatro::runtime::Encode<ArmEncoded>
-                + teatro::runtime::Encode<Disarm>
-                + teatro::runtime::Decode<()>,
-            Implemented<I, S>: From<Q>,
-            $($front)*
-        {
-            fn handle(
-                &mut self,
-                Stop: Stop,
-                cx: &mut Cx<S, TimerApi<I, Q>>,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                let (target, name) = cx.id().key().clone();
-                let disarm = Disarm { name: ReminderName::new(name) };
-                let called = crate::delivery::$flavor::call::<S, ReminderBookApi<I, Q>, Disarm>(
-                    cx.silo(),
-                    None,
-                    target.key().clone(),
-                    disarm,
-                );
-                async move { called.await.map_err(|_undelivered| NoReply)?.reply().await }
             }
         }
 
         pub(crate) mod $flavor {
+            use core::future::Future;
             use core::hash::Hash;
+            use core::time::Duration;
 
-            use teatro::GrainInterface;
-            use teatro::NoReply;
-            use teatro::runtime::EncodeMail;
-            use teatro::system::TimerApi;
+            use teatro::{Activation as _, GrainInterface, NoReply, Persist as _};
+            use teatro::system::{ReminderName, Start, Stop, StoreApi, TimerApi};
+            use teatro::runtime::{EncodeMail, DecodeMail, Fingerprint};
 
-            use super::Arm;
-            use super::ArmEncoded;
-            use super::ReminderBook;
-            use super::ReminderBookApi;
-            use super::TimerHosts;
-            use super::Timers;
-            use super::encoded;
-            use crate::activation::$flavor::{$host, PinAll};
-            use crate::binding::{Binding, Capacity, Channels as _, Route, Silo};
+            use super::{
+                Arm, ArmEncoded, Disarm, Due, Entry, NotArmed, Reminders, RemindersApi, Request,
+                TimerHosts, Timers, Waking, encoded,
+            };
+            use crate::activation::$flavor::{HostVirtual, PinAll, host_stored};
+            use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
+            use crate::clock::ClockApi;
             use crate::cluster::CodecOf;
             use crate::config::TimersConfig;
-            use crate::context::Awaiting;
+            use crate::context::{Awaiting, Cx};
             use crate::delivery::$flavor::Refusal;
             use crate::host::{Boot, ChannelsOf, Implemented, Sink};
+            use crate::stored::{StoredConfig, Stores};
 
-            /// Start the timer `arm` on the book of the grain `key`: as it
-            /// is on this silo, or encoded for the silo that holds the book,
-            /// and wait until the book took it.
-            pub(crate) async fn arm<S, I, Q>(silo: &'static S, key: I::Key, arm: Arm<Q>) -> Result<(), NoReply>
+            type Api<I, Q> = RemindersApi<I, Q>;
+
+
+                /// Put the timer `name`, telling the clock; on refusal,
+                /// keep the table as it was.
+            async fn keep<S, I, Q>(
+                reminders: &mut Reminders<I, Q>,
+                    cx: &mut Cx<S, Api<I, Q>>,
+                    name: ReminderName,
+                    entry: Entry<Q>,
+                ) -> Result<(), NotArmed>
+                where
+                    S: Route<ClockApi<$kind>> + Route<Api<I, Q>> + Route<I>,
+                    I: GrainInterface<Key: Hash>,
+                    Q: Clone + 'static,
+                    Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
+                    $($reminders)*
+                {
+                    let before = reminders.put(name, entry);
+                    let key = cx.id().key().clone();
+                    let told = reminders.$flavor(cx.silo(), &key).await;
+                    if told.is_err() {
+                        reminders.restore(name, before);
+                    }
+                    cx.persist(reminders.persistence(told.is_ok()));
+                    told
+                }
+
+            fn entry<Q>(
+                now: Duration,
+                (due, period, pacing): (Duration, Option<Duration>, crate::config::Pacing),
+                request: Request<Q>,
+            ) -> Entry<Q> {
+                Entry { due: now.checked_add(due), period, pacing, request }
+            }
+
+            impl<S, I, Q> teatro::$handle<Arm<Q>, Cx<S, Api<I, Q>>> for Reminders<I, Q>
             where
-                S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<ReminderBookApi<I, Q>>,
+                S: Route<ClockApi<$kind>> + Route<Api<I, Q>> + Route<I>,
+                I: GrainInterface<Key: Hash>,
+                Q: Clone + 'static,
+                Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
+                $($reminders)*
+            {
+                async fn handle(
+                    &mut self,
+                    Arm { name, due, period, pacing, request }: Arm<Q>,
+                    cx: &mut Cx<S, Api<I, Q>>,
+                ) -> Result<Result<(), NotArmed>, NoReply> {
+                    let now = cx.silo().binding().now();
+                    let entry = entry(now, (due, period, pacing), Request::Typed(request));
+                    Ok(keep(self, cx, name, entry).await)
+                }
+            }
+
+            impl<S, I, Q> teatro::$handle<ArmEncoded, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+            where
+                S: Route<ClockApi<$kind>> + Route<Api<I, Q>> + Route<I, Implements: DecodeMail<CodecOf<S>>>,
+                I: GrainInterface<Key: Hash>,
+                Q: Clone + 'static,
+                Implemented<I, S>: From<Q>,
+                Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
+                $($reminders)*
+            {
+                async fn handle(
+                    &mut self,
+                    armed: ArmEncoded,
+                    cx: &mut Cx<S, Api<I, Q>>,
+                ) -> Result<Result<(), NotArmed>, NoReply> {
+                    let ArmEncoded { name, due, period, pacing, message, payload } = armed;
+                    let request = Request::Encoded(Fingerprint::from(message), payload);
+                    if request.of::<S, I>(cx.silo()).is_none() {
+                        cx.persist(teatro::Persistence::Skip);
+                        return Ok(Err(NotArmed));
+                    }
+                    let now = cx.silo().binding().now();
+                    let entry = entry(now, (due, period, pacing), request);
+                    Ok(keep(self, cx, name, entry).await)
+                }
+            }
+
+            impl<S, I, Q> teatro::$handle<Disarm, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+            where
+                S: Route<ClockApi<$kind>> + Route<Api<I, Q>> + Route<I>,
+                I: GrainInterface<Key: Hash>,
+                Q: Clone + 'static,
+                Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
+                $($reminders)*
+            {
+                async fn handle(
+                    &mut self,
+                    Disarm { name }: Disarm,
+                    cx: &mut Cx<S, Api<I, Q>>,
+                ) -> Result<(), NoReply> {
+                    let removed = self.table.remove(&name).is_some();
+                    let key = cx.id().key().clone();
+                    let _kept_for_its_deadline = self.$flavor(cx.silo(), &key).await;
+                    cx.persist(self.persistence(removed));
+                    Ok(())
+                }
+            }
+
+            impl<S, I, Q> teatro::$handle<Due, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+            where
+                S: Route<ClockApi<$kind>>
+                    + Route<Api<I, Q>>
+                    + Route<I, Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>>>,
+                I: GrainInterface<Key: Hash>,
+                Q: Clone + 'static,
+                CodecOf<S>: teatro::runtime::Encode<I::Key>,
+                Implemented<I, S>: From<Q>,
+                Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
+                $($reminders)*
+            {
+                async fn handle(&mut self, Due: Due, cx: &mut Cx<S, Api<I, Q>>) -> Result<(), NoReply> {
+                    let silo = cx.silo();
+                    let key = cx.id().key().clone();
+                    let due = self.due(silo.binding().now());
+                    let fired = !due.is_empty();
+                    for (name, request) in due {
+                        if let Some(request) = request.of::<S, I>(silo) {
+                            let _gone = crate::delivery::$flavor::deliver_anywhere::<I, S>(silo, key.clone(), request).await;
+                        }
+                        self.fired(name, silo.binding().now());
+                    }
+                    self.told = super::Told::Unknown;
+                    let _kept_for_its_deadline = self.$flavor(silo, &key).await;
+                    cx.persist(self.persistence(fired));
+                    Ok(())
+                }
+            }
+
+            impl<S, I, Q> teatro::$handle<Start<I, Q>, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
+            where
+                S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
                 I: GrainInterface<Key: Hash>,
                 Q: 'static,
                 CodecOf<S>: teatro::runtime::Encode<I::Key>
                     + teatro::runtime::Encode<ArmEncoded>
+                    + teatro::runtime::Encode<Disarm>
+                    + teatro::runtime::Decode<Result<(), NotArmed>>
                     + teatro::runtime::Decode<()>,
                 Implemented<I, S>: From<Q>,
                 $($front)*
             {
+                fn handle(
+                    &mut self,
+                    start: Start<I, Q>,
+                    cx: &mut Cx<S, TimerApi<I, Q>>,
+                ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
+                    let (target, name) = cx.id().key().clone();
+                    arm::<S, I, Q>(cx.silo(), target.key().clone(), self.arm(name, start))
+                }
+            }
+
+            impl<S, I, Q> teatro::$handle<Stop, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
+            where
+                S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
+                I: GrainInterface<Key: Hash>,
+                Q: 'static,
+                CodecOf<S>: teatro::runtime::Encode<I::Key>
+                    + teatro::runtime::Encode<ArmEncoded>
+                    + teatro::runtime::Encode<Disarm>
+                    + teatro::runtime::Decode<Result<(), NotArmed>>
+                    + teatro::runtime::Decode<()>,
+                Implemented<I, S>: From<Q>,
+                $($front)*
+            {
+                fn handle(
+                    &mut self,
+                    Stop: Stop,
+                    cx: &mut Cx<S, TimerApi<I, Q>>,
+                ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
+                    let (target, name) = cx.id().key().clone();
+                    let disarm = Disarm { name: ReminderName::new(name) };
+                    let called = crate::delivery::$flavor::call::<S, Api<I, Q>, Disarm>(
+                        cx.silo(),
+                        None,
+                        target.key().clone(),
+                        disarm,
+                    );
+                    async move { called.await.map_err(|_undelivered| NoReply)?.reply().await }
+                }
+            }
+
+            /// Start the timer `arm` on the reminder grain of the grain
+            /// `key`: as it is on this silo, or encoded for the silo that
+            /// holds the reminder grain, and wait until that grain kept
+            /// it.
+            pub(crate) async fn arm<S, I, Q>(silo: &'static S, key: I::Key, arm: Arm<Q>) -> Result<(), NoReply>
+            where
+                S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
+                I: GrainInterface<Key: Hash>,
+                Q: 'static,
+                CodecOf<S>: teatro::runtime::Encode<I::Key>
+                    + teatro::runtime::Encode<ArmEncoded>
+                    + teatro::runtime::Decode<Result<(), NotArmed>>,
+                Implemented<I, S>: From<Q>,
+                $($front)*
+            {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let forwarded = crate::delivery::$flavor::forward_to::<ReminderBookApi<I, Q>, S, _>(
+                let forwarded = crate::delivery::$flavor::forward_to::<Api<I, Q>, S, _>(
                     silo,
                     key,
                     (arm, Sink::awaiting(sender)),
@@ -653,43 +815,53 @@ macro_rules! flavor {
                 )
                 .await;
                 let (key, arm) = match forwarded {
-                    Ok(()) => return Awaiting::<S, ()>::new(silo, receiver).reply().await,
+                    Ok(()) => {
+                        let kept = Awaiting::<S, Result<(), NotArmed>>::new(silo, receiver).reply().await;
+                        return kept?.map_err(|NotArmed| NoReply);
+                    }
                     Err(Refusal::Refused(_) | Refusal::Fenced(..)) => return Err(NoReply),
                     Err(Refusal::Remote(_, key, (arm, _sink))) => (key, arm),
                 };
                 let encoded = encoded::<S, I, Q>(silo, arm).ok_or(NoReply)?;
-                crate::delivery::$flavor::call::<S, ReminderBookApi<I, Q>, ArmEncoded>(silo, None, key, encoded)
+                crate::delivery::$flavor::call::<S, Api<I, Q>, ArmEncoded>(silo, None, key, encoded)
                     .await
                     .map_err(|_undelivered| NoReply)?
                     .reply()
-                    .await
+                    .await?
+                    .map_err(|NotArmed| NoReply)
             }
 
             /// Host the timers of grains of interface `I` that deliver
             /// requests `Q`: the [`Timers`] grain grains reach them
             /// through, configured by `config`, pinned for every key, and
-            /// the [`ReminderBook`]s keeping them, activated on demand
-            /// where the directory places them, first on this silo, and
-            /// kept in memory only, with no store.
+            /// the [`Reminders`] grains keeping them, stored virtual
+            /// grains activated on demand where the directory places
+            /// them, first on this silo, together with the store `stores`
+            /// hands out for them, such as
+            /// [`MemoryStores`](crate::MemoryStores).
             ///
-            /// The silo routes [`TimerApi`] and [`ReminderBookApi`] through
-            /// the two hosts returned, in one line of
-            /// [`routes!`](crate::routes).
-            pub fn host_timers<I, S, Q>(boot: &mut Boot<S>, config: TimersConfig) -> TimerHosts<I, S, Q>
+            /// The reminder grains are woken by the silo's clock, which the
+            /// silo hosts with [`clock`](super::super::$flavor::clock) and
+            /// routes as `ClockApi`. The silo routes [`TimerApi`],
+            /// [`RemindersApi`] and its [`StoreApi`] through the hosts
+            /// returned, in one line of [`routes!`](crate::routes).
+            pub fn host_timers<I, S, Q, P>(
+                boot: &mut Boot<S>,
+                config: TimersConfig,
+                stores: P,
+            ) -> TimerHosts<I, S, Q>
             where
                 I: GrainInterface,
-                S: Silo + Route<ReminderBookApi<I, Q>, Mail = <ReminderBookApi<I, Q> as GrainInterface>::Request>,
+                S: Silo + Route<Api<I, Q>, Mail = <Api<I, Q> as GrainInterface>::Request>,
                 Q: 'static,
                 Timers<I, Q>: PinAll<S, Interface = TimerApi<I, Q>>,
-                ReminderBook<I, Q, <S::Binding as Binding>::Channels>:
-                    $host<S, Interface = ReminderBookApi<I, Q>, Mail = crate::host::Mail<ReminderBookApi<I, Q>, S>>,
+                Reminders<I, Q>: HostVirtual<S, Interface = Api<I, Q>, Mail = crate::host::Mail<Api<I, Q>, S>>,
+                P: Stores<Reminders<I, Q>, Grain: PinAll<S, Interface = StoreApi<Reminders<I, Q>>>>,
             {
                 let front = Timers::<I, Q>::new(config).hosted(boot, config.front);
-                let books = <ReminderBook<I, Q, <S::Binding as Binding>::Channels> as $host<S>>::host(
-                    boot,
-                    config.books,
-                );
-                TimerHosts { front, books }
+                let stored = StoredConfig { grains: config.reminders, store: config.store };
+                let reminders = host_stored::<Reminders<I, Q>, S, P>(boot, stored, stores);
+                TimerHosts { front, reminders }
             }
         }
     };
@@ -697,12 +869,11 @@ macro_rules! flavor {
 
 flavor!(
     local,
-    spawn_local,
     LocalHandle,
     crate::binding::LocalTask,
-    deliver_local,
-    HostUnstored,
-    [],
+    crate::clock::Local,
+    request_local,
+    post_local,
     [],
     [],
     [],
@@ -711,20 +882,37 @@ flavor!(
 
 flavor!(
     shared,
-    spawn_shared,
     Handle,
     crate::binding::SendTask,
-    deliver,
-    HostUnstored,
+    crate::clock::Shared,
+    request,
+    post,
     [+ Send],
+    [
+        S: Sync,
+        J::Key: Send + Sync,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        <S::Binding as crate::binding::Binding>::Channels: crate::binding::SendChannels,
+        crate::host::Envelope<J, S, crate::host::Mail<J, S>>: Send,
+        crate::host::Envelope<crate::ActivatorApi<J, S, crate::host::Mail<J, S>>, S>: Send,
+        crate::host::Mailbox<J, S, crate::host::Mail<J, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<J, S, crate::host::Mail<J, S>>, S>: Send,
+        crate::host::Resolution<J, S, crate::host::Mail<J, S>>: Send,
+        crate::host::Resolver<J, S, crate::host::Mail<J, S>>: Send,
+        crate::host::ReplySender<S>: Send,
+        crate::host::ReplyReceiver<S>: Send,
+        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
+        crate::host::Envelope<crate::CallsApi<S>, S>: Send,
+        crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
+        crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
+    ],
     [
         S: Sync,
         I::Key: Send + Sync,
         Q: Send + Sync,
         Implemented<I, S>: Send,
-        C::Receiver<Infallible>: Send,
-        <S::Binding as Binding>::Channels: crate::binding::SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        <S::Binding as crate::binding::Binding>::Channels: crate::binding::SendChannels,
         crate::host::Envelope<I, S, crate::host::Mail<I, S>>: Send,
         crate::host::Envelope<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
         crate::host::Mailbox<I, S, crate::host::Mail<I, S>>: Send,
@@ -737,31 +925,27 @@ flavor!(
         crate::host::Envelope<crate::CallsApi<S>, S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-    ],
-    [
-        crate::host::Envelope<teatro::system::SpawnApi<crate::binding::SendTask>, S, crate::host::Mail<teatro::system::SpawnApi<crate::binding::SendTask>, S>>: Send,
-        crate::host::Envelope<crate::ActivatorApi<teatro::system::SpawnApi<crate::binding::SendTask>, S, crate::host::Mail<teatro::system::SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::SpawnApi<crate::binding::SendTask>, S, crate::host::Mail<teatro::system::SpawnApi<crate::binding::SendTask>, S>>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<teatro::system::SpawnApi<crate::binding::SendTask>, S, crate::host::Mail<teatro::system::SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
-        crate::host::Resolution<teatro::system::SpawnApi<crate::binding::SendTask>, S, crate::host::Mail<teatro::system::SpawnApi<crate::binding::SendTask>, S>>: Send,
-        crate::host::Resolver<teatro::system::SpawnApi<crate::binding::SendTask>, S, crate::host::Mail<teatro::system::SpawnApi<crate::binding::SendTask>, S>>: Send,
-    ],
-    [
-        I::Key: Sync,
-        C::Sender<Infallible>: Send,
+        crate::host::Envelope<ClockApi<crate::clock::Shared>, S>: Send,
+        crate::host::Envelope<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
+        crate::host::Envelope<crate::ActivatorApi<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>, S>: Send,
+        crate::host::Mailbox<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>, S>: Send,
+        crate::host::Resolution<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
+        crate::host::Resolver<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
+        crate::host::Mailbox<ClockApi<crate::clock::Shared>, S>: Send,
     ],
     [
         S: Sync,
         I::Key: Send + Sync,
         Q: Send,
-        <S::Binding as Binding>::Channels: crate::binding::SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        crate::host::Envelope<ReminderBookApi<I, Q>, S, crate::host::Mail<ReminderBookApi<I, Q>, S>>: Send,
-        crate::host::Envelope<crate::ActivatorApi<ReminderBookApi<I, Q>, S, crate::host::Mail<ReminderBookApi<I, Q>, S>>, S>: Send,
-        crate::host::Mailbox<ReminderBookApi<I, Q>, S, crate::host::Mail<ReminderBookApi<I, Q>, S>>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<ReminderBookApi<I, Q>, S, crate::host::Mail<ReminderBookApi<I, Q>, S>>, S>: Send,
-        crate::host::Resolution<ReminderBookApi<I, Q>, S, crate::host::Mail<ReminderBookApi<I, Q>, S>>: Send,
-        crate::host::Resolver<ReminderBookApi<I, Q>, S, crate::host::Mail<ReminderBookApi<I, Q>, S>>: Send,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        <S::Binding as crate::binding::Binding>::Channels: crate::binding::SendChannels,
+        crate::host::Envelope<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
+        crate::host::Envelope<crate::ActivatorApi<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>, S>: Send,
+        crate::host::Mailbox<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>, S>: Send,
+        crate::host::Resolution<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
+        crate::host::Resolver<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
         crate::host::ReplySender<S>: Send,
         crate::host::ReplyReceiver<S>: Send,
         crate::host::Mailbox<crate::CallsApi<S>, S>: Send,

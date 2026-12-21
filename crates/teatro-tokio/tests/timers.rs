@@ -25,17 +25,24 @@ use teatro::runtime::Also;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
+use teatro::system::StoreApi;
 use teatro::system::TimerApi;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
+use teatro_silo::ClockFlavor;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::LocalTask;
+use teatro_silo::Local;
+use teatro_silo::MemoryStores;
 use teatro_silo::Pacing;
-use teatro_silo::ReminderBookApi;
+use teatro_silo::Reminders;
+use teatro_silo::RemindersApi;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
@@ -114,15 +121,16 @@ duplicate! {
     }
 }
 
-struct Clocks<B: Binding, F: Future<Output = ()> + 'static> {
+struct Clocks<B: Binding, K: ClockFlavor> {
     binding: B,
     config: SiloConfig,
-    spawner: Host<SpawnApi<F>, Self>,
+    spawner: Host<SpawnApi<K::Task>, Self>,
     ticks: Host<TickApi, Self>,
     timers: TimerHosts<TickApi, Self>,
+    clock: Host<ClockApi<K>, Self>,
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
+impl<B: Binding, K: ClockFlavor> Silo for Clocks<B, K> {
     type Binding = B;
     type Cluster = teatro_silo::Standalone;
 
@@ -135,9 +143,9 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Silo for Clocks<B, F> {
     }
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Route<SpawnApi<F>> for Clocks<B, F> {
-    type Mail = <SpawnApi<F> as GrainInterface>::Request;
-    type Implements = Also<SpawnApi<F>, Infallible>;
+impl<B: Binding, K: ClockFlavor> Route<SpawnApi<K::Task>> for Clocks<B, K> {
+    type Mail = <SpawnApi<K::Task> as GrainInterface>::Request;
+    type Implements = Also<SpawnApi<K::Task>, Infallible>;
 
     fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
         match request {
@@ -150,12 +158,12 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<SpawnApi<F>> for Clocks
         Also::Here(mail)
     }
 
-    fn host(&self) -> &Host<SpawnApi<F>, Self> {
+    fn host(&self) -> &Host<SpawnApi<K::Task>, Self> {
         &self.spawner
     }
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Route<TickApi> for Clocks<B, F> {
+impl<B: Binding, K: ClockFlavor> Route<TickApi> for Clocks<B, K> {
     type Mail = <TickApi as GrainInterface>::Request;
     type Implements = Also<TickApi, Infallible>;
 
@@ -175,7 +183,7 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<TickApi> for Clocks<B, 
     }
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Route<TimerApi<TickApi>> for Clocks<B, F> {
+impl<B: Binding, K: ClockFlavor> Route<TimerApi<TickApi>> for Clocks<B, K> {
     type Mail = <TimerApi<TickApi> as GrainInterface>::Request;
     type Implements = Also<TimerApi<TickApi>, Infallible>;
 
@@ -195,32 +203,36 @@ impl<B: Binding, F: Future<Output = ()> + 'static> Route<TimerApi<TickApi>> for 
     }
 }
 
-impl<B: Binding, F: Future<Output = ()> + 'static> Route<ReminderBookApi<TickApi>>
-    for Clocks<B, F>
-{
-    type Mail = <ReminderBookApi<TickApi> as GrainInterface>::Request;
-    type Implements = Also<ReminderBookApi<TickApi>, Infallible>;
+macro_rules! route {
+    ($interface:ty => $($field:ident).+) => {
+        impl<B: Binding, K: ClockFlavor> Route<$interface> for Clocks<B, K>
+        {
+            type Mail = <$interface as GrainInterface>::Request;
+            type Implements = Also<$interface, Infallible>;
 
-    fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
-        match request {
-            Also::Here(request) => request,
-            Also::There(never) => match never {},
+            fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
+                match request {
+                    Also::Here(request) => request,
+                    Also::There(never) => match never {},
+                }
+            }
+
+            fn unmail(mail: Self::Mail) -> Also<Self::Mail, Infallible> {
+                Also::Here(mail)
+            }
+
+            fn host(&self) -> &Host<$interface, Self> {
+                &self.$($field).+
+            }
         }
-    }
-
-    fn unmail(mail: Self::Mail) -> Also<Self::Mail, Infallible> {
-        Also::Here(mail)
-    }
-
-    fn host(&self) -> &Host<ReminderBookApi<TickApi>, Self> {
-        &self.timers.books
-    }
+    };
 }
 
-fn local_clocks(
-    binding: TokioLocal,
-    timers: bool,
-) -> (&'static Clocks<TokioLocal, LocalTask>, Seen) {
+route!(RemindersApi<TickApi> => timers.reminders.grains);
+route!(StoreApi<Reminders<TickApi>> => timers.reminders.store);
+route!(ClockApi<K> => clock);
+
+fn local_clocks(binding: TokioLocal, timers: bool) -> (&'static Clocks<TokioLocal, Local>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
     let silo = Box::leak(Box::new(Clocks {
@@ -228,8 +240,9 @@ fn local_clocks(
         config: SiloConfig::default(),
         spawner: local::spawner(&mut boot, HostConfig::default()),
         ticks: local::pin_all(&mut boot, HostConfig::default(), ticks),
+        clock: local::clock(&mut boot, ClockConfig::default()),
         timers: if timers {
-            local::host_timers(&mut boot, TimersConfig::default())
+            local::host_timers(&mut boot, TimersConfig::default(), MemoryStores)
         } else {
             TimerHosts::nothing()
         },
@@ -238,14 +251,14 @@ fn local_clocks(
     (silo, seen)
 }
 
-fn shared_clocks(binding: Tokio, timers: bool) -> (&'static Clocks<Tokio, SendTask>, Seen) {
-    shared_clocks_with(binding, timers.then(TimersConfig::default))
+fn shared_clocks(binding: Tokio, timers: bool) -> (&'static Clocks<Tokio, Shared>, Seen) {
+    shared_clocks_with(binding, timers.then(TimersConfig::default).as_ref())
 }
 
 fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> + Send + Sync>(
     binding: B,
-    timers: Option<TimersConfig>,
-) -> (&'static Clocks<B, SendTask>, Seen) {
+    timers: Option<&TimersConfig>,
+) -> (&'static Clocks<B, Shared>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
     let silo = Box::leak(Box::new(Clocks {
@@ -253,8 +266,9 @@ fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> 
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
+        clock: shared::clock(&mut boot, ClockConfig::default()),
         timers: timers.map_or_else(TimerHosts::nothing, |timers| {
-            shared::host_timers(&mut boot, timers)
+            shared::host_timers(&mut boot, *timers, MemoryStores)
         }),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -273,8 +287,8 @@ fn every(due: u64, period: Option<u64>) -> Start<TickApi> {
     )
 }
 
-async fn start<B: Binding, F: Future<Output = ()> + 'static>(
-    client: Client<Clocks<B, F>>,
+async fn start<B: Binding, K: ClockFlavor>(
+    client: Client<Clocks<B, K>>,
     name: &'static str,
     start: Start<TickApi>,
 ) {
@@ -282,10 +296,7 @@ async fn start<B: Binding, F: Future<Output = ()> + 'static>(
     assert_eq!(awaiting.reply().await, Ok(()));
 }
 
-async fn stop<B: Binding, F: Future<Output = ()> + 'static>(
-    client: Client<Clocks<B, F>>,
-    name: &'static str,
-) {
+async fn stop<B: Binding, K: ClockFlavor>(client: Client<Clocks<B, K>>, name: &'static str) {
     let awaiting = client.request_local(&timer(name), Stop).await.unwrap();
     assert_eq!(awaiting.reply().await, Ok(()));
 }
@@ -439,7 +450,7 @@ async fn ticks_by_the_clock(pacing: Pacing) -> u32 {
         lag: Duration::from_secs(2),
     };
     let timers = TimersConfig::builder().pacing(pacing).build();
-    let (silo, mut seen) = shared_clocks_with(binding, Some(timers));
+    let (silo, mut seen) = shared_clocks_with(binding, Some(&timers));
     let client = Client::new(silo);
     start(client, "beat", every(10, Some(10))).await;
     wait(35.0).await;

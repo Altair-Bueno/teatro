@@ -26,9 +26,13 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
+use teatro_silo::MemoryStores;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
@@ -86,6 +90,7 @@ struct Node {
     spawner: Host<SpawnApi<SendTask>, Self>,
     ticks: Host<TickApi, Self>,
     timers: TimerHosts<TickApi, Self>,
+    clock: Host<ClockApi<Shared>, Self>,
 }
 
 impl Silo for Node {
@@ -105,6 +110,7 @@ teatro_silo::routes!(Node {
     SpawnApi<SendTask> => spawner,
     TickApi => ticks,
     TimerApi<TickApi, _> => timers,
+    ClockApi<Shared> => clock,
 });
 
 fn names(count: usize) -> Vec<&'static str> {
@@ -155,7 +161,8 @@ fn timers(criterion: &mut Criterion, config: &BenchConfig) {
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), Ticks { sink }),
-        timers: shared::host_timers(&mut boot, TimersConfig::default()),
+        timers: shared::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
+        clock: shared::clock(&mut boot, ClockConfig::default()),
     }));
     assert!(boot.start(node).is_ok(), "the binding refused a grain");
     let client = Client::new(node);

@@ -21,10 +21,11 @@
 //! [`Handle`] to the binding.
 //!
 //! Timers, hosted with
-//! [`host_timers`](teatro_silo::local::host_timers), run on tokio's timer,
-//! and [`MemoryStore`] keeps grains in memory. Silos on either binding host the
+//! [`host_timers`](teatro_silo::local::host_timers), are woken by the silo's
+//! [`TokioClock`], which sleeps on tokio's timer, and [`MemoryStore`] keeps
+//! grains in memory. Silos on either binding host the
 //! [`Spawner`](teatro_silo::Spawner) grain, through which activations and
-//! timers reach the binding's executor.
+//! the clock's sleeper reach the binding's executor.
 
 extern crate alloc;
 
@@ -63,6 +64,14 @@ pub fn entropy() -> u64 {
             })
     })
 }
+
+/// The clock of a silo on either binding: the one grain of the silo that
+/// sleeps, on tokio's timer, until the deadlines of the reminder grains
+/// keeping its timers. `K` is [`Local`](teatro_silo::Local) for a silo on
+/// [`TokioLocal`], hosted with [`local::clock`](teatro_silo::local::clock),
+/// and [`Shared`](teatro_silo::Shared) for one on [`Tokio`], hosted with
+/// [`shared::clock`](teatro_silo::shared::clock).
+pub type TokioClock<K = teatro_silo::Local> = teatro_silo::Clock<K, StdChannels>;
 
 /// The clock of the runtime behind a handle, read in that runtime's context
 /// so that paused time applies on every thread.

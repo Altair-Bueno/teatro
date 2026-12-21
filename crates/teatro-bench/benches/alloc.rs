@@ -1,7 +1,8 @@
 //! Allocations per message of the main paths, counted by `dhat`: local
 //! request-reply and one-way delivery to virtual stored, pinned and stateless
 //! grains, a request-reply across the in-memory links of two silos, one
-//! topic publish to many subscribers, and starting a timer.
+//! topic publish to many subscribers, and starting, stopping and firing a
+//! timer.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 #![expect(clippy::print_stdout, reason = "the harness prints its table")]
@@ -14,6 +15,7 @@ use dhat::HeapStats;
 use dhat::Profiler;
 use teatro::GrainId;
 use teatro::system::Start;
+use teatro::system::Stop;
 use teatro::system::TimerApi;
 use teatro_bench::BenchConfig;
 use teatro_bench::links::Links;
@@ -150,6 +152,17 @@ async fn start_timer(
     assert_eq!(asked.reply().await, Ok(()));
 }
 
+/// Stop the timer `name` of pinned grain `key`.
+async fn stop_timer(
+    client: teatro_silo::Client<teatro_bench::local::Node>,
+    key: u32,
+    name: &'static str,
+) {
+    let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(key), name));
+    let asked = client.request(&timer, Stop).await.unwrap();
+    assert_eq!(asked.reply().await, Ok(()));
+}
+
 fn names(count: u64) -> &'static [&'static str] {
     let names: Vec<&'static str> = (0..count)
         .map(|n| &*Box::leak(format!("timer-{n}").into_boxed_str()))
@@ -175,6 +188,50 @@ fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
         .await
     });
     rows.push(window.row("timers/start_on_a_new_target"));
+    let window = rig.inside(async move {
+        let mut next = 1;
+        counted(warmup, messages, move |count| {
+            let first = next;
+            next += u32::try_from(count).unwrap();
+            async move {
+                for key in first..first + u32::try_from(count).unwrap() {
+                    stop_timer(client, key, "first").await;
+                }
+            }
+        })
+        .await
+    });
+    rows.push(window.row("timers/stop_the_only_one_of_a_target"));
+    let window = rig.inside(async move {
+        let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(0), "beat"));
+        let period = Duration::from_millis(1);
+        let start = Start::new(period, Some(period), Poke.into());
+        let asked = client.request(&timer, start).await.unwrap();
+        assert_eq!(asked.reply().await, Ok(()));
+        let fired = |at_least: u64| async move {
+            loop {
+                let count = ViaPinned::read(client, 0).await;
+                if count >= at_least {
+                    return count;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let warm = fired(warmup).await;
+        let before = HeapStats::get();
+        let after_warm = ViaPinned::read(client, 0).await;
+        let done = fired(after_warm + messages).await;
+        let after = HeapStats::get();
+        let asked = client.request(&timer, Stop).await.unwrap();
+        assert_eq!(asked.reply().await, Ok(()));
+        assert!(warm >= warmup);
+        Window {
+            messages: done - after_warm,
+            before,
+            after,
+        }
+    });
+    rows.push(window.row("timers/fire_a_periodic_timer"));
     let names = names(warmup + messages);
     let window = rig.inside(async move {
         start_timer(client, 0, "first").await;

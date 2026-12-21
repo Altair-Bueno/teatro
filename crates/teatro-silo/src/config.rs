@@ -92,8 +92,8 @@ pub enum Pacing {
 }
 
 /// Settings of the timer grains: the [`Timers`](crate::Timers) grain each
-/// silo pins, and the [`ReminderBook`](crate::ReminderBook)s keeping the
-/// timers of each target grain.
+/// silo pins, the [`Reminders`](crate::Reminders) grains keeping the
+/// timers of each target grain, and their store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct TimersConfig {
     /// How periodic timers started on this silo space their deliveries.
@@ -102,12 +102,20 @@ pub struct TimersConfig {
     /// Settings of the host of the [`Timers`](crate::Timers) grain.
     #[builder(default = HostConfig::builder().build())]
     pub front: HostConfig,
-    /// Settings of the host of the books. A book that retires ends the
-    /// timers it keeps, so leave `idle` at `None`, and a silo that claims
-    /// the books of the grains it starts timers for keeps their timers
-    /// next to them, as `prefer_local` does by default.
+    /// Settings of the host of the reminder grains. A reminder grain idle
+    /// for `idle` retires, with its table saved and the silo's clock still
+    /// holding its next deadline, which activates it again; one with
+    /// nothing armed leaves nothing behind once it retires. A silo that
+    /// claims the reminder grains of the grains it starts timers for keeps
+    /// their timers next to them, as `prefer_local` does by default. A
+    /// reminder grain saves its whole table after each turn that changed
+    /// it; `defer_turns` or `defer_for` batch those saves, which matters for
+    /// grains keeping many timers.
+    #[builder(default = HostConfig::builder().idle(Some(Duration::from_secs(60))).build())]
+    pub reminders: HostConfig,
+    /// Settings of the host of the reminder grains' store.
     #[builder(default = HostConfig::builder().build())]
-    pub books: HostConfig,
+    pub store: HostConfig,
 }
 
 impl Default for TimersConfig {

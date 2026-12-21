@@ -40,9 +40,13 @@ use teatro::system::TopicApi;
 use teatro_etcd::EtcdDirectory;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
+use teatro_silo::Local;
 use teatro_silo::LocalTask;
+use teatro_silo::MemoryStores;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
 use teatro_silo::Running;
@@ -90,6 +94,7 @@ silo! {
         device_reminders: ReminderApi<DeviceApi, Bytes>,
         sensors: stored SensorApi as Sensor,
         sensor_timers: TimerApi<SensorApi>,
+        clock: ClockApi<Local>,
         telemetry: TopicApi<Telemetry>,
         telemetry_streams: StreamApi<Telemetry>,
         gateways: GatewayApi,
@@ -271,7 +276,8 @@ fn assemble(
         device_settings: local::pin_all(boot, config(), ConfiguredDevices(devices)),
         device_reminders: local::pin_all(boot, config(), reminders),
         sensors: local::host_stored(boot, bundle(), &store),
-        sensor_timers: local::host_timers(boot, TimersConfig::default()),
+        sensor_timers: local::host_timers(boot, TimersConfig::default(), MemoryStores),
+        clock: local::clock(boot, ClockConfig::default()),
         telemetry: local::pin_all(boot, config(), Publisher::default()),
         telemetry_streams: local::host_remote(boot, grains()),
         gateways: local::host_remote(boot, grains()),

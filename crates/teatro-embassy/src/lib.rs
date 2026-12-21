@@ -9,8 +9,8 @@
 //!   activation. The binding queues every activation to a [`Driver`] instead,
 //!   and a single embassy task runs them all with [`drive`].
 //! - [`MemoryStore`] is a system grain kept in memory; timers are hosted with
-//!   [`host_timers`](teatro_silo::local::host_timers), on embassy's clock and
-//!   channels.
+//!   [`host_timers`](teatro_silo::local::host_timers), and woken by the silo's
+//!   [`EmbassyClock`], on embassy's clock and channels.
 //!
 //! The binding shares nothing across threads: its channels and driver are
 //! reference counted with [`Rc`](alloc::rc::Rc) and use no atomics, so the
@@ -49,7 +49,8 @@
 //! of `embassy-time`.
 //!
 //! The generic queue keeps one entry per waker. Size it for everything that
-//! may sleep at once: each armed timer, each activation awaiting
+//! may sleep at once: the silo's clock, which sleeps once however many
+//! timers are armed, each activation awaiting
 //! an idle timeout or a reply with its response timeout, each read turn
 //! awaiting a reply, each activation waiting for room in a full mailbox,
 //! plus the application's own timers. Over capacity, the queue wakes its
@@ -114,6 +115,14 @@ pub const TASK_CAPACITY: usize = 16;
 /// Queues up to `T` activations of an [`Embassy`] binding for its
 /// [`Tasks`].
 pub type Driver<const T: usize = TASK_CAPACITY> = LocalDriver<EmbassyChannels<T>>;
+
+/// The clock of a silo on an [`Embassy`] binding with channels of `N` slots:
+/// the one grain of the silo that sleeps, on embassy's clock, until the
+/// deadlines of the reminder grains keeping its timers. Host it with
+/// [`local::clock`](teatro_silo::local::clock), bounding how many grains it
+/// wakes with [`ClockConfig::entries`](teatro_silo::ClockConfig::entries).
+pub type EmbassyClock<const N: usize = CAPACITY> =
+    teatro_silo::Clock<teatro_silo::Local, EmbassyChannels<N>>;
 
 /// Runs the activations queued to its [`Driver`]s inside one embassy task;
 /// see [`drive`].

@@ -21,26 +21,27 @@ use teatro_core::runtime::Pick;
 /// interface's own requests, or what a grain that implements other
 /// interfaces too takes, such as a message of an interface only it knows.
 ///
-/// One timer is keyed by its target grain and a name, and is one timer
-/// across the cluster: the grain behind this interface on each silo hands
-/// every start and stop to the one book that keeps the timers of the target
-/// grain, wherever the directory places it, first on the silo that asks. A
-/// grain that moved to another silo since it started a timer therefore
-/// replaces or stops that same timer, and a timer started again under its
-/// name replaces it wherever it ran. Every message a timer delivers can
-/// cross silos: grains start timers through [`LocalSetTimer`] and
-/// [`SetTimer`], which accept only messages their interface decodes from a
-/// frame.
+/// One timer is keyed by its target grain and a name: the grain behind this
+/// interface on each silo hands every start and stop to the reminder grain
+/// that keeps the timers of the target grain, a stored virtual grain placed
+/// wherever the directory says, first on the silo that asks. While that
+/// reminder grain is active, a grain that moved to another silo since it
+/// started a timer replaces or stops that same timer, and a timer started
+/// again under its name replaces it wherever it ran. Every message a timer
+/// delivers can cross silos: grains start timers through [`LocalSetTimer`]
+/// and [`SetTimer`], which accept only messages their interface decodes
+/// from a frame.
 ///
-/// Each delivery goes where the grain is, as a one-way message: to its
-/// activation on the book's silo, or, encoded, to the silo that holds it;
-/// when no silo holds the grain, it is activated where the directory places
-/// it.
+/// Each delivery goes where the grain is, as a one-way message from its
+/// reminder grain: to its activation on that silo, or, encoded, to the silo
+/// that holds it; when no silo holds the grain, it is activated where the
+/// directory places it.
 ///
-/// Timers live in memory only: use [`ReminderApi`](crate::ReminderApi) for
-/// deliveries that must survive restarts. A book's timers end with its
-/// silo, when it drains, is fenced, crashes or stops; nothing starts them
-/// again until the grain does, and the next start places a new book.
+/// Timers live where the silo's store for reminder grains keeps them: use
+/// [`ReminderApi`](crate::ReminderApi) for deliveries that must survive
+/// restarts. With a store of each silo's own, such as a memory store, the
+/// timers a silo keeps end when it drains, is fenced, crashes or stops;
+/// nothing starts them again until the grain does.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.timer",
