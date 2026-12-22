@@ -30,16 +30,20 @@ pub struct EtcdConfig {
     /// TLS for `https://` endpoints; none by default.
     #[cfg(feature = "tls")]
     pub tls: Option<EtcdTls>,
-    /// How long opening a TCP connection to an etcd endpoint may take before
-    /// a request that waits for it fails with
-    /// [`Error::Etcd`](crate::Error::Etcd). Looking up the endpoint's name
-    /// and the TLS handshake do not count; only
+    /// How long opening a TCP connection to an etcd endpoint may take, and
+    /// then again how long the TLS handshake on it may take, before a
+    /// request that waits for it fails with
+    /// [`Error::Etcd`](crate::Error::Etcd) and the connection is given up.
+    /// With TLS, connecting may so take twice this long. Looking up the
+    /// endpoint's name does not count; only
     /// [`request_timeout`](Self::request_timeout) limits how long a request
-    /// waits for those. A single request reaches this timeout only when it is
-    /// shorter than `request_timeout`, which includes the connecting. But a
-    /// connect outlives the request that began it and gave up: a later
-    /// request goes on with it, and may then fail before either time has
-    /// passed for that request.
+    /// waits for that. A single request reaches this timeout only when
+    /// `request_timeout`, which includes the connecting, does not run out
+    /// first. But a connect outlives the request that began it and gave up:
+    /// a later request goes on with it, and may then fail before either time
+    /// has passed for that request. The request after that connects anew.
+    /// With several endpoints, a request may fail this way, whether TCP or
+    /// TLS took too long, although another endpoint would have answered it.
     #[builder(default = Duration::from_secs(2))]
     pub connect_timeout: Duration,
     /// How long one etcd request may take, on the clock of the silo's

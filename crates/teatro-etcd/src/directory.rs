@@ -83,8 +83,8 @@ use crate::timer::Timer;
 /// Why the directory could not reach etcd or set up its lease there.
 #[derive(Debug)]
 pub enum Error {
-    /// etcd refused the request, or connecting to it failed or took longer
-    /// than [`connect_timeout`](EtcdConfig::connect_timeout).
+    /// etcd refused the request, or connecting to it failed, or a step of
+    /// it took longer than [`connect_timeout`](EtcdConfig::connect_timeout).
     Etcd(etcd_client::Error),
     /// etcd did not answer within
     /// [`request_timeout`](EtcdConfig::request_timeout). It may still have
@@ -213,7 +213,7 @@ fn connect_options(config: &EtcdConfig) -> ConnectOptions {
         use etcd_client::Certificate;
         use etcd_client::Identity;
         use etcd_client::TlsOptions;
-        let mut client = TlsOptions::new();
+        let mut client = TlsOptions::new().timeout(config.connect_timeout);
         if let Some(ca) = tls.ca() {
             client = client.ca_certificate(Certificate::from_pem(ca));
         }

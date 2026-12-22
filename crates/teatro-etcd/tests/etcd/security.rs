@@ -90,6 +90,8 @@ async fn directories_authenticate_with_credentials(#[future(awt)] etcd: Option<E
 
 #[cfg(feature = "tls")]
 mod tls {
+    use core::net::SocketAddr;
+    use core::time::Duration;
     use std::path::PathBuf;
 
     use rcgen::BasicConstraints;
@@ -97,11 +99,21 @@ mod tls {
     use rcgen::CertifiedIssuer;
     use rcgen::IsCa;
     use rcgen::KeyPair;
+    use rstest::rstest;
     use teatro_etcd::ClientIdentity;
+    use teatro_etcd::Error;
     use teatro_etcd::EtcdConfig;
     use teatro_etcd::EtcdTls;
     use teatro_fixtures::Etcd;
     use teatro_fixtures::EtcdSetup;
+    use tokio::io::copy;
+    use tokio::io::copy_bidirectional;
+    use tokio::io::sink;
+    use tokio::net::TcpListener;
+    use tokio::net::TcpStream;
+    use tokio::sync::mpsc;
+    use tokio::task::JoinSet;
+    use tokio::time::timeout;
 
     use super::connect;
     use super::refusal;
@@ -164,9 +176,9 @@ mod tls {
         assert!(said.contains(alert), "{said}");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn directories_reach_etcd_over_mutual_tls() {
-        let pki = pki();
+    /// A private etcd that asks clients for a certificate, and what a silo
+    /// it trusts connects with; `None` when no etcd binary is found.
+    async fn guarded(pki: &Pki) -> Option<(Etcd, EtcdTls)> {
         let setup = EtcdSetup::builder()
             .tls(true)
             .files(vec![
@@ -197,7 +209,14 @@ mod tls {
                 Err(_) => false,
             }
         };
-        let Some(server) = Box::pin(Etcd::start_with(setup, ready)).await else {
+        let server = Box::pin(Etcd::start_with(setup, ready)).await?;
+        Some((server, trusted))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directories_reach_etcd_over_mutual_tls() {
+        let pki = pki();
+        let Some((server, trusted)) = guarded(&pki).await else {
             return;
         };
         let directory = connect(1, &config(server.endpoint(), Some(trusted)))
@@ -220,5 +239,130 @@ mod tls {
         assert_alerted(3, &settings, "UnknownCA").await;
         let said = refusal(4, &config(server.endpoint(), None)).await;
         assert!(said.contains("UnknownIssuer"), "{said}");
+    }
+
+    /// What a [`gate`] does with the connections it takes from now on.
+    enum Gate {
+        /// It passes them on to etcd.
+        Open,
+        /// It cuts those it passes on, and holds new ones open without ever
+        /// answering.
+        Silent,
+    }
+
+    /// What became of a connection a silent [`gate`] took.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Held {
+        Taken,
+        /// The client closed it. The gate never does.
+        Dropped,
+    }
+
+    /// Stands before the etcd at `etcd`, open at first, and does as `told`
+    /// until nobody can tell it any more. Returns where it listens.
+    async fn gate(
+        etcd: SocketAddr,
+        mut told: mpsc::UnboundedReceiver<Gate>,
+        held: mpsc::UnboundedSender<Held>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut passed = JoinSet::new();
+            let mut holding = JoinSet::new();
+            let mut now = Gate::Open;
+            loop {
+                tokio::select! {
+                    biased;
+                    next = told.recv() => {
+                        let Some(next) = next else { break };
+                        now = next;
+                        if matches!(now, Gate::Silent) {
+                            passed.shutdown().await;
+                        }
+                    }
+                    taken = listener.accept() => {
+                        let (mut client, _) = taken.unwrap();
+                        if matches!(now, Gate::Open) {
+                            passed.spawn(async move {
+                                let mut etcd = TcpStream::connect(etcd).await.unwrap();
+                                let _cut = copy_bidirectional(&mut client, &mut etcd).await;
+                            });
+                            continue;
+                        }
+                        let held = held.clone();
+                        holding.spawn(async move {
+                            let _test_gone = held.send(Held::Taken);
+                            let _reset = copy(&mut client, &mut sink()).await;
+                            let _test_gone = held.send(Held::Dropped);
+                        });
+                    }
+                }
+            }
+        });
+        address
+    }
+
+    /// A TLS handshake etcd never finishes holds requests up for no longer
+    /// than connecting may take, even when it outlives the request that
+    /// began it: the connection is then dropped, and the next request opens
+    /// another.
+    #[rstest]
+    #[case::the_request_gives_up_first(Duration::from_secs(3), Duration::from_secs(1))]
+    #[case::the_handshake_gives_up_first(Duration::from_millis(500), Duration::from_secs(5))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unfinished_handshakes_are_dropped(
+        #[case] connect_timeout: Duration,
+        #[case] request_timeout: Duration,
+    ) {
+        /// Longer than anything here may take, however busy the machine is.
+        const PATIENCE: Duration = Duration::from_secs(30);
+
+        let Some((server, trusted)) = Box::pin(guarded(&pki())).await else {
+            return;
+        };
+        let etcd = server.endpoint().strip_prefix("https://").unwrap();
+        let (tell, told) = mpsc::unbounded_channel();
+        let (held, mut holds) = mpsc::unbounded_channel();
+        let address = gate(etcd.parse().unwrap(), told, held).await;
+        let settings = EtcdConfig::builder()
+            .endpoints(vec![format!("https://{address}")])
+            .tls(trusted)
+            .connect_timeout(connect_timeout)
+            .request_timeout(request_timeout)
+            .build();
+        let directory = connect(1, &settings).await.unwrap();
+        let ask = async || {
+            let asked = timeout(PATIENCE, directory.presence()).await;
+            asked.expect("no request outlasts its timeout").map(drop)
+        };
+
+        tell.send(Gate::Silent).unwrap();
+        // Requests fail at once until the client noticed the cut.
+        let silenced = timeout(PATIENCE, async {
+            loop {
+                let answer = ask().await;
+                if let Ok(taken) = holds.try_recv() {
+                    assert_eq!(taken, Held::Taken);
+                    break answer;
+                }
+            }
+        });
+        let silenced = silenced.await.expect("the client connects anew");
+        if request_timeout < connect_timeout {
+            assert!(matches!(silenced, Err(Error::Timeout)), "{silenced:?}");
+        } else {
+            assert!(matches!(silenced, Err(Error::Etcd(_))), "{silenced:?}");
+        }
+
+        tell.send(Gate::Open).unwrap();
+        let answered = timeout(PATIENCE, async { while ask().await.is_err() {} });
+        assert!(
+            answered.await.is_ok(),
+            "etcd answers, but requests still wait for the unfinished handshake"
+        );
+        let dropped = timeout(PATIENCE, holds.recv()).await;
+        assert_eq!(dropped, Ok(Some(Held::Dropped)));
+        directory.revoke().await.unwrap();
     }
 }
