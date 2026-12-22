@@ -448,7 +448,7 @@ macro_rules! flavor {
             use core::pin::pin;
             use core::time::Duration;
 
-            use futures_util::future::{Either, select};
+            use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, select};
             use hashbrown::HashMap;
 
             use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Encode, EncodeMail, Fingerprint};
@@ -1391,23 +1391,6 @@ macro_rules! flavor {
                 renewal
             }
 
-            /// Withdraw every served interface in `adverts`, and hand back
-            /// those still to withdraw: all of them when the directory did
-            /// not answer.
-            async fn withdraw<'a, S>(
-                silo: &'static S,
-                adverts: &'a [(Fingerprint, u16, crate::cluster::Eligibility<S>)],
-            ) -> &'a [(Fingerprint, u16, crate::cluster::Eligibility<S>)]
-            where
-                S: Silo,
-                $($bounds)*
-            {
-                if adverts.is_empty() || advertise(silo, adverts, Duration::ZERO).await != Renewal::Unconfirmed {
-                    return &[];
-                }
-                adverts
-            }
-
             /// Tell the silo's [`Membership`] to move on through `steer`,
             /// and wait until it did.
             async fn steer<S: Silo>(steer: crate::host::Stopper<S>) {
@@ -1476,6 +1459,20 @@ macro_rules! flavor {
                 renew_every: Duration,
             }
 
+            /// What a [`Membership`] hears while it runs.
+            enum News<S: Silo> {
+                /// The directory answered a round of renewals, or did not.
+                Renewed(Renewal),
+                /// The directory answered the withdrawals, or did not.
+                Withdrawn(Renewal),
+                /// The next round of renewals is due.
+                Due,
+                /// The lease was not confirmed for a whole lease.
+                Expired,
+                /// The silo's drain moved on.
+                Moved(Phase<S>),
+            }
+
             /// How far a draining silo got, as its [`Membership`] learns it.
             enum Phase<S: Silo> {
                 /// The drain started: no grain may be placed on the silo any
@@ -1490,6 +1487,49 @@ macro_rules! flavor {
             fn fence<S: Silo>(silo: &'static S, fences: &[crate::host::Fence<S>], standing: Standing) {
                 for fence in fences {
                     fence(silo, standing);
+                }
+            }
+
+            /// Tell every activator what the answer to a round of renewals,
+            /// asked at `asked`, means for the silo's lease. The silo was
+            /// last fenced at `alarmed`, or later, as `alarms` tell; hands
+            /// back when, unless the answer lifted that fence.
+            fn judge<S: Silo>(
+                silo: &'static S,
+                fences: &[crate::host::Fence<S>],
+                renewal: Renewal,
+                asked: Duration,
+                alarmed: Option<Duration>,
+                alarms: &mut crate::host::DeadlineReceiver<S>,
+            ) -> Option<Duration> {
+                let mut alarmed = alarmed;
+                while let Some(at) = ChannelsOf::<S>::try_recv(alarms) {
+                    alarmed = alarmed.max(Some(at));
+                }
+                match renewal {
+                    Renewal::Lapsed => {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease lapsed");
+                        fence(silo, fences, Standing::Fenced(silo.binding().now()));
+                        fence(silo, fences, Standing::Renewed);
+                        while ChannelsOf::<S>::try_recv(alarms).is_some() {}
+                        None
+                    }
+                    Renewal::Confirmed if alarmed.is_some_and(|at| at < asked) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::info!(target: crate::trace::CLUSTER, "silo fence lifted: its lease was renewed");
+                        fence(silo, fences, Standing::Renewed);
+                        None
+                    }
+                    Renewal::Confirmed => alarmed,
+                    Renewal::Unconfirmed => {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(
+                            target: crate::trace::CLUSTER,
+                            "lease not confirmed by the directory"
+                        );
+                        alarmed
+                    }
                 }
             }
 
@@ -1531,19 +1571,6 @@ macro_rules! flavor {
                     drop(done);
                 }
 
-                /// Advertise that the silo drains, then withdraw its other
-                /// advertisements, and hand back those still to withdraw:
-                /// all of them when the directory did not answer.
-                async fn retreat(&self, silo: &'static S) -> &[(Fingerprint, u16, crate::cluster::Eligibility<S>)]
-                where
-                    $($bounds)*
-                {
-                    if advertise(silo, &self.draining, self.lease).await == Renewal::Unconfirmed {
-                        return &self.adverts;
-                    }
-                    withdraw(silo, &self.adverts).await
-                }
-
                 /// The instant the directory lets the silo's claims lapse at
                 /// the earliest, when it last confirmed the lease renewed
                 /// at `confirmed`: it keeps them for the renewal period past
@@ -1552,25 +1579,12 @@ macro_rules! flavor {
                     confirmed.saturating_add(self.lease).saturating_add(self.renew_every)
                 }
 
-                /// Renew the lease and the advertisements every
-                /// `renew_every`. Once the lease was not confirmed for a
-                /// whole lease, even while a renewal hangs, another silo may
-                /// claim this silo's grains once the directory lets its
-                /// claims lapse, so it fences its activations, which stop
-                /// serving before then. When the directory reports the
-                /// lease lapsed, the claims are gone already: the silo
-                /// fences its activations at once, and claims afresh under
-                /// the lease the directory granted it. Renewing again lifts
-                /// a fence, wherever it came from, once a renewal asked
-                /// after it was confirmed.
-                ///
-                /// As the silo drains, it advertises that it drains, under
-                /// [`DrainingApi`], and only then withdraws the
-                /// advertisements, so that a directory that applied one of
-                /// these changes shows the silo under one of them. Two
-                /// questions to a directory whose replicas answer apart may
-                /// still miss both. While the directory did not answer, it tries again with
-                /// every renewal. Once drained, it ends the lease.
+                /// Keep the lease and the advertisements until the silo
+                /// drained, as [`attend`](Self::attend) does, then drop what
+                /// the directory did not answer yet and end the lease.
+                /// Dropped requests that still reach the directory do no
+                /// harm: what they renew or advertise goes with the lease,
+                /// and the directory refuses the silo once it left.
                 async fn run(
                     self,
                     silo: &'static S,
@@ -1581,101 +1595,139 @@ macro_rules! flavor {
                 ) where
                     $($bounds)*
                 {
+                    let done = self
+                        .attend(silo, &fences, &mut alarms, &mut withdrawn, &mut left)
+                        .await;
+                    let until = ChannelsOf::<S>::try_recv(&mut windows);
+                    self.end(silo, done, until).await;
+                }
+
+                /// Renew the lease and the advertisements every
+                /// `renew_every`, until `left` tells that the silo drained,
+                /// whatever the directory still has to answer. Once the
+                /// lease was not confirmed for a whole lease, another silo
+                /// may claim this silo's grains once the directory lets its
+                /// claims lapse, so it fences its activations, which stop
+                /// serving before then. When the directory reports the lease
+                /// lapsed, the claims are gone already: the silo fences its
+                /// activations as the round ends, and claims afresh under
+                /// the lease the directory granted it. Renewing again lifts
+                /// a fence, wherever it came from, once a renewal asked
+                /// after it was confirmed.
+                ///
+                /// As `withdrawn` tells that the silo drains, the round
+                /// under way ends first, since an advertisement dropped
+                /// there could reach the directory after its withdrawal. The
+                /// silo then renews its lease and advertises that it drains,
+                /// under [`DrainingApi`], in place of its other
+                /// advertisements, and withdraws those only once that was
+                /// confirmed, so that a directory that applied one of these
+                /// changes shows the silo under one of them. Two questions
+                /// to a directory whose replicas answer apart may still miss
+                /// both. Withdrawals run beside the renewals, and are asked
+                /// again after a confirmed round while some went unanswered.
+                /// The drain waits until the silo tried to advertise that it
+                /// drains, and then, if that was confirmed, to withdraw.
+                async fn attend(
+                    &self,
+                    silo: &'static S,
+                    fences: &[crate::host::Fence<S>],
+                    alarms: &mut crate::host::DeadlineReceiver<S>,
+                    withdrawn: &mut crate::host::Stop<S>,
+                    left: &mut crate::host::Stop<S>,
+                ) -> crate::host::Done<S>
+                where
+                    $($bounds)*
+                {
                     let mut adverts = self.adverts.as_slice();
                     let mut withdrawing: &[_] = &[];
                     let mut confirmed = silo.binding().now();
-                    let mut fenced = false;
+                    let mut asked = confirmed;
                     let mut alarmed = None::<Duration>;
+                    let mut draining = None::<crate::host::Done<S>>;
+                    let mut round = pin!(renew(silo, adverts, self.lease).fuse());
+                    let mut withdrawal = pin!(Fuse::terminated());
+                    let mut due = pin!(Fuse::terminated());
+                    let mut deadline = pin!(silo.binding().sleep(self.lease).fuse());
                     loop {
-                        let asked = silo.binding().now();
-                        let mut round = pin!(renew(silo, adverts, self.lease));
-                        let renewal = if fenced {
-                            round.await
-                        } else {
-                            let silence = asked.saturating_sub(confirmed);
-                            let deadline = pin!(silo.binding().sleep(self.lease.saturating_sub(silence)));
-                            match select(&mut round, deadline).await {
-                                Either::Left((renewal, _)) => renewal,
-                                Either::Right(_) => {
-                                    #[cfg(feature = "tracing")]
-                                    tracing::warn!(
-                                        target: crate::trace::CLUSTER,
-                                        "silo fenced: its lease was not renewed in time"
-                                    );
-                                    fence(silo, &fences, Standing::Fenced(self.lapse(confirmed)));
-                                    fenced = true;
-                                    round.await
+                        let retreated = draining.is_none();
+                        let news = poll_fn(|cx| {
+                            if let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(left, cx) {
+                                return Poll::Ready(News::<S>::Moved(Phase::Drained(done)));
+                            }
+                            if let Poll::Ready(renewal) = round.as_mut().poll(cx) {
+                                return Poll::Ready(News::Renewed(renewal));
+                            }
+                            if let Poll::Ready(answer) = withdrawal.as_mut().poll(cx) {
+                                return Poll::Ready(News::Withdrawn(answer));
+                            }
+                            if round.is_terminated()
+                                && retreated
+                                && let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(withdrawn, cx)
+                            {
+                                return Poll::Ready(News::Moved(Phase::Draining(done)));
+                            }
+                            if due.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(News::Due);
+                            }
+                            deadline.as_mut().poll(cx).map(|()| News::Expired)
+                        })
+                        .await;
+                        match news {
+                            News::Renewed(renewal) => {
+                                alarmed = judge(silo, fences, renewal, asked, alarmed, alarms);
+                                if renewal == Renewal::Confirmed
+                                    && withdrawal.is_terminated()
+                                    && !withdrawing.is_empty()
+                                {
+                                    withdrawal.set(advertise(silo, withdrawing, Duration::ZERO).fuse());
                                 }
-                            }
-                        };
-                        while let Some(at) = ChannelsOf::<S>::try_recv(&mut alarms) {
-                            alarmed = Some(alarmed.map_or(at, |before: Duration| before.max(at)));
-                        }
-                        match renewal {
-                            Renewal::Lapsed => {
-                                #[cfg(feature = "tracing")]
-                                tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease lapsed");
-                                fence(silo, &fences, Standing::Fenced(silo.binding().now()));
-                                fence(silo, &fences, Standing::Renewed);
-                                while ChannelsOf::<S>::try_recv(&mut alarms).is_some() {}
-                                alarmed = None;
-                                confirmed = asked;
-                                fenced = false;
-                            }
-                            Renewal::Confirmed => {
-                                confirmed = asked;
-                                fenced = false;
-                                if alarmed.is_some_and(|at| at < asked) {
-                                    #[cfg(feature = "tracing")]
-                                    tracing::info!(target: crate::trace::CLUSTER, "silo fence lifted: its lease was renewed");
-                                    fence(silo, &fences, Standing::Renewed);
-                                    alarmed = None;
+                                if withdrawal.is_terminated() {
+                                    draining = None;
                                 }
+                                if renewal != Renewal::Unconfirmed {
+                                    confirmed = asked;
+                                }
+                                let unconfirmed = confirmed
+                                    .saturating_add(self.lease)
+                                    .saturating_sub(silo.binding().now());
+                                if renewal != Renewal::Unconfirmed {
+                                    deadline.set(silo.binding().sleep(unconfirmed).fuse());
+                                }
+                                let pause = if deadline.is_terminated() {
+                                    self.renew_every
+                                } else {
+                                    self.renew_every.min(unconfirmed)
+                                };
+                                due.set(silo.binding().sleep(pause).fuse());
                             }
-                            Renewal::Unconfirmed => {
+                            News::Withdrawn(answer) => {
+                                if answer != Renewal::Unconfirmed {
+                                    withdrawing = &[];
+                                }
+                                draining = None;
+                            }
+                            News::Due => {
+                                asked = silo.binding().now();
+                                round.set(renew(silo, adverts, self.lease).fuse());
+                            }
+                            News::Expired => {
                                 #[cfg(feature = "tracing")]
                                 tracing::warn!(
                                     target: crate::trace::CLUSTER,
-                                    "lease not confirmed by the directory"
+                                    "silo fenced: its lease was not renewed in time"
                                 );
-                                let now = silo.binding().now();
-                                if !fenced && now.saturating_sub(confirmed) >= self.lease {
-                                    #[cfg(feature = "tracing")]
-                                    tracing::warn!(
-                                        target: crate::trace::CLUSTER,
-                                        "silo fenced: its lease was not renewed in time"
-                                    );
-                                    fence(silo, &fences, Standing::Fenced(self.lapse(confirmed)));
-                                    fenced = true;
-                                }
+                                fence(silo, fences, Standing::Fenced(self.lapse(confirmed)));
                             }
-                        }
-                        withdrawing = if renewal == Renewal::Unconfirmed { withdrawing } else { withdraw(silo, withdrawing).await };
-                        let unconfirmed = confirmed
-                            .saturating_add(self.lease)
-                            .saturating_sub(silo.binding().now());
-                        let pause = if fenced { self.renew_every } else { self.renew_every.min(unconfirmed) };
-                        let wait = pin!(silo.binding().sleep(pause));
-                        let next = pin!(poll_fn(|cx| {
-                            if let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(&mut left, cx) {
-                                return Poll::Ready(Phase::<S>::Drained(done));
-                            }
-                            match ChannelsOf::<S>::poll_recv(&mut withdrawn, cx) {
-                                Poll::Ready(Some(done)) => Poll::Ready(Phase::Draining(done)),
-                                Poll::Ready(None) | Poll::Pending => Poll::Pending,
-                            }
-                        }));
-                        match select(wait, next).await {
-                            Either::Left(_) => {}
-                            Either::Right((Phase::Draining(_done), _)) => {
+                            News::Moved(Phase::Draining(done)) => {
+                                draining = Some(done);
                                 adverts = &self.draining;
-                                withdrawing = self.retreat(silo).await;
+                                withdrawing = &self.adverts;
+                                due.set(Fuse::terminated());
+                                asked = silo.binding().now();
+                                round.set(renew(silo, adverts, self.lease).fuse());
                             }
-                            Either::Right((Phase::Drained(done), _)) => {
-                                let until = ChannelsOf::<S>::try_recv(&mut windows);
-                                self.end(silo, done, until).await;
-                                return;
-                            }
+                            News::Moved(Phase::Drained(done)) => return done,
                         }
                     }
                 }

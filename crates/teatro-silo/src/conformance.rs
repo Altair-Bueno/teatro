@@ -43,6 +43,7 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::maybe_done;
 use futures_util::future::select;
+use hashbrown::HashMap;
 use teatro::Accepts;
 use teatro::Activated;
 use teatro::Activation as _;
@@ -69,6 +70,7 @@ use teatro::Outcome;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::SiloOnly;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -3189,7 +3191,16 @@ pub trait KitClaimsApi {
     fn hang(_: Hang);
     #[accepts]
     #[local]
+    fn hang_from(_: HangFrom);
+    #[accepts]
+    #[local]
     fn hung(_: Hung);
+    #[accepts]
+    #[local]
+    fn unanswered(_: Unanswered);
+    #[accepts]
+    #[local]
+    fn renewals(_: Renewals);
     #[accepts]
     #[local]
     fn join(_: Join);
@@ -3224,9 +3235,10 @@ impl Message for Lapse {
     type Reply = ();
 }
 
-/// Leave every renewal of the silo `0` unanswered from now on, as a
-/// directory that stopped responding without refusing would: the silo's
-/// [`KitDirectory`] hangs on it, and on whatever the silo asks after.
+/// Leave every renewal and advertisement of the silo `0` unanswered from
+/// now on, as a directory that stopped responding without refusing would:
+/// the silo's [`KitDirectory`] hangs on them, and on whatever else the silo
+/// asks after one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hang(pub KitPeer);
 
@@ -3235,10 +3247,68 @@ impl Message for Hang {
     type Reply = ();
 }
 
-/// Whether the renewals of the silo `0` are to be left unanswered, as
-/// [`Hang`] made them.
+/// What a silo's [`KitDirectory`] is asked, as far as a fault tells it
+/// apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Hung(pub KitPeer);
+pub enum Asked {
+    /// To renew the silo's lease.
+    Renewal,
+    /// To advertise an interface other than as [`Draining`](Self::Draining)
+    /// says.
+    Advert,
+    /// To advertise that the silo's counters drain.
+    Draining,
+    /// To withdraw an advertisement.
+    Withdrawal,
+}
+
+impl From<&Advertise<Vec<u8>>> for Asked {
+    fn from(advert: &Advertise<Vec<u8>>) -> Self {
+        if advert.lease.is_zero() {
+            Self::Withdrawal
+        } else if advert.interface == Fingerprint::interface::<DrainingApi<CounterApi>>() {
+            Self::Draining
+        } else {
+            Self::Advert
+        }
+    }
+}
+
+/// Leave what the silo `0` asks as `1` unanswered from now on. From the
+/// first unanswered [`Asked::Draining`] on, the directory answers the silo
+/// nothing more, as if it had been sent a [`Hang`] then: it stops
+/// responding as the silo's drain starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HangFrom(pub KitPeer, pub Asked);
+
+impl Message for HangFrom {
+    const NAME: &'static str = "kit.claims.hang_from";
+    type Reply = ();
+}
+
+/// How many advertisements of the silo `0` were left unanswered,
+/// withdrawals included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unanswered(pub KitPeer);
+
+impl Message for Unanswered {
+    const NAME: &'static str = "kit.claims.unanswered";
+    type Reply = usize;
+}
+
+/// How often the lease of the silo `0` was renewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Renewals(pub KitPeer);
+
+impl Message for Renewals {
+    const NAME: &'static str = "kit.claims.renewals";
+    type Reply = usize;
+}
+
+/// Whether what the silo `0` asks as `1` is to be left unanswered, as
+/// [`Hang`] or [`HangFrom`] made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hung(pub KitPeer, pub Asked);
 
 impl Message for Hung {
     const NAME: &'static str = "kit.claims.hung";
@@ -3325,6 +3395,8 @@ struct KitLease {
     /// Whether a silo joined under this lease, rather than being seen
     /// asking first.
     joined: bool,
+    /// How often it was renewed.
+    renewals: usize,
 }
 
 /// The grains each silo advertises, the activations each holds and the lease
@@ -3341,6 +3413,10 @@ pub struct KitClaims {
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
     leases: Vec<KitLease>,
     hung: Vec<KitPeer>,
+    /// What else is left unanswered, and to which silo.
+    hanging: Vec<(KitPeer, Asked)>,
+    /// How many advertisements of each silo were left unanswered.
+    unanswered: HashMap<KitPeer, usize>,
     /// The counters looked up among the silos that drain.
     sought: Vec<Vec<u8>>,
     down: bool,
@@ -3417,6 +3493,7 @@ impl KitClaims {
             grace: self.grace,
             state,
             joined: false,
+            renewals: 0,
         });
         if state == KitLeaseState::Held {
             self.announce(asking, true);
@@ -3504,11 +3581,26 @@ impl KitClaims {
         let at = self.find(asking, KitLeaseState::Held);
         let held = &mut self.leases[at];
         held.until = Some(now + lease + held.grace);
+        held.renewals += 1;
         if held.state == KitLeaseState::Lapsed {
             self.enter(at, KitLeaseState::Held);
             Err(Lapsed)
         } else {
             Ok(())
+        }
+    }
+
+    /// Whether what `asking` asks as `asked` is left unanswered.
+    fn hangs(&self, asking: KitPeer, asked: Asked) -> bool {
+        self.hung.contains(&asking) || self.hanging.contains(&(asking, asked))
+    }
+
+    /// Leave an advertisement of `asking` unanswered, which it asked as
+    /// `asked`.
+    fn leave_unanswered(&mut self, asking: KitPeer, asked: Asked) {
+        *self.unanswered.entry(asking).or_default() += 1;
+        if asked == Asked::Draining {
+            self.hung.push(asking);
         }
     }
 
@@ -3598,6 +3690,11 @@ duplicate! {
         ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
             let asking = *cx.id().key();
             self.expire(cx.silo().binding().now());
+            let asked = Asked::from(&advert);
+            if self.hangs(asking, asked) {
+                self.leave_unanswered(asking, asked);
+                return ready(Err(NoReply));
+            }
             if self.refuses_leased(asking) {
                 return ready(Err(NoReply));
             }
@@ -3701,10 +3798,31 @@ duplicate! {
     impl<C> handle_trait<Hung, C> for KitClaims {
         fn handle(
             &mut self,
-            Hung(asking): Hung,
+            Hung(asking, asked): Hung,
             _: &mut C,
         ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
-            ready(Ok(self.hung.contains(&asking)))
+            ready(Ok(self.hangs(asking, asked)))
+        }
+    }
+
+    impl<C> handle_trait<HangFrom, C> for KitClaims {
+        fn handle(
+            &mut self,
+            HangFrom(asking, asked): HangFrom,
+            _: &mut C,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            self.hanging.push((asking, asked));
+            ready(Ok(()))
+        }
+    }
+
+    impl<C> handle_trait<Unanswered, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Unanswered(asking): Unanswered,
+            _: &mut C,
+        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
+            ready(Ok(self.unanswered.get(&asking).copied().unwrap_or_default()))
         }
     }
 
@@ -3715,6 +3833,17 @@ duplicate! {
             _: &mut C,
         ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
             ready(Ok(self.sought.iter().filter(|sought| **sought == key).count()))
+        }
+    }
+
+    impl<C> handle_trait<Renewals, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Renewals(asking): Renewals,
+            _: &mut C,
+        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
+            let lease = self.leases.iter().find(|lease| lease.peer == asking);
+            ready(Ok(lease.map_or(0, |lease| lease.renewals)))
         }
     }
 
@@ -3873,9 +4002,10 @@ impl KitPresence {
 }
 
 /// A silo's view of the suite's directory: it asks [`KitClaims`] as the
-/// silo `me`.
+/// silo `me`. Renewals and advertisements run side by side, so one that
+/// hangs does not hold up the others.
 #[derive(Debug, teatro::LocalDispatch, teatro::Dispatch)]
-#[dispatch(writes)]
+#[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct KitDirectory {
     me: KitPeer,
 }
@@ -3901,25 +4031,6 @@ duplicate! {
         [LocalHandle] [LocalOnSilo] [] [];
         [Handle] [OnSilo] [+ Send] [+ Send];
     ]
-    impl<C> handle_trait<Renew, C> for KitDirectory
-    where
-        C: on_silo_trait<KitClaimsApi, Renew> + on_silo_trait<KitClaimsApi, Hung> shared_bounds,
-    {
-        fn handle(
-            &mut self,
-            msg: Renew,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
-            let me = self.me;
-            async move {
-                if on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me)).await? {
-                    pending::<()>().await;
-                }
-                on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from)
-            }
-        }
-    }
-
     impl<C> handle_trait<Leave, C> for KitDirectory
     where
         C: on_silo_trait<KitClaimsApi, Leave> shared_bounds,
@@ -3929,20 +4040,6 @@ duplicate! {
             msg: Leave,
             cx: &mut C,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
-        }
-    }
-
-    impl<C> handle_trait<Advertise<Vec<u8>>, C> for KitDirectory
-    where
-        C: on_silo_trait<KitClaimsApi, Advertise<Vec<u8>>> shared_bounds,
-    {
-        fn handle(
-            &mut self,
-            msg: Advertise<Vec<u8>>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
             let me = self.me;
             async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
         }
@@ -3991,13 +4088,62 @@ duplicate! {
     }
 }
 
+duplicate! {
+    [
+        query_trait on_silo_trait maybe_send shared_bounds;
+        [LocalQuery] [LocalOnSilo] [] [];
+        [Query] [OnSilo] [+ Send] [+ Send];
+    ]
+    impl<C> query_trait<Renew, C> for KitDirectory
+    where
+        C: on_silo_trait<KitClaimsApi, Renew> + on_silo_trait<KitClaimsApi, Hung> shared_bounds,
+    {
+        fn query(
+            &self,
+            msg: Renew,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
+            let me = self.me;
+            async move {
+                if on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me, Asked::Renewal)).await? {
+                    pending::<()>().await;
+                }
+                on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from)
+            }
+        }
+    }
+
+    impl<C> query_trait<Advertise<Vec<u8>>, C> for KitDirectory
+    where
+        C: on_silo_trait<KitClaimsApi, Advertise<Vec<u8>>> + on_silo_trait<KitClaimsApi, Hung> shared_bounds,
+    {
+        fn query(
+            &self,
+            msg: Advertise<Vec<u8>>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
+            let me = self.me;
+            async move {
+                let asked = Asked::from(&msg);
+                let answer = on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await;
+                if answer.is_err()
+                    && on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me, asked)).await?
+                {
+                    pending::<()>().await;
+                }
+                answer.map_err(NoReply::from)
+            }
+        }
+    }
+}
+
 /// Key of the counter whose claims a [`HeldDirectory`] holds.
 pub const CLAIMED: u32 = 17;
 
 /// A [`KitDirectory`] whose claims of counter [`CLAIMED`] wait at its
 /// [`SaveGate`], when it has one, telling the gate the key.
 #[derive(teatro::LocalDispatch)]
-#[dispatch(writes)]
+#[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct HeldDirectory<B: Binding> {
     directory: KitDirectory,
     gate: Option<SaveGate<B>>,
@@ -4054,9 +4200,7 @@ where
 duplicate! {
     [
         message;
-        [Renew];
         [Leave];
-        [Advertise<Vec<u8>>];
         [Release<Vec<u8>>];
         [Locate<Vec<u8>, KitPeer>];
     ]
@@ -4071,6 +4215,27 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<<message as Message>::Reply, NoReply>> {
             LocalHandle::handle(&mut self.directory, msg, cx)
+        }
+    }
+}
+
+duplicate! {
+    [
+        message;
+        [Renew];
+        [Advertise<Vec<u8>>];
+    ]
+    impl<B, C> LocalQuery<message, C> for HeldDirectory<B>
+    where
+        B: Binding,
+        KitDirectory: LocalQuery<message, C>,
+    {
+        fn query(
+            &self,
+            msg: message,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<<message as Message>::Reply, NoReply>> {
+            LocalQuery::query(&self.directory, msg, cx)
         }
     }
 }
@@ -9375,6 +9540,126 @@ pub async fn silos_whose_renewals_hang_fence_in_time<H: Harness>(binding: H::Bin
     );
 }
 
+/// The suite's two hosts, joined with `lease` and `renew_every`, as
+/// [`RIGHT`] runs a write turn of counter [`HELD`] that its store holds: the
+/// cluster, the turn, and what lets it be saved.
+async fn held_turn<H: Harness>(
+    binding: &H::Binding,
+    lease: Duration,
+    renew_every: Duration,
+) -> (
+    Pair<H::Binding>,
+    Option<crate::Awaiting<Kit<H::Binding>, u32>>,
+    Gated<H::Binding>,
+) {
+    let config = ClusterConfig::builder()
+        .lease(lease)
+        .renew_every(renew_every)
+        .fence_margin(FENCE_MARGIN)
+        .fenced_retry(FENCE_MARGIN)
+        .build();
+    let ((left, right, running), (mut entering, release)) =
+        gated_cluster_with::<H>(binding.clone(), config);
+    advertised(binding, Client::new(left)).await;
+    let held = Client::new(right)
+        .request_local(&GrainId::<CounterApi>::new(HELD), Add(1))
+        .await
+        .ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the store never held a save"
+    );
+    ((left, right, running), held, (entering, release))
+}
+
+/// Run a drain that `during` does not see end.
+async fn while_draining<S: Silo>(running: &Running<S>, during: impl Future<Output = ()>) {
+    let drain = pin!(running.drain(DrainConfig::default()));
+    let Either::Left(((), _)) = select(pin!(during), drain).await else {
+        unreachable!("the drain outlives the scenario");
+    };
+}
+
+/// A silo whose directory stops answering as its drain starts is fenced
+/// once its lease ends, not once the directory left every advertisement of
+/// the drain unanswered: a write turn still running as another silo claims
+/// its grain gets no reply.
+pub async fn draining_silos_whose_directory_hangs_fence_in_time<H: Harness>(binding: H::Binding) {
+    let lease = RESPONSE_TIMEOUT / 10;
+    let ((left, _right, running), held, (_entering, release)) =
+        held_turn::<H>(&binding, lease, lease).await;
+    let left = Client::new(left);
+    assert_eq!(
+        directory(left, HangFrom(RIGHT, Asked::Draining)).await,
+        Ok(())
+    );
+    while_draining(&running, async {
+        let_go(&binding, left, HELD).await;
+        drop(release);
+        assert_eq!(reply(held).await, Err(CallError::NoReply));
+    })
+    .await;
+}
+
+/// A drain whose window passes while its directory hangs waits for one more
+/// request at most, the one that ends the lease: not until each of the
+/// silo's advertisements went unanswered.
+pub async fn drains_past_their_window_stop_asking_a_directory_that_hangs<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, _right, running), _held, _gated) =
+        held_turn::<H>(&binding, Duration::from_secs(60), Duration::from_secs(20)).await;
+    let left = Client::new(left);
+    assert_eq!(
+        directory(left, HangFrom(RIGHT, Asked::Draining)).await,
+        Ok(())
+    );
+    let window = RESPONSE_TIMEOUT / 10;
+    let config = DrainConfig::builder().window(Some(window)).build();
+    let started = binding.now();
+    let drained = running.drain(config).await;
+    let took = binding.now().saturating_sub(started);
+    assert!(drained.cut_short, "the drain ended {drained:?}");
+    assert!(
+        took < window + RESPONSE_TIMEOUT * 2,
+        "the drain waited {took:?} for the directory"
+    );
+}
+
+/// A draining silo whose directory answers its renewals, but none of its
+/// withdrawals, keeps its lease and is not fenced: a turn its grain runs is
+/// answered after more renewals, `renew_every` apart, than its claims would
+/// have lasted without one.
+pub async fn draining_silos_renew_their_lease_while_withdrawals_hang<H: Harness>(
+    binding: H::Binding,
+) {
+    let renew_every = RESPONSE_TIMEOUT / 50;
+    let ((left, _right, running), held, (_entering, release)) =
+        held_turn::<H>(&binding, renew_every * 10, renew_every).await;
+    let left = Client::new(left);
+    assert_eq!(
+        directory(left, HangFrom(RIGHT, Asked::Withdrawal)).await,
+        Ok(())
+    );
+    while_draining(&running, async {
+        let withdrawing = eventually(&binding, || async {
+            directory(left, Unanswered(RIGHT)).await == Ok(1)
+        })
+        .await;
+        assert!(withdrawing, "the silo never withdrew an advertisement");
+        let before = directory(left, Renewals(RIGHT)).await.unwrap_or_default();
+        let kept = eventually(&binding, || async {
+            matches!(directory(left, Renewals(RIGHT)).await, Ok(now) if now >= before + 13)
+        })
+        .await;
+        assert!(kept, "the silo stopped renewing its lease");
+        drop(release);
+        assert_eq!(reply(held).await, Ok(1));
+    })
+    .await;
+}
+
 /// A silo told that its lease lapsed fences its grains on that renewal,
 /// without waiting out the lease, and keeps serving under the new one.
 pub async fn silos_whose_lease_lapsed_fence_at_once<H: Harness>(binding: H::Binding) {
@@ -12556,6 +12841,9 @@ macro_rules! conformance_tests {
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
             silos_whose_renewals_hang_fence_in_time,
+            draining_silos_whose_directory_hangs_fence_in_time,
+            drains_past_their_window_stop_asking_a_directory_that_hangs,
+            draining_silos_renew_their_lease_while_withdrawals_hang,
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
             fenced_activations_hand_their_queued_requests_on,
