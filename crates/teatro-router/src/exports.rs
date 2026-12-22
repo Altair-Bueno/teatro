@@ -18,6 +18,9 @@ use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::LinkApi;
+use teatro::system::Publish;
+use teatro::system::StreamApi;
+use teatro::system::Topic;
 use teatro_silo::ActivatorApi;
 use teatro_silo::Awaits;
 use teatro_silo::Binding;
@@ -195,6 +198,118 @@ pub struct Exported {
     pub message: Fingerprint,
 }
 
+impl Exported {
+    const fn of<J: GrainInterface, M: Message>() -> Self {
+        Self {
+            interface: Fingerprint::interface::<J>(),
+            version: J::VERSION,
+            message: Fingerprint::message::<M>(),
+        }
+    }
+}
+
+/// An interface, one of its messages, and what a peer does with it.
+pub(crate) type Use = (Fingerprint, Fingerprint, Action);
+
+/// What a border exports, each with the proxy `P` that carries it out.
+pub(crate) struct Table<P> {
+    proxies: HashMap<Use, P>,
+    pub(crate) names: HashMap<(&'static str, &'static str), Exported>,
+}
+
+impl<P> Table<P> {
+    pub(crate) fn new() -> Self {
+        Self {
+            proxies: HashMap::new(),
+            names: HashMap::new(),
+        }
+    }
+
+    /// Also export message `M` of the application's interface `J`.
+    pub(crate) fn with<J: GrainInterface, M: Message>(mut self, action: Action, proxy: P) -> Self {
+        const {
+            assert!(
+                !is_teatros(J::NAME),
+                "a border cannot export teatro's own interfaces (`_teatro.`, `teatro.router.`): \
+                 their grains trust what they decode as teatro's, not as a peer's"
+            );
+        }
+        let exported = Exported::of::<J, M>();
+        self.insert((J::NAME, M::NAME), exported, action, proxy);
+        self
+    }
+
+    fn insert(
+        &mut self,
+        name: (&'static str, &'static str),
+        exported: Exported,
+        action: Action,
+        proxy: P,
+    ) {
+        self.proxies
+            .insert((exported.interface, exported.message, action), proxy);
+        self.names.insert(name, exported);
+    }
+
+    pub(crate) fn get(&self, used: Use) -> Option<&P> {
+        self.proxies.get(&used)
+    }
+}
+
+/// The grain of `J` and the message that a peer encoded with `codec`.
+pub(crate) fn decoded<J, M, D>(codec: &D, key: &[u8], payload: &[u8]) -> Option<(GrainId<J>, M)>
+where
+    J: GrainInterface,
+    D: Decode<J::Key> + Decode<M>,
+{
+    let key = Decode::<J::Key>::decode(codec, key).ok()?;
+    let msg = Decode::<M>::decode(codec, payload).ok()?;
+    Some((GrainId::new(key), msg))
+}
+
+/// The answer to a peer whose call ended with `reply`.
+pub(crate) fn replied<R, D: Encode<R>>(
+    codec: &D,
+    reply: Result<R, CallError>,
+    size: FrameSize,
+) -> Answer {
+    match reply {
+        Ok(reply) => encode_growing(size.first, size.limit, |buffer| {
+            codec.encode(&reply, buffer)
+        })
+        .map_or(Answer::NoReply, Answer::Replied),
+        Err(CallError::Refused) => Answer::Undelivered,
+        Err(CallError::NoReply) => Answer::NoReply,
+    }
+}
+
+/// The answer to a peer whose one-way message was handed to the silo.
+pub(crate) fn taken<M>(sent: Result<(), Undelivered<M>>) -> Answer {
+    match sent {
+        Ok(()) => Answer::Taken,
+        Err(_undelivered) => Answer::Undelivered,
+    }
+}
+
+/// The proxy that sends message `M` one way to grains of `J`.
+fn telling<S, J, M, D>(codec: D) -> Proxy<S>
+where
+    S: Reach<J, M>,
+    J: GrainInterface<Key: Send>,
+    M: Message + Send,
+    D: Decode<J::Key> + Decode<M> + Send + Sync + 'static,
+{
+    Box::new(move |silo, key, payload, _| {
+        let decoded = decoded::<J, M, D>(&codec, key, payload);
+        Box::pin(async move {
+            match decoded {
+                Some((to, msg)) => taken(silo.tell(to, msg).await),
+                None => Answer::Refused(Refusal::Malformed),
+            }
+        })
+    })
+}
+
 /// The messages a border lets peers outside the domain call or send, each
 /// with the codec its keys, payloads and replies travel in. Nothing else
 /// crosses, whatever a decision permits.
@@ -220,8 +335,8 @@ pub struct Exported {
 /// grain [`ArmEncoded`](teatro_silo::ArmEncoded), say, could have a grain
 /// sent any message that grain decodes. The check comes with code
 /// generation, so `cargo check` passes and a build fails. There is no way
-/// round it: a message of teatro's that is ever meant for peers gets an
-/// export of its own.
+/// round it: a message of teatro's that is meant for peers has an export of
+/// its own, as [`publish`](Self::publish) is for topics.
 ///
 /// An application's interface is exported:
 ///
@@ -339,15 +454,12 @@ pub struct Exported {
 ///     let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
 /// }
 /// ```
-pub struct Exports<S: Silo> {
-    proxies: HashMap<(Fingerprint, Fingerprint, Action), Proxy<S>>,
-    names: HashMap<(&'static str, &'static str), Exported>,
-}
+pub struct Exports<S: Silo>(Table<Proxy<S>>);
 
 impl<S: Silo> fmt::Debug for Exports<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Exports")
-            .field("names", &self.names)
+            .field("names", &self.0.names)
             .finish_non_exhaustive()
     }
 }
@@ -362,10 +474,7 @@ impl<S: Silo> Exports<S> {
     /// Export nothing.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            proxies: HashMap::new(),
-            names: HashMap::new(),
-        }
+        Self(Table::new())
     }
 
     /// Also let peers call message `M` of grains of `J`, with keys,
@@ -381,25 +490,15 @@ impl<S: Silo> Exports<S> {
     {
         let proxy: Proxy<S> = Box::new(move |silo, key, payload, size: FrameSize| {
             let codec = codec.clone();
-            let decoded = Decode::<J::Key>::decode(&codec, key)
-                .ok()
-                .zip(Decode::<M>::decode(&codec, payload).ok());
+            let decoded = decoded::<J, M, D>(&codec, key, payload);
             Box::pin(async move {
-                let Some((key, msg)) = decoded else {
+                let Some((to, msg)) = decoded else {
                     return Answer::Refused(Refusal::Malformed);
                 };
-                let reply = match silo.ask(GrainId::new(key), msg).await {
-                    Ok(reply) => reply,
-                    Err(CallError::Refused) => return Answer::Undelivered,
-                    Err(CallError::NoReply) => return Answer::NoReply,
-                };
-                encode_growing(size.first, size.limit, |buffer| {
-                    codec.encode(&reply, buffer)
-                })
-                .map_or(Answer::NoReply, Answer::Replied)
+                replied(&codec, silo.ask(to, msg).await, size)
             })
         });
-        self.add::<J, M>(Action::Call, proxy)
+        Self(self.0.with::<J, M>(Action::Call, proxy))
     }
 
     /// Also let peers send message `M` one way to grains of `J`, with keys
@@ -412,39 +511,82 @@ impl<S: Silo> Exports<S> {
         M: Crosses<J> + Send,
         D: Decode<J::Key> + Decode<M> + Send + Sync + 'static,
     {
-        let proxy: Proxy<S> = Box::new(move |silo, key, payload, _| {
-            let decoded = Decode::<J::Key>::decode(&codec, key)
-                .ok()
-                .zip(Decode::<M>::decode(&codec, payload).ok());
-            Box::pin(async move {
-                let Some((key, msg)) = decoded else {
-                    return Answer::Refused(Refusal::Malformed);
-                };
-                match silo.tell(GrainId::new(key), msg).await {
-                    Ok(()) => Answer::Taken,
-                    Err(_undelivered) => Answer::Undelivered,
-                }
-            })
-        });
-        self.add::<J, M>(Action::Send, proxy)
+        Self(self.0.with::<J, M>(Action::Send, telling(codec)))
     }
 
-    fn add<J: GrainInterface, M: Message>(mut self, action: Action, proxy: Proxy<S>) -> Self {
+    /// Also let peers publish on the streams of topic `T`, with stream keys
+    /// and items in `codec`: for a silo outside whose own
+    /// [`Publisher`](teatro_silo::Publisher) of `T` reaches the streams through
+    /// this border. [`Grant::publish`](crate::Grant::publish) lets a peer do
+    /// it, and its [`KeyRule`](crate::KeyRule) ties the peer to streams of its
+    /// own.
+    ///
+    /// It takes [`Publish`] to a stream one way, and nothing else a stream
+    /// takes: no peer adds or removes types of subscriber. The border's silo
+    /// has to route [`StreamApi<T>`](StreamApi), and need not host it.
+    ///
+    /// **An item does not tell who published it.** Every silo of the domain
+    /// may publish on every stream, and so may each peer that some grant
+    /// covers. So a subscriber may take the key of a stream for the peer it
+    /// stands for only if nothing in the domain publishes there for others,
+    /// and no other peer has a grant for that key.
+    ///
+    /// The border [names](Self::named) it by [`Topic::NAMESPACE`] and the name
+    /// of [`Publish`]. A topic of teatro's own, whose namespace starts with
+    /// `_teatro.`, does not build: with
+    /// [`Silos`](teatro::system::Silos) a peer could make silos appear and
+    /// vanish.
+    ///
+    /// ```compile_fail,E0080
+    /// use teatro::runtime::Postcard;
+    /// use teatro::system::{Silos, StreamApi};
+    /// use teatro_router::Exports;
+    /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
+    /// use teatro_tokio::Tokio;
+    ///
+    /// struct Node {
+    ///     binding: Tokio,
+    ///     config: SiloConfig,
+    ///     streams: Host<StreamApi<Silos<u32>>, Self>,
+    /// }
+    ///
+    /// impl Silo for Node {
+    ///     type Binding = Tokio;
+    ///     type Cluster = Standalone;
+    ///
+    ///     fn binding(&self) -> &Tokio {
+    ///         &self.binding
+    ///     }
+    ///
+    ///     fn config(&self) -> &SiloConfig {
+    ///         &self.config
+    ///     }
+    /// }
+    ///
+    /// teatro_silo::routes!(Node { StreamApi<Silos<u32>> => streams });
+    ///
+    /// fn main() {
+    ///     let _ = Exports::<Node>::new().publish::<Silos<u32>, _>(Postcard);
+    /// }
+    /// ```
+    #[must_use]
+    pub fn publish<T, D>(mut self, codec: D) -> Self
+    where
+        S: Reach<StreamApi<T>, Publish<T>>,
+        T: Topic<Key: Send, Item: Send>,
+        D: Decode<T::Key> + Decode<Publish<T>> + Send + Sync + 'static,
+    {
         const {
             assert!(
-                !is_teatros(J::NAME),
-                "a border cannot export teatro's own interfaces (`_teatro.`, `teatro.router.`): \
-                 their grains trust what they decode as teatro's, not as a peer's"
+                !is_teatros(T::NAMESPACE),
+                "a border cannot export teatro's own topics (`_teatro.`): \
+                 their subscribers trust what is published there as teatro's, not as a peer's"
             );
         }
-        let exported = Exported {
-            interface: Fingerprint::interface::<J>(),
-            version: J::VERSION,
-            message: Fingerprint::message::<M>(),
-        };
-        self.proxies
-            .insert((exported.interface, exported.message, action), proxy);
-        self.names.insert((J::NAME, M::NAME), exported);
+        let exported = Exported::of::<StreamApi<T>, Publish<T>>();
+        let name = (T::NAMESPACE, <Publish<T> as Message>::NAME);
+        let proxy = telling::<S, StreamApi<T>, Publish<T>, D>(codec);
+        self.0.insert(name, exported, Action::Send, proxy);
         self
     }
 
@@ -453,27 +595,27 @@ impl<S: Silo> Exports<S> {
     /// `"hvac.device"`.
     #[must_use]
     pub fn named(&self, interface: &str, message: &str) -> Option<Exported> {
-        self.names.get(&(interface, message)).copied()
+        self.0.names.get(&(interface, message)).copied()
     }
 
     /// Whether message `message` of `interface` is exported for `action`.
     #[must_use]
     pub fn exports(&self, interface: Fingerprint, message: Fingerprint, action: Action) -> bool {
-        self.proxies.contains_key(&(interface, message, action))
+        self.0.get((interface, message, action)).is_some()
     }
 
-    /// Proxy the message `message` of `interface` for `action`, with key
-    /// and payload as the peer encoded them; `None` when it is not
+    /// Proxy the message and action `used` names, with key and payload as
+    /// the peer encoded them; `None` when it is not
     /// exported.
     pub(crate) fn proxy(
         &self,
         silo: &'static S,
-        (interface, message, action): (Fingerprint, Fingerprint, Action),
+        used: Use,
         key: &[u8],
         payload: &[u8],
         size: FrameSize,
     ) -> Option<Proxied> {
-        let proxy = self.proxies.get(&(interface, message, action))?;
+        let proxy = self.0.get(used)?;
         Some(proxy(silo, key, payload, size))
     }
 }

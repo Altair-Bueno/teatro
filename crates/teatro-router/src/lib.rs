@@ -85,6 +85,10 @@
 //! - `tonic`: a gRPC border binding for silos outside the domain that use the
 //!   links of `teatro-tonic`, known by their client certificates.
 #![no_std]
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
+)]
 
 extern crate alloc;
 

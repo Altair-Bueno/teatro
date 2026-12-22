@@ -13,6 +13,10 @@ use teatro::Message;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::runtime::Fingerprint;
+use teatro::system::Kind;
+use teatro::system::Publish;
+use teatro::system::StreamApi;
+use teatro::system::Topic;
 
 use crate::identity::Attributes;
 use crate::identity::Scheme;
@@ -26,6 +30,24 @@ pub enum Action {
     Call,
     /// Send a message one way.
     Send,
+}
+
+impl Action {
+    /// What a peer asks with a frame of `kind`, `continued` when it names a
+    /// continuation: `None` for a frame that is never taken from outside.
+    pub(crate) const fn asked(kind: Kind, continued: bool) -> Option<Self> {
+        match kind {
+            Kind::Call(_) if !continued => Some(Self::Call),
+            Kind::Send if !continued => Some(Self::Send),
+            Kind::Call(_)
+            | Kind::Send
+            | Kind::Reply(_)
+            | Kind::NoReply(_)
+            | Kind::Outcome
+            | Kind::NoOutcome
+            | Kind::Moved => None,
+        }
+    }
 }
 
 /// The grain message a decision is about.
@@ -171,6 +193,13 @@ impl Grant {
     #[must_use]
     pub fn send<J: Accepts<M>, M: Message>(keys: KeyRule) -> Self {
         Self::of::<J, M>(Action::Send, keys)
+    }
+
+    /// Allow publishing on the streams of topic `T` whose keys `keys` covers,
+    /// as [`Exports::publish`](crate::Exports::publish) exports it.
+    #[must_use]
+    pub fn publish<T: Topic>(keys: KeyRule) -> Self {
+        Self::of::<StreamApi<T>, Publish<T>>(Action::Send, keys)
     }
 
     fn of<J: GrainInterface, M: Message>(action: Action, keys: KeyRule) -> Self {

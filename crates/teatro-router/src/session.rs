@@ -22,9 +22,7 @@ use teatro::GrainId;
 use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
-use teatro::runtime::Fingerprint;
 use teatro::system::Frame;
-use teatro::system::Kind;
 use teatro_silo::Asks;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
@@ -57,6 +55,7 @@ use crate::exports::ChannelsOf;
 use crate::exports::Exports;
 use crate::exports::Reach;
 use crate::exports::Refusal;
+use crate::exports::Use;
 use crate::identity::Authenticate;
 use crate::identity::AuthenticateApi;
 use crate::identity::Credentials;
@@ -381,9 +380,6 @@ enum Known<K: Channels> {
     /// The plug is asked about every message.
     PerMessage,
 }
-
-/// Which message and action a decision is about.
-type Use = (Fingerprint, Fingerprint, Action);
 
 /// A frame waiting for a decision about it alone.
 struct Alone<K: Channels> {
@@ -1156,16 +1152,8 @@ where
     /// Admit `held` for the open session `key`, or refuse it.
     fn admit(&mut self, key: &SessionKey, held: Held<ChannelsOf<S>>) {
         let header = held.frame.header;
-        let action = match header.kind {
-            Kind::Call(_) if held.frame.continuation.is_none() => Action::Call,
-            Kind::Send if held.frame.continuation.is_none() => Action::Send,
-            Kind::Call(_)
-            | Kind::Send
-            | Kind::Reply(_)
-            | Kind::NoReply(_)
-            | Kind::Outcome
-            | Kind::NoOutcome
-            | Kind::Moved => return held.answer(Answer::Refused(Refusal::NotAccepted)),
+        let Some(action) = Action::asked(header.kind, held.frame.continuation.is_some()) else {
+            return held.answer(Answer::Refused(Refusal::NotAccepted));
         };
         let used = (header.interface, header.message, action);
         if !self.shard.exports.exports(used.0, used.1, used.2) {
