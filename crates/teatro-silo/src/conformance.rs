@@ -308,6 +308,10 @@ pub trait CounterApi {
     /// Suite message `kit.counter.arm`: the counter adds 2 to its count
     /// after `due`, on a timer of its own called `chime`.
     fn arm(due: Duration);
+    /// Suite message `kit.counter.tap`: count one more, from the silo the
+    /// counter lives on only.
+    #[local]
+    fn tap();
 }
 
 /// What only a counter's timers deliver to it, which no other grain can
@@ -419,6 +423,13 @@ impl<B: Binding + SpawnLocal> LocalHandle<Arm, Cx<Kit<B>, CounterApi>> for Count
 impl<C> LocalHandle<Chime, C> for Counter {
     fn handle(&mut self, Chime { n }: Chime, _: &mut C) -> impl Future<Output = Result<(), ()>> {
         self.count += n;
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalHandle<Tap, C> for Counter {
+    fn handle(&mut self, Tap: Tap, _: &mut C) -> impl Future<Output = Result<(), ()>> {
+        self.count += 1;
         ready(Ok(()))
     }
 }
@@ -5179,6 +5190,95 @@ pub async fn last_turns_sending_to_their_own_grain_reach_its_next_activation<H: 
     assert!(settles_at(&binding, left, key, 5).await);
 }
 
+/// A request that cannot cross to another silo, sent on a draining silo to
+/// a grain whose activation there still retires, is not taken in to be
+/// handed on to the grain's next silo, where it could never go: its sender
+/// gets it back once the activation ended, as the sender of a request to
+/// a grain another silo holds does, and the grain never counts it.
+pub async fn local_requests_to_a_grain_retiring_from_a_draining_silo_come_back<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 54;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    let grain = GrainId::<CounterApi>::new(key);
+    let busy = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    let (tapped, ()) = join(
+        async {
+            binding.sleep(RETIRING / 4).await;
+            right.deliver_local(&grain, Tap.into()).await
+        },
+        async {
+            binding.sleep(RETIRING / 8).await;
+            drain_fully(&running).await;
+        },
+    )
+    .await;
+    assert_eq!(reply(busy).await, Ok(()));
+    assert!(
+        tapped.is_err(),
+        "a request that cannot cross was taken in to be handed to another silo"
+    );
+    assert!(settles_at(&binding, left, key, 4).await);
+}
+
+/// The outcome of a call that reaches a grain while its activation still
+/// retires from a draining silo reaches the grain's next activation, on
+/// another silo.
+pub async fn outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_activation<
+    H: Harness,
+>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let (key, other) = (55, 56);
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    assert_eq!(ask::<_, CounterApi, _>(left, other, Add(3)).await, Ok(3));
+    let grain = GrainId::<CounterApi>::new(key);
+    let first = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    let survey = right.request_local(&grain, Survey { other }).await.ok();
+    let last = right
+        .request_local(&grain, Busy { duration: RETIRING })
+        .await
+        .ok();
+    binding.sleep(RETIRING / 8).await;
+    drain_fully(&running).await;
+    assert_eq!(reply(first).await, Ok(()));
+    assert_eq!(reply(survey).await, Ok(()));
+    assert_eq!(reply(last).await, Ok(()));
+    let reported = eventually(&binding, || async {
+        ask::<_, CounterApi, _>(left, key, LastReport).await == Ok(Some(Ok(3)))
+    })
+    .await;
+    assert!(
+        reported,
+        "the outcome never reached the grain: {:?}",
+        ask::<_, CounterApi, _>(left, key, LastReport).await
+    );
+}
+
 /// A call from another silo to a grain whose only host drains waits for a
 /// host until its message's deadline, and fails only then, with no reply,
 /// rather than at its first retry.
@@ -9799,6 +9899,10 @@ macro_rules! conformance_tests {
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
             new_callers_of_a_drained_last_host_fail_only_at_the_deadline =>
                 "open: an activator whose directory names no silo for a grain drops its senders at once (drain lane D3)",
+            local_requests_to_a_grain_retiring_from_a_draining_silo_come_back =>
+                "open: a draining silo takes a request that cannot cross into the mailbox it hands on to another silo, and gives it up there (drain lane D3)",
+            outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_activation =>
+                "open: a draining silo takes an outcome, which cannot cross as a request, into the mailbox it hands on to another silo, and gives it up there (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
                 "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
             replies_of_the_last_turns_leave_before_the_drain_returns =>
