@@ -276,7 +276,7 @@ run uses jemalloc.
 - Delivery across silos with real etcd or NATS directories: needs servers
   running (`mise run` daemons), which a benchmark run should not depend on.
 - Cross-silo delivery of `Send` grains over gRPC: the in-tree fixture for gRPC
-  without etcd (`teatro-tonic/tests/local.rs`) hosts local grains, so the gRPC
+  without etcd (`teatro-tonic/tests/tonic/local.rs`) hosts local grains, so the gRPC
   benchmark runs on the current-thread binding.
 - New groups on alternative channel adapters: those are covered by `delivery`
   and `fanout` in `silo.rs` only.

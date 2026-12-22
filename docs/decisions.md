@@ -70,6 +70,10 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **A session's deadline is checked on its shard's turns, not by a timer** (2026-12-22). Nothing enters without a turn. Narrowing is enforced by revocation, not by the `teatro-refreshes` header.
 - **`Senders::Certified` stays the tonic default** (2026-12-22). Kept although it refuses a silo whose advertised host, such as a pod IP, is not in its certificate.
 
+## Tests
+
+- **One integration test binary per crate with several test files** (2026-12-22). Each file is a module of `tests/<crate>/main.rs`, `kit` for teatro-test, since every binary links its dependencies again, in most of these crates the engine and the conformance suite; teatro-test follows for uniformity only. Exceptions: teatro-silo, whose files need different features, stated per binary by `required-features`; teatro-router, where only `router` declares `required-features` (`token` and `http`), not `cluster`; teatro-macros and teatro-fixtures, with two files each and no use of the conformance suite, so little is gained.
+
 ## Dropped
 
 - **`teatro-std`** (2026-12-21): it had no practical use.
