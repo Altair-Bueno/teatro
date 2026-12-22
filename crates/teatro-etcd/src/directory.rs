@@ -83,9 +83,12 @@ use crate::timer::Timer;
 /// Why the directory could not reach etcd or set up its lease there.
 #[derive(Debug)]
 pub enum Error {
-    /// etcd refused the request or could not be reached.
+    /// etcd refused the request, or connecting to it failed or took longer
+    /// than [`connect_timeout`](EtcdConfig::connect_timeout).
     Etcd(etcd_client::Error),
-    /// etcd did not answer within the request timeout.
+    /// etcd did not answer within
+    /// [`request_timeout`](EtcdConfig::request_timeout). It may still have
+    /// done what it was asked.
     Timeout,
     /// The codec could not encode this silo's address.
     Encode,
@@ -201,9 +204,7 @@ fn split_record(record: &[u8]) -> Option<(i64, &[u8])> {
 }
 
 fn connect_options(config: &EtcdConfig) -> ConnectOptions {
-    let mut options = ConnectOptions::new()
-        .with_connect_timeout(config.connect_timeout)
-        .with_timeout(config.request_timeout);
+    let mut options = ConnectOptions::new().with_connect_timeout(config.connect_timeout);
     if let Some(credentials) = &config.credentials {
         options = options.with_user(credentials.user(), credentials.password());
     }

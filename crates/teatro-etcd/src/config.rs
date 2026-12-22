@@ -33,8 +33,12 @@ pub struct EtcdConfig {
     /// How long connecting to etcd may take.
     #[builder(default = Duration::from_secs(5))]
     pub connect_timeout: Duration,
-    /// How long one etcd request may take before the directory gives up on
-    /// it and its caller gets no reply.
+    /// How long one etcd request may take, on the clock of the silo's
+    /// binding, before the directory gives up on it: a method then fails
+    /// with [`Error::Timeout`](crate::Error::Timeout), and a message gets no
+    /// reply. A request that has to connect first does so within this time.
+    /// Only authenticating with `credentials` as the directory connects may
+    /// take [`connect_timeout`](Self::connect_timeout) longer.
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
     /// How much longer than the silo's lease and renewal period the etcd

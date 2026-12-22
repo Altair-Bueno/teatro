@@ -23,6 +23,7 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
+use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
 use teatro_fixtures::Etcd;
@@ -329,5 +330,38 @@ async fn silos_from_one_seed_are_refused_a_shared_lease(#[future(awt)] etcd: Opt
         matches!(again, Err(teatro_etcd::Error::Held)),
         "a second silo from the same seed connected: {:?}",
         again.map(|_| ())
+    );
+}
+
+/// A server that takes connections and never answers is a slow answer, not
+/// a refused one, whether the first request authenticates the client or
+/// looks for the silo's presence.
+#[rstest]
+#[case::authenticating(Some(Credentials::builder().user("silo").password("secret").build()))]
+#[case::anonymous(None)]
+#[tokio::test]
+async fn a_silent_server_times_connecting_out(#[case] credentials: Option<Credentials>) {
+    let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}", silent.local_addr().unwrap());
+    let config = EtcdConfig::builder()
+        .endpoints(vec![endpoint])
+        .maybe_credentials(credentials)
+        .connect_timeout(Duration::from_secs(1))
+        .request_timeout(Duration::from_millis(200))
+        .connect_attempts(1)
+        .build();
+    let connected = Box::pin(Directory::connect(
+        &1,
+        &Tokio::current().unwrap(),
+        Postcard,
+        teatro_tokio::seed().unwrap(),
+        &ClusterConfig::default(),
+        &config,
+    ))
+    .await;
+    assert!(
+        matches!(connected, Err(teatro_etcd::Error::Timeout)),
+        "{:?}",
+        connected.map(drop)
     );
 }
