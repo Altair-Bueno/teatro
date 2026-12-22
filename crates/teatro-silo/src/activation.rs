@@ -18,7 +18,6 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineReceiver;
-use crate::host::Envelope;
 use crate::host::Inbox;
 
 /// The message every activation handles first, when its grain asks to.
