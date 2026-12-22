@@ -39,7 +39,7 @@ git -c rebase.autoStash=false rebase --quiet master || {
 
 logs="$work/target/land"
 mkdir -p "$logs"
-export CI=true NEXTEST_NO_FAIL_FAST=1
+export CI=true
 check() {
   local name="$1"
   shift
