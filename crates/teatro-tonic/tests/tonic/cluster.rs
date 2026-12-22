@@ -100,6 +100,9 @@ use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 
+#[cfg(feature = "tls")]
+mod outside;
+
 /// Numbers said on channels keyed by number.
 enum Chatter {}
 
@@ -1527,9 +1530,9 @@ mod tls {
     use super::serve;
     use super::unbounded_channel;
 
-    type Authority = CertifiedIssuer<'static, KeyPair>;
+    pub(super) type Authority = CertifiedIssuer<'static, KeyPair>;
 
-    fn authority() -> Authority {
+    pub(super) fn authority() -> Authority {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
@@ -1557,14 +1560,18 @@ mod tls {
     }
 
     /// Settings of a silo trusting `trusted`, its certificates signed `by`.
-    fn settings(trusted: &Authority, by: &Authority) -> TonicConfig {
+    pub(super) fn settings(trusted: &Authority, by: &Authority) -> TonicConfig {
         settings_for(trusted, by, Some(&SILOS))
     }
 
     /// Settings of a silo trusting `trusted`, whose server presents a
     /// certificate for [`SILOS`] and whose links one for `names`, or none,
     /// all signed `by`.
-    fn settings_for(trusted: &Authority, by: &Authority, names: Option<&[&str]>) -> TonicConfig {
+    pub(super) fn settings_for(
+        trusted: &Authority,
+        by: &Authority,
+        names: Option<&[&str]>,
+    ) -> TonicConfig {
         let root = Certificate::from_pem(trusted.pem());
         let mut client = ClientTlsConfig::new()
             .ca_certificate(root.clone())
@@ -1603,7 +1610,7 @@ mod tls {
     }
 
     /// The frame of a one-way [`Bump`] of tally `key` by one.
-    fn bump_frame(key: u32) -> Frame<Bytes, Peer> {
+    pub(super) fn bump_frame(key: u32) -> Frame<Bytes, Peer> {
         let mut buf = [0; 16];
         let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
         let key = Bytes::copy_from_slice(&buf[..written]);
@@ -1626,7 +1633,7 @@ mod tls {
     }
 
     /// Hand `frame` to the links of `silo` for `to`.
-    async fn transmit(silo: &'static Node, to: &Peer, frame: Frame<Bytes, Peer>) {
+    pub(super) async fn transmit(silo: &'static Node, to: &Peer, frame: Frame<Bytes, Peer>) {
         let taken = Client::new(silo)
             .request(
                 &GrainId::<LinkApi<Bytes, Peer>>::new(to.clone()),

@@ -195,6 +195,33 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
     })
 }
 
+/// The reply `reply` brings to the frame `sent`, if it is one to that very
+/// call. Nothing else of what the peer wrote is kept.
+pub(crate) fn reply_to(
+    sent: &Frame<Bytes, Peer>,
+    reply: proto::Frame,
+) -> Option<Frame<Bytes, Peer>> {
+    let Kind::Call(id) = sent.header.kind else {
+        return None;
+    };
+    let kind = unkind(reply.kind, reply.correlation).ok()?;
+    let none = Frame::no_reply(sent.header, id, Bytes::new());
+    if kind == Kind::NoReply(id) {
+        Some(none)
+    } else if kind == Kind::Reply(id) {
+        Some(Frame {
+            header: Header {
+                kind,
+                ..none.header
+            },
+            payload: reply.payload,
+            ..none
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU64;

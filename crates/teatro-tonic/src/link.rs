@@ -20,8 +20,10 @@ use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro::system::LinkApi;
+use teatro::system::Loss;
 use teatro::system::Refused;
 use teatro::system::Transmit;
+use teatro::system::Undeliverable;
 use teatro_silo::Binding;
 use teatro_silo::CallsApi;
 use teatro_silo::Client;
@@ -87,6 +89,23 @@ struct Reach {
 /// failed, or the peer said it did not take it; one whose connection broke
 /// may have arrived. When the peer restarted since the frame was addressed,
 /// the silo also forgets that the grain lived there.
+///
+/// The border of another cluster, serving with `Listener::serve_outside`,
+/// answers a call only once it has its reply, and brings the reply with that
+/// answer. The link hands it to its silo, as one from that border. It takes
+/// nothing but a reply, or that there is none, to the very call it sent: the
+/// border may be hostile too. A call to a border thus keeps its place among
+/// those on their way to it
+/// ([`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight))
+/// until it is answered. A border that never answers one keeps the place until
+/// the message's time to live ran out, or for ever if it has none
+/// ([`Message::TTL`](teatro::Message::TTL)): this holds up messages to that
+/// border only.
+///
+/// Only the silo that made a call can take a reply that comes this way. A
+/// silo outside must therefore call a border itself: a call that another
+/// silo of its cluster sent on to the border may run, and its caller hears,
+/// when the answer arrives, that it has no reply.
 ///
 /// It serves silos hosting grains on any thread, pinned with
 /// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
@@ -209,6 +228,15 @@ impl TonicLink {
     }
 }
 
+/// What came of a frame that left.
+struct Settled {
+    fate: Fate,
+    frame: Frame<Bytes, Peer>,
+    elapsed: Duration,
+    /// The reply the peer's answer brought to this silo's call.
+    reply: Option<Frame<Bytes, Peer>>,
+}
+
 /// A frame about to leave for `to`.
 struct Departure {
     client: LinkClient<Channel>,
@@ -219,8 +247,7 @@ struct Departure {
 }
 
 impl Departure {
-    /// Deliver the frame, and tell how it fared, the frame, and how long
-    /// that took.
+    /// Deliver the frame, and tell what came of it.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         target = "teatro::cluster",
         level = "debug",
@@ -232,7 +259,7 @@ impl Departure {
             trace = self.frame.header.trace.map(tracing::field::display),
         ),
     ))]
-    async fn deliver<B: Binding>(self, binding: &B) -> (Fate, Frame<Bytes, Peer>, Duration) {
+    async fn deliver<B: Binding>(self, binding: &B) -> Settled {
         let Self {
             mut client,
             me,
@@ -243,6 +270,7 @@ impl Departure {
         let header = frame.header;
         let started = binding.now();
         let kept = frame.clone();
+        let sent_on = kept.peer.as_ref().is_some_and(|origin| *origin != me);
         let mut request = Request::new(Delivery {
             frame: Some(wire::frame(frame)),
             from: Some(me.into()),
@@ -258,7 +286,10 @@ impl Departure {
             }
             None => client.deliver(request).await,
         };
-        let status = delivered.err();
+        let (status, brought) = match delivered {
+            Ok(accepted) => (None, accepted.into_inner().reply),
+            Err(status) => (Some(status), None),
+        };
         let _link_gone = reporter.send(Report {
             endpoint: to.endpoint.clone(),
             unreachable: status
@@ -274,11 +305,24 @@ impl Departure {
                 target: "teatro::cluster",
                 to = %to.endpoint,
                 code = ?status.code(),
+                reason = ?status.message(),
                 "peer did not take a frame"
             );
         }
-        let fate = status.as_ref().map_or(Fate::Arrived, fate_of);
-        (fate, kept, binding.now().saturating_sub(started))
+        let mut fate = status.as_ref().map_or(Fate::Arrived, fate_of);
+        let mut reply = brought.and_then(|brought| wire::reply_to(&kept, brought));
+        if sent_on && reply.is_some() {
+            // The call of another silo, under an id of that silo's: filed
+            // here, the reply could complete a call of this one.
+            reply = None;
+            fate = Fate::Unknown;
+        }
+        Settled {
+            fate,
+            frame: kept,
+            elapsed: binding.now().saturating_sub(started),
+            reply,
+        }
     }
 }
 
@@ -327,9 +371,9 @@ fn never_connected(status: &Status) -> bool {
 
 duplicate! {
 [
-    handle_trait spawn_trait spawn_method settle_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [] [];
-    [Handle] [Spawn] [spawn] [settle] [+ Send] [
+    handle_trait spawn_trait spawn_method settle_method receive_method undelivered_method maybe_send shared_bounds;
+    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [receive_local] [undelivered_local] [] [];
+    [Handle] [Spawn] [spawn] [settle] [receive] [undelivered] [+ Send] [
         S: Sync,
         S::Binding: Sync,
         <S::Binding as Binding>::Channels: SendChannels,
@@ -359,8 +403,18 @@ where
         let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
             let task = Box::pin(async move {
                 let to = departure.to.clone();
-                let (fate, frame, elapsed) = departure.deliver(silo.binding()).await;
-                Client::new(silo).settle_method(to, frame, fate, elapsed).await;
+                let settled = departure.deliver(silo.binding()).await;
+                let Settled { fate, frame, elapsed, reply } = settled;
+                let silo = Client::new(silo);
+                silo.settle_method(to.clone(), frame, fate, elapsed).await;
+                let Some(reply) = reply else {
+                    return;
+                };
+                let header = reply.header;
+                if silo.receive_method(to.clone(), reply).await.is_err() {
+                    let undeliverable = Undeliverable { header, origin: to, loss: Loss::Refused };
+                    let _ingress_gone = silo.undelivered_method(undeliverable).await;
+                }
             });
             silo.binding().spawn_method(task).is_ok()
         });

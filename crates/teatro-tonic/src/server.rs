@@ -37,6 +37,14 @@ use tonic_health::server::HealthService;
 #[cfg(feature = "tls")]
 use crate::config::Senders;
 use crate::config::TonicConfig;
+#[cfg(feature = "tls")]
+use crate::outside::Border;
+#[cfg(feature = "tls")]
+use crate::outside::NotTaken;
+#[cfg(feature = "tls")]
+use crate::outside::Outside;
+#[cfg(feature = "tls")]
+use crate::outside::OutsideConfig;
 use crate::proto::Accepted;
 use crate::proto::Delivery;
 use crate::proto::link_server::Link;
@@ -51,6 +59,10 @@ pub enum ServeError {
     Io(io::Error),
     /// The gRPC server failed.
     Transport(tonic::transport::Error),
+    /// The settings hold no TLS, without which nobody outside the cluster
+    /// is served.
+    #[cfg(feature = "tls")]
+    Insecure,
 }
 
 impl fmt::Display for ServeError {
@@ -58,6 +70,8 @@ impl fmt::Display for ServeError {
         match self {
             Self::Io(error) => write!(f, "listening failed: {error}"),
             Self::Transport(error) => write!(f, "serving failed: {error}"),
+            #[cfg(feature = "tls")]
+            Self::Insecure => f.write_str("peers outside the cluster are served over TLS only"),
         }
     }
 }
@@ -67,6 +81,8 @@ impl core::error::Error for ServeError {
         match self {
             Self::Io(error) => Some(error),
             Self::Transport(error) => Some(error),
+            #[cfg(feature = "tls")]
+            Self::Insecure => None,
         }
     }
 }
@@ -214,7 +230,7 @@ impl Listener {
         ReplyReceiver<S>: Send,
     {
         let gate = self.gate;
-        self.run(Ingress { silo, gate }, shutdown).await
+        self.run(Ingress { silo, gate }, None, shutdown).await
     }
 
     /// [`serve`](Self::serve), for a silo keeping its grains on the current
@@ -244,13 +260,68 @@ impl Listener {
             }
         };
         let forwarder = Forwarder { arrivals, gate };
-        let (served, ()) = tokio::join!(self.run(forwarder, shutdown), hand_over);
+        let (served, ()) = tokio::join!(self.run(forwarder, None, shutdown), hand_over);
         served
+    }
+
+    /// Serve frames from peers outside the cluster to `handler` until
+    /// `shutdown` resolves: for the border of a cluster, whose peers are not
+    /// silos of it. Nothing reaches the ingress of a silo this way.
+    ///
+    /// `handler` gets each frame with the certificates its client proved to
+    /// hold and TLS verified against the `client_ca_root` of the settings,
+    /// and says what became of it: taken, with the reply to a call if there
+    /// is one, or [not](NotTaken). The reply travels in the answer to the
+    /// peer's own request. So the server opens no connection to an address a
+    /// peer names, peers behind a NAT are served too, and a graceful shutdown
+    /// waits until the reply is written. A peer that disconnects or stops
+    /// waiting drops the future of `handler`.
+    ///
+    /// Of what a peer says about itself nothing is checked, and nothing is
+    /// believed: `handler` gets the frame as it came, and neither its sender
+    /// nor the incarnation it is addressed to. Only the certificates tell who
+    /// the peer is, whatever [`Senders`] says, which is about silos of a
+    /// cluster. Requests of clients without one, where the settings let them
+    /// connect, are answered with `UNAUTHENTICATED`.
+    ///
+    /// No third party can replay a frame: TLS prevents it within a
+    /// connection, and this server takes no TLS early data, as nothing in
+    /// tonic enables it.
+    ///
+    /// `config` bounds what one connection may hold. How many connections
+    /// there are is not bounded here: limit that in front of the server.
+    ///
+    /// # Errors
+    ///
+    /// [`ServeError::Insecure`] when the settings hold no TLS, before
+    /// anything is served; otherwise when the socket or the server fails.
+    #[cfg(feature = "tls")]
+    pub async fn serve_outside<H, F>(
+        mut self,
+        handler: H,
+        config: OutsideConfig,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> Result<(), ServeError>
+    where
+        H: Fn(Outside) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<Option<Frame<Bytes, Peer>>, NotTaken>> + Send,
+    {
+        let tls = self.tls.take().ok_or(ServeError::Insecure)?;
+        self.tls = Some(match config.handshake_timeout {
+            Some(timeout) => tls.timeout(timeout),
+            None => tls,
+        });
+        let requests = config
+            .requests_per_connection
+            .limit()
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
+        self.run(Border(handler), requests, shutdown).await
     }
 
     async fn run(
         self,
         link: impl Link,
+        requests_per_connection: Option<u32>,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), ServeError> {
         let listener = tokio::net::TcpListener::from_std(self.socket).map_err(ServeError::Io)?;
@@ -260,7 +331,9 @@ impl Listener {
             .max_encoding_message_size(self.max_message);
         self.reporter.set_serving::<LinkServer<Forwarder>>().await;
         let mut server = Server::builder();
-        server = server.http2_keepalive_interval(self.keepalive);
+        server = server
+            .http2_keepalive_interval(self.keepalive)
+            .max_concurrent_streams(requests_per_connection);
         #[cfg(feature = "tls")]
         if let Some(tls) = self.tls {
             server = server.tls_config(tls).map_err(ServeError::Transport)?;
@@ -367,7 +440,7 @@ impl Link for Forwarder {
             .await
             .map_err(|_untold| Status::cancelled("the silo stopped taking the frame"))?
             .map_err(declined)?;
-        Ok(Response::new(Accepted {}))
+        Ok(Response::new(Accepted { reply: None }))
     }
 }
 
@@ -394,6 +467,6 @@ where
             .receive(from, frame)
             .await
             .map_err(declined)?;
-        Ok(Response::new(Accepted {}))
+        Ok(Response::new(Accepted { reply: None }))
     }
 }

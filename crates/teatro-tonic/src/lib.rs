@@ -6,7 +6,9 @@
 //! [`TonicLink`] as its links, names itself with that peer when it joins
 //! its cluster, and once started serves frames with
 //! [`Listener::serve`], or [`Listener::serve_local`] when its grains stay on
-//! one thread.
+//! one thread. A silo at the border of its cluster serves peers outside it
+//! with `Listener::serve_outside` (feature `tls`), which hands their frames
+//! to a handler and never to the silo's ingress.
 //!
 //! Clusters using these links carry [`Bytes`](bytes::Bytes) buffers between
 //! [`Peer`]s; their codec encodes keys and messages as usual.
@@ -16,8 +18,13 @@
     reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
 )]
 
+#[cfg(feature = "tls")]
+extern crate alloc;
+
 mod config;
 mod link;
+#[cfg(feature = "tls")]
+mod outside;
 mod server;
 mod wire;
 
@@ -44,6 +51,14 @@ pub use config::Senders;
 pub use config::Tls;
 pub use config::TonicConfig;
 pub use link::TonicLink;
+#[cfg(feature = "tls")]
+pub use outside::ClientCertificates;
+#[cfg(feature = "tls")]
+pub use outside::NotTaken;
+#[cfg(feature = "tls")]
+pub use outside::Outside;
+#[cfg(feature = "tls")]
+pub use outside::OutsideConfig;
 pub use server::Listener;
 pub use server::ServeError;
 pub use wire::Peer;

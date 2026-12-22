@@ -58,4 +58,9 @@ message Delivery {
   fixed64 to = 3;
 }
 
-message Accepted {}
+// The peer took the frame. A border, which serves peers outside its cluster,
+// answers a call with its reply here instead of sending the reply to an
+// address the peer named.
+message Accepted {
+  optional Frame reply = 1;
+}
