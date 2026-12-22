@@ -403,7 +403,10 @@ macro_rules! delivery {
             /// the response timeout or `deadline`. Hands `value` back when
             /// the silo cannot take it: no grain serves the key, its
             /// placement forbids it here, no activation could be started
-            /// for it, or its mailbox stayed full; or when another silo
+            /// for it, its mailbox stayed full, or each activation it was
+            /// offered to had ended before it arrived, as often as
+            /// [`resolve_attempts`](crate::SiloConfig::resolve_attempts)
+            /// allows or until `deadline`; or when another silo
             /// holds the grain. While the silo is fenced, it waits as
             /// `patience` says until then, or hands `value` back at once, as
             /// [`Refusal::Fenced`] either way;

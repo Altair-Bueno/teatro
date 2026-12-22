@@ -48,7 +48,9 @@
 //! full, until the silo's response timeout or the message's time to live.
 //! A message is handed back [`Undelivered`](teatro::Undelivered) only when
 //! no grain serves it here, its placement forbids it, no activation could
-//! be started for it, or its mailbox stayed full.
+//! be started for it, its mailbox stayed full, or each activation it was
+//! offered to had ended before it arrived, as often as
+//! [`SiloConfig::resolve_attempts`] allows or until its deadline.
 //!
 //! Messages to a virtual grain first ask the [`ActivatorApi`] of its
 //! interface for the mailbox of its activation, then wait for room in that
