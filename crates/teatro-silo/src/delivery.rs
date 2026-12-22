@@ -26,9 +26,27 @@ pub(crate) struct Place<S: crate::binding::Silo> {
     silo: &'static S,
     peer: Option<crate::cluster::PeerOf<S>>,
     grant: Option<crate::host::ReplyReceiver<S>>,
+    /// Whether the request comes back to the silo's ingress as well.
+    returned: bool,
 }
 
 impl<S: crate::binding::Silo> Place<S> {
+    /// The place of a request that a link carried to `peer`, as the link
+    /// settles it. While it is held, the silo's drains wait for the request:
+    /// it goes back only once the ingress has what `returned` of it.
+    pub(crate) const fn settling(
+        silo: &'static S,
+        peer: crate::cluster::PeerOf<S>,
+        returned: bool,
+    ) -> Self {
+        Self {
+            silo,
+            peer: Some(peer),
+            grant: None,
+            returned,
+        }
+    }
+
     /// The request is handed to a link: the peer whose place the link's
     /// answer gives back.
     fn hand(mut self) -> Option<crate::cluster::PeerOf<S>> {
@@ -48,7 +66,7 @@ impl<S: crate::binding::Silo> Drop for Place<S> {
                 return;
             }
         }
-        give_back(self.silo, peer);
+        give_back(self.silo, peer, self.returned);
     }
 }
 
@@ -56,15 +74,18 @@ impl<S: crate::binding::Silo> Drop for Place<S> {
 /// their way to `peer`: it goes to the calls grain's own channel for
 /// places, which has room for every place out, and the grain is woken to
 /// read it unless its mailbox is full, which already holds its next turn.
+/// `returned` tells whether the request came back to the silo's ingress, to
+/// be sent again or reported lost.
 pub(crate) fn give_back<S: crate::binding::Silo>(
     silo: &'static S,
     peer: crate::cluster::PeerOf<S>,
+    returned: bool,
 ) {
     use crate::binding::Channels as _;
     let Some(network) = silo.network() else {
         return;
     };
-    if crate::host::ChannelsOf::<S>::try_send(&network.landing, peer).is_err() {
+    if crate::host::ChannelsOf::<S>::try_send(&network.landing, (peer, returned)).is_err() {
         return;
     }
     let _calls_busy = network
@@ -963,7 +984,7 @@ macro_rules! delivery {
                 $($remote)*
             {
                 let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let place = Place { silo, peer: Some(peer.clone()), grant: Some(granted) };
+                let place = Place { silo, peer: Some(peer.clone()), grant: Some(granted), returned: false };
                 to_pinned(
                     silo,
                     calls::<S>,
@@ -993,15 +1014,6 @@ macro_rules! delivery {
                 }
                 place.grant = None;
                 Some(place)
-            }
-
-            /// Give back the place a request took on its way to `peer`.
-            pub(crate) async fn land<S>(silo: &'static S, peer: PeerOf<S>)
-            where
-                S: Silo,
-                $($remote)*
-            {
-                super::give_back(silo, peer);
             }
 
             /// Hand `frame` to the link to `peer` and wait until it took or

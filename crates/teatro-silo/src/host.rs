@@ -154,7 +154,7 @@ impl<S: Silo> Outcome<S> {
             }
             Self::Board(sender, silo, peer) => {
                 if !crate::delivery::took(&outcome) {
-                    crate::delivery::give_back(silo, peer);
+                    crate::delivery::give_back(silo, peer, false);
                 }
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome.map_err(awaited));
             }
@@ -699,6 +699,8 @@ struct Waits<S: Silo> {
     activators: Vec<Asker<S>>,
     /// What the other pinned grains have queued.
     pinned: Vec<Asker<S>>,
+    /// The one-way requests on their way to other silos.
+    landed: Vec<RetireHook<S>>,
     /// The end of the silo's lease, as it then holds nothing the cluster
     /// must know about.
     left: Vec<RetireHook<S>>,
@@ -751,6 +753,7 @@ impl<S: Silo> Boot<S> {
                 replied: Vec::new(),
                 activators: Vec::new(),
                 pinned: Vec::new(),
+                landed: Vec::new(),
                 left: Vec::new(),
             },
             hooks: Hooks {
@@ -850,6 +853,20 @@ impl<S: Silo> Boot<S> {
             .push(Box::new(move |silo, until| Box::pin(replied(silo, until))));
     }
 
+    /// [`on_replied`](Self::on_replied), once pinned grains finished what
+    /// they had, to wait for the one-way requests on their way to other
+    /// silos.
+    pub(crate) fn on_landed<F>(
+        &mut self,
+        landed: impl Fn(&'static S, Option<Duration>) -> F + 'static,
+    ) where
+        F: Future<Output = Drained> + 'static,
+    {
+        self.waits
+            .landed
+            .push(Box::new(move |silo, until| Box::pin(landed(silo, until))));
+    }
+
     /// Where a pinned grain or a pool hears the drains, which wait for what
     /// it has queued once the turns of stateless grains ended.
     pub(crate) fn asks(&mut self) -> Asks<S> {
@@ -934,7 +951,8 @@ pub struct Drained {
     /// it, or the silo's spawner or ingress had no room for it. Also set
     /// when pinned grains, pools or stateless grains had not
     /// [finished](Self::unfinished) what the drain waits for by the window,
-    /// or, without one, when none of it finished for a response timeout.
+    /// or, without one, when none of it finished for a response timeout, and
+    /// when one-way messages were still on their way to other silos.
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
@@ -1031,9 +1049,8 @@ impl<S: Silo> Running<S> {
     /// It waits for them for the response timeout at most once the
     /// activations ended, and reports that it was
     /// [cut short](Drained::cut_short) when one did not leave by then, or
-    /// was lost since the drain began. A request that a link took is not
-    /// waited for until its peer answers, nor are the outcomes of calls the
-    /// silo's own grains made.
+    /// was lost since the drain began. The outcomes of calls the silo's own
+    /// grains made are not waited for.
     ///
     /// The drain then waits for the turns that stateless grains run for
     /// one-way messages, and after them for what pinned grains and pools run
@@ -1047,6 +1064,12 @@ impl<S: Silo> Running<S> {
     /// turn of a pinned or stateless grain itself awaits. When the requests
     /// before took the whole response timeout, it does not wait for any of
     /// this.
+    ///
+    /// Last, it waits until the peers took the one-way messages that the
+    /// silo's links carry to them, and until what came back was sent again or
+    /// reported lost. That takes until no message is on its way to any of
+    /// these peers for a moment, within the window, or one response timeout
+    /// without one, and is skipped when the wait before was cut short.
     ///
     /// Pinned and stateless grains keep running, so that the last saves
     /// reach their stores. A silo in a cluster withdraws its advertisements
@@ -1095,6 +1118,7 @@ impl<S: Silo> Running<S> {
         let replied = call(&self.waits.replied, silo, until);
         let activators = self.waits.activators.clone();
         let pinned = self.waits.pinned.clone();
+        let landed = call(&self.waits.landed, silo, until);
         let left = call(&self.waits.left, silo, until);
         async move {
             #[cfg(feature = "tracing")]
@@ -1118,9 +1142,14 @@ impl<S: Silo> Running<S> {
             let mut report = report.and(replied.await);
             let waited = silo.binding().now().saturating_sub(retired);
             if until.is_some() || waited < silo.config().response_timeout {
+                let mut settled = Drained::default();
                 for asked in [&activators, &pinned] {
-                    report = report.and(crate::backlog::settle(silo, asked, until).await);
+                    settled = settled.and(crate::backlog::settle(silo, asked, until).await);
                 }
+                if until.is_some() || !settled.cut_short {
+                    settled = settled.and(landed.await);
+                }
+                report = report.and(settled);
             }
             let report = report.and(left.await);
             let looks = activators.into_iter().chain(pinned);

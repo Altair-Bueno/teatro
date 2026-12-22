@@ -296,6 +296,12 @@ pub struct ClusterConfig {
     /// deadline or the response timeout. Requests to all peers together
     /// are also bounded by what an unbounded channel of the binding holds,
     /// such as `N` values on embassy, so that every place can come back.
+    ///
+    /// Every one-way message to another silo takes one exchange with the grain
+    /// that counts them, also when this is [`Capacity::Unbounded`], since a
+    /// [drain](crate::Running::drain) waits until none is on its way. A link
+    /// must therefore [settle](crate::Client::settle) every frame it took:
+    /// each drain waits for one it never settles, and is cut short.
     #[builder(default = Capacity::from_const(64))]
     pub in_flight: Capacity,
     /// Mailbox of the grain that files replies from other silos and keeps

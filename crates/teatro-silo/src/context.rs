@@ -1282,7 +1282,8 @@ macro_rules! links_side {
             /// on their way to `to` to the next one, and the silo hears
             /// what [`Fate::aftermath`](teatro::system::Fate::aftermath)
             /// says it must. It does not wait until a request to be sent
-            /// again was.
+            /// again was. A one-way request keeps its place until the silo
+            /// heard all that, so that a drain of the silo misses none.
             pub fn $settle(
                 &self,
                 to: PeerOf<S>,
@@ -1309,9 +1310,11 @@ macro_rules! links_side {
                     fate.aftermath(network.me.clone(), to, frame, empty, elapsed)
                 });
                 async move {
-                    if let Some(peer) = boarded {
-                        $flavor::land(silo, peer).await;
-                    }
+                    let returned = aftermath
+                        .as_ref()
+                        .is_some_and(|aftermath| aftermath.retry.is_some() || aftermath.lost.is_some());
+                    let _given_back_last =
+                        boarded.map(|peer| crate::delivery::Place::settling(silo, peer, returned));
                     let Some(teatro::system::Aftermath { forget, refused, unanswered, lost, retry }) = aftermath else {
                         return;
                     };

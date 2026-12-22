@@ -1396,12 +1396,20 @@ macro_rules! flavor {
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
                 boot.on_drain(move |_| steer::<S>(withdraw.clone()));
+                let landed_retire = retire.clone();
                 boot.on_replied(move |silo, until: Option<Duration>| {
                     let (told, lost) = ChannelsOf::<S>::channel(Capacity::ONE);
                     let _ingress_gone = ChannelsOf::<S>::try_send(&begin, told);
                     let replied = replied(silo, retire.clone(), lost, until);
                     async move {
                         let cut_short = !replied.await;
+                        Drained { cut_short, ..Drained::default() }
+                    }
+                });
+                boot.on_landed(move |silo, until: Option<Duration>| {
+                    let retire = landed_retire.clone();
+                    async move {
+                        let cut_short = !landed(silo, retire, until).await;
                         Drained { cut_short, ..Drained::default() }
                     }
                 });
@@ -1421,7 +1429,6 @@ macro_rules! flavor {
                     seed,
                     frame_limit: config.frame_limit,
                     max_forwards: config.max_forwards,
-                    in_flight: config.in_flight,
                     fence_margin: config.fence_margin,
                     fenced_retry: config.fenced_retry,
                     alarm,
@@ -1541,6 +1548,59 @@ macro_rules! flavor {
                 let lapsed = pin!(silo.binding().sleep(left));
                 matches!(select(pin!(steer::<S>(retire)), lapsed).await, Either::Left(_))
                     && ChannelsOf::<S>::try_recv(&mut lost).is_none()
+            }
+
+            /// Wait until every one-way request that links carry was taken by
+            /// its peer, and what came back of it, to be sent again or reported
+            /// lost, was handed on by the silo's ingress: by `until`, or,
+            /// without it, within the response timeout. Whether all that
+            /// happened. A request that comes back takes to the air again, so it
+            /// asks until nothing more did.
+            async fn landed<S>(
+                silo: &'static S,
+                retire: crate::host::Stopper<S>,
+                until: Option<Duration>,
+            ) -> bool
+            where
+                S: Silo,
+                $($bounds)*
+            {
+                let left = until.map_or(silo.config().response_timeout, |until| {
+                    until.saturating_sub(silo.binding().now())
+                });
+                let landing = pin!(async {
+                    let mut before = sounded(silo).await;
+                    loop {
+                        steer::<S>(retire.clone()).await;
+                        let returned = sounded(silo).await;
+                        if returned == before {
+                            return;
+                        }
+                        before = returned;
+                    }
+                });
+                let lapsed = pin!(silo.binding().sleep(left));
+                matches!(select(landing, lapsed).await, Either::Left(_))
+            }
+
+            /// How many requests came back to the ingress so far, once nothing
+            /// that is on its way now is; `None` when the calls grain is gone.
+            async fn sounded<S>(silo: &'static S) -> Option<usize>
+            where
+                S: Silo,
+                $($bounds)*
+            {
+                let (told, mut tells) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let asked = delivery::to_pinned(
+                    silo,
+                    crate::cluster::calls::<S>,
+                    (),
+                    crate::cluster::Sound::<S> { told },
+                    None,
+                    |key, msg| Envelope::internal(key, msg.into()),
+                );
+                asked.await.ok()?;
+                ChannelsOf::<S>::recv(&mut tells).await
             }
 
             /// How the directory answered a renewal of the lease.

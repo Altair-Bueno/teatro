@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
@@ -27,6 +28,7 @@ use crate::context::Cx;
 use crate::host::ChannelsOf;
 use crate::host::Reply;
 use crate::host::ReplySender;
+use crate::host::Teller;
 
 /// The calls a silo awaits from other silos, and the requests on their way
 /// to each peer: callers register each call before its frame leaves, and
@@ -57,6 +59,9 @@ pub trait CallsApi<S: Silo> {
     #[accepts]
     #[local]
     fn landed(_: Landed);
+    #[accepts]
+    #[local]
+    fn sound(_: Sound<S>);
 }
 
 /// A call is about to leave: its reply, decoded with `decode`, goes to
@@ -136,12 +141,36 @@ impl<S: Silo> fmt::Debug for Board<S> {
 #[message(name = "_teatro.calls.landed", reply = ())]
 pub struct Landed;
 
+/// A drain asks what is still on its way: once every peer that requests are
+/// on their way to now had none for a moment, `told` hears how many requests
+/// ever came back to the silo's ingress, to be sent again or reported lost.
+/// When that is no more than before, and the ingress has handed on what it
+/// had in between, nothing the drain asked about is on its way any more.
+#[derive(Message)]
+#[message(name = "_teatro.calls.sound", reply = ())]
+pub struct Sound<S: Silo> {
+    /// Where the count goes.
+    pub told: Teller<S>,
+}
+
+impl<S: Silo> fmt::Debug for Sound<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Sound")
+    }
+}
+
 /// Where places come back to the calls grain, each as the peer its request
-/// went to.
-pub(crate) type Landing<S> = <ChannelsOf<S> as Channels>::Sender<PeerOf<S>>;
+/// went to, and whether that request came back to the silo's ingress.
+pub(crate) type Landing<S> = <ChannelsOf<S> as Channels>::Sender<(PeerOf<S>, bool)>;
 
 /// Where the calls grain reads the places given back.
-pub(crate) type Landings<S> = <ChannelsOf<S> as Channels>::Receiver<PeerOf<S>>;
+pub(crate) type Landings<S> = <ChannelsOf<S> as Channels>::Receiver<(PeerOf<S>, bool)>;
+
+/// A drain waiting for the requests on their way to `peers`.
+struct Sounding<S: Silo> {
+    peers: Vec<PeerOf<S>>,
+    told: Teller<S>,
+}
 
 /// The requests on their way to one peer, and the senders waiting for a
 /// place among them.
@@ -167,6 +196,9 @@ pub struct Calls<S: Silo> {
     landings: Landings<S>,
     flying: usize,
     room: usize,
+    /// How many requests came back to the silo's ingress so far.
+    returned: usize,
+    soundings: Vec<Sounding<S>>,
 }
 
 impl<S: Silo> fmt::Debug for Calls<S> {
@@ -206,6 +238,8 @@ impl<S: Silo> Calls<S> {
             landings,
             flying: 0,
             room: ChannelsOf::<S>::room(landing).unwrap_or(0),
+            returned: 0,
+            soundings: Vec::new(),
         }
     }
 
@@ -232,9 +266,38 @@ impl<S: Silo> Calls<S> {
     /// Give every place given back since the last turn to the next request
     /// waiting for it.
     fn absorb(&mut self) {
-        while let Some(peer) = ChannelsOf::<S>::try_recv(&mut self.landings) {
+        while let Some((peer, returned)) = ChannelsOf::<S>::try_recv(&mut self.landings) {
+            self.returned = self.returned.wrapping_add(usize::from(returned));
             self.land(&peer);
         }
+    }
+
+    /// Answer a drain once every peer with requests on their way had none.
+    fn sound(&mut self, Sound { told }: Sound<S>) {
+        let flying = |(_, lane): &(&PeerOf<S>, &Lane<S>)| lane.flying > 0;
+        let peers = self.lanes.iter().filter(flying);
+        let peers = peers.map(|(peer, _)| peer.clone()).collect();
+        self.soundings.push(Sounding { peers, told });
+        self.answer_soundings();
+    }
+
+    /// Nothing is on its way to `peer` right now: let the drains know.
+    fn calm(&mut self, peer: &PeerOf<S>) {
+        for sounding in &mut self.soundings {
+            sounding.peers.retain(|other| other != peer);
+        }
+        self.answer_soundings();
+    }
+
+    fn answer_soundings(&mut self) {
+        let returned = self.returned;
+        self.soundings.retain(|sounding| {
+            let waits = !sounding.peers.is_empty();
+            if !waits {
+                let _drain_gone = ChannelsOf::<S>::try_send(&sounding.told, returned);
+            }
+            waits
+        });
     }
 
     fn land(&mut self, peer: &PeerOf<S>) {
@@ -249,6 +312,7 @@ impl<S: Silo> Calls<S> {
         lane.flying = lane.flying.saturating_sub(1);
         if lane.flying == 0 {
             self.lanes.remove(peer);
+            self.calm(peer);
         }
         let full = self.flying == self.room;
         self.flying = self.flying.saturating_sub(1);
@@ -404,6 +468,21 @@ macro_rules! handlers {
                 _: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 self.absorb();
+                ready(Ok(()))
+            }
+        }
+
+        impl<S: Silo> $handle<Sound<S>, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                msg: Sound<S>,
+                _: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb();
+                self.sound(msg);
                 ready(Ok(()))
             }
         }

@@ -26,32 +26,42 @@ use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Stateless;
 use teatro::Worker;
+use teatro::system::Kind as FrameKind;
+use teatro::system::Receive;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 
+use super::Add;
 use super::BUS;
 use super::BusApi;
 use super::Count;
 use super::CounterApi;
 use super::Harness;
+use super::Kit;
+use super::KitInbox;
+use super::KitReceipt;
 use super::Listen;
 use super::POOL;
 use super::PoolApi;
 use super::RESPONSE_TIMEOUT;
 use super::RETIRING;
+use super::RIGHT;
 use super::Role;
 use super::Sense;
 use super::Total;
+use super::Tuning;
 use super::WorkerApi;
 use super::adding;
 use super::advertised;
 use super::ask;
+use super::claim_as;
 use super::count;
 use super::drain_fully;
 use super::draining_cluster;
 use super::eventually;
 use super::tick;
 use super::time;
+use super::watched_draining;
 use crate::Binding;
 use crate::Boot;
 use crate::Capacity;
@@ -59,6 +69,7 @@ use crate::Channels;
 use crate::Client;
 use crate::ClusterConfig;
 use crate::Cx;
+use crate::Declined;
 use crate::DrainConfig;
 use crate::Drained;
 use crate::Host;
@@ -584,4 +595,117 @@ pub async fn idle_silos_drain_cleanly<H: Harness>(binding: H::Binding) {
     let fired = || async { count(right, first).await.is_ok_and(|n| n > 0) };
     assert!(eventually(&binding, fired).await, "no timer fired");
     drain_fully(&running).await;
+}
+
+/// The counter that lives on [`RIGHT`], whose frames the test reads.
+const AWAY: u32 = 731;
+
+/// What a scenario with a peer it plays itself runs on: the silo that
+/// drains, and the frames it sends to [`RIGHT`].
+type Outbound<B> = (Client<Kit<B>>, Running<Kit<B>>, KitInbox<B>, KitInbox<B>);
+
+/// A silo that knows counter [`AWAY`] to live on [`RIGHT`], and lets
+/// `in_flight` requests be on their way there at once.
+async fn outbound<H: Harness>(binding: &H::Binding, in_flight: Capacity) -> Outbound<H::Binding> {
+    let config = ClusterConfig::builder()
+        .in_flight(in_flight)
+        .fenced_retry(Duration::from_millis(5))
+        .build();
+    let gates = (None, None, None);
+    let role = Role::Host;
+    let ((left, right, third), running) =
+        watched_draining::<H>(binding.clone(), role, config, Tuning::LOOSE, gates);
+    let client = Client::new(left);
+    claim_as(client, RIGHT, AWAY).await;
+    (client, running, right, third)
+}
+
+/// Send counter [`AWAY`] a one-way message, and hand back where the frame's
+/// sender hears whether [`RIGHT`] took it.
+async fn afloat<B: Binding + SpawnLocal>(
+    client: Client<Kit<B>>,
+    right: &mut KitInbox<B>,
+) -> Option<KitReceipt<B>> {
+    let sent = client
+        .post_local(&GrainId::<CounterApi>::new(AWAY), Add(1))
+        .await;
+    assert!(sent.is_ok(), "no link took the message");
+    next_send::<B>(right).await
+}
+
+/// Where the sender of the next one-way frame to [`RIGHT`] hears whether it
+/// was taken.
+async fn next_send<B: Binding>(right: &mut KitInbox<B>) -> Option<KitReceipt<B>> {
+    while let Some((Receive { frame, .. }, receipt)) = B::Channels::recv(right).await {
+        if frame.header.kind == FrameKind::Send {
+            return Some(receipt);
+        }
+        let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+    }
+    None
+}
+
+/// A drain waits for the one-way message a link took until the peer did,
+/// whether or not the silo bounds how many are on their way.
+pub async fn drains_wait_until_peers_took_what_links_carry<H: Harness>(binding: H::Binding) {
+    for in_flight in [Capacity::ONE, Capacity::Unbounded] {
+        let (client, running, mut right, _third) = outbound::<H>(&binding, in_flight).await;
+        let receipt = afloat(client, &mut right).await;
+        assert!(receipt.is_some(), "no frame left");
+        let drained = running.drain(DrainConfig::default()).await;
+        assert!(drained.cut_short, "{in_flight:?}: {drained:?}");
+        if let Some(receipt) = receipt {
+            let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+        }
+        drain_fully(&running).await;
+    }
+}
+
+/// A one-way message whose peer declines it as fenced while a drain waits is
+/// sent again before the drain returns, however often that happens.
+pub async fn drains_send_again_what_peers_decline_meanwhile<H: Harness>(binding: H::Binding) {
+    let (client, running, mut right, _third) =
+        outbound::<H>(&binding, Capacity::from_const(8)).await;
+    let first = afloat(client, &mut right).await;
+    let mut drain = pin!(running.drain(DrainConfig::default()));
+    let mut receipt = first;
+    for time in 1..=2 {
+        let Some(declined) = receipt.take() else {
+            unreachable!("the frame left {time} times");
+        };
+        let lapse = Err(Declined::Fenced(Duration::from_millis(1)));
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&declined, lapse);
+        match select(drain.as_mut(), pin!(next_send::<H::Binding>(&mut right))).await {
+            Either::Left((drained, _)) => {
+                unreachable!("{drained:?} before the message left again, time {time}")
+            }
+            Either::Right((again, _)) => receipt = again,
+        }
+    }
+    if let Some(receipt) = receipt {
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+    }
+    let drained = drain.await;
+    assert_eq!(drained, Drained::default());
+}
+
+/// A frame that its link never settles holds a drain up until its window, or
+/// for a response timeout without one, and the drain says that it was cut
+/// short.
+pub async fn drains_are_cut_short_by_frames_no_link_settles<H: Harness>(binding: H::Binding) {
+    let (client, running, mut right, _third) =
+        outbound::<H>(&binding, Capacity::from_const(8)).await;
+    let never = afloat(client, &mut right).await;
+    for window in [Some(RETIRING), None] {
+        let started = binding.now();
+        let drained = running
+            .drain(DrainConfig::builder().window(window).build())
+            .await;
+        let took = binding.now().saturating_sub(started);
+        let left = window.unwrap_or(RESPONSE_TIMEOUT);
+        assert_eq!(drained, cut_short(0), "{window:?}");
+        assert!(took >= left, "{window:?}: the drain gave up after {took:?}");
+        assert!(took < left + RESPONSE_TIMEOUT, "{window:?}: {took:?}");
+    }
+    drop(never);
 }

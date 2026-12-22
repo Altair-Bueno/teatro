@@ -19,6 +19,7 @@ pub use calls::CallsApi;
 pub use calls::Expect;
 pub use calls::Forget;
 pub use calls::Landed;
+pub use calls::Sound;
 pub use ingress::Ingress;
 pub(crate) use ingress::Served;
 pub use ingress::Serves;
@@ -578,7 +579,6 @@ pub struct Network<S: Silo> {
     pub(crate) seed: crate::seed::Seed,
     pub(crate) frame_limit: usize,
     pub(crate) max_forwards: u8,
-    pub(crate) in_flight: crate::binding::Capacity,
     pub(crate) fence_margin: core::time::Duration,
     pub(crate) fenced_retry: core::time::Duration,
     /// Where the silo's membership hears when the silo was fenced, so that
@@ -645,16 +645,13 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
 }
 
 /// Whether a frame of `kind` that `silo` sends takes a place among the
-/// requests on their way to its peer: one-way requests do while the silo
-/// bounds them; calls never, as a peer with no room refuses them at once;
-/// answers never, so that no answer waits behind the requests a grain
-/// awaiting it holds up.
+/// requests on their way to its peer: one-way requests always do, as a drain
+/// waits for their places; calls never, as a peer with no room refuses them
+/// at once; answers never, so that no answer waits behind the requests a
+/// grain awaiting it holds up.
 pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
     use teatro::system::Kind;
-    matches!(kind, Kind::Send)
-        && silo
-            .network()
-            .is_some_and(|network| network.in_flight.limit().is_some())
+    matches!(kind, Kind::Send) && silo.network().is_some()
 }
 
 /// Whether a frame of `kind` is for a grain, rather than an answer to the

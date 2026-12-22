@@ -11637,6 +11637,17 @@ fn watched_as<H: Harness>(
     tuning: Tuning,
     gates: MemberGates<H::Binding>,
 ) -> Watched<H::Binding> {
+    watched_draining::<H>(binding, role, config, tuning, gates).0
+}
+
+/// [`watched_as`], keeping the handle that drains [`LEFT`].
+fn watched_draining<H: Harness>(
+    binding: H::Binding,
+    role: Role,
+    config: ClusterConfig,
+    tuning: Tuning,
+    gates: MemberGates<H::Binding>,
+) -> (Watched<H::Binding>, Running<Kit<H::Binding>>) {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -11656,12 +11667,13 @@ fn watched_as<H: Harness>(
         hold: None,
     };
     let (left, boot) = Kit::member(binding, LEFT, role, None, None, &joint, gates);
-    assert!(
-        boot.start(left).is_ok(),
-        "the binding refused a suite grain"
-    );
+    let started = boot.start(left);
+    assert!(started.is_ok(), "the binding refused a suite grain");
+    let Ok(running) = started else {
+        unreachable!("asserted above");
+    };
     Kit::read(left, left_frames, None);
-    (left, right_frames, third_frames)
+    ((left, right_frames, third_frames), running)
 }
 
 /// A frame from [`RIGHT`] of `kind` for counter `key`, as interface `I`
@@ -13603,6 +13615,9 @@ macro_rules! conformance_tests {
             drains_past_their_window_report_what_pinned_grains_queue,
             drains_report_what_pinned_grains_send_after_they_counted,
             idle_silos_drain_cleanly,
+            drains_wait_until_peers_took_what_links_carry,
+            drains_send_again_what_peers_decline_meanwhile,
+            drains_are_cut_short_by_frames_no_link_settles,
         );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
