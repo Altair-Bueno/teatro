@@ -1143,9 +1143,10 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     /// [`Stores`](crate::Stores) they were hosted with says: `true` for
     /// grains hosted without one.
     ///
-    /// When it does not, a save guards against nothing but the panic of the
-    /// grain's own task, and a grain may defer one it would otherwise wait
-    /// for, as [`Reminders`](crate::Reminders) does when a timer starts.
+    /// When it does not, a grain may defer a save it would otherwise wait
+    /// for, as [`Reminders`](crate::Reminders) does when a timer starts. A
+    /// panic of the grain's own task, or a later save the store refuses or
+    /// does not answer, then loses what was deferred.
     #[must_use]
     pub const fn store_outlives_silo(&self) -> bool {
         self.store_outlives_silo
@@ -1155,6 +1156,11 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     /// type in this process, such as a store or directory backend that two
     /// silos share. `None` for hosts that start activations, which belong
     /// to their own silo.
+    ///
+    /// Sharing a store does not change what the grains saved in it were told
+    /// of it: host them with [`Stores`](crate::Stores) that answer `true` to
+    /// [`outlives_silo`](crate::Stores::outlives_silo), which
+    /// [`MemoryStores`](crate::MemoryStores) do not.
     #[must_use]
     pub fn share(&self) -> Option<Self> {
         match &self.hosting {

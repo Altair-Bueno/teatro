@@ -479,10 +479,12 @@ enum Told {
 ///
 /// A start defers its save in the same way when the store of the silo that
 /// hosts the reminder grain does not outlive that silo, as
-/// [`Host::store_outlives_silo`] tells, since saving it first would protect
-/// it from nothing but a panic of the reminder grain's own task. After such
-/// a panic the timers started since the last save are gone although their
-/// starts were answered, and a timer started again since then falls back to
+/// [`Host::store_outlives_silo`] tells, since saving it first would not
+/// protect it from the end of the silo. Two things then lose the timers
+/// started since the last save, although their starts were answered: a
+/// panic of the reminder grain's own task, and a save the store refuses or
+/// does not answer, be it that of a later start, stop or firing, which ends
+/// the activation. A timer started again since the last save falls back to
 /// the one it replaced. A stop, and the end of a one-shot timer, are always
 /// saved at once, so that no timer that was stopped or fired comes back.
 ///
@@ -861,10 +863,18 @@ where
 ///
 /// It takes starts and stops in read turns, side by side, so none waits
 /// until the reminder grain of another target answered. They keep no order
-/// among themselves: await a start before stopping its timer. A stop sent
-/// while the start is on its way may be taken first, as it is when the
-/// reminder grain lives on another silo, to which a start takes one step
-/// more, and the timer then stays.
+/// among themselves: only a start or stop answered `Ok` comes before the
+/// later ones of its timer. A stop sent while the start is on its way may
+/// be taken first, as it is when the reminder grain lives on another silo,
+/// to which a start takes one step more, and the timer then stays.
+///
+/// A sender that got no reply knows no order either. It stops waiting after
+/// one response timeout, while its start may still be on its way, and may
+/// take effect after a later stop, or replace the timer of a later start.
+/// No single response timeout bounds that: each step, such as finding the
+/// reminder grain or waiting for the link to its silo, may take one of its
+/// own. Nor does an `Ok` for a later start or stop settle it: the older
+/// start may still land after that one.
 ///
 /// It stays because grains reach their timers through
 /// [`LocalSetTimer`](teatro::system::LocalSetTimer), a capability of their

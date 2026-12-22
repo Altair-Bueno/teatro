@@ -74,10 +74,23 @@ pub trait Stores<G: Virtual> {
     /// ended, on disk, on a server or in another silo: `true` unless the
     /// source says otherwise.
     ///
-    /// A store that answers `false`, such as
-    /// [`MemoryStores`](crate::MemoryStores), is lost with the silo just as
-    /// a grain not saved yet is, so a grain may answer before it is saved
-    /// there: see [`Host::store_outlives_silo`].
+    /// A source that answers `false`, such as
+    /// [`MemoryStores`](crate::MemoryStores), lets its grains answer before
+    /// they are saved, as its store is lost with the silo just as a grain
+    /// not saved yet is: see [`Host::store_outlives_silo`]. It accepts for
+    /// them that a panic of a grain's task, or a later save its store
+    /// refuses or does not answer, loses what they had answered but not
+    /// saved.
+    ///
+    /// A source may answer `false` only if its store handles requests in the
+    /// order they arrive, as [`MemoryStore`](crate::MemoryStore) does by
+    /// taking each in a write turn, and no other silo shares it, not even
+    /// through [`Host::share`]. An activation gives a save up after the
+    /// response timeout, but the save may still be under way. In any other
+    /// store a deferred one could land after the grain's next activation
+    /// loaded what was stored before it, and bring back what that
+    /// activation knows nothing of: a timer whose stop was answered `Ok`
+    /// would fire.
     fn outlives_silo(&self) -> bool {
         true
     }

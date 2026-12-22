@@ -32,6 +32,11 @@ use teatro_core::runtime::Pick;
 /// and [`SetTimer`], which accept only messages their interface decodes
 /// from a frame.
 ///
+/// Only a start or stop answered `Ok` comes before the later ones of its
+/// timer. One still on its way, or that got no reply, may take effect after
+/// them, even some response timeouts later and although they were answered
+/// `Ok`: see [`Stop`].
+///
 /// Each delivery goes where the grain is, as a one-way message from its
 /// reminder grain: to its activation on that silo, or, encoded, to the silo
 /// that holds it; when no silo holds the grain, it is activated where the
@@ -98,6 +103,12 @@ impl<I: GrainInterface, Q: 'static> Message for Start<I, Q> {
 }
 
 /// Stop the timer, if it is running.
+///
+/// A stop can overtake a start sent just before it, one way or without
+/// waiting for its reply, and the timer then runs on: wait until the start
+/// is answered `Ok`, then stop. A start that got no reply is not settled by
+/// a stop answered `Ok`: it may still land after the stop, so stop such a
+/// timer again if it still fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stop;
 

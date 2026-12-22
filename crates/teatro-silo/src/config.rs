@@ -190,8 +190,9 @@ pub struct TimersConfig {
     /// starts, stops or ends a timer; only a start defers its save, as a
     /// firing does, when the store does not outlive the silo, as
     /// [`Stores::outlives_silo`](crate::Stores::outlives_silo) says. A panic
-    /// of the reminder grain's task then loses the timers started since the
-    /// last save. A periodic firing only moves its
+    /// of the reminder grain's task, or a later save the store refuses or
+    /// does not answer, then loses the timers started since the last save.
+    /// A periodic firing only moves its
     /// timer to its next deadline, and defers that save as `defer_turns`
     /// and `defer_for` allow: by default it waits up to a minute, the
     /// idle timeout, so that a grain that keeps firing saves at most once
