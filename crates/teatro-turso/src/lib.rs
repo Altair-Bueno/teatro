@@ -40,12 +40,15 @@
 //! interface version, so stored values survive version bumps; reading values
 //! written by an earlier version of `G` is the codec's job.
 //!
-//! Saves and clears are single conditional statements, so the compare and
-//! set on the [`ETag`] is atomic even against other connections writing the
-//! same rows. A cleared grain leaves a tombstone row whose tag keeps
-//! counting, so a tag handed out before a clear never matches a grain saved
-//! after it. A failed database turn reaches the store grain as [`NoReply`],
-//! and the store grain fails its own turn, leaving the stored row untouched.
+//! Saves and clears compare the [`ETag`] in the statement that writes or
+//! deletes the row, so they are atomic even against other connections
+//! writing the same rows. Clearing a grain deletes its row. No tag is ever
+//! issued twice for a row, so one handed out before a clear never matches a
+//! grain saved after it: a second table, named after the first with
+//! `_cleared` appended, holds one number, the highest tag any cleared grain
+//! had, and grains saved as new are tagged above it. A failed database turn
+//! reaches the store grain as [`NoReply`], and the store grain fails its own
+//! turn, leaving the stored row untouched.
 //!
 //! Durable reminders live in a table of their own, kept by the
 //! [`ReminderTable`] grain: see [`reminders`] for the
@@ -147,7 +150,8 @@ impl Default for TursoConfig {
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct DatabaseConfig {
     /// Name of the table every row is stored in, `teatro_grains` by
-    /// default.
+    /// default. The same name with `_cleared` appended is taken as well, by
+    /// a table of one row.
     #[builder(into, default = Cow::Borrowed("teatro_grains"))]
     table: Cow<'static, str>,
 }
@@ -237,8 +241,8 @@ impl Message for SaveRow {
     type Reply = Result<ETag, Conflict>;
 }
 
-/// Clear a row if its tag still equals `expected`, leaving a tombstone
-/// whose tag keeps counting.
+/// Delete a row if its tag still equals `expected`. Its tags are never
+/// issued again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClearRow {
     /// The row to clear.
@@ -256,40 +260,58 @@ struct Statements {
     load: String,
     insert: String,
     update: String,
-    clear: String,
+    /// Keeps the tag of a row about to be deleted from being issued again.
+    retire: String,
+    /// Deletes a row whose tag was retired.
+    delete: String,
 }
 
 impl Statements {
-    fn schema(table: &str) -> String {
-        format!(
-            "CREATE TABLE IF NOT EXISTS {table} (\
-             interface INTEGER NOT NULL, \
-             key BLOB NOT NULL, \
-             value BLOB, \
-             etag INTEGER NOT NULL, \
-             PRIMARY KEY (interface, key))"
-        )
+    /// The table of the rows, and the one holding the highest tag of any
+    /// row deleted, which is empty until the first is.
+    fn schema(table: &str, cleared: &str) -> [String; 2] {
+        [
+            format!(
+                "CREATE TABLE IF NOT EXISTS {table} (\
+                 interface INTEGER NOT NULL, \
+                 key BLOB NOT NULL, \
+                 value BLOB NOT NULL, \
+                 etag INTEGER NOT NULL, \
+                 PRIMARY KEY (interface, key))"
+            ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {cleared} (\
+                 id INTEGER PRIMARY KEY CHECK (id = 0), \
+                 highest INTEGER NOT NULL)"
+            ),
+        ]
     }
 
-    fn new(table: &str) -> Self {
+    fn new(table: &str, cleared: &str) -> Self {
         Self {
             load: format!("SELECT value, etag FROM {table} WHERE interface = ?1 AND key = ?2"),
             insert: format!(
                 "INSERT INTO {table} (interface, key, value, etag) \
-                 VALUES (?1, ?2, ?3, 1) \
-                 ON CONFLICT (interface, key) DO UPDATE \
-                 SET value = excluded.value, etag = {table}.etag + 1 \
-                 WHERE {table}.value IS NULL \
+                 VALUES (?1, ?2, ?3, 1 + coalesce((SELECT highest FROM {cleared}), 0)) \
+                 ON CONFLICT (interface, key) DO NOTHING \
                  RETURNING etag"
             ),
             update: format!(
                 "UPDATE {table} SET value = ?3, etag = etag + 1 \
-                 WHERE interface = ?1 AND key = ?2 AND etag = ?4 AND value IS NOT NULL \
+                 WHERE interface = ?1 AND key = ?2 AND etag = ?4 \
                  RETURNING etag"
             ),
-            clear: format!(
-                "UPDATE {table} SET value = NULL, etag = etag + 1 \
-                 WHERE interface = ?1 AND key = ?2 AND etag = ?3 AND value IS NOT NULL \
+            retire: format!(
+                "INSERT INTO {cleared} (id, highest) \
+                 SELECT 0, etag FROM {table} \
+                 WHERE interface = ?1 AND key = ?2 AND etag = ?3 \
+                 ON CONFLICT (id) DO UPDATE SET highest = excluded.highest \
+                 WHERE excluded.highest > highest"
+            ),
+            delete: format!(
+                "DELETE FROM {table} \
+                 WHERE interface = ?1 AND key = ?2 AND etag = ?3 \
+                 AND etag <= (SELECT highest FROM {cleared}) \
                  RETURNING etag"
             ),
         }
@@ -357,7 +379,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Fails if the database or its table cannot be created.
+    /// Fails if the database or its tables cannot be created.
     pub async fn memory(config: &DatabaseConfig) -> Result<Self, turso::Error> {
         Self::open(":memory:", config).await
     }
@@ -367,30 +389,33 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Fails if the database cannot be opened or its table created.
+    /// Fails if the database cannot be opened or its tables created.
     pub async fn open(path: &str, config: &DatabaseConfig) -> Result<Self, turso::Error> {
         let database = Builder::new_local(path).build().await?;
         Self::new(&database, config).await
     }
 
-    /// Connect to an existing database once, creating the table if missing.
+    /// Connect to an existing database once, creating the tables if missing.
     /// Other connections to the same database contend with this one for its
     /// write lock, and their statements fail as busy when they lose.
     ///
     /// # Errors
     ///
-    /// Fails if the database refuses a connection or the table cannot be
+    /// Fails if the database refuses a connection or the tables cannot be
     /// created.
     pub async fn new(
         database: &turso::Database,
         config: &DatabaseConfig,
     ) -> Result<Self, turso::Error> {
+        let cleared = quote_identifier(&format!("{}_cleared", config.table()));
         let table = quote_identifier(config.table());
         let connection = database.connect()?;
-        connection.execute(Statements::schema(&table), ()).await?;
+        for create in Statements::schema(&table, &cleared) {
+            connection.execute(create, ()).await?;
+        }
         Ok(Self {
             connection,
-            statements: Statements::new(&table),
+            statements: Statements::new(&table, &cleared),
         })
     }
 
@@ -424,12 +449,8 @@ impl Database {
         else {
             return Ok(None);
         };
-        let value = match found.get_value(0)? {
-            Value::Null => return Ok(None),
-            Value::Blob(bytes) => bytes,
-            Value::Integer(_) | Value::Real(_) | Value::Text(_) => {
-                return Err(DatabaseError::Malformed);
-            }
+        let Value::Blob(value) = found.get_value(0)? else {
+            return Err(DatabaseError::Malformed);
         };
         Ok(Some((value, etag_of(&found.get_value(1)?)?)))
     }
@@ -470,6 +491,10 @@ impl Database {
         }
     }
 
+    /// Retire the tag, then delete the row under it. Each statement stands
+    /// alone, since a turn dropped inside a transaction would leave the
+    /// connection in it. Whatever happens in between, a tag retired without
+    /// its row being deleted only makes later grains start higher.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -485,8 +510,12 @@ impl Database {
         let Ok(tag) = i64::try_from(expected.0) else {
             return Ok(Err(Conflict));
         };
+        let interface = column(row.interface);
+        self.connection
+            .execute(&self.statements.retire, (interface, row.key.clone(), tag))
+            .await?;
         let found = self
-            .query_one(|s| &s.clear, (column(row.interface), row.key, tag))
+            .query_one(|s| &s.delete, (interface, row.key, tag))
             .await?;
         Ok(found.map(|_| ()).ok_or(Conflict))
     }

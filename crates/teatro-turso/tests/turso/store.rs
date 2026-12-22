@@ -37,6 +37,7 @@ use teatro::testing::Shared;
 use teatro::testing::Slot;
 use teatro::testing::Stage;
 use teatro::testing::StageCx;
+use teatro_turso::ClearRow;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
@@ -421,6 +422,131 @@ fn a_tag_from_before_a_clear_never_matches_again() {
         Err(Conflict)
     );
     assert_eq!(load(&store, 7), Some((Counter(2), new)));
+}
+
+/// Save grain 7, clear it, and check that `leftovers` finds nothing of it
+/// and that its tag is refused from then on, also once `anew` reopened the
+/// store and the grain was saved again.
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn cleared_grains_leave_nothing_an_old_tag_matches(
+    fixture: Fixture,
+    leftovers: impl Fn(&Fixture),
+    anew: impl Fn(Fixture) -> Fixture,
+) -> Fixture {
+    let store = fixture.grain::<Counter>();
+    let first = save(&store, 7, Counter(1), None).outcome.expect("saved");
+    let old = save(&store, 7, Counter(2), Some(first))
+        .outcome
+        .expect("saved");
+    clear(&store, 7, old).expect("cleared");
+    leftovers(&fixture);
+    drop(store);
+
+    let fixture = anew(fixture);
+    let store = fixture.grain::<Counter>();
+    let refused = |held: Option<(Counter, ETag)>| {
+        for stale in [first, old] {
+            let late = save(&store, 7, Counter(3), Some(stale));
+            assert_eq!(late.outcome, Err(Conflict), "saved over {held:?}");
+            assert_eq!(clear(&store, 7, stale), Err(Conflict), "cleared {held:?}");
+        }
+        assert_eq!(load(&store, 7), held);
+    };
+    refused(None);
+    let mut tag = save(&store, 7, Counter(4), None).outcome.expect("saved");
+    refused(Some((Counter(4), tag)));
+    tag = save(&store, 7, Counter(5), Some(tag))
+        .outcome
+        .expect("saved");
+    refused(Some((Counter(5), tag)));
+    drop(store);
+    fixture
+}
+
+#[test]
+fn cleared_grains_in_memory_leave_nothing_an_old_tag_matches() {
+    let empty = |fixture: &Fixture| {
+        let rows = fixture.count("SELECT count(*) FROM teatro_grains");
+        assert_eq!(rows.expect("counted"), Some(0));
+    };
+    cleared_grains_leave_nothing_an_old_tag_matches(memory(), empty, |fixture| fixture);
+}
+
+#[test]
+fn cleared_grains_on_file_leave_nothing_an_old_tag_matches_after_reopening() {
+    let file = DatabaseFile::new("clearing");
+    let reopen = |fixture: Fixture| {
+        fixture.close();
+        file.open()
+    };
+    cleared_grains_leave_nothing_an_old_tag_matches(file.open(), |_| {}, reopen).close();
+}
+
+/// A tag nothing was stored under is refused without using up the tags of
+/// grains saved later.
+#[test]
+fn clearing_under_a_made_up_tag_changes_nothing() {
+    let store = memory().grain::<Counter>();
+    let made_up = ETag(i64::MAX.unsigned_abs());
+    assert_eq!(clear(&store, 7, made_up), Err(Conflict));
+    let tag = save(&store, 7, Counter(1), None).outcome.expect("saved");
+    assert_eq!(clear(&store, 7, made_up), Err(Conflict));
+    assert_eq!(load(&store, 7), Some((Counter(1), tag)));
+    clear(&store, 7, tag).expect("cleared");
+    save(&store, 7, Counter(2), None).outcome.expect("saved");
+}
+
+/// Two database grains on connections of their own save and clear one row.
+/// A turn that finds the database locked fails, and is made again.
+#[test]
+fn connections_racing_to_save_and_clear_never_issue_a_tag_twice() {
+    const SAVES: usize = 200;
+    let raw = pollster::block_on(turso::Builder::new_local(":memory:").build()).expect("opened");
+    let row = || RowId::of::<CounterApi>(vec![7]);
+    let work = |jobs: &mpsc::Sender<Job>| {
+        let mut issued = Vec::new();
+        while issued.len() < SAVES {
+            let Ok(found) = call(jobs, LoadRow(row())) else {
+                continue;
+            };
+            let expected = found.map(|(_, tag)| tag);
+            if let Some(expected) = expected.filter(|tag| tag.0 % 2 == 0) {
+                let _refused = call(
+                    jobs,
+                    ClearRow {
+                        row: row(),
+                        expected,
+                    },
+                );
+                continue;
+            }
+            let save = SaveRow {
+                row: row(),
+                value: vec![1],
+                expected,
+            };
+            if let Ok(Ok(tag)) = call(jobs, save) {
+                issued.push(tag.0);
+            }
+        }
+        issued
+    };
+    let [left, right] = [(); 2].map(|()| {
+        let grain = pollster::block_on(Database::new(&raw, &DatabaseConfig::default()));
+        DatabaseThread::start(grain.expect("a table"))
+    });
+    let mut issued = std::thread::scope(|scope| {
+        let racing = scope.spawn(|| work(&left.jobs));
+        let mut issued = work(&right.jobs);
+        issued.extend(racing.join().expect("the other connection"));
+        issued
+    });
+    left.stop();
+    right.stop();
+    issued.sort_unstable();
+    let total = issued.len();
+    issued.dedup();
+    assert_eq!(issued.len(), total, "a tag was issued twice");
 }
 
 #[test]
