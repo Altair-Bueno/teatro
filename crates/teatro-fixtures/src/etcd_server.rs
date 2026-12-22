@@ -1,4 +1,5 @@
 use core::fmt;
+use core::fmt::Display;
 use core::time::Duration;
 use std::ffi::OsString;
 use std::path::Path;
@@ -11,6 +12,7 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 use crate::forward::forward;
+use crate::scratch::Logs;
 use crate::scratch::Scratch;
 use crate::scratch::ScratchSetup;
 use crate::server::Server;
@@ -67,6 +69,7 @@ pub struct Etcd {
     socket: PathBuf,
     poll_every: Duration,
     dir: Scratch,
+    _logs: Logs,
 }
 
 impl fmt::Debug for Etcd {
@@ -103,20 +106,25 @@ impl Etcd {
     ///
     /// If etcd exits or does not answer within `setup.ready_within`.
     pub async fn start(setup: EtcdSetup) -> Option<Self> {
-        Self::start_with(setup, async |etcd: &Self| match etcd.client().await {
-            Some(mut client) => client.get("/", None).await.is_ok(),
-            None => false,
+        Self::start_with(setup, async |etcd: &Self| {
+            let mut client = etcd.reach().await?;
+            client.get("/", None).await?;
+            Ok::<(), Box<dyn core::error::Error + Send + Sync>>(())
         })
         .await
     }
 
-    /// Start a private etcd as `setup` says, ready once `ready` says so;
-    /// `None` when no etcd binary is found.
+    /// Start a private etcd as `setup` says, ready once `ready` finds no
+    /// error; `None` when no etcd binary is found.
     ///
     /// # Panics
     ///
-    /// If etcd exits or `ready` does not hold within `setup.ready_within`.
-    pub async fn start_with(setup: EtcdSetup, ready: impl AsyncFn(&Self) -> bool) -> Option<Self> {
+    /// If etcd exits or `ready` still finds an error after
+    /// `setup.ready_within`.
+    pub async fn start_with<E: Display>(
+        setup: EtcdSetup,
+        ready: impl AsyncFn(&Self) -> Result<(), E>,
+    ) -> Option<Self> {
         let Some(binary) = crate::binary(&setup.binary_variable, "etcd") else {
             eprintln!(
                 "skipped: no etcd binary; install etcd or set {}",
@@ -133,6 +141,11 @@ impl Etcd {
         let scheme = if setup.tls { "unixs" } else { "unix" };
         let clients = format!("{scheme}://{CLIENT_SOCKET}");
         let peers = format!("unix://{PEER_SOCKET}");
+        let logs = Logs::new(&setup.scratch)
+            .unwrap_or_else(|error| panic!("no directory for the log: {error}"));
+        let log = logs
+            .open("etcd")
+            .unwrap_or_else(|error| panic!("no log for etcd: {error}"));
         let child = Server::spawn(
             Command::new(binary)
                 .current_dir(dir.path())
@@ -143,9 +156,9 @@ impl Etcd {
                 .arg(format!("--listen-peer-urls={peers}"))
                 .arg(format!("--initial-advertise-peer-urls={peers}"))
                 .arg(format!("--initial-cluster=teatro={peers}"))
-                .arg("--log-level=error")
                 .arg("--unsafe-no-fsync")
                 .args(&setup.flags),
+            log,
         )
         .unwrap_or_else(|error| panic!("etcd did not spawn: {error}"));
         let scheme = if setup.tls { "https" } else { "http" };
@@ -156,18 +169,19 @@ impl Etcd {
             socket,
             poll_every: setup.poll_every,
             dir,
+            _logs: logs,
         };
         let started = tokio::time::Instant::now();
         loop {
             if let Ok(Some(status)) = etcd.child.try_wait() {
                 panic!("etcd exited while starting: {status}");
             }
-            if ready(&etcd).await {
+            let Err(error) = ready(&etcd).await else {
                 return Some(etcd);
-            }
+            };
             assert!(
                 started.elapsed() < setup.ready_within,
-                "etcd did not answer within {:?}",
+                "etcd did not answer within {:?}: {error}",
                 setup.ready_within
             );
             tokio::time::sleep(setup.poll_every).await;
@@ -196,17 +210,21 @@ impl Etcd {
     /// A plain client reaching etcd straight over its unix socket; `None`
     /// while it does not accept connections.
     pub async fn client(&self) -> Option<etcd_client::Client> {
+        self.reach().await.ok()
+    }
+
+    async fn reach(
+        &self,
+    ) -> Result<etcd_client::Client, Box<dyn core::error::Error + Send + Sync>> {
         let socket = self.socket.clone();
         let channel = tonic::transport::Endpoint::from_static("http://etcd")
             .connect_with_connector(tower::service_fn(move |_| {
                 let socket = socket.clone();
                 async move { UnixStream::connect(socket).await.map(TokioIo::new) }
             }))
-            .await
-            .ok()?;
-        etcd_client::Client::from_channel(etcd_client::Channel::Tonic(channel), None)
-            .await
-            .ok()
+            .await?;
+        let channel = etcd_client::Channel::Tonic(channel);
+        Ok(etcd_client::Client::from_channel(channel, None).await?)
     }
 }
 

@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::forward::forward_stalling;
 use crate::forward::forward_tcp;
+use crate::scratch::Logs;
 use crate::scratch::Scratch;
 use crate::scratch::ScratchSetup;
 use crate::server::Server;
@@ -58,6 +59,7 @@ pub struct Nats {
     binary: PathBuf,
     setup: NatsSetup,
     dir: Scratch,
+    logs: Logs,
 }
 
 impl fmt::Debug for Nats {
@@ -134,7 +136,9 @@ impl Nats {
         };
         let dir = Scratch::new("nats", &setup.scratch)
             .unwrap_or_else(|error| panic!("no directory for nats-server: {error}"));
-        let child = launch(&binary, &setup, dir.path());
+        let logs = Logs::new(&setup.scratch)
+            .unwrap_or_else(|error| panic!("no directory for the log: {error}"));
+        let child = launch(&binary, &setup, dir.path(), &logs);
         let (retarget, targets) = mpsc::unbounded_channel();
         let (port, forwarder) = forward_tcp(targets).await;
         let mut nats = Self {
@@ -145,6 +149,7 @@ impl Nats {
             binary,
             setup,
             dir,
+            logs,
         };
         nats.ready().await;
         Some(nats)
@@ -245,7 +250,7 @@ impl Nats {
     ///
     /// If the server exits or does not answer within `setup.ready_within`.
     pub async fn restart(&mut self) {
-        self.child = launch(&self.binary, &self.setup, self.dir.path());
+        self.child = launch(&self.binary, &self.setup, self.dir.path(), &self.logs);
         self.ready().await;
     }
 
@@ -261,12 +266,17 @@ impl Nats {
             if !pointed && let Some(listening) = self.listening() {
                 pointed = self.retarget.send(Some(listening)).is_ok();
             }
-            if pointed && self.answers().await {
-                return;
-            }
+            let error = if pointed {
+                match self.answers().await {
+                    Ok(()) => return,
+                    Err(error) => error,
+                }
+            } else {
+                "it did not report where it listens".into()
+            };
             assert!(
                 started.elapsed() < self.setup.ready_within,
-                "nats-server did not answer within {:?}",
+                "nats-server did not answer within {:?}: {error}",
                 self.setup.ready_within
             );
             tokio::time::sleep(self.setup.poll_every).await;
@@ -279,18 +289,17 @@ impl Nats {
         reported(self.dir.path(), self.child.id()?, "nats")
     }
 
-    async fn answers(&self) -> bool {
-        match async_nats::connect(self.address()).await {
-            Ok(client) => async_nats::jetstream::new(client)
-                .query_account()
-                .await
-                .is_ok(),
-            Err(_) => false,
-        }
+    async fn answers(&self) -> Result<(), async_nats::Error> {
+        let client = async_nats::connect(self.address()).await?;
+        async_nats::jetstream::new(client).query_account().await?;
+        Ok(())
     }
 }
 
-fn launch(binary: &Path, setup: &NatsSetup, dir: &Path) -> Server {
+fn launch(binary: &Path, setup: &NatsSetup, dir: &Path, logs: &Logs) -> Server {
+    let log = logs
+        .open("nats-server")
+        .unwrap_or_else(|error| panic!("no log for nats-server: {error}"));
     Server::spawn(
         Command::new(binary)
             .current_dir(dir)
@@ -298,6 +307,7 @@ fn launch(binary: &Path, setup: &NatsSetup, dir: &Path) -> Server {
             .args(["--jetstream", "--store_dir", "data"])
             .args(["--ports_file_dir", "."])
             .args(&setup.flags),
+        log,
     )
     .unwrap_or_else(|error| panic!("nats-server did not spawn: {error}"))
 }

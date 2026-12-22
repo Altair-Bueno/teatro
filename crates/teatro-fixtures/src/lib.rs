@@ -7,10 +7,11 @@
 //! target directory, so `cargo clean` removes those of tests that were
 //! killed before they could wipe them. A watchdog process per server kills
 //! it when its test dies without dropping the fixture, even when the test
-//! is killed with `SIGKILL`. A fixture yields `None` when the
-//! server's binary is not installed, so the test can skip. [`Patience`]
-//! polls a condition until it holds, and [`channels`] holds the checks of
-//! what every `Channels` must do.
+//! is killed with `SIGKILL`. The logs of the servers are wiped as well, but
+//! kept when a panic fails the test, which is told where. A fixture yields
+//! `None` when the server's binary is not installed, so the test can skip.
+//! [`Patience`] polls a condition until it holds, and [`channels`] holds the
+//! checks of what every `Channels` must do.
 
 #![expect(
     clippy::panic,

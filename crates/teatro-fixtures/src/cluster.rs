@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
+use async_nats::jetstream::stream::Stream;
 use rstest::fixture;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -12,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::forward::forward_tcp;
 use crate::nats_server::reported;
+use crate::scratch::Logs;
 use crate::scratch::Scratch;
 use crate::scratch::ScratchSetup;
 use crate::server::Server;
@@ -26,6 +28,10 @@ pub struct NatsClusterSetup {
     /// How many servers the cluster has.
     #[builder(default = 3)]
     pub members: usize,
+    /// Flags passed to every server after the ones that place it. By
+    /// default their logs tell of elections, which only debug logs do.
+    #[builder(default = vec![String::from("--debug")])]
+    pub flags: Vec<String>,
     /// How long the cluster may take to keep a stream on every server, and
     /// a restarted server to answer, before the test fails.
     #[builder(default = Duration::from_secs(30))]
@@ -87,6 +93,7 @@ pub struct NatsCluster {
     binary: PathBuf,
     setup: NatsClusterSetup,
     dir: Scratch,
+    logs: Logs,
 }
 
 impl fmt::Debug for NatsCluster {
@@ -138,6 +145,8 @@ impl NatsCluster {
         };
         let dir = Scratch::new("nats", &setup.scratch)
             .unwrap_or_else(|error| panic!("no directory for the cluster: {error}"));
+        let logs = Logs::new(&setup.scratch)
+            .unwrap_or_else(|error| panic!("no directory for the logs: {error}"));
         let mut ports = Vec::with_capacity(setup.members);
         for _ in 0..setup.members {
             ports.push((Forwarded::new().await, Forwarded::new().await));
@@ -145,7 +154,12 @@ impl NatsCluster {
         let routes: Vec<u16> = ports.iter().map(|(_, routes)| routes.port).collect();
         let mut members = Vec::with_capacity(setup.members);
         for (index, (clients, own_routes)) in ports.into_iter().enumerate() {
-            let child = launch(&binary, dir.path(), index, &clients, &own_routes, &routes);
+            let place = Place {
+                index,
+                clients: clients.port,
+                routes: own_routes.port,
+            };
+            let child = launch(&binary, &setup, dir.path(), &logs, &place, &routes);
             members.push(Member {
                 child,
                 clients,
@@ -157,6 +171,7 @@ impl NatsCluster {
             binary,
             setup,
             dir,
+            logs,
         };
         for index in 0..cluster.members.len() {
             cluster.listening(index).await;
@@ -235,12 +250,17 @@ impl NatsCluster {
             .map(|member| member.routes.port)
             .collect();
         let member = &self.members[index];
+        let place = Place {
+            index,
+            clients: member.clients.port,
+            routes: member.routes.port,
+        };
         let child = launch(
             &self.binary,
+            &self.setup,
             self.dir.path(),
-            index,
-            &member.clients,
-            &member.routes,
+            &self.logs,
+            &place,
             &routes,
         );
         self.members[index].child = child;
@@ -250,17 +270,26 @@ impl NatsCluster {
     /// The name of the server leading `stream`.
     async fn leader(&self, stream: &str) -> String {
         let jetstream = async_nats::jetstream::new(self.connect().await);
+        let what = format!("no server led {stream}");
+        let (leader, _) = self.until(&what, || led(&jetstream, stream)).await;
+        leader
+    }
+
+    /// Ask until `ask` finds no error, for `setup.ready_within`, or fail the
+    /// test saying `what` went wrong and the last error.
+    async fn until<T, F>(&self, what: &str, ask: impl Fn() -> F) -> T
+    where
+        F: Future<Output = Result<T, async_nats::Error>>,
+    {
         let started = tokio::time::Instant::now();
         loop {
-            if let Ok(stream) = jetstream.get_stream(stream).await
-                && let Some(cluster) = &stream.cached_info().cluster
-                && let Some(leader) = &cluster.leader
-            {
-                return leader.clone();
-            }
+            let error = match ask().await {
+                Ok(answer) => return answer,
+                Err(error) => error,
+            };
             assert!(
                 started.elapsed() < self.setup.ready_within,
-                "no server led {stream} within {:?}",
+                "{what} within {:?}: {error}",
                 self.setup.ready_within
             );
             tokio::time::sleep(self.setup.poll_every).await;
@@ -298,27 +327,31 @@ impl NatsCluster {
     /// Wait until the cluster keeps a stream on every server.
     async fn ready(&self) {
         let jetstream = async_nats::jetstream::new(self.connect().await);
-        let started = tokio::time::Instant::now();
-        loop {
-            let made = jetstream
-                .create_stream(async_nats::jetstream::stream::Config {
-                    name: String::from("probe"),
-                    num_replicas: self.members.len(),
-                    ..Default::default()
-                })
-                .await;
-            if made.is_ok() {
-                let _gone = jetstream.delete_stream("probe").await;
-                return;
-            }
-            assert!(
-                started.elapsed() < self.setup.ready_within,
-                "the cluster was not ready within {:?}",
-                self.setup.ready_within
-            );
-            tokio::time::sleep(self.setup.poll_every).await;
-        }
+        self.until("the cluster was not ready", || async {
+            let probe = async_nats::jetstream::stream::Config {
+                name: String::from("probe"),
+                num_replicas: self.members.len(),
+                ..Default::default()
+            };
+            jetstream.create_stream(probe).await?;
+            Ok(())
+        })
+        .await;
+        let _gone = jetstream.delete_stream("probe").await;
     }
+}
+
+/// The name of the server leading `stream`, and the stream.
+async fn led(
+    jetstream: &async_nats::jetstream::Context,
+    stream: &str,
+) -> Result<(String, Stream), async_nats::Error> {
+    let stream = jetstream.get_stream(stream).await?;
+    let cluster = stream.cached_info().cluster.as_ref();
+    let leader = cluster
+        .and_then(|cluster| cluster.leader.clone())
+        .ok_or("the stream has no leader")?;
+    Ok((leader, stream))
 }
 
 fn address(port: u16) -> String {
@@ -333,22 +366,38 @@ fn name(member: &Member) -> String {
     format!("n{}", member.routes.port)
 }
 
-/// Start server `index` in its directory under `dir`, advertising the
+/// Which server of a cluster it is, and the ports the test holds for it.
+struct Place {
+    index: usize,
+    clients: u16,
+    routes: u16,
+}
+
+/// Start the server at `place` in its directory under `dir`, advertising the
 /// ports the test holds for it and routing to every other server's.
 fn launch(
     binary: &Path,
+    setup: &NatsClusterSetup,
     dir: &Path,
-    index: usize,
-    clients: &Forwarded,
-    routes: &Forwarded,
+    logs: &Logs,
+    place: &Place,
     all_routes: &[u16],
 ) -> Server {
-    let own = dir.join(name_of(index));
+    let Place {
+        index,
+        clients,
+        routes,
+    } = *place;
+    let name = name_of(index);
+    let own = dir.join(&name);
     std::fs::create_dir_all(&own)
-        .unwrap_or_else(|error| panic!("no directory for {}: {error}", name_of(index)));
+        .unwrap_or_else(|error| panic!("no directory for {name}: {error}"));
+    let log = logs
+        .open(&name)
+        .unwrap_or_else(|error| panic!("no log for {name}: {error}"));
     let peers = all_routes
         .iter()
-        .filter(|&&port| port != routes.port)
+        .filter(|&&port| port != routes)
         .map(|&port| address(port))
         .collect::<Vec<_>>()
         .join(",");
@@ -356,14 +405,16 @@ fn launch(
         Command::new(binary)
             .current_dir(&own)
             .args(["--addr", "127.0.0.1", "--port", "-1"])
-            .args(["--name", &format!("n{}", routes.port)])
-            .args(["--client_advertise", &format!("127.0.0.1:{}", clients.port)])
+            .args(["--name", &format!("n{routes}")])
+            .args(["--client_advertise", &format!("127.0.0.1:{clients}")])
             .args(["--cluster_name", "teatro"])
             .args(["--cluster", "nats://127.0.0.1:-1"])
-            .args(["--cluster_advertise", &format!("127.0.0.1:{}", routes.port)])
+            .args(["--cluster_advertise", &format!("127.0.0.1:{routes}")])
             .args(["--routes", &peers])
             .args(["--jetstream", "--store_dir", "data"])
-            .args(["--ports_file_dir", "."]),
+            .args(["--ports_file_dir", "."])
+            .args(&setup.flags),
+        log,
     )
-    .unwrap_or_else(|error| panic!("{} did not spawn: {error}", name_of(index)))
+    .unwrap_or_else(|error| panic!("{name} did not spawn: {error}"))
 }

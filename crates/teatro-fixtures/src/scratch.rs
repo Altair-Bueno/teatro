@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -85,5 +86,34 @@ impl Scratch {
     #[must_use]
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+}
+
+/// The logs of a test's servers. Wiped when dropped, unless a panic drops
+/// them: then the test failed, and is told where they are.
+#[derive(Debug)]
+pub(crate) struct Logs(Scratch);
+
+impl Logs {
+    pub(crate) fn new(setup: &ScratchSetup) -> io::Result<Self> {
+        Scratch::new("logs", setup).map(Self)
+    }
+
+    /// The log of `server`, written on from where it ends.
+    pub(crate) fn open(&self, server: &str) -> io::Result<File> {
+        let path = self.0.path().join(format!("{server}.log"));
+        File::options().create(true).append(true).open(path)
+    }
+}
+
+impl Drop for Logs {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.dir.disable_cleanup(true);
+            eprintln!(
+                "the logs of the test's servers are in {}",
+                self.0.path().display()
+            );
+        }
     }
 }

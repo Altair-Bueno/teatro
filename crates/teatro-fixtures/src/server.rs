@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io;
 use std::process::ExitStatus;
 use std::process::Stdio;
@@ -25,11 +26,12 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// Spawn `command` with its output discarded, and the watchdog on it.
-    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+    /// Spawn `command` with its output written to `log`, and the watchdog
+    /// on it.
+    pub(crate) fn spawn(command: &mut Command, log: File) -> io::Result<Self> {
         let child = command
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
             .kill_on_drop(true)
             .spawn()?;
         let pid = child

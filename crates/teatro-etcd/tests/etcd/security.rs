@@ -204,10 +204,7 @@ mod tls {
             .build();
         let ready = async |etcd: &Etcd| {
             let settings = config(etcd.endpoint(), Some(trusted.clone()));
-            match connect(9, &settings).await {
-                Ok(probe) => probe.revoke().await.is_ok(),
-                Err(_) => false,
-            }
+            connect(9, &settings).await?.revoke().await
         };
         let server = Box::pin(Etcd::start_with(setup, ready)).await?;
         Some((server, trusted))
