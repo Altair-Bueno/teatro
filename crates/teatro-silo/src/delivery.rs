@@ -2,6 +2,8 @@
 //! stamped out for futures that stay on one thread and futures that move
 //! between threads.
 
+use teatro::CallError;
+
 /// What became of a frame handed to a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Handed {
@@ -133,7 +135,7 @@ pub(crate) async fn wait_out<S: crate::binding::Silo>(
 }
 
 /// Whether a link took the frame it answered with `outcome`.
-pub(crate) fn took(outcome: &Result<crate::host::Reply, teatro::NoReply>) -> bool {
+pub(crate) fn took(outcome: &Result<crate::host::Reply, CallError>) -> bool {
     outcome.as_ref().is_ok_and(|reply| {
         reply
             .0
@@ -985,7 +987,7 @@ macro_rules! delivery {
                     #[cfg(not(feature = "tracing"))]
                     let _no_room = reported;
                 }
-                envelope.sink.fail();
+                envelope.sink.fail(CallError::NoReply);
             }
 
             /// Queue `value`, wrapped into an envelope, for the pinned grain
@@ -1442,7 +1444,7 @@ macro_rules! delivery {
                         Offered::Unconfirmed(msg, sink) => {
                             evict::<J, S>(silo, at, peer, terms.ends).await;
                             if !sink.ignored() {
-                                sink.fail();
+                                sink.fail(CallError::NoReply);
                                 return Ok(());
                             }
                             value = (msg, sink);
@@ -1503,7 +1505,7 @@ macro_rules! delivery {
             {
                 post(silo, key, msg, Sink::ignore(), Terms { deadline, ends: None, decode: None })
                     .await
-                    .map_err(|(msg, _, _)| Undelivered::new(msg))
+                    .map_err(|(msg, _, loss)| Undelivered::new(msg, loss.into()))
             }
 
             /// Send `msg` to the grain `key`, returning its reply to await, or
@@ -1559,7 +1561,7 @@ macro_rules! delivery {
                 $($routed)*
                 $($remote)*
             {
-                attempt::<S, J, M>(silo, deadline, key, msg).map_err(|(msg, _)| Undelivered::new(msg))
+                attempt::<S, J, M>(silo, deadline, key, msg).map_err(|(msg, loss)| Undelivered::new(msg, loss.into()))
             }
 
             /// Send `msg` to the grain `key`, its outcome becoming a message
@@ -1592,7 +1594,7 @@ macro_rules! delivery {
             {
                 post(silo, key, msg, Sink::then(silo, then), Terms { deadline, ends: None, decode: None })
                     .await
-                    .map_err(|(msg, _, _)| Undelivered::new(msg))
+                    .map_err(|(msg, _, loss)| Undelivered::new(msg, loss.into()))
             }
 
             /// Send message `M`, encoded as `payload`, to the grain `key`,
@@ -1682,7 +1684,7 @@ macro_rules! delivery {
                         Offered::Failed((), _, _) => return Err(CallError::Refused),
                         Offered::Unconfirmed((), sink) => {
                             evict::<J, S>(silo, at, peer, terms.ends).await;
-                            sink.fail();
+                            sink.fail(CallError::NoReply);
                             return Ok(Awaiting::called(silo, receiver, ends));
                         }
                         Offered::Retry((), sink) => {
@@ -1745,7 +1747,7 @@ macro_rules! delivery {
                     Offered::Retry((), _) => Err(Loss::Unreachable),
                     Offered::Failed((), _, loss) => Err(loss),
                     Offered::Unconfirmed((), sink) => {
-                        sink.fail();
+                        sink.fail(CallError::NoReply);
                         Ok(Awaiting::called(silo, receiver, ends))
                     }
                 }

@@ -105,7 +105,7 @@ pub(crate) fn took<S: Silo>(receipt: Sink<S>) {
 /// silo routed that it was lost.
 fn gave_up<S: Silo>(receipt: Sink<S>) {
     if receipt.owes() {
-        receipt.fail();
+        receipt.fail(teatro::CallError::NoReply);
     } else {
         took(receipt);
     }
@@ -891,7 +891,7 @@ macro_rules! flavor {
                 continuation: Continuation<BufferOf<S>>,
                 trace: Option<teatro::system::TraceContext>,
             ) -> Continue<S> {
-                Box::new(move |silo: &'static S, outcome: Result<crate::host::Reply, teatro::NoReply>, owed: Owed<S>| {
+                Box::new(move |silo: &'static S, outcome: Result<crate::host::Reply, teatro::CallError>, owed: Owed<S>| {
                     let reply = outcome
                         .ok()
                         .and_then(|reply| reply.0.downcast::<Encoded<BufferOf<S>>>().ok())
@@ -927,7 +927,7 @@ macro_rules! flavor {
                 fn proceed(
                     self: Box<Self>,
                     silo: &'static S,
-                    outcome: Result<crate::host::Reply, teatro::NoReply>,
+                    outcome: Result<crate::host::Reply, teatro::CallError>,
                     owed: Owed<S>,
                 ) {
                     let reply = outcome
@@ -1136,11 +1136,11 @@ macro_rules! flavor {
                             .map(<S as Route<I>>::mail)
                     }
                     (Kind::Outcome, Some(to)) => {
-                        I::decode_outcome(codec, header.message, to.context.as_ref(), Some(payload))
+                        I::decode_outcome(codec, header.message, to.context.as_ref(), Ok(payload))
                             .map(crate::host::Mail::<I, S>::from)
                     }
                     (Kind::NoOutcome, Some(to)) => {
-                        I::decode_outcome(codec, header.message, to.context.as_ref(), None)
+                        I::decode_outcome(codec, header.message, to.context.as_ref(), Err(teatro::CallError::NoReply))
                             .map(crate::host::Mail::<I, S>::from)
                     }
                     (

@@ -40,6 +40,7 @@ use crate::exports::ChannelsOf;
 use crate::exports::Refusal;
 use crate::exports::Table;
 use crate::exports::decoded;
+use crate::exports::failed;
 use crate::exports::replied;
 use crate::exports::taken;
 use crate::identity::Identity;
@@ -103,7 +104,7 @@ impl<S: Silo> LocalExports<S> {
                 };
                 match Client::new(silo).deliver_call_local(&to, msg).await {
                     Ok(awaiting) => replied(&codec, awaiting.reply().await, size),
-                    Err(_undelivered) => Answer::Undelivered,
+                    Err(undelivered) => failed(undelivered.error()),
                 }
             })
         });

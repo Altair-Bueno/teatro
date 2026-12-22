@@ -1,6 +1,7 @@
 use core::convert::Infallible;
 
 use crate::Activated;
+use crate::CallError;
 use crate::GrainInterface;
 use crate::LifecycleApi;
 use crate::Message;
@@ -118,8 +119,8 @@ pub trait DecodeRequest<D: Codec>: GrainInterface {
     /// Decode the outcome of a call made with
     /// [`LocalCallInto`](crate::LocalCallInto) into the
     /// [`Outcome`](crate::Outcome) message identified by `message`: its
-    /// caller-supplied `context`, and the encoded reply, or `None` when the
-    /// call produced none.
+    /// caller-supplied `context`, and the encoded reply, or why the call
+    /// produced none.
     ///
     /// # Errors
     ///
@@ -129,7 +130,7 @@ pub trait DecodeRequest<D: Codec>: GrainInterface {
         codec: &D,
         message: Fingerprint,
         context: &[u8],
-        reply: Option<&[u8]>,
+        reply: Result<&[u8], CallError>,
     ) -> Result<Self::Request, DecodeError<D::Error>> {
         let _ = (codec, message, context, reply);
         Err(DecodeError::UnknownMessage)

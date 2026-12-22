@@ -168,7 +168,7 @@ where
     client
         .request_local(&GrainId::<I>::new(key), msg)
         .await
-        .map_err(|_undelivered| CallError::Refused)?
+        .map_err(|undelivered| undelivered.error())?
         .reply()
         .await
 }

@@ -8,7 +8,6 @@ use core::time::Duration;
 use bytes::Bytes;
 use teatro::CallError;
 use teatro::Message as _;
-use teatro::NoReply;
 use teatro::system::Continuation;
 use teatro::system::Frame;
 use teatro::system::Kind;
@@ -141,9 +140,9 @@ async fn a_grain_outside_hears_the_outcome_of_what_it_asked() {
     let mut gate = Gate::open(RouterConfig::default());
     let mut seven = gate.outsider(SEVEN);
     assert_eq!(seven.call_into(7, 2).await, Ok(2));
-    assert_eq!(seven.call_into(8, 2).await, Err(NoReply));
+    assert_eq!(seven.call_into(8, 2).await, Err(CallError::NoReply));
     let mut stranger = gate.outsider(STRANGER);
-    assert_eq!(stranger.call_into(7, 2).await, Err(NoReply));
+    assert_eq!(stranger.call_into(7, 2).await, Err(CallError::NoReply));
     assert_eq!(gate.border.seen(), [(7, Add::NAME)]);
     assert!(seven.losses.try_recv().is_err());
 }

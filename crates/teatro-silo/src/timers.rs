@@ -242,8 +242,8 @@ impl Outcome<Delivery> for Fired {
     type Context = Firing;
 }
 
-impl From<(Firing, Result<Handled, NoReply>)> for Fired {
-    fn from((firing, handled): (Firing, Result<Handled, NoReply>)) -> Self {
+impl From<(Firing, Result<Handled, CallError>)> for Fired {
+    fn from((firing, handled): (Firing, Result<Handled, CallError>)) -> Self {
         Self {
             firing,
             delivered: handled.is_ok(),
@@ -1048,7 +1048,7 @@ macro_rules! flavor {
                     let grain = GrainId::<J>::new(key.clone());
                     let told = match crate::context::Client::new(silo).$request::<J, Due>(&grain, Due).await {
                         Ok(awaiting) => awaiting.reply().await,
-                        Err(_) => Err(CallError::Refused),
+                        Err(undelivered) => Err(undelivered.error()),
                     };
                     if told.is_ok() {
                         return;
@@ -1100,7 +1100,7 @@ macro_rules! flavor {
                     .await;
                 let told = match asked {
                     Ok(awaiting) => awaiting.reply().await,
-                    Err(_) => Err(CallError::Refused),
+                    Err(undelivered) => Err(undelivered.error()),
                 };
                 match told {
                     Ok(Ok(())) => {

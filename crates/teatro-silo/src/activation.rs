@@ -271,7 +271,7 @@ macro_rules! flavor {
             use hashbrown::HashMap;
             use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
             use teatro::system::{Clear, ETag, Load, Save, Saved, SpawnApi, StoreApi};
-            use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
+            use teatro::{CallError, GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
             use super::{ACTIVATED, Backlog, Batch, Ending, Fenceable, Fenced, Fencing, Source};
             use crate::activator::{Activator, Drain, DrainReport, Handing, Mode, Overdue, Retired};
@@ -567,7 +567,7 @@ macro_rules! flavor {
                 crate::trace::handled::<G>(matches!(handled, Ok(Ok(()))));
                 match handled {
                     Ok(Ok(())) => envelope.sink.complete(responder.take()),
-                    Ok(Err(_)) | Err(_) => envelope.sink.fail(),
+                    Ok(Err(_)) | Err(_) => envelope.sink.fail(CallError::NoReply),
                 }
             }
 
@@ -624,7 +624,7 @@ macro_rules! flavor {
                         Batch::Arrived(Some((ticket, envelope))) => {
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
-                                envelope.sink.fail();
+                                envelope.sink.fail(CallError::NoReply);
                                 source.finish(ticket);
                             } else if G::access(&envelope.request) == Access::Write {
                                 running.finish(source).await;
@@ -825,7 +825,7 @@ macro_rules! flavor {
                 deadline: Option<Duration>,
                 sink: &Sink<S>,
             ) -> impl core::future::Future<
-                Output = (Result<Persistence, NoReply>, Result<Reply, NoReply>),
+                Output = (Result<Persistence, NoReply>, Result<Reply, CallError>),
             > + use<'a, G, S>
             where
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
@@ -839,7 +839,7 @@ macro_rules! flavor {
                     crate::trace::handled::<G>(handled.is_ok());
                     match handled {
                         Ok(()) => (Ok(cx.persistence()), responder.take()),
-                        Err(_) => (Err(NoReply), Err(NoReply)),
+                        Err(_) => (Err(NoReply), Err(CallError::NoReply)),
                     }
                 }
             }
@@ -909,7 +909,7 @@ macro_rules! flavor {
                     unsaved.settle(late);
                 }
                 if kept.is_none() || late {
-                    sink.fail();
+                    sink.fail(CallError::NoReply);
                 } else {
                     sink.complete(reply);
                 }
@@ -1190,7 +1190,7 @@ macro_rules! flavor {
                     };
                     served |= !starting;
                     if envelope.expired(silo) {
-                        envelope.sink.fail();
+                        envelope.sink.fail(CallError::NoReply);
                         continue;
                     }
                     if G::access(&envelope.request) == Access::Read {
@@ -1509,7 +1509,7 @@ macro_rules! flavor {
                 let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(ending);
                 let envelope: Turn<G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
-                    envelope.sink.fail();
+                    envelope.sink.fail(CallError::NoReply);
                     return;
                 }
                 let grain = G::default();
@@ -1587,7 +1587,7 @@ macro_rules! flavor {
                         },
                     };
                     if envelope.expired(silo) {
-                        envelope.sink.fail();
+                        envelope.sink.fail(CallError::NoReply);
                         backlog.finish(ticket);
                         continue;
                     }
@@ -1838,7 +1838,7 @@ macro_rules! flavor {
                         Either::Right(Some((ticket, envelope))) => {
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
-                                envelope.sink.fail();
+                                envelope.sink.fail(CallError::NoReply);
                                 backlog.finish(ticket);
                                 continue;
                             }
@@ -1869,7 +1869,7 @@ macro_rules! flavor {
                 {
                     let first = Envelope::request(key, request, Some(ACTIVATED));
                     if !turn!(silo, first, unstored_turn(silo, &mut grain, first)).await {
-                        envelope.sink.fail();
+                        envelope.sink.fail(CallError::NoReply);
                         return None;
                     }
                 }

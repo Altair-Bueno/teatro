@@ -263,8 +263,8 @@ impl Outcome<Get> for Reported {
     type Context = u32;
 }
 
-impl From<(u32, Result<u32, NoReply>)> for Reported {
-    fn from((from, count): (u32, Result<u32, NoReply>)) -> Self {
+impl From<(u32, Result<u32, CallError>)> for Reported {
+    fn from((from, count): (u32, Result<u32, CallError>)) -> Self {
         Self { from, count }
     }
 }
@@ -335,10 +335,10 @@ pub trait CounterApi {
     fn survey(other: u32);
     /// Outcome of a [`Survey`]: the count of the surveyed counter.
     #[outcome(Get)]
-    fn reported(from: u32, count: Result<u32, NoReply>);
+    fn reported(from: u32, count: Result<u32, CallError>);
     /// Suite message `kit.counter.last_report`.
     #[query]
-    fn last_report() -> Option<Result<u32, NoReply>>;
+    fn last_report() -> Option<Result<u32, CallError>>;
     /// Suite message `kit.counter.listen`.
     fn listen(stream: u32) -> bool;
     /// Suite message `kit.counter.unlisten`.
@@ -379,7 +379,7 @@ pub type CounterMail = <Counter as Interfaces>::Mailbox;
 pub struct Counter {
     count: u32,
     activations: u32,
-    report: Option<Result<u32, NoReply>>,
+    report: Option<Result<u32, CallError>>,
 }
 
 impl Grain for Counter {
@@ -601,7 +601,7 @@ impl<C> LocalQuery<LastReport, C> for Counter {
         &self,
         LastReport: LastReport,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Result<u32, NoReply>>, ()>> {
+    ) -> impl Future<Output = Result<Option<Result<u32, CallError>>, ()>> {
         ready(Ok(self.report))
     }
 }
@@ -2041,7 +2041,7 @@ pub async fn outcomes_arrive_as_messages<B: Binding + SpawnLocal>(binding: B) {
     silo.binding().sleep(Duration::from_millis(50)).await;
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, LastReport).await,
-        Ok(Some(Err(NoReply)))
+        Ok(Some(Err(CallError::NoReply)))
     );
 }
 
@@ -2914,12 +2914,13 @@ impl KitWire for Duration {
     }
 }
 
-impl KitWire for Option<Result<u32, NoReply>> {
+impl KitWire for Option<Result<u32, CallError>> {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         let (tag, count) = match self {
             None => (0, 0),
             Some(Ok(count)) => (1, *count),
-            Some(Err(NoReply)) => (2, 0),
+            Some(Err(CallError::NoReply)) => (2, 0),
+            Some(Err(CallError::Refused)) => (3, 0),
         };
         *out.first_mut()? = tag;
         Some(1 + count.write(out.get_mut(1..)?)?)
@@ -2930,7 +2931,8 @@ impl KitWire for Option<Result<u32, NoReply>> {
         match tag {
             0 => Some(None),
             1 => Some(Some(Ok(u32::read(count)?))),
-            2 => Some(Some(Err(NoReply))),
+            2 => Some(Some(Err(CallError::NoReply))),
+            3 => Some(Some(Err(CallError::Refused))),
             _ => None,
         }
     }
@@ -7016,7 +7018,8 @@ pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H
         unreadable.continuation = Some(reported_to(asker, key));
         assert_eq!(right.receive_local(LEFT, unreadable).await, Ok(()));
         let heard = eventually(&binding, || async {
-            ask::<_, CounterApi, _>(left, asker, LastReport).await == Ok(Some(Err(NoReply)))
+            ask::<_, CounterApi, _>(left, asker, LastReport).await
+                == Ok(Some(Err(CallError::NoReply)))
         });
         assert!(heard.await, "the grain never heard that its request failed");
     };
@@ -8749,7 +8752,7 @@ pub async fn failed_turns_on_other_silos_answer_no_outcome<H: Harness>(binding: 
     );
     assert!(
         eventually(&binding, || async {
-            ask::<_, CounterApi, _>(left, 23, LastReport).await == Ok(Some(Err(NoReply)))
+            ask::<_, CounterApi, _>(left, 23, LastReport).await == Ok(Some(Err(CallError::NoReply)))
         })
         .await
     );
@@ -12647,7 +12650,8 @@ pub async fn calls_the_holder_never_received_answer_no_outcome<H: Harness>(bindi
     assert!(received.is_ok(), "the ingress refused the frame");
     assert!(
         eventually(&binding, || async {
-            ask::<_, CounterApi, _>(right, 46, LastReport).await == Ok(Some(Err(NoReply)))
+            ask::<_, CounterApi, _>(right, 46, LastReport).await
+                == Ok(Some(Err(CallError::NoReply)))
         })
         .await,
         "{:?}",
@@ -13817,7 +13821,7 @@ pub async fn outcomes_of_calls_their_link_never_confirmed_come_as_no_reply<H: Ha
     assert!(undecided.is_some(), "the call never reached its link");
     assert!(called.is_ok(), "the call was handed back");
     let reported = eventually(&binding, || async {
-        ask::<_, CounterApi, _>(left, 85, LastReport).await == Ok(Some(Err(NoReply)))
+        ask::<_, CounterApi, _>(left, 85, LastReport).await == Ok(Some(Err(CallError::NoReply)))
     })
     .await;
     assert!(reported, "the outcome never came");

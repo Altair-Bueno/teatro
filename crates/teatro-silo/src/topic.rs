@@ -853,9 +853,9 @@ macro_rules! flavor {
                 async move {
                     let subscribed = match $caller::call(self, &subscribers, subscribe).await {
                         Ok(pending) => pending.await,
-                        Err(_) => Err(CallError::Refused),
+                        Err(undelivered) => Err(undelivered.error()),
                     };
-                    subscribed.map_err(|_unanswered| Undelivered::new(context))
+                    subscribed.map_err(|error| Undelivered::new(context, error))
                 }
             }
 
@@ -871,9 +871,9 @@ macro_rules! flavor {
                 async move {
                     let unsubscribed = match $caller::call(self, &subscribers, unsubscribe).await {
                         Ok(pending) => pending.await,
-                        Err(_) => Err(CallError::Refused),
+                        Err(undelivered) => Err(undelivered.error()),
                     };
-                    unsubscribed.map_err(|_unanswered| Undelivered::new(()))
+                    unsubscribed.map_err(|error| Undelivered::new((), error))
                 }
             }
         }

@@ -156,15 +156,15 @@ trait TallyApi {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "grpc.tally.reported", reply = ())]
 struct Reported {
-    tally: Result<(u32, u32), NoReply>,
+    tally: Result<(u32, u32), CallError>,
 }
 
 impl Outcome<Read> for Reported {
     type Context = u32;
 }
 
-impl From<(u32, Result<(u32, u32), NoReply>)> for Reported {
-    fn from((_, tally): (u32, Result<(u32, u32), NoReply>)) -> Self {
+impl From<(u32, Result<(u32, u32), CallError>)> for Reported {
+    fn from((_, tally): (u32, Result<(u32, u32), CallError>)) -> Self {
         Self { tally }
     }
 }
@@ -173,15 +173,15 @@ impl From<(u32, Result<(u32, u32), NoReply>)> for Reported {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "grpc.tally.tripped", reply = ())]
 struct Tripped {
-    tally: Result<(u32, u32), NoReply>,
+    tally: Result<(u32, u32), CallError>,
 }
 
 impl Outcome<Trip> for Tripped {
     type Context = u32;
 }
 
-impl From<(u32, Result<(u32, u32), NoReply>)> for Tripped {
-    fn from((_, tally): (u32, Result<(u32, u32), NoReply>)) -> Self {
+impl From<(u32, Result<(u32, u32), CallError>)> for Tripped {
+    fn from((_, tally): (u32, Result<(u32, u32), CallError>)) -> Self {
         Self { tally }
     }
 }
@@ -262,7 +262,7 @@ impl<C: Send> Handle<Reported, C> for Tally {
         Reported { tally }: Reported,
         _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.report = Some(tally.map_err(|NoReply| ()));
+        self.report = Some(tally.map_err(drop));
         self.reports += 1;
         ready(Ok(()))
     }
@@ -317,7 +317,7 @@ impl<C: Send> Handle<Tripped, C> for Tally {
         Tripped { tally }: Tripped,
         _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.report = Some(tally.map_err(|NoReply| ()));
+        self.report = Some(tally.map_err(drop));
         ready(Ok(()))
     }
 }

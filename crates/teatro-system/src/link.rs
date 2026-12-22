@@ -4,6 +4,7 @@ use core::num::NonZeroU128;
 use core::time::Duration;
 
 use derive_where::derive_where;
+use teatro_core::CallError;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
@@ -473,6 +474,23 @@ pub enum Loss {
     Fenced,
 }
 
+/// Whether a request lost for this reason may have run. The engine sends a
+/// request again only when the attempt before it certainly never ran, so
+/// one given up for any reason but [`Loss::Lost`] never ran at all.
+impl From<Loss> for CallError {
+    fn from(loss: Loss) -> Self {
+        match loss {
+            Loss::Unserved
+            | Loss::Undecodable
+            | Loss::Refused
+            | Loss::Forwarded
+            | Loss::Unreachable
+            | Loss::Fenced => Self::Refused,
+            Loss::Lost => Self::NoReply,
+        }
+    }
+}
+
 /// A frame that never reached its grain. The silo's network reports the
 /// frames it drops itself; links report the frames they took but could not
 /// carry, by sending this to the silo's ingress.
@@ -536,6 +554,7 @@ impl<B: 'static, P: 'static> Message for Receive<B, P> {
 mod tests {
     use core::time::Duration;
 
+    use teatro_core::CallError;
     use teatro_core::runtime::Fingerprint;
 
     use super::Aftermath;
@@ -794,6 +813,22 @@ mod tests {
             lost.map(|lost| (lost.origin, lost.loss)),
             Some((ORIGIN, Loss::Fenced))
         );
+    }
+
+    #[test]
+    fn only_a_lost_request_may_have_run() {
+        let never_ran = [
+            Loss::Unserved,
+            Loss::Undecodable,
+            Loss::Refused,
+            Loss::Forwarded,
+            Loss::Unreachable,
+            Loss::Fenced,
+        ];
+        for loss in never_ran {
+            assert_eq!(CallError::from(loss), CallError::Refused, "{loss:?}");
+        }
+        assert_eq!(CallError::from(Loss::Lost), CallError::NoReply);
     }
 
     #[test]

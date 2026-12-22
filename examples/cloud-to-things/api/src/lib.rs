@@ -9,9 +9,9 @@ use core::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Message;
 use teatro::NextTo;
-use teatro::NoReply;
 use teatro::Outcome;
 use teatro::SiloOnly;
 use teatro::Worker;
@@ -91,15 +91,15 @@ pub struct PowerReported {
     /// The device asked.
     pub device: DeviceId,
     /// Its last applied power, or why there is no answer.
-    pub power: Result<Option<Power>, NoReply>,
+    pub power: Result<Option<Power>, CallError>,
 }
 
 impl Outcome<GetPower> for PowerReported {
     type Context = DeviceId;
 }
 
-impl From<(DeviceId, Result<Option<Power>, NoReply>)> for PowerReported {
-    fn from((device, power): (DeviceId, Result<Option<Power>, NoReply>)) -> Self {
+impl From<(DeviceId, Result<Option<Power>, CallError>)> for PowerReported {
+    fn from((device, power): (DeviceId, Result<Option<Power>, CallError>)) -> Self {
         Self { device, power }
     }
 }
@@ -187,7 +187,7 @@ impl Topic for DeadLetters {
 pub struct DeviceDisconnected {
     /// Installation that sent the command.
     pub installation: InstallationId,
-    /// Device that did not receive it.
+    /// Device that did not receive it, as far as anyone knows.
     pub device: DeviceId,
     /// The undelivered command.
     pub message: SetPower,

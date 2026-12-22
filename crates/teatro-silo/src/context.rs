@@ -112,8 +112,8 @@ impl<S: Silo, I: GrainInterface> Responder<S, I> {
         }
     }
 
-    pub(crate) fn take(self) -> Result<Reply, NoReply> {
-        self.reply.ok_or(NoReply)
+    pub(crate) fn take(self) -> Result<Reply, CallError> {
+        self.reply.ok_or(CallError::NoReply)
     }
 }
 
@@ -252,7 +252,7 @@ type Deliver<S, M, K, R, F> = fn(
     &'static S,
     <K as GrainInterface>::Key,
     <R as Outcome<M>>::Context,
-    Result<<M as Message>::Reply, NoReply>,
+    Result<<M as Message>::Reply, CallError>,
     EncodeReply<S, M>,
 ) -> F;
 
@@ -285,7 +285,7 @@ where
     F: Future<Output = ()> + 'static,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>, _: Owed<S>) {
+    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, CallError>, _: Owed<S>) {
         let Self {
             reply_to,
             context,
@@ -294,7 +294,7 @@ where
             reply,
             ..
         } = *self;
-        let outcome = outcome.and_then(read);
+        let outcome = outcome.and_then(|reply| Ok(read(reply)?));
         let value = (reply_to, context, outcome);
         let started = try_spawn_with(silo, value, |(reply_to, context, outcome)| {
             task(silo, reply_to, context, outcome, reply)
@@ -391,7 +391,7 @@ fn outcome_elsewhere<S, M, K, R>(
     silo: &'static S,
     reply_to: &K::Key,
     context: &R::Context,
-    outcome: &Result<M::Reply, NoReply>,
+    outcome: &Result<M::Reply, CallError>,
     reply: EncodeReply<S, M>,
 ) -> Option<Frame<BufferOf<S>, PeerOf<S>>>
 where
@@ -422,7 +422,7 @@ where
 fn without_task<S, M, K, R>(
     silo: &'static S,
     to: K::Key,
-    value: (R::Context, Result<M::Reply, NoReply>),
+    value: (R::Context, Result<M::Reply, CallError>),
     reply: EncodeReply<S, M>,
 ) where
     S: Route<K>,
@@ -452,7 +452,7 @@ pub(crate) fn send_local<S, M, K, R>(
     silo: &'static S,
     to: K::Key,
     context: R::Context,
-    outcome: Result<M::Reply, NoReply>,
+    outcome: Result<M::Reply, CallError>,
     reply: EncodeReply<S, M>,
 ) -> LocalTask
 where
@@ -484,7 +484,7 @@ where
 /// grain `key`.
 fn outcome_of<S: Silo, M: Message, K: Receives<R>, R: Outcome<M>>(
     key: K::Key,
-    (context, outcome): (R::Context, Result<M::Reply, NoReply>),
+    (context, outcome): (R::Context, Result<M::Reply, CallError>),
 ) -> Envelope<K, S> {
     let outcome = R::from((context, outcome));
     Envelope::message(key, outcome, Sink::ignore(), None)
@@ -495,7 +495,7 @@ pub(crate) fn send_shared<S, M, K, R>(
     silo: &'static S,
     to: K::Key,
     context: R::Context,
-    outcome: Result<M::Reply, NoReply>,
+    outcome: Result<M::Reply, CallError>,
     reply: EncodeReply<S, M>,
 ) -> SendTask
 where
@@ -632,7 +632,7 @@ async fn ask<S: Silo, T: 'static, M>(
 ) -> Result<T, CallError> {
     match awaiting.await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_undelivered) => Err(CallError::Refused),
+        Err(undelivered) => Err(undelivered.error()),
     }
 }
 
@@ -957,7 +957,7 @@ macro_rules! to_this_silo {
             |key, (msg, sink)| Envelope::message(key, msg, sink, $deadline),
         )
         .await
-        .map_err(|(msg, _sink)| Undelivered::new(msg))
+        .map_err(|(msg, _sink)| Undelivered::new(msg, CallError::Refused))
     };
 }
 

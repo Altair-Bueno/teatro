@@ -17,7 +17,6 @@ use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
 use teatro::Messenger;
-use teatro::NoReply;
 use teatro::Query;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -173,7 +172,7 @@ impl<C: Send> Handle<PowerReported, C> for Installation {
             Ok(Some(power)) => {
                 self.devices.insert(device, power);
             }
-            Ok(None) | Err(NoReply) => {
+            Ok(None) | Err(CallError::Refused | CallError::NoReply) => {
                 self.devices.remove(&device);
             }
         }

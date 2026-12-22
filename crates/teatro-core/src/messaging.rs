@@ -13,24 +13,38 @@ use crate::Remote;
 /// its sender so it can be retried or published elsewhere without cloning.
 ///
 /// Why it was not delivered is the framework's concern and is reported
-/// through the runtime's own diagnostics, not to business code.
+/// through the runtime's own diagnostics, not to business code, which learns
+/// only [whether it may still run](Self::error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Undelivered<M>(M);
+pub struct Undelivered<M> {
+    message: M,
+    error: CallError,
+}
 
 impl<M> Undelivered<M> {
-    /// Hand `message` back to its sender.
-    pub const fn new(message: M) -> Self {
-        Self(message)
+    /// Hand `message` back to its sender, `error` telling whether it may
+    /// have run.
+    pub const fn new(message: M, error: CallError) -> Self {
+        Self { message, error }
     }
 
     /// The undelivered message.
     pub const fn message(&self) -> &M {
-        &self.0
+        &self.message
+    }
+
+    /// Whether the message may have run, and nothing about why it came back:
+    /// [`CallError::Refused`] when it certainly never did and never will, so
+    /// that sending it again cannot run it twice, and
+    /// [`CallError::NoReply`] when nobody can tell, as for a one-way message
+    /// whose link to another silo never confirmed taking it.
+    pub const fn error(&self) -> CallError {
+        self.error
     }
 
     /// Take the undelivered message back.
     pub fn into_message(self) -> M {
-        self.0
+        self.message
     }
 }
 
@@ -62,6 +76,13 @@ impl Error for NoReply {}
 impl From<CallError> for NoReply {
     fn from(_: CallError) -> Self {
         Self
+    }
+}
+
+/// A turn that failed may have done something, whatever failed it.
+impl From<NoReply> for CallError {
+    fn from(_: NoReply) -> Self {
+        Self::NoReply
     }
 }
 
@@ -169,7 +190,9 @@ pub trait Caller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> 
 /// Built with `From` from the context and the outcome. On the wire the two
 /// travel separately, each in its own encoding, so the message itself needs
 /// no encoding.
-pub trait Outcome<M: Message>: Message + From<(Self::Context, Result<M::Reply, NoReply>)> {
+pub trait Outcome<M: Message>:
+    Message + From<(Self::Context, Result<M::Reply, CallError>)>
+{
     /// What the caller attaches to the call to recognise its outcome, such as
     /// the id of the grain it asked.
     type Context;
@@ -180,10 +203,10 @@ pub trait Outcome<M: Message>: Message + From<(Self::Context, Result<M::Reply, N
 ///
 /// Nothing waits inside the caller's turn, so the call survives the caller
 /// being deactivated or moved, and suits durable queues where a reply may
-/// take hours. Failure arrives too, as `R` built from `Err(NoReply)` with the
-/// same context: a call that could not be taken at all comes back as
-/// [`Undelivered`] instead, and one taken and then refused is not told apart
-/// from one that ran.
+/// take hours. Failure arrives too, as `R` built from the [`CallError`] with
+/// the same context: a call that could not be taken at all comes back as
+/// [`Undelivered`] instead, and one taken and given up later arrives as
+/// [`CallError::Refused`] when it certainly never ran.
 pub trait LocalCallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,

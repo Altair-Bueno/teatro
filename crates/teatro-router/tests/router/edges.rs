@@ -189,28 +189,28 @@ trait DepotApi {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "test.depot.steered", reply = ())]
-struct Steered(Result<u32, NoReply>);
+struct Steered(Result<u32, CallError>);
 
 impl Outcome<Set> for Steered {
     type Context = ();
 }
 
-impl From<((), Result<u32, NoReply>)> for Steered {
-    fn from(((), outcome): ((), Result<u32, NoReply>)) -> Self {
+impl From<((), Result<u32, CallError>)> for Steered {
+    fn from(((), outcome): ((), Result<u32, CallError>)) -> Self {
         Self(outcome)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "test.depot.scrubbed", reply = ())]
-struct Scrubbed(Result<(), NoReply>);
+struct Scrubbed(Result<(), CallError>);
 
 impl Outcome<Wipe> for Scrubbed {
     type Context = ();
 }
 
-impl From<((), Result<(), NoReply>)> for Scrubbed {
-    fn from(((), outcome): ((), Result<(), NoReply>)) -> Self {
+impl From<((), Result<(), CallError>)> for Scrubbed {
+    fn from(((), outcome): ((), Result<(), CallError>)) -> Self {
         Self(outcome)
     }
 }
@@ -257,8 +257,8 @@ enum Told {
     Holding(u32),
     Wiped(u32),
     Drew(u32, u32),
-    Steered(u32, Result<u32, NoReply>),
-    Scrubbed(u32, Result<(), NoReply>),
+    Steered(u32, Result<u32, CallError>),
+    Scrubbed(u32, Result<(), CallError>),
     Heard(u32, u32),
 }
 
@@ -999,7 +999,7 @@ async fn an_edge_refuses_what_it_does_not_export_and_a_grain_hears_it() {
         assert_eq!(lost.loss, Loss::Refused);
         assert_eq!(cloud.call::<DepotApi, _>(7, Scrub).await, Ok(()));
         let heard = next(&mut cloud.told).await;
-        assert_eq!(heard, Told::Scrubbed(7, Err(NoReply)));
+        assert_eq!(heard, Told::Scrubbed(7, Err(CallError::NoReply)));
         assert_eq!(already(&mut edge.told), []);
     })
     .await;

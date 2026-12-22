@@ -208,22 +208,22 @@ trait AskerApi {
 #[message(name = "test.asker.told", reply = ())]
 struct Told {
     counter: u32,
-    count: Result<u32, NoReply>,
+    count: Result<u32, CallError>,
 }
 
 impl Outcome<Add> for Told {
     type Context = u32;
 }
 
-impl From<(u32, Result<u32, NoReply>)> for Told {
-    fn from((counter, count): (u32, Result<u32, NoReply>)) -> Self {
+impl From<(u32, Result<u32, CallError>)> for Told {
+    fn from((counter, count): (u32, Result<u32, CallError>)) -> Self {
         Self { counter, count }
     }
 }
 
 /// Every asker, in one pinned grain that tells the test the outcomes.
 #[derive(Debug, Dispatch)]
-struct Asker(mpsc::UnboundedSender<(u32, Result<u32, NoReply>)>);
+struct Asker(mpsc::UnboundedSender<(u32, Result<u32, CallError>)>);
 
 impl Grain for Asker {
     type Interface = AskerApi;
@@ -333,7 +333,7 @@ pub(crate) struct Outsider {
     /// Which border its directory named, each time it was asked.
     pub(crate) located: mpsc::UnboundedReceiver<Peer>,
     /// The outcomes its grain hears, each with the counter it asked.
-    told: mpsc::UnboundedReceiver<(u32, Result<u32, NoReply>)>,
+    told: mpsc::UnboundedReceiver<(u32, Result<u32, CallError>)>,
 }
 
 /// How long a message of a silo outside may take in all.
@@ -397,7 +397,7 @@ impl Outsider {
     {
         let called = Client::new(self.silo).request(&GrainId::<CounterApi>::new(key), msg);
         async move {
-            let awaiting = called.await.map_err(|_undelivered| CallError::Refused)?;
+            let awaiting = called.await.map_err(|undelivered| undelivered.error())?;
             awaiting.reply().await
         }
     }
@@ -410,7 +410,7 @@ impl Outsider {
     }
 
     /// Have its grain add `n` to `counter`, and wait for the outcome it hears.
-    pub(crate) async fn call_into(&mut self, counter: u32, n: u32) -> Result<u32, NoReply> {
+    pub(crate) async fn call_into(&mut self, counter: u32, n: u32) -> Result<u32, CallError> {
         let asker = GrainId::<AskerApi>::new(1);
         let ask = Client::new(self.silo).request(&asker, Ask { counter, n });
         assert_eq!(ask.await.unwrap().reply().await, Ok(()));

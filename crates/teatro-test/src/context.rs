@@ -324,7 +324,7 @@ duplicate! {
                 &effect,
                 (to.clone(), msg),
                 |_| Ok(()),
-                |(_, msg)| Err(Undelivered::new(msg)),
+                |(_, msg)| Err(Undelivered::new(msg, CallError::Refused)),
             ))
         }
     }
@@ -350,7 +350,7 @@ duplicate! {
                 &effect,
                 (to.clone(), msg),
                 |_| Ok(ready(unit().ok_or(CallError::NoReply))),
-                |(_, msg)| Err(Undelivered::new(msg)),
+                |(_, msg)| Err(Undelivered::new(msg, CallError::Refused)),
             );
             ready(answer.map(|pending| {
                 ready(pending.into_inner().map(|reply| self.carry("the reply", reply)))
@@ -383,7 +383,7 @@ duplicate! {
                 &effect,
                 (to.clone(), msg, reply_to.clone(), context),
                 |_| Ok(()),
-                |(_, msg, _, _)| Err(Undelivered::new(msg)),
+                |(_, msg, _, _)| Err(Undelivered::new(msg, CallError::Refused)),
             ))
         }
     }
@@ -413,7 +413,7 @@ duplicate! {
                 &effect,
                 (stream.clone(), subscriber.clone(), context, PhantomData),
                 |_| Ok(()),
-                |(_, _, context, _)| Err(Undelivered::new(context)),
+                |(_, _, context, _)| Err(Undelivered::new(context, CallError::Refused)),
             ))
         }
 
@@ -432,7 +432,7 @@ duplicate! {
                 &effect,
                 (stream.clone(), subscriber.clone(), PhantomData),
                 |_| Ok(()),
-                |_| Err(Undelivered::new(())),
+                |_| Err(Undelivered::new((), CallError::Refused)),
             ))
         }
     }
@@ -517,7 +517,7 @@ duplicate! {
                 &effect,
                 (name, PhantomData),
                 |_| Ok(()),
-                |_| Err(Undelivered::new(())),
+                |_| Err(Undelivered::new((), CallError::Refused)),
             ))
         }
     }

@@ -17,7 +17,6 @@ use hashbrown::HashMap;
 use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Mailboxes;
 use teatro::system::Continuation;
@@ -71,7 +70,7 @@ pub(crate) type Implemented<I, S> = <<S as Route<I>>::Implements as Mailboxes>::
 pub(crate) trait Proceed<S: Silo>: Send {
     /// Hand on `outcome`. Drains wait on `owed` until it left the silo: only
     /// an outcome [encoded for the wire](Sink::wire) is owed to any.
-    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>, owed: Owed<S>);
+    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, CallError>, owed: Owed<S>);
 
     /// Where the outcome goes, encoded for a frame, when the request
     /// crosses to another silo; `None` when it cannot.
@@ -84,8 +83,13 @@ pub(crate) trait Proceed<S: Silo>: Send {
     }
 }
 
-impl<S: Silo, F: FnOnce(&'static S, Result<Reply, NoReply>, Owed<S>) + Send> Proceed<S> for F {
-    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>, owed: Owed<S>) {
+impl<S: Silo, F: FnOnce(&'static S, Result<Reply, CallError>, Owed<S>) + Send> Proceed<S> for F {
+    fn proceed(
+        self: Box<Self>,
+        silo: &'static S,
+        outcome: Result<Reply, CallError>,
+        owed: Owed<S>,
+    ) {
         self(silo, outcome, owed);
     }
 
@@ -139,12 +143,11 @@ enum Outcome<S: Silo> {
 }
 
 impl<S: Silo> Outcome<S> {
-    fn deliver(self, outcome: Result<Reply, NoReply>, owed: Owed<S>) {
-        let awaited = |NoReply| CallError::NoReply;
+    fn deliver(self, outcome: Result<Reply, CallError>, owed: Owed<S>) {
         match self {
             Self::Ignore => {}
             Self::Await(sender, _) => {
-                let _gone = ChannelsOf::<S>::try_send(&sender, outcome.map_err(awaited));
+                let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
             }
             Self::Owe(reply) => {
                 let ingress_took = outcome.as_ref().is_ok_and(|taken| taken.0.is::<()>());
@@ -156,7 +159,7 @@ impl<S: Silo> Outcome<S> {
                 if !crate::delivery::took(&outcome) {
                     crate::delivery::give_back(silo, peer, false);
                 }
-                let _gone = ChannelsOf::<S>::try_send(&sender, outcome.map_err(awaited));
+                let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
             }
             Self::Continue(silo, next) => next.proceed(silo, outcome, owed),
         }
@@ -165,9 +168,10 @@ impl<S: Silo> Outcome<S> {
 
 /// Where the outcome of a request goes once its turn is saved.
 ///
-/// A sink dropped without an outcome answers [`NoReply`], so a request lost
-/// anywhere in the silo, such as in a full or closed mailbox, still answers
-/// its caller.
+/// A sink dropped without an outcome answers [`CallError::NoReply`], so a
+/// request lost anywhere in the silo, such as in a closed mailbox, still
+/// answers its caller. Whoever gives up a request that certainly never ran
+/// says so with [`fail`](Self::fail).
 pub(crate) struct Sink<S: Silo> {
     outcome: Option<Outcome<S>>,
     /// What holds up the silo's drains until the outcome left, when it
@@ -329,24 +333,26 @@ impl<S: Silo> Sink<S> {
         self.outcome = None;
     }
 
-    pub(crate) fn complete(mut self, outcome: Result<Reply, NoReply>) {
+    pub(crate) fn complete(mut self, outcome: Result<Reply, CallError>) {
         self.deliver(outcome);
     }
 
-    fn deliver(&mut self, outcome: Result<Reply, NoReply>) {
+    fn deliver(&mut self, outcome: Result<Reply, CallError>) {
         if let Some(sink) = self.outcome.take() {
             sink.deliver(outcome, Owed(self.wire.take()));
         }
     }
 
-    pub(crate) fn fail(self) {
-        self.complete(Err(NoReply));
+    /// Answer that no reply will come, `error` telling whether the request
+    /// may have run.
+    pub(crate) fn fail(self, error: CallError) {
+        self.complete(Err(error));
     }
 }
 
 impl<S: Silo> Drop for Sink<S> {
     fn drop(&mut self) {
-        self.deliver(Err(NoReply));
+        self.deliver(Err(CallError::NoReply));
     }
 }
 

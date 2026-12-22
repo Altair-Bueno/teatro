@@ -35,7 +35,6 @@ use cloud_to_things_cloud::installation::InstallationError;
 use cloud_to_things_cloud::support::Support;
 use teatro::CallError;
 use teatro::GrainId;
-use teatro::NoReply;
 use teatro::Persistence;
 use teatro::runtime::Postcard;
 use teatro::system::Publish;
@@ -96,7 +95,11 @@ fn an_installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_i
 
     stage
         .on(switch_on(KITCHEN))
-        .sends_undelivered(&device(KITCHEN), SetPower { power: Power::On })
+        .sends_undelivered(
+            &device(KITCHEN),
+            SetPower { power: Power::On },
+            CallError::Refused,
+        )
         .sends(
             &GrainId::<TopicApi<DeadLetters>>::new(KITCHEN),
             Publish(letter),
@@ -115,7 +118,11 @@ fn an_installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_i
 fn an_installation_fails_differently_when_the_dead_letter_is_lost_too() {
     installation()
         .on(switch_on(KITCHEN))
-        .sends_undelivered(&device(KITCHEN), SetPower { power: Power::On })
+        .sends_undelivered(
+            &device(KITCHEN),
+            SetPower { power: Power::On },
+            CallError::Refused,
+        )
         .sends_undelivered(
             &GrainId::<TopicApi<DeadLetters>>::new(KITCHEN),
             Publish(DeviceDisconnected {
@@ -124,6 +131,7 @@ fn an_installation_fails_differently_when_the_dead_letter_is_lost_too() {
                 message: SetPower { power: Power::On },
                 at: NOW,
             }),
+            CallError::NoReply,
         )
         .fails(InstallationError::DeadLetterLost)
         .run();
@@ -169,7 +177,7 @@ fn an_installation_forgets_the_power_of_a_device_that_did_not_answer() {
     stage
         .on(PowerReported {
             device: KITCHEN,
-            power: Err(NoReply),
+            power: Err(CallError::NoReply),
         })
         .replies(())
         .run();

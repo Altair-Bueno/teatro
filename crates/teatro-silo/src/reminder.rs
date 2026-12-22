@@ -98,7 +98,7 @@ macro_rules! flavor {
                 async move {
                     $on_silo::<ReminderApi<I, BufferOf<S>>, _>::call_local(self, &reminder, Unregister)
                         .await
-                        .map_err(|_no_reply| Undelivered::new(()))
+                        .map_err(|error| Undelivered::new((), error))
                 }
             }
         }

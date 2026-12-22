@@ -317,24 +317,24 @@ trait NamesakeApi {
     /// The grain's key.
     fn name() -> u32;
     #[outcome(Name)]
-    fn named(name: Result<u32, NoReply>);
+    fn named(name: Result<u32, CallError>);
     /// The last outcome that came.
-    fn last_named() -> Option<Result<u32, NoReply>>;
+    fn last_named() -> Option<Result<u32, CallError>>;
 }
 
 impl Outcome<Name> for Named {
     type Context = ();
 }
 
-impl From<((), Result<u32, NoReply>)> for Named {
-    fn from(((), name): ((), Result<u32, NoReply>)) -> Self {
+impl From<((), Result<u32, CallError>)> for Named {
+    fn from(((), name): ((), Result<u32, CallError>)) -> Self {
         Self { name }
     }
 }
 
 #[derive(Debug, Default, Clone, LocalDispatch)]
 struct Namesake {
-    named: Option<Result<u32, NoReply>>,
+    named: Option<Result<u32, CallError>>,
 }
 
 impl Grain for Namesake {
@@ -366,7 +366,7 @@ impl<C> LocalHandle<LastNamed, C> for Namesake {
         &mut self,
         LastNamed: LastNamed,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Result<u32, NoReply>>, NoReply>> {
+    ) -> impl Future<Output = Result<Option<Result<u32, CallError>>, NoReply>> {
         ready(Ok(self.named))
     }
 }

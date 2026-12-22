@@ -52,7 +52,7 @@ pub type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
 /// has it; it gathers the bounds of [`Client::request`] in one place.
 pub trait Reach<J: GrainInterface, M: Message>: Silo + Sync {
     /// Call `to` with `msg` and await its reply. A call the silo hands back
-    /// was refused, as one refused by the silo holding the grain.
+    /// fails as its [`Undelivered::error`] says.
     fn ask(
         &'static self,
         to: GrainId<J>,
@@ -95,7 +95,7 @@ where
     ) -> impl Future<Output = Result<M::Reply, CallError>> + Send {
         let called = Client::new(self).request(&to, msg);
         async move {
-            let awaiting = called.await.map_err(|_undelivered| CallError::Refused)?;
+            let awaiting = called.await.map_err(|undelivered| undelivered.error())?;
             awaiting.reply().await
         }
     }
@@ -117,14 +117,12 @@ pub enum Answer {
     Replied(Vec<u8>),
     /// The one-way message was taken by the silo.
     Taken,
-    /// The call produced no reply and may have run: the grain's turn
-    /// failed, the response timeout passed, or nobody knows whether the
-    /// call reached the grain.
+    /// The message may have run: the turn of a call failed, the response
+    /// timeout passed, or nobody knows whether the message, a one-way one
+    /// included, reached its grain.
     NoReply,
-    /// The call was refused and never ran: no grain could be reached for
-    /// it, or the grain had no room, on whichever silo it lives. Or the
-    /// silo handed the one-way message back, which may still arrive only
-    /// if the link to another silo never confirmed taking it.
+    /// The message was refused and never ran: no grain could be reached for
+    /// it, or the grain had no room, on whichever silo it lives.
     Undelivered,
     /// The router refused the message: it never reached a grain.
     Refused(Refusal),
@@ -278,16 +276,24 @@ pub(crate) fn replied<R, D: Encode<R>>(
             codec.encode(&reply, buffer)
         })
         .map_or(Answer::NoReply, Answer::Replied),
-        Err(CallError::Refused) => Answer::Undelivered,
-        Err(CallError::NoReply) => Answer::NoReply,
+        Err(error) => failed(error),
     }
 }
 
 /// The answer to a peer whose one-way message was handed to the silo.
-pub(crate) fn taken<E>(sent: Result<(), E>) -> Answer {
+pub(crate) fn taken<M>(sent: Result<(), Undelivered<M>>) -> Answer {
     match sent {
         Ok(()) => Answer::Taken,
-        Err(_undelivered) => Answer::Undelivered,
+        Err(undelivered) => failed(undelivered.error()),
+    }
+}
+
+/// The answer to a peer whose message came to nothing, `error` telling
+/// whether it may have run.
+pub(crate) const fn failed(error: CallError) -> Answer {
+    match error {
+        CallError::Refused => Answer::Undelivered,
+        CallError::NoReply => Answer::NoReply,
     }
 }
 

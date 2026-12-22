@@ -81,7 +81,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         mut self,
         description: String,
         matches: impl Fn(&Sent<I, N>) -> Result<(), String> + Send + 'static,
-        delivered: bool,
+        answer: Result<(), CallError>,
     ) -> Self
     where
         I: Accepts<N> + GrainInterface<Placement: Remote>,
@@ -90,13 +90,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         self.cx().script.expect::<Sent<I, N>, SendAnswer<N>>(
             description,
             matches,
-            move |(_, msg)| {
-                if delivered {
-                    Ok(())
-                } else {
-                    Err(Undelivered::new(msg))
-                }
-            },
+            move |(_, msg)| answer.map_err(|error| Undelivered::new(msg, error)),
         );
         self
     }
@@ -116,7 +110,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
                 equal("the target", got, &target)?;
                 msg(sent)
             },
-            true,
+            Ok(()),
         )
     }
 
@@ -140,13 +134,14 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
                 equal("the target", got, &target)?;
                 msg(sent)
             },
-            true,
+            Ok(()),
         )
     }
 
     /// The grain sends `msg` to `target`, and the framework hands it back
-    /// undelivered.
-    pub fn sends_undelivered<I, N>(self, target: &GrainId<I>, msg: N) -> Self
+    /// undelivered, `error` [telling](Undelivered::error) whether it may
+    /// have run.
+    pub fn sends_undelivered<I, N>(self, target: &GrainId<I>, msg: N, error: CallError) -> Self
     where
         I: Accepts<N> + GrainInterface<Placement: Remote, Key: Send>,
         N: Message + PartialEq + fmt::Debug + Send,
@@ -160,7 +155,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
                 equal("the target", got, &target)?;
                 msg(sent)
             },
-            false,
+            Err(error),
         )
     }
 

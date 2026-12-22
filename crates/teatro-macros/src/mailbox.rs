@@ -120,7 +120,7 @@ pub(crate) fn decode_request(
                 codec: &#codec,
                 message: #runtime::Fingerprint,
                 context: &[u8],
-                reply: ::core::option::Option<&[u8]>,
+                reply: ::core::result::Result<&[u8], #krate::CallError>,
             ) -> ::core::result::Result<Self::Request, #runtime::DecodeError<#codec::Error>> {
                 #(#outcomes)*
                 ::core::result::Result::Err(#runtime::DecodeError::UnknownMessage)
@@ -253,11 +253,11 @@ fn outcome(
                         let context = #runtime::Decode::<#context>::decode(codec, context)
                             .map_err(#runtime::DecodeError::Codec)?;
                         let reply = match reply {
-                            ::core::option::Option::Some(#bytes) => {
-                                ::core::result::Result::<#replied, #krate::NoReply>::Ok(#reply)
+                            ::core::result::Result::Ok(#bytes) => {
+                                ::core::result::Result::<#replied, #krate::CallError>::Ok(#reply)
                             }
-                            ::core::option::Option::None => {
-                                ::core::result::Result::Err(#krate::NoReply)
+                            ::core::result::Result::Err(error) => {
+                                ::core::result::Result::Err(error)
                             }
                         };
                         return ::core::result::Result::Ok(#request::#ident(

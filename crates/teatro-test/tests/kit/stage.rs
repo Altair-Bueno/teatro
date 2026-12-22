@@ -7,6 +7,7 @@ use core::future::ready;
 
 use teatro::Activation;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -136,7 +137,7 @@ fn a_grain_starts_from_the_value_given() {
 fn an_undelivered_message_reaches_the_grain_as_such() {
     let error = Stage::<Bell>::new(1)
         .on(Ring { to: 2 })
-        .sends_undelivered(&bell(2), Count)
+        .sends_undelivered(&bell(2), Count, CallError::Refused)
         .fails(Broken)
         .persists(Persistence::Save)
         .run()

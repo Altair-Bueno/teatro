@@ -14,6 +14,7 @@ use core::time::Duration;
 
 use teatro::Activated;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
@@ -65,7 +66,7 @@ trait CounterApi {
     fn get() -> u32;
     #[outcome(Get)]
     #[message(name = "test.counter.heard")]
-    fn got(from: u8, count: Result<u32, NoReply>);
+    fn got(from: u8, count: Result<u32, CallError>);
     #[local]
     fn poke();
 }
@@ -74,8 +75,8 @@ impl Outcome<Get> for Got {
     type Context = u8;
 }
 
-impl From<(u8, Result<u32, NoReply>)> for Got {
-    fn from((from, count): (u8, Result<u32, NoReply>)) -> Self {
+impl From<(u8, Result<u32, CallError>)> for Got {
+    fn from((from, count): (u8, Result<u32, CallError>)) -> Self {
         Self { from, count }
     }
 }
@@ -223,21 +224,23 @@ fn outcomes_are_decoded_from_their_context_and_reply() {
     let decode = |message, reply| CounterApi::decode_outcome(&Bytes, message, &[7], reply);
     let got = Fingerprint::message::<Got>();
     assert_eq!(
-        decode(got, Some(&[3])),
+        decode(got, Ok(&[3])),
         Ok(Got {
             from: 7,
             count: Ok(3)
         }
         .into())
     );
-    assert_eq!(
-        decode(got, None),
-        Ok(Got {
-            from: 7,
-            count: Err(NoReply)
-        }
-        .into())
-    );
+    for error in [CallError::Refused, CallError::NoReply] {
+        assert_eq!(
+            decode(got, Err(error)),
+            Ok(Got {
+                from: 7,
+                count: Err(error)
+            }
+            .into())
+        );
+    }
 }
 
 #[teatro::interface(
@@ -257,8 +260,8 @@ impl Outcome<Get> for Answered {
     type Context = u8;
 }
 
-impl From<(u8, Result<u32, NoReply>)> for Answered {
-    fn from((from, answers): (u8, Result<u32, NoReply>)) -> Self {
+impl From<(u8, Result<u32, CallError>)> for Answered {
+    fn from((from, answers): (u8, Result<u32, CallError>)) -> Self {
         let answers = answers.unwrap_or(0);
         Self { from, answers }
     }
@@ -267,7 +270,11 @@ impl From<(u8, Result<u32, NoReply>)> for Answered {
 #[test]
 fn an_outcome_that_names_its_reply_decodes_none() {
     let answered = Fingerprint::message::<Answered>();
-    for (reply, answers) in [(Some(&[3, 4, 5][..]), 1), (Some(&[]), 1), (None, 0)] {
+    for (reply, answers) in [
+        (Ok(&[3, 4, 5][..]), 1),
+        (Ok(&[]), 1),
+        (Err(CallError::NoReply), 0),
+    ] {
         assert_eq!(
             PollerApi::decode_outcome(&Bytes, answered, &[7], reply),
             Ok(Answered { from: 7, answers }.into())
