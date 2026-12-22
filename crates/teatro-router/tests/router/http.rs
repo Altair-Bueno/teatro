@@ -455,3 +455,50 @@ fn the_authenticator_checks_the_signature_and_the_times_itself() {
     anonymous.as_object_mut().unwrap().remove("sub");
     assert_eq!(refused(&signed(&anonymous, SECRET), at(0)), Err(Refused));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_token_cannot_reopen_its_session_once_the_narrower_one_expired() {
+    let (mut border, http) = border(RouterConfig::default());
+    let wide = token("alice", "counter:add counter:read", 60);
+    let narrow = token("alice", "counter:read", 20);
+    assert_eq!(call(&http, 7, &Add { n: 1 }, &wide).await, ok(1));
+    assert_eq!(
+        send(&http, request("call", 7, &Get, Some(&narrow), Some(&wide))).await,
+        ok(1)
+    );
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let unauthorized = status(StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        call(&http, 7, &Add { n: 1 }, &wide).await,
+        unauthorized,
+        "the replaced token opened its session again once the narrower one expired"
+    );
+    assert_eq!(call(&http, 7, &Get, &narrow).await, unauthorized);
+    assert_eq!(border.seen(), [(7, Add::NAME), (7, Get::NAME)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_of_a_session_the_border_dropped_narrows_nothing() {
+    let idle = Duration::from_secs(1);
+    let (mut border, http) = border(RouterConfig::builder().session_idle(idle).build());
+    let wide = token("alice", "counter:add counter:read", 60);
+    let narrow = token("alice", "counter:read", 60);
+    assert_eq!(call(&http, 7, &Add { n: 1 }, &wide).await, ok(1));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(call(&http, 7, &Get, &narrow).await, ok(1));
+    let refreshed = send(&http, request("call", 7, &Get, Some(&narrow), Some(&wide))).await;
+    assert_eq!(
+        refreshed,
+        status(StatusCode::UNAUTHORIZED),
+        "a refresh of a dropped session was taken"
+    );
+    assert_eq!(
+        call(&http, 7, &Add { n: 1 }, &wide).await,
+        ok(2),
+        "narrowing is up to the client: a wide token whose session idled is served until its exp"
+    );
+    assert_eq!(
+        border.seen(),
+        [(7, Add::NAME), (7, Get::NAME), (7, Add::NAME)]
+    );
+}
