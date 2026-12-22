@@ -571,3 +571,20 @@ async fn a_draining_border_is_asked_again_at_a_pace_until_the_deadline() {
     border.next().await.reply(3);
     assert_eq!(next.await.unwrap(), Ok(3));
 }
+
+/// No timeout of HTTP is as long as the longest time a message may have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_with_the_longest_time_to_live_arrives() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let (silo, _losses) = outsider(&border.me, &settings, ClusterConfig::default()).await;
+    let mut frame = bump_frame(1);
+    frame.header.ttl = Some(Duration::MAX);
+    transmit(silo, &border.me, frame).await;
+    let asked = border.next().await;
+    assert_eq!(
+        asked.outside.frame.header.ttl,
+        Some(Duration::from_nanos(u64::MAX))
+    );
+    asked.answer(Ok(None));
+}

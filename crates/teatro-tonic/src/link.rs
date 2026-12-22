@@ -278,7 +278,8 @@ impl Departure {
         });
         let delivered = match header.ttl {
             Some(ttl) => {
-                request.set_timeout(ttl);
+                // Longer than any frame can say, a timeout makes tonic panic.
+                request.set_timeout(ttl.min(Duration::from_nanos(u64::MAX)));
                 match select(pin!(client.deliver(request)), pin!(binding.sleep(ttl))).await {
                     Either::Left((answer, _)) => answer,
                     Either::Right(_) => Err(Status::deadline_exceeded("frame expired")),
