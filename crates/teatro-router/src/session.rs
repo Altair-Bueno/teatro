@@ -264,6 +264,41 @@ impl<S: Border> Wakeup<S> {
     }
 }
 
+/// A message a session admitted, on its way to an answer. Its place among
+/// the session's pending ones comes back before the peer learns anything,
+/// so that the peer's next message finds the place free: before the answer
+/// leaves, or, when the task holding this panics or never runs, before
+/// `answer` is dropped, which tells the peer that there is no reply.
+struct Admitted<S: Border> {
+    /// Who reports that the message settled, until that is done.
+    place: Option<(Reporter<S>, SessionKey, u64)>,
+    answer: <ChannelsOf<S> as Channels>::Sender<Answer>,
+}
+
+impl<S: Border> Admitted<S> {
+    fn settle(&mut self) -> Option<Wakeup<S>> {
+        let (reporter, session, call) = self.place.take()?;
+        Some(reporter.report(Finding::Settled { session, call }))
+    }
+
+    async fn answer(mut self, answer: Answer) {
+        let wakeup = self.settle();
+        let _peer_gone = ChannelsOf::<S>::try_send(&self.answer, answer);
+        drop(self);
+        if let Some(wakeup) = wakeup {
+            wakeup.wake().await;
+        }
+    }
+}
+
+impl<S: Border> Drop for Admitted<S> {
+    fn drop(&mut self) {
+        // A drop cannot wait to post the wake-up, and need not: a place
+        // matters only to a later message, whose turn reads the report first.
+        let _no_wakeup = self.settle();
+    }
+}
+
 /// A silo that can be a border: it spawns `Send` tasks and reaches the
 /// plugs and its own session shards from them. Every silo on a
 /// work-stealing binding that routes [`AuthenticateApi`], [`AuthorizeApi`]
@@ -1044,21 +1079,14 @@ where
             return held.answer(Answer::Refused(Refusal::Denied));
         };
         session.pending.insert(call);
-        let (reporter, session) = (self.reporter(), key.clone());
-        let Held { answer, .. } = held;
-        let task = async move {
-            let answered = proxied.await;
-            // The place comes back first: once the peer has its answer, its
-            // next message finds the place free.
-            let wakeup = reporter.report(Finding::Settled { session, call });
-            let _peer_gone = ChannelsOf::<S>::try_send(&answer, answered);
-            wakeup.wake().await;
+        let admitted = Admitted {
+            place: Some((self.reporter(), key.clone(), call)),
+            answer: held.answer,
         };
-        if !self.spawn(Box::pin(task))
-            && let Some(session) = self.shard.open.get_mut(key)
-        {
-            session.pending.remove(&call);
-        }
+        let _refused_task_settles =
+            self.spawn(Box::pin(
+                async move { admitted.answer(proxied.await).await },
+            ));
     }
 
     fn settled(&mut self, key: &SessionKey, call: u64) {

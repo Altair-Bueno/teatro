@@ -343,6 +343,33 @@ impl Encode<()> for Stalling {
     }
 }
 
+/// A codec that panics when it encodes the reply to a [`Reset`].
+#[derive(Debug, Clone)]
+struct Breaking;
+
+impl Codec for Breaking {
+    type Error = <Postcard as Codec>::Error;
+}
+
+impl Decode<u32> for Breaking {
+    fn decode(&self, bytes: &[u8]) -> Result<u32, Self::Error> {
+        Postcard.decode(bytes)
+    }
+}
+
+impl Decode<Reset> for Breaking {
+    fn decode(&self, bytes: &[u8]) -> Result<Reset, Self::Error> {
+        Postcard.decode(bytes)
+    }
+}
+
+impl Encode<()> for Breaking {
+    fn encode(&self, (): &(), _: &mut [u8]) -> Result<usize, Self::Error> {
+        let nothing: Result<usize, _> = Postcard.decode(&[]);
+        Ok(nothing.unwrap())
+    }
+}
+
 /// What the border exports: calls of `add`, `get` and `hold` and one-way
 /// `add`, never `reset`.
 pub(crate) fn exports() -> Exports<Edge> {
@@ -481,6 +508,21 @@ pub(crate) fn start_with(
         still: None,
     };
     start_on(router, hosting, exports(), plugs)
+}
+
+/// [`start`], also exporting `reset` in a codec that panics when it encodes
+/// the reply.
+pub(crate) fn start_breaking(
+    router: RouterConfig,
+    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+) -> Started {
+    let hosting = Hosting {
+        counters: HostConfig::default(),
+        shards: HostConfig::default(),
+        still: None,
+    };
+    let exports = exports().call::<CounterApi, Reset, _>(Breaking);
+    start_on(router, hosting, exports, plugs)
 }
 
 /// What a test steers of a border whose clock stands still.

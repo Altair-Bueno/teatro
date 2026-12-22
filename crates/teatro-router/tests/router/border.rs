@@ -33,6 +33,7 @@ use crate::silo::frame;
 use crate::silo::recv;
 use crate::silo::replied;
 use crate::silo::start;
+use crate::silo::start_breaking;
 use crate::silo::start_with;
 
 /// A border authenticating from the token table and letting the subject's
@@ -486,6 +487,29 @@ async fn one_session_cannot_take_the_room_of_another() {
         Some(replied(&0_u32)),
         "an answered call kept its room"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_whose_task_panicked_gives_its_place_back() {
+    let pending = Capacity::from_const(1);
+    let config = RouterConfig::builder().pending_per_session(pending).build();
+    let mut border = start_breaking(config, |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), table()),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+        )
+    });
+    assert_eq!(
+        border.submit("a", Some("alice"), call(7, &Reset)).await,
+        None,
+        "a reply that could not be encoded was answered"
+    );
+    assert_eq!(
+        border.submit("a", Some("alice"), call(7, &Get)).await,
+        Some(replied(&0_u32)),
+        "the message whose task panicked kept its place"
+    );
+    assert_eq!(border.seen(), [(7, Reset::NAME), (7, Get::NAME)]);
 }
 
 #[tokio::test(start_paused = true)]
