@@ -210,10 +210,6 @@ where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
 {
-    if kind != Kind::Moved {
-        let _ = (shared, interface, message, key, body);
-        return StatusCode::NOT_IMPLEMENTED.into_response();
-    }
     let Some(token) = bearer(headers) else {
         return unauthorized();
     };
