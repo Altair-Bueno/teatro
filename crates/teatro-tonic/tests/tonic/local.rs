@@ -92,7 +92,7 @@ impl<C> LocalQuery<Double, C> for Doubler {
 /// A directory that names the same silo for every grain.
 #[derive(Debug, LocalDispatch)]
 #[dispatch(writes)]
-struct Always(Option<Peer>);
+pub(super) struct Always(pub(super) Option<Peer>);
 
 impl Grain for Always {
     type Interface = DirectoryApi<Bytes, Peer>;

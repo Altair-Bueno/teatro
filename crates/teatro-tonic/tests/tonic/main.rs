@@ -5,6 +5,7 @@
     reason = "rustc's unreachable_pub asks for pub(super) on what the files share"
 )]
 
+mod accepted;
 mod alike;
 mod cluster;
 mod crash;

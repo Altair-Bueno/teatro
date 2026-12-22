@@ -1,0 +1,442 @@
+//! A silo's server answers a frame only once its silo took it, so that no
+//! one-way message is lost unseen between the two: both for silos hosting
+//! grains on any thread, and for those keeping them on one.
+
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+
+use core::time::Duration;
+
+use bytes::Bytes;
+use teatro::GrainId;
+use teatro::LocalHandle;
+use teatro::NoReply;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
+use teatro::system::Advertise;
+use teatro::system::Eligible;
+use teatro::system::Header;
+use teatro::system::Kind;
+use teatro::system::Loss;
+use teatro::system::SpawnApi;
+use teatro::system::Undeliverable;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Cx;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::LocalTask;
+use teatro_silo::Network;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::local;
+use teatro_tokio::TokioLocal;
+use teatro_tonic::Peer;
+use teatro_tonic::TonicLink;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use super::cluster::RegistryApi;
+use super::gated::Fleeting;
+use super::gated::Grpc;
+use super::gated::Hosting::Kept as InKept;
+use super::gated::Kept;
+use super::gated::KeptApi;
+use super::gated::Losses;
+use super::gated::PATIENCE;
+use super::gated::Pass;
+use super::gated::Plan;
+use super::gated::Server;
+use super::gated::Site;
+use super::gated::Turn;
+use super::gated::Turns;
+use super::gated::gate;
+use super::gated::listener;
+use super::gated::localhost;
+use super::local::Always;
+
+/// The key of the grain each receiving silo pins.
+const KEY: u32 = 1;
+
+/// How long a receiving silo lets a frame wait for room.
+const ROOM: Duration = Duration::from_secs(1);
+
+/// A silo keeping its grains on one thread, pinning [`KEY`] with room for
+/// one queued message.
+struct LocalNode {
+    binding: TokioLocal,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
+    kept: Host<KeptApi, Self>,
+    turns: mpsc::UnboundedSender<Turn>,
+    lost: mpsc::Sender<Undeliverable<Peer>>,
+    network: Network<Self>,
+}
+
+impl Silo for LocalNode {
+    type Binding = TokioLocal;
+    type Cluster = Grpc;
+
+    fn binding(&self) -> &TokioLocal {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        Some(&self.network)
+    }
+}
+
+teatro_silo::routes!(LocalNode {
+    SpawnApi<LocalTask> => spawner,
+    KeptApi => kept,
+});
+
+impl LocalHandle<Pass, Cx<LocalNode, KeptApi>> for Kept {
+    async fn handle(
+        &mut self,
+        Pass(id): Pass,
+        cx: &mut Cx<LocalNode, KeptApi>,
+    ) -> Result<u32, NoReply> {
+        gate(&cx.silo().turns, cx.silo().network.me().clone(), id).await
+    }
+}
+
+impl LocalHandle<Fleeting, Cx<LocalNode, KeptApi>> for Kept {
+    async fn handle(
+        &mut self,
+        Fleeting(id): Fleeting,
+        cx: &mut Cx<LocalNode, KeptApi>,
+    ) -> Result<u32, NoReply> {
+        gate(&cx.silo().turns, cx.silo().network.me().clone(), id).await
+    }
+}
+
+fn report(silo: &'static LocalNode, undeliverable: &Undeliverable<Peer>) {
+    silo.lost.try_send(undeliverable.clone()).unwrap();
+}
+
+/// Start a [`LocalNode`] on `binding`, served by
+/// [`Listener::serve_local`](teatro_tonic::Listener::serve_local).
+fn start_local(binding: &TokioLocal) -> Receiver {
+    let ear = listener();
+    let me = ear.me().clone();
+    let mut boot = Boot::new();
+    boot.on_undelivered(report);
+    let config = HostConfig::default;
+    let tight = HostConfig::builder().mailbox(Capacity::ONE).build();
+    let joining = Joining {
+        me: me.clone(),
+        codec: Postcard,
+        seed: teatro_tokio::seed().unwrap(),
+        config: ClusterConfig::default(),
+        links: local::pin_all(
+            &mut boot,
+            config(),
+            TonicLink::new(me.clone(), &localhost()),
+        ),
+        directory: local::pin_all(&mut boot, config(), Always(None)),
+    };
+    let (turns, begun) = Turns::channel();
+    let (lost, losses) = mpsc::channel(1024);
+    let silo: &'static LocalNode = Box::leak(Box::new(LocalNode {
+        binding: binding.clone(),
+        config: SiloConfig::builder().response_timeout(ROOM).build(),
+        spawner: local::spawner(&mut boot, config()),
+        kept: local::pin(&mut boot, tight, [(KEY, Kept)]),
+        turns,
+        lost,
+        network: local::network(&mut boot, joining),
+    }));
+    let _running = boot.start(silo).unwrap();
+    let serve = |stopped: oneshot::Receiver<()>| async move {
+        let served = ear.serve_local(silo, async {
+            let _stopped = stopped.await;
+        });
+        served.await.unwrap();
+    };
+    Receiver {
+        me,
+        losses: Losses(losses),
+        server: Server::start(serve, |server| binding.spawn_local(server)),
+        turns: begun,
+    }
+}
+
+/// A silo that receives frames, whichever thread its grains are on.
+struct Receiver {
+    me: Peer,
+    losses: Losses,
+    server: Server,
+    turns: Turns,
+}
+
+impl From<(Site, Turns)> for Receiver {
+    fn from((site, turns): (Site, Turns)) -> Self {
+        Self {
+            me: site.me,
+            losses: site.losses,
+            server: site.server,
+            turns,
+        }
+    }
+}
+
+/// A silo pinning [`KEY`] as [`LocalNode`] does, with grains on any
+/// thread.
+fn tight() -> Plan {
+    Plan {
+        keeps: &[KEY],
+        mailbox: Capacity::ONE,
+        response_timeout: ROOM,
+        ..Plan::default()
+    }
+}
+
+/// A silo that sends requests to `peer`, one after the other: each leaves
+/// once `peer` answered the one before.
+async fn sender_to(peer: &Peer) -> Site {
+    let one_by_one = ClusterConfig::builder().in_flight(Capacity::ONE).build();
+    sender(peer, one_by_one).await
+}
+
+/// A silo whose directory names `peer` for every grain of [`KeptApi`].
+async fn sender(peer: &Peer, cluster: ClusterConfig) -> Site {
+    let site = Plan {
+        cluster,
+        ..Plan::default()
+    }
+    .start()
+    .0;
+    let hosts = Advertise::<Bytes> {
+        interface: Fingerprint::interface::<KeptApi>(),
+        version: 1,
+        eligible: Eligible::AnyKey,
+        lease: PATIENCE,
+    };
+    let registry = GrainId::<RegistryApi>::new(peer.clone());
+    let advertised = site.caller.0.request(&registry, hosts).await.unwrap();
+    assert_eq!(advertised.reply().await, Ok(Ok(())));
+    site
+}
+
+/// Have the grain at `peer` run turn 1 and queue message 2, so that it has
+/// room for no other. The sender's next message leaves only once message 2
+/// was answered, and so queued.
+async fn fill(sender: &Site, turns: &mut Turns) -> Turn {
+    assert!(sender.caller.post(InKept, KEY, 1).await);
+    let running = turns.next().await;
+    assert_eq!(running.id, 1);
+    assert!(sender.caller.post(InKept, KEY, 2).await);
+    running
+}
+
+/// A one-way message for a grain that stays full is not acknowledged: its
+/// sender hears that it was refused, and it never runs.
+async fn full_grains_refuse(mut host: Receiver) {
+    let mut sender = sender_to(&host.me).await;
+    let running = fill(&sender, &mut host.turns).await;
+    assert!(sender.caller.post(InKept, KEY, 3).await);
+    let lost = sender.losses.next().await;
+    assert_eq!((lost.loss, lost.header.kind), (Loss::Refused, Kind::Send));
+    assert_eq!(lost.header.message, Fingerprint::message::<Pass>());
+    assert_eq!(lost.origin, sender.me);
+    running.pass();
+    assert_eq!(host.turns.next().await.pass(), 2);
+    assert!(sender.caller.post(InKept, KEY, 4).await);
+    assert_eq!(host.turns.next().await.pass(), 4, "the refused message ran");
+    assert_eq!((sender.losses.rest(), host.losses.rest()), (vec![], vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_frames_a_full_grain_has_no_room_for_are_reported_refused() {
+    full_grains_refuse(tight().start().into()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_frames_a_full_local_grain_has_no_room_for_are_reported_refused() {
+    let binding = TokioLocal::current().unwrap();
+    let host = start_local(&binding);
+    binding.run_until(full_grains_refuse(host)).await;
+}
+
+/// A one-way message whose time runs out before the full grain has room is
+/// not acknowledged either: its sender hears of it once. The peer counts
+/// its time from its arrival, so the sender gives up first and calls it
+/// lost, unless the peer's refusal overtakes that.
+async fn time_runs_out(mut host: Receiver) {
+    let mut sender = sender_to(&host.me).await;
+    let running = fill(&sender, &mut host.turns).await;
+    let to = GrainId::<KeptApi>::new(KEY);
+    assert!(sender.caller.0.post(&to, Fleeting(3)).await.is_ok());
+    let lost = sender.losses.next().await;
+    assert!(matches!(lost.loss, Loss::Lost | Loss::Refused), "{lost:?}");
+    assert_eq!(lost.header.message, Fingerprint::message::<Fleeting>());
+    running.pass();
+    assert_eq!(host.turns.next().await.pass(), 2);
+    assert_eq!((sender.losses.rest(), host.losses.rest()), (vec![], vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_frames_whose_time_ran_out_at_a_full_grain_are_reported() {
+    time_runs_out(tight().start().into()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_frames_whose_time_ran_out_at_a_full_local_grain_are_reported() {
+    let binding = TokioLocal::current().unwrap();
+    let host = start_local(&binding);
+    binding.run_until(time_runs_out(host)).await;
+}
+
+/// How many messages race the end of a server.
+const RACING: u32 = 16;
+
+/// Messages that wait at the server as it is told to stop, or are still on
+/// their way, either run, once each, or are reported: none is acknowledged
+/// and dropped.
+async fn servers_stop(mut host: Receiver) {
+    let mut sender = sender(&host.me, ClusterConfig::default()).await;
+    assert!(sender.caller.post(InKept, KEY, 0).await);
+    let running = host.turns.next().await;
+    let posts = (1..=RACING).map(|id| sender.caller.post(InKept, KEY, id));
+    let sent = futures_util::future::join_all(posts).await;
+    running.pass();
+    let expected = usize::try_from(RACING).unwrap() + 1;
+    host.turns.pass(expected / 2).await;
+    let mut unsent = sent.iter().filter(|sent| !**sent).count();
+    let settled = async {
+        while host.turns.began.len() + unsent < expected {
+            tokio::select! {
+                turn = host.turns.next() => {
+                    turn.pass();
+                }
+                _reported = sender.losses.next() => unsent += 1,
+            }
+        }
+    };
+    tokio::join!(host.server.stop(), settled);
+    let ran = host.turns.numbers();
+    assert!(
+        ran.is_sorted_by(|one, next| one < next),
+        "ran twice: {ran:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_servers_lose_no_frame_unseen() {
+    servers_stop(tight().start().into()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_servers_of_local_grains_lose_no_frame_unseen() {
+    let binding = TokioLocal::current().unwrap();
+    let host = start_local(&binding);
+    binding.run_until(servers_stop(host)).await;
+}
+
+/// A loss nobody asked about, for the hooks of a silo.
+fn loss(origin: &Peer) -> Undeliverable<Peer> {
+    let header = Header {
+        interface: Fingerprint::interface::<KeptApi>(),
+        version: 1,
+        message: Fingerprint::message::<Pass>(),
+        kind: Kind::Send,
+        ttl: None,
+        hops: 0,
+        trace: None,
+    };
+    Undeliverable {
+        header,
+        origin: origin.clone(),
+        loss: Loss::Unserved,
+    }
+}
+
+/// One-way messages are not acknowledged while the ingress stands still,
+/// neither the one its mailbox holds nor one it has no room for: each
+/// sender's next message waits. Once the ingress goes on, each message runs,
+/// or, if it waited too long for room, is reported refused to its sender. A
+/// hook that blocks holds the ingress up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_frames_wait_unacknowledged_for_a_full_ingress() {
+    let host = Plan {
+        cluster: ClusterConfig::builder()
+            .ingress_mailbox(Capacity::ONE)
+            .build(),
+        losses: 1,
+        ..tight()
+    }
+    .start();
+    let caller = host.0.caller;
+    let mut host = Receiver::from(host);
+    let mut one = sender_to(&host.me).await;
+    let mut other = sender_to(&host.me).await;
+    for _filling_the_hook_then_blocking_it in 0..2 {
+        let told = caller.0.undelivered(loss(&host.me)).await;
+        assert_eq!(told, Ok(()));
+    }
+    let firsts = [
+        one.caller.post(InKept, KEY, 1).await,
+        other.caller.post(InKept, KEY, 2).await,
+    ];
+    assert_eq!(firsts, [true; 2]);
+    let mut next = JoinSet::from_iter([
+        one.caller.post(InKept, KEY, 3),
+        other.caller.post(InKept, KEY, 4),
+    ]);
+    let early = timeout(ROOM * 2, next.join_next()).await;
+    assert!(early.is_err(), "a frame was acknowledged: {early:?}");
+    for _told in 0..2 {
+        assert_eq!(host.losses.next().await, loss(&host.me));
+    }
+    let mut refused = 0;
+    while host.turns.began.len() + refused < 4 {
+        let lost = tokio::select! {
+            turn = host.turns.next() => {
+                turn.pass();
+                continue;
+            }
+            lost = one.losses.next() => lost,
+            lost = other.losses.next() => lost,
+        };
+        assert_eq!((lost.loss, lost.header.kind), (Loss::Refused, Kind::Send));
+        refused += 1;
+    }
+    assert_eq!(next.join_all().await, [true; 2]);
+    assert_eq!((one.losses.rest(), other.losses.rest()), (vec![], vec![]));
+}
+
+/// A one-way message is not acknowledged once the grains of the silo
+/// stopped, its server still running: its sender hears that it was
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_way_frames_a_closed_ingress_cannot_take_are_reported_refused() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let host = Plan {
+        grains: Some(runtime.handle().clone()),
+        ..tight()
+    }
+    .start();
+    let mut host = Receiver::from(host);
+    let mut sender = sender_to(&host.me).await;
+    assert!(sender.caller.post(InKept, KEY, 1).await);
+    assert_eq!(host.turns.next().await.pass(), 1);
+    tokio::task::spawn_blocking(move || drop(runtime))
+        .await
+        .unwrap();
+    assert!(sender.caller.post(InKept, KEY, 2).await);
+    let lost = sender.losses.next().await;
+    assert_eq!((lost.loss, lost.header.kind), (Loss::Refused, Kind::Send));
+    assert_eq!((sender.losses.rest(), host.losses.rest()), (vec![], vec![]));
+}
