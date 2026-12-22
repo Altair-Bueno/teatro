@@ -24,7 +24,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **A turn running at the fence deadline finishes** (2026-12-21). The owner accepted that a slow read may then answer with stale state; `fence_margin` is the knob.
 - **Order per sender is not guaranteed, including across a retirement** (2026-12-22). Ordering is out of scope, which lets a draining silo take messages in for a retiring grain without deadlocking self-sends.
 - **A drain waits for its last turns' replies, tracked through the reply path** (2026-12-22). Rejected: links confirming outbound frames, which needs a wire change. See [backlog.md](backlog.md).
-- **Senders of a grain no silo can host wait for a host only during a drain** (2026-12-22). Outside one, a grain that may be gone for good must not cost every caller the full timeout. See [backlog.md](backlog.md).
+- **Senders of a grain no silo can host wait for a host only during a drain** (2026-12-22). Outside one, a grain that may be gone for good must not cost every caller the full timeout. A message told to wait because of a drain waits until its own deadline, also after the drained silo left the directory, since a drain must fail no message within its deadline; one first sent after that fails at once. Rejected: failing the waiting ones as the silo leaves, and a mark in the directory that outlives the silo, which every directory would have to keep and expire.
 
 ## Timers and reminders
 
