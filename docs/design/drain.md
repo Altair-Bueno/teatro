@@ -24,6 +24,8 @@ Step 1 is built; the others keep their numbers. The reasons of the ignored scena
 
 Accepted limits, pinned by ignored scenarios: messages sent once an activation ended may overtake those still handed on, and dropping the `drain()` future drops what it was handing on.
 
+Accepted limit without a scenario: a message that a link took, and that came back `Gone` or `Unreachable` without anyone having told of a drain, fails once the directory names nobody. So a message caught between a drained silo's leaving and its link's answer, or whose next host crashes too, may fail before its deadline.
+
 ## Prior art for rebalancing and state hand-over
 
 Orleans 8 migration carries in-memory state to the next activation (`IGrainMigrationParticipant`). Akka Cluster Sharding buffers a shard's messages during hand-off and drops on overflow. Both from memory, not checked against sources.

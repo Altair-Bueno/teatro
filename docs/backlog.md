@@ -14,6 +14,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **64. Topic items reach some subscribers twice when the spawner is full.** `Subscribers` hands an item out in chunks and answers `NoReply` if a later chunk finds no room, or if its waits add up past the response timeout, so `Fanout` offers the whole item again. Recommended: offer again only the chunks that were not handed out.
 - **65. Topic items given up on are only logged,** and only with the `tracing` feature: the undelivered hooks don't hear of them (`retry` in `topic.rs`). An item for a subscriber type the silo hosts but its `Fanout` doesn't know always ends this way, since `call_unrouted` refuses a holder that is this silo.
 - **66. A stream never forgets a subscriber type.** Nothing removes an entry of `Stream`'s `types`, so a type no silo serves any more costs every published item a task that retries until `delivery_attempts` run out.
+- **70. A sender may miss a drain in progress.** `settle_answer` (`activator.rs`) and `relay_to` (`cluster/ingress.rs`) ask the directory twice, for a host and then for a silo that drains. NATS replicas may answer the two apart (`glance` in teatro-nats `ledger.rs` uses direct gets), so a sender may see the withdrawal but not the drain's advertisement, and fail at once in mid-drain. Not reproduced. Recommended: let `Locate` answer held, draining or nowhere from one snapshot.
 - Other drain work follows the build plan in [design/drain.md](design/drain.md).
 
 ## Timers and reminders
