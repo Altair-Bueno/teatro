@@ -617,14 +617,26 @@ impl<S: Silo> Sessions<S> {
 /// [`Refusal::Draining`], also of open sessions and also what waited in its
 /// mailbox. It never goes back, even when the drain's future is dropped.
 ///
-/// Nothing holds a drain up for ever: each plug has
-/// [`RouterConfig::plug_timeout`] to answer, and a proxied message the
-/// silo's [`response_timeout`](teatro_silo::SiloConfig::response_timeout) to
-/// find room, and as long again for its reply. After a wake-up of a shard
-/// was lost, the drain wakes it again a response timeout later.
+/// Nothing holds a drain up for ever. Each plug has
+/// [`RouterConfig::plug_timeout`] to answer. A message proxied to a grain on
+/// this silo waits at most the silo's
+/// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) for room,
+/// and as long again for its reply. To a grain on another silo, each of four
+/// steps may take that long: finding the silo that holds the grain, room at
+/// the link to it, the link's answer whether it took the message, and the
+/// reply. It takes longer still when the link refuses the message and it is
+/// sent again, or when mailboxes of the silo's own grains are full.
 ///
-/// The answers still have to be written to the peers. So first drain the
-/// silo, with the border binding still running, and then stop the binding.
+/// A shard notices only at its next message or wake-up that a proxied
+/// message's task panicked, or what a task whose wake-up was lost reported.
+/// The drain wakes it every response timeout, so a window that passes sooner
+/// may report the drain [cut short](teatro_silo::Drained::cut_short) although
+/// every peer had its answer.
+///
+/// The drain waits for no answer to a frame that a shard refused because of
+/// it: a peer may get that refusal just after the drain ended. And every
+/// answer still has to be written to its peer. So first drain the silo, with
+/// the border binding still running, and then stop the binding gracefully.
 ///
 /// # On any silo
 ///

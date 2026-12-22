@@ -44,8 +44,9 @@
 //!   the session closes: what it admitted is still answered, nothing new is
 //!   admitted. A refresh replaces the subject and drops the session's
 //!   decisions, so narrower grants take effect at once.
-//! - **Draining.** A drain of the border silo waits until every peer has its
-//!   answer, and new messages are refused meanwhile: see [`pin_sessions`].
+//! - **Draining.** A drain of the border silo waits for the answers to what the
+//!   sessions took before they heard of it. From then on they refuse new
+//!   messages: see [`pin_sessions`].
 //! - **Crowding.** Sessions still being authenticated have places of their own,
 //!   so peers who never authenticate take none from those who did.
 //!   [`RouterConfig::authenticating_per_shard`] says what that does not

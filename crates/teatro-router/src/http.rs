@@ -101,9 +101,11 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// complete.
 ///
 /// To stop a border, [drain](teatro_silo::Running::drain) its silo while the
-/// HTTP server still runs, then shut the server down gracefully: the drain
-/// ends once every request has its answer, which the server still has to
-/// write. See [`pin_sessions`](crate::pin_sessions).
+/// HTTP server still runs, then shut the server down gracefully. The drain
+/// ends once the requests that the sessions took before they heard of it
+/// have their answers. The server still has to write those, and the `503` of
+/// requests refused since, which may come just after the drain ended. See
+/// [`pin_sessions`](crate::pin_sessions).
 ///
 /// Two endpoints, both `POST`, with the body the message's payload in the
 /// codec of `exports`:
