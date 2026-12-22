@@ -161,6 +161,28 @@ type Proxied = Pin<Box<dyn Future<Output = Answer> + Send>>;
 /// size given.
 type Proxy<S> = Box<dyn Fn(&'static S, &[u8], &[u8], FrameSize) -> Proxied + Send + Sync>;
 
+/// Whether the interface called `name` is one of teatro's own.
+const fn is_teatros(name: &str) -> bool {
+    starts_with(name.as_bytes(), b"_teatro.") || starts_with(name.as_bytes(), b"teatro.router.")
+}
+
+/// [`slice::starts_with`], which is not `const`.
+const fn starts_with(name: &[u8], prefix: &[u8]) -> bool {
+    match name.split_at_checked(prefix.len()) {
+        Some((head, _)) => {
+            let mut at = 0;
+            while at < prefix.len() {
+                if head[at] != prefix[at] {
+                    return false;
+                }
+                at += 1;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
 /// How a peer outside the domain names an exported message: its interface,
 /// the version it was built against, and the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -189,6 +211,134 @@ pub struct Exported {
 /// A codec runs in the task that proxies one message, never in the turn of a
 /// session shard. So one that panics on what a peer sent costs that message
 /// alone: its peer gets no reply, and its session goes on.
+///
+/// # teatro's own interfaces
+///
+/// An interface whose name starts with `_teatro.` or `teatro.router.` is
+/// teatro's own, and exporting a message of it does not build. A grain
+/// decodes such a message as its own: a peer allowed to send a reminder
+/// grain [`ArmEncoded`](teatro_silo::ArmEncoded), say, could have a grain
+/// sent any message that grain decodes. The check comes with code
+/// generation, so `cargo check` passes and a build fails. There is no way
+/// round it: a message of teatro's that is ever meant for peers gets an
+/// export of its own.
+///
+/// An application's interface is exported:
+///
+/// ```
+/// use teatro::runtime::Postcard;
+/// use teatro_router::Exports;
+/// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
+/// use teatro_tokio::Tokio;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere, derive(serde::Serialize, serde::Deserialize))]
+/// trait LampApi {
+///     fn switch(on: bool);
+/// }
+///
+/// struct Node {
+///     binding: Tokio,
+///     config: SiloConfig,
+///     lamps: Host<LampApi, Self>,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = Tokio;
+///     type Cluster = Standalone;
+///
+///     fn binding(&self) -> &Tokio {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+/// }
+///
+/// teatro_silo::routes!(Node { LampApi => lamps });
+///
+/// fn main() {
+///     let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
+/// }
+/// ```
+///
+/// The same one under a name of teatro's is not:
+///
+/// ```compile_fail,E0080
+/// use teatro::runtime::Postcard;
+/// use teatro_router::Exports;
+/// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
+/// use teatro_tokio::Tokio;
+///
+/// #[teatro::interface(name = "_teatro.lamp", version = 1, key = u8, placement = teatro::Anywhere, derive(serde::Serialize, serde::Deserialize))]
+/// trait LampApi {
+///     fn switch(on: bool);
+/// }
+///
+/// struct Node {
+///     binding: Tokio,
+///     config: SiloConfig,
+///     lamps: Host<LampApi, Self>,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = Tokio;
+///     type Cluster = Standalone;
+///
+///     fn binding(&self) -> &Tokio {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+/// }
+///
+/// teatro_silo::routes!(Node { LampApi => lamps });
+///
+/// fn main() {
+///     let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
+/// }
+/// ```
+///
+/// Nor under one of the router's:
+///
+/// ```compile_fail,E0080
+/// use teatro::runtime::Postcard;
+/// use teatro_router::Exports;
+/// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
+/// use teatro_tokio::Tokio;
+///
+/// #[teatro::interface(name = "teatro.router.lamp", version = 1, key = u8, placement = teatro::Anywhere, derive(serde::Serialize, serde::Deserialize))]
+/// trait LampApi {
+///     fn switch(on: bool);
+/// }
+///
+/// struct Node {
+///     binding: Tokio,
+///     config: SiloConfig,
+///     lamps: Host<LampApi, Self>,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = Tokio;
+///     type Cluster = Standalone;
+///
+///     fn binding(&self) -> &Tokio {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+/// }
+///
+/// teatro_silo::routes!(Node { LampApi => lamps });
+///
+/// fn main() {
+///     let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
+/// }
+/// ```
 pub struct Exports<S: Silo> {
     proxies: HashMap<(Fingerprint, Fingerprint, Action), Proxy<S>>,
     names: HashMap<(&'static str, &'static str), Exported>,
@@ -280,6 +430,13 @@ impl<S: Silo> Exports<S> {
     }
 
     fn add<J: GrainInterface, M: Message>(mut self, action: Action, proxy: Proxy<S>) -> Self {
+        const {
+            assert!(
+                !is_teatros(J::NAME),
+                "a border cannot export teatro's own interfaces (`_teatro.`, `teatro.router.`): \
+                 their grains trust what they decode as teatro's, not as a peer's"
+            );
+        }
         let exported = Exported {
             interface: Fingerprint::interface::<J>(),
             version: J::VERSION,
