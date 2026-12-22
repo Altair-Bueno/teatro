@@ -55,6 +55,38 @@ Conventional Commits, with `!` and a `BREAKING CHANGE` footer when an API or a b
 
 Each piece of parallel work has its own git worktree and branch.
 
+## The loop
+
+Work runs without anyone waiting for the owner. Each role hands on only its result, so that nobody holds every detail.
+
+| Role                                                      | Owns                                                             | Hands on                                  |
+| --------------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------------------- |
+| Coordinator, the main session                             | the order of the backlog, what runs at once, work that got stuck | a summary to the owner, in batches        |
+| [Lead](.claude/agents/lead.md), one per item              | one backlog item, from brief to landed                           | at most 15 lines to the coordinator       |
+| [Builder](.claude/agents/builder.md)                      | the code and its tests, in a worktree of its own                 | a branch and at most 20 lines to its lead |
+| [Reviewer](.claude/agents/reviewer.md), new for each item | what is wrong with the diff                                      | `LAND` or `FIX`, and its findings         |
+
+**The coordinator** starts a lead for the next item whenever the limits below allow it: faults that lose or repeat messages first, then what other items wait for, then the rest. Two leads never work on the same files. It reads reports, not diffs, and looks into the code only when a lead stops or two reports disagree. It decides what a lead hands up, as [docs/vision.md](docs/vision.md) says, and starts something else meanwhile. It commits to `master` itself only documents and agent files.
+
+**Review.** Lints and tests find what they can first: the builder runs clippy and the tests it touches before a review starts. Then:
+
+1. The reviewer reads the diff against [REVIEW.md](REVIEW.md), without the builder's report.
+2. On `FIX`, the builder mends the findings, or the lead rejects one with a reason, and the same reviewer reads what changed.
+3. After two rounds with real faults left, the lead stops and the coordinator decides: another design, a smaller item, or none.
+4. On `LAND`, `mise run land` checks that the reviewed commit is the one landing and runs every check once.
+
+A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, a lint.
+
+**Limits**, set by the disk, 16 GB of memory and 10 cores:
+
+- at most three leads, and no new one with less than 40 GB of disk free, since the build of one worktree reaches 20 GB;
+- `CARGO_BUILD_JOBS=4` and `--test-threads 4` in every worktree;
+- the whole suite runs only while landing, one branch at a time, and benchmarks only with nothing else running;
+- a builder on Sonnet for mechanical items, on Opus for the engine, the directories and the router;
+- nobody polls a running agent or repeats its work.
+
+**The loop stops** when the backlog holds only items marked **Waits**, or when `master` fails a check: then mending it is the only work.
+
 ## Documents
 
 A document holds only what the code, its rustdoc, its tests and `git log` do not say. For the rest it points to a file or a symbol, never to a line.

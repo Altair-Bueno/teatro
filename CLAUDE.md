@@ -6,7 +6,7 @@ Read [HACKING.md](HACKING.md) before changing anything: its rules are binding. W
 
 - Use the `effective-rust` skill for any work on Rust code or Cargo files.
 - Stop and ask when a rule in HACKING.md seems to stand in the way, such as a feature that needs a new kind of grain or a lint that would have to be silenced.
-- One backlog item is one `lead` agent, which has it built, reviewed and landed by `builder` and `reviewer` agents (`.claude/agents/`). At most three leads run at once, and none starts with less than 40 GB of disk free.
+- The main session coordinates and does not build: see [The loop](HACKING.md#the-loop) for its duties, the review rounds and the limits of this machine.
 - Do not write progress, status or session logs into documents. Report them in your reply; results go in the commit message.
 - Other agents may be working in other worktrees of this repository, which share the stash list, the git hooks and the machine:
   - never use a bare `git stash`, nor a rebase with autostash;
