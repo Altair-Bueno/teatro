@@ -1,6 +1,35 @@
 # Hacking on teatro
 
-The rules the code must follow are in [CLAUDE.md](CLAUDE.md). This file says how to work on it.
+The rules the code must follow, and how to work on it.
+
+## Rules
+
+### Grains are the only concurrency
+
+- **Exclusive state lives in a grain.** What more than one party mutates becomes a grain, or part of one, and the others send it messages. Its `&mut self` turn is the only exclusive access there is.
+- **Channels are the only synchronisation**, and the binding provides them.
+- **Cells, locks, atomics, semaphores, once-types and `thread_local!` are banned**, in tests too. Dependencies may use them internally. [clippy.toml](clippy.toml) lists them; when a new dependency brings its own, add them there. Never silence these lints with `#[allow]` or `#[expect]`: redesign with a grain or a channel.
+- **Test fixtures follow the same rule.** A fake the test observes or steers talks to it over channels, and a stub that keeps state is a grain.
+
+### Three kinds of grain, and no more
+
+- **Virtual**: activated on demand, loaded from and saved to a store (`host_virtual`, `host_stored`).
+- **Stateless**: one activation per request (`host_stateless`).
+- **Pinned**: started with their silo and living as long as it does (`pin`, `pin_all`, `pool`).
+
+Do not add a fourth kind, nor a variant with its own lifecycle, hosting function or engine path: no virtual grain that is never loaded or saved, no grain the engine treats specially by type, no lifecycle hook or message for one grain type only.
+
+- **System features are ordinary grains**: timers, the clock, stores, the directory, links. What one needs from the engine, every grain of its kind must get.
+- **Durability comes from the store the silo picks**, not from the kind of grain. Do not build a second mechanism to move one grain type's state.
+
+### No hardcoded settings
+
+Capacities, timeouts, attempt counts, buffer sizes, table names and limits are all configurable.
+
+- **They live in a config struct** deriving `bon::Builder` with public fields (such as `SiloConfig`), never in a `const` or a literal in the logic. Functions take the struct itself, not a trait in front of it.
+- **Defaults are literals on the builder**, as in `#[builder(default = Duration::from_secs(30))]`, not const generics.
+- **A count that may be unbounded is a `Capacity`**, never `0` or an `Option` of a number. A duration that may be absent is an `Option<Duration>`.
+- **A setting comes and goes with the behaviour it tunes**, in the same change.
 
 ## Tools and checks
 
@@ -20,12 +49,14 @@ A change is ready when `lint`, `check-fmt`, `typos`, `check-docs`, `check-embedd
 
 ## Branches and commits
 
-Write the test first. A bug fix needs no approval unless it changes core behaviour or needs something CLAUDE.md prohibits.
+Write the test first. A bug fix needs no approval unless it changes core behaviour or breaks a rule above.
 
 Conventional Commits, with `!` and a `BREAKING CHANGE` footer when an API or a behaviour breaks. The history is the changelog: put there what changed, why, and what was measured. `sweep` collects finished work; `master` is fast-forwarded to it once every check passes and the owner agrees.
 
-Each piece of parallel work has its own git worktree and branch. Worktrees share the stash list, the hooks and the machine:
+Each piece of parallel work has its own git worktree and branch.
 
-- never use a bare `git stash`, nor a rebase with autostash;
-- stop only processes you started, by their id, never by name;
-- run `cargo clean` in a worktree once its work is done, and keep its branch.
+## Documents
+
+A document holds only what the code, its rustdoc, its tests and `git log` do not say. For the rest it points to a file or a symbol, never to a line.
+
+Edit one only when its facts change, in the commit that changes them: the owner decided something, open work appeared or was finished, or a step of a plan was built. The text of a built step goes, and what still matters moves to rustdoc.

@@ -1,6 +1,6 @@
 # Reviewing teatro
 
-[CLAUDE.md](CLAUDE.md) holds the rules and [docs/decisions.md](docs/decisions.md) what was already decided: report a change that breaks either, and do not propose what a decision rejected. Formatting, spelling, banned types and lints are checked by the tasks in [mise.toml](mise.toml): do not report them.
+[HACKING.md](HACKING.md) holds the rules and [docs/decisions.md](docs/decisions.md) what was already decided: report a change that breaks either, and do not propose what a decision rejected. Formatting, spelling, banned types and lints are checked by the tasks in [mise.toml](mise.toml): do not report them.
 
 Look for what the tools cannot see:
 

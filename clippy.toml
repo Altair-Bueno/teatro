@@ -5,7 +5,7 @@ allow-dbg-in-tests = true
 allow-print-in-tests = true
 
 # Grains are the only means of exclusive access and channels the only means
-# of synchronisation (see CLAUDE.md). Interior mutability, locks and atomics
+# of synchronisation (see HACKING.md). Interior mutability, locks and atomics
 # are banned in this workspace; dependencies may use them internally.
 disallowed-types = [
   { path = "core::cell::Cell", reason = "use a grain for exclusive state" },
