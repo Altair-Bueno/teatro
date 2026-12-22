@@ -258,7 +258,7 @@ pub async fn drive<const T: usize>(tasks: Tasks<T>) -> ! {
 /// The instant `after` past `from`, rounded up to the next tick; the end of
 /// time when that is not representable.
 fn deadline(from: Instant, after: Duration) -> Instant {
-    u64::try_from(after.as_micros())
+    u64::try_from(after.as_nanos().div_ceil(1_000))
         .ok()
         .and_then(embassy_time::Duration::try_from_micros)
         .and_then(|after| from.checked_add(after))

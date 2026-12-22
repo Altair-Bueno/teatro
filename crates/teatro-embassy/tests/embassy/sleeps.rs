@@ -118,6 +118,16 @@ fn many_sleeps_end_on_time_without_a_busy_loop() {
     assert!(driven < 5 * MANY, "their driver was polled {driven} times");
 }
 
+/// The clock moves by whole milliseconds, so a sleep just longer than some
+/// of them lasts one more.
+#[test]
+fn sleeps_are_never_cut_short() {
+    run(|binding: Small| async move {
+        binding.sleep(SHORT + Duration::from_nanos(1)).await;
+        assert_eq!(binding.now(), SHORT + Duration::from_millis(1));
+    });
+}
+
 #[test]
 fn a_sleep_moved_to_another_task_ends_there() {
     run(|binding: Small| async move {
