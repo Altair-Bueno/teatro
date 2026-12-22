@@ -73,13 +73,6 @@ pub struct LinkConfig {
     /// name can send as each other.
     #[builder(into, default = Cow::Borrowed("silo"))]
     pub name: Cow<'static, str>,
-    /// How many frames from peers the silo takes in at once, each until the
-    /// mailbox of its grain took it; others wait in the NATS client. How
-    /// many requests a silo sends to one peer at once is a setting of its
-    /// cluster,
-    /// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
-    #[builder(default = Capacity::from_const(1_024))]
-    pub serving: Capacity,
     /// The largest message the silo sends, in bytes: at most the
     /// `max_payload` of the NATS servers, 1 MiB unless configured.
     #[builder(default = 1_048_576)]

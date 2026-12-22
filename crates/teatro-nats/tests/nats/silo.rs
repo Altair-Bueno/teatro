@@ -164,6 +164,8 @@ pub(crate) struct Plan {
     /// How the silo hosts its tallies, rather than as [`HostConfig`]
     /// defaults.
     pub(crate) tallies: Option<HostConfig>,
+    /// The silo's response timeout, rather than [`RESPONSE_TIMEOUT`].
+    pub(crate) response_timeout: Option<Duration>,
 }
 
 /// What the silos of a cluster share besides NATS links and reminders.
@@ -406,6 +408,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         cluster: joins,
         directory: settings,
         tallies: tally_host,
+        response_timeout,
     } = plan;
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
         .await
@@ -456,7 +459,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
-            .response_timeout(RESPONSE_TIMEOUT)
+            .response_timeout(response_timeout.unwrap_or(RESPONSE_TIMEOUT))
             .build(),
         spawner: shared::spawner(&mut boot, config()),
         tallies,

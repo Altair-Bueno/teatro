@@ -10,7 +10,6 @@ use teatro::runtime::Decode;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro_silo::Binding;
-use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
@@ -65,19 +64,25 @@ impl core::error::Error for ListenError {
 /// subscribed but not yet serving: its address is known, so that the silo's
 /// links and directory entries can name it before the silo starts. Frames
 /// that arrive earlier wait until it serves.
+///
+/// Serving, it reads every frame as it arrives, so that those waiting for
+/// room in a full grain hold up no others, and holds each until the silo
+/// [took it](teatro_silo::Client::receive). The listener sets no limit on
+/// them: calls waiting for the ingress are bounded by
+/// [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox),
+/// and one-way messages by their senders'
+/// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
 pub struct NatsListener<D> {
     nats: Nats,
     frames: Subscriber,
     me: Peer,
     codec: D,
-    serving: Capacity,
 }
 
 impl<D> fmt::Debug for NatsListener<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NatsListener")
             .field("me", &self.me)
-            .field("serving", &self.serving)
             .finish_non_exhaustive()
     }
 }
@@ -105,7 +110,6 @@ impl<D: Decode<Parcel>> NatsListener<D> {
             name: settings.name.clone(),
             incarnation: seed.mix(Domain::Incarnation, &[]),
         };
-        let serving = settings.serving;
         let frames = nats
             .subscribe(me.inbox(&settings.prefix))
             .await
@@ -116,7 +120,6 @@ impl<D: Decode<Parcel>> NatsListener<D> {
             frames,
             me,
             codec,
-            serving,
         })
     }
 
@@ -172,18 +175,16 @@ impl<D: Decode<Parcel>> NatsListener<D> {
             nats,
             mut frames,
             codec,
-            serving,
             ..
         } = self;
-        let serving = serving.limit();
         let take = |message| take(&nats, &codec, &receive, message);
         frames
             .by_ref()
             .take_until(shutdown)
-            .for_each_concurrent(serving, take)
+            .for_each_concurrent(None, take)
             .await;
         let _client_closed = frames.drain().await;
-        frames.for_each_concurrent(serving, take).await;
+        frames.for_each_concurrent(None, take).await;
     }
 }
 

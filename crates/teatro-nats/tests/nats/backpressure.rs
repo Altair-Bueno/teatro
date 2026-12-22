@@ -1,12 +1,18 @@
 use core::time::Duration;
 use std::time::Instant;
 
+use futures_util::StreamExt as _;
 use futures_util::future::join_all;
 use rstest::rstest;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::runtime::Decode as _;
+use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
+use teatro::system::Kind;
 use teatro::system::Loss;
 use teatro::system::Undeliverable;
+use teatro_nats::Parcel;
 use teatro_nats::Peer;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
@@ -208,4 +214,80 @@ async fn remote_senders_wait_for_slow_grains(#[future(awt)] nats: Option<Server>
         burst.longest_post >= Duration::from_millis(NAP),
         "{burst:?}"
     );
+}
+
+/// One-way messages held by a full tally: more than a listener used to
+/// take in at once, which was 1024.
+const HELD: u32 = 1_100;
+
+/// Longer than the test may take: how long the full tally stays busy, and
+/// how long its silo lets a message wait for room.
+const BUSY: Duration = Duration::from_secs(120);
+
+/// Frames waiting for room in a full grain do not keep its silo from
+/// reading those for an idle one.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_waiting_for_room_do_not_hold_up_others(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let test = tokio::time::timeout(Duration::from_secs(30), idle_grain_answers(&server));
+    test.await.unwrap();
+}
+
+async fn idle_grain_answers(server: &Server) {
+    let unbounded = || ClusterConfig {
+        in_flight: Capacity::Unbounded,
+        ..cluster()
+    };
+    let left = Box::pin(start(
+        server,
+        Plan {
+            cluster: Some(unbounded()),
+            ..Plan::default()
+        },
+    ))
+    .await;
+    let right = Box::pin(start(
+        server,
+        Plan {
+            hosts: true,
+            shared: Some(left.silo),
+            cluster: Some(unbounded()),
+            tallies: Some(tight()),
+            response_timeout: Some(BUSY),
+            ..Plan::default()
+        },
+    ))
+    .await;
+    // The server copies each frame to this and to the right silo's
+    // listener, in the order the left silo published them.
+    let spy = server.connect().await;
+    let mut published = spy
+        .subscribe(format!(
+            "teatro.link.{}.{:016x}.{}.{:016x}",
+            right.me.name, right.me.incarnation, left.me.name, left.me.incarnation
+        ))
+        .await
+        .unwrap();
+    spy.flush().await.unwrap();
+
+    let full = GrainId::<TallyApi>::new(1);
+    let millis = u64::try_from(BUSY.as_millis()).unwrap();
+    let posts = join_all((0..HELD).map(|_| left.client.post(&full, Nap { millis }))).await;
+    assert!(posts.iter().all(Result::is_ok));
+    let mut seen = 0;
+    while seen < HELD {
+        let message = published.next().await.unwrap();
+        let parcel: Parcel = Postcard.decode(&message.payload).unwrap();
+        let header = parcel.frame.header;
+        if header.kind == Kind::Send && header.interface == Fingerprint::interface::<TallyApi>() {
+            seen += 1;
+        }
+    }
+
+    // Published after every post, so the right silo reads it after them.
+    let bump = Bump { by: 1, failures: 0 };
+    assert_eq!(ask(left.client, 2, bump.clone()).await, Ok(1));
+    // The posts still wait: the tally has no room.
+    assert_eq!(ask(left.client, 1, bump).await, Err(CallError::Refused));
 }
