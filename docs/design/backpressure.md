@@ -15,8 +15,9 @@ A message to a full grain on another silo waits on the sender's silo, as it woul
 - **Nothing runs twice.** Only a receipt that proves a message was not queued lets it be offered again.
 - **At most `W` offered messages of one silo wait at a full grain's silo**, even over a link that loses receipts. So an offer of unknown fate frees its turn only once its leave has ended; one that certainly never arrived frees it at once. A leave starts as the message arrives, so the bound may be passed for as long as the message travelled.
 - **After a crash of the grain's silo, a queue may stand still** until the leaves of its lost offers end. Those offers end as `NoReply`, since they may have run, and what waited longer than it may ends as `Refused`.
-- **A queue holds up only senders of its grain.** A message given back frees its `in_flight` place, and offers take none. Replies and outcomes never queue. Two full grains calling each other, or a grain calling itself through another silo, wait until their deadlines, as on one silo.
-- **No message is held by nobody.** The ingress holds one given back before its `in_flight` place is freed, so that a drain of the sender's silo always sees one of the two (item 83).
+- **A queue holds up only senders of its grain.** A message given back frees its `in_flight` place, and an offer takes a turn of its grain's queue instead of one. Replies and outcomes never queue. Two full grains calling each other, or a grain calling itself through another silo, wait until their deadlines, as on one silo.
+- **A one-way message is always held by something a drain of the sender's silo waits for** (item 83): its `in_flight` place, the `Hold` of the ingress, or its turn as an offer. The ingress holds one given back before its place or turn is freed, and lets go of it only once it has a turn. A drain waits for offers as for places, until their fate is known or their loss was told.
+- **A waiting call is never dropped without an answer** while its silo runs, also when a drain ends: its caller may be on another silo. When a drain's window passes first, `Drained::cut_short` tells, as for any message waiting to be sent again.
 - **A drain or a fence is not "full".** The grain's silo then gives offered messages back as `Declined::Fenced`, as today.
 - **The silo that sent the message last holds it.** If silo B sent a call of silo A on, B queues it, and at the end tells A whether it was refused or its fate is unknown.
 - **A caller that gave up is not served.** Its call is dropped when its turn comes, unless it was already offered.
@@ -47,7 +48,7 @@ On embassy a channel holds `N` values, so at most `N` offers of a silo are out i
 
 ## Order
 
-After `Kind::NoReply` carries a `CallError` (item 61), and after the router bounds the calls of sessions that ended (item 4), since those would wait longer than today. Whichever of this and item 83 lands second keeps the rule on what holds a message.
+Build this once three others landed: `Kind::NoReply` carrying a `CallError` (item 61), drains waiting for frames a peer may still give back (item 83), and the router's bound on the calls of sessions that ended (item 4), since those would wait longer than today.
 
 ## Done when
 
