@@ -8,12 +8,17 @@
 //!
 //! - grains hosted with [`shared`] run on the runtime, on any of its threads;
 //! - grains hosted with [`local::pin`], [`local::pin_all`] or [`local::pool`]
-//!   run on the second thread. Their state need not be `Send`, and a turn that
-//!   blocks holds up only the grains there, and the silo's drain, which that
-//!   thread drives.
+//!   run on the second thread. Their state need not be `Send`, and a turn there
+//!   may block without stopping the runtime.
 //!
 //! They reach each other through their mailboxes, as any two grains of a silo
 //! do: nothing is encoded, and there is one lease and one drain.
+//!
+//! A turn that awaits a grain on the slower executor runs at that executor's
+//! speed. So a turn that blocks the second thread holds up the other grains
+//! there, every grain on the runtime that awaits one of them, and the callers
+//! of those, on other silos too. It also holds up the silo's drain, which that
+//! thread drives.
 //!
 //! Only pinned and pooled grains placed [`SiloOnly`] can run on the second
 //! thread. Virtual and stateless grains there, and pinned ones placed
@@ -21,6 +26,10 @@
 //! that are not `Send`, so the silo is no longer `Sync` and can host nothing on
 //! the runtime. Put a `Send` grain in front instead, as [`Gauge`] is for
 //! [`Sensor`]: it can be virtual, and other silos can reach it.
+//!
+//! `LocalCallInto` needs that route too, so a grain on the second thread uses
+//! [`CallInto`](teatro::CallInto) instead. The outcome goes to a grain other
+//! silos could reach, as always, so not to one placed [`SiloOnly`].
 //!
 //! For heavy work that is `Send`, or for several slow threads, use a second
 //! runtime rather than the second thread: a turn spawns the work there through
