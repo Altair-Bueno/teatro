@@ -3018,6 +3018,9 @@ pub trait KitClaimsApi {
     #[accepts]
     #[local]
     fn holder(_: Holder);
+    #[accepts]
+    #[local]
+    fn sought(_: Sought);
 }
 
 /// Take the suite's directory down, or bring it back: while down, every
@@ -3111,6 +3114,16 @@ impl Message for Holder {
     type Reply = Option<KitPeer>;
 }
 
+/// How many times silos that found no host for the counter whose encoded
+/// key is `0` asked for one that drains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sought(pub Vec<u8>);
+
+impl Message for Sought {
+    const NAME: &'static str = "kit.claims.sought";
+    type Reply = usize;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KitLeaseState {
     Held,
@@ -3144,6 +3157,8 @@ pub struct KitClaims {
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
     leases: Vec<KitLease>,
     hung: Vec<KitPeer>,
+    /// The counters looked up among the silos that drain.
+    sought: Vec<Vec<u8>>,
     down: bool,
     grace: Duration,
     presences: Vec<Presence<KitPeer>>,
@@ -3457,7 +3472,11 @@ duplicate! {
             ready(if self.down {
                 Err(NoReply)
             } else {
-                Ok(self.locate(locate.interface, locate.version, &locate.key))
+                let holder = self.locate(locate.interface, locate.version, &locate.key);
+                if locate.interface == Fingerprint::interface::<DrainingApi<CounterApi>>() {
+                    self.sought.push(locate.key);
+                }
+                Ok(holder)
             })
         }
     }
@@ -3502,6 +3521,16 @@ duplicate! {
             _: &mut C,
         ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
             ready(Ok(self.hung.contains(&asking)))
+        }
+    }
+
+    impl<C> handle_trait<Sought, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Sought(key): Sought,
+            _: &mut C,
+        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
+            ready(Ok(self.sought.iter().filter(|sought| **sought == key).count()))
         }
     }
 
@@ -4576,12 +4605,26 @@ type Gates<B> = (
 /// steer of `gates` says, when given.
 fn steered_cluster<H: Harness>(
     binding: H::Binding,
+    roles: (Role, Role),
+    idle: Option<Duration>,
+    config: ClusterConfig,
+    tuning: Tuning,
+    gates: Gates<H::Binding>,
+) -> Pair<H::Binding> {
+    wired_cluster::<H>(binding, roles, idle, config, tuning, gates, None).0
+}
+
+/// [`steered_cluster`], its silos also reaching [`THIRD`] through `third`,
+/// when given, and the wires another silo reaches them through.
+fn wired_cluster<H: Harness>(
+    binding: H::Binding,
     (left, right): (Role, Role),
     idle: Option<Duration>,
     config: ClusterConfig,
     tuning: Tuning,
     (saves, (hold, right_hold), steer, claims, spawns): Gates<H::Binding>,
-) -> Pair<H::Binding> {
+    third: Option<KitFrames<H::Binding>>,
+) -> (Pair<H::Binding>, Wires<H::Binding>) {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -4589,7 +4632,7 @@ fn steered_cluster<H: Harness>(
     let wires = Wires {
         left: to_left,
         right: to_right,
-        third: None,
+        third,
     };
     let joint = Joint {
         wires: &wires,
@@ -4624,7 +4667,7 @@ fn steered_cluster<H: Harness>(
     };
     Kit::read(l, left_frames, None);
     Kit::read(r, right_frames, steer);
-    (l, r, running)
+    ((l, r, running), wires)
 }
 
 /// Wait until `check` holds, or give up after the response timeout.
@@ -5557,6 +5600,25 @@ pub async fn senders_fail_at_once_while_the_directory_does_not_answer<H: Harness
 /// holds.
 const CRASH_LEASE: Duration = Duration::from_millis(100);
 
+/// The silo the suite's directory names as draining, of those that hosted
+/// counters.
+async fn draining_silo<B: Binding>(client: Client<Kit<B>>) -> Result<Option<KitPeer>, CallError> {
+    let interface = Fingerprint::interface::<DrainingApi<CounterApi>>();
+    directory(client, Locate::new(interface, 1, counter_key(0))).await
+}
+
+/// Wait until the directory names [`RIGHT`] as draining, and no silo that
+/// may host counters.
+async fn named_as_draining<B: Binding>(binding: &B, client: Client<Kit<B>>) {
+    let named = eventually(binding, || async {
+        let interface = Fingerprint::interface::<CounterApi>();
+        let hosts = directory(client, Locate::new(interface, 1, counter_key(0))).await;
+        hosts == Ok(None) && draining_silo(client).await == Ok(Some(RIGHT))
+    })
+    .await;
+    assert!(named, "the directory never named the silo as draining");
+}
+
 /// Once the directory forgot the only host of a grain, cut off from it for
 /// a whole lease, senders to that grain fail at once, whether the silo was
 /// `draining` as it was cut off or not. The directory names it as draining
@@ -5579,12 +5641,11 @@ async fn forgotten<H: Harness>(binding: H::Binding, draining: bool) {
         .await;
     assert!(sent.is_ok(), "the message was refused");
     let crashing = async {
-        binding.sleep(CRASH_LEASE / 5).await;
-        let interface = Fingerprint::interface::<DrainingApi<CounterApi>>();
-        assert_eq!(
-            directory(left, Locate::new(interface, 1, counter_key(73))).await,
-            Ok(draining.then_some(RIGHT))
-        );
+        if draining {
+            named_as_draining(&binding, left).await;
+        } else {
+            assert_eq!(draining_silo(left).await, Ok(None));
+        }
         assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
         let forgotten = eventually(&binding, || async {
             directory(left, Leases).await == Ok(1)
@@ -5668,7 +5729,7 @@ pub async fn new_callers_of_a_draining_last_host_fail_only_at_the_deadline<H: Ha
     let grain = GrainId::<CounterApi>::new(76);
     let (((added, called), (posted, sent)), ()) = join(
         async {
-            binding.sleep(RETIRING / 4).await;
+            named_as_draining(&binding, left).await;
             join(
                 timed(&binding, ask::<_, CounterApi, _>(left, 75, Add(1))),
                 timed(&binding, left.post_local(&grain, Add(1))),
@@ -5691,40 +5752,234 @@ pub async fn new_callers_of_a_draining_last_host_fail_only_at_the_deadline<H: Ha
     }
 }
 
-/// A sender waiting for a grain it never reached while the grain's only
-/// host drains fails once that silo left the directory, at its next retry,
-/// rather than at its message's deadline.
-pub async fn new_callers_of_a_draining_last_host_fail_once_it_left<H: Harness>(
-    binding: H::Binding,
-) {
+/// [`LEFT`], hosting no counter, and [`RIGHT`], their only host, whose
+/// drain lasts until the scenario lets the save of counter [`HELD`] go.
+struct LastHost<B: Binding> {
+    pair: Pair<B>,
+    gated: Gated<B>,
+    config: ClusterConfig,
+    wires: Wires<B>,
+    /// What [`LEFT`] sends to [`THIRD`].
+    third: KitInbox<B>,
+}
+
+fn last_host<H: Harness>(binding: H::Binding) -> LastHost<H::Binding> {
     let config = ClusterConfig::builder()
         .fenced_retry(Duration::from_millis(20))
         .build();
-    let (left, right, running) =
-        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let (left, right) = (Client::new(left), Client::new(right));
-    advertised(&binding, left).await;
-    let busy = Busy { duration: RETIRING };
-    let sent = right
-        .post_local(&GrainId::<CounterApi>::new(77), busy)
-        .await;
-    assert!(sent.is_ok(), "the message was refused");
-    let ((added, waited), ()) = join(
-        async {
-            binding.sleep(RETIRING / 4).await;
-            timed(&binding, ask::<_, CounterApi, _>(left, 78, Add(1))).await
-        },
-        drain_fully(&running),
-    )
-    .await;
-    assert_eq!(added, Err(CallError::Refused));
-    assert!(
-        waited >= RETIRING / 2,
-        "the caller gave up after {waited:?}, while the silo drained"
+    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (to_third, third) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gate = SaveGate {
+        entered,
+        release: released,
+    };
+    let (pair, wires) = wired_cluster::<H>(
+        binding,
+        (Role::Remote, Role::Host),
+        None,
+        config.clone(),
+        Tuning::LOOSE,
+        (Some(gate), (None, None), None, None, None),
+        Some(to_third),
     );
+    LastHost {
+        pair,
+        gated: (entering, release),
+        config,
+        wires,
+        third,
+    }
+}
+
+/// Wait until a sender to each counter in `keys` found no host for it and
+/// asked for a silo that drains, from now on.
+async fn sought_again<B: Binding>(binding: &B, client: Client<Kit<B>>, keys: [u32; 2]) {
+    let asked = async |key| directory(client, Sought(counter_key(key))).await.ok();
+    let mut before = Vec::new();
+    for key in keys {
+        before.push((key, asked(key).await));
+    }
+    for (key, before) in before {
+        assert!(
+            eventually(binding, || async { asked(key).await > before }).await,
+            "no sender to {key} asked for a silo that drains"
+        );
+    }
+}
+
+/// What `sending` answers, started once the directory names [`RIGHT`] as
+/// draining. That silo leaves only once the senders to the counters `keys`
+/// asked whether one drains, and `then` runs once they asked again after
+/// it left.
+async fn outlive_a_drain<B: Binding + SpawnLocal, F: Future>(
+    binding: &B,
+    (left, right, running): Pair<B>,
+    (mut entering, release): Gated<B>,
+    keys: [u32; 2],
+    sending: F,
+    then: impl AsyncFnOnce(),
+) -> F::Output {
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(binding, left).await;
+    let held = GrainId::<CounterApi>::new(HELD);
+    assert!(right.post_local(&held, Add(1)).await.is_ok());
+    assert_eq!(B::Channels::recv(&mut entering).await, Some(HELD));
+    let (leave, mut left_it) = B::Channels::channel(Capacity::ONE);
+    let draining = async {
+        drain_fully(&running).await;
+        let _scenario_gone = B::Channels::try_send(&leave, ());
+    };
+    let waiting = async {
+        named_as_draining(binding, left).await;
+        let watching = async {
+            sought_again(binding, left, keys).await;
+            drop(release);
+            assert_eq!(B::Channels::recv(&mut left_it).await, Some(()));
+            assert_eq!(draining_silo(left).await, Ok(None));
+            sought_again(binding, left, keys).await;
+            then().await;
+        };
+        join(sending, watching).await.0
+    };
+    join(draining, waiting).await.1
+}
+
+/// Senders told to wait while the only host of their grain drained keep
+/// waiting for a host once that silo left the directory, and fail only at
+/// their message's deadline.
+pub async fn senders_waiting_out_a_drain_fail_only_at_the_deadline<H: Harness>(
+    binding: H::Binding,
+) {
+    let LastHost { pair, gated, .. } = last_host::<H>(binding.clone());
+    let left = Client::new(pair.0);
+    let (called, told) = (77, 78);
+    let grain = GrainId::<CounterApi>::new(told);
+    let sending = join(
+        timed(&binding, ask::<_, CounterApi, _>(left, called, Add(1))),
+        timed(&binding, left.post_local(&grain, Add(1))),
+    );
+    let ((added, asking), (posted, telling)) =
+        outlive_a_drain(&binding, pair, gated, [called, told], sending, async || {}).await;
+    assert_eq!(added, Err(CallError::Refused));
+    assert_eq!(
+        posted.map_err(teatro::Undelivered::into_message),
+        Err(Add(1))
+    );
+    for waited in [asking, telling] {
+        assert!(
+            waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
+            "a sender gave up after {waited:?}"
+        );
+    }
+}
+
+/// Messages told to wait while the only host of their grain drained reach,
+/// once each, a silo that starts hosting it only after that one left.
+pub async fn messages_waiting_out_a_drain_reach_the_next_host_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let LastHost {
+        pair,
+        gated,
+        config,
+        wires,
+        third,
+    } = last_host::<H>(binding.clone());
+    let silo = pair.0;
+    let left = Client::new(silo);
+    let (called, told) = (80, 81);
+    let grain = GrainId::<CounterApi>::new(told);
+    let sending = join(
+        ask::<_, CounterApi, _>(left, called, Add(1)),
+        left.post_local(&grain, Add(1)),
+    );
+    let starting = async || {
+        let joint = Joint {
+            wires: &wires,
+            seed: H::seed(),
+            config,
+            tuning: Tuning::LOOSE,
+            hold: None,
+        };
+        let gates = (None, None, None);
+        let (next, boot) = Kit::member(
+            binding.clone(),
+            THIRD,
+            Role::Host,
+            None,
+            Some(silo),
+            &joint,
+            gates,
+        );
+        assert!(
+            boot.start(next).is_ok(),
+            "the binding refused a suite grain"
+        );
+        Kit::read(next, third, None);
+    };
+    let (added, posted) =
+        outlive_a_drain(&binding, pair, gated, [called, told], sending, starting).await;
+    assert_eq!(added, Ok(1));
+    assert!(posted.is_ok(), "the message was handed back");
+    assert!(eventually(&binding, || async { count(left, told).await == Ok(1) }).await);
+    assert_eq!(count(left, called).await, Ok(1));
+}
+
+/// How long a call from [`LEFT`] waits, whose frame [`RIGHT`], the only
+/// host of its grain, declined as `why` before it left the directory. It
+/// gets no reply.
+async fn declined_by_a_host_that_left<H: Harness>(binding: H::Binding, why: Declined) -> Duration {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(20))
+        .build();
+    let (silo, mut to_right, _to_third) =
+        watched_in::<H>(binding.clone(), config, Tuning::LOOSE, (None, None, None));
+    let left = Client::new(silo);
+    let key = BUS + 1;
+    let claim = Claim::new(Fingerprint::interface::<MeterApi>(), counter_key(key));
+    let claimed = left
+        .request_local(&GrainId::<KitClaimsApi>::new(RIGHT), claim)
+        .await
+        .ok();
+    assert_eq!(reply(claimed).await, Ok(Ok(())));
+    let declining = async {
+        let Some((_, receipt)) = <H::Binding as Binding>::Channels::recv(&mut to_right).await
+        else {
+            unreachable!("the silo outlives the scenario");
+        };
+        assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Err(why));
+    };
+    let asked = timed(&binding, ask::<_, MeterApi, _>(left, key, Measure));
+    let ((measured, waited), ()) = join(asked, declining).await;
+    assert_eq!(measured, Err(CallError::NoReply));
+    waited
+}
+
+/// A call whose frame a draining silo declined, as it knew no other host,
+/// waits for one until its deadline, even when that silo left before the
+/// frame is sent again.
+pub async fn calls_a_draining_silo_declined_wait_until_their_deadline<H: Harness>(
+    binding: H::Binding,
+) {
+    let why = Declined::Fenced(Duration::ZERO);
+    let waited = declined_by_a_host_that_left::<H>(binding, why).await;
     assert!(
-        waited < RESPONSE_TIMEOUT / 2 + RETIRING,
-        "the caller waited {waited:?}, long after the silo left"
+        waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
+        "the caller gave up after {waited:?}"
+    );
+}
+
+/// A call whose frame a fenced silo declined fails well before its
+/// deadline once the directory names no host for its grain: no drain is
+/// known to be in progress.
+pub async fn calls_a_fenced_silo_declined_fail_once_it_left<H: Harness>(binding: H::Binding) {
+    let why = Declined::Fenced(Duration::from_millis(1));
+    let waited = declined_by_a_host_that_left::<H>(binding, why).await;
+    assert!(
+        waited < RESPONSE_TIMEOUT / 2,
+        "the caller waited {waited:?}"
     );
 }
 
@@ -10708,7 +10963,10 @@ macro_rules! conformance_tests {
             one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it,
             callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline,
             new_callers_of_a_draining_last_host_fail_only_at_the_deadline,
-            new_callers_of_a_draining_last_host_fail_once_it_left,
+            senders_waiting_out_a_drain_fail_only_at_the_deadline,
+            messages_waiting_out_a_drain_reach_the_next_host_once,
+            calls_a_draining_silo_declined_wait_until_their_deadline,
+            calls_a_fenced_silo_declined_fail_once_it_left,
             new_callers_of_a_drained_last_host_fail_at_once,
             senders_to_grains_nothing_ever_hosted_fail_at_once,
             frames_from_peers_to_grains_nothing_hosts_are_declined_at_once,

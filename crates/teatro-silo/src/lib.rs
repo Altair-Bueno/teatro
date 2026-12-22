@@ -79,11 +79,13 @@
 //! for an activation still retiring are taken in and sent on, in order,
 //! once it ended, when they can cross to another silo; the senders of
 //! others, such as outcomes, wait for it to end and are told where the
-//! grain lives next. Senders on the draining silo wait until their deadline
-//! when no other silo may host the grain; those on other silos wait as long,
-//! but only until the draining silo left the directory, and fail at once
-//! from then on, as for any grain no silo hosts. A standalone silo hands
-//! them back undelivered. Pinned
+//! grain lives next. While the only silos that may have hosted a grain
+//! drain, its senders on every silo ask again for a host until their
+//! message's deadline, also once those silos left the directory: a silo
+//! that starts hosting the grain meanwhile, such as the same one restarted,
+//! gets the message. A message first sent after they left fails at once, as
+//! for any grain no silo hosts. A standalone silo hands messages back
+//! undelivered. Pinned
 //! and stateless grains keep running, so stores stay reachable for the
 //! last saves. Stop the executor once the drain returns: by then what it
 //! took in has left the silo.

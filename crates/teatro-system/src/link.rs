@@ -220,6 +220,8 @@ pub enum Fate {
     /// The peer is fenced: it could not renew its lease, and serves nothing
     /// new until another silo took over the grain the frame names, or until
     /// it renewed its lease. Its claims lapse this long after it answered.
+    /// Zero says instead that it knew no silo hosting the grain because of
+    /// a drain: a request waits for a host until its time runs out.
     Fenced(Duration),
 }
 
@@ -487,16 +489,20 @@ impl<P: 'static> Message for Undeliverable<P> {
 }
 
 /// A request this silo sent that a fenced peer refused, once that peer's
-/// claims lapsed: the silo delivers it again wherever its grain lives now,
-/// asking the directory afresh, without counting a forward, and answers the
-/// silo that sent it first. It waits and asks again while the directory
-/// still names a silo that refuses it, until the frame's time runs out.
+/// claims lapsed, or that never reached its peer: the silo delivers it again
+/// wherever its grain lives now, asking the directory afresh, without counting
+/// a forward, and answers the silo that sent it first. It waits and asks again
+/// while the directory still names a silo that refuses it, until the frame's
+/// time runs out.
 #[derive(Debug)]
 pub struct Retry<B, P> {
     /// The peer that refused the frame.
     pub from: P,
     /// The frame, with what is left of its time.
     pub frame: Frame<B, P>,
+    /// Whether the peer refused it because of a drain: the silo then waits
+    /// for a host while the directory names none, too.
+    pub drained: bool,
 }
 
 impl<B: 'static, P: 'static> Message for Retry<B, P> {

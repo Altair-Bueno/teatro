@@ -123,10 +123,11 @@ pub trait ActivatorApi<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInter
 /// end; it waits for the directory to say where the grain lives, and is
 /// told to ask again while no other silo may host it. It is also told so
 /// while the only silos that may have hosted the grain are other ones that
-/// drain, until they left the directory.
-/// `reply` is dropped unanswered when the message can go nowhere, as on a
-/// drained standalone silo, or when the directory names no silo that may
-/// host the grain, nor one that drains, or does not answer.
+/// drain. `reply` is dropped unanswered when the message can go nowhere, as
+/// on a drained standalone silo, or when the directory names no silo that
+/// may host the grain, nor one that drains, or does not answer: a sender
+/// told of a drain before keeps asking even then, until its message's
+/// deadline, and any other fails at once.
 #[derive(Message)]
 #[message(name = "_teatro.activator.resolve", reply = ())]
 pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
@@ -683,10 +684,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         parked.push(reply);
     }
 
-    /// Tell `reply` that no silo takes its message yet, so that it asks
-    /// again.
+    /// Tell `reply` that no silo takes its message yet because of a drain,
+    /// so that it asks again until its deadline.
     fn ask_again(reply: &Resolver<I, S, Q>) {
-        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Fenced(Duration::ZERO));
+        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Draining);
     }
 
     /// Ask the directory where `key` lives, for the senders `parked`, an
@@ -881,10 +882,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// Act on the directory's answer about `key`. While it names no silo
     /// that may host the grain, but one that drains, the senders waiting
     /// for it are told to ask again, so that they wait for a host until
-    /// that silo left the directory or their message's deadline passed.
-    /// They are dropped, and so fail at once, when it names none that
-    /// drains either, names this silo, which may not run the grain, or did
-    /// not answer.
+    /// their message's deadline, even once that silo left the directory.
+    /// They are dropped when it names none that drains either, names this
+    /// silo, which may not run the grain, or did not answer: those not told
+    /// of a drain before fail at once.
     fn settle(
         &mut self,
         silo: &'static S,

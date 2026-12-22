@@ -395,7 +395,7 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
 
 /// Where an activator sends a sender: to the mailbox of an activation on
 /// this silo, or to the peer that holds the grain; or nowhere yet, as the
-/// silo is fenced, or drains while no other silo may host the grain.
+/// silo is fenced, or the only silos that may have hosted the grain drain.
 pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>::Request> {
     /// The mailbox of an activation on this silo.
     Local(Mailbox<I, S, R>),
@@ -403,12 +403,14 @@ pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>
     Remote(PeerOf<S>),
     /// The silo is fenced, and claims no grain until it renewed its lease:
     /// another silo may take the grain over once its claims lapse, this
-    /// long from now. A draining silo answers zero while no other silo may
-    /// host the grain yet, or while too many senders wait for it already,
-    /// and any silo answers zero while no silo may host the grain but one
-    /// that may have hosted it still drains: the sender asks again after
-    /// the silo's fenced retry.
+    /// long from now.
     Fenced(Duration),
+    /// No silo may host the grain, but one that may have hosted it drains;
+    /// or this silo drains, and knows no other that may host the grain, or
+    /// too many senders wait for it already. The sender asks again after
+    /// the silo's fenced retry, and keeps asking until its message's
+    /// deadline, even when no silo drains any more.
+    Draining,
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
@@ -417,6 +419,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
             Self::Local(_) => f.write_str("Local"),
             Self::Remote(peer) => f.debug_tuple("Remote").field(peer).finish(),
             Self::Fenced(lapse_in) => f.debug_tuple("Fenced").field(lapse_in).finish(),
+            Self::Draining => f.write_str("Draining"),
         }
     }
 }

@@ -1154,7 +1154,8 @@ pub enum Declined {
     Busy,
     /// The silo is fenced and claims nothing until it renewed its lease;
     /// its claims lapse this long from now, when another silo may take the
-    /// grain over. The peer learns it is
+    /// grain over. Zero when no silo hosts the grain because of a drain
+    /// instead. The peer learns it is
     /// [fenced](teatro::system::Fate::Fenced) and sends the frame again
     /// once the claims lapsed.
     Fenced(Duration),

@@ -277,7 +277,9 @@ macro_rules! delivery {
                 Remote(PeerOf<S>, J::Key, T),
                 /// The silo is fenced, and claims the grain `J::Key` no
                 /// more until it renewed its lease; its claims lapse this
-                /// long from now.
+                /// long from now, never zero. Zero when no silo hosts the
+                /// grain because of a drain instead: a peer told so waits
+                /// for a host until the value's deadline.
                 Fenced(Duration, J::Key, T),
             }
 
@@ -301,8 +303,12 @@ macro_rules! delivery {
             /// holds the grain. While the silo is fenced, it waits as
             /// `patience` says until then, or hands `value` back at once;
             /// a [hasty](Patience::Hasty) delivery waits for no room
-            /// either. Unless `fresh`, it trusts where the activator
-            /// remembers the grain to live. Only a value that `crosses` to
+            /// either. Once told that no silo hosts the grain because of a
+            /// drain, it notes so in `drained`, and from then on, or when
+            /// `drained` says so already, a grain no silo hosts is waited
+            /// for in the same way, even after the drain. Unless `fresh`,
+            /// it trusts where the activator remembers the grain to live.
+            /// Only a value that `crosses` to
             /// another silo once wrapped is taken in for an activation
             /// retiring from a draining silo, to be handed on to the
             /// grain's next silo; any other waits for that activation to
@@ -320,6 +326,7 @@ macro_rules! delivery {
                 fresh: bool,
                 crosses: bool,
                 patience: Patience,
+                drained: &mut bool,
                 wrap: impl FnOnce(J::Key, T) -> Envelope<J, S, R>,
             ) -> Result<(), Refusal<J, S, T>>
             where
@@ -363,11 +370,22 @@ macro_rules! delivery {
                 let mut attempts = silo.config().resolve_attempts.get();
                 loop {
                     let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, (fresh, crosses)).await;
+                    *drained |= matches!(resolved, Some(Resolved::Draining));
                     let mailbox = match resolved {
-                        None => return Err(Refusal::Refused(value)),
+                        None if !*drained => return Err(Refusal::Refused(value)),
+                        None | Some(Resolved::Draining) => {
+                            if patience != Patience::Wait {
+                                return Err(Refusal::Fenced(Duration::ZERO, key, value));
+                            }
+                            if !wait_out(silo, Duration::ZERO, until).await {
+                                return Err(Refusal::Refused(value));
+                            }
+                            fresh = true;
+                            continue;
+                        }
                         Some(Resolved::Remote(peer)) => return Err(Refusal::Remote(peer, key, value)),
                         Some(Resolved::Fenced(lapse_in)) if patience != Patience::Wait => {
-                            return Err(Refusal::Fenced(lapse_in, key, value));
+                            return Err(Refusal::Fenced(lapse_in.max(Duration::from_nanos(1)), key, value));
                         }
                         Some(Resolved::Fenced(lapse_in)) => {
                             if !wait_out(silo, lapse_in, until).await {
@@ -425,6 +443,7 @@ macro_rules! delivery {
                     false,
                     false,
                     Patience::Wait,
+                    &mut false,
                     move |key, value| wrap(key, value).into_mailbox(),
                 )
                 .await;
@@ -460,6 +479,7 @@ macro_rules! delivery {
                     false,
                     false,
                     Patience::Wait,
+                    &mut false,
                     |key, request| Envelope::<J, S, Mail<J, S>>::request(key, request, None),
                 )
                 .await;
@@ -510,6 +530,7 @@ macro_rules! delivery {
                     fresh,
                     crosses,
                     Patience::Hasty,
+                    &mut false,
                     |key, (request, sink)| Envelope::new(key, S::mail(request), sink, None).caused(None),
                 )
                 .await;
@@ -619,6 +640,7 @@ macro_rules! delivery {
                         true,
                         true,
                         Patience::Wait,
+                        &mut false,
                         |_, envelope| envelope,
                     )
                     .await;
@@ -1134,9 +1156,12 @@ macro_rules! delivery {
                 $($routed)*
                 $($forward)*
             {
-                deliver_to(silo, routed::<J, S>, key, value, deadline, false, false, Patience::Wait, move |key, value| {
-                    wrap(key, value).into_mailbox()
-                })
+                async move {
+                    deliver_to(silo, routed::<J, S>, key, value, deadline, false, false, Patience::Wait, &mut false, move |key, value| {
+                        wrap(key, value).into_mailbox()
+                    })
+                    .await
+                }
             }
 
 
@@ -1164,6 +1189,7 @@ macro_rules! delivery {
                 let until = until(silo, terms.deadline);
                 let mut key = key;
                 let mut value = (msg, sink);
+                let mut drained = false;
                 loop {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
@@ -1174,6 +1200,7 @@ macro_rules! delivery {
                         false,
                         true,
                         Patience::Wait,
+                        &mut drained,
                         |key, (msg, sink)| {
                             Envelope::message(key, msg, sink, terms.deadline).into_mailbox()
                         },
@@ -1383,6 +1410,7 @@ macro_rules! delivery {
                 let until = until(silo, deadline);
                 let mut key = key;
                 let mut value = (mail, Sink::calling(sender, answered::<S>));
+                let mut drained = false;
                 loop {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
@@ -1393,6 +1421,7 @@ macro_rules! delivery {
                         false,
                         true,
                         Patience::Wait,
+                        &mut drained,
                         |key, (mail, sink)| Envelope::new(key, mail, sink, deadline).caused(Some(M::NAME)),
                     )
                     .await;
@@ -1467,8 +1496,9 @@ macro_rules! delivery {
                 }
             }
 
-            /// Deliver `frame` again, a request that the fenced peer `from`
-            /// refused, or that never reached it, once `wait` passed, or the
+            /// Deliver `frame` again, a request that the peer `from` refused,
+            /// being fenced or, when `wait` is zero, because of a drain, or
+            /// that never reached it, once `wait` passed, or the
             /// silo's [`fenced_retry`](crate::ClusterConfig::fenced_retry)
             /// if that is longer: through the silo's ingress, wherever its
             /// grain lives then. A frame whose time runs out first is given
@@ -1488,6 +1518,7 @@ macro_rules! delivery {
                 let Some((me, floor)) = silo.network().map(|network| (network.me.clone(), network.fenced_retry)) else {
                     return;
                 };
+                let drained = loss == crate::cluster::Loss::Fenced && wait.is_zero();
                 let wait = wait.max(floor);
                 silo.binding().sleep(wait).await;
                 let header = frame.header;
@@ -1495,7 +1526,7 @@ macro_rules! delivery {
                 let ingress = crate::cluster::ingress::<S>;
                 match (frame.aged(wait), header.kind) {
                     (Some(frame), _) => {
-                        let retry = Retry { from, frame };
+                        let retry = Retry { from, frame, drained };
                         let _ingress_full = to_pinned(silo, ingress, (), retry, None, internal).await;
                     }
                     (None, Kind::Call(id)) => {
