@@ -9895,8 +9895,7 @@ pub async fn replies_to_other_silos_while_the_spawner_is_full_are_answered<H: Ha
 
 /// A call from another silo to an interface this silo does not serve is
 /// answered with no reply at once, even while the silo's spawner has no
-/// room. Open: the answer goes through the spawner, which refuses it, and
-/// the caller waits until its own timeout.
+/// room.
 pub async fn calls_refused_while_the_spawner_is_full_are_answered<H: Harness>(binding: H::Binding) {
     let tuning = Tuning {
         tight: Tight {
