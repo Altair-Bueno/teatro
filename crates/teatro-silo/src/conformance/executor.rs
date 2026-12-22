@@ -24,29 +24,45 @@ use teatro::system::Enlist;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
+use teatro::system::Unsubscribe;
 
 use super::Add;
 use super::CounterApi;
+use super::FENCED;
+use super::Hang;
 use super::Harness;
 use super::Heard;
 use super::Kit;
+use super::LOST;
 use super::LastReport;
 use super::Listen;
+use super::Mishap;
+use super::NEVER_RECEIVED;
+use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
+use super::RIGHT;
 use super::Role;
 use super::SpawnGate;
 use super::Steer;
 use super::Survey;
+use super::Tallied;
+use super::TallyApi;
 use super::TickCounters;
 use super::TickLayout;
 use super::Ticks;
 use super::Tight;
 use super::Tuning;
+use super::UNDECODABLE;
+use super::UNSERVED;
+use super::UNWRITABLE;
 use super::advertised;
 use super::ask;
 use super::cluster;
 use super::count;
+use super::directory;
 use super::eventually;
+use super::handing_over;
+use super::hold_the_spawner;
 use super::steered_cluster;
 use super::tick;
 use crate::Binding;
@@ -55,10 +71,12 @@ use crate::Channels;
 use crate::Client;
 use crate::ClusterConfig;
 use crate::DrainConfig;
+use crate::FanoutApi;
 use crate::HostConfig;
 use crate::LocalDriver;
 use crate::LocalTask;
 use crate::SpawnLocal;
+use crate::topic::Spread;
 
 /// How many tasks a [`Narrow`] binding queues.
 const ROOM: usize = 4;
@@ -446,6 +464,245 @@ pub async fn items_a_full_spawner_has_no_room_for_are_delivered_once<H: Harness>
     for key in 100..106 {
         assert_eq!(count(client, key).await, Ok(3), "counter {key}");
     }
+}
+
+/// Wait until the suite's silos told their undelivered hooks of one item
+/// given up, counted in counter `tally`, and assert that they told them of
+/// nothing else.
+async fn reported<B: Binding + SpawnLocal>(binding: &B, right: Client<Kit<B>>, tally: u32) {
+    assert!(
+        eventually(binding, || async { count(right, tally).await == Ok(1) }).await,
+        "counter {tally} counts {:?}",
+        count(right, tally).await
+    );
+    for other in [UNSERVED, UNDECODABLE, REFUSED, NEVER_RECEIVED, LOST] {
+        let expected = u32::from(other == tally);
+        assert_eq!(count(right, other).await, Ok(expected), "counter {other}");
+    }
+}
+
+/// An item the spawner takes no task for is reported once, as refused.
+pub async fn items_the_spawner_takes_no_task_for_are_reported_refused<H: Harness>(
+    binding: H::Binding,
+) {
+    let patience = Duration::from_millis(10);
+    let (right, (holds, release), mut held) =
+        crowded::<H>(binding.clone(), 100..101, patience).await;
+    let client = Client::new(right);
+    // Activated while the spawner still starts activations.
+    for tally in [UNSERVED, UNDECODABLE, REFUSED, NEVER_RECEIVED, LOST] {
+        assert_eq!(count(client, tally).await, Ok(0));
+    }
+    hold_the_spawner(right, &holds, &mut held).await;
+    tick(client, 21, 3).await;
+    reported(&binding, client, REFUSED).await;
+    let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
+    assert_eq!(count(client, 100).await, Ok(0));
+}
+
+/// Offer an item from `LEFT` to the counters' [`TickCounters`] grain on
+/// `RIGHT`, laid out as `ticks` says, each attempt meeting the next of
+/// `mishaps`, and assert that it is reported once, in `tally`.
+async fn missed_by_subscribers<H: Harness>(
+    binding: H::Binding,
+    ticks: TickLayout,
+    mishaps: &[Mishap],
+    tally: u32,
+) {
+    let (left, right, plan, _seen) = handing_over::<H>(binding.clone(), ticks, mishaps.len()).await;
+    for mishap in mishaps {
+        assert!(<H::Binding as Binding>::Channels::try_send(&plan, *mishap).is_ok());
+    }
+    tick(left, 21, 3).await;
+    reported(&binding, right, tally).await;
+    assert_eq!(count(right, 61).await, Ok(0));
+}
+
+/// Offer an item from the [`TickCounters`] grain on `LEFT` to counter 61 on
+/// `RIGHT`, each attempt meeting the next of `mishaps`, and assert that it
+/// is reported once, in `tally`.
+async fn missed_by_a_subscriber<H: Harness>(binding: H::Binding, mishaps: &[Mishap], tally: u32) {
+    let (plan, plans) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (seen, _seen) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let steer = Steer {
+        interface: Fingerprint::interface::<CounterApi>(),
+        plans,
+        seen,
+    };
+    let tuning = Tuning {
+        delivery_attempts: Capacity::from_const(mishaps.len()),
+        ..Tuning::LOOSE
+    };
+    let (left, right, _running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        (None, (None, None), Some(steer), None, None),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    // The first silo to call the grain keeping the subscribers holds it.
+    let nobody = Unsubscribe { subscriber: 0 };
+    let settled = left
+        .request_local(&GrainId::<TickCounters>::new(21), nobody)
+        .await;
+    assert!(settled.is_ok(), "the subscribers' grain was not reached");
+    if let Ok(settled) = settled {
+        assert_eq!(settled.reply().await, Ok(()));
+    }
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, 61, Listen { stream: 21 }).await,
+        Ok(true)
+    );
+    for mishap in mishaps {
+        assert!(<H::Binding as Binding>::Channels::try_send(&plan, *mishap).is_ok());
+    }
+    tick(left, 21, 3).await;
+    reported(&binding, right, tally).await;
+    assert_eq!(count(right, 61).await, Ok(0));
+}
+
+/// An item that the silo hosting the subscribers of a type, unknown to the
+/// publishing silo, declines at every attempt is reported once, as refused.
+pub async fn items_an_unknown_type_declines_are_reported_refused<H: Harness>(binding: H::Binding) {
+    let ticks = TickLayout::SubscribersUnknownLeft;
+    missed_by_subscribers::<H>(binding, ticks, &[Mishap::Refuse; 2], REFUSED).await;
+}
+
+/// [`items_an_unknown_type_declines_are_reported_refused`], for a type the
+/// publishing silo knows but does not host.
+pub async fn items_a_remote_type_declines_are_reported_refused<H: Harness>(binding: H::Binding) {
+    let ticks = TickLayout::SubscribersRight;
+    missed_by_subscribers::<H>(binding, ticks, &[Mishap::Refuse; 2], REFUSED).await;
+}
+
+/// An item that the silo of a subscriber declines at every attempt is
+/// reported once, as refused.
+pub async fn items_a_subscriber_declines_are_reported_refused<H: Harness>(binding: H::Binding) {
+    missed_by_a_subscriber::<H>(binding, &[Mishap::Refuse; 2], REFUSED).await;
+}
+
+/// An item for a type unknown to the publishing silo is reported once, as
+/// lost, when any attempt may have delivered it, whatever stopped the last.
+pub async fn items_that_may_have_reached_an_unknown_type_are_reported_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    let mishaps = [Mishap::Lose, Mishap::Refuse];
+    let ticks = TickLayout::SubscribersUnknownLeft;
+    missed_by_subscribers::<H>(binding, ticks, &mishaps, NEVER_RECEIVED).await;
+}
+
+/// [`items_that_may_have_reached_an_unknown_type_are_reported_lost`], for a
+/// type the publishing silo knows but does not host.
+pub async fn items_that_may_have_reached_a_remote_type_are_reported_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    let mishaps = [Mishap::Lose, Mishap::Refuse];
+    let ticks = TickLayout::SubscribersRight;
+    missed_by_subscribers::<H>(binding, ticks, &mishaps, NEVER_RECEIVED).await;
+}
+
+/// An item for one subscriber is reported once, as lost, when any attempt
+/// may have delivered it, whatever stopped the last.
+pub async fn items_that_may_have_reached_a_subscriber_are_reported_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    let mishaps = [Mishap::Lose, Mishap::Refuse];
+    missed_by_a_subscriber::<H>(binding, &mishaps, NEVER_RECEIVED).await;
+}
+
+/// The suite's cluster, every silo hosting [`TickCounters`] that no fanout
+/// knows and offering items once, with counter 61 on `RIGHT` listening to
+/// stream 21: a client of `RIGHT`, where all of them live.
+async fn unknown_everywhere<H: Harness>(binding: H::Binding) -> Client<Kit<H::Binding>> {
+    let tuning = Tuning {
+        ticks: TickLayout::SubscribersUnknown,
+        delivery_attempts: Capacity::ONE,
+        ..Tuning::LOOSE
+    };
+    let (_left, right, _running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        (None, (None, None), None, None, None),
+    );
+    let right = Client::new(right);
+    advertised(&binding, right).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, 61, Listen { stream: 21 }).await,
+        Ok(true)
+    );
+    right
+}
+
+/// An item that must cross encoded, as its type is unknown to the fanout,
+/// but cannot be encoded is reported once, as such.
+pub async fn items_that_cannot_be_encoded_are_reported<H: Harness>(binding: H::Binding) {
+    let right = unknown_everywhere::<H>(binding.clone()).await;
+    tick(right, 21, UNWRITABLE).await;
+    reported(&binding, right, UNDECODABLE).await;
+    assert_eq!(count(right, 61).await, Ok(0));
+}
+
+/// Subscribers of a type that the publishing silo hosts, but its fanout
+/// does not know, hear items as they would if another silo hosted them.
+pub async fn hosted_subscribers_the_fanout_does_not_know_hear_items<H: Harness>(
+    binding: H::Binding,
+) {
+    let right = unknown_everywhere::<H>(binding.clone()).await;
+    tick(right, 21, 3).await;
+    assert!(
+        eventually(&binding, || async { count(right, 61).await == Ok(3) }).await,
+        "{:?}",
+        count(right, 61).await
+    );
+    // The one attempt is reported lost once its reply is this late.
+    binding.sleep(RESPONSE_TIMEOUT * 2).await;
+    for tally in [UNSERVED, UNDECODABLE, REFUSED, NEVER_RECEIVED, LOST] {
+        assert_eq!(count(right, tally).await, Ok(0), "counter {tally}");
+    }
+    assert_eq!(count(right, 61).await, Ok(3));
+}
+
+/// An item given up because the silo of the grain that missed it stays
+/// fenced is reported once, as fenced.
+pub async fn items_a_fence_holds_back_are_reported_fenced<H: Harness>(binding: H::Binding) {
+    let tuning = Tuning {
+        delivery_attempts: Capacity::ONE,
+        ..Tuning::LOOSE
+    };
+    let (left, right, running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        (None, (None, None), None, None, None),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    running.fencer().fence();
+    let spread = Spread::<Ticks> {
+        item: 3,
+        types: alloc::vec![SubscriberType::of::<Ticks, CounterApi, Heard>()],
+    };
+    let spread = right
+        .request_local(&GrainId::<FanoutApi<Ticks>>::new(21), spread)
+        .await;
+    assert_eq!(super::reply(spread.ok()).await, Ok(()));
+    let tallied = || async { ask::<_, TallyApi, _>(right, FENCED, Tallied).await };
+    // The one attempt waits this long for the fence to lift.
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    assert!(
+        eventually(&binding, || async { tallied().await == Ok(1) }).await,
+        "{:?} reported",
+        tallied().await
+    );
 }
 
 /// An item offered again because the turn of the grain keeping the

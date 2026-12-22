@@ -705,8 +705,11 @@ impl<S: Silo> Boot<S> {
 
     /// Call `hook` with every frame the silo's network drops: a request
     /// forwarded too often, one no grain here serves or could take, one it
-    /// could not decode, or one no link would carry on. Silos without a
-    /// network drop no frames.
+    /// could not decode, or one no link would carry on; and with every
+    /// message the silo itself gives up, such as a topic item offered as
+    /// often as [`delivery_attempts`](crate::SiloConfig::delivery_attempts)
+    /// allows. The hooks belong to the silo's network: one without a
+    /// network never calls them, and only traces what it gives up.
     pub fn on_undelivered(&mut self, hook: OnUndelivered<S>) {
         self.hooks.undelivered.push(hook);
     }

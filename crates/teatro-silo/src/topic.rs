@@ -17,7 +17,9 @@
 //! [`delivery_attempts`](crate::SiloConfig::delivery_attempts) says, whether
 //! it lives on this silo or another, and whether this silo knows its type or
 //! not: an attempt succeeds once its reply arrives. The attempts live in the
-//! memory of the silo making them.
+//! memory of the silo making them. An item given up on is reported to the
+//! [undelivered](crate::Boot::on_undelivered) hooks of that silo, once for
+//! each grain that missed it.
 //!
 //! A [`Subscribers`] grain takes an item by handing it, for all its
 //! subscribers, to one task, which shares it out among more. It refuses an
@@ -100,12 +102,13 @@ use crate::binding::Silo;
 use crate::cluster::Awaits;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
+use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::cluster::encode;
 use crate::config::HostConfig;
 use crate::config::SiloConfig;
-use crate::context::Client;
+use crate::context::Awaiting;
 use crate::context::Cx;
 use crate::host::Boot;
 use crate::host::Envelope;
@@ -229,8 +232,8 @@ pub trait FanoutApi<T: Topic> {
 #[derive(Message)]
 #[message(name = "_teatro.stream.fanout.spread", reply = ())]
 pub struct Spread<T: Topic> {
-    item: T::Item,
-    types: Vec<SubscriberType>,
+    pub(crate) item: T::Item,
+    pub(crate) types: Vec<SubscriberType>,
 }
 
 impl<T: Topic> fmt::Debug for Spread<T> {
@@ -256,9 +259,10 @@ type Forward<T, S, F> = fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) ->
 /// subscriber the silo hosts or reaches.
 ///
 /// Items for subscribers of a type it does not know go, encoded, to the silo
-/// the directory names for their [`Subscribers`] grain, retried as items for
-/// known types are. A silo without a network refuses subscribers of types its
-/// fanout does not know, as their items would go nowhere.
+/// the directory names for their [`Subscribers`] grain, be it this one,
+/// retried as items for known types are. A silo without a network refuses
+/// subscribers of types its fanout does not know, as their items would go
+/// nowhere.
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Fanout<T: Topic, S: Silo, F> {
@@ -298,29 +302,42 @@ where
     Some((key, item))
 }
 
-/// Offer an item with `offer` until it is taken or the silo's delivery
-/// attempts run out, waiting longer after each failure.
-async fn insist<S: Silo, F: Future<Output = bool>>(silo: &'static S, offer: impl FnMut() -> F) {
-    let now = silo.binding().now().as_nanos();
-    let now = u64::try_from(now).unwrap_or(u64::MAX);
-    let seed = silo.network().map_or(0, |network| {
-        network.seed.mix(crate::seed::Domain::Pace, &[now])
-    });
-    retry(
-        silo.config(),
-        seed,
-        |wait| silo.binding().sleep(wait),
-        offer,
+/// The grain and the message of a delivery: the fingerprint and version of
+/// the grain's interface, and the fingerprint of the message.
+type Addressee = (Fingerprint, u16, Fingerprint);
+
+/// The [`Addressee`] of message `M` to a grain of `J`.
+fn addressee<J: GrainInterface, M: Message>() -> Addressee {
+    (
+        Fingerprint::interface::<J>(),
+        J::VERSION,
+        Fingerprint::message::<M>(),
     )
-    .await;
 }
 
-async fn retry<W: Future<Output = ()>, F: Future<Output = bool>>(
+/// Wait for the reply to an attempt to deliver an item: [`Loss::Lost`] when
+/// none came, as the grain may have taken it.
+async fn confirmed<S: Silo, R: 'static>(asked: Awaiting<S, R>) -> Result<(), Loss> {
+    match asked.reply().await {
+        Ok(_reply) => Ok(()),
+        Err(CallError::Refused) => Err(Loss::Refused),
+        Err(CallError::NoReply) => Err(Loss::Lost),
+    }
+}
+
+/// Offer an item with `offer` until it is taken or the delivery attempts of
+/// `config` run out, waiting longer after each failure.
+///
+/// # Errors
+///
+/// [`Loss::Lost`] when any attempt may have delivered the item, and why the
+/// last one did not otherwise.
+async fn retry<W: Future<Output = ()>, F: Future<Output = Result<(), Loss>>>(
     config: &SiloConfig,
     seed: u64,
     mut sleep: impl FnMut(Duration) -> W,
     mut offer: impl FnMut() -> F,
-) {
+) -> Result<(), Loss> {
     let limit = config.delivery_attempts.limit();
     let mut pace = Pace::new(
         config.delivery_retry_every,
@@ -329,19 +346,16 @@ async fn retry<W: Future<Output = ()>, F: Future<Output = bool>>(
         seed,
     );
     let mut attempts: usize = 1;
-    while !offer().await {
+    let mut lost = false;
+    while let Err(loss) = offer().await {
+        lost |= loss == Loss::Lost;
         if limit.is_some_and(|limit| attempts >= limit) {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                target: crate::trace::TOPIC,
-                attempts,
-                "topic item given up on"
-            );
-            return;
+            return Err(if lost { Loss::Lost } else { loss });
         }
         attempts = attempts.saturating_add(1);
         sleep(pace.wait()).await;
     }
+    Ok(())
 }
 
 /// The silo's client of the cluster's topic backend for publishers: hands
@@ -449,7 +463,6 @@ macro_rules! flavor {
         $caller:ident,
         $on_silo:ident,
         $subscriptions:ident,
-        $request:ident,
         $task:ty,
         [$($send:tt)*],
         [$($common:tt)*],
@@ -459,7 +472,8 @@ macro_rules! flavor {
         [$($subscriber:tt)*],
         [$($spawn:tt)*],
         [$($spawning:tt)*],
-        [$($sharing:tt)*]
+        [$($sharing:tt)*],
+        [$($reporting:tt)*]
     ) => {
         impl<T: Topic, S: Silo> Fanout<T, S, $task> {
             /// Also know the subscribers of interface `J` that receive items
@@ -488,20 +502,17 @@ macro_rules! flavor {
                         );
                         let spreading = async move {
                             let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream);
-                            insist(silo, || {
+                            let to = addressee::<SubscribersApi<T, J, R>, Publish<T>>();
+                            $flavor::insist(silo, to, || {
+                                let key = subscribers.key().clone();
                                 let deadline = crate::delivery::$flavor::until(silo, None);
-                                let asked = crate::delivery::$flavor::call::<S, SubscribersApi<T, J, R>, _>(
+                                let asked = crate::delivery::$flavor::attempt::<S, SubscribersApi<T, J, R>, _>(
                                     silo,
                                     Some(deadline),
-                                    subscribers.key().clone(),
+                                    key,
                                     Publish(item.clone()),
                                 );
-                                async move {
-                                    match asked.await {
-                                        Ok(awaiting) => awaiting.reply().await.is_ok(),
-                                        Err(_undelivered) => false,
-                                    }
-                                }
+                                async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
                             })
                             .await;
                         };
@@ -623,18 +634,15 @@ macro_rules! flavor {
             ) -> Result<(), NoReply> {
                 let silo = cx.silo();
                 let stream = cx.id().key().clone();
+                let publishing = |to: SubscriberType| (to.interface, to.version, Fingerprint::message::<Publish<T>>());
                 let mut unknown = Vec::new();
                 for subscribers in types {
                     match self.types.get(&subscribers.interface) {
                         Some(forward) => {
                             let forwarding = forward(silo, stream.clone(), item.clone());
-                            let _spawner_gone = $flavor::spawn(silo, silo.config().spawn_timeout, forwarding).await.inspect_err(|_| {
-                                #[cfg(feature = "tracing")]
-                                tracing::warn!(
-                                    target: crate::trace::TOPIC,
-                                    "topic item given up on: the spawner took no task"
-                                );
-                            });
+                            if $flavor::spawn(silo, silo.config().spawn_timeout, forwarding).await.is_err() {
+                                $flavor::give_up(silo, publishing(subscribers), Loss::Refused).await;
+                            }
                         }
                         None => unknown.push(subscribers),
                     }
@@ -643,11 +651,9 @@ macro_rules! flavor {
                     return Ok(());
                 }
                 let Some((key, payload)) = encoded(silo, &stream, &Publish(item)) else {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        target: crate::trace::TOPIC,
-                        "topic item given up on: it could not be encoded"
-                    );
+                    for subscribers in unknown {
+                        $flavor::give_up(silo, publishing(subscribers), Loss::Undecodable).await;
+                    }
                     return Ok(());
                 };
                 for subscribers in unknown {
@@ -658,13 +664,9 @@ macro_rules! flavor {
                         crate::trace::detached_to(silo, subscribers.interface, &stream, <Publish<T> as Message>::NAME),
                     );
                     let handing: $task = Box::pin(handing);
-                    let _spawner_gone = $flavor::spawn(silo, silo.config().spawn_timeout, handing).await.inspect_err(|_| {
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!(
-                            target: crate::trace::TOPIC,
-                            "topic item given up on: the spawner took no task"
-                        );
-                    });
+                    if $flavor::spawn(silo, silo.config().spawn_timeout, handing).await.is_err() {
+                        $flavor::give_up(silo, publishing(subscribers), Loss::Refused).await;
+                    }
                 }
                 Ok(())
             }
@@ -747,15 +749,11 @@ macro_rules! flavor {
                             let subscriber = GrainId::<J>::new(subscriber);
                             #[cfg(feature = "tracing")]
                             let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
-                            let delivering = insist(silo, move || {
+                            let delivering = $flavor::insist(silo, addressee::<J, M>(), move || {
                                 let delivery = M::from((context.clone(), item.clone()));
-                                let asked = Client::new(silo).$request(&subscriber, delivery);
-                                async move {
-                                    match asked.await {
-                                        Ok(awaiting) => awaiting.reply().await.is_ok(),
-                                        Err(_undelivered) => false,
-                                    }
-                                }
+                                let key = subscriber.key().clone();
+                                let asked = crate::delivery::$flavor::attempt::<S, J, _>(silo, None, key, delivery);
+                                async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
                             });
                             #[cfg(feature = "tracing")]
                             let delivering = tracing::Instrument::instrument(delivering, span);
@@ -948,15 +946,44 @@ macro_rules! flavor {
                 $($frames)*
             {
                 let to = (subscribers.interface, subscribers.version);
-                insist(silo, move || {
+                let missed = (subscribers.interface, subscribers.version, Fingerprint::message::<M>());
+                insist(silo, missed, move || {
                     let called = crate::delivery::$flavor::call_unrouted::<S, M>(silo, to, key.clone(), payload.clone());
-                    async move {
-                        match called.await {
-                            Some(awaiting) => awaiting.reply().await.is_ok(),
-                            None => false,
-                        }
-                    }
+                    async move { confirmed(called.await?).await }
                 })
+            }
+
+            /// Offer an item to the grain of `to` with `offer` until it is
+            /// taken or the silo's delivery attempts run out, then give it
+            /// up.
+            pub(crate) async fn insist<S, F>(silo: &'static S, to: Addressee, offer: impl FnMut() -> F)
+            where
+                S: Silo,
+                F: Future<Output = Result<(), Loss>>,
+                $($reporting)*
+            {
+                let now = silo.binding().now().as_nanos();
+                let now = u64::try_from(now).unwrap_or(u64::MAX);
+                let seed = silo.network().map_or(0, |network| {
+                    network.seed.mix(crate::seed::Domain::Pace, &[now])
+                });
+                let sleep = |wait| silo.binding().sleep(wait);
+                if let Err(loss) = retry(silo.config(), seed, sleep, offer).await {
+                    give_up(silo, to, loss).await;
+                }
+            }
+
+            /// Tell the silo's undelivered hooks that the grain of `to`
+            /// missed an item, for `loss`. A silo without a network has no
+            /// such hooks, and only traces it.
+            pub(crate) async fn give_up<S>(silo: &'static S, to: Addressee, loss: Loss)
+            where
+                S: Silo,
+                $($reporting)*
+            {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(target: crate::trace::TOPIC, ?loss, "topic item given up on");
+                crate::delivery::$flavor::report(silo, to, loss).await;
             }
 
             /// Host the publisher and the streams of topic `T`, storing
@@ -1060,8 +1087,8 @@ flavor!(
     LocalCaller,
     LocalOnSilo,
     LocalSubscriptions,
-    request_local,
     LocalTask,
+    [],
     [],
     [],
     [],
@@ -1081,7 +1108,6 @@ flavor!(
     Caller,
     OnSilo,
     Subscriptions,
-    request,
     SendTask,
     [+ Send],
     [
@@ -1099,6 +1125,8 @@ flavor!(
         Envelope<crate::CallsApi<S>, S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
@@ -1118,6 +1146,8 @@ flavor!(
         Envelope<crate::CallsApi<S>, S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
         T::Item: Sync,
@@ -1138,6 +1168,8 @@ flavor!(
         Envelope<crate::CallsApi<S>, S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
         S: Sync,
@@ -1167,6 +1199,19 @@ flavor!(
         Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
         crate::host::Mailbox<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
+    ],
+    [
+        S: Sync,
+        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        crate::host::ReplySender<S>: Send,
+        crate::host::ReplyReceiver<S>: Send,
+        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
+        Envelope<crate::CallsApi<S>, S>: Send,
+        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ]
 );
 
@@ -1180,6 +1225,7 @@ mod tests {
 
     use super::retry;
     use crate::binding::Capacity;
+    use crate::cluster::Loss;
     use crate::config::SiloConfig;
 
     const EVERY: Duration = Duration::from_millis(100);
@@ -1197,7 +1243,7 @@ mod tests {
     fn waits(config: &SiloConfig, taken_on: usize) -> Vec<Duration> {
         let mut waits = Vec::new();
         let mut offers = 0;
-        retry(
+        let _given_up = retry(
             config,
             7,
             |wait| {
@@ -1206,12 +1252,38 @@ mod tests {
             },
             || {
                 offers += 1;
-                ready(offers == taken_on)
+                ready(if offers == taken_on {
+                    Ok(())
+                } else {
+                    Err(Loss::Refused)
+                })
             },
         )
         .now_or_never()
         .unwrap();
         waits
+    }
+
+    /// Why an item is given up whose attempts fail for `losses`.
+    fn given_up(losses: &[Loss]) -> Result<(), Loss> {
+        let mut losses = losses.iter();
+        let config = config(losses.len(), false);
+        let offer = || ready(losses.next().map_or(Ok(()), |loss| Err(*loss)));
+        retry(&config, 7, |_wait| ready(()), offer)
+            .now_or_never()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_item_that_may_have_arrived_once_is_lost() {
+        let losses = [Loss::Refused, Loss::Lost, Loss::Unserved];
+        assert_eq!(given_up(&losses), Err(Loss::Lost));
+    }
+
+    #[test]
+    fn an_item_that_never_arrived_is_given_up_for_its_last_failure() {
+        let losses = [Loss::Unserved, Loss::Unreachable, Loss::Refused];
+        assert_eq!(given_up(&losses), Err(Loss::Refused));
     }
 
     #[test]

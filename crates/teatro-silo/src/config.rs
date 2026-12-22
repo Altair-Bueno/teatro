@@ -26,9 +26,10 @@ pub struct SiloConfig {
     /// hand it a task that delivers an item; `None` waits without limit.
     ///
     /// When it lapses, a topic's fanout gives the item up for the
-    /// subscribers of that type and logs a warning. The grain keeping those
-    /// subscribers, which waits no longer than the fanout waits for its
-    /// reply, refuses the item instead, and is offered it again as
+    /// subscribers of that type, and tells the silo's
+    /// [undelivered](crate::Boot::on_undelivered) hooks. The grain keeping
+    /// those subscribers, which waits no longer than the fanout waits for
+    /// its reply, refuses the item instead, and is offered it again as
     /// [`delivery_attempts`](Self::delivery_attempts) allows; once it handed
     /// the item to one task, that task delivers what the spawner has no room
     /// for itself.
@@ -43,8 +44,17 @@ pub struct SiloConfig {
     pub resolve_attempts: NonZeroU32,
     /// How many times the cluster's topic backend tries to hand an item to
     /// a subscriber, or to the grain keeping the subscribers of a type,
-    /// before it drops the item for them; [`Capacity::Unbounded`] tries until
-    /// they take it.
+    /// before it gives the item up for them; [`Capacity::Unbounded`] tries
+    /// until they take it.
+    ///
+    /// The silo's [undelivered](crate::Boot::on_undelivered) hooks hear once
+    /// of each grain that missed an item: lost for
+    /// [`Loss::Lost`](teatro::system::Loss::Lost) when an attempt may have
+    /// delivered it, and for what stopped the last attempt otherwise. That
+    /// includes an item the grain keeping the subscribers refused because
+    /// the spawner took no task: no subscriber heard it, but its silo cannot
+    /// tell the one offering it so. A silo without a network has no such
+    /// hooks, and only traces it.
     ///
     /// More than one attempt may deliver an item twice, when its subscriber
     /// took it but the reply did not arrive in time.

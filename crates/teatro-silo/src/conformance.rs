@@ -1336,17 +1336,20 @@ enum TickLayout {
     /// [`SubscribersRight`](Self::SubscribersRight), but the fanout of
     /// [`LEFT`] does not know [`TickCounters`].
     SubscribersUnknownLeft,
+    /// Every silo hosts every tick grain, but no fanout knows
+    /// [`TickCounters`].
+    SubscribersUnknown,
 }
 
 impl TickLayout {
     /// Whether silo `me` hosts streams.
     fn streams(self, me: KitPeer) -> bool {
-        self == Self::Everywhere || me == LEFT
+        matches!(self, Self::Everywhere | Self::SubscribersUnknown) || me == LEFT
     }
 
     /// Whether silo `me` hosts [`TickCounters`].
     fn counters(self, me: KitPeer) -> bool {
-        self == Self::Everywhere || me == RIGHT
+        matches!(self, Self::Everywhere | Self::SubscribersUnknown) || me == RIGHT
     }
 }
 
@@ -1359,7 +1362,12 @@ impl<B: Binding + SpawnLocal> TickHosts<B> {
     fn laid_out(boot: &mut Boot<Kit<B>>, me: KitPeer, layout: TickLayout) -> Self {
         let config = HostConfig::default;
         let fanout = Fanout::<Ticks, Kit<B>, LocalTask>::default();
-        let fanout = if layout == TickLayout::SubscribersUnknownLeft && me == LEFT {
+        let unknown = match layout {
+            TickLayout::Everywhere | TickLayout::SubscribersRight => false,
+            TickLayout::SubscribersUnknownLeft => me == LEFT,
+            TickLayout::SubscribersUnknown => true,
+        };
+        let fanout = if unknown {
             fanout
         } else {
             fanout.knowing::<CounterApi, Heard>()
@@ -2927,9 +2935,12 @@ impl KitWire for Heard {
     }
 }
 
+/// The item of [`Ticks`] that [`KitCodec`] cannot write.
+pub const UNWRITABLE: u32 = u32::MAX;
+
 impl KitWire for Publish<Ticks> {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
-        self.0.write(out)
+        (self.0 != UNWRITABLE).then_some(self.0)?.write(out)
     }
 
     fn read(bytes: &[u8]) -> Option<Self> {
@@ -12056,6 +12067,16 @@ macro_rules! conformance_tests {
             items_a_full_spawner_has_no_room_for_are_delivered_once,
             items_offered_again_before_a_late_turn_are_heard_once,
             items_for_unknown_types_offered_again_before_a_late_turn_are_heard_once,
+            items_the_spawner_takes_no_task_for_are_reported_refused,
+            items_an_unknown_type_declines_are_reported_refused,
+            items_a_remote_type_declines_are_reported_refused,
+            items_a_subscriber_declines_are_reported_refused,
+            items_that_may_have_reached_an_unknown_type_are_reported_lost,
+            items_that_may_have_reached_a_remote_type_are_reported_lost,
+            items_that_may_have_reached_a_subscriber_are_reported_lost,
+            items_that_cannot_be_encoded_are_reported,
+            hosted_subscribers_the_fanout_does_not_know_hear_items,
+            items_a_fence_holds_back_are_reported_fenced,
         );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>

@@ -449,7 +449,8 @@ pub enum Loss {
     /// No grain the silo serves to other silos is of the frame's
     /// interface, and the directory knows no other silo for it.
     Unserved,
-    /// The frame's key, message or continuation could not be decoded.
+    /// The frame's key, message or continuation could not be decoded, or
+    /// the silo sending the message could not encode it.
     Undecodable,
     /// The grain could not take it: its silo may not host it, no
     /// activation could start, or its mailbox stayed full until the frame's

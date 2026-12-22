@@ -301,8 +301,9 @@ pub type BufferOf<S> = <<S as Silo>::Cluster as Cluster>::Buffer;
 /// Peer address of silo `S`.
 pub type PeerOf<S> = <<S as Silo>::Cluster as Cluster>::Peer;
 
-/// Hears of every frame the network of silo `S` drops, and of every frame
-/// its links report undelivered.
+/// Hears of every frame the network of silo `S` drops, of every frame its
+/// links report undelivered, and of every message the silo itself gives up,
+/// such as a topic item. A silo without a network never calls it.
 pub type OnUndelivered<S> = fn(&'static S, &Undeliverable<PeerOf<S>>);
 
 /// The host of a silo's links to its peers.
