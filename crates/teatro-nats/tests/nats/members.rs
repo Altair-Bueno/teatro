@@ -587,15 +587,24 @@ enum Belief {
     Lets(u8, Peer),
 }
 
-/// Six silos claim three grains over and over for `lasting`, while the
-/// server leading the stream is killed and started again. Now and then a
-/// silo dies with its claims. No grain may ever have two holders.
-async fn contend(nats_cluster: Option<Trio>, lasting: Duration) -> usize {
-    let Some(mut trio) = nats_cluster else {
-        return usize::MAX;
-    };
+/// Six silos claim three grains over and over, while the server leading the
+/// stream is killed and started again. Now and then a silo dies with its
+/// claims. No grain may ever have two holders.
+///
+/// To soak it, have nextest repeat it for as long as wanted, say an hour:
+///
+/// ```sh
+/// cargo nextest run --workspace --profile failover --stress-duration 1h \
+///     -E 'test(=members::grains_have_one_holder_while_nats_loses_its_leaders)'
+/// ```
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grains_have_one_holder_while_nats_loses_its_leaders(
+    #[future(awt)] nats_cluster: Option<Trio>,
+) {
+    let Some(mut trio) = nats_cluster else { return };
     let (tell, mut told) = mpsc::unbounded_channel();
-    let until = Instant::now() + lasting;
+    let until = Instant::now() + Duration::from_secs(15);
     let mut silos = Vec::new();
     for number in 0..6_u64 {
         let nats = trio.connect().await;
@@ -656,27 +665,9 @@ async fn contend(nats_cluster: Option<Trio>, lasting: Duration) -> usize {
     for silo in silos {
         silo.await.unwrap();
     }
-    checking.await.unwrap()
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grains_have_one_holder_while_nats_loses_its_leaders(
-    #[future(awt)] nats_cluster: Option<Trio>,
-) {
-    let held = contend(nats_cluster, Duration::from_secs(15)).await;
+    let held = checking.await.unwrap();
     eprintln!("grains were held {held} times");
     assert!(held > 20, "only {held} claims succeeded");
-}
-
-/// The same for as many seconds as `TEATRO_SOAK` says.
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "soak test: runs for as many seconds as the TEATRO_SOAK variable says and panics when it is unset; run it with `TEATRO_SOAK=60 cargo nextest run -p teatro-nats --run-ignored only -E 'test(grains_have_one_holder_for_long)'`"]
-async fn grains_have_one_holder_for_long(#[future(awt)] nats_cluster: Option<Trio>) {
-    let seconds = std::env::var("TEATRO_SOAK").unwrap().parse().unwrap();
-    let held = contend(nats_cluster, Duration::from_secs(seconds)).await;
-    eprintln!("grains were held {held} times");
 }
 
 #[rstest]

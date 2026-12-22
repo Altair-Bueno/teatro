@@ -16,7 +16,8 @@ const WATCH: &str = r#"cat >/dev/null; kill -9 "$0""#;
 /// this process keeps: the operating system closes the write end when this
 /// process dies, even when it is killed, and the shell then kills the
 /// server. It is disarmed as soon as the server was waited for, so it never
-/// kills a process that reused the id.
+/// kills a process that reused the id. It needs a unix shell, as the tasks in
+/// mise.toml do, and without one `spawn` fails, so no test runs unguarded.
 #[derive(Debug)]
 pub(crate) struct Server {
     child: Child,
