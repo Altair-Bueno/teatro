@@ -1386,6 +1386,50 @@ async fn remote_senders_wait_for_slow_grains() {
     );
 }
 
+/// A call to a tally on another silo that has no room for it is reported
+/// refused at once, and never handled; one whose turn outlasts the response
+/// timeout got no reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
+    let (left_ear, right_ear) = (listener(), listener());
+    let (left, left_boot) = node(left_ear.me().clone(), false, None);
+    let (right, right_boot) = build_with(
+        right_ear.me().clone(),
+        true,
+        Some(left),
+        &localhost(),
+        None,
+        tight(),
+        ClusterConfig::default(),
+    );
+    let _left = serve(left, left_boot, left_ear);
+    let _right = serve(right, right_boot, right_ear);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert!(
+        advertised(left, &anyone()).await,
+        "no silo advertised tallies"
+    );
+    let nap = u64::try_from(RESPONSE_TIMEOUT.as_millis()).unwrap() + 500;
+    let napping = tokio::spawn(ask(left, 1, Nap { millis: nap }));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let to = GrainId::<TallyApi>::new(1);
+    for _ in 0..2 {
+        assert!(left.post(&to, Bump { by: 1 }).await.is_ok());
+    }
+    let asked = Instant::now();
+    assert_eq!(ask(left, 1, Bump { by: 10 }).await, Err(CallError::Refused));
+    assert!(
+        asked.elapsed() < RESPONSE_TIMEOUT / 2,
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(napping.await.unwrap(), Err(CallError::NoReply));
+    let handled = || async { ask(right, 1, Read).await.map(|(count, _)| count) };
+    assert!(eventually(|| async { handled().await == Ok(3) }).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(handled().await, Ok(3), "the refused call was handled");
+}
+
 /// A cluster whose silos await one call to other silos at a time.
 fn single() -> ClusterConfig {
     ClusterConfig::builder()

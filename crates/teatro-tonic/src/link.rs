@@ -1,4 +1,5 @@
 use core::convert::Infallible;
+use core::error::Error as _;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
@@ -38,6 +39,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tonic::Code;
+use tonic::ConnectError;
 use tonic::Request;
 use tonic::Status;
 use tonic::transport::Channel;
@@ -81,9 +83,10 @@ struct Reach {
 /// answered as soon as that task started. Frames are refused for a while
 /// after a peer could not be reached. The task tells the silo how the frame
 /// fared once the peer answered, which it does once the grain's mailbox
-/// took the frame: when a call's frame turns out not to arrive, the silo
-/// learns the call has no reply; when the peer restarted since the frame
-/// was addressed, the silo also forgets that the grain lived there.
+/// took the frame. A frame is sent again only when connecting to the peer
+/// failed, or the peer said it did not take it; one whose connection broke
+/// may have arrived. When the peer restarted since the frame was addressed,
+/// the silo also forgets that the grain lived there.
 ///
 /// It serves silos hosting grains on any thread, pinned with
 /// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
@@ -256,45 +259,70 @@ impl Departure {
             None => client.deliver(request).await,
         };
         let status = delivered.err();
-        let code = status.as_ref().map(Status::code);
         let _link_gone = reporter.send(Report {
             endpoint: to.endpoint.clone(),
-            unreachable: code == Some(Code::Unavailable),
+            unreachable: status
+                .as_ref()
+                .is_some_and(|status| status.code() == Code::Unavailable),
         });
-        let fate = match (code, status.as_ref().and_then(wire::lapse)) {
-            (None, _) => Fate::Arrived,
-            (Some(_), Some(lapse_in)) => Fate::Fenced(lapse_in),
-            (Some(code), None) => {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(
-                    target: "teatro::cluster",
-                    to = %to.endpoint,
-                    ?code,
-                    "peer did not take a frame"
-                );
-                match code {
-                    Code::Unavailable => Fate::Unreachable,
-                    Code::FailedPrecondition => Fate::Gone,
-                    Code::ResourceExhausted => Fate::Declined,
-                    Code::Ok
-                    | Code::Cancelled
-                    | Code::Unknown
-                    | Code::InvalidArgument
-                    | Code::DeadlineExceeded
-                    | Code::NotFound
-                    | Code::AlreadyExists
-                    | Code::PermissionDenied
-                    | Code::Aborted
-                    | Code::OutOfRange
-                    | Code::Unimplemented
-                    | Code::Internal
-                    | Code::DataLoss
-                    | Code::Unauthenticated => Fate::Unknown,
-                }
-            }
-        };
+        #[cfg(feature = "tracing")]
+        if let Some(status) = status
+            .as_ref()
+            .filter(|status| wire::lapse(status).is_none())
+        {
+            tracing::warn!(
+                target: "teatro::cluster",
+                to = %to.endpoint,
+                code = ?status.code(),
+                "peer did not take a frame"
+            );
+        }
+        let fate = status.as_ref().map_or(Fate::Arrived, fate_of);
         (fate, kept, binding.now().saturating_sub(started))
     }
+}
+
+/// How a frame answered with `status` fared. A code tells that the frame
+/// certainly did not reach its grain only when the peer sent it, or when
+/// connecting failed: the transport uses the same codes for a connection
+/// that broke once the frame had left.
+fn fate_of(status: &Status) -> Fate {
+    if let Some(lapse_in) = wire::lapse(status) {
+        return Fate::Fenced(lapse_in);
+    }
+    match status.code() {
+        Code::Unavailable if never_connected(status) => Fate::Unreachable,
+        Code::FailedPrecondition => Fate::Gone,
+        Code::ResourceExhausted if status.source().is_none() => Fate::Declined,
+        Code::Ok
+        | Code::Cancelled
+        | Code::Unknown
+        | Code::InvalidArgument
+        | Code::DeadlineExceeded
+        | Code::NotFound
+        | Code::AlreadyExists
+        | Code::PermissionDenied
+        | Code::ResourceExhausted
+        | Code::Aborted
+        | Code::OutOfRange
+        | Code::Unimplemented
+        | Code::Internal
+        | Code::Unavailable
+        | Code::DataLoss
+        | Code::Unauthenticated => Fate::Unknown,
+    }
+}
+
+/// Whether `status` came from failing to connect to the peer.
+fn never_connected(status: &Status) -> bool {
+    let mut source = status.source();
+    while let Some(error) = source {
+        if error.is::<ConnectError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 duplicate! {
@@ -339,3 +367,62 @@ where
         ready(Ok(sent))
     }
 }}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+
+    use alloc::sync::Arc;
+    use core::time::Duration;
+
+    use teatro::system::Fate;
+    use tonic::ConnectError;
+    use tonic::Status;
+
+    use super::fate_of;
+    use crate::wire;
+
+    #[derive(Debug)]
+    struct Broken;
+
+    impl core::fmt::Display for Broken {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("the connection broke")
+        }
+    }
+
+    impl core::error::Error for Broken {}
+
+    /// `status`, as the transport reports it when the connection broke.
+    fn broken(mut status: Status) -> Status {
+        status.set_source(Arc::new(Broken));
+        status
+    }
+
+    #[test]
+    fn frames_the_peer_answered_fare_as_it_says() {
+        let lapse_in = Duration::from_millis(7);
+        assert_eq!(fate_of(&Status::resource_exhausted("busy")), Fate::Declined);
+        assert_eq!(fate_of(&Status::failed_precondition("gone")), Fate::Gone);
+        assert_eq!(fate_of(&wire::fenced(lapse_in)), Fate::Fenced(lapse_in));
+    }
+
+    #[test]
+    fn frames_whose_connection_never_opened_did_not_arrive() {
+        let mut status = Status::unavailable("refused");
+        status.set_source(Arc::new(ConnectError(Box::new(Broken))));
+        assert_eq!(fate_of(&status), Fate::Unreachable);
+    }
+
+    #[test]
+    fn frames_whose_connection_broke_may_have_arrived() {
+        for status in [
+            Status::unavailable("keep-alive timed out"),
+            Status::resource_exhausted("enhance your calm"),
+        ] {
+            assert_eq!(fate_of(&broken(status)), Fate::Unknown);
+        }
+        let intermediary = Status::unavailable("upstream reset");
+        assert_eq!(fate_of(&intermediary), Fate::Unknown);
+    }
+}

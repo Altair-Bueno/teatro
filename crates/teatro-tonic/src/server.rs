@@ -237,7 +237,7 @@ impl Listener {
         let gate = self.gate;
         let hand_over = async {
             while let Some(Arrival { from, frame, taken }) = arrived.recv().await {
-                let _refused_answers_busy = silo.binding().spawn_local(Box::pin(async move {
+                let _refused_is_cancelled = silo.binding().spawn_local(Box::pin(async move {
                     let _peer_gone = taken.send(Client::new(silo).receive_local(from, frame).await);
                 }));
             }
@@ -364,7 +364,7 @@ impl Link for Forwarder {
             .map_err(|_arrival| busy())?;
         accepted
             .await
-            .map_err(|_refused| busy())?
+            .map_err(|_untold| Status::cancelled("the silo stopped taking the frame"))?
             .map_err(declined)?;
         Ok(Response::new(Accepted {}))
     }
