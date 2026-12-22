@@ -697,9 +697,11 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// Advertise, or withdraw with a zero lease. A silo whose lease ended
     /// gets no reply, to either, until a renewal grants it another.
     ///
-    /// An advertisement etcd holds already is only looked up, which confirms
-    /// it as well as writing it would, and may be repeated: a silo renews
-    /// all of them each time.
+    /// An advertisement etcd holds already is only looked up, which may be
+    /// repeated: a silo renews all of them each time. The lookup reads the
+    /// key, though its value is not used, because a member cut off from the
+    /// others answers a transaction that only compares from what it holds,
+    /// however old. With a read in it, etcd answers once most members agree.
     async fn advertise(&self, advert: Advertise<B>) -> Result<Result<(), Lapsed>, NoReply>
     where
         B: AsRef<[u8]>,
@@ -733,10 +735,12 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         }
         let mut value = advert.version.to_be_bytes().to_vec();
         value.extend_from_slice(&self.lease.me);
-        let held = Txn::new().when([
-            Compare::value(key.clone(), CompareOp::Equal, value.clone()),
-            Compare::lease(key.clone(), CompareOp::Equal, self.lease.id),
-        ]);
+        let held = Txn::new()
+            .when([
+                Compare::value(key.clone(), CompareOp::Equal, value.clone()),
+                Compare::lease(key.clone(), CompareOp::Equal, self.lease.id),
+            ])
+            .and_then([TxnOp::get(key.clone(), None)]);
         let found = self
             .lease
             .members
@@ -1190,9 +1194,12 @@ impl<P, C: Decode<P>> Publisher<P, C> {
         Compare::value(self.keys.leader(), CompareOp::Equal, self.mine())
     }
 
-    /// Whether this silo still holds the leader key.
+    /// Whether this silo still holds the leader key. It reads the key as
+    /// well, so that no member cut off from the others answers.
     async fn leading(&self) -> Result<bool, Error> {
-        let txn = Txn::new().when([self.leads()]);
+        let txn = Txn::new()
+            .when([self.leads()])
+            .and_then([TxnOp::get(self.keys.leader(), None)]);
         let response = self.lease.members.txn(Repeat::Unanswered, txn).await?;
         Ok(response.succeeded())
     }
@@ -1448,8 +1455,10 @@ mod tests {
     use etcd_client::LeaseStatus;
     use etcd_client::PutOptions;
     use rstest::rstest;
+    use teatro::NoReply;
     use teatro::runtime::Fingerprint;
     use teatro::runtime::Postcard;
+    use teatro::system::Advertise;
     use teatro::system::Eligible;
     use teatro::system::Lapsed;
     use teatro::system::Presence;
@@ -1536,6 +1545,38 @@ mod tests {
             }
         }
         panic!("the second silo leaving was lost, only heard {heard:?}");
+    }
+
+    /// A member cut off from most of its cluster still answers from what it
+    /// holds, which may be long out of date. It confirms neither an
+    /// advertisement nor that a silo leads.
+    #[rstest]
+    #[tokio::test]
+    async fn a_member_cut_off_from_its_cluster_confirms_nothing(#[future(awt)] etcd: Option<Etcd>) {
+        let Some(server) = etcd else { return };
+        let directory = connect(1, &server).await;
+        let advert = || Advertise {
+            interface: Fingerprint::from(7),
+            version: 1,
+            eligible: Eligible::AnyKey,
+            lease: Duration::from_secs(30),
+        };
+        let publisher = directory.publisher();
+        assert!(matches!(publisher.bid().await, Ok(Bid::Leading { .. })));
+        assert_eq!(directory.advertise(advert()).await, Ok(Ok(())));
+        assert_eq!(directory.advertise(advert()).await, Ok(Ok(())));
+        assert!(matches!(publisher.leading().await, Ok(true)));
+
+        let mut admin = server.client().await.unwrap();
+        // The second member never starts, and two need each other.
+        admin
+            .member_add(["http://127.0.0.1:1"], None)
+            .await
+            .unwrap();
+        let (advertised, leading) =
+            tokio::join!(directory.advertise(advert()), publisher.leading());
+        assert_eq!(advertised, Err(NoReply));
+        assert!(leading.is_err(), "{leading:?}");
     }
 
     #[test]

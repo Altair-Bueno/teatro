@@ -140,6 +140,7 @@ async fn a_member_that_hangs_fails_no_request_that_may_be_repeated(
         server.endpoint().to_owned(),
     ]);
     let directory = connect(1, &settings).await.unwrap();
+    warm_up(&directory).await;
     tell.send(stuck).unwrap();
     assert_answered_until_dropped(&directory, &mut holds, 1).await;
 }
@@ -194,6 +195,14 @@ impl Ways {
     }
 }
 
+/// Gives `directory` time to connect to every member.
+async fn warm_up(directory: &Etcd) {
+    for _ in 0..20 {
+        let answer = directory.presence().await.map(drop);
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+}
+
 /// A silo with `settings` that reaches `server` over two gates only, and
 /// had time to connect to both.
 async fn gated_twice(server: &EtcdServer, settings: EtcdConfig) -> (Etcd, Ways) {
@@ -204,10 +213,7 @@ async fn gated_twice(server: &EtcdServer, settings: EtcdConfig) -> (Etcd, Ways) 
         ..settings
     };
     let directory = connect(1, &settings).await.unwrap();
-    for _ in 0..20 {
-        let answer = directory.presence().await.map(drop);
-        assert!(answer.is_ok(), "{answer:?}");
-    }
+    warm_up(&directory).await;
     let ways = Ways {
         tell: [tell_one, tell_other],
         holds: [one, other],

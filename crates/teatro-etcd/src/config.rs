@@ -93,10 +93,10 @@ pub struct EtcdConfig {
     /// twice [`renew_every`](teatro_silo::ClusterConfig::renew_every), this
     /// interval and `keep_alive_timeout` together, 27 seconds by default,
     /// with room to connect. Count `renew_every` three times if no watch is
-    /// open and a renewal may end before the PING is due: it asks etcd for
-    /// the lease, then once for each advertisement, and each request gives
-    /// up after [`request_timeout`](Self::request_timeout). A silo with a
-    /// much shorter lease needs an etcd with a shorter
+    /// open and a renewal may end before the PING is due: it asks etcd only
+    /// for the lease, and gives up after
+    /// [`request_timeout`](Self::request_timeout). A silo with a much
+    /// shorter lease needs an etcd with a shorter
     /// `--grpc-keepalive-min-time`, and a shorter interval here.
     ///
     /// With several endpoints, the directory keeps a connection to each, and
