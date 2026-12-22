@@ -496,6 +496,36 @@ fn clearing_under_a_made_up_tag_changes_nothing() {
     save(&store, 7, Counter(2), None).outcome.expect("saved");
 }
 
+/// Clearing a grain of low tags does not let those of one cleared before,
+/// at higher tags, be issued again.
+#[test]
+fn clearing_another_grain_at_a_lower_tag_frees_no_tag() {
+    let store = memory().grain::<Counter>();
+    let low = save(&store, 8, Counter(0), None).outcome.expect("saved");
+    let mut old = vec![save(&store, 7, Counter(0), None).outcome.expect("saved")];
+    for n in 1..5 {
+        let next = save(&store, 7, Counter(n), old.last().copied());
+        old.push(next.outcome.expect("saved"));
+    }
+    let high = *old.last().expect("saved");
+    assert!(low.0 < high.0, "{low:?} {high:?}");
+    clear(&store, 7, high).expect("cleared");
+    clear(&store, 8, low).expect("cleared");
+
+    let mut tag = None;
+    for n in 0..5 {
+        let saved = save(&store, 7, Counter(10 + n), tag)
+            .outcome
+            .expect("saved");
+        for stale in &old {
+            let late = save(&store, 7, Counter(99), Some(*stale));
+            assert_eq!(late.outcome, Err(Conflict), "{stale:?} is {saved:?}");
+        }
+        assert_eq!(load(&store, 7), Some((Counter(10 + n), saved)));
+        tag = Some(saved);
+    }
+}
+
 /// Two database grains on connections of their own save and clear one row.
 /// A turn that finds the database locked fails, and is made again.
 #[test]
