@@ -308,7 +308,8 @@ async fn open_directory(
     panic!("{me:?} never opened the directory");
 }
 
-/// Settings of a directory in NATS that notices dead silos soon.
+/// Settings of a directory in NATS that notices dead silos soon, and tells
+/// of them soon after NATS was out of reach.
 pub(crate) fn nats_directory(replicas: usize) -> DirectoryConfig {
     DirectoryConfig::builder()
         .replicas(replicas)
@@ -317,6 +318,7 @@ pub(crate) fn nats_directory(replicas: usize) -> DirectoryConfig {
         .marker_ttl(Duration::from_secs(1))
         .sweep_every(Duration::from_secs(1))
         .recheck_every(LEASE * 2)
+        .retry_max(LEASE)
         .build()
 }
 
