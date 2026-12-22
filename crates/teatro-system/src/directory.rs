@@ -124,7 +124,11 @@ pub struct Advertise<B> {
     pub version: u16,
     /// Which keys the silo may host.
     pub eligible: Eligible<B>,
-    /// How long the advertisement holds without renewal.
+    /// Zero withdraws the advertisement. Otherwise a directory keeps it for
+    /// this long without renewal, or for as long as the silo's own lease
+    /// holds, as those shipped with teatro do. Either way it holds while the
+    /// silo renews its lease and advertises again, and goes once that lease
+    /// ended.
     pub lease: Duration,
 }
 
