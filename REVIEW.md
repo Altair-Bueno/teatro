@@ -8,6 +8,8 @@ Look for what the tools cannot see:
 - **Work a drain cannot see.** A message is not only in a mailbox or a turn: it may wait for room, sleep before a retry, sit in a queue the ingress has not read, or travel inside a task. For each such place, ask whether a drain waits for it, and whether `Drained` could report clean although it was lost. A refusal or a decline is not a delivery.
 - **Messages run twice.** A message may be sent again only if it certainly did not run. An unconfirmed frame is not a refused one, and a turn that starts late may outlast whoever asked for it and has already asked again.
 - **Two activations.** No turn may run after a silo's claims lapsed, and none before the previous activation saved and released.
+- **Claims outlive their activation.** A silo gives up its claim on a grain only once no activation of it runs there, a fenced one that is being replaced included. A late release must not remove a newer claim.
+- **Waking runs foreign code.** A waker may drop a permit or a receiver of the same channel, so code queues its own waker before it wakes another, or it sleeps through that news.
 - **Waiting inside a turn.** A turn that awaits a grain which may be awaiting this one stalls until the timeout. A pinned grain that awaits in a write turn holds up all its callers.
 - **Remote and local alike.** A grain on another silo must behave as one on this silo. A difference needs a decision.
 - **Every kind of silo.** Follow the change on a silo that only calls the grain and never hosts it, one that may host it but has not advertised yet or prefers not to, one that is draining or fenced itself, and one without a network.
