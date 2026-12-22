@@ -112,6 +112,9 @@ pub trait ClockApi<T: ClockFlavor> {
     #[accepts]
     #[local]
     fn slots(_: Slots);
+    #[accepts]
+    #[local]
+    fn sleeping(_: Sleeping);
 }
 
 /// Wake the grain of `wake` at `at`, on the silo's clock, replacing the
@@ -169,6 +172,15 @@ pub struct Slots;
 impl Message for Slots {
     const NAME: &'static str = "_teatro.clock.slots";
     type Reply = usize;
+}
+
+/// Whether the clock's sleeper task runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sleeping;
+
+impl Message for Sleeping {
+    const NAME: &'static str = "_teatro.clock.sleeping";
+    type Reply = bool;
 }
 
 /// Settings of a silo's [`Clock`].
@@ -400,6 +412,14 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         self.start(start);
     }
 
+    /// Whether the sleeper still holds its end of the channel the clock
+    /// steers it by.
+    fn sleeping(&self) -> bool {
+        self.sleeper
+            .as_ref()
+            .is_some_and(|sleeper| C::room(sleeper).is_some())
+    }
+
     /// Start a sleeper with `start`, which sends [`Tick`] first.
     fn start(&mut self, start: impl FnOnce(C::Receiver<Steer<T>>) -> bool) {
         let (steer, steered) = C::channel(Capacity::from_const(2));
@@ -598,6 +618,20 @@ duplicate::duplicate! {
             _: &mut Cx<S, ClockApi<kind>>,
         ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
             ready(Ok(self.index.len()))
+        }
+    }
+
+    impl<S> handle_trait<Sleeping, Cx<S, ClockApi<kind>>> for Clock<kind, crate::host::ChannelsOf<S>>
+    where
+        S: Route<ClockApi<kind>>,
+        shared_bounds
+    {
+        fn handle(
+            &mut self,
+            Sleeping: Sleeping,
+            _: &mut Cx<S, ClockApi<kind>>,
+        ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
+            ready(Ok(self.sleeping()))
         }
     }
 }

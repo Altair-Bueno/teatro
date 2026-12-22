@@ -169,6 +169,7 @@ pub use clock::ClockFlavor;
 pub use clock::ClockFull;
 pub use clock::Local;
 pub use clock::Shared;
+pub use clock::Sleeping;
 pub use clock::Slots;
 pub use clock::Tick;
 pub use clock::Wake;
