@@ -43,8 +43,13 @@ pub struct Credentials {
 
 impl Credentials {
     /// A bearer token read from a request that came over TLS: not verified
-    /// by the transport, which keeps third parties from replaying it within
-    /// one connection.
+    /// by the transport, which keeps third parties from replaying the
+    /// request within one connection.
+    ///
+    /// Not for one read over plain HTTP, nor for one from TLS early data:
+    /// whatever terminates TLS must refuse early data, or mark such requests
+    /// with an `Early-Data` header for the binding to refuse, as the HTTP
+    /// front-end does.
     #[must_use]
     pub const fn bearer(token: Vec<u8>) -> Self {
         Self {

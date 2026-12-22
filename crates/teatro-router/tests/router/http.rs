@@ -6,6 +6,7 @@ use core::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
+use axum::http::HeaderValue;
 use axum::http::Request;
 use axum::http::StatusCode;
 use jsonwebtoken::Algorithm;
@@ -428,6 +429,38 @@ async fn two_tokens_with_different_grants_do_not_share_them() {
     );
     assert_eq!(call(&http, 7, &Get, &reader).await, ok(1));
     assert_eq!(border.seen(), [(7, Add::NAME), (7, Get::NAME)]);
+}
+
+/// A proxy that terminates TLS marks what came as early data, which a third
+/// party can replay.
+#[tokio::test(start_paused = true)]
+async fn requests_in_early_data_are_sent_back_untouched() {
+    let (mut border, http) = border(RouterConfig::default());
+    let alice = token("alice", "counter:add counter:read", 60);
+    let narrow = token("alice", "counter:read", 50);
+    let add = || Add { n: 1 };
+    assert_eq!(call(&http, 7, &add(), &alice).await, ok(1));
+    let early = [
+        request("call", 7, &add(), Some(&alice), None),
+        request("send", 7, &add(), Some(&alice), None),
+        request("call", 7, &Get, Some(&narrow), Some(&alice)),
+    ];
+    for mut request in early {
+        let uri = request.uri().clone();
+        let marked = HeaderValue::from_static("1");
+        request.headers_mut().insert("early-data", marked);
+        assert_eq!(
+            send(&http, request).await,
+            status(StatusCode::TOO_EARLY),
+            "{uri} was taken"
+        );
+    }
+    assert_eq!(
+        call(&http, 7, &add(), &alice).await,
+        ok(2),
+        "a request in early data ran, or narrowed the session"
+    );
+    assert_eq!(border.seen(), [(7, Add::NAME), (7, Add::NAME)]);
 }
 
 #[tokio::test(start_paused = true)]

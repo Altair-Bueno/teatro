@@ -12333,7 +12333,7 @@ macro_rules! conformance_tests {
             replies_to_other_silos_while_the_spawner_is_full_are_answered =>
                 "open: a reply to another silo leaves from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
             replayed_frames_run_once =>
-                "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
+                "open by design: a frame sent twice runs twice among members, who trust each other; the router refuses transports that allow replay",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
                 "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
             outcomes_between_drained_grains_leave_before_the_drain_returns =>

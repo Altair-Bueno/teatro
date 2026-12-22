@@ -43,6 +43,9 @@ use crate::session::shard_of;
 /// The header naming the token a request's token replaces.
 pub const REFRESHES: &str = "teatro-refreshes";
 
+/// The header marking a request that a proxy took from TLS early data.
+const EARLY_DATA: &str = "early-data";
+
 /// Settings of the HTTP front-end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct HttpConfig {
@@ -89,6 +92,14 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// terminates bearer tokens and hands each request to its session as a
 /// frame. Serve it with any `axum` server, behind TLS.
 ///
+/// TLS is what keeps a third party from replaying requests, so plain HTTP
+/// does not qualify, and neither does TLS early data (0-RTT). Whatever
+/// terminates TLS has to refuse early data, or mark each request it takes
+/// from it with `Early-Data: 1`
+/// ([RFC 8470](https://www.rfc-editor.org/rfc/rfc8470)). Such a request
+/// reaches no session, and its client sends it again once the handshake is
+/// complete.
+///
 /// Two endpoints, both `POST`, with the body the message's payload in the
 /// codec of `exports`:
 ///
@@ -121,6 +132,7 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// | `400 Bad Request` | the key is not hexadecimal, or the key or payload does not decode |
 /// | `401 Unauthorized` | no bearer token, a token refused, or a session that closed when its token expired |
 /// | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
+/// | `425 Too Early` | the request came in TLS early data, as its `Early-Data` header says |
 /// | `502 Bad Gateway` | the call produced no reply and may have run: its turn failed, the response timeout passed, or nobody knows whether it reached the grain |
 /// | `503 Service Unavailable` | a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: a call never ran, so sending it again is safe; a one-way message may still arrive if the link to another silo never confirmed taking it |
 pub fn front<S: Front>(
@@ -215,6 +227,10 @@ where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
 {
+    // Whatever its value: RFC 8470 has a server take an invalid one for `1`.
+    if headers.contains_key(EARLY_DATA) {
+        return StatusCode::TOO_EARLY.into_response();
+    }
     let Some(token) = bearer(headers) else {
         return unauthorized();
     };
