@@ -9,16 +9,19 @@ publish = false
 description = "The border router of a teatro domain: sessions for untrusted peers, default deny, and pluggable authentication and authorisation."
 
 [features]
-default = ["certificate", "http", "token"]
+default = ["certificate", "http", "token", "tonic"]
 certificate = ["dep:x509-parser"]
 token = ["dep:jsonwebtoken", "jsonwebtoken/rust_crypto", "dep:serde", "dep:serde_json"]
 http = ["dep:axum", "dep:hex", "dep:sha2"]
+tonic = ["dep:bytes", "dep:sha2", "dep:teatro-tonic"]
 
 [dependencies]
 teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true }
+teatro-tonic = { workspace = true, features = ["tls"], optional = true }
 axum = { workspace = true, optional = true }
 bon = { workspace = true }
+bytes = { workspace = true, optional = true }
 futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 hex = { workspace = true, features = ["alloc"], optional = true }
@@ -32,6 +35,8 @@ x509-parser = { workspace = true, optional = true }
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
 teatro-silo = { workspace = true, features = ["conformance"] }
 teatro-tokio = { workspace = true }
+teatro-fixtures = { workspace = true }
+bytes = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
@@ -44,11 +49,12 @@ tokio = { workspace = true, features = [
   "time",
   "test-util",
 ] }
+tonic = { workspace = true, features = ["tls-ring", "transport"] }
 tower = { workspace = true, features = ["util"] }
 
 [[test]]
 name = "router"
-required-features = ["certificate", "http", "token"]
+required-features = ["certificate", "http", "token", "tonic"]
 
 [lints]
 workspace = true

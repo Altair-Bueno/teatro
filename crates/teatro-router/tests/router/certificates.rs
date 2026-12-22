@@ -34,6 +34,7 @@ use crate::silo::Add;
 use crate::silo::CounterApi;
 use crate::silo::EPOCH;
 use crate::silo::Get;
+use crate::silo::Hold;
 use crate::silo::Started;
 use crate::silo::call;
 use crate::silo::encoded;
@@ -43,11 +44,11 @@ use crate::silo::replied;
 use crate::silo::start;
 
 /// Device 7, at the lab.
-const SEVEN: &str = "spiffe://plant.test/device/7";
+pub(crate) const SEVEN: &str = "spiffe://plant.test/device/7";
 /// Device 8, at no site.
-const EIGHT: &str = "spiffe://plant.test/device/8";
+pub(crate) const EIGHT: &str = "spiffe://plant.test/device/8";
 /// A peer the border's operator lists nowhere.
-const STRANGER: &str = "spiffe://plant.test/stranger";
+pub(crate) const STRANGER: &str = "spiffe://plant.test/stranger";
 
 /// The object identifier of the subject alternative names.
 const ALTERNATIVE_NAMES: &[u64] = &[2, 5, 29, 17];
@@ -76,7 +77,7 @@ fn having(attributes: &[(&str, &str)]) -> Attributes {
     )
 }
 
-/// Devices add to their own counter and read it; those at the lab read
+/// Devices add to their own counter, hold and read it; those at the lab read
 /// every counter.
 fn rules() -> Vec<Rule> {
     let own = || KeyRule::EqualsAttribute(b"device".to_vec());
@@ -87,6 +88,7 @@ fn rules() -> Vec<Rule> {
                 Grant::call::<CounterApi, Add>(own()),
                 Grant::send::<CounterApi, Add>(own()),
                 Grant::call::<CounterApi, Get>(own()),
+                Grant::call::<CounterApi, Hold>(own()),
             ],
         },
         Rule {
@@ -106,7 +108,7 @@ fn border_with(router: RouterConfig, rules: Vec<Rule>) -> Started {
     })
 }
 
-fn border(router: RouterConfig) -> Started {
+pub(crate) fn border(router: RouterConfig) -> Started {
     border_with(router, rules())
 }
 
@@ -129,12 +131,12 @@ fn signed(params: &CertificateParams) -> Vec<u8> {
 }
 
 /// A certificate for the peer `identity`, good for an hour.
-fn certificate(identity: &str) -> Vec<u8> {
+pub(crate) fn certificate(identity: &str) -> Vec<u8> {
     signed(&params(vec![uri(identity)], Duration::from_hours(1)))
 }
 
 /// `chain`, as a transport that verified it hands it over.
-fn verified(chain: Vec<u8>) -> Credentials {
+pub(crate) fn verified(chain: Vec<u8>) -> Credentials {
     Credentials {
         scheme: Scheme::Certificate,
         presented: chain,

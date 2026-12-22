@@ -4120,6 +4120,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bon",
+ "bytes",
  "futures-util",
  "hashbrown 0.17.2",
  "hex",
@@ -4130,9 +4131,12 @@ dependencies = [
  "serde_json",
  "sha2",
  "teatro",
+ "teatro-fixtures",
  "teatro-silo",
  "teatro-tokio",
+ "teatro-tonic",
  "tokio",
+ "tonic",
  "tower",
  "x509-parser",
 ]

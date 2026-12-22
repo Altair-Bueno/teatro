@@ -80,6 +80,8 @@
 //! - `token`: `TokenAuthenticator`, which verifies JSON Web Tokens with the
 //!   `jsonwebtoken` crate and maps their claims to attributes and grants.
 //! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.
+//! - `tonic`: a gRPC border binding for silos outside the domain that use the
+//!   links of `teatro-tonic`, known by their client certificates.
 #![no_std]
 
 extern crate alloc;
@@ -96,6 +98,8 @@ mod rules;
 mod session;
 #[cfg(feature = "token")]
 mod token;
+#[cfg(feature = "tonic")]
+pub mod tonic;
 
 pub use authorize::Action;
 pub use authorize::AuthorizeApi;
