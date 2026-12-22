@@ -16,8 +16,9 @@ pub struct SiloConfig {
     /// [`CallError::NoReply`](teatro::CallError::NoReply). So a call that
     /// found room late has less time left for its reply.
     ///
-    /// The sender of a one-way message waits as long for room in a full
-    /// mailbox before the message is handed back. For a grain on another
+    /// The sender of a one-way message, such as one sent with `call_into`,
+    /// waits as long for room in a full mailbox before the message is handed
+    /// back. For a grain on another
     /// silo it may wait as long again at each further step: until the
     /// message may leave, and until the link answers whether it took it.
     ///

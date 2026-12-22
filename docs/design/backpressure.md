@@ -67,6 +67,14 @@ It has no limit of its own. A full one would have to lose one-way messages whose
 
 Each ends at its deadline at the latest. Later messages stay with their senders, who have not heard `Ok` yet.
 
+## What bounds a silo's frames from its peers
+
+**The limit must come back with this work, for every link alike.** The owner's rule is that a full ingress refuses, but today nothing limits the frames a silo holds between reading them and their receipt: `ClusterConfig::ingress_mailbox` counts them only until the ingress read them, and teatro-nats lost its own limit, as one that stops the listener also stops replies. So the ingress has to count the requests of peers it holds, among them offers, calls whose grain is still activating and messages it sends on, in a setting that is documented by what it costs.
+
+- Past the limit it refuses a call at once with `Declined::Busy`. A one-way message must not be lost for it, so its receipt has to say that it was not taken, and its sender's silo keeps it and offers it later.
+- It refuses, and never stops reading. Replies are never refused, nor held up.
+- Outcomes that wait for room count too, but refusing one would lose it. How they are bounded is for the build to settle.
+
 ## What senders hear
 
 A call that never ran, whether it waited on its own silo or was given back after its offer, ends as `Refused`. It ends as `NoReply` if the receipt of its last attempt is late or lost. A one-way message given up is reported as `Loss::Refused`, or as `Loss::Lost` if its last attempt has an unknown fate. If it is a `call_into`, its continuation also gets an outcome, `Refused` or `NoReply` by the same rule as a call; `abandon` in `cluster/ingress.rs` tells both today.
@@ -87,7 +95,7 @@ A sender must also be able to wait for room for less than the response timeout, 
 
 ## Order
 
-Build this once two others landed: `Kind::NoReply` carrying a `CallError` (item 61), and drains waiting for frames a peer may still give back (item 83).
+Build this once `Kind::NoReply` carries a `CallError` (item 61).
 
 ## Done when
 
@@ -112,4 +120,5 @@ These hold on tokio and on embassy, each as a conformance scenario unless anothe
 - a caller that gave up is not served;
 - offers get their turn among local senders to a full grain, on tokio only;
 - a full ingress still refuses a call at once;
+- requests from peers that a silo holds stay within the limit of its ingress, for each kind the section above names, and beyond it calls are refused, one-way messages arrive later and replies still pass;
 - a sender's shorter wait for room ends in `Refused` at that time.
