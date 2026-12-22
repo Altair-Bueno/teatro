@@ -109,6 +109,11 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// before the request runs, so narrower grants hold at once for both
 /// tokens; a refresh as another identity is refused.
 ///
+/// The header is a service to honest clients, not a way to enforce
+/// narrower grants: a client that leaves it out keeps what the earlier
+/// token grants until that token expires. The router cannot revoke a token
+/// before then, so issue short-lived ones where that matters.
+///
 /// What else it answers:
 ///
 /// | Status | When |

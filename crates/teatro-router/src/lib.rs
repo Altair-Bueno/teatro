@@ -54,7 +54,9 @@
 //! Each plug is an ordinary grain interface placed
 //! [`SiloOnly`](teatro::SiloOnly), as stores and links are: the border silo
 //! routes it to the grain it picks, such as `TokenAuthenticator` and
-//! [`GrantsFromSubject`], or a grain of the application's own.
+//! [`GrantsFromSubject`], or a grain of the application's own. They are
+//! pinned grains of the border silo: the router never asks a plug on another
+//! silo.
 //!
 //! # Features
 //!

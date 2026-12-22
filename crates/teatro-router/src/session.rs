@@ -427,6 +427,9 @@ fn room(capacity: Capacity, used: usize) -> bool {
 /// new ones as it says. One that yields or closes meanwhile also ends the
 /// task that waits for the authentication plug, though not the query the
 /// plug took: see [`AuthenticateApi`].
+///
+/// The credentials of a session expire on its shard's turns, not by a
+/// timer: no frame enters without a turn, which checks them first.
 #[derive(Dispatch)]
 pub struct Sessions<S: Silo> {
     config: RouterConfig,
