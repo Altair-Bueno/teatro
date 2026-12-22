@@ -17,7 +17,7 @@ Draining a silo without callers seeing errors. Built: `Running::drain`, `DrainCo
 The reasons of the ignored scenarios call steps 1 and 2 "drain lane D3".
 
 1. **Outcomes and replies are not dropped when the spawner is full.** `Proceed` is a synchronous callback and cannot wait; it would have to return a future. Done when the two ignored "spawner is full" scenarios in `conformance.rs` pass.
-2. **The outcome of a call between two grains of the draining silo leaves before the drain returns** (the ignored `outcomes_between_drained_grains_leave_before_the_drain_returns`, seen on embassy). No request from another silo leads to it, so nothing holds the drain up: `IntoReply` would have to carry a hold of its own into its task.
+2. **The outcome of a call between two grains of the draining silo leaves before the drain returns** (the ignored `outcomes_between_drained_grains_leave_before_the_drain_returns`, seen on embassy). No request from another silo leads to it, so nothing holds the drain up: `IntoReply` would have to carry a hold of its own into its task. Item 116 of the [backlog](../backlog.md) covers it.
 3. **Pin the per-silo store contract** with a scenario (proposed `per_silo_rows_do_not_follow_an_idle_grain`). Done when it shows a grain starting fresh elsewhere after idling out.
 4. **Rebalancing** (not designed): a per-key "retire now" that is not a drain, a policy and trigger, steering placement away from the current silo, and limits against moving a grain back and forth.
 
