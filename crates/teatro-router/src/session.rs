@@ -156,10 +156,10 @@ pub struct Refresh<K: Channels> {
     /// Whether the fresh credentials also extend the session: `true` when
     /// the peer goes on under the same session key, as on a connection;
     /// `false` when its old credentials keep naming the session, as a token
-    /// does over HTTP. Then the session keeps the earlier of the two
-    /// expiries, so the old credentials never outlive their own, and is
-    /// kept until then even when idle, so they cannot open it again with
-    /// what they granted.
+    /// does over HTTP. Then the session admits frames until the earlier of
+    /// the two expiries, so the old credentials never outlive their own,
+    /// and is kept, refusing, until the old credentials expire, even when
+    /// idle, so they cannot open it again with what they granted.
     pub extends: bool,
     /// Where the answer goes.
     pub answer: K::Sender<Answer>,
@@ -306,6 +306,9 @@ struct Session<K: Channels> {
     /// own: it is then kept until its deadline even when idle, so that its
     /// own credentials cannot open it again with what they granted.
     retired: bool,
+    /// When the credentials a retired session was opened with stop being
+    /// good, on the binding's clock: it is kept until then, refusing.
+    kept_until: Option<Duration>,
     /// How many times the subject was replaced.
     epoch: u64,
     /// When the subject's credentials stop being good, on the binding's
@@ -330,6 +333,7 @@ impl<K: Channels> Session<K> {
             held: Vec::new(),
             refreshing: HashMap::new(),
             retired: false,
+            kept_until: None,
             epoch: 0,
             deadline: None,
             used: now,
@@ -344,6 +348,15 @@ impl<K: Channels> Session<K> {
     fn expired(&self, now: Duration, grace: Duration) -> bool {
         self.deadline
             .is_some_and(|deadline| now >= deadline.saturating_add(grace))
+    }
+
+    /// Whether the session is kept after it closed, at `now`: while the
+    /// credentials it was opened with are good, once others replaced them.
+    fn kept(&self, now: Duration, grace: Duration) -> bool {
+        self.retired
+            && self
+                .kept_until
+                .is_none_or(|until| now < until.saturating_add(grace))
     }
 
     /// Refuse every frame the session holds.
@@ -502,30 +515,36 @@ where
                 && session.refreshing.is_empty()
                 && session.opening.is_none();
             let idle = quiet && !session.retired && now >= session.used.saturating_add(idle);
-            let gone = session.expired(now, grace);
-            if gone {
+            let expired = session.expired(now, grace);
+            if expired {
                 session.refuse_held(Refusal::Closed);
             }
-            !(gone || idle)
+            !(idle || expired && !session.kept(now, grace))
         });
+    }
+
+    /// Whether the session `key` closed but is kept, so that the
+    /// credentials it was opened with cannot open it again.
+    fn kept(&self, key: &SessionKey) -> bool {
+        let grace = self.shard.config.refresh_grace;
+        self.shard.open.get(key).is_some_and(|session| {
+            session.expired(self.now, grace) && session.kept(self.now, grace)
+        })
     }
 
     /// The session `key`, open or opening, closing it first if its
     /// credentials expired.
     fn live(&mut self, key: &SessionKey) -> Option<&mut Session<ChannelsOf<S>>> {
-        let grace = self.shard.config.refresh_grace;
-        if self
-            .shard
-            .open
-            .get(key)
-            .is_some_and(|session| session.expired(self.now, grace))
-        {
-            if let Some(mut session) = self.shard.open.remove(key) {
-                session.refuse_held(Refusal::Closed);
-            }
-            return None;
+        let (now, grace) = (self.now, self.shard.config.refresh_grace);
+        let session = self.shard.open.get_mut(key)?;
+        if !session.expired(now, grace) {
+            return self.shard.open.get_mut(key);
         }
-        self.shard.open.get_mut(key)
+        session.refuse_held(Refusal::Closed);
+        if !session.kept(now, grace) {
+            self.shard.open.remove(key);
+        }
+        None
     }
 
     fn inbound(&mut self, msg: Inbound<ChannelsOf<S>>) {
@@ -537,6 +556,9 @@ where
             answer,
         } = msg;
         let held = Held { frame, answer };
+        if self.kept(&session) {
+            return held.answer(Answer::Refused(Refusal::Closed));
+        }
         if self.live(&session).is_none() {
             let Some(credentials) = credentials else {
                 return held.answer(Answer::Refused(Refusal::Closed));
@@ -644,6 +666,9 @@ where
         if extends {
             session.deadline = deadline;
         } else {
+            if !session.retired {
+                session.kept_until = session.deadline;
+            }
             session.retired = true;
             session.deadline = match (session.deadline, deadline) {
                 (Some(old), Some(new)) => Some(old.min(new)),
