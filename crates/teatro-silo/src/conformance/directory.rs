@@ -73,6 +73,12 @@ pub trait DirectoryHarness {
         renew_every: Duration,
     ) -> impl Future<Output = Self::Member>;
 
+    /// Open the directory again as the silo last opened under `silo`, with
+    /// its identity and its seed, as a second process started from the same
+    /// seed would, while the first still runs: `None` when the backend
+    /// refuses it, as it must.
+    fn reopen(&mut self, silo: u8) -> impl Future<Output = Option<Self::Member>>;
+
     /// End the lease of every silo of the cluster behind their backs, as an
     /// operator would, returning once the backend has dropped them.
     fn lapse(&mut self) -> impl Future<Output = ()>;
@@ -461,6 +467,27 @@ pub async fn claims_outlive_the_last_renewal<H: DirectoryHarness>(mut cluster: H
     }
 }
 
+/// A second silo with the identity and seed of one that runs is refused:
+/// two silos never share a lease, and the first keeps what it holds.
+pub async fn silos_with_an_identity_already_present_are_refused<H: DirectoryHarness>(
+    mut cluster: H,
+) {
+    let mut first = cluster.open(1).await;
+    assert_eq!(first.claim(tallies(), b"k").await, Ok(Ok(())));
+    assert!(
+        cluster.reopen(1).await.is_none(),
+        "a second silo joined with the identity of the first"
+    );
+    assert_eq!(first.renew(LEASE).await, Ok(Ok(())));
+    let mut other = cluster.open(2).await;
+    assert_eq!(
+        other.claim(tallies(), b"k").await,
+        Ok(Err(Claimed(first.peer())))
+    );
+    let leases = cluster.leases().await;
+    assert!(leases.is_none_or(|leases| leases == 2), "{leases:?} leases");
+}
+
 /// Expands `$tests!` with the scenarios of
 /// [`conformance::directory`](crate::conformance::directory) that every
 /// directory runs, for a backend to wrap each in a test.
@@ -483,7 +510,8 @@ macro_rules! directory_scenarios {
             left_silos_only_release_and_look_up,
             lapsed_silos_only_release_and_look_up,
             restarted_silos_supersede_their_earlier_incarnation,
-            claims_outlive_the_last_renewal
+            claims_outlive_the_last_renewal,
+            silos_with_an_identity_already_present_are_refused
         );
     };
 }

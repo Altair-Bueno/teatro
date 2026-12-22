@@ -254,6 +254,55 @@ impl DirectoryHarness for Cluster {
 
     async fn open_renewing(&mut self, silo: u8, lease: Duration, renew_every: Duration) -> Member {
         let me = KitPeer::try_from(self.silos.len() + 1).unwrap();
+        let (member, running, joined) = self.join_as(me, silo, lease, renew_every).await;
+        joined.unwrap();
+        self.silos.push((silo, member, running));
+        member
+    }
+
+    async fn reopen(&mut self, silo: u8) -> Option<Member> {
+        let me = self
+            .silos
+            .iter()
+            .rev()
+            .find(|(named, _, _)| *named == silo)?
+            .1
+            .me;
+        let (member, running, joined) = self.join_as(me, silo, LEASE, Duration::ZERO).await;
+        joined.ok()?;
+        self.silos.push((silo, member, running));
+        Some(member)
+    }
+
+    async fn lapse(&mut self) {
+        let Some(first) = self.claims else { return };
+        for (_, member, _) in &self.silos {
+            lapse(Client::new(first), member.me).await;
+        }
+    }
+
+    async fn leases(&mut self) -> Option<usize> {
+        let first = self.claims?;
+        let asking = self.silos.first()?.1.me;
+        let awaiting = Client::new(first)
+            .request(&GrainId::<KitClaimsApi>::new(asking), Leases)
+            .await
+            .unwrap();
+        Some(awaiting.reply().await.unwrap())
+    }
+}
+
+impl Cluster {
+    /// Start a silo `me` and join the cluster under the name of `silo`,
+    /// with a lease of `lease` renewed every `renew_every`: its directory,
+    /// what runs it, and what joining answered.
+    async fn join_as(
+        &mut self,
+        me: KitPeer,
+        silo: u8,
+        lease: Duration,
+        renew_every: Duration,
+    ) -> (Member, Running<Lone>, Result<(), NoReply>) {
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let seen = self.seen.take();
@@ -288,26 +337,7 @@ impl DirectoryHarness for Cluster {
             .request(&GrainId::<KitClaimsApi>::new(me), join)
             .await
             .unwrap();
-        joined.reply().await.unwrap();
-        self.silos.push((silo, Member { me, client }, running));
-        Member { me, client }
-    }
-
-    async fn lapse(&mut self) {
-        let Some(first) = self.claims else { return };
-        for (_, member, _) in &self.silos {
-            lapse(Client::new(first), member.me).await;
-        }
-    }
-
-    async fn leases(&mut self) -> Option<usize> {
-        let first = self.claims?;
-        let asking = self.silos.first()?.1.me;
-        let awaiting = Client::new(first)
-            .request(&GrainId::<KitClaimsApi>::new(asking), Leases)
-            .await
-            .unwrap();
-        Some(awaiting.reply().await.unwrap())
+        (Member { me, client }, running, joined.reply().await)
     }
 }
 

@@ -28,7 +28,6 @@ use teatro_etcd::EtcdDirectory;
 use teatro_fixtures::Etcd;
 use teatro_fixtures::etcd;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Domain;
 use teatro_silo::Seed;
 use teatro_silo::conformance::directory::DirectoryHarness;
 use teatro_silo::conformance::directory::DirectoryMember;
@@ -42,6 +41,9 @@ struct Cluster {
     server: Etcd,
     binding: Tokio,
     incarnations: u8,
+    /// Each silo opened, by the name it was opened under: its address, its
+    /// seed and its settings.
+    opened: Vec<(u8, u8, Seed, ClusterConfig)>,
 }
 
 impl Cluster {
@@ -50,6 +52,26 @@ impl Cluster {
             server,
             binding: Tokio::current().unwrap(),
             incarnations: 0,
+            opened: Vec::new(),
+        }
+    }
+
+    /// Open the directory as a silo of `cluster` named after `silo` would,
+    /// as [`connect_seeded`](Self::connect_seeded) does from a fresh seed,
+    /// since the server is real and its leases must not repeat, and
+    /// remember it.
+    async fn open_as(
+        &mut self,
+        silo: u8,
+        cluster: ClusterConfig,
+        ttl_margin: Option<Duration>,
+    ) -> Member {
+        let seed = teatro_tokio::seed().unwrap();
+        let (me, directory) = self.connect_seeded(&cluster, ttl_margin, seed).await;
+        self.opened.push((silo, me, seed, cluster));
+        Member {
+            me,
+            directory: Stage::with(directory.unwrap(), ()),
         }
     }
 }
@@ -85,7 +107,7 @@ impl DirectoryHarness for Cluster {
         let cluster = ClusterConfig::builder()
             .name(format!("silo-{silo}"))
             .build();
-        self.connect(&cluster, None).await
+        self.open_as(silo, cluster, None).await
     }
 
     async fn open_renewing(&mut self, silo: u8, lease: Duration, renew_every: Duration) -> Member {
@@ -94,7 +116,21 @@ impl DirectoryHarness for Cluster {
             .lease(lease)
             .renew_every(renew_every)
             .build();
-        self.connect(&cluster, Some(Duration::ZERO)).await
+        self.open_as(silo, cluster, Some(Duration::ZERO)).await
+    }
+
+    async fn reopen(&mut self, silo: u8) -> Option<Member> {
+        let (_, me, seed, cluster) = self
+            .opened
+            .iter()
+            .rev()
+            .find(|(named, ..)| *named == silo)?
+            .clone();
+        let directory = self.connect_as(me, &cluster, None, seed).await.ok()?;
+        Some(Member {
+            me,
+            directory: Stage::with(directory, ()),
+        })
     }
 
     /// Revoke every lease, as an operator would.
@@ -113,19 +149,8 @@ impl DirectoryHarness for Cluster {
 
 impl Cluster {
     /// Open the directory as a silo of `cluster` would, with etcd's lease
-    /// outlasting the silo's by `ttl_margin` when given, from a fresh seed:
-    /// the server is real, so its leases must not repeat.
-    async fn connect(&mut self, cluster: &ClusterConfig, ttl_margin: Option<Duration>) -> Member {
-        let seed = teatro_tokio::seed().unwrap();
-        let (me, directory) = self.connect_seeded(cluster, ttl_margin, seed).await;
-        Member {
-            me,
-            directory: Stage::with(directory.unwrap(), ()),
-        }
-    }
-
-    /// Open the directory as [`connect`](Self::connect) does, as a new
-    /// silo whose lease `seed` picks.
+    /// outlasting the silo's by `ttl_margin` when given, as a new silo
+    /// whose identity `seed` gives.
     async fn connect_seeded(
         &mut self,
         cluster: &ClusterConfig,
@@ -134,11 +159,23 @@ impl Cluster {
     ) -> (u8, Result<Directory, teatro_etcd::Error>) {
         self.incarnations += 1;
         let me = self.incarnations;
+        (me, self.connect_as(me, cluster, ttl_margin, seed).await)
+    }
+
+    /// Open the directory as [`connect_seeded`](Self::connect_seeded) does,
+    /// as silo `me`.
+    async fn connect_as(
+        &self,
+        me: u8,
+        cluster: &ClusterConfig,
+        ttl_margin: Option<Duration>,
+        seed: Seed,
+    ) -> Result<Directory, teatro_etcd::Error> {
         let config = EtcdConfig::builder()
             .endpoints(vec![self.server.endpoint().to_owned()])
             .maybe_ttl_margin(ttl_margin)
             .build();
-        let directory = Box::pin(Directory::connect(
+        Box::pin(Directory::connect(
             &me,
             &self.binding,
             Postcard,
@@ -146,8 +183,7 @@ impl Cluster {
             cluster,
             &config,
         ))
-        .await;
-        (me, directory)
+        .await
     }
 }
 
@@ -257,10 +293,11 @@ async fn advertisements_under_a_lapsed_lease_get_no_reply(#[future(awt)] etcd: O
     assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
 }
 
-/// A silo's lease is the positive id its seed picks.
+/// A silo holds one lease, whose positive id etcd picked, and none other
+/// is left behind by connecting.
 #[rstest]
 #[tokio::test]
-async fn leases_are_picked_by_the_seed(#[future(awt)] etcd: Option<Etcd>) {
+async fn silos_hold_one_lease_etcd_picked(#[future(awt)] etcd: Option<Etcd>) {
     let Some(server) = etcd else { return };
     let mut cluster = Cluster::new(server);
     let seed = teatro_tokio::seed().unwrap();
@@ -268,29 +305,25 @@ async fn leases_are_picked_by_the_seed(#[future(awt)] etcd: Option<Etcd>) {
         .connect_seeded(&ClusterConfig::default(), None, seed)
         .await;
     let _directory = directory.unwrap();
-    let picked = i64::try_from(seed.mix(Domain::Lease, &[]) >> 1)
-        .unwrap()
-        .max(1);
     let mut client = cluster.server.client().await.unwrap();
     let leases = client.leases().await.unwrap();
     let held: Vec<i64> = leases.leases().iter().map(LeaseStatus::id).collect();
-    assert_eq!(held, [picked]);
-    assert!(picked > 0);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held.iter().all(|id| *id > 0), "{held:?}");
 }
 
-/// A second silo started from the seed of a running one asks for the same
-/// lease, and must be refused it: sharing it, the first silo leaving would
-/// drop the second's claims and advertisements.
+/// A second silo started from the seed of a running one has its address,
+/// and must be refused the running one's presence: sharing its lease, the
+/// first silo leaving would drop the second's claims and advertisements.
 #[rstest]
 #[tokio::test]
-#[ignore = "open: connecting adopts a lease etcd already holds, so that a retried connect keeps its own; two silos from one seed share one lease"]
 async fn silos_from_one_seed_are_refused_a_shared_lease(#[future(awt)] etcd: Option<Etcd>) {
     let Some(server) = etcd else { return };
     let mut cluster = Cluster::new(server);
     let seed = teatro_tokio::seed().unwrap();
     let cluster_config = ClusterConfig::default();
-    let (_, first) = cluster.connect_seeded(&cluster_config, None, seed).await;
+    let (me, first) = cluster.connect_seeded(&cluster_config, None, seed).await;
     let _first = first.unwrap();
-    let (_, again) = cluster.connect_seeded(&cluster_config, None, seed).await;
+    let again = cluster.connect_as(me, &cluster_config, None, seed).await;
     assert!(again.is_err(), "etcd granted one lease to two silos");
 }

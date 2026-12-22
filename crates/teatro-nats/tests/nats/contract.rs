@@ -43,6 +43,9 @@ struct Cluster {
     server: Server,
     binding: Tokio,
     incarnations: u64,
+    /// Each silo opened, by the name it was opened under: its address, its
+    /// seed and its settings.
+    opened: Vec<(u8, Peer, Seed, ClusterConfig)>,
 }
 
 impl Cluster {
@@ -51,22 +54,31 @@ impl Cluster {
             server,
             binding: Tokio::current().unwrap(),
             incarnations: 0,
+            opened: Vec::new(),
         }
     }
 
-    /// Open the directory as a silo of `cluster` would, with its session
-    /// outlasting the silo's lease by `ttl_margin` when given, from a fresh
-    /// seed: the server is real, so its sessions must not repeat.
-    async fn connect(&mut self, cluster: &ClusterConfig, ttl_margin: Option<Duration>) -> Member {
+    /// Open the directory as a silo of `cluster` named after `silo` would,
+    /// with its session outlasting the silo's lease by `ttl_margin` when
+    /// given, from a fresh seed, since the server is real and its sessions
+    /// must not repeat, and remember it.
+    async fn open_as(
+        &mut self,
+        silo: u8,
+        cluster: ClusterConfig,
+        ttl_margin: Option<Duration>,
+    ) -> Member {
         let seed = teatro_tokio::seed().unwrap();
-        let (me, directory) = self.connect_seeded(cluster, ttl_margin, seed).await;
+        let (me, directory) = self.connect_seeded(&cluster, ttl_margin, seed).await;
+        self.opened.push((silo, me.clone(), seed, cluster));
         Member {
             me,
             directory: Stage::with(directory.unwrap(), ()),
         }
     }
 
-    /// Open the directory as [`connect`](Self::connect) does, as a new
+    /// Open the directory as a silo of `cluster` would, with its session
+    /// outlasting the silo's lease by `ttl_margin` when given, as a new
     /// silo drawing session ids from `seed`.
     async fn connect_seeded(
         &mut self,
@@ -79,21 +91,33 @@ impl Cluster {
             name: "member".into(),
             incarnation: self.incarnations,
         };
+        let directory = self.connect_as(&me, cluster, ttl_margin, seed).await;
+        (me, directory)
+    }
+
+    /// Open the directory as [`connect_seeded`](Self::connect_seeded) does,
+    /// as silo `me`.
+    async fn connect_as(
+        &self,
+        me: &Peer,
+        cluster: &ClusterConfig,
+        ttl_margin: Option<Duration>,
+        seed: Seed,
+    ) -> Result<Directory, DirectoryError> {
         let settings = DirectoryConfig::builder()
             .coalesce(Duration::ZERO)
             .maybe_ttl_margin(ttl_margin)
             .build();
-        let directory = NatsDirectory::open(
+        NatsDirectory::open(
             jetstream::new(self.server.connect().await),
-            &me,
+            me,
             &self.binding,
             Postcard,
             seed,
             cluster,
             &settings,
         )
-        .await;
-        (me, directory)
+        .await
     }
 }
 
@@ -128,7 +152,7 @@ impl DirectoryHarness for Cluster {
         let cluster = ClusterConfig::builder()
             .name(format!("silo-{silo}"))
             .build();
-        self.connect(&cluster, None).await
+        self.open_as(silo, cluster, None).await
     }
 
     async fn open_renewing(&mut self, silo: u8, lease: Duration, renew_every: Duration) -> Member {
@@ -137,7 +161,21 @@ impl DirectoryHarness for Cluster {
             .lease(lease)
             .renew_every(renew_every)
             .build();
-        self.connect(&cluster, Some(Duration::ZERO)).await
+        self.open_as(silo, cluster, Some(Duration::ZERO)).await
+    }
+
+    async fn reopen(&mut self, silo: u8) -> Option<Member> {
+        let (_, me, seed, cluster) = self
+            .opened
+            .iter()
+            .rev()
+            .find(|(named, ..)| *named == silo)?
+            .clone();
+        let directory = self.connect_as(&me, &cluster, None, seed).await.ok()?;
+        Some(Member {
+            me,
+            directory: Stage::with(directory, ()),
+        })
     }
 
     /// End every session, as an operator purging them would.

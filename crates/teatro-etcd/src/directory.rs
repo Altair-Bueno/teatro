@@ -1284,6 +1284,9 @@ impl<P, C: Decode<P>> Publisher<P, C> {
 mod tests {
     use core::time::Duration;
 
+    use etcd_client::KeyValue;
+    use etcd_client::LeaseStatus;
+    use etcd_client::PutOptions;
     use rstest::rstest;
     use teatro::runtime::Fingerprint;
     use teatro::runtime::Postcard;
@@ -1416,5 +1419,53 @@ mod tests {
     fn eligibility_names_any_key_or_the_key_in_hex() {
         assert_eq!(eligibility(&Eligible::<&[u8]>::AnyKey), "any");
         assert_eq!(eligibility(&Eligible::Key(b"\xff\x00")), "key-ff00");
+    }
+
+    /// A connect whose earlier attempt wrote the silo's presence key under
+    /// the lease it was granted, but timed out before etcd answered, takes
+    /// that key as its own on its next attempt: it keeps that lease,
+    /// revokes the one it was granted again, and does not write the key a
+    /// second time, so the silo joins once.
+    #[rstest]
+    #[tokio::test]
+    async fn an_attempt_takes_the_presence_its_earlier_attempt_wrote(
+        #[future(awt)] etcd: Option<Etcd>,
+    ) {
+        let Some(server) = etcd else { return };
+        let mut admin = server.client().await.unwrap();
+        let earlier = admin.lease_grant(60, None).await.unwrap().id();
+        let presence = format!("{}01", Keys::new("teatro", "default").silos());
+        let put = PutOptions::new().with_lease(earlier);
+        admin
+            .put(presence.clone(), record(earlier, &[1]), Some(put))
+            .await
+            .unwrap();
+        let config = EtcdConfig::builder()
+            .endpoints(vec![server.endpoint().to_owned()])
+            .build();
+        let directory = Box::pin(Directory::connect_with(
+            vec![earlier],
+            &1,
+            &Tokio::current().unwrap(),
+            Postcard,
+            teatro_tokio::seed().unwrap(),
+            &ClusterConfig::default(),
+            &config,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(directory.lease.id, earlier);
+        let held: Vec<i64> = admin
+            .leases()
+            .await
+            .unwrap()
+            .leases()
+            .iter()
+            .map(LeaseStatus::id)
+            .collect();
+        assert_eq!(held, [earlier], "the lease granted again was kept");
+        let found = admin.get(presence, None).await.unwrap();
+        let versions: Vec<i64> = found.kvs().iter().map(KeyValue::version).collect();
+        assert_eq!(versions, [1], "the presence key was written again");
     }
 }
