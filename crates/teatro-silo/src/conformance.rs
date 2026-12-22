@@ -2994,8 +2994,10 @@ impl KitWire for Handled {
         Some(0)
     }
 
+    /// No silo reads one: what comes back is the reply to whichever message
+    /// the timer delivered.
     fn read(_: &[u8]) -> Option<Self> {
-        Some(Self)
+        None
     }
 }
 

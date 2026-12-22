@@ -79,7 +79,7 @@ pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Re
     #[accepts]
     fn due(_: Due);
     #[accepts]
-    #[outcome(Delivery)]
+    #[outcome(Delivery, reply = Handled)]
     fn fired(_: Fired);
 }
 
@@ -193,9 +193,8 @@ impl Message for Delivery {
 }
 
 /// The turn that took a timer's firing handled it, whatever it replied. A
-/// silo reads it back from the reply to any message, so the cluster's codec
-/// must decode a `Handled` from the encoding of any value, as its serde
-/// implementation does with teatro's `Postcard`.
+/// silo that hears of a reply to a firing counts it as this without reading
+/// it, so the cluster's codec need not decode a `Handled`, only encode one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Handled;
 
@@ -203,16 +202,6 @@ pub struct Handled;
 impl serde::Serialize for Handled {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_unit()
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for Handled {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            serde::de::IgnoredAny::deserialize(deserializer)?;
-        }
-        Ok(Self)
     }
 }
 

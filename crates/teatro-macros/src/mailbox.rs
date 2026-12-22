@@ -1,8 +1,12 @@
 use proc_macro2::TokenStream;
 use quote::quote;
+use syn::Expr;
 use syn::Generics;
 use syn::Ident;
+use syn::Token;
 use syn::Type;
+use syn::parse::Parse;
+use syn::parse::ParseStream;
 use syn::parse_quote;
 
 use crate::args;
@@ -14,8 +18,38 @@ pub(crate) enum Wire {
     Request,
     /// Never sent across silos.
     Local,
-    /// Decoded from the outcome of a call with this message.
-    Outcome(Box<Type>),
+    /// Decoded from the outcome of a call.
+    Outcome(Box<Call>),
+}
+
+/// The call a variant's message is the outcome of, as `#[outcome(M)]` or
+/// `#[outcome(M, reply = value)]` gives it.
+#[derive(Clone)]
+pub(crate) struct Call {
+    message: Type,
+    /// What stands for the reply of a call that has one, whatever its bytes
+    /// are; without it, the reply is decoded from them.
+    reply: Option<Expr>,
+}
+
+impl Parse for Call {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let message = input.parse()?;
+        if input.is_empty() {
+            return Ok(Self {
+                message,
+                reply: None,
+            });
+        }
+        input.parse::<Token![,]>()?;
+        let name: Ident = input.parse()?;
+        if name != "reply" {
+            return Err(syn::Error::new(name.span(), "expected `reply`"));
+        }
+        input.parse::<Token![=]>()?;
+        let reply = Some(input.parse()?);
+        Ok(Self { message, reply })
+    }
 }
 
 #[derive(Clone)]
@@ -68,10 +102,13 @@ pub(crate) fn decode_request(
                 });
             }
             Wire::Outcome(call) => {
-                let context = quote!(<#message as #krate::Outcome<#call>>::Context);
-                let reply = quote!(<#call as #krate::Message>::Reply);
+                let called = &call.message;
+                let context = quote!(<#message as #krate::Outcome<#called>>::Context);
                 predicates.push(parse_quote!(#codec: #runtime::Decode<#context>));
-                predicates.push(parse_quote!(#codec: #runtime::Decode<#reply>));
+                if call.reply.is_none() {
+                    let reply = quote!(<#called as #krate::Message>::Reply);
+                    predicates.push(parse_quote!(#codec: #runtime::Decode<#reply>));
+                }
                 named.push(message);
                 outcomes.push(outcome(krate, request, ident, message, call));
             }
@@ -189,27 +226,36 @@ pub(crate) fn encode_request(
     }
 }
 
-/// Decoding the outcome variant `ident`, holding `message`, of a call with
-/// message `call`.
+/// Decoding the outcome variant `ident`, holding `message`, of `call`.
 fn outcome(
     krate: &syn::Path,
     request: &Ident,
     ident: &Ident,
     message: &Type,
-    call: &Type,
+    call: &Call,
 ) -> TokenStream {
     let runtime = quote!(#krate::runtime);
-    let context = quote!(<#message as #krate::Outcome<#call>>::Context);
-    let reply = quote!(<#call as #krate::Message>::Reply);
+    let called = &call.message;
+    let context = quote!(<#message as #krate::Outcome<#called>>::Context);
+    let replied = quote!(<#called as #krate::Message>::Reply);
+    let (bytes, reply) = match &call.reply {
+        Some(reply) => (quote!(_), quote!(#reply)),
+        None => (
+            quote!(reply),
+            quote! {
+                #runtime::Decode::<#replied>::decode(codec, reply)
+                    .map_err(#runtime::DecodeError::Codec)?
+            },
+        ),
+    };
     quote! {
                     if message == #runtime::Fingerprint::message::<#message>() {
                         let context = #runtime::Decode::<#context>::decode(codec, context)
                             .map_err(#runtime::DecodeError::Codec)?;
                         let reply = match reply {
-                            ::core::option::Option::Some(reply) => ::core::result::Result::Ok(
-                                #runtime::Decode::<#reply>::decode(codec, reply)
-                                    .map_err(#runtime::DecodeError::Codec)?,
-                            ),
+                            ::core::option::Option::Some(#bytes) => {
+                                ::core::result::Result::<#replied, #krate::NoReply>::Ok(#reply)
+                            }
                             ::core::option::Option::None => {
                                 ::core::result::Result::Err(#krate::NoReply)
                             }

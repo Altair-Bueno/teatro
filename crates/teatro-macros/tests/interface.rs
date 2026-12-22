@@ -240,6 +240,41 @@ fn outcomes_are_decoded_from_their_context_and_reply() {
     );
 }
 
+#[teatro::interface(
+    name = "test.poller",
+    version = 1,
+    key = u8,
+    placement = Anywhere,
+    derive(Debug, PartialEq, Eq),
+    mailbox(derive(Debug, PartialEq)),
+)]
+trait PollerApi {
+    #[outcome(Get, reply = 1)]
+    fn answered(from: u8, answers: u32);
+}
+
+impl Outcome<Get> for Answered {
+    type Context = u8;
+}
+
+impl From<(u8, Result<u32, NoReply>)> for Answered {
+    fn from((from, answers): (u8, Result<u32, NoReply>)) -> Self {
+        let answers = answers.unwrap_or(0);
+        Self { from, answers }
+    }
+}
+
+#[test]
+fn an_outcome_that_names_its_reply_decodes_none() {
+    let answered = Fingerprint::message::<Answered>();
+    for (reply, answers) in [(Some(&[3, 4, 5][..]), 1), (Some(&[]), 1), (None, 0)] {
+        assert_eq!(
+            PollerApi::decode_outcome(&Bytes, answered, &[7], reply),
+            Ok(Answered { from: 7, answers }.into())
+        );
+    }
+}
+
 impl Encode<u32> for Bytes {
     fn encode(&self, value: &u32, buf: &mut [u8]) -> Result<usize, ()> {
         let byte = u8::try_from(*value).map_err(drop)?;

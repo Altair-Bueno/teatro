@@ -20,9 +20,6 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::runtime::Also;
-use teatro::runtime::Decode as _;
-use teatro::runtime::Encode;
-use teatro::runtime::Postcard;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -34,7 +31,6 @@ use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::ClockFlavor;
-use teatro_silo::Handled;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
@@ -476,22 +472,4 @@ async fn a_fixed_delay_timer_waits_a_full_period_after_each_delivery() {
 #[tokio::test(start_paused = true)]
 async fn fixed_rate_is_the_default_pacing() {
     assert_eq!(TimersConfig::default().pacing, Pacing::FixedRate);
-}
-
-/// The outcome of a firing that crossed silos carries the encoded reply to
-/// whichever message the timer delivered.
-#[test]
-fn any_encoded_reply_reads_back_as_handled() {
-    fn read_back<T>(reply: &T) -> Handled
-    where
-        Postcard: Encode<T>,
-    {
-        let mut buf = [0; 64];
-        let written = Postcard.encode(reply, &mut buf).unwrap();
-        Postcard.decode(&buf[..written]).unwrap()
-    }
-    assert_eq!(read_back(&()), Handled);
-    assert_eq!(read_back(&u32::MAX), Handled);
-    assert_eq!(read_back(&Some("struck".to_owned())), Handled);
-    assert_eq!(read_back(&Handled), Handled);
 }
