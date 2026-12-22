@@ -194,7 +194,7 @@ async fn berth<B: Binding>(ship: u32, gate: Berth) -> Result<u32, NoReply> {
 type Hoist<B> = (Sender<B, ()>, Receiver<B, ()>);
 
 /// The spawner of the silo, which holds the first task it is handed, and
-/// takes no other meanwhile, when it has a [`Hoist`].
+/// takes no other meanwhile, when it has a `Hoist`.
 #[derive(teatro::LocalDispatch)]
 pub struct Winch<B: Binding>(Option<Hoist<B>>);
 
