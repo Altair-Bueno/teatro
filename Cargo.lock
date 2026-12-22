@@ -4054,6 +4054,7 @@ dependencies = [
  "teatro-tokio",
  "teatro-tonic",
  "tokio",
+ "tonic",
  "tracing",
 ]
 

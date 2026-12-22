@@ -26,7 +26,7 @@ use crate::security::Etcd;
 use crate::security::connect;
 
 /// Longer than anything here may take, however busy the machine is.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 
 fn config(endpoint: String) -> EtcdConfig {
     EtcdConfig::builder()
@@ -39,7 +39,7 @@ fn config(endpoint: String) -> EtcdConfig {
 
 /// A gate before the etcd at `endpoint`: how to tell it what to do, what it
 /// says of the connections it holds, and where it listens.
-async fn gated(
+pub(crate) async fn gated(
     endpoint: &str,
 ) -> (
     mpsc::UnboundedSender<Gate>,

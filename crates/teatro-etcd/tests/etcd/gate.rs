@@ -5,6 +5,7 @@
     reason = "a gate that cannot reach etcd fails the test"
 )]
 
+use core::future::pending;
 use core::net::SocketAddr;
 
 use tokio::io::copy;
@@ -26,6 +27,9 @@ pub(crate) enum Gate {
     /// It holds those it passes on open, but passes nothing more on them in
     /// either direction. It passes new ones on.
     Hung,
+    /// It passes to etcd what comes on those it passes on, but none of what
+    /// etcd answers. It passes new ones on.
+    Mute,
 }
 
 /// What became of a connection a [`gate`] holds without answering.
@@ -43,6 +47,22 @@ async fn hold(mut client: TcpStream, held: mpsc::UnboundedSender<Held>) {
     let _test_gone = held.send(Held::Dropped);
 }
 
+/// Passes to `etcd` what `client` sends until it closes, and nothing back,
+/// telling `held` as [`hold`] does.
+async fn mute(mut client: TcpStream, mut etcd: TcpStream, held: mpsc::UnboundedSender<Held>) {
+    let _test_gone = held.send(Held::Taken);
+    let (mut answers, mut requests) = etcd.split();
+    let mut unheard = sink();
+    tokio::select! {
+        _closed = copy(&mut client, &mut requests) => {}
+        () = async {
+            let _etcd_closed = copy(&mut answers, &mut unheard).await;
+            pending::<()>().await;
+        } => {}
+    }
+    let _test_gone = held.send(Held::Dropped);
+}
+
 /// Stands before the etcd at `etcd`, open at first, and does as `told`
 /// until nobody can tell it any more. Returns where it listens.
 pub(crate) async fn gate(
@@ -55,7 +75,7 @@ pub(crate) async fn gate(
     tokio::spawn(async move {
         let mut passed = JoinSet::new();
         let mut holding = JoinSet::new();
-        let mut hangs: Vec<mpsc::UnboundedSender<()>> = Vec::new();
+        let mut hangs: Vec<mpsc::UnboundedSender<Gate>> = Vec::new();
         let mut now = Gate::Open;
         loop {
             tokio::select! {
@@ -66,8 +86,8 @@ pub(crate) async fn gate(
                     match now {
                         Gate::Open => {}
                         Gate::Silent => passed.shutdown().await,
-                        Gate::Hung => for hang in hangs.drain(..) {
-                            let _ended_already = hang.send(());
+                        Gate::Hung | Gate::Mute => for hang in hangs.drain(..) {
+                            let _ended_already = hang.send(now);
                         },
                     }
                 }
@@ -82,9 +102,14 @@ pub(crate) async fn gate(
                     hangs.push(hang);
                     passed.spawn(async move {
                         let mut etcd = TcpStream::connect(etcd).await.unwrap();
-                        tokio::select! {
-                            _cut = copy_bidirectional(&mut client, &mut etcd) => {}
-                            Some(()) = told_to_hang.recv() => hold(client, held).await,
+                        let told = tokio::select! {
+                            _cut = copy_bidirectional(&mut client, &mut etcd) => return,
+                            Some(told) = told_to_hang.recv() => told,
+                        };
+                        if told == Gate::Mute {
+                            mute(client, etcd, held).await;
+                        } else {
+                            hold(client, held).await;
                         }
                     });
                 }

@@ -18,6 +18,7 @@ extern crate alloc;
 
 mod config;
 mod directory;
+mod members;
 mod timer;
 
 #[cfg(feature = "tls")]

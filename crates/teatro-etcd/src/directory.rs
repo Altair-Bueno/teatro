@@ -10,7 +10,6 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use duplicate::duplicate;
-use etcd_client::Client;
 use etcd_client::Compare;
 use etcd_client::CompareOp;
 use etcd_client::ConnectOptions;
@@ -78,6 +77,8 @@ use teatro_silo::pick_advertiser;
 use tokio::sync::mpsc;
 
 use crate::EtcdConfig;
+use crate::members::Members;
+use crate::members::Repeat;
 use crate::timer::Timer;
 
 /// Why the directory could not reach etcd or set up its lease there.
@@ -118,23 +119,6 @@ impl From<etcd_client::Error> for Error {
     fn from(error: etcd_client::Error) -> Self {
         Self::Etcd(error)
     }
-}
-
-async fn within<T>(
-    timer: &Timer,
-    timeout: Duration,
-    request: impl Future<Output = Result<T, etcd_client::Error>>,
-) -> Result<T, Error> {
-    let answer = timer
-        .timeout(timeout, request)
-        .await
-        .ok_or(Error::Timeout)
-        .and_then(|answer| answer.map_err(Error::Etcd));
-    #[cfg(feature = "tracing")]
-    if let Err(error) = &answer {
-        tracing::warn!(target: "teatro::cluster", %error, "etcd request failed");
-    }
-    answer
 }
 
 fn eligibility(eligible: &Eligible<impl AsRef<[u8]>>) -> String {
@@ -261,30 +245,33 @@ enum Taken {
 /// key hang from.
 #[derive(Clone)]
 struct Lease {
-    client: Client,
+    members: Members,
     id: i64,
     ttl: i64,
-    timeout: Duration,
     presence: String,
     me: Vec<u8>,
     timer: Timer,
 }
 
 impl Lease {
-    async fn within<T>(
-        &self,
-        request: impl Future<Output = Result<T, etcd_client::Error>>,
-    ) -> Result<T, Error> {
-        within(&self.timer, self.timeout, request).await
-    }
-
     /// One try at taking the silo's presence: grant a lease whose id etcd
     /// picks, add it to `granted`, and write the presence key under it
     /// unless the key exists. A key under a lease in `granted` is the
     /// silo's own, written by an earlier try of the same connect whose
     /// answer was lost.
-    async fn take(&self, client: &mut Client, granted: &mut Vec<i64>) -> Result<Taken, Error> {
-        let fresh = self.within(client.lease_grant(self.ttl, None)).await?.id();
+    ///
+    /// Both requests may be repeated. A lease granted twice leaves one that
+    /// holds no key, and expires. The key is written only while there is
+    /// none, and a repeat finds the one written before; with its lease gone,
+    /// etcd refuses it.
+    async fn take(&self, granted: &mut Vec<i64>) -> Result<Taken, Error> {
+        let fresh = self
+            .members
+            .ask(Repeat::Unanswered, |mut client| async move {
+                client.lease_grant(self.ttl, None).await
+            })
+            .await?
+            .id();
         granted.push(fresh);
         let put = PutOptions::new().with_lease(fresh);
         let txn = Txn::new()
@@ -299,7 +286,7 @@ impl Lease {
                 Some(put),
             )])
             .or_else([TxnOp::get(self.presence.clone(), None)]);
-        let response = self.within(client.txn(txn)).await?;
+        let response = self.members.txn(Repeat::Unanswered, txn).await?;
         if response.succeeded() {
             return Ok(Taken::Mine(fresh));
         }
@@ -320,29 +307,71 @@ impl Lease {
 
     /// Revoke every lease in `granted` but the one the silo keeps, as far
     /// as etcd answers: a lease left behind holds no key, and expires.
-    async fn release(&self, client: &mut Client, granted: &[i64], kept: Option<i64>) {
+    /// Nobody is granted these ids again, so revoking may be repeated.
+    async fn release(&self, granted: &[i64], kept: Option<i64>) {
         for id in granted.iter().filter(|id| Some(**id) != kept) {
-            let _revoked_or_gone = self.within(client.lease_revoke(*id)).await;
+            let _revoked_or_gone = self.revoke(Repeat::Unanswered, *id).await;
         }
     }
 
     /// Grant the lease again after it ended, and write the presence key
     /// under it. A lease that another task granted first is taken as
     /// granted.
-    async fn grant(&self, client: &mut Client) -> Result<(), Error> {
+    ///
+    /// Neither request is repeated once sent. The lease has the same id each
+    /// time, so a grant that arrives after the lease ended again would bring
+    /// it back without its claims, and the next renewal would not tell the
+    /// silo that it lost them. The put replaces whatever the key holds.
+    async fn grant(&self) -> Result<(), Error> {
         let options = LeaseGrantOptions::new().with_id(self.id);
         let _granted_or_held = self
-            .within(client.lease_grant(self.ttl, Some(options)))
+            .members
+            .ask(Repeat::Unsent, |mut client| {
+                let options = options.clone();
+                async move { client.lease_grant(self.ttl, Some(options)).await }
+            })
             .await;
+        let key = self.presence.clone();
+        self.put(key, record(self.id, &self.me)).await
+    }
+
+    /// Write `key` under the lease, replacing what it holds. It is not
+    /// repeated once sent: one that arrives late would undo what was
+    /// written or deleted since.
+    async fn put(&self, key: String, value: Vec<u8>) -> Result<(), Error> {
         let put = PutOptions::new().with_lease(self.id);
-        self.within(client.put(self.presence.clone(), record(self.id, &self.me), Some(put)))
+        self.members
+            .ask(Repeat::Unsent, |mut client| {
+                let (key, value, put) = (key.clone(), value.clone(), put.clone());
+                async move { client.put(key, value, Some(put)).await }
+            })
             .await?;
         Ok(())
     }
 
-    /// Keep the lease alive once, and report whether it still existed.
-    async fn alive(&self, client: &mut Client) -> Result<bool, Error> {
-        match self.within(client.lease_keep_alive(self.id)).await {
+    /// Revoke the lease `id`, repeating it as `repeat` allows: only one that
+    /// nobody is granted again may be revoked twice.
+    async fn revoke(&self, repeat: Repeat, id: i64) -> Result<(), Error> {
+        self.members
+            .ask(
+                repeat,
+                |mut client| async move { client.lease_revoke(id).await },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Keep the lease alive once, and report whether it still existed. It
+    /// may be repeated: one that arrives late makes the lease last longer
+    /// than the silo counts on, and does not bring back one that ended.
+    async fn alive(&self) -> Result<bool, Error> {
+        let kept = self
+            .members
+            .ask(Repeat::Unanswered, |mut client| async move {
+                client.lease_keep_alive(self.id).await
+            })
+            .await;
+        match kept {
             Ok(_kept) => Ok(true),
             Err(Error::Etcd(etcd_client::Error::LeaseKeepAliveError(message)))
                 if message == LEASE_NOT_FOUND =>
@@ -379,11 +408,9 @@ impl Revoker {
     ///
     /// Fails if etcd cannot be reached.
     pub async fn revoke(&self) -> Result<(), Error> {
-        let mut client = self.lease.client.clone();
-        self.lease
-            .within(client.lease_revoke(self.lease.id))
-            .await?;
-        Ok(())
+        // A silo still running is granted the same id again, which a
+        // repeated request could revoke in turn.
+        self.lease.revoke(Repeat::Unsent, self.lease.id).await
     }
 }
 
@@ -512,10 +539,11 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .map_err(|_unencodable| Error::Encode)?;
         me_bytes.truncate(written);
         let timer = Timer::of(binding);
-        let mut client = Box::pin(within(
-            &timer,
+        let members = Box::pin(Members::connect(
+            &config.endpoints,
+            connect_options(config),
             config.request_timeout,
-            Client::connect(&config.endpoints, Some(connect_options(config))),
+            timer.clone(),
         ))
         .await?;
         let keys = Keys::new(&config.prefix, &config.cluster);
@@ -525,19 +553,18 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .as_deref()
             .map_or_else(|| silo.clone(), |name| hex::encode(name.as_bytes()));
         let mut lease = Lease {
-            client: client.clone(),
+            members,
             id: 0,
             ttl: ttl_seconds(cluster.lease + cluster.renew_every + config.ttl_margin),
-            timeout: config.request_timeout,
             presence: format!("{}{known_as}", keys.silos()),
             me: me_bytes,
             timer,
         };
-        Box::pin(lease.supersede(&mut client)).await?;
+        Box::pin(lease.supersede()).await?;
         let mut failed = Error::Timeout;
         let mut taken = None;
         for _ in 0..config.connect_attempts.max(1) {
-            match Box::pin(lease.take(&mut client, &mut granted)).await {
+            match Box::pin(lease.take(&mut granted)).await {
                 Ok(Taken::Mine(id)) => {
                     taken = Some(id);
                     break;
@@ -550,7 +577,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                 Err(error) => failed = error,
             }
         }
-        Box::pin(lease.release(&mut client, &granted, taken)).await;
+        Box::pin(lease.release(&granted, taken)).await;
         lease.id = taken.ok_or(failed)?;
         Ok(Self {
             lease,
@@ -639,13 +666,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     where
         C: Clone,
     {
-        let mut client = self.lease.client.clone();
         let prefix = self.keys.silos();
         let options = WatchOptions::new().with_prefix().with_prev_key();
-        let stream = self
-            .lease
-            .within(client.watch(prefix.clone(), Some(options)))
-            .await?;
+        let stream = self.lease.members.watch(prefix.clone(), options).await?;
         Ok(Presences {
             stream,
             prefix,
@@ -673,11 +696,14 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
 
     /// Advertise, or withdraw with a zero lease. A silo whose lease ended
     /// gets no reply, to either, until a renewal grants it another.
+    ///
+    /// An advertisement etcd holds already is only looked up, which confirms
+    /// it as well as writing it would, and may be repeated: a silo renews
+    /// all of them each time.
     async fn advertise(&self, advert: Advertise<B>) -> Result<Result<(), Lapsed>, NoReply>
     where
         B: AsRef<[u8]>,
     {
-        let mut client = self.lease.client.clone();
         let key = format!(
             "{}{}/{}",
             self.keys.adverts(advert.interface),
@@ -692,9 +718,11 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                     self.lease.id,
                 )])
                 .and_then([TxnOp::delete(key, None)]);
+            // Arriving late, it would delete a newer advertisement.
             let response = self
                 .lease
-                .within(client.txn(txn))
+                .members
+                .txn(Repeat::Unsent, txn)
                 .await
                 .map_err(|_unreachable| NoReply)?;
             return if response.succeeded() {
@@ -705,23 +733,35 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         }
         let mut value = advert.version.to_be_bytes().to_vec();
         value.extend_from_slice(&self.lease.me);
-        let put = PutOptions::new().with_lease(self.lease.id);
+        let held = Txn::new().when([
+            Compare::value(key.clone(), CompareOp::Equal, value.clone()),
+            Compare::lease(key.clone(), CompareOp::Equal, self.lease.id),
+        ]);
+        let found = self
+            .lease
+            .members
+            .txn(Repeat::Unanswered, held)
+            .await
+            .map_err(|_unreachable| NoReply)?;
+        if found.succeeded() {
+            return Ok(Ok(()));
+        }
         self.lease
-            .within(client.put(key, value, Some(put)))
+            .put(key, value)
             .await
             .map_err(|_unreachable_or_lapsed| NoReply)?;
         Ok(Ok(()))
     }
 
     /// Revoke the silo's lease for good, telling its lease watches it is
-    /// leaving; a lease already gone counts as revoked.
+    /// leaving; a lease already gone counts as revoked. It may be repeated,
+    /// as a silo that left is not granted its lease again.
     async fn leave(&self) -> Result<(), Error> {
-        let mut client = self.lease.client.clone();
         for leave in &self.leaving {
             let _watch_gone = leave.send(());
         }
-        match self.lease.within(client.lease_revoke(self.lease.id)).await {
-            Ok(_revoked) => Ok(()),
+        match self.lease.revoke(Repeat::Unanswered, self.lease.id).await {
+            Ok(()) => Ok(()),
             Err(Error::Etcd(etcd_client::Error::GRpcStatus(status)))
                 if status.message().ends_with(LEASE_GONE) =>
             {
@@ -734,11 +774,10 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// Keep the silo's lease alive, or grant it again if it ended, which
     /// the silo learns as [`Lapsed`].
     async fn renew(&self) -> Result<Result<(), Lapsed>, Error> {
-        let mut client = self.lease.client.clone();
-        if self.lease.alive(&mut client).await? {
+        if self.lease.alive().await? {
             return Ok(Ok(()));
         }
-        self.lease.grant(&mut client).await?;
+        self.lease.grant().await?;
         Ok(Err(Lapsed))
     }
 
@@ -748,16 +787,19 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         C: Decode<P>,
     {
         self.joined()?;
-        let mut client = self.lease.client.clone();
         let key = self.keys.claim(claim.interface, claim.key.as_ref());
         let put = PutOptions::new().with_lease(self.lease.id);
         let txn = Txn::new()
             .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
             .and_then([TxnOp::put(key.clone(), self.lease.me.clone(), Some(put))])
             .or_else([TxnOp::get(key, None)]);
+        // A repeat would find the claim made before, but one that arrives
+        // after the silo released it would claim the grain again, for no
+        // activation.
         let response = self
             .lease
-            .within(client.txn(txn))
+            .members
+            .txn(Repeat::Unsent, txn)
             .await
             .map_err(|_unreachable_or_lapsed| NoReply)?;
         if response.succeeded() {
@@ -774,7 +816,6 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     where
         B: AsRef<[u8]>,
     {
-        let mut client = self.lease.client.clone();
         let key = self.keys.claim(release.interface, release.key.as_ref());
         let txn = Txn::new()
             .when([Compare::value(
@@ -783,8 +824,10 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                 self.lease.me.clone(),
             )])
             .and_then([TxnOp::delete(key, None)]);
+        // Arriving late, it would release a newer claim of this silo.
         self.lease
-            .within(client.txn(txn))
+            .members
+            .txn(Repeat::Unsent, txn)
             .await
             .map(drop)
             .map_err(|_unreachable| NoReply)
@@ -795,7 +838,6 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         B: AsRef<[u8]>,
         C: Decode<P>,
     {
-        let mut client = self.lease.client.clone();
         let key = locate.key.as_ref();
         let adverts = self.keys.adverts(locate.interface);
         let txn = Txn::new().and_then([
@@ -804,7 +846,8 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         ]);
         let response = self
             .lease
-            .within(client.txn(txn))
+            .members
+            .txn(Repeat::Unanswered, txn)
             .await
             .map_err(|_unreachable| NoReply)?;
         let responses = response.op_responses();
@@ -830,14 +873,16 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
 
 impl Lease {
     /// Revoke the lease of an earlier incarnation known by the same name,
-    /// so its claims and advertisements go with it.
-    async fn supersede(&self, client: &mut Client) -> Result<(), Error> {
-        let found = self.within(client.get(self.presence.clone(), None)).await?;
+    /// so its claims and advertisements go with it. Revoking is not repeated
+    /// once sent, as that incarnation may still run and be granted the same
+    /// id again.
+    async fn supersede(&self) -> Result<(), Error> {
+        let found = self.members.get(self.presence.clone(), None).await?;
         let Some((id, peer)) = found.kvs().first().and_then(|kv| split_record(kv.value())) else {
             return Ok(());
         };
         if peer != self.me.as_slice() {
-            let _revoked_or_gone = self.within(client.lease_revoke(id)).await;
+            let _revoked_or_gone = self.revoke(Repeat::Unsent, id).await;
         }
         Ok(())
     }
@@ -1025,7 +1070,6 @@ impl LeaseWatch {
     /// spawn it once the silo started. The future moves between threads when
     /// `lost` does.
     pub async fn run(self, lost: impl Fn() + 'static) {
-        let mut client = self.lease.client.clone();
         let mine = record(self.lease.id, &self.lease.me);
         let key = self.lease.presence.clone();
         let mut held = true;
@@ -1042,17 +1086,13 @@ impl LeaseWatch {
             true
         };
         loop {
-            if let Ok(found) = self.lease.within(client.get(key.clone(), None)).await {
+            if let Ok(found) = self.lease.members.get(key.clone(), None).await {
                 if !track(found.kvs().first().is_some_and(|kv| kv.value() == mine)) {
                     return;
                 }
                 let from = found.header().map_or(0, ResponseHeader::revision) + 1;
                 let options = WatchOptions::new().with_start_revision(from);
-                if let Ok(mut stream) = self
-                    .lease
-                    .within(client.watch(key.clone(), Some(options)))
-                    .await
-                {
+                if let Ok(mut stream) = self.lease.members.watch(key.clone(), options).await {
                     pace.reset();
                     while let Ok(Some(response)) = stream.message().await {
                         if response.canceled() {
@@ -1151,16 +1191,21 @@ impl<P, C: Decode<P>> Publisher<P, C> {
     }
 
     /// Whether this silo still holds the leader key.
-    async fn leading(&self, client: &mut Client) -> Result<bool, Error> {
+    async fn leading(&self) -> Result<bool, Error> {
         let txn = Txn::new().when([self.leads()]);
-        Ok(self.lease.within(client.txn(txn)).await?.succeeded())
+        let response = self.lease.members.txn(Repeat::Unanswered, txn).await?;
+        Ok(response.succeeded())
     }
 
     /// Take the leader key if nobody holds it, and tell where to resume
     /// from: right after the last published event, or, when nobody
     /// published yet or etcd compacted past it, after announcing every
     /// silo registered now.
-    async fn bid(&self, client: &mut Client) -> Result<Bid<P>, Error> {
+    ///
+    /// The bid may be repeated: it takes the key only while nobody holds it,
+    /// the key goes only with the silo's lease, and a silo that finds itself
+    /// there leads.
+    async fn bid(&self) -> Result<Bid<P>, Error> {
         let leader = self.keys.leader();
         let put = PutOptions::new().with_lease(self.lease.id);
         let txn = Txn::new()
@@ -1171,17 +1216,14 @@ impl<P, C: Decode<P>> Publisher<P, C> {
             )])
             .and_then([TxnOp::put(leader.clone(), self.mine(), Some(put))])
             .or_else([TxnOp::get(leader, None)]);
-        let response = self.lease.within(client.txn(txn)).await?;
+        let response = self.lease.members.txn(Repeat::Unanswered, txn).await?;
         let revision = response.header().map_or(0, ResponseHeader::revision);
         let held = response.succeeded()
             || first_value(response.op_responses().first()).is_some_and(|held| held == self.mine());
         if !held {
             return Ok(Bid::Standing(revision));
         }
-        let cursor = self
-            .lease
-            .within(client.get(self.keys.cursor(), None))
-            .await?;
+        let cursor = self.lease.members.get(self.keys.cursor(), None).await?;
         let published = cursor
             .kvs()
             .first()
@@ -1199,17 +1241,18 @@ impl<P, C: Decode<P>> Publisher<P, C> {
                 registered: Vec::new(),
             });
         }
-        self.registered(client).await
+        self.registered().await
     }
 
     /// Announce every silo registered now, oldest first, and lead from the
     /// revision after; the last announcement records that revision as
     /// published.
-    async fn registered(&self, client: &mut Client) -> Result<Bid<P>, Error> {
+    async fn registered(&self) -> Result<Bid<P>, Error> {
         let options = GetOptions::new().with_prefix();
         let found = self
             .lease
-            .within(client.get(self.keys.silos(), Some(options)))
+            .members
+            .get(self.keys.silos(), Some(options))
             .await?;
         let as_of = found.header().map_or(0, ResponseHeader::revision);
         let mut silos: Vec<(i64, P)> = found
@@ -1238,11 +1281,9 @@ impl<P, C: Decode<P>> Publisher<P, C> {
 
     /// Wait until the leader key is deleted after `revision`, or for
     /// `retry_every`, whichever comes first.
-    async fn stand_by(&self, client: &mut Client, revision: i64) {
+    async fn stand_by(&self, revision: i64) {
         let options = WatchOptions::new().with_start_revision(revision + 1);
-        let watching = self
-            .lease
-            .within(client.watch(self.keys.leader(), Some(options)));
+        let watching = self.lease.members.watch(self.keys.leader(), options);
         let deleted = async {
             let Ok(mut stream) = watching.await else {
                 return;
@@ -1262,16 +1303,12 @@ impl<P, C: Decode<P>> Publisher<P, C> {
     }
 
     /// Start leading from revision `from`.
-    async fn lead(&mut self, client: &mut Client, from: i64) {
+    async fn lead(&mut self, from: i64) {
         let options = WatchOptions::new()
             .with_prefix()
             .with_prev_key()
             .with_start_revision(from);
-        match self
-            .lease
-            .within(client.watch(self.keys.silos(), Some(options)))
-            .await
-        {
+        match self.lease.members.watch(self.keys.silos(), options).await {
             Ok(stream) => {
                 #[cfg(feature = "tracing")]
                 tracing::info!(target: "teatro::cluster", from, "publishing silo presence");
@@ -1293,23 +1330,23 @@ impl<P, C: Decode<P>> Publisher<P, C> {
 
     /// The next silo to join or leave, with the revision it happened at,
     /// once this silo leads and still did when it returned.
-    async fn next(&mut self, client: &mut Client) -> (Presence<P>, i64) {
+    async fn next(&mut self) -> (Presence<P>, i64) {
         loop {
             let Role::Leading { stream, pending } = &mut self.role else {
-                match self.bid(client).await {
+                match self.bid().await {
                     Ok(Bid::Leading { from, registered }) => {
-                        self.lead(client, from).await;
+                        self.lead(from).await;
                         if let Role::Leading { pending, .. } = &mut self.role {
                             pending.extend(registered);
                         }
                     }
-                    Ok(Bid::Standing(revision)) => Box::pin(self.stand_by(client, revision)).await,
+                    Ok(Bid::Standing(revision)) => Box::pin(self.stand_by(revision)).await,
                     Err(_unreachable) => self.lease.timer.sleep(self.pace.wait()).await,
                 }
                 continue;
             };
             if let Some(next) = pending.pop_front() {
-                if matches!(self.leading(client).await, Ok(true)) {
+                if matches!(self.leading().await, Ok(true)) {
                     return next;
                 }
                 self.step_down(None);
@@ -1342,15 +1379,16 @@ impl<P, C: Decode<P>> Publisher<P, C> {
     }
 
     /// Record that the event at `revision` was published, if this silo
-    /// still leads.
-    async fn published(&mut self, client: &mut Client, revision: i64) {
+    /// still leads. It is not repeated once sent: one that arrives late would
+    /// set the record back behind events published since.
+    async fn published(&mut self, revision: i64) {
         let txn = Txn::new().when([self.leads()]).and_then([TxnOp::put(
             self.keys.cursor(),
             revision.to_be_bytes().to_vec(),
             None,
         )]);
         if !matches!(
-            self.lease.within(client.txn(txn)).await,
+            self.lease.members.txn(Repeat::Unsent, txn).await,
             Ok(response) if response.succeeded()
         ) {
             self.step_down(None);
@@ -1383,16 +1421,15 @@ impl<P, C: Decode<P>> Publisher<P, C> {
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         let feed = GrainId::<TopicApi<Silos<P>>>::new(());
-        let mut etcd = self.lease.client.clone();
         loop {
-            let (presence, revision) = self.next(&mut etcd).await;
+            let (presence, revision) = self.next().await;
             let taken = match client.request(&feed, Publish(presence.clone())).await {
                 Ok(awaiting) => awaiting.reply().await.is_ok(),
                 Err(_undelivered) => false,
             };
             if taken {
                 self.pace.reset();
-                self.published(&mut etcd, revision).await;
+                self.published(revision).await;
             } else {
                 if let Role::Leading { pending, .. } = &mut self.role {
                     pending.push_front((presence, revision));
@@ -1466,36 +1503,32 @@ mod tests {
         admin.compact(head, None).await.unwrap();
 
         let mut leading = first.publisher();
-        let mut leading_etcd = first.lease.client.clone();
-        let Ok(Bid::Leading { from, .. }) = leading.bid(&mut leading_etcd).await else {
+        let Ok(Bid::Leading { from, .. }) = leading.bid().await else {
             panic!("the first silo to bid leads");
         };
-        leading.lead(&mut leading_etcd, from).await;
+        leading.lead(from).await;
 
         first.revoke().await.unwrap();
         let mut successor = second.publisher();
-        let mut successor_etcd = second.lease.client.clone();
-        let (resynced, at) =
-            tokio::time::timeout(Duration::from_secs(10), successor.next(&mut successor_etcd))
-                .await
-                .unwrap();
+        let (resynced, at) = tokio::time::timeout(Duration::from_secs(10), successor.next())
+            .await
+            .unwrap();
         assert!(
             matches!(resynced, Presence::Joined { silo: 2, .. }),
             "{resynced:?}"
         );
-        successor.published(&mut successor_etcd, at).await;
+        successor.published(at).await;
 
-        let stood_by =
-            tokio::time::timeout(Duration::from_millis(500), leading.next(&mut leading_etcd)).await;
+        let stood_by = tokio::time::timeout(Duration::from_millis(500), leading.next()).await;
         assert!(stood_by.is_err(), "published {stood_by:?} without leading");
         assert_eq!(first.renew().await.unwrap(), Err(Lapsed));
         second.leave().await.unwrap();
 
         let mut heard = Vec::new();
         while let Ok((presence, revision)) =
-            tokio::time::timeout(Duration::from_secs(5), leading.next(&mut leading_etcd)).await
+            tokio::time::timeout(Duration::from_secs(5), leading.next()).await
         {
-            leading.published(&mut leading_etcd, revision).await;
+            leading.published(revision).await;
             let gone = matches!(presence, Presence::Left { silo: 2, .. });
             heard.push(presence);
             if gone {
