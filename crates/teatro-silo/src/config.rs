@@ -186,8 +186,12 @@ pub struct TimersConfig {
     /// claims the reminder grains of the grains it starts timers for keeps
     /// their timers next to them, as `prefer_local` does by default.
     ///
-    /// A reminder grain saves its whole table at once after a turn that
-    /// starts, stops or ends a timer. A periodic firing only moves its
+    /// A reminder grain saves its whole table before it answers a turn that
+    /// starts, stops or ends a timer; only a start defers its save, as a
+    /// firing does, when the store does not outlive the silo, as
+    /// [`Stores::outlives_silo`](crate::Stores::outlives_silo) says. A panic
+    /// of the reminder grain's task then loses the timers started since the
+    /// last save. A periodic firing only moves its
     /// timer to its next deadline, and defers that save as `defer_turns`
     /// and `defer_for` allow: by default it waits up to a minute, the
     /// idle timeout, so that a grain that keeps firing saves at most once

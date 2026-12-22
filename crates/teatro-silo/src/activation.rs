@@ -1547,7 +1547,9 @@ macro_rules! flavor {
             /// The store `stores` hands out decides whether the state of a
             /// grain follows it to another silo: it does only if the silos
             /// share the store, and not with [`MemoryStores`](crate::MemoryStores)
-            /// or a database of one silo. See [`host_virtual`].
+            /// or a database of one silo. See [`host_virtual`]. Whether the
+            /// store outlives the silo is known to its grains through
+            /// [`Host::store_outlives_silo`](crate::Host::store_outlives_silo).
             pub fn host_stored<G, S, P>(
                 boot: &mut Boot<S>,
                 config: StoredConfig,
@@ -1558,7 +1560,7 @@ macro_rules! flavor {
                 S: Silo,
                 P: Stores<G, Grain: PinAll<S, Interface = StoreApi<G>>>,
             {
-                let grains = G::host(boot, config.grains);
+                let grains = G::host(boot, config.grains).stored(stores.outlives_silo());
                 let store = stores.grain().hosted(boot, config.store);
                 Stored { grains, store }
             }

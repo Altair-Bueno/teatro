@@ -468,14 +468,23 @@ enum Told {
 /// The grain behind [`RemindersApi`]: the timers of one grain of interface
 /// `I`, as a table from each timer's name to when it is next due, how it
 /// repeats and the request it delivers. It is an ordinary stored virtual
-/// grain, saved by the store its host was given after each turn that
-/// starts, stops or ends a timer. A firing only moves its timer to the next
-/// deadline, or notes the one-shot's firing on its way, and defers its save
-/// as the host allows, so that the table is saved once as the grain
+/// grain, saved by the store its host was given before it answers a turn
+/// that starts, stops or ends a timer. A firing only moves its timer to the
+/// next deadline, or notes the one-shot's firing on its way, and defers its
+/// save as the host allows, so that the table is saved once as the grain
 /// retires, drains or is fenced, or within the host's `defer_for`. With a
 /// durable store, a crash before that save loses it, and after the reload the
 /// firings made since the last save repeat once, collapsed into one late
 /// firing: periodic timers are at least once.
+///
+/// A start defers its save in the same way when the store of the silo that
+/// hosts the reminder grain does not outlive that silo, as
+/// [`Host::store_outlives_silo`] tells, since saving it first would protect
+/// it from nothing but a panic of the reminder grain's own task. After such
+/// a panic the timers started since the last save are gone although their
+/// starts were answered, and a timer started again since then falls back to
+/// the one it replaced. A stop, and the end of a one-shot timer, are always
+/// saved at once, so that no timer that was stopped or fired comes back.
 ///
 /// It tells the silo's [`Clock`](crate::Clock) its earliest deadline, and
 /// only that: the clock wakes it with [`Due`], which activates it again if
@@ -668,7 +677,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
                 return false;
             }
             if entry.period.is_some() {
-                change = change.max(Change::Deadlines);
+                change = change.max(Change::Deferrable);
             }
             if entry.flight.is_some() {
                 return false;
@@ -682,7 +691,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
                 firing: numbered,
                 until: now.saturating_add(entry.firings.ack_wait),
             });
-            change = change.max(Change::Deadlines);
+            change = change.max(Change::Deferrable);
             firings.push(Sending {
                 firing: Firing {
                     name,
@@ -747,7 +756,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
             }
             if current && !delivered && entry.period.is_none() {
                 entry.due = now.checked_add(entry.firings.retry_every);
-                return Change::Deadlines;
+                return Change::Deferrable;
             }
             Change::Nothing
         });
@@ -755,14 +764,13 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     }
 
     /// How the turn that left this table ends: cleared once empty, saved
-    /// when it changed which timers exist, deferred as the host allows when
-    /// only periodic timers moved on to their next deadline, and skipped
-    /// otherwise.
+    /// at once or deferred as the host allows, depending on what it
+    /// changed, and skipped when it changed nothing.
     fn persistence(&self, change: Change) -> teatro::Persistence {
         match change {
             _ if self.table.entries.is_empty() => teatro::Persistence::Clear,
             Change::Timers => teatro::Persistence::Save,
-            Change::Deadlines => teatro::Persistence::Defer,
+            Change::Deferrable => teatro::Persistence::Defer,
             Change::Nothing => teatro::Persistence::Skip,
         }
     }
@@ -793,8 +801,10 @@ struct Sending<Q> {
 enum Change {
     /// Nothing.
     Nothing,
-    /// Only the next deadlines of periodic timers that fired.
-    Deadlines,
+    /// What may be lost with the grain's task: the next deadlines of timers
+    /// that fired, or a timer started when the store does not outlive the
+    /// silo.
+    Deferrable,
     /// Which timers exist, or what they deliver and when.
     Timers,
 }
@@ -1074,7 +1084,7 @@ macro_rules! flavor {
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
 
             use super::{
-                Arm, ArmEncoded, Delivery, Disarm, Due, Entry, Fired, Firing, Handled, NotArmed,
+                Arm, ArmEncoded, Change, Delivery, Disarm, Due, Entry, Fired, Firing, Handled, NotArmed,
                 Reminders, RemindersApi, Request, Sending, TimerHosts, Timers, Waking, encoded,
             };
             use crate::activation::$flavor::{HostVirtual, PinAll, host_stored};
@@ -1113,7 +1123,12 @@ macro_rules! flavor {
                     if told.is_err() {
                         reminders.restore(name, before);
                     }
-                    cx.persist(reminders.persistence(told.is_ok().into()));
+                    let change = match told {
+                        Err(NotArmed) => Change::Nothing,
+                        Ok(()) if Route::<Api<I, Q>>::host(cx.silo()).store_outlives_silo() => Change::Timers,
+                        Ok(()) => Change::Deferrable,
+                    };
+                    cx.persist(reminders.persistence(change));
                     told
                 }
 
@@ -1421,6 +1436,10 @@ macro_rules! flavor {
             /// `NatsStore` of `teatro-nats`. That is why `stores` has no
             /// default: the silo decides whether stops and firings follow a
             /// reminder grain to another silo.
+            ///
+            /// A start is saved before it is answered if `stores` hands out
+            /// a store that outlives the silo, and otherwise deferred like
+            /// a firing: see [`Stores::outlives_silo`] and [`Reminders`].
             ///
             /// A firing defers its save as `config.reminders` allows, so a
             /// reminder grain saves once as it retires rather than at every

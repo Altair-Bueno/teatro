@@ -69,6 +69,18 @@ pub trait Stores<G: Virtual> {
 
     /// The store grain for grains of type `G`.
     fn grain(&self) -> Self::Grain;
+
+    /// Whether what the store grain saved is still there once its silo
+    /// ended, on disk, on a server or in another silo: `true` unless the
+    /// source says otherwise.
+    ///
+    /// A store that answers `false`, such as
+    /// [`MemoryStores`](crate::MemoryStores), is lost with the silo just as
+    /// a grain not saved yet is, so a grain may answer before it is saved
+    /// there: see [`Host::store_outlives_silo`].
+    fn outlives_silo(&self) -> bool {
+        true
+    }
 }
 
 impl<G: Virtual, P: Stores<G> + ?Sized> Stores<G> for &P {
@@ -76,5 +88,9 @@ impl<G: Virtual, P: Stores<G> + ?Sized> Stores<G> for &P {
 
     fn grain(&self) -> P::Grain {
         P::grain(self)
+    }
+
+    fn outlives_silo(&self) -> bool {
+        P::outlives_silo(self)
     }
 }

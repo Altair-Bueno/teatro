@@ -1066,6 +1066,7 @@ enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
 /// on demand. A host never changes once built.
 pub struct Host<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>::Request> {
     hosting: Hosting<I, S, R>,
+    store_outlives_silo: bool,
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Host<I, S, R> {
@@ -1078,6 +1079,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Host<I, S, R> {
         f.debug_struct("Host")
             .field("interface", &I::NAME)
             .field("hosting", &kind)
+            .field("store_outlives_silo", &self.store_outlives_silo)
             .finish()
     }
 }
@@ -1094,6 +1096,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     pub const fn nothing() -> Self {
         Self {
             hosting: Hosting::Nothing,
+            store_outlives_silo: true,
         }
     }
 
@@ -1103,6 +1106,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     ) -> Self {
         Self {
             hosting: Hosting::Pinned { keys, any },
+            store_outlives_silo: true,
         }
     }
 
@@ -1123,7 +1127,28 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
                 idle,
                 deferral,
             },
+            store_outlives_silo: true,
         }
+    }
+
+    /// This host, of grains whose store outlives the silo or does not.
+    pub(crate) fn stored(self, outlives_silo: bool) -> Self {
+        Self {
+            store_outlives_silo: outlives_silo,
+            ..self
+        }
+    }
+
+    /// Whether what the grains hosted here save outlives this silo, as the
+    /// [`Stores`](crate::Stores) they were hosted with says: `true` for
+    /// grains hosted without one.
+    ///
+    /// When it does not, a save guards against nothing but the panic of the
+    /// grain's own task, and a grain may defer one it would otherwise wait
+    /// for, as [`Reminders`](crate::Reminders) does when a timer starts.
+    #[must_use]
+    pub const fn store_outlives_silo(&self) -> bool {
+        self.store_outlives_silo
     }
 
     /// A host reaching the same pinned grains, for another silo of the same

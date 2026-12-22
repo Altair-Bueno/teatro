@@ -160,6 +160,7 @@ use crate::LocalTask;
 use crate::Loss;
 use crate::Mail;
 use crate::Mailbox;
+use crate::MemoryStore;
 use crate::MemoryStores;
 use crate::Network;
 use crate::NotArmed;
@@ -181,6 +182,7 @@ use crate::SiloConfig;
 use crate::Sleeping;
 use crate::Slots;
 use crate::SpawnLocal;
+use crate::Stores;
 use crate::Stream;
 use crate::Subscribers;
 use crate::TimerHosts;
@@ -663,6 +665,18 @@ where
             Err(Conflict)
         };
         ready(Ok(outcome))
+    }
+}
+
+/// Hands out memory stores that count as outliving their silo, standing in
+/// for a store that does, such as one on a server that all silos share.
+struct LastingStores;
+
+impl<G: Virtual> Stores<G> for LastingStores {
+    type Grain = MemoryStore<G>;
+
+    fn grain(&self) -> MemoryStore<G> {
+        MemoryStores.grain()
     }
 }
 
@@ -4446,15 +4460,12 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         tuning: Tuning,
         shared: Option<&'static Self>,
     ) -> TimerHosts<CounterApi, Self, CounterMail> {
-        let mut timers = local::host_timers(
-            boot,
-            kit_timers(tuning.reminders, tuning.firing_attempts),
-            MemoryStores,
-        );
-        if !tuning.per_silo_stores
-            && let Some(store) =
-                shared.and_then(|other| other.counter_timers.reminders.store.share())
-        {
+        let config = kit_timers(tuning.reminders, tuning.firing_attempts);
+        if tuning.per_silo_stores {
+            return local::host_timers(boot, config, MemoryStores);
+        }
+        let mut timers = local::host_timers(boot, config, LastingStores);
+        if let Some(store) = shared.and_then(|other| other.counter_timers.reminders.store.share()) {
             timers.reminders.store = store;
         }
         timers

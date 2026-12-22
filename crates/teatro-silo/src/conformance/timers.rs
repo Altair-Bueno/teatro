@@ -54,6 +54,7 @@ use teatro::system::TimerApi;
 
 use super::Harness;
 use super::KitStore;
+use super::LastingStores;
 use crate::Binding;
 use crate::Boot;
 use crate::Capacity;
@@ -354,6 +355,7 @@ where
 /// Hands out one [`LossyStore`], and tells the test what refuses its saves.
 struct LossyStores<B: Binding> {
     refuse: <B::Channels as Channels>::Sender<Refuse<B>>,
+    outlives_silo: bool,
 }
 
 impl<B: Binding> Stores<BellReminders> for LossyStores<B> {
@@ -367,6 +369,10 @@ impl<B: Binding> Stores<BellReminders> for LossyStores<B> {
             refused,
             refusing: false,
         }
+    }
+
+    fn outlives_silo(&self) -> bool {
+        self.outlives_silo
     }
 }
 
@@ -512,15 +518,20 @@ const BELL: u32 = 1;
 pub const HELD: u32 = 2;
 
 impl<B: Binding + SpawnLocal> Tower<B> {
+    /// A tower with the default timers, their tables in a store that ends
+    /// with the silo.
     fn start(binding: B, idle: Option<Duration>) -> &'static Self {
-        Self::start_with(
+        Self::assembled(
             binding,
-            idle,
+            HostConfig::builder().idle(idle).build(),
             &TimersConfig::default(),
             ClockConfig::default(),
+            SiloConfig::default(),
+            MemoryStores,
         )
     }
 
+    /// A tower whose reminder grains' store counts as outliving it.
     fn start_with(
         binding: B,
         idle: Option<Duration>,
@@ -534,12 +545,12 @@ impl<B: Binding + SpawnLocal> Tower<B> {
             timers,
             clock,
             SiloConfig::default(),
-            MemoryStores,
+            LastingStores,
         )
     }
 
     /// A tower whose bells' mailboxes hold `mailbox` requests, set up by
-    /// `silo`.
+    /// `silo`, its reminder grains' store counting as outliving it.
     fn start_full(
         binding: B,
         mailbox: Capacity,
@@ -548,14 +559,23 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         silo: SiloConfig,
     ) -> &'static Self {
         let bells = HostConfig::builder().mailbox(mailbox).build();
-        Self::assembled(binding, bells, timers, clock, silo, MemoryStores)
+        Self::assembled(binding, bells, timers, clock, silo, LastingStores)
     }
 
     /// A tower whose reminder grains keep their tables in a [`LossyStore`],
-    /// and what refuses or lets through that store's saves.
-    fn start_lossy(binding: B, timers: &TimersConfig) -> (&'static Self, Refuse<B>) {
+    /// which counts as outliving the silo or not, and what refuses or lets
+    /// through that store's saves.
+    fn start_lossy(
+        binding: B,
+        timers: &TimersConfig,
+        outlives_silo: bool,
+    ) -> (&'static Self, Refuse<B>) {
         let (refuse, mut refusing) = B::Channels::channel(Capacity::ONE);
-        let silo = Self::start_storing(binding, timers, LossyStores::<B> { refuse });
+        let stores = LossyStores::<B> {
+            refuse,
+            outlives_silo,
+        };
+        let silo = Self::start_storing(binding, timers, &stores);
         let Some(refuse) = B::Channels::try_recv(&mut refusing) else {
             unreachable!("hosting the timers asks for their store");
         };
@@ -915,7 +935,12 @@ pub async fn armed_grains_idle_out_and_still_fire<H: TimerHarness>(binding: H::B
 /// behind for a grain without timers.
 pub async fn stale_dues_fire_nothing<H: TimerHarness>(binding: H::Binding) {
     const IDLE: u32 = 7;
-    let silo = Tower::start(binding, None);
+    let silo = Tower::start_with(
+        binding,
+        None,
+        &TimersConfig::default(),
+        ClockConfig::default(),
+    );
     silo.due(IDLE).await;
     silo.settle().await;
     assert!(!silo.stored(IDLE).await, "a Due stored a reminder grain");
@@ -1027,7 +1052,12 @@ pub async fn a_target_arming_during_its_firing_does_not_wait<H: TimerHarness>(bi
 /// A periodic firing changes no timer the reminder grain keeps, and writes
 /// nothing to its store while the grain stays active.
 pub async fn periodic_firings_write_nothing_to_the_store<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start(binding, None);
+    let silo = Tower::start_with(
+        binding,
+        None,
+        &TimersConfig::default(),
+        ClockConfig::default(),
+    );
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 2).await;
     let saved = silo.tag(BELL).await;
@@ -1084,7 +1114,7 @@ pub async fn reminder_grains_save_their_table_as_they_idle_out<H: TimerHarness>(
 pub async fn a_lost_deferred_save_repeats_the_last_firing_once<H: TimerHarness>(
     binding: H::Binding,
 ) {
-    let (silo, refuse) = Tower::start_lossy(binding, &idling_timers());
+    let (silo, refuse) = Tower::start_lossy(binding, &idling_timers(), true);
     let armed = silo.binding.now();
     silo.every(BELL, "beat", SLOW, 1).await;
     silo.sleep_until(armed + SLOW * 5 / 2).await;
@@ -1349,6 +1379,58 @@ pub async fn starts_do_not_wait_for_saves_of_other_grains<H: TimerHarness>(bindi
     assert_eq!(waiting.reply().await, Ok(()));
 }
 
+/// With a store that ends with the silo, a start is answered with nothing
+/// saved, even one the store would refuse to save, while a stop still saves
+/// the table at once.
+pub async fn starts_defer_their_save_to_a_store_that_ends_with_the_silo<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let (silo, refuse) = Tower::start_lossy(binding, &TimersConfig::default(), false);
+    assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, true).is_ok());
+    silo.once(BELL, "far", SETTLED * 100, 1).await;
+    silo.once(BELL, "farther", SETTLED * 200, 1).await;
+    assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, false).is_ok());
+    assert!(!silo.stored(BELL).await, "a start saved the table");
+    silo.timer(BELL, "far", Stop).await;
+    assert!(silo.stored(BELL).await, "a stop deferred its save");
+}
+
+/// With a store that outlives the silo, a start is answered only once the
+/// table is saved: one the store refuses to save gets no reply.
+pub async fn starts_are_saved_first_in_a_store_that_outlives_the_silo<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let (silo, refuse) = Tower::start_lossy(binding, &TimersConfig::default(), true);
+    let far = || Start::new(SETTLED * 100, None, Bell::mail(Strike { n: 1 }));
+    assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, true).is_ok());
+    assert_eq!(
+        silo.try_timer(BELL, "far", far()).await,
+        Err(CallError::NoReply),
+        "a start was answered although its save failed"
+    );
+    assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, false).is_ok());
+    assert_eq!(silo.try_timer(BELL, "far", far()).await, Ok(()));
+    assert!(silo.stored(BELL).await, "the start was not saved");
+}
+
+/// A start whose save was deferred is saved as its reminder grain idles
+/// out, and its timer goes on firing after the reload.
+pub async fn deferred_starts_are_saved_as_their_reminder_grain_idles_out<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let silo = Tower::start_storing(binding, &idling_timers(), MemoryStores);
+    silo.every(BELL, "beat", SLOW, 1).await;
+    for _ in 0..ATTEMPTS {
+        if silo.stored(BELL).await {
+            break;
+        }
+        silo.binding.sleep(PERIOD).await;
+    }
+    assert!(silo.stored(BELL).await, "the deferred start was not saved");
+    let struck = silo.total(BELL).await;
+    silo.reaches(BELL, struck + 2).await;
+}
+
 /// Expands one `#[test]` per timer scenario for a [`TimerHarness`], and
 /// one ignored `#[test]` per open scenario, which fails today, with the
 /// reason it is open.
@@ -1383,6 +1465,9 @@ macro_rules! timer_tests {
             outcomes_of_a_stopped_timer_do_not_end_its_successor,
             periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period,
             starts_do_not_wait_for_saves_of_other_grains,
+            starts_defer_their_save_to_a_store_that_ends_with_the_silo,
+            starts_are_saved_first_in_a_store_that_outlives_the_silo,
+            deferred_starts_are_saved_as_their_reminder_grain_idles_out,
         );
         $crate::timer_tests!(@open $harness;);
     };

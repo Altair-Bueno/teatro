@@ -68,7 +68,8 @@ impl<G: Virtual> fmt::Debug for MemoryStore<G> {
 /// Hands out a new [`MemoryStore`] for each type of virtual grain.
 ///
 /// Every silo that uses it has stores of its own: see [`MemoryStore`] for
-/// what that means for a grain activated on another silo.
+/// what that means for a grain activated on another silo. They end with
+/// their silo, and say so through [`Stores::outlives_silo`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStores;
 
@@ -77,6 +78,10 @@ impl<G: Virtual> Stores<G> for MemoryStores {
 
     fn grain(&self) -> MemoryStore<G> {
         MemoryStore::default()
+    }
+
+    fn outlives_silo(&self) -> bool {
+        false
     }
 }
 
