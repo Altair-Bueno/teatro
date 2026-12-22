@@ -937,6 +937,7 @@ macro_rules! flavor {
                 let ingress = Host::pinned(HashMap::new(), Some(mailbox));
                 let (withdraw, withdrawn) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let (leave, left) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let (window, windows) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let (alarm, alarms) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 boot.on_fence(alarmed::<S>);
                 let (lease, renew_every) = (config.lease, config.renew_every);
@@ -961,11 +962,16 @@ macro_rules! flavor {
                     };
                     let ingress: $task = Box::pin(grain.run(silo, inbox));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
-                    let renewing: $task = Box::pin(membership.run(silo, fences, alarms, withdrawn, left));
+                    let renewing: $task = Box::pin(membership.run(silo, fences, alarms, withdrawn, (left, windows)));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
                 boot.on_drain(move |_| steer::<S>(withdraw.clone()));
-                boot.on_drained(move |_| steer::<S>(leave.clone()));
+                boot.on_drained(move |_, until: Option<Duration>| {
+                    if let Some(until) = until {
+                        let _membership_gone = ChannelsOf::<S>::try_send(&window, until);
+                    }
+                    steer::<S>(leave.clone())
+                });
                 Network {
                     me,
                     codec,
@@ -1138,17 +1144,31 @@ macro_rules! flavor {
             impl<S: Silo> Membership<S> {
                 /// End the lease, as a drained silo does, asking again
                 /// while the directory does not answer, for one lease at
-                /// most.
-                async fn end(&self, silo: &'static S)
+                /// most. The drain waits on `done` until the directory
+                /// answered, or until `until`, the end of its window, once
+                /// the first request went unanswered; the silo keeps asking
+                /// meanwhile.
+                async fn end(&self, silo: &'static S, done: crate::host::Done<S>, until: Option<Duration>)
                 where
                     $($bounds)*
                 {
                     let started = silo.binding().now();
+                    let mut done = Some(done);
                     while ask_directory(silo, Leave).await.is_none()
                         && silo.binding().now().saturating_sub(started) < self.lease
                     {
-                        silo.binding().sleep(self.renew_every).await;
+                        let now = silo.binding().now();
+                        let pause = match until {
+                            Some(until) if now >= until => {
+                                done = None;
+                                self.renew_every
+                            }
+                            Some(until) if done.is_some() => self.renew_every.min(until.saturating_sub(now)),
+                            Some(_) | None => self.renew_every,
+                        };
+                        silo.binding().sleep(pause).await;
                     }
+                    drop(done);
                 }
 
                 /// The instant the directory lets the silo's claims lapse at
@@ -1180,7 +1200,7 @@ macro_rules! flavor {
                     fences: Vec<crate::host::Fence<S>>,
                     mut alarms: crate::host::DeadlineReceiver<S>,
                     mut withdrawn: crate::host::Stop<S>,
-                    mut left: crate::host::Stop<S>,
+                    (mut left, mut windows): (crate::host::Stop<S>, crate::host::DeadlineReceiver<S>),
                 ) where
                     $($bounds)*
                 {
@@ -1274,8 +1294,9 @@ macro_rules! flavor {
                                 withdrawing = withdraw(silo, adverts).await;
                                 adverts = &[];
                             }
-                            Either::Right((Phase::Drained(_done), _)) => {
-                                self.end(silo).await;
+                            Either::Right((Phase::Drained(done), _)) => {
+                                let until = ChannelsOf::<S>::try_recv(&mut windows);
+                                self.end(silo, done, until).await;
                                 return;
                             }
                         }

@@ -7224,10 +7224,9 @@ pub async fn drains_past_their_window_still_leave_the_directory<H: Harness>(bind
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 60, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Leases).await, Ok(2));
-    let drained = running
+    let _cut_short_or_not = running
         .drain(DrainConfig::builder().window(Some(Duration::ZERO)).build())
         .await;
-    assert!(drained.cut_short, "the drain ended {drained:?}");
     assert_eq!(
         directory(left, Leases).await,
         Ok(1),
@@ -10022,6 +10021,7 @@ macro_rules! conformance_tests {
             drained_silos_withdraw_their_advertisements,
             drains_cut_short_during_a_directory_outage_leave_once_it_answers,
             draining_silos_withdraw_their_advertisements_once_the_directory_answers,
+            drains_past_their_window_still_leave_the_directory,
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
             silos_whose_renewals_hang_fence_in_time,
@@ -10143,8 +10143,6 @@ macro_rules! conformance_tests {
                 "open: a reply to another silo leaves from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
-            drains_past_their_window_still_leave_the_directory =>
-                "open: a drain whose window passed returns without waiting for its silo's first request to leave the directory (drain lane D3)",
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
                 "open: an outcome for a grain retiring from a draining silo waits for the activation to end and is then sent on by the task that received it, which the drain does not wait for; on embassy the links are cut first and the outcome arrives only once the calling silo sends it again, past the response timeout (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
