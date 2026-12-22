@@ -12,8 +12,10 @@ use teatro_router::GrantsFromSubject;
 use teatro_router::Refusal;
 use teatro_router::RouterConfig;
 use teatro_silo::Capacity;
+use teatro_silo::Channels;
 use teatro_silo::HostConfig;
 use teatro_silo::shared;
+use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
 
 use crate::plugs::Asked;
@@ -542,6 +544,175 @@ async fn one_session_cannot_take_the_room_of_another() {
         answer,
         Some(replied(&0_u32)),
         "an answered call kept its room"
+    );
+}
+
+/// One shard for one session, which may have `pending` messages unanswered.
+fn single(pending: usize) -> RouterConfig {
+    RouterConfig::builder()
+        .session_shards(NonZeroU16::MIN)
+        .sessions_per_shard(Capacity::ONE)
+        .pending_per_session(Capacity::from_const(pending))
+        .build()
+}
+
+/// Open the session `a` with `token` and have it admit a call that waits for
+/// the gate.
+async fn holding(
+    border: &mut Started,
+    token: &str,
+) -> <TokioChannels as Channels>::Receiver<Answer> {
+    let held = border.post("a", Some(token), call(7, &Hold)).await;
+    assert_eq!(border.seen.recv().await, Some((7, Hold::NAME)));
+    held
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_opened_again_has_no_new_room_for_messages() {
+    let mut border = border(single(1));
+    let get = || call(7, &Get);
+    let held = holding(&mut border, "alice").await;
+    for _ in 0..3 {
+        border.close("a").await;
+        assert_eq!(
+            border.submit("a", Some("alice"), get()).await,
+            Some(refused(Refusal::Busy)),
+            "closing the session made room beside its unanswered call"
+        );
+    }
+    assert!(border.gate.send(5).is_ok());
+    assert_eq!(recv(held).await, Some(replied(&5_u32)));
+    assert_eq!(
+        border.submit("a", None, get()).await,
+        Some(replied(&0_u32)),
+        "the answered call kept its place, or the session did not open"
+    );
+    assert_eq!(border.seen(), [(7, Get::NAME)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_session_keeps_its_place_until_its_messages_are_answered() {
+    let mut border = border(single(1));
+    let get = || call(7, &Get);
+    let held = holding(&mut border, "alice").await;
+    border.close("a").await;
+    for _ in 0..2 {
+        assert_eq!(
+            border.submit("b", Some("bob"), get()).await,
+            Some(refused(Refusal::Busy)),
+            "another session took the place of one that owes an answer"
+        );
+        border.close("b").await;
+        border.close("a").await;
+    }
+    assert!(border.gate.send(5).is_ok());
+    assert_eq!(recv(held).await, Some(replied(&5_u32)));
+    assert_eq!(
+        border.submit("b", Some("bob"), get()).await,
+        Some(replied(&0_u32)),
+        "a closed session that owes nothing kept its place"
+    );
+    assert_eq!(border.seen(), [(7, Get::NAME)]);
+}
+
+/// The shard notices the expiry either at a frame of the session or when it
+/// looks for room for another one.
+#[tokio::test(start_paused = true)]
+async fn an_expired_session_keeps_its_place_until_its_messages_are_answered() {
+    let get = || call(7, &Get);
+    for noticed in [true, false] {
+        for (session, token) in [("a", "alice"), ("b", "bob")] {
+            let mut border = border(single(1));
+            let held = holding(&mut border, "short").await;
+            tokio::time::advance(Duration::from_secs(11)).await;
+            if noticed {
+                assert_eq!(
+                    border.submit("a", None, get()).await,
+                    Some(refused(Refusal::Closed))
+                );
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    border.submit(session, Some(token), get()).await,
+                    Some(refused(Refusal::Busy)),
+                    "{session} had room beside the unanswered call"
+                );
+            }
+            assert!(border.gate.send(5).is_ok());
+            assert_eq!(recv(held).await, Some(replied(&5_u32)));
+            assert_eq!(
+                border.submit(session, Some(token), get()).await,
+                Some(replied(&0_u32)),
+                "{session} had no room after the call was answered"
+            );
+            assert_eq!(border.seen(), [(7, Get::NAME)]);
+        }
+    }
+}
+
+/// Answer one of two calls while their session is closed, and the others
+/// after it was opened and closed again.
+#[tokio::test(start_paused = true)]
+async fn an_answer_gives_back_its_place_wherever_the_session_went() {
+    let mut border = border(single(2));
+    let hold = || call(7, &Hold);
+    let busy = || Some(refused(Refusal::Busy));
+    let first = holding(&mut border, "alice").await;
+    let second = border.post("a", None, hold()).await;
+    border.close("a").await;
+    assert!(border.gate.send(1).is_ok());
+    assert_eq!(recv(first).await, Some(replied(&1_u32)));
+    assert_eq!(
+        border.submit("b", Some("bob"), call(7, &Get)).await,
+        busy(),
+        "a closed session lost its place with a call unanswered"
+    );
+    let third = border.post("a", Some("alice"), hold()).await;
+    assert_eq!(
+        border.submit("a", Some("alice"), hold()).await,
+        busy(),
+        "a session opened again forgot the call it still owes"
+    );
+    border.close("a").await;
+    assert_eq!(border.submit("a", Some("alice"), hold()).await, busy());
+    for (held, count) in [(second, 2_u32), (third, 3)] {
+        assert!(border.gate.send(count).is_ok());
+        assert_eq!(recv(held).await, Some(replied(&count)));
+    }
+    border.close("a").await;
+    assert_eq!(
+        border.submit("b", Some("bob"), call(7, &Get)).await,
+        Some(replied(&0_u32)),
+        "a session whose calls were all answered kept its place"
+    );
+}
+
+/// Other credentials replaced those of the session and expired first, so it
+/// is kept, refusing, when it closes.
+#[tokio::test(start_paused = true)]
+async fn a_session_kept_for_its_old_credentials_still_owes_once_closed() {
+    let mut border = border(single(1));
+    let get = || call(7, &Get);
+    let held = holding(&mut border, "alice").await;
+    let short = Credentials::bearer(b"short".to_vec());
+    let refreshed = border.post_refresh_for("a", short, false).await;
+    assert_eq!(recv(refreshed).await, Some(Answer::Taken));
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert_eq!(
+        border.submit("a", Some("alice"), get()).await,
+        Some(refused(Refusal::Closed))
+    );
+    border.close("a").await;
+    assert_eq!(
+        border.submit("b", Some("bob"), get()).await,
+        Some(refused(Refusal::Busy)),
+        "another session took the place of one that owes an answer"
+    );
+    assert!(border.gate.send(5).is_ok());
+    assert_eq!(recv(held).await, Some(replied(&5_u32)));
+    assert_eq!(
+        border.submit("b", Some("bob"), get()).await,
+        Some(replied(&0_u32))
     );
 }
 

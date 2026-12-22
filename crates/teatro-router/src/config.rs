@@ -13,10 +13,13 @@ pub struct RouterConfig {
     /// session goes to the shard [`shard_of`](crate::shard_of) its key.
     #[builder(default = NonZeroU16::MIN.saturating_add(3))]
     pub session_shards: NonZeroU16,
-    /// Authenticated sessions one shard keeps. When a session is
-    /// authenticated and the shard is full, the shard drops the sessions
-    /// that closed or idled, and refuses the new one's frames as busy if
-    /// that frees none.
+    /// Authenticated sessions one shard keeps. One that closed or expired
+    /// still counts until the messages it admitted are answered, so a shard
+    /// never has more than `sessions_per_shard` times
+    /// [`pending_per_session`](Self::pending_per_session) of them
+    /// unanswered. When a session is authenticated and the shard is full, the
+    /// shard drops the sessions that expired or idled, and refuses the new
+    /// one's frames as busy if that frees no place.
     #[builder(default = Capacity::from_const(4096))]
     pub sessions_per_shard: Capacity,
     /// Sessions one shard authenticates at once, apart from
@@ -45,7 +48,9 @@ pub struct RouterConfig {
     #[builder(default = Duration::from_millis(500))]
     pub authenticating_yields_after: Duration,
     /// Calls and one-way messages of one session admitted and not yet
-    /// answered. Beyond it, the session's new ones are refused as busy.
+    /// answered. Beyond it, the session's new ones are refused as busy. A
+    /// session opened again under the key of one that ended starts with those
+    /// that one still has unanswered.
     #[builder(default = Capacity::from_const(64))]
     pub pending_per_session: Capacity,
     /// Frames of one session held while its credentials are being

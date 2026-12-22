@@ -492,13 +492,24 @@ impl Started {
         session: &str,
         credentials: Credentials,
     ) -> <TokioChannels as Channels>::Receiver<Answer> {
+        self.post_refresh_for(session, credentials, true).await
+    }
+
+    /// [`post_refresh_as`](Self::post_refresh_as), which extends the session
+    /// only if `extends` says so.
+    pub(crate) async fn post_refresh_for(
+        &self,
+        session: &str,
+        credentials: Credentials,
+        extends: bool,
+    ) -> <TokioChannels as Channels>::Receiver<Answer> {
         let (answer, answered) = TokioChannels::channel(Capacity::ONE);
         let session = SessionKey(session.as_bytes().to_vec());
         let shard = shard_of(&session, self.silo.router.session_shards);
         let refresh = Refresh::<TokioChannels> {
             session,
             credentials,
-            extends: true,
+            extends,
             answer,
         };
         let posted = Client::new(self.silo)

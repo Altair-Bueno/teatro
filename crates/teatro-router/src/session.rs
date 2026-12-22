@@ -189,7 +189,10 @@ impl<K: Channels> Message for Refresh<K> {
 }
 
 /// Close a session, as when its peer disconnected: messages it admitted
-/// are still answered, frames it held are refused.
+/// are still answered, frames it held are refused. Until those messages are
+/// answered, the session keeps its place among the
+/// [`sessions_per_shard`](RouterConfig::sessions_per_shard), and they count
+/// against a session opened again under its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Close {
     /// The session.
@@ -506,7 +509,8 @@ fn room(capacity: Capacity, used: usize) -> bool {
 ///
 /// It holds, per session, the subject the authentication plug accepted,
 /// the decisions of the authorisation plug, the frames waiting for either,
-/// and the messages admitted and not yet answered. A frame it admits is
+/// and the messages admitted and not yet answered. Of a session that ended it
+/// holds only those last, until they are answered. A frame it admits is
 /// proxied by a task of its own: the export decodes it and calls or sends
 /// it from this silo as a client, so the message reaches the grain under a
 /// call id this silo mints, from this silo, and its reply comes back only
@@ -533,6 +537,11 @@ struct Sessions<S: Silo> {
     /// The sessions being authenticated; none of them is in `open`.
     opening: HashMap<SessionKey, Opening<ChannelsOf<S>>>,
     open: HashMap<SessionKey, Session<ChannelsOf<S>>>,
+    /// The messages admitted and not yet answered of sessions that ended, for
+    /// each at least one. They keep the session's place, or whoever ends and
+    /// opens sessions could have any number of messages admitted. None of the
+    /// sessions is in `open`: one opened again takes its messages back.
+    owing: HashMap<SessionKey, HashSet<u64>>,
     /// The last ticket or call id the shard minted.
     minted: u64,
     /// Cloned into the tasks the shard spawns, to report on.
@@ -557,6 +566,7 @@ impl<S: Silo> fmt::Debug for Sessions<S> {
             .field("config", &self.config)
             .field("authenticating", &self.opening.len())
             .field("sessions", &self.open.len())
+            .field("owing", &self.owing.len())
             .finish_non_exhaustive()
     }
 }
@@ -577,6 +587,7 @@ impl<S: Silo> Sessions<S> {
             exports,
             opening: HashMap::new(),
             open: HashMap::new(),
+            owing: HashMap::new(),
             minted: 0,
             reports,
             reported,
@@ -594,6 +605,25 @@ impl<S: Silo> Sessions<S> {
     /// Whether a peer waits for the answer to something the shard took.
     fn owes(&self) -> bool {
         self.answering > 0 || !self.opening.is_empty() || self.open.values().any(Session::waits)
+    }
+
+    /// Whether there is a place for the session `key`, which is not open:
+    /// its own, if it still owes answers from before, or a free one.
+    fn has_place(&self, key: &SessionKey) -> bool {
+        let taken = self.open.len() + self.owing.len();
+        self.owing.contains_key(key) || room(self.config.sessions_per_shard, taken)
+    }
+
+    /// End the open session `key`: refuse the frames it holds, and keep its
+    /// place while it owes answers.
+    fn end(&mut self, key: &SessionKey) {
+        let Some((key, mut session)) = self.open.remove_entry(key) else {
+            return;
+        };
+        session.refuse_held(Refusal::Closed);
+        if !session.pending.is_empty() {
+            self.owing.insert(key, session.pending);
+        }
     }
 }
 
@@ -780,7 +810,7 @@ where
         }
     }
 
-    /// Drop idle and closed sessions, if the period passed.
+    /// Drop idle and expired sessions, if the period passed.
     fn sweep(&mut self, force: bool) {
         if !force && self.now < self.shard.sweep {
             return;
@@ -791,15 +821,21 @@ where
             self.shard.config.session_idle,
         );
         self.shard.sweep = now.saturating_add(idle);
-        self.shard.open.retain(|_, session| {
+        let mut ended = Vec::new();
+        for (key, session) in &mut self.shard.open {
             let quiet = session.pending.is_empty() && !session.waits();
             let idle = quiet && !session.retired && now >= session.used.saturating_add(idle);
             let expired = session.expired(now, grace);
             if expired {
                 session.refuse_held(Refusal::Closed);
             }
-            !(idle || expired && !session.kept(now, grace))
-        });
+            if idle || expired && !session.kept(now, grace) {
+                ended.push(key.clone());
+            }
+        }
+        for key in ended {
+            self.shard.end(&key);
+        }
     }
 
     /// Whether the session `key` closed but is kept, so that the
@@ -820,7 +856,7 @@ where
         }
         session.refuse_held(Refusal::Closed);
         if !session.kept(now, grace) {
-            self.shard.open.remove(key);
+            self.shard.end(key);
         }
         None
     }
@@ -958,15 +994,15 @@ where
         let Some(subject) = subject else {
             return opening.refuse(Refusal::Unauthenticated);
         };
-        let capacity = self.shard.config.sessions_per_shard;
-        if !room(capacity, self.shard.open.len()) {
+        if !self.shard.has_place(key) {
             self.sweep(true);
         }
-        if !room(capacity, self.shard.open.len()) {
+        if !self.shard.has_place(key) {
             return opening.refuse(Refusal::Busy);
         }
         let waiting = core::mem::take(&mut opening.held);
-        let session = Session::new(&opening, subject, self.now);
+        let mut session = Session::new(&opening, subject, self.now);
+        session.pending = self.shard.owing.remove(key).unwrap_or_default();
         self.shard.open.insert(key.clone(), session);
         for held in waiting {
             self.admit(key, held);
@@ -1059,9 +1095,7 @@ where
         if let Some(opening) = self.shard.opening.remove(&msg.session) {
             opening.refuse(Refusal::Closed);
         }
-        if let Some(mut session) = self.shard.open.remove(&msg.session) {
-            session.refuse_held(Refusal::Closed);
-        }
+        self.shard.end(&msg.session);
     }
 
     /// Admit `held` for the open session `key`, or refuse it.
@@ -1271,6 +1305,11 @@ where
     fn settled(&mut self, key: &SessionKey, call: u64) {
         if let Some(session) = self.shard.open.get_mut(key) {
             session.pending.remove(&call);
+        } else if let Some(owed) = self.shard.owing.get_mut(key) {
+            owed.remove(&call);
+            if owed.is_empty() {
+                self.shard.owing.remove(key);
+            }
         }
     }
 }
