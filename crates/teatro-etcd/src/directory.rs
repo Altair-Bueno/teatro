@@ -504,11 +504,10 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .encode(me, &mut me_bytes)
             .map_err(|_unencodable| Error::Encode)?;
         me_bytes.truncate(written);
-        let timeout = config.connect_timeout + config.request_timeout;
         let timer = Timer::of(binding);
         let mut client = Box::pin(within(
             &timer,
-            timeout,
+            config.request_timeout,
             Client::connect(&config.endpoints, Some(connect_options(config))),
         ))
         .await?;

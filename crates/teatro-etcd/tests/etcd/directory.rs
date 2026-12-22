@@ -28,6 +28,7 @@ use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
 use teatro_fixtures::Etcd;
 use teatro_fixtures::etcd;
+use teatro_silo::Binding;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Seed;
 use teatro_silo::conformance::directory::DirectoryHarness;
@@ -333,9 +334,28 @@ async fn silos_from_one_seed_are_refused_a_shared_lease(#[future(awt)] etcd: Opt
     );
 }
 
+/// A clock whose every sleep lasts a second longer than on tokio's, so any
+/// limit kept on another clock runs out first.
+#[derive(Clone)]
+struct Lagging(Tokio);
+
+impl Binding for Lagging {
+    type Channels = <Tokio as Binding>::Channels;
+    type Sleep = <Tokio as Binding>::Sleep;
+
+    fn now(&self) -> Duration {
+        self.0.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> Self::Sleep {
+        self.0.sleep(duration + Duration::from_secs(1))
+    }
+}
+
 /// A server that takes connections and never answers is a slow answer, not
 /// a refused one, whether the first request authenticates the client or
-/// looks for the silo's presence.
+/// looks for the silo's presence. Only the request timeout, on the
+/// binding's clock, limits either: the time to connect is far longer.
 #[rstest]
 #[case::authenticating(Some(Credentials::builder().user("silo").password("secret").build()))]
 #[case::anonymous(None)]
@@ -346,19 +366,17 @@ async fn a_silent_server_times_connecting_out(#[case] credentials: Option<Creden
     let config = EtcdConfig::builder()
         .endpoints(vec![endpoint])
         .maybe_credentials(credentials)
-        .connect_timeout(Duration::from_secs(1))
+        .connect_timeout(Duration::from_secs(600))
         .request_timeout(Duration::from_millis(200))
         .connect_attempts(1)
         .build();
-    let connected = Box::pin(Directory::connect(
-        &1,
-        &Tokio::current().unwrap(),
-        Postcard,
-        teatro_tokio::seed().unwrap(),
-        &ClusterConfig::default(),
-        &config,
-    ))
-    .await;
+    let binding = Lagging(Tokio::current().unwrap());
+    let cluster = ClusterConfig::default();
+    let seed = teatro_tokio::seed().unwrap();
+    let connecting = Directory::connect(&1, &binding, Postcard, seed, &cluster, &config);
+    let connected = tokio::time::timeout(Duration::from_secs(60), Box::pin(connecting))
+        .await
+        .unwrap();
     assert!(
         matches!(connected, Err(teatro_etcd::Error::Timeout)),
         "{:?}",

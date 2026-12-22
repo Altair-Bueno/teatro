@@ -30,15 +30,16 @@ pub struct EtcdConfig {
     /// TLS for `https://` endpoints; none by default.
     #[cfg(feature = "tls")]
     pub tls: Option<EtcdTls>,
-    /// How long connecting to etcd may take.
-    #[builder(default = Duration::from_secs(5))]
+    /// How long connecting to etcd may take before the request that needs
+    /// it fails with [`Error::Etcd`](crate::Error::Etcd). It shows only when
+    /// shorter than [`request_timeout`](Self::request_timeout), which
+    /// includes the connecting a request needs.
+    #[builder(default = Duration::from_secs(2))]
     pub connect_timeout: Duration,
     /// How long one etcd request may take, on the clock of the silo's
     /// binding, before the directory gives up on it: a method then fails
     /// with [`Error::Timeout`](crate::Error::Timeout), and a message gets no
     /// reply. A request that has to connect first does so within this time.
-    /// Only authenticating with `credentials` as the directory connects may
-    /// take [`connect_timeout`](Self::connect_timeout) longer.
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
     /// How much longer than the silo's lease and renewal period the etcd
