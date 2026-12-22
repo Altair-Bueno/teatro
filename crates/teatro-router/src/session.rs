@@ -650,8 +650,14 @@ impl<S: Silo> Sessions<S> {
 /// [`Refusal::Draining`], also of open sessions and also what waited in its
 /// mailbox. It never goes back, even when the drain's future is dropped.
 ///
-/// Nothing holds a drain up for ever. Each plug has
-/// [`RouterConfig::plug_timeout`] to answer. A message proxied to a grain on
+/// The drain also waits for the queries that the plugs still run, as for
+/// those of any pinned grain, also when nobody awaits them any more. One that
+/// does not end has the drain [cut short](teatro_silo::Drained::cut_short): by
+/// its window, or, without one, once nothing it waits for finished for a
+/// response timeout.
+///
+/// Nothing holds a drain up for ever. The shards wait for the answer of a plug
+/// for [`RouterConfig::plug_timeout`]. A message proxied to a grain on
 /// this silo waits at most the silo's
 /// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) for room,
 /// and as long again for its reply. To a grain on another silo, each of four

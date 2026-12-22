@@ -197,6 +197,13 @@ impl Grant {
 /// on every message. A plug that does not answer within
 /// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout) has
 /// denied.
+///
+/// Nothing tells the plug that nobody waits any more: it has to bound its own
+/// work, as an [`AuthenticateApi`](crate::AuthenticateApi) does. A
+/// [drain](teatro_silo::Running::drain) of the border silo waits for such a
+/// query too. One that does not end has the drain
+/// [cut short](teatro_silo::Drained::cut_short): by its window, or, without
+/// one, once nothing it waits for finished for a response timeout.
 #[teatro::interface(
     name = "teatro.router.authorize",
     version = 1,

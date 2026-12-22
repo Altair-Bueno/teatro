@@ -182,18 +182,33 @@ async fn a_drain_waits_for_the_messages_of_a_session_that_closed() {
     assert_eq!(recv(held).await, Some(replied(&5_u32)));
 }
 
+/// Its peer hears at once, but the plug still runs the query, although nobody
+/// awaits it any more.
 #[tokio::test(start_paused = true)]
 async fn a_session_closed_during_a_drain_lets_it_go() {
     let mut asking = asking();
     let held = asking.border.post("n", Some("ask"), call(7, &Get)).await;
-    let _unanswered = asking.who.recv().await.unwrap();
+    let unanswered = asking.who.recv().await.unwrap();
     let mut drain = pin!(asking.border.running.drain(DrainConfig::default()));
     waits(&mut drain).await;
     asking.border.close("n").await;
+    assert_eq!(recv(held).await, Some(Answer::Refused(Refusal::Closed)));
+    waits(&mut drain).await;
+    drop(unanswered);
     let soon = Duration::from_millis(1);
     let drained = tokio::time::timeout(soon, drain).await;
     assert!(drained.unwrap().is_clean());
-    assert_eq!(recv(held).await, Some(Answer::Refused(Refusal::Closed)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_query_of_a_plug_that_never_ends_cuts_a_drain_short() {
+    let mut asking = asking();
+    let held = asking.border.post("n", Some("ask"), call(7, &Get)).await;
+    let _unanswered = asking.who.recv().await.unwrap();
+    let drained = asking.border.running.drain(DrainConfig::default()).await;
+    assert!(drained.cut_short, "{drained:?}");
+    let refused = Answer::Refused(Refusal::Unauthenticated);
+    assert_eq!(recv(held).await, Some(refused));
 }
 
 #[tokio::test(start_paused = true)]

@@ -134,7 +134,11 @@ pub struct Refused;
 /// pinned grain runs its queries alongside each other, more of them may be
 /// running than [`RouterConfig::authenticating_per_shard`] admits. A plug
 /// that asks another service therefore needs a timeout of its own, and a
-/// limit on how many requests it has open.
+/// limit on how many requests it has open. A
+/// [drain](teatro_silo::Running::drain) of the border silo waits for such a
+/// query too. One that does not end has the drain
+/// [cut short](teatro_silo::Drained::cut_short): by its window, or, without
+/// one, once nothing it waits for finished for a response timeout.
 ///
 /// [`RouterConfig::authenticating_per_shard`]: crate::RouterConfig::authenticating_per_shard
 #[teatro::interface(
