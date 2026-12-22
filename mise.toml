@@ -50,7 +50,12 @@ daemons = ["etcd", "otel-desktop-viewer"]
 
 [tasks.test]
 description = "Run the workspace's tests with nextest, then its doctests"
-run = ["cargo nextest run --workspace", "cargo test --workspace --doc"]
+run = '''
+status=0
+cargo nextest run --workspace || status=1
+cargo test --workspace --doc || status=1
+exit $status
+'''
 
 [tasks.test-failover]
 description = "Run the tests that stop or kill NATS servers and wait for them to recover"

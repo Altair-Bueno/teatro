@@ -40,22 +40,28 @@ git -c rebase.autoStash=false rebase --quiet master || {
 logs="$work/target/land"
 mkdir -p "$logs"
 export CI=true
-check() {
+failed=()
+passes() {
   local name="$1"
   shift
   if "$@" >"$logs/$name.log" 2>&1; then
     echo "ok $name"
   else
     grep -aE '^(error|warning: unused)|^ +(FAIL|SIGABRT|TIMEOUT)|panicked at|Summary' "$logs/$name.log" | sort -u | head -n 40 >&2 || true
-    fail "$name, see $logs/$name.log"
+    echo "failed $name, see $logs/$name.log" >&2
+    return 1
   fi
 }
-for task in check-fmt typos deny lint check-docs check-embedded test test-failover; do
-  check "$task" mise run "$task"
+for task in check-fmt typos deny lint check-docs check-embedded; do
+  passes "$task" mise run "$task" || fail "$task"
+done
+for task in test test-failover; do
+  passes "$task" mise run "$task" || failed+=("$task")
 done
 if [ -n "${usage_repeat:-}" ]; then
-  check repeat cargo nextest run --workspace -E "$usage_repeat" --stress-count 10
+  passes repeat cargo nextest run --workspace -E "$usage_repeat" --stress-count 10 || failed+=(repeat)
 fi
+[ "${#failed[@]}" -eq 0 ] || fail "${failed[*]}"
 
 tip="$(git rev-parse HEAD)"
 for target in master sweep; do
