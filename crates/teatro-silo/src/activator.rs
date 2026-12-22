@@ -345,7 +345,9 @@ type Parking<I, S, Q> = (Mailbox<I, S, Q>, Inbox<I, S, Q>);
 /// retiring slot keeps has no time limit of its own but that window.
 struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     mailbox: Mailbox<I, S, Q>,
-    finished: Finished<S>,
+    /// Ends with it; taken out of the activation of a stateless grain, which
+    /// no other follows.
+    finished: Option<Finished<S>>,
     generation: u64,
     stopper: Stopper<S>,
     prepared: Duration,
@@ -359,7 +361,7 @@ struct Active<I: GrainInterface, S: Silo, Q: 'static> {
 impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
     /// What an activation following this one waits on, and what is kept
     /// of this one meanwhile.
-    fn lineage(self) -> (Finished<S>, Predecessor<S>) {
+    fn lineage(self) -> (Option<Finished<S>>, Predecessor<S>) {
         let predecessor = Predecessor {
             generation: self.generation,
             stopper: self.stopper,
@@ -770,7 +772,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: I::Key,
-        previous: Option<(Finished<S>, Predecessor<S>)>,
+        previous: Option<(Option<Finished<S>>, Predecessor<S>)>,
         replies: Vec<Resolver<I, S, Q>>,
     ) -> Plan<I, S, Q> {
         let (after, previous) = previous.unzip();
@@ -785,7 +787,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         };
         self.generations += 1;
         let lineage = Lineage {
-            after,
+            after: after.flatten(),
             done,
             generation: self.generations,
             stop,
@@ -793,7 +795,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         };
         let active = Active {
             mailbox,
-            finished,
+            finished: Some(finished),
             generation: self.generations,
             stopper,
             prepared: silo.binding().now(),
@@ -826,9 +828,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         replies: &[Resolver<I, S, Q>],
         fenced: Option<Duration>,
     ) {
-        if self.mode == Mode::PerRequest {
-            let (_, ended) = ChannelsOf::<S>::channel(Capacity::ONE);
-            let ending = core::mem::replace(&mut active.finished, ended);
+        if self.mode == Mode::PerRequest
+            && let Some(ending) = active.finished.take()
+        {
             let _read_before_the_next_turn =
                 ChannelsOf::<S>::try_send(&self.starting, Ask::Started(ending));
         }
@@ -866,7 +868,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 key,
                 Slot::Active(Active {
                     mailbox,
-                    finished: after,
+                    finished: Some(after),
                     generation: previous.generation,
                     stopper: previous.stopper,
                     prepared: silo.binding().now(),

@@ -13,6 +13,7 @@ use core::time::Duration;
 use derive_where::derive_where;
 use futures_util::future::Either;
 use futures_util::future::join;
+use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::Anywhere;
 use teatro::Grain;
@@ -439,10 +440,11 @@ pub async fn drains_end_at_their_window_while_an_activator_waits<H: Harness>(bin
         "the spawner held no task"
     );
     let _second = port.send(Kind::Stateless, 2).await;
-    let ((third, _third), (fourth, _fourth)) = (port.ship(3, None), port.ship(4, None));
-    let waiting = join(
-        port.post(Kind::Stateless, third),
-        port.post(Kind::Stateless, fourth),
+    let (ships, _releases): (Vec<_>, Vec<_>) = (3..=8).map(|ship| port.ship(ship, None)).unzip();
+    let waiting = join_all(
+        ships
+            .into_iter()
+            .map(|moor| port.post(Kind::Stateless, moor)),
     );
     let window = DrainConfig::builder().window(Some(RETIRING)).build();
     let started = binding.now();

@@ -201,6 +201,16 @@ impl<I: GrainInterface, S: Silo, R: 'static> Source<I, S, R> for Backlog<I, S, R
     }
 }
 
+/// Held by the activation of a stateless grain, and tells the other end of
+/// `Done` as it is dropped, wherever that is.
+struct Ending<S: Silo>(crate::host::Done<S>);
+
+impl<S: Silo> Drop for Ending<S> {
+    fn drop(&mut self) {
+        let _activator_gone = ChannelsOf::<S>::try_send(&self.0, ());
+    }
+}
+
 /// What a batch of reads waits for.
 enum Batch<T, N> {
     /// The silo was fenced: no more requests come.
@@ -263,7 +273,7 @@ macro_rules! flavor {
             use teatro::system::{Clear, ETag, Load, Save, Saved, SpawnApi, StoreApi};
             use teatro::{GrainId, GrainInterface, NoReply, Persistence, Pinned, Stateless, Virtual};
 
-            use super::{ACTIVATED, Backlog, Batch, Fenceable, Fenced, Fencing, Source};
+            use super::{ACTIVATED, Backlog, Batch, Ending, Fenceable, Fenced, Fencing, Source};
             use crate::activator::{Activator, Drain, DrainReport, Mode, Overdue, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::cluster::{CodecOf, DrainingApi, Loss, Serves};
@@ -271,7 +281,7 @@ macro_rules! flavor {
             use crate::context::{Awaiting, Cx, Responder};
             use crate::delivery::$flavor as delivery;
             use crate::host::{
-                Activate, Asks, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Reply,
+                Activate, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Reply,
                 Sink, Stop, Reached,
             };
             pub use crate::cluster::$flavor::network;
@@ -1241,9 +1251,10 @@ macro_rules! flavor {
                     (fences, started),
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
+                let backlog = Backlog::new(inbox, asks, config.activator);
                 spawn_at_boot(boot, move |silo| {
                     Box::pin(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
-                        silo, None, activator, inbox, asks,
+                        silo, None, activator, backlog,
                     ))
                 });
                 if mode == Mode::PerKey {
@@ -1317,12 +1328,11 @@ macro_rules! flavor {
             }
 
             /// Run `grain` as a pinned grain serving every key, reading
-            /// `inbox`.
+            /// `backlog`.
             pub(crate) fn pinned_task<G, S>(
                 silo: &'static S,
                 grain: G,
-                inbox: Inbox<Of<G>, S>,
-                asks: Asks<S>,
+                backlog: Backlog<Of<G>, S, <Of<G> as GrainInterface>::Request>,
             ) -> $task
             where
                 G: Pinned + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
@@ -1330,7 +1340,7 @@ macro_rules! flavor {
                 Key<G>: Hash,
                 $($extra)*
             {
-                Box::pin(run_pinned::<G, S>(silo, None, grain, inbox, asks))
+                Box::pin(run_pinned::<G, S>(silo, None, grain, backlog))
             }
 
             /// Start the activator of `G`'s interface once the silo is
@@ -1443,13 +1453,13 @@ macro_rules! flavor {
             }
 
             /// The one turn of a stateless activation, which the silo's drains
-            /// wait for through `done`, unless somebody awaits its reply: who
+            /// wait for through `ending`, unless somebody awaits its reply: who
             /// waits on this silo learns of a loss, and the drain waits for
             /// replies to other silos already.
             async fn run_stateless<G, S>(
                 silo: &'static S,
                 mut inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
-                done: Done<S>,
+                ending: Ending<S>,
             )
             where
                 G: Stateless + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
@@ -1459,7 +1469,7 @@ macro_rules! flavor {
                 let Some(envelope) = ChannelsOf::<S>::recv(&mut inbox).await else {
                     return;
                 };
-                let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(done);
+                let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(ending);
                 let envelope: Turn<G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
                     envelope.sink.fail();
@@ -1482,7 +1492,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
             {
-                Box::pin(run_stateless::<G, S>(silo, inbox, lineage.done))
+                Box::pin(run_stateless::<G, S>(silo, inbox, Ending(lineage.done)))
             }
 
             /// Host stateless grains of type `G`: a fresh activation for
@@ -1520,13 +1530,11 @@ macro_rules! flavor {
                 silo: &'static S,
                 key: Option<Key<G>>,
                 mut grain: G,
-                inbox: Inbox<Of<G>, S>,
-                asks: Asks<S>,
+                mut backlog: Backlog<Of<G>, S, <Of<G> as GrainInterface>::Request>,
             ) where
                 G: Pinned + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
             {
-                let mut backlog = Backlog::new(inbox, asks);
                 let mut held = key.and_then(|key| {
                     G::activated().map(|request| {
                         let envelope = Envelope::request(key, request, Some(ACTIVATED));
@@ -1584,9 +1592,9 @@ macro_rules! flavor {
                 for (key, grain) in grains {
                     let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                     keys.insert(key.clone(), mailbox);
-                    let asks = boot.asks();
+                    let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                     spawn_at_boot(boot, move |silo| {
-                        Box::pin(run_pinned::<G, S>(silo, Some(key), grain, inbox, asks))
+                        Box::pin(run_pinned::<G, S>(silo, Some(key), grain, backlog))
                     });
                 }
                 Host::pinned(keys, None)
@@ -1612,8 +1620,8 @@ macro_rules! flavor {
             {
                 <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::pinned(boot);
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
-                let asks = boot.asks();
-                spawn_at_boot(boot, move |silo| pinned_task::<G, S>(silo, grain, inbox, asks));
+                let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
+                spawn_at_boot(boot, move |silo| pinned_task::<G, S>(silo, grain, backlog));
                 Host::pinned(HashMap::new(), Some(mailbox))
             }
 
@@ -1745,9 +1753,9 @@ macro_rules! flavor {
                 for key in keys {
                     let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                     mailboxes.insert(key.clone(), mailbox);
-                    let asks = boot.asks();
+                    let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                     spawn_at_boot(boot, move |silo| {
-                        Box::pin(run_pool::<G, S>(silo, key, config.members, Backlog::new(inbox, asks)))
+                        Box::pin(run_pool::<G, S>(silo, key, config.members, backlog))
                     });
                 }
                 Host::pinned(mailboxes, None)
@@ -1864,9 +1872,9 @@ macro_rules! flavor {
                 $($spawner)*
             {
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
-                let asks = boot.asks();
+                let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                 spawn_at_boot(boot, move |silo| {
-                    Box::pin(run_pinned::<Spawner<$task>, S>(silo, None, Spawner::default(), inbox, asks))
+                    Box::pin(run_pinned::<Spawner<$task>, S>(silo, None, Spawner::default(), backlog))
                 });
                 Host::pinned(HashMap::new(), Some(mailbox))
             }
@@ -1902,7 +1910,7 @@ flavor!(
         <S::Binding as Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
         crate::host::ReplyReceiver<S>: Send,
-        Asks<S>: Send,
+        crate::host::Asks<S>: Send,
         Done<S>: Send,
         Finished<S>: Send,
         Inbox<Of<G>, S>: Send,
@@ -1944,7 +1952,7 @@ flavor!(
     ],
     [
         S: Sync,
-        Asks<S>: Send,
+        crate::host::Asks<S>: Send,
         Done<S>: Send,
         Finished<S>: Send,
         Inbox<SpawnApi<crate::binding::SendTask>, S>: Send,
@@ -1975,7 +1983,7 @@ flavor!(
         <S::Binding as Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
         crate::host::ReplyReceiver<S>: Send,
-        Asks<S>: Send,
+        crate::host::Asks<S>: Send,
         Mail<I, S>: Send,
         Envelope<I, S, Mail<I, S>>: Send,
         crate::host::Resolution<I, S, Mail<I, S>>: Send,

@@ -1038,15 +1038,15 @@ impl<S: Silo> Running<S> {
     /// The drain then waits for the turns that stateless grains run for
     /// one-way messages, and after them for what pinned grains and pools run
     /// or hold in their mailboxes, the silo's system grains included. It
-    /// counts that as it gets there, and does not wait for what comes later,
-    /// such as a message one of those turns sends to another pinned grain,
-    /// but reports what is [unfinished](Drained::unfinished) as it returns.
-    /// Without a window, it waits as long as something it counted, of any of
-    /// those grains, finishes within each response timeout, and is cut short
-    /// otherwise: so ends a
-    /// drain that a turn of a pinned or stateless grain itself awaits. When
-    /// the requests before took the whole response timeout, it does not wait
-    /// for any of this.
+    /// counts each of the two as it gets there, and does not wait for what
+    /// comes later, such as a message one of those turns sends to another
+    /// pinned grain, but reports what is [unfinished](Drained::unfinished) as
+    /// it returns. Without a window, it waits for each of the two as long as
+    /// something it counted there, of any grain, finishes within each
+    /// response timeout, and is cut short otherwise: so ends a drain that a
+    /// turn of a pinned or stateless grain itself awaits. When the requests
+    /// before took the whole response timeout, it does not wait for any of
+    /// this.
     ///
     /// Pinned and stateless grains keep running, so that the last saves
     /// reach their stores. A silo in a cluster withdraws its advertisements

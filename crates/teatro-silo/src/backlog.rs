@@ -54,6 +54,8 @@ pub(crate) type Taken<T, I, S, R> = Option<(T, Envelope<I, S, R>)>;
 /// coming.
 pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     inbox: Inbox<I, S, R>,
+    /// How much the inbox holds at once.
+    mailbox: Capacity,
     /// Ends once the silo's drains are gone.
     asks: Option<Asks<S>>,
     /// What the mailbox held as a drain was heard, which goes first.
@@ -73,9 +75,10 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
-    pub(crate) const fn new(inbox: Inbox<I, S, R>, asks: Asks<S>) -> Self {
+    pub(crate) const fn new(inbox: Inbox<I, S, R>, asks: Asks<S>, mailbox: Capacity) -> Self {
         Self {
             inbox,
+            mailbox,
             asks: Some(asks),
             queued: VecDeque::new(),
             running: 0,
@@ -152,13 +155,16 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
     }
 
     /// Let go of the stateless activations that ended, and be woken as
-    /// another does.
+    /// another does. Each tells so as it ends, which is read without waiting:
+    /// an executor may have a task that polls many channels come back later,
+    /// although they are closed.
     fn sweep(&mut self, cx: &mut Context<'_>) {
         let Self {
             started, waiting, ..
         } = self;
         started.retain_mut(|(heard, ending)| {
-            let ended = matches!(ChannelsOf::<S>::poll_recv(ending, cx), Poll::Ready(None));
+            let ended = ChannelsOf::<S>::try_recv(ending).is_some()
+                || ChannelsOf::<S>::poll_recv(ending, cx).is_ready();
             if ended {
                 tell(waiting, *heard);
             }
@@ -166,11 +172,15 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
         });
     }
 
-    /// Take in what the mailbox holds. The channels cannot tell a receiver how
-    /// much that is, so what senders on other threads add meanwhile is taken
-    /// in too, for as long as they are faster.
+    /// Take in what the mailbox holds, and no more than it can hold at once.
+    /// What senders on other threads add meanwhile to one without a bound is
+    /// taken in too, for as long as they are faster.
     fn queue(&mut self) {
-        while let Some(envelope) = ChannelsOf::<S>::try_recv(&mut self.inbox) {
+        let most = self.mailbox.limit().unwrap_or(usize::MAX);
+        for _ in 0..most {
+            let Some(envelope) = ChannelsOf::<S>::try_recv(&mut self.inbox) else {
+                return;
+            };
             self.queued.push_back((self.ticket(&envelope), envelope));
         }
     }
