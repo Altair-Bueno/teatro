@@ -40,11 +40,6 @@ use crate::wire::encode;
 /// The header telling a deleted entry's marker from a value.
 const OPERATION: &str = "KV-Operation";
 
-/// The header of the marker a server leaves where a message expired. Some
-/// releases of nats-server 2.11 also leave one where the marker of a cleared
-/// grain expired.
-const EXPIRED: &str = "Nats-Marker-Reason";
-
 /// Why the bucket of a [`NatsStore`] could not be opened.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -58,6 +53,9 @@ pub enum BucketError {
     /// the marker of a cleared grain could not expire. [`NatsStore::open`]
     /// says how to change that.
     LastingMarkers,
+    /// The client is connected to a nats-server older than 2.14, which may
+    /// lose saved grains where the marker of a cleared one expires.
+    OldServer,
 }
 
 impl fmt::Display for BucketError {
@@ -66,6 +64,7 @@ impl fmt::Display for BucketError {
             Self::Create(_) => "opening the bucket failed",
             Self::Expiring => "the entries of the bucket expire",
             Self::LastingMarkers => "the bucket does not allow message TTLs",
+            Self::OldServer => "the bucket needs nats-server 2.14 or later",
         })
     }
 }
@@ -74,7 +73,7 @@ impl core::error::Error for BucketError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Create(error) => Some(error),
-            Self::Expiring | Self::LastingMarkers => None,
+            Self::Expiring | Self::LastingMarkers | Self::OldServer => None,
         }
     }
 }
@@ -180,19 +179,31 @@ impl<D> NatsStore<D> {
     /// already in the bucket stay until their grain is saved again, or
     /// `nats kv compact` removes them.
     ///
+    /// Every nats-server that keeps the bucket must be 2.14 or later. Older
+    /// ones may lose saves they confirmed: some 2.11 releases erase a grain
+    /// that is saved anew as its marker expires, and replicas may expire
+    /// markers each on its own and then refuse later writes. Only the server
+    /// the client is connected to is checked, as it does not tell the
+    /// version of the others.
+    ///
     /// # Errors
     ///
     /// When `JetStream` cannot be reached or refuses to create the bucket,
-    /// as a server older than 2.11 does, or when the bucket exists and its
-    /// entries expire or it does not allow message TTLs. A cluster electing
-    /// the bucket's leader may fail for a moment: try again.
+    /// when the client's server is older than 2.14, or when the bucket
+    /// exists and its entries expire or it does not allow message TTLs. A
+    /// cluster electing the bucket's leader may fail for a moment: try
+    /// again.
     pub async fn open(
         jetstream: &JetStream,
         codec: D,
         settings: &StoreConfig,
     ) -> Result<Self, BucketError> {
         let marker_ttl = whole_seconds(settings.marker_ttl);
-        let bucket = match jetstream.get_key_value(settings.bucket.as_ref()).await {
+        let found = jetstream.get_key_value(settings.bucket.as_ref()).await;
+        if outdated(jetstream) {
+            return Err(BucketError::OldServer);
+        }
+        let bucket = match found {
             Ok(bucket) => bucket,
             Err(_missing) => jetstream
                 .create_key_value(kv::Config {
@@ -205,6 +216,9 @@ impl<D> NatsStore<D> {
                 .await
                 .map_err(BucketError::Create)?,
         };
+        if outdated(jetstream) {
+            return Err(BucketError::OldServer);
+        }
         let found = &bucket.stream.cached_info().config;
         if !found.max_age.is_zero() {
             return Err(BucketError::Expiring);
@@ -269,6 +283,13 @@ impl<G: Virtual, D: 'static> Pinned for StoreGrain<G, D> {}
 
 type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 
+/// Whether the server the client reached is known to be too old for the
+/// store. A client that has not connected yet knows nothing of it.
+fn outdated(jetstream: &JetStream) -> bool {
+    let client = jetstream.client();
+    client.try_server_info().is_some() && !client.is_server_compatible(2, 14, 0)
+}
+
 /// `ttl` as servers take it: in whole seconds, rounded up, and at least one.
 fn whole_seconds(ttl: Duration) -> Duration {
     let whole = ttl
@@ -313,10 +334,7 @@ impl<D> Shared<D> {
             .get_last_raw_message_by_subject(&subject)
             .await
         {
-            Ok(found)
-                if found.headers.get(OPERATION).is_some()
-                    || found.headers.get(EXPIRED).is_some() =>
-            {
+            Ok(found) if found.headers.get(OPERATION).is_some() => {
                 Ok(Held::Cleared(ETag(found.sequence)))
             }
             Ok(found) => Ok(Held::Value(found.payload, ETag(found.sequence))),
@@ -384,8 +402,8 @@ impl<D> Shared<D> {
     }
 
     /// Replace the grain with a marker that expires. It must be a purge:
-    /// where a marker of another kind expires, servers leave one of their
-    /// own.
+    /// where a marker of another kind expires, servers write one of their
+    /// own, which may erase a grain saved meanwhile.
     async fn clear(&self, entry: &str, expected: ETag) -> Result<Result<(), Conflict>, StoreError> {
         match self
             .bucket

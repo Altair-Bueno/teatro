@@ -32,8 +32,17 @@ use teatro_nats::StoreConfig;
 use teatro_nats::StoreError;
 use teatro_nats::StoreGrain;
 use teatro_silo::HostConfig;
+use tokio::io::AsyncBufReadExt as _;
+use tokio::io::AsyncWriteExt as _;
+use tokio::io::BufReader;
+use tokio::io::copy;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 use crate::server::Server;
+use crate::server::connect;
 use crate::server::nats;
 use crate::silo::Plan;
 use crate::silo::Shares;
@@ -375,39 +384,73 @@ async fn cleared_grains_leave_nothing_an_old_tag_matches(#[future(awt)] nats: Op
     refuses(&store, stale, Some((Counter(4), tag))).await;
 }
 
-/// Servers leave markers of their own where a message expired, which older
-/// ones also do where the marker of a cleared grain did.
-#[rstest]
-#[tokio::test]
-async fn markers_the_server_leaves_are_no_grains(#[future(awt)] nats: Option<Server>) {
-    use futures_util::StreamExt as _;
-    let Some(server) = nats else { return };
-    let store = counters(&server).await;
-    let first = save(&store, 1, 1, None).await.unwrap();
-    let bucket = bucket(&server).await;
-    let entry = bucket.keys().await.unwrap().next().await.unwrap().unwrap();
-    let subject = format!("{}{entry}", bucket.prefix);
-    let mut expiring = async_nats::HeaderMap::new();
-    expiring.insert("Nats-TTL", "1");
-    let jetstream = jetstream::new(server.connect().await);
-    let written = jetstream
-        .publish_with_headers(subject.clone(), expiring, vec![5].into())
-        .await
-        .unwrap();
-    let written = ETag(written.await.unwrap().sequence);
-    let marked = || async {
-        let last = bucket.stream.get_last_raw_message_by_subject(&subject);
-        last.await
-            .is_ok_and(|last| last.headers.get("Nats-Marker-Reason").is_some())
-    };
-    assert!(
-        PATIENCE.eventually(marked).await,
-        "the server left no marker"
-    );
+/// A way to `server` that has it pass for version `version`, by what it
+/// says of itself to clients, once as they connect and again later.
+async fn posing(server: &Server, version: &'static str) -> (String, JoinHandle<()>) {
+    let target = server.address();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = format!("nats://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut carried = JoinSet::new();
+        while let Ok((inbound, _)) = listener.accept().await {
+            let outbound = TcpStream::connect(target.trim_start_matches("nats://"));
+            let (from_server, mut to_server) = outbound.await.unwrap().into_split();
+            let (mut from_client, mut to_client) = inbound.into_split();
+            carried.spawn(async move { drop(copy(&mut from_client, &mut to_server).await) });
+            carried.spawn(async move {
+                let mut from_server = BufReader::new(from_server);
+                let mut line = Vec::new();
+                while from_server
+                    .read_until(b'\n', &mut line)
+                    .await
+                    .is_ok_and(|n| n > 0)
+                {
+                    if line.starts_with(b"INFO ") {
+                        line = String::from_utf8(line)
+                            .unwrap()
+                            .replace(
+                                "\"version\":\"",
+                                &format!("\"version\":\"{version}\",\"_\":\""),
+                            )
+                            .into_bytes();
+                    }
+                    if to_client.write_all(&line).await.is_err() {
+                        return;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+    (address, task)
+}
 
-    refuses(&store, [first, written], None).await;
-    let tag = save(&store, 1, 2, None).await.unwrap();
-    refuses(&store, [first, written], Some((Counter(2), tag))).await;
+/// Older servers may lose grains saved as a marker expires, whether the
+/// bucket is there already or not.
+#[rstest]
+#[case::a_new_bucket(false)]
+#[case::a_bucket_there(true)]
+#[tokio::test]
+async fn servers_that_lose_grains_are_refused(
+    #[future(awt)] nats: Option<Server>,
+    #[case] created: bool,
+) {
+    let Some(server) = nats else { return };
+    if created {
+        counters(&server).await;
+    }
+    for (version, refused) in [("2.11.6", true), ("2.13.99", true), ("2.14.0", false)] {
+        let (address, _proxy) = posing(&server, version).await;
+        let jetstream = jetstream::new(connect(address).await);
+        let opened = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
+        assert_eq!(
+            matches!(opened, Err(BucketError::OldServer)),
+            refused,
+            "{version}: {opened:?}"
+        );
+        let there = jetstream.get_key_value("teatro-grains").await.is_ok();
+        assert_eq!(there, created || !refused, "{version} left a bucket behind");
+    }
 }
 
 /// Whether the bucket holds tally `key`.
