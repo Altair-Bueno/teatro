@@ -72,6 +72,7 @@ use crate::host::Continue;
 use crate::host::Envelope;
 use crate::host::Mail;
 use crate::host::Mailbox;
+use crate::host::Owed;
 use crate::host::Proceed;
 use crate::host::Reply;
 use crate::host::ReplyReceiver;
@@ -276,7 +277,7 @@ where
     F: Future<Output = ()> + 'static,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>) {
+    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>, _: Owed<S>) {
         let Self {
             reply_to,
             context,

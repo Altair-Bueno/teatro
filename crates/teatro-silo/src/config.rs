@@ -343,7 +343,8 @@ impl Default for HostConfig {
 pub struct DrainConfig {
     /// How long the drain may take from when it starts, as the window of
     /// [`Fencer::fence_within`](crate::Fencer::fence_within) bounds a
-    /// fence; `None` waits until every activation retired.
+    /// fence; `None` waits until every activation retired, and then for the
+    /// response timeout at most until the replies to other silos left.
     ///
     /// Once it passed, the drain gives up what still waits for a retiring
     /// grain: the messages taken in for it, and the senders waiting for
@@ -351,8 +352,9 @@ pub struct DrainConfig {
     /// silo's [undelivered](crate::Boot::on_undelivered) hooks hear of the
     /// one-way messages, and later senders to a grain still retiring are
     /// handed back undelivered. The drain then returns, reporting that it
-    /// was cut short, while the activations still running are left to the
-    /// executor; it outlasts the window only while a link it already
+    /// was cut short, while the activations still running, and the replies
+    /// still on their way to other silos, are left to the executor; it
+    /// outlasts the window only while a link it already
     /// handed such a message to has not answered, the response timeout at
     /// most.
     #[builder(required, default = None)]

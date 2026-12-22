@@ -68,8 +68,9 @@ pub(crate) type Implemented<I, S> = <<S as Route<I>>::Implements as Mailboxes>::
 /// What becomes of the outcome of a request whose caller does not await
 /// it: a message to another grain, or a frame back to another silo.
 pub(crate) trait Proceed<S: Silo>: Send {
-    /// Hand on `outcome`.
-    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>);
+    /// Hand on `outcome`. Drains wait on `owed` until it left the silo: only
+    /// an outcome [encoded for the wire](Sink::wire) is owed to any.
+    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>, owed: Owed<S>);
 
     /// Where the outcome goes, encoded for a frame, when the request
     /// crosses to another silo; `None` when it cannot.
@@ -82,9 +83,9 @@ pub(crate) trait Proceed<S: Silo>: Send {
     }
 }
 
-impl<S: Silo, F: FnOnce(&'static S, Result<Reply, NoReply>) + Send> Proceed<S> for F {
-    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>) {
-        self(silo, outcome);
+impl<S: Silo, F: FnOnce(&'static S, Result<Reply, NoReply>, Owed<S>) + Send> Proceed<S> for F {
+    fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, NoReply>, owed: Owed<S>) {
+        self(silo, outcome, owed);
     }
 
     fn continuation(&self, _: &'static S) -> Option<Continuation<BufferOf<S>>> {
@@ -94,20 +95,61 @@ impl<S: Silo, F: FnOnce(&'static S, Result<Reply, NoReply>) + Send> Proceed<S> f
 
 pub(crate) type Continue<S> = Box<dyn Proceed<S>>;
 
+/// Held by a request from another silo, then by its reply, while they are on
+/// their way through the silo, for its drains to wait for: an error sent on
+/// it tells them that the reply was lost. A channel for replies, as those
+/// move between threads wherever a [`Sink`] does.
+pub(crate) type Hold<S> = ReplySender<S>;
+
+/// Ends once every holder of its [`Hold`] let go of it.
+pub(crate) type Released<S> = ReplyReceiver<S>;
+
+/// A reply to another silo that did not leave yet, which holds up the
+/// silo's drains: until it is [settled](Self::settle), or dropped before
+/// then, which tells them that the reply was lost.
+pub(crate) struct Owed<S: Silo>(Option<Hold<S>>);
+
+impl<S: Silo> Owed<S> {
+    /// The reply to a request that holds up drains through `held`.
+    pub(crate) const fn to(held: Hold<S>) -> Self {
+        Self(Some(held))
+    }
+
+    /// The reply left the silo: let the drains go.
+    fn settle(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<S: Silo> Drop for Owed<S> {
+    fn drop(&mut self) {
+        if let Some(held) = &self.0 {
+            let _told_already = ChannelsOf::<S>::try_send(held, Err(CallError::NoReply));
+        }
+    }
+}
+
 enum Outcome<S: Silo> {
     Ignore,
     Await(ReplySender<S>, Option<crate::cluster::Decoder<S>>),
+    Owe(Owed<S>),
     Board(ReplySender<S>, &'static S, PeerOf<S>),
     Continue(&'static S, Continue<S>),
 }
 
 impl<S: Silo> Outcome<S> {
-    fn deliver(self, outcome: Result<Reply, NoReply>) {
+    fn deliver(self, outcome: Result<Reply, NoReply>, owed: Owed<S>) {
         let awaited = |NoReply| CallError::NoReply;
         match self {
             Self::Ignore => {}
             Self::Await(sender, _) => {
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome.map_err(awaited));
+            }
+            Self::Owe(reply) => {
+                let ingress_took = outcome.as_ref().is_ok_and(|taken| taken.0.is::<()>());
+                if ingress_took || crate::delivery::took(&outcome) {
+                    reply.settle();
+                }
             }
             Self::Board(sender, silo, peer) => {
                 if !crate::delivery::took(&outcome) {
@@ -115,7 +157,7 @@ impl<S: Silo> Outcome<S> {
                 }
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome.map_err(awaited));
             }
-            Self::Continue(silo, next) => next.proceed(silo, outcome),
+            Self::Continue(silo, next) => next.proceed(silo, outcome, owed),
         }
     }
 }
@@ -127,7 +169,9 @@ impl<S: Silo> Outcome<S> {
 /// its caller.
 pub(crate) struct Sink<S: Silo> {
     outcome: Option<Outcome<S>>,
-    wire: bool,
+    /// What holds up the silo's drains until the outcome left, when it
+    /// crosses a link.
+    wire: Option<Hold<S>>,
 }
 
 impl<S: Silo> Sink<S> {
@@ -135,7 +179,7 @@ impl<S: Silo> Sink<S> {
     pub(crate) const fn ignore() -> Self {
         Self {
             outcome: Some(Outcome::Ignore),
-            wire: false,
+            wire: None,
         }
     }
 
@@ -143,7 +187,7 @@ impl<S: Silo> Sink<S> {
     pub(crate) const fn awaiting(sender: ReplySender<S>) -> Self {
         Self {
             outcome: Some(Outcome::Await(sender, None)),
-            wire: false,
+            wire: None,
         }
     }
 
@@ -155,7 +199,16 @@ impl<S: Silo> Sink<S> {
     ) -> Self {
         Self {
             outcome: Some(Outcome::Await(sender, Some(decode))),
-            wire: false,
+            wire: None,
+        }
+    }
+
+    /// Nobody awaits whether a link, or the silo's ingress, takes the reply
+    /// `owed`, but the silo's drains hear of it.
+    pub(crate) const fn owing(owed: Owed<S>) -> Self {
+        Self {
+            outcome: Some(Outcome::Owe(owed)),
+            wire: None,
         }
     }
 
@@ -165,7 +218,7 @@ impl<S: Silo> Sink<S> {
     pub(crate) const fn boarded(sender: ReplySender<S>, silo: &'static S, peer: PeerOf<S>) -> Self {
         Self {
             outcome: Some(Outcome::Board(sender, silo, peer)),
-            wire: false,
+            wire: None,
         }
     }
 
@@ -173,29 +226,39 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn then(silo: &'static S, next: Continue<S>) -> Self {
         Self {
             outcome: Some(Outcome::Continue(silo, next)),
-            wire: false,
+            wire: None,
         }
     }
 
     /// The reply crosses a link back to a caller on another silo: the turn
-    /// encodes it, and `next` sends it.
-    pub(crate) fn wire(silo: &'static S, next: Continue<S>) -> Self {
+    /// encodes it, and `next` sends it. It holds up the silo's drains
+    /// through `held` until it left, or until the sink is released.
+    pub(crate) fn wire(silo: &'static S, next: Continue<S>, held: Hold<S>) -> Self {
         Self {
             outcome: Some(Outcome::Continue(silo, next)),
-            wire: true,
+            wire: Some(held),
         }
     }
 
     /// Whether the turn encodes its reply for the wire.
     pub(crate) const fn is_wire(&self) -> bool {
-        self.wire
+        self.wire.is_some()
+    }
+
+    /// Whether the outcome tells if a reply left, as made by
+    /// [`owing`](Self::owing).
+    pub(crate) const fn owes(&self) -> bool {
+        matches!(self.outcome, Some(Outcome::Owe(_)))
     }
 
     /// The channel a caller awaits the reply on, if one does.
     pub(crate) fn awaited(&self) -> Option<ReplySender<S>> {
         match &self.outcome {
             Some(Outcome::Await(sender, _)) => Some(sender.clone()),
-            Some(Outcome::Ignore | Outcome::Board(..) | Outcome::Continue(..)) | None => None,
+            Some(
+                Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..) | Outcome::Continue(..),
+            )
+            | None => None,
         }
     }
 
@@ -219,7 +282,8 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn continuation(&self) -> Option<Continuation<BufferOf<S>>> {
         match &self.outcome {
             Some(Outcome::Continue(silo, next)) => next.continuation(silo),
-            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Board(..)) | None => None,
+            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Owe(_) | Outcome::Board(..))
+            | None => None,
         }
     }
 
@@ -228,7 +292,10 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn decoder(&self) -> Option<crate::cluster::Decoder<S>> {
         match &self.outcome {
             Some(Outcome::Await(_, decode)) => *decode,
-            Some(Outcome::Ignore | Outcome::Board(..) | Outcome::Continue(..)) | None => None,
+            Some(
+                Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..) | Outcome::Continue(..),
+            )
+            | None => None,
         }
     }
 
@@ -237,7 +304,8 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn caller(&self) -> Option<(PeerOf<S>, u64)> {
         match &self.outcome {
             Some(Outcome::Continue(_, next)) => next.caller(),
-            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Board(..)) | None => None,
+            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Owe(_) | Outcome::Board(..))
+            | None => None,
         }
     }
 
@@ -247,8 +315,12 @@ impl<S: Silo> Sink<S> {
     }
 
     pub(crate) fn complete(mut self, outcome: Result<Reply, NoReply>) {
+        self.deliver(outcome);
+    }
+
+    fn deliver(&mut self, outcome: Result<Reply, NoReply>) {
         if let Some(sink) = self.outcome.take() {
-            sink.deliver(outcome);
+            sink.deliver(outcome, Owed(self.wire.take()));
         }
     }
 
@@ -259,9 +331,7 @@ impl<S: Silo> Sink<S> {
 
 impl<S: Silo> Drop for Sink<S> {
     fn drop(&mut self) {
-        if let Some(sink) = self.outcome.take() {
-            sink.deliver(Err(NoReply));
-        }
+        self.deliver(Err(NoReply));
     }
 }
 
@@ -565,9 +635,8 @@ type RetireHook<S> =
     Box<dyn Fn(&'static S, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>>;
 
 /// Runs once a drain that may take until the instant given retired every
-/// activation.
-type DrainedHook<S> =
-    Box<dyn Fn(&'static S, Option<Duration>) -> Pin<Box<dyn Future<Output = ()>>>>;
+/// activation, and tells how that went.
+type DrainedHook<S> = RetireHook<S>;
 
 impl<S: Silo> fmt::Debug for Boot<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -680,14 +749,15 @@ impl<S: Silo> Boot<S> {
             .push(Box::new(move |silo, until| Box::pin(retire(silo, until))));
     }
 
-    /// Run `drained` once a drain retired every activation, as the silo
-    /// then holds nothing the cluster must know about, for a drain that may
-    /// take until the instant given, if any.
+    /// Call `drained` as a drain begins, that may take until the instant
+    /// given, if any, and run its future once the drain retired every
+    /// activation, as the silo then holds nothing the cluster must know
+    /// about.
     pub(crate) fn on_drained<F>(
         &mut self,
         drained: impl Fn(&'static S, Option<Duration>) -> F + 'static,
     ) where
-        F: Future<Output = ()> + 'static,
+        F: Future<Output = Drained> + 'static,
     {
         self.drained
             .push(Box::new(move |silo, until| Box::pin(drained(silo, until))));
@@ -739,8 +809,13 @@ pub struct Running<S: Silo> {
 pub struct Drained {
     /// Whether the drain's [window](DrainConfig::window) passed first: it
     /// gave up what still waited for a retiring grain, and left the
-    /// activations still running, and the futures of
-    /// [`Boot::on_drain`] still pending, to the executor.
+    /// activations still running, the requests from other silos still on
+    /// their way through the silo with their replies, and the futures of
+    /// [`Boot::on_drain`] still pending, to the executor. Also set, with or
+    /// without a window, when a reply to another silo, of any grain, did
+    /// not leave: a link refused it since the drain began, the silo's
+    /// spawner or ingress had no room for it, or it had not left a response
+    /// timeout after the activations ended.
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
@@ -804,11 +879,22 @@ impl<S: Silo> Running<S> {
     ///
     /// Resolves once every such activation ended, every message taken in
     /// for them was handed to the link of the silo holding the grain next,
-    /// or given up, and no sender waits for the directory to say where a
-    /// grain lives. Pinned and stateless grains keep running, so that the
-    /// last saves reach their stores. A silo in a cluster withdraws its
-    /// advertisements as the drain starts, keeps renewing its lease while
-    /// activations retire, and ends the lease once they did, so other silos
+    /// or given up, no sender waits for the directory to say where a
+    /// grain lives, and every request from another silo that the silo's
+    /// ingress had taken in by the time the activations ended was handed on
+    /// or answered, its reply taken by the link: replies of reads, failures
+    /// and outcomes of a [`CallInto`](teatro::CallInto) included, and those
+    /// of pinned and stateless grains too, as a drain should lose no reply.
+    /// It waits for them for the response timeout at most once the
+    /// activations ended, and reports that it was
+    /// [cut short](Drained::cut_short) when one did not leave by then, or
+    /// was lost since the drain began. A request still waiting for room in
+    /// the ingress's [mailbox](crate::ClusterConfig::ingress_mailbox) is not
+    /// waited for, nor are the outcomes of calls the silo's own grains made.
+    /// Pinned and stateless grains keep running, so that the last saves
+    /// reach their stores. A silo in a cluster withdraws its advertisements
+    /// as the drain starts, keeps renewing its lease while activations
+    /// retire and replies leave, and ends the lease after that, so other silos
     /// may take its grains at once. Draining again waits for the same
     /// activations. The report counts the activations that ended without
     /// saving the turns they deferred, as [`unsaved`](Drained::unsaved).
@@ -816,7 +902,8 @@ impl<S: Silo> Running<S> {
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,
     /// it gives up what still waits for a retiring grain, stops waiting
-    /// for the futures of [`Boot::on_drain`], ends the lease, and returns
+    /// for the futures of [`Boot::on_drain`] and for the replies to other
+    /// silos, ends the lease, and returns
     /// [cut short](Drained::cut_short). It waits for the directory's answer
     /// to its first request to end the lease, but no longer past the
     /// window while the directory does not answer: the silo keeps asking,
@@ -868,7 +955,8 @@ impl<S: Silo> Running<S> {
             };
             let (retired, hooked) = join(join_all(retiring), hooks).await;
             let report = retired.into_iter().fold(hooked, Drained::and);
-            join_all(drained).await;
+            let left = join_all(drained).await;
+            let report = left.into_iter().fold(report, Drained::and);
             #[cfg(feature = "tracing")]
             if report.is_clean() {
                 tracing::info!(target: crate::trace::CLUSTER, "silo drained");

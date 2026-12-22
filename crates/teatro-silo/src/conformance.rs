@@ -24,11 +24,13 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::pending;
+use core::future::poll_fn;
 use core::future::ready;
 #[cfg(feature = "tracing")]
 use core::num::NonZeroU128;
 use core::num::NonZeroUsize;
 use core::pin::pin;
+use core::task::Poll;
 use core::time::Duration;
 
 use derive_where::derive_where;
@@ -4184,6 +4186,8 @@ struct Tuning {
     tight: Tight,
     /// How many deferred turns of a counter trigger a save.
     defer_turns: Capacity,
+    /// How long the first deferred turn of a counter waits for its save.
+    defer_for: Option<Duration>,
     /// Where the grains of [`Ticks`] live.
     ticks: TickLayout,
     /// How many times a topic item is offered.
@@ -4210,6 +4214,7 @@ impl Tuning {
     const LOOSE: Self = Self {
         tight: Tight::LOOSE,
         defer_turns: Capacity::Unbounded,
+        defer_for: None,
         ticks: TickLayout::Everywhere,
         delivery_attempts: Capacity::from_const(10),
         per_silo_stores: false,
@@ -4232,6 +4237,19 @@ impl Tuning {
     /// The settings of the host of a silo's view of the directory.
     fn views(&self) -> HostConfig {
         HostConfig::builder().mailbox(self.directory).build()
+    }
+
+    /// The settings of the host of a silo's counters, which retire after
+    /// `idle`.
+    fn counters(&self, idle: Option<Duration>) -> HostConfig {
+        HostConfig::builder()
+            .idle(idle)
+            .mailbox(self.tight.mailbox)
+            .activator(self.tight.activator)
+            .defer_turns(self.defer_turns)
+            .defer_for(self.defer_for)
+            .prefer_local(self.prefer_local)
+            .build()
     }
 
     /// The settings of a silo tuned so: the suite's response timeout, and
@@ -4331,13 +4349,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let links = local::pin_all(&mut boot, config(), link);
         let views = tuning.views();
         let directory = local::pin_all(&mut boot, views, HeldDirectory::<B>::new(me, claiming));
-        let counters = HostConfig::builder()
-            .idle(idle)
-            .mailbox(tuning.tight.mailbox)
-            .activator(tuning.tight.activator)
-            .defer_turns(tuning.defer_turns)
-            .prefer_local(tuning.prefer_local)
-            .build();
+        let counters = tuning.counters(idle);
         let counters = match role {
             Role::Host => local::host_virtual::<Counter, _>(&mut boot, counters),
             Role::Remote => local::host_remote::<CounterApi, _>(&mut boot, counters),
@@ -4614,11 +4626,12 @@ fn steered_cluster<H: Harness>(
     tuning: Tuning,
     gates: Gates<H::Binding>,
 ) -> Pair<H::Binding> {
-    wired_cluster::<H>(binding, roles, idle, config, tuning, gates, None).0
+    wired_cluster::<H>(binding, roles, idle, config, tuning, gates, (None, |_| {})).0
 }
 
 /// [`steered_cluster`], its silos also reaching [`THIRD`] through `third`,
-/// when given, and the wires another silo reaches them through.
+/// when given, `prepare` registering what else runs with [`RIGHT`], and the
+/// wires another silo reaches them through.
 fn wired_cluster<H: Harness>(
     binding: H::Binding,
     (left, right): (Role, Role),
@@ -4626,7 +4639,10 @@ fn wired_cluster<H: Harness>(
     config: ClusterConfig,
     tuning: Tuning,
     (saves, (hold, right_hold), steer, claims, spawns): Gates<H::Binding>,
-    third: Option<KitFrames<H::Binding>>,
+    (third, prepare): (
+        Option<KitFrames<H::Binding>>,
+        impl FnOnce(&mut Boot<Kit<H::Binding>>),
+    ),
 ) -> (Pair<H::Binding>, Wires<H::Binding>) {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
@@ -4658,7 +4674,8 @@ fn wired_cluster<H: Harness>(
         ..joint
     };
     let gates = (None, claims, spawns);
-    let (r, right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, gates);
+    let (r, mut right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, gates);
+    prepare(&mut right_boot);
     assert!(
         left_boot.start(l).is_ok(),
         "the binding refused a suite grain"
@@ -5164,13 +5181,39 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
 /// Where a scenario cuts [`RIGHT`] off.
 type Sever<B> = <<B as Binding>::Channels as Channels>::Sender<()>;
 
+/// What the links of a silo cut off do with every frame, replies included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// They refuse it, as those of a silo whose executor stopped would.
+    Refusing,
+    /// They never answer for it.
+    Silent,
+}
+
 /// The suite's two hosts, whose [`RIGHT`] silo is cut off once told so on
 /// the [`Sever`] returned: until then its links take every frame, and from
-/// then on they refuse every one, replies included, as those of a silo
-/// whose executor stopped would. The future returned decides for those
+/// then on they do what `cut` says. The future returned decides for those
 /// links, and must run alongside the scenario; it never ends.
 fn severable_cluster<H: Harness>(
     binding: H::Binding,
+    cut: Cut,
+) -> (
+    Pair<H::Binding>,
+    Sever<H::Binding>,
+    impl Future<Output = ()>,
+) {
+    let config = ClusterConfig::default();
+    severable_cluster_with::<H>(binding, cut, config, Tuning::LOOSE, |_| {})
+}
+
+/// [`severable_cluster`], joined as `config` says, tuned by `tuning` and
+/// prepared by `prepare`, as in [`wired_cluster`].
+fn severable_cluster_with<H: Harness>(
+    binding: H::Binding,
+    cut: Cut,
+    config: ClusterConfig,
+    tuning: Tuning,
+    prepare: impl FnOnce(&mut Boot<Kit<H::Binding>>),
 ) -> (
     Pair<H::Binding>,
     Sever<H::Binding>,
@@ -5180,13 +5223,17 @@ fn severable_cluster<H: Harness>(
     let (sever, mut severed) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let gates = (None, (None, Some(hold)), None, None, None);
     let roles = (Role::Host, Role::Host);
-    let config = ClusterConfig::default();
-    let pair = steered_cluster::<H>(binding, roles, None, config, Tuning::LOOSE, gates);
+    let pair = wired_cluster::<H>(binding, roles, None, config, tuning, gates, (None, prepare)).0;
     let deciding = async move {
-        let mut cut = false;
+        let mut off = false;
+        let mut unanswered = Vec::new();
         while let Some(decide) = <H::Binding as Binding>::Channels::recv(&mut decisions).await {
-            cut |= <H::Binding as Binding>::Channels::try_recv(&mut severed).is_some();
-            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, !cut);
+            off |= <H::Binding as Binding>::Channels::try_recv(&mut severed).is_some();
+            if off && cut == Cut::Silent {
+                unanswered.push(decide);
+            } else {
+                let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, !off);
+            }
         }
     };
     (pair, sever, deciding)
@@ -5198,7 +5245,8 @@ fn severable_cluster<H: Harness>(
 pub async fn replies_of_the_last_turns_leave_before_the_drain_returns<H: Harness>(
     binding: H::Binding,
 ) {
-    let ((left, right, running), sever, deciding) = severable_cluster::<H>(binding.clone());
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
     let (left, right) = (Client::new(left), Client::new(right));
     let scenario = pin!(async {
         advertised(&binding, left).await;
@@ -5236,6 +5284,679 @@ pub async fn replies_of_the_last_turns_leave_before_the_drain_returns<H: Harness
     };
 }
 
+/// Run `scenario` with the links of [`RIGHT`] served by `deciding`, as
+/// [`severable_cluster`] asks.
+async fn alongside(scenario: impl Future<Output = ()>, deciding: impl Future<Output = ()>) {
+    let Either::Left(((), _)) = select(pin!(scenario), pin!(deciding)).await else {
+        unreachable!("the links of the draining silo outlive the scenario");
+    };
+}
+
+/// The replies of the reads a grain on a draining silo runs as the drain
+/// begins, one alone and one that joined it, leave for their callers on
+/// another silo before the drain returns.
+pub async fn replies_of_the_last_reads_leave_before_the_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let key = 80;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+        let slow = Slow { duration: RETIRING };
+        let (first, second, ()) = futures_util::future::join3(
+            ask::<_, CounterApi, _>(left, key, slow),
+            ask::<_, CounterApi, _>(left, key, slow),
+            async {
+                binding.sleep(RETIRING / 2).await;
+                drain_fully(&running).await;
+                let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+            },
+        )
+        .await;
+        assert_eq!(
+            (first, second),
+            (Ok(5), Ok(5)),
+            "the reply of a last read had not left when the drain returned"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// The callers on another silo of a grain's last turns on a draining silo
+/// that fail, or that never run because the grain could not be saved before
+/// them, are told so before the drain returns, rather than left to their
+/// response timeout.
+pub async fn failures_of_the_last_turns_leave_before_the_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let failing = 81;
+        for key in [failing, CONFLICTING] {
+            assert_eq!(count(right, key).await, Ok(0));
+            assert_eq!(count(left, key).await, Ok(0));
+        }
+        let busy = Busy { duration: RETIRING };
+        for key in [failing, CONFLICTING] {
+            let posted = right
+                .post_local(&GrainId::<CounterApi>::new(key), busy)
+                .await;
+            assert!(posted.is_ok(), "counter {key} took no busy turn");
+        }
+        let asked = binding.now();
+        let (failed, unsaved, ()) = futures_util::future::join3(
+            async {
+                let failed = ask::<_, CounterApi, _>(left, failing, Fail).await;
+                (failed, binding.now().saturating_sub(asked))
+            },
+            async {
+                let unsaved = ask::<_, CounterApi, _>(left, CONFLICTING, Add(1)).await;
+                (unsaved, binding.now().saturating_sub(asked))
+            },
+            async {
+                binding.sleep(RETIRING / 2).await;
+                drain_fully(&running).await;
+                let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+            },
+        )
+        .await;
+        for (answer, waited) in [(failed.0.map(|()| 0), failed.1), (unsaved.0, unsaved.1)] {
+            assert_eq!(answer, Err(CallError::NoReply));
+            assert!(
+                waited < RESPONSE_TIMEOUT / 2,
+                "a caller heard of the failure after {waited:?}"
+            );
+        }
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// The outcome of a call that a grain on another silo made to a grain on a
+/// draining silo, and that one of its last turns answers, leaves for the
+/// caller before the drain returns.
+pub async fn outcomes_of_the_last_turns_leave_before_the_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let (key, other) = (82, 83);
+        assert_eq!(ask::<_, CounterApi, _>(right, other, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, other, Add(1)).await, Ok(5));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(1));
+        let busy = Busy { duration: RETIRING };
+        let posted = right
+            .post_local(&GrainId::<CounterApi>::new(other), busy)
+            .await;
+        assert!(posted.is_ok(), "the counter took no busy turn");
+        let survey = Survey { other };
+        assert_eq!(ask::<_, CounterApi, _>(left, key, survey).await, Ok(()));
+        binding.sleep(RETIRING / 2).await;
+        drain_fully(&running).await;
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        let reported = eventually(&binding, || async {
+            ask::<_, CounterApi, _>(left, key, LastReport).await == Ok(Some(Ok(5)))
+        })
+        .await;
+        assert!(
+            reported,
+            "the outcome of a last turn had not left when the drain returned: {:?}",
+            ask::<_, CounterApi, _>(left, key, LastReport).await
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// The outcome of a call between two grains of a draining silo, answered by
+/// one of the last turns once the grain that made the call retired, leaves
+/// for that grain's next silo before the drain returns.
+pub async fn outcomes_between_drained_grains_leave_before_the_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let (key, other) = (86, 87);
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
+        assert_eq!(ask::<_, CounterApi, _>(right, other, Add(5)).await, Ok(5));
+        let busy = Busy { duration: RETIRING };
+        let posted = right
+            .post_local(&GrainId::<CounterApi>::new(other), busy)
+            .await;
+        assert!(posted.is_ok(), "the counter took no busy turn");
+        let survey = Survey { other };
+        assert_eq!(ask::<_, CounterApi, _>(right, key, survey).await, Ok(()));
+        drain_fully(&running).await;
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        let reported = eventually(&binding, || async {
+            ask::<_, CounterApi, _>(left, key, LastReport).await == Ok(Some(Ok(5)))
+        })
+        .await;
+        assert!(
+            reported,
+            "the outcome of a last turn had not left when the drain returned: {:?}",
+            ask::<_, CounterApi, _>(left, key, LastReport).await
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// The reply of a turn that outlasted a fence leaves before a drain
+/// returns, although the silo claimed the grain again since and another
+/// activation of it waits for that turn to end.
+pub async fn replies_of_activations_fenced_before_a_drain_leave_before_it_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(Duration::from_millis(10))
+        .fence_margin(FENCE_MARGIN)
+        .fenced_retry(FENCE_MARGIN)
+        .build();
+    let ((left, right, running), sever, deciding) = severable_cluster_with::<H>(
+        binding.clone(),
+        Cut::Refusing,
+        config,
+        Tuning::LOOSE,
+        |_| {},
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let key = 88;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+        let slow = Slow {
+            duration: RETIRING * 2,
+        };
+        let (asked, _next, ()) = futures_util::future::join3(
+            ask::<_, CounterApi, _>(left, key, slow),
+            async {
+                binding.sleep(RETIRING / 2).await;
+                ask::<_, CounterApi, _>(right, key, Get).await
+            },
+            async {
+                binding.sleep(RETIRING / 4).await;
+                running.fencer().fence();
+                binding.sleep(RETIRING).await;
+                drain_fully(&running).await;
+                let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+            },
+        )
+        .await;
+        assert_eq!(
+            asked,
+            Ok(5),
+            "the reply of a fenced activation had not left when the drain returned"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// Drain [`RIGHT`] for at most `window` while one of its counters answers a
+/// call from [`LEFT`] through a link cut off as `cut` says, and tell how the
+/// drain ended and how long it took. The turn that answers takes
+/// [`RETIRING`] from when the drain begins, or a little less.
+async fn drained_over_a_cut_link<H: Harness>(
+    binding: H::Binding,
+    cut: Cut,
+    window: Option<Duration>,
+) -> (Drained, Duration) {
+    let ((left, right, running), sever, deciding) = severable_cluster::<H>(binding.clone(), cut);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let (ended, mut end) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let scenario = async {
+        advertised(&binding, left).await;
+        let key = 84;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        let plod = Plod { duration: RETIRING };
+        let (asked, drained) = join(ask::<_, CounterApi, _>(left, key, plod), async {
+            binding.sleep(RETIRING / 8).await;
+            let started = binding.now();
+            let config = DrainConfig::builder().window(window).build();
+            let drained = running.drain(config).await;
+            (drained, binding.now().saturating_sub(started))
+        })
+        .await;
+        assert_eq!(asked, Err(CallError::NoReply));
+        let _scenario_gone = <H::Binding as Binding>::Channels::try_send(&ended, drained);
+    };
+    alongside(scenario, deciding).await;
+    let drained = <H::Binding as Binding>::Channels::try_recv(&mut end);
+    assert!(drained.is_some(), "the drain never ended");
+    drained.unwrap_or_default()
+}
+
+/// A drain with no window gives up the reply of a last turn whose link
+/// never answers for it, once the response timeout passed, and reports that
+/// it was cut short.
+pub async fn drains_give_up_replies_their_link_never_answers_for<H: Harness>(binding: H::Binding) {
+    let (drained, took) = drained_over_a_cut_link::<H>(binding, Cut::Silent, None).await;
+    assert_eq!(
+        drained,
+        Drained {
+            cut_short: true,
+            unsaved: 0
+        }
+    );
+    assert!(
+        took >= RESPONSE_TIMEOUT,
+        "the drain gave the reply up after {took:?}"
+    );
+    assert!(
+        took < RESPONSE_TIMEOUT + RETIRING * 3,
+        "the drain waited {took:?} for the reply"
+    );
+}
+
+/// A drain whose window passes before the link of a last turn's reply
+/// answered for it returns then, and reports that it was cut short.
+pub async fn drains_past_their_window_leave_unanswered_replies<H: Harness>(binding: H::Binding) {
+    let window = RETIRING * 2;
+    let (drained, took) = drained_over_a_cut_link::<H>(binding, Cut::Silent, Some(window)).await;
+    assert_eq!(
+        drained,
+        Drained {
+            cut_short: true,
+            unsaved: 0
+        }
+    );
+    assert!(took >= window, "the drain ended after {took:?}");
+    assert!(
+        took < RESPONSE_TIMEOUT,
+        "the drain outlasted its window: {took:?}"
+    );
+}
+
+/// A drain reports that it was cut short when the link refused the reply
+/// of a last turn: that reply is lost, although nothing is left to wait
+/// for.
+pub async fn drains_report_replies_their_link_refused<H: Harness>(binding: H::Binding) {
+    let (drained, took) = drained_over_a_cut_link::<H>(binding, Cut::Refusing, None).await;
+    assert_eq!(
+        drained,
+        Drained {
+            cut_short: true,
+            unsaved: 0
+        }
+    );
+    assert!(
+        took < RESPONSE_TIMEOUT,
+        "the drain waited {took:?} for a reply already lost"
+    );
+}
+
+/// A drain reports that it was cut short when the outcome of a last turn,
+/// which the silo routes through its own ingress, was refused by the link
+/// of the silo it goes to.
+pub async fn drains_report_outcomes_their_link_refused<H: Harness>(binding: H::Binding) {
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let (key, other) = (89, 90);
+        assert_eq!(ask::<_, CounterApi, _>(right, other, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, other, Add(1)).await, Ok(5));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(1));
+        let busy = Busy { duration: RETIRING };
+        let posted = right
+            .post_local(&GrainId::<CounterApi>::new(other), busy)
+            .await;
+        assert!(posted.is_ok(), "the counter took no busy turn");
+        let survey = Survey { other };
+        assert_eq!(ask::<_, CounterApi, _>(left, key, survey).await, Ok(()));
+        binding.sleep(RETIRING / 2).await;
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        let drained = running.drain(DrainConfig::default()).await;
+        assert!(drained.cut_short, "the lost outcome went unreported");
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// A reply lost before a drain began is none of the drain's: it ends
+/// cleanly.
+pub async fn drains_do_not_report_replies_lost_before_them<H: Harness>(binding: H::Binding) {
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let key = 91;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        assert_eq!(
+            ask::<_, CounterApi, _>(left, key, Add(1)).await,
+            Err(CallError::NoReply)
+        );
+        drain_fully(&running).await;
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// A drain waits for the reply of a turn that ended before the drain began,
+/// while the link has not taken that reply yet.
+pub async fn replies_on_their_way_as_a_drain_begins_leave_before_it_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gates = (None, (None, Some(hold)), None, None, None);
+    let roles = (Role::Host, Role::Host);
+    let config = ClusterConfig::default();
+    let (left, right, running) =
+        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 92;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    let (asked, ()) = join(ask::<_, CounterApi, _>(left, key, Add(1)), async {
+        let replying = <H::Binding as Binding>::Channels::recv(&mut decisions).await;
+        assert!(replying.is_some(), "the reply never reached its link");
+        let mut draining = pin!(drain_fully(&running));
+        let waited = pin!(binding.sleep(RETIRING));
+        let early = matches!(select(draining.as_mut(), waited).await, Either::Left(_));
+        assert!(!early, "the drain returned before the link took the reply");
+        if let Some(decide) = replying {
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, true);
+        }
+        draining.await;
+    })
+    .await;
+    assert_eq!(asked, Ok(5));
+}
+
+/// Where a test lets the drain of [`RIGHT`] go on past its hook.
+type Unhook<B> = <<B as Binding>::Channels as Channels>::Sender<()>;
+
+/// [`severable_cluster_with`], refusing once cut off, where every drain of
+/// [`RIGHT`] waits at a hook, once its activations retired too, until the
+/// test uses the [`Unhook`] the drain sends on `hold` as it begins.
+fn hooked_cluster<H: Harness>(
+    binding: H::Binding,
+    config: ClusterConfig,
+    hold: <<H::Binding as Binding>::Channels as Channels>::Sender<Unhook<H::Binding>>,
+) -> (
+    Pair<H::Binding>,
+    Sever<H::Binding>,
+    impl Future<Output = ()>,
+) {
+    let prepare = |boot: &mut Boot<Kit<H::Binding>>| {
+        boot.on_drain(move |_| {
+            let (release, mut released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+            let _test_gone = <H::Binding as Binding>::Channels::try_send(&hold, release);
+            async move {
+                let _released: Option<()> =
+                    <H::Binding as Binding>::Channels::recv(&mut released).await;
+            }
+        });
+    };
+    severable_cluster_with::<H>(binding, Cut::Refusing, config, Tuning::LOOSE, prepare)
+}
+
+/// Run the drain of `right`, which waits at its hook and hosts no counter,
+/// until `right` learnt from the other silo what counter `key` counts: zero.
+async fn retired<B: Binding + SpawnLocal>(
+    draining: impl Future<Output = Drained> + Unpin,
+    right: Client<Kit<B>>,
+    key: u32,
+) {
+    let Either::Right((Ok(0), _)) = select(draining, pin!(count(right, key))).await else {
+        unreachable!("the drain waits for its hook while the silo sends on what it is asked");
+    };
+}
+
+/// A call from another silo that still waits for room in the mailbox of the
+/// silo's ingress, as the drain is done with the silo's activations, is
+/// refused, or waited for: here the links of the draining silo refuse every
+/// frame by then, so a drain that waited for the call reports it lost.
+pub async fn calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .ingress_mailbox(Capacity::ONE)
+        .build();
+    let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let ((left, right, running), sever, deciding) =
+        hooked_cluster::<H>(binding.clone(), config, hold);
+    let scenario = async {
+        advertised(&binding, Client::new(left)).await;
+        let key = 96;
+        assert_eq!(count(Client::new(left), key).await, Ok(0));
+        let mut draining = pin!(running.drain(DrainConfig::default()));
+        let release = <H::Binding as Binding>::Channels::try_recv(&mut holding);
+        assert!(release.is_some(), "the drain began without its hook");
+        retired(draining.as_mut(), Client::new(right), key).await;
+        let frame = |kind| {
+            let add = Fingerprint::message::<Add>();
+            raw::<CounterApi>(key, add, kind, 1_u32.to_le_bytes().to_vec())
+        };
+        let filled = right.network().is_some_and(|network| {
+            let frame = frame(Kind::NoReply(u64::MAX));
+            network
+                .ingress
+                .try_deliver(right, (), Receive { from: LEFT, frame }, |key, msg| {
+                    Envelope::internal(key, msg.into())
+                })
+                .is_ok()
+        });
+        assert!(filled, "the ingress had no room");
+        let mut calling = pin!(Client::new(right).receive_local(LEFT, frame(Kind::Call(7))));
+        let waits = poll_fn(|cx| Poll::Ready(calling.as_mut().poll(cx).is_pending())).await;
+        assert!(waits, "the full ingress took the call");
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        if let Some(release) = release {
+            let _drain_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
+        }
+        let (drained, received) = join(draining, calling).await;
+        assert!(
+            drained.cut_short || received.is_err(),
+            "the call was lost and nobody heard: the drain ended {drained:?}, the link {received:?}"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// A drain waits for the requests its silo received but did not look at
+/// yet: here a call from another silo, and a message sent again after a
+/// fenced silo refused it, are queued for the silo's ingress at the very
+/// moment the drain is done with the silo's activations.
+pub async fn requests_queued_as_a_drain_ends_are_handed_on_before_it_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let ((left, right, running), sever, deciding) =
+        hooked_cluster::<H>(binding.clone(), ClusterConfig::default(), hold);
+    let scenario = async {
+        advertised(&binding, Client::new(left)).await;
+        let key = 95;
+        assert_eq!(count(Client::new(left), key).await, Ok(0));
+        let (called, mut answer) = expected_call(left).await;
+        let mut draining = pin!(running.drain(DrainConfig::default()));
+        let release = <H::Binding as Binding>::Channels::try_recv(&mut holding);
+        assert!(release.is_some(), "the drain began without its hook");
+        retired(draining.as_mut(), Client::new(right), key).await;
+        for (kind, again) in [(called, false), (Kind::Send, true)] {
+            let frame = raw::<CounterApi>(
+                key,
+                Fingerprint::message::<Add>(),
+                kind,
+                1_u32.to_le_bytes().to_vec(),
+            );
+            let queued = right.network().is_some_and(|network| {
+                network
+                    .ingress
+                    .try_deliver(right, (), frame, |key, frame| {
+                        let request = if again {
+                            teatro::system::Retry {
+                                from: LEFT,
+                                frame,
+                                drained: false,
+                            }
+                            .into()
+                        } else {
+                            Receive { from: LEFT, frame }.into()
+                        };
+                        Envelope::internal(key, request)
+                    })
+                    .is_ok()
+            });
+            assert!(queued, "the ingress had no room");
+        }
+        if let Some(release) = release {
+            let _drain_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
+        }
+        let drained = draining.await;
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        assert!(drained.is_clean(), "the drain ended {drained:?}");
+        let answered = crate::host::recv_within(left, &mut answer, RESPONSE_TIMEOUT).await;
+        assert!(
+            matches!(answered, Some(Ok(_))),
+            "the drain ended {drained:?}, and the caller got {answered:?}"
+        );
+        assert!(
+            settles_at(&binding, Client::new(left), key, 2).await,
+            "the message sent again was lost"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// Have the calls grain of `silo` await the reply to an [`Add`] no caller
+/// sent, for the response timeout: the kind of the call's frame, and where
+/// its reply arrives.
+async fn expected_call<B: Binding>(silo: &'static Kit<B>) -> (Kind, ReplyReceiver<Kit<B>>) {
+    let (reply, answer) = B::Channels::channel(Capacity::ONE);
+    let (told, mut id) = B::Channels::channel(Capacity::ONE);
+    let expect = crate::cluster::Expect::<Kit<B>> {
+        reply,
+        decode: crate::cluster::decoder::<Kit<B>, CounterApi, Add>(),
+        until: silo.binding().now().saturating_add(RESPONSE_TIMEOUT * 2),
+    };
+    let asked = crate::cluster::calls(silo).is_some_and(|calls| {
+        calls
+            .try_deliver(silo, (), expect, |key, msg| {
+                Envelope::new(key, msg.into(), crate::host::Sink::awaiting(told), None)
+            })
+            .is_ok()
+    });
+    assert!(asked, "the calls grain had no room");
+    let id = match B::Channels::recv(&mut id).await {
+        Some(Ok(reply)) => reply.0.downcast::<Option<u64>>().ok().and_then(|id| *id),
+        Some(Err(_)) | None => None,
+    };
+    assert!(id.is_some(), "the calls grain awaits no more calls");
+    (Kind::Call(id.unwrap_or_default()), answer)
+}
+
+/// The caller on another silo of a write that waited behind the reads of a
+/// grain on a draining silo, and that never runs because the turns the
+/// grain deferred could not be saved before it, is told so before the drain
+/// returns.
+pub async fn writes_behind_a_failed_save_are_answered_before_the_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        defer_for: Some(RETIRING / 4),
+        ..Tuning::LOOSE
+    };
+    let ((left, right, running), sever, deciding) = severable_cluster_with::<H>(
+        binding.clone(),
+        Cut::Refusing,
+        ClusterConfig::default(),
+        tuning,
+        |_| {},
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        assert_eq!(count(right, CONFLICTING).await, Ok(0));
+        assert_eq!(count(left, CONFLICTING).await, Ok(0));
+        let grain = GrainId::<CounterApi>::new(CONFLICTING);
+        let noted = right.request_local(&grain, Note { n: 1 }).await.ok();
+        let slow = Slow { duration: RETIRING };
+        let read = right.request_local(&grain, slow).await.ok();
+        let asked = binding.now();
+        let ((added, waited), drained) = join(
+            async {
+                let added = ask::<_, CounterApi, _>(left, CONFLICTING, Add(1)).await;
+                (added, binding.now().saturating_sub(asked))
+            },
+            async {
+                binding.sleep(RETIRING / 2).await;
+                let drained = running.drain(DrainConfig::default()).await;
+                let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+                drained
+            },
+        )
+        .await;
+        assert_eq!(reply(noted).await, Ok(1));
+        assert!(
+            reply(read).await.is_ok(),
+            "the read before the write failed"
+        );
+        assert_eq!(
+            drained,
+            Drained {
+                cut_short: false,
+                unsaved: 1
+            }
+        );
+        assert_eq!(added, Err(CallError::NoReply));
+        assert!(
+            waited < RESPONSE_TIMEOUT / 2,
+            "the caller heard of the failure after {waited:?}"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// The replies of the last turns of a grain that outlasted a first drain's
+/// window leave before a second drain returns.
+pub async fn replies_of_the_last_turns_leave_before_a_second_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let key = 85;
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(5));
+        let slow = Slow {
+            duration: WINDOW * 3,
+        };
+        let (asked, ()) = join(ask::<_, CounterApi, _>(left, key, slow), async {
+            binding.sleep(RETIRING / 8).await;
+            let first = drain_within(&running).await;
+            assert!(first.cut_short, "the first drain ended {first:?}");
+            drain_fully(&running).await;
+            let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        })
+        .await;
+        assert_eq!(
+            asked,
+            Ok(5),
+            "the reply of a last turn had not left when the second drain returned"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
 /// A drain returns only once every sender waiting on the draining silo for
 /// a grain's next location was answered and sent on, so that stopping the
 /// executor once it returned loses none of them: here the links of the
@@ -5243,7 +5964,8 @@ pub async fn replies_of_the_last_turns_leave_before_the_drain_returns<H: Harness
 pub async fn drains_return_once_their_waiting_senders_are_answered<H: Harness>(
     binding: H::Binding,
 ) {
-    let ((left, right, running), sever, deciding) = severable_cluster::<H>(binding.clone());
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
     let (left, right) = (Client::new(left), Client::new(right));
     let deciding = pin!(deciding);
     let scenario = pin!(async {
@@ -5419,7 +6141,8 @@ pub async fn outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_a
 pub async fn outcomes_for_a_retiring_grain_leave_before_the_drain_returns<H: Harness>(
     binding: H::Binding,
 ) {
-    let ((left, right, running), sever, deciding) = severable_cluster::<H>(binding.clone());
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Refusing);
     let (left, right) = (Client::new(left), Client::new(right));
     let scenario = pin!(async {
         advertised(&binding, left).await;
@@ -5442,6 +6165,7 @@ pub async fn outcomes_for_a_retiring_grain_leave_before_the_drain_returns<H: Har
         assert_eq!(reply(first).await, Ok(()));
         assert_eq!(reply(survey).await, Ok(()));
         assert_eq!(reply(last).await, Ok(()));
+        let _sent_to_the_silo_cut_off = ask::<_, CounterApi, _>(left, key, LastReport).await;
         let reported = eventually(&binding, || async {
             ask::<_, CounterApi, _>(left, key, LastReport).await == Ok(Some(Ok(3)))
         })
@@ -5455,6 +6179,48 @@ pub async fn outcomes_for_a_retiring_grain_leave_before_the_drain_returns<H: Har
     let Either::Left(((), _)) = select(scenario, pin!(deciding)).await else {
         unreachable!("the links of the draining silo outlive the scenario");
     };
+}
+
+/// A drain waits for the link to take an outcome sent on for a grain that
+/// retired from the draining silo: here the link never answers for it, so
+/// the drain gives it up only after a response timeout.
+pub async fn drains_wait_for_outcomes_sent_on_for_a_retiring_grain<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), sever, deciding) =
+        severable_cluster::<H>(binding.clone(), Cut::Silent);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = async {
+        advertised(&binding, left).await;
+        let (key, other) = (93, 94);
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, other, Add(3)).await, Ok(3));
+        let grain = GrainId::<CounterApi>::new(key);
+        let survey = right.request_local(&grain, Survey { other }).await.ok();
+        let last = right
+            .request_local(&grain, Busy { duration: RETIRING })
+            .await
+            .ok();
+        let (retired, drained) = join(
+            async {
+                assert_eq!(reply(survey).await, Ok(()));
+                let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+                assert_eq!(reply(last).await, Ok(()));
+                binding.now()
+            },
+            async {
+                let _given_up = running.drain(DrainConfig::default()).await;
+                binding.now()
+            },
+        )
+        .await;
+        let waited = drained.saturating_sub(retired);
+        assert!(
+            waited > RESPONSE_TIMEOUT / 2,
+            "the drain waited only {waited:?} for the outcome to leave"
+        );
+    };
+    alongside(scenario, deciding).await;
 }
 
 /// A call from another silo to a grain whose only host drains waits for a
@@ -5784,7 +6550,7 @@ fn last_host<H: Harness>(binding: H::Binding) -> LastHost<H::Binding> {
         config.clone(),
         Tuning::LOOSE,
         (Some(gate), (None, None), None, None, None),
-        Some(to_third),
+        (Some(to_third), |_| {}),
     );
     LastHost {
         pair,
@@ -11130,6 +11896,22 @@ macro_rules! conformance_tests {
             callers_wait_out_an_unreachable_holder_the_directory_still_names,
             drains_return_once_their_waiting_senders_are_answered,
             last_turns_sending_to_their_own_grain_reach_its_next_activation,
+            replies_of_the_last_turns_leave_before_the_drain_returns,
+            replies_of_the_last_reads_leave_before_the_drain_returns,
+            replies_of_the_last_turns_leave_before_a_second_drain_returns,
+            failures_of_the_last_turns_leave_before_the_drain_returns,
+            outcomes_of_the_last_turns_leave_before_the_drain_returns,
+            drains_give_up_replies_their_link_never_answers_for,
+            drains_past_their_window_leave_unanswered_replies,
+            drains_report_replies_their_link_refused,
+            drains_report_outcomes_their_link_refused,
+            drains_do_not_report_replies_lost_before_them,
+            requests_queued_as_a_drain_ends_are_handed_on_before_it_returns,
+            replies_on_their_way_as_a_drain_begins_leave_before_it_returns,
+            writes_behind_a_failed_save_are_answered_before_the_drain_returns,
+            replies_of_activations_fenced_before_a_drain_leave_before_it_returns,
+            outcomes_for_a_retiring_grain_leave_before_the_drain_returns,
+            drains_wait_for_outcomes_sent_on_for_a_retiring_grain,
             local_requests_to_a_grain_retiring_from_a_draining_silo_come_back,
             outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_activation,
             drains_past_their_window_answer_waiting_senders,
@@ -11270,16 +12052,16 @@ macro_rules! conformance_tests {
                 "open: a reply to another silo leaves from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
-            outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
-                "open: an outcome for a grain retiring from a draining silo waits for the activation to end and is then sent on by the task that received it, which the drain does not wait for; on embassy the links are cut first and the outcome arrives only once the calling silo sends it again, past the response timeout (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
                 "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
-            replies_of_the_last_turns_leave_before_the_drain_returns =>
-                "open: replies to other silos leave through the spawner, and a drain does not wait for them (drain lane D2)",
+            calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen =>
+                "open: a call whose sender waits for room in the full mailbox of the silo's ingress holds up no drain, so it is lost while the drain ends cleanly (backlog item 49)",
+            outcomes_between_drained_grains_leave_before_the_drain_returns =>
+                "open: the outcome of a call made on the draining silo itself leaves from a task the drain does not wait for (drain lane D3)",
             drains_dropped_while_handing_on_lose_nothing_unseen =>
-                "open: dropping a drain's future drops the messages it was handing on unseen (drain lane D2)",
+                "open: dropping a drain's future drops the messages it was handing on unseen (an accepted limit)",
             messages_to_a_retired_grain_keep_their_order =>
-                "open: a message sent once the activation ended overtakes those still handed on (drain lane D2)",
+                "open: a message sent once the activation ended overtakes those still handed on (an accepted limit)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
