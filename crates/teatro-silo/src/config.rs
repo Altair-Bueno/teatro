@@ -235,7 +235,10 @@ pub struct ClusterConfig {
     /// waits as long again each time the directory still names a silo that
     /// refuses it or cannot be reached, until another silo takes the grain
     /// over or the message's own deadline passes, or the response timeout
-    /// for a message without one.
+    /// for a message without one. A message fails sooner once the directory
+    /// names no silo for the grain, unless a drain is the reason: a message
+    /// told so asks again at this pace, for as long, until a silo hosts the
+    /// grain.
     #[builder(default = Duration::from_secs(1))]
     pub fenced_retry: Duration,
     /// How many silos may forward a request whose grain moved on before it

@@ -192,13 +192,13 @@ macro_rules! flavor {
             use super::{ACTIVATED, Batch, Fenced, Fencing, Unfenced, Watch};
             use crate::activator::{Activator, Drain, DrainReport, Mode, Overdue, Retired};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
-            use crate::cluster::{CodecOf, Loss, Serves};
+            use crate::cluster::{CodecOf, DrainingApi, Loss, Serves};
             use crate::config::{Deferral, HostConfig, Locating, PoolConfig};
             use crate::context::{Awaiting, Cx, Responder};
             use crate::delivery::$flavor as delivery;
             use crate::host::{
                 Activate, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Reply,
-                Sink, Stop,
+                Sink, Stop, Reached,
             };
             pub use crate::cluster::$flavor::network;
             pub use crate::topic::$flavor::topic;
@@ -1129,7 +1129,13 @@ macro_rules! flavor {
                 if mode == Mode::PerKey {
                     boot.on_fence(fence::<I, S>);
                 }
-                boot.on_moved(Fingerprint::interface::<I>(), relocate::<I, S>);
+                boot.reach(
+                    Fingerprint::interface::<I>(),
+                    Reached {
+                        draining: Fingerprint::interface::<DrainingApi<I>>(),
+                        relocate: relocate::<I, S>,
+                    },
+                );
                 Host::activated(mailbox, fencing, allows, handover, config.idle, Deferral::of(config))
             }
 

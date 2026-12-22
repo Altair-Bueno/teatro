@@ -879,7 +879,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.slots.insert(key, Slot::Elsewhere { peer, since });
     }
 
-    /// Act on the directory's answer about `key`. While it names no silo
+    /// Act on the directory's answer about `key`. A silo that may run the
+    /// grain takes it when the directory names this silo or none, as before
+    /// its advertisements arrived there. Otherwise, while it names no silo
     /// that may host the grain, but one that drains, the senders waiting
     /// for it are told to ask again, so that they wait for a host until
     /// their message's deadline, even once that silo left the directory.
@@ -931,12 +933,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 self.prepare(key, previous.map(Active::lineage), parked)
             }
             Settlement::Claimed => self.claim(silo, key, parked, previous),
-            Settlement::Placed if self.local(silo, &key) => match self.mode {
-                Mode::PerKey => self.claim(silo, key, parked, previous),
-                Mode::PerRequest | Mode::Remote => {
-                    self.prepare(key, previous.map(Active::lineage), parked)
+            Settlement::Placed | Settlement::Nowhere | Settlement::Draining
+                if self.local(silo, &key) =>
+            {
+                match self.mode {
+                    Mode::PerKey => self.claim(silo, key, parked, previous),
+                    Mode::PerRequest | Mode::Remote => {
+                        self.prepare(key, previous.map(Active::lineage), parked)
+                    }
                 }
-            },
+            }
             Settlement::Held(peer) => {
                 for reply in &parked {
                     let _caller_gone =

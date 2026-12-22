@@ -527,6 +527,15 @@ pub struct Boot<S: Silo> {
 /// `false` when the key could not be read or the activator not reached.
 pub(crate) type Relocate<S> = fn(&'static S, PeerOf<S>, &[u8], PeerOf<S>) -> bool;
 
+/// What the silo's ingress knows of an interface whose grains the silo
+/// reaches through an activator, whether it hosts them or not.
+pub(crate) struct Reached<S: Silo> {
+    /// The interface a silo that may have hosted its grains advertises
+    /// while it drains.
+    pub(crate) draining: Fingerprint,
+    pub(crate) relocate: Relocate<S>,
+}
+
 /// Tells the activator of one interface how the silo's lease stands: the
 /// silo may no longer hold its claims, so its activations stop serving
 /// before they lapse and it claims nothing, or it renewed its lease since.
@@ -535,7 +544,7 @@ pub(crate) type Fence<S> = fn(&'static S, Standing);
 /// What a silo's hosts registered for its network, whatever order the silo
 /// built them in.
 pub(crate) struct Hooks<S: Silo> {
-    pub(crate) relocations: Vec<(Fingerprint, Relocate<S>)>,
+    pub(crate) reached: Vec<(Fingerprint, Reached<S>)>,
     pub(crate) fences: Vec<Fence<S>>,
     pub(crate) undelivered: Vec<OnUndelivered<S>>,
     pub(crate) served: Vec<Served<S>>,
@@ -567,7 +576,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("drains", &self.drains.len())
             .field("retiring", &self.retiring.len())
             .field("drained", &self.drained.len())
-            .field("relocations", &self.hooks.relocations.len())
+            .field("reached", &self.hooks.reached.len())
             .field("fences", &self.hooks.fences.len())
             .field("undelivered", &self.hooks.undelivered.len())
             .field("served", &self.hooks.served.len())
@@ -592,7 +601,7 @@ impl<S: Silo> Boot<S> {
             retiring: Vec::new(),
             drained: Vec::new(),
             hooks: Hooks {
-                relocations: Vec::new(),
+                reached: Vec::new(),
                 fences: Vec::new(),
                 undelivered: Vec::new(),
                 served: Vec::new(),
@@ -601,9 +610,9 @@ impl<S: Silo> Boot<S> {
         }
     }
 
-    /// Learn where grains of `interface` moved with `relocate`.
-    pub(crate) fn on_moved(&mut self, interface: Fingerprint, relocate: Relocate<S>) {
-        self.hooks.relocations.push((interface, relocate));
+    /// Reach grains of `interface` as `reached` says.
+    pub(crate) fn reach(&mut self, interface: Fingerprint, reached: Reached<S>) {
+        self.hooks.reached.push((interface, reached));
     }
 
     /// Tell `fence` how the silo's lease stands when it is fenced, and when

@@ -37,7 +37,7 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::host::Boot;
 use crate::host::Envelope;
-use crate::host::Relocate;
+use crate::host::Reached;
 use crate::host::Reply;
 use crate::host::Sink;
 
@@ -235,7 +235,7 @@ where
 /// answered with no reply.
 pub struct Ingress<S: Silo, F> {
     pub(crate) inbound: HashMap<Fingerprint, Inbound<S>>,
-    pub(crate) relocations: HashMap<Fingerprint, Relocate<S>>,
+    pub(crate) reached: HashMap<Fingerprint, Reached<S>>,
     pub(crate) undelivered: &'static [OnUndelivered<S>],
     pub(crate) tasks: PhantomData<fn() -> F>,
 }
@@ -244,7 +244,7 @@ impl<S: Silo, F> fmt::Debug for Ingress<S, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ingress")
             .field("interfaces", &self.inbound.len())
-            .field("relocations", &self.relocations.len())
+            .field("reached", &self.reached.len())
             .field("undelivered", &self.undelivered.len())
             .finish()
     }
@@ -454,12 +454,12 @@ macro_rules! flavor {
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 hooks: &'static [OnUndelivered<S>],
                 receipt: Sink<S>,
-                retried: bool,
+                attempt: (Attempt, Option<Fingerprint>),
             ) where
                 S: Silo,
                 $($bounds)*
             {
-                relay_on(silo, from, frame, hooks, retried).await;
+                relay_on(silo, from, frame, hooks, attempt).await;
                 took(receipt);
             }
 
@@ -470,7 +470,7 @@ macro_rules! flavor {
                 from: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 hooks: &'static [OnUndelivered<S>],
-                retried: bool,
+                attempt: (Attempt, Option<Fingerprint>),
             ) where
                 S: Silo,
                 $($bounds)*
@@ -478,7 +478,7 @@ macro_rules! flavor {
                 let header = frame.header;
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                 let continuation = frame.continuation.clone().filter(|_| header.kind == Kind::Send);
-                let Err(loss) = relay_to(silo, from, frame, retried).await else {
+                let Err(loss) = relay_to(silo, from, frame, attempt).await else {
                     return;
                 };
                 lose(silo, hooks, header, &origin, loss);
@@ -492,14 +492,17 @@ macro_rules! flavor {
 
             /// Send `frame` on to the silo the directory names for its
             /// grain. A frame this silo retries counts no forward, may go
-            /// back to the silo that refused it, and waits while the
-            /// directory or that silo does not answer, or the directory
-            /// names no other silo for the grain, until its deadline.
+            /// back to the silo that refused it, and waits until its
+            /// deadline while that silo does not take it. When the
+            /// directory names no other silo for the grain, or does not
+            /// answer, it waits as long only once a drain is known to be
+            /// the reason: as the attempt says, or as the directory names a
+            /// silo under the `draining` interface, if the silo knows it.
             async fn relay_to<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
-                retried: bool,
+                (attempt, draining): (Attempt, Option<Fingerprint>),
             ) -> Result<(), Loss>
             where
                 S: Silo,
@@ -517,6 +520,7 @@ macro_rules! flavor {
                 }
                 let deadline = header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
                 let until = delivery::until(silo, deadline);
+                let (retried, mut drained) = (attempt != Attempt::First, attempt == Attempt::Drained);
                 if !retried {
                     frame.header.hops += 1;
                 }
@@ -526,7 +530,11 @@ macro_rules! flavor {
                     let asked = ask_directory(silo, locate).await;
                     let answered = asked.is_some();
                     let Some(holder) = asked.flatten().filter(|holder| *holder != me) else {
-                        if retried && crate::delivery::wait_out(silo, Duration::ZERO, until).await {
+                        if let Some(draining) = draining.filter(|_| retried && answered && !drained) {
+                            let locate = Locate::new(draining, header.version, frame.key.clone());
+                            drained = ask_directory(silo, locate).await.flatten().is_some();
+                        }
+                        if drained && crate::delivery::wait_out(silo, Duration::ZERO, until).await {
                             continue;
                         }
                         return Err(if retried && !answered { Loss::Unreachable } else { Loss::Unserved });
@@ -964,7 +972,7 @@ macro_rules! flavor {
                 boot.on_fence(alarmed::<S>);
                 let (lease, renew_every) = (config.lease, config.renew_every);
                 boot.join(move |silo, hooks| {
-                    let Hooks { relocations, fences, undelivered, served } = hooks;
+                    let Hooks { reached, fences, undelivered, served } = hooks;
                     let membership = Membership {
                         adverts: served
                             .iter()
@@ -982,7 +990,7 @@ macro_rules! flavor {
                             .into_iter()
                             .map(|served| (served.interface, served.inbound))
                             .collect(),
-                        relocations: relocations.into_iter().collect(),
+                        reached: reached.into_iter().collect(),
                         undelivered: undelivered.leak(),
                         tasks: PhantomData,
                     };
@@ -1235,9 +1243,10 @@ macro_rules! flavor {
                 ///
                 /// As the silo drains, it advertises that it drains, under
                 /// [`DrainingApi`], and only then withdraws the
-                /// advertisements, so that the directory tells at any time
-                /// either that it may host their grains or that it drains;
-                /// while the directory did not answer, it tries again with
+                /// advertisements, so that a directory that applied one of
+                /// these changes shows the silo under one of them. Two
+                /// questions to a directory whose replicas answer apart may
+                /// still miss both. While the directory did not answer, it tries again with
                 /// every renewal. Once drained, it ends the lease.
                 async fn run(
                     self,
@@ -1369,7 +1378,6 @@ macro_rules! flavor {
                     receipt: Sink<S>,
                     attempt: Attempt,
                 ) {
-                    let retried = attempt != Attempt::First;
                     let answer = match frame.header.kind {
                         Kind::Reply(id) => Answer { id, reply: Ok(frame.payload) },
                         Kind::NoReply(id) => Answer { id, reply: Err(teatro::CallError::NoReply) },
@@ -1378,16 +1386,17 @@ macro_rules! flavor {
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                             let continuation = frame.continuation.clone();
                             let hooks = self.undelivered;
+                            let draining = self.reached.get(&header.interface).map(|reached| reached.draining);
                             let declines = receipt.awaited().is_some() && !matches!(header.kind, Kind::Call(_));
                             let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt, attempt)), None),
                                     (None, Kind::Send | Kind::Outcome | Kind::NoOutcome) => {
-                                        let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, retried));
+                                        let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, (attempt, draining)));
                                         (Some(silo.binding().$method(relaying).is_ok()), None)
                                     }
-                                    (None, Kind::Call(_)) if retried => {
-                                        let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, retried));
+                                    (None, Kind::Call(_)) if attempt != Attempt::First => {
+                                        let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, (attempt, draining)));
                                         (Some(silo.binding().$method(relaying).is_ok()), None)
                                     }
                                     (
@@ -1432,9 +1441,9 @@ macro_rules! flavor {
                             return;
                         }
                         Kind::Moved => {
-                            let relocate = self.relocations.get(&frame.header.interface);
-                            if let (Some(relocate), Some(holder)) = (relocate, frame.peer) {
-                                let _unread = relocate(silo, from, frame.key.as_ref(), holder);
+                            let reached = self.reached.get(&frame.header.interface);
+                            if let (Some(reached), Some(holder)) = (reached, frame.peer) {
+                                let _unread = (reached.relocate)(silo, from, frame.key.as_ref(), holder);
                             }
                             took(receipt);
                             return;

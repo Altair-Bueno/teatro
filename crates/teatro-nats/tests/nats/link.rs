@@ -201,6 +201,25 @@ async fn calls_to_silos_that_went_away_are_refused_early(#[future(awt)] nats: Op
     );
 }
 
+/// A silo that remembers a grain on a silo that went away for good, whose
+/// link only then finds it gone, fails its callers once it learnt that the
+/// directory names no other.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_to_remembered_silos_that_went_away_fail_early(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let (left, right) = pair(&server, false).await;
+    assert_eq!(ask(left.client, 5, bump(1)).await, Ok(1));
+    right.vanish().await;
+    let asked = Instant::now();
+    assert_eq!(ask(left.client, 5, bump(1)).await, Err(CallError::NoReply));
+    assert!(
+        asked.elapsed() < RESPONSE_TIMEOUT / 2,
+        "{:?}",
+        asked.elapsed()
+    );
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frames_links_could_not_carry_are_reported(#[future(awt)] nats: Option<Server>) {

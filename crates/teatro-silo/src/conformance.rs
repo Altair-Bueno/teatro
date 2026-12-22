@@ -4200,6 +4200,8 @@ struct Tuning {
     firing_attempts: Capacity,
     /// How many grains each silo's clock wakes.
     clock: Capacity,
+    /// Whether the counters' hosts claim them before asking the directory.
+    prefer_local: bool,
 }
 
 impl Tuning {
@@ -4213,6 +4215,7 @@ impl Tuning {
         per_silo_stores: false,
         directory: Capacity::Unbounded,
         clock: Capacity::Unbounded,
+        prefer_local: true,
         reminders: Capacity::Unbounded,
         firing_attempts: Capacity::Unbounded,
     };
@@ -4290,7 +4293,6 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             tuning,
             ref hold,
         } = *joint;
-        let cluster = cluster.clone();
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let own_counter_store =
@@ -4334,6 +4336,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             .mailbox(tuning.tight.mailbox)
             .activator(tuning.tight.activator)
             .defer_turns(tuning.defer_turns)
+            .prefer_local(tuning.prefer_local)
             .build();
         let counters = match role {
             Role::Host => local::host_virtual::<Counter, _>(&mut boot, counters),
@@ -4344,7 +4347,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             me,
             codec: KitCodec,
             seed: seed.child(u64::from(me)),
-            config: cluster,
+            config: cluster.clone(),
             links,
             directory,
         };
@@ -5926,18 +5929,52 @@ pub async fn messages_waiting_out_a_drain_reach_the_next_host_once<H: Harness>(
     assert_eq!(count(left, called).await, Ok(1));
 }
 
-/// How long a call from [`LEFT`] waits, whose frame [`RIGHT`], the only
-/// host of its grain, declined as `why` before it left the directory. It
+/// What the directory tells of a grain once its only host left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// No silo hosts it, and none drains.
+    Nobody,
+    /// No silo hosts it, but another one that may have hosted it drains.
+    Drainer,
+    /// Nothing: it does not answer.
+    Silence,
+}
+
+/// How long a call waits that [`LEFT`] sends in role `role` to [`RIGHT`],
+/// the only host of its grain, which declines its frame as `why` as it
+/// leaves the directory, that telling `then` of the grain. In the role of a
+/// host, the grain is one [`LEFT`] serves but may not host itself. The call
 /// gets no reply.
-async fn declined_by_a_host_that_left<H: Harness>(binding: H::Binding, why: Declined) -> Duration {
+async fn declined_by_a_host_that_left<H: Harness>(
+    binding: H::Binding,
+    role: Role,
+    why: Declined,
+    then: Left,
+) -> Duration {
     let config = ClusterConfig::builder()
         .fenced_retry(Duration::from_millis(20))
         .build();
-    let (silo, mut to_right, _to_third) =
-        watched_in::<H>(binding.clone(), config, Tuning::LOOSE, (None, None, None));
+    let (silo, mut to_right, _to_third) = watched_as::<H>(
+        binding.clone(),
+        role,
+        config,
+        Tuning::LOOSE,
+        (None, None, None),
+    );
     let left = Client::new(silo);
-    let key = BUS + 1;
-    let claim = Claim::new(Fingerprint::interface::<MeterApi>(), counter_key(key));
+    let (interface, draining, key) = match role {
+        Role::Host => (
+            Fingerprint::interface::<MeterApi>(),
+            Fingerprint::interface::<DrainingApi<MeterApi>>(),
+            BUS + 1,
+        ),
+        Role::Remote => (
+            Fingerprint::interface::<CounterApi>(),
+            Fingerprint::interface::<DrainingApi<CounterApi>>(),
+            82,
+        ),
+    };
+    let claim = Claim::new(interface, counter_key(key));
     let claimed = left
         .request_local(&GrainId::<KitClaimsApi>::new(RIGHT), claim)
         .await
@@ -5949,13 +5986,66 @@ async fn declined_by_a_host_that_left<H: Harness>(binding: H::Binding, why: Decl
             unreachable!("the silo outlives the scenario");
         };
         assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+        match then {
+            Left::Nobody => {}
+            Left::Drainer => {
+                let advert = Advertise {
+                    interface: draining,
+                    version: 1,
+                    eligible: Eligible::AnyKey,
+                    lease: Duration::from_secs(60),
+                };
+                let advertised = left
+                    .request_local(&GrainId::<KitClaimsApi>::new(GONE), advert)
+                    .await
+                    .ok();
+                assert_eq!(reply(advertised).await, Ok(Ok(())));
+            }
+            Left::Silence => assert_eq!(directory(left, Outage(true)).await, Ok(())),
+        }
         let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Err(why));
     };
-    let asked = timed(&binding, ask::<_, MeterApi, _>(left, key, Measure));
-    let ((measured, waited), ()) = join(asked, declining).await;
-    assert_eq!(measured, Err(CallError::NoReply));
+    let asking = async {
+        match role {
+            Role::Host => ask::<_, MeterApi, _>(left, key, Measure).await,
+            Role::Remote => ask::<_, CounterApi, _>(left, key, Add(1)).await,
+        }
+    };
+    let ((asked, waited), ()) = join(timed(&binding, asking), declining).await;
+    assert_eq!(asked, Err(CallError::NoReply));
     waited
 }
+
+/// Check that a call [`declined_by_a_host_that_left`] waited until its
+/// deadline.
+async fn declined_calls_wait<H: Harness>(
+    binding: H::Binding,
+    role: Role,
+    why: Declined,
+    then: Left,
+) {
+    let waited = declined_by_a_host_that_left::<H>(binding, role, why, then).await;
+    assert!(
+        waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
+        "the caller gave up after {waited:?}"
+    );
+}
+
+/// Check that a call [`declined_by_a_host_that_left`], a fenced one, failed
+/// well before its deadline.
+async fn declined_calls_fail<H: Harness>(binding: H::Binding, role: Role, then: Left) {
+    let waited = declined_by_a_host_that_left::<H>(binding, role, FENCED_PEER, then).await;
+    assert!(
+        waited < RESPONSE_TIMEOUT / 2,
+        "the caller waited {waited:?}"
+    );
+}
+
+/// How a draining silo that knows no other host declines a frame.
+const DRAINING_PEER: Declined = Declined::Fenced(Duration::ZERO);
+
+/// How a fenced silo declines a frame.
+const FENCED_PEER: Declined = Declined::Fenced(Duration::from_millis(1));
 
 /// A call whose frame a draining silo declined, as it knew no other host,
 /// waits for one until its deadline, even when that silo left before the
@@ -5963,24 +6053,72 @@ async fn declined_by_a_host_that_left<H: Harness>(binding: H::Binding, why: Decl
 pub async fn calls_a_draining_silo_declined_wait_until_their_deadline<H: Harness>(
     binding: H::Binding,
 ) {
-    let why = Declined::Fenced(Duration::ZERO);
-    let waited = declined_by_a_host_that_left::<H>(binding, why).await;
-    assert!(
-        waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
-        "the caller gave up after {waited:?}"
-    );
+    declined_calls_wait::<H>(binding, Role::Host, DRAINING_PEER, Left::Nobody).await;
+}
+
+/// The same holds on a silo that only calls the grain's interface.
+pub async fn calls_a_draining_silo_declined_wait_on_silos_hosting_nothing<H: Harness>(
+    binding: H::Binding,
+) {
+    declined_calls_wait::<H>(binding, Role::Remote, DRAINING_PEER, Left::Nobody).await;
+}
+
+/// On a silo that only calls the grain's interface, a call whose frame a
+/// fenced silo declined waits until its deadline when the directory names
+/// a silo that drains once the frame is sent again.
+pub async fn calls_a_fenced_silo_declined_wait_for_a_drain_on_silos_hosting_nothing<H: Harness>(
+    binding: H::Binding,
+) {
+    declined_calls_wait::<H>(binding, Role::Remote, FENCED_PEER, Left::Drainer).await;
 }
 
 /// A call whose frame a fenced silo declined fails well before its
 /// deadline once the directory names no host for its grain: no drain is
 /// known to be in progress.
 pub async fn calls_a_fenced_silo_declined_fail_once_it_left<H: Harness>(binding: H::Binding) {
-    let why = Declined::Fenced(Duration::from_millis(1));
-    let waited = declined_by_a_host_that_left::<H>(binding, why).await;
-    assert!(
-        waited < RESPONSE_TIMEOUT / 2,
-        "the caller waited {waited:?}"
-    );
+    declined_calls_fail::<H>(binding, Role::Host, Left::Nobody).await;
+}
+
+/// The same holds on a silo that only calls the grain's interface.
+pub async fn calls_a_fenced_silo_declined_fail_on_silos_hosting_nothing<H: Harness>(
+    binding: H::Binding,
+) {
+    declined_calls_fail::<H>(binding, Role::Remote, Left::Nobody).await;
+}
+
+/// On a silo that only calls the grain's interface, a call whose frame a
+/// fenced silo declined fails well before its deadline while the directory
+/// does not answer.
+pub async fn calls_a_fenced_silo_declined_fail_without_a_directory<H: Harness>(
+    binding: H::Binding,
+) {
+    declined_calls_fail::<H>(binding, Role::Remote, Left::Silence).await;
+}
+
+/// A silo that may host a grain itself, though it lets the directory place
+/// it, hosts it while its advertisements did not reach the directory yet,
+/// rather than fail its senders.
+pub async fn hosts_not_advertised_yet_take_the_grains_they_may_host<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        prefer_local: false,
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Remote);
+    let config = ClusterConfig::default();
+    let (left, _right, _running) =
+        tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
+    let left = Client::new(left);
+    advertised(&binding, left).await;
+    let withdraw = Advertise {
+        interface: Fingerprint::interface::<CounterApi>(),
+        version: 1,
+        eligible: Eligible::AnyKey,
+        lease: Duration::ZERO,
+    };
+    assert_eq!(directory(left, withdraw).await, Ok(Ok(())));
+    assert_eq!(ask::<_, CounterApi, _>(left, 83, Add(1)).await, Ok(1));
 }
 
 /// Every one-way message sent to a grain retiring from a draining silo as
@@ -9180,6 +9318,17 @@ fn watched_in<H: Harness>(
     tuning: Tuning,
     gates: MemberGates<H::Binding>,
 ) -> Watched<H::Binding> {
+    watched_as::<H>(binding, Role::Host, config, tuning, gates)
+}
+
+/// [`watched_in`], [`LEFT`] in role `role`.
+fn watched_as<H: Harness>(
+    binding: H::Binding,
+    role: Role,
+    config: ClusterConfig,
+    tuning: Tuning,
+    gates: MemberGates<H::Binding>,
+) -> Watched<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -9198,7 +9347,7 @@ fn watched_in<H: Harness>(
         tuning,
         hold: None,
     };
-    let (left, boot) = Kit::member(binding, LEFT, Role::Host, None, None, &joint, gates);
+    let (left, boot) = Kit::member(binding, LEFT, role, None, None, &joint, gates);
     assert!(
         boot.start(left).is_ok(),
         "the binding refused a suite grain"
@@ -10966,7 +11115,12 @@ macro_rules! conformance_tests {
             senders_waiting_out_a_drain_fail_only_at_the_deadline,
             messages_waiting_out_a_drain_reach_the_next_host_once,
             calls_a_draining_silo_declined_wait_until_their_deadline,
+            calls_a_draining_silo_declined_wait_on_silos_hosting_nothing,
+            calls_a_fenced_silo_declined_wait_for_a_drain_on_silos_hosting_nothing,
             calls_a_fenced_silo_declined_fail_once_it_left,
+            calls_a_fenced_silo_declined_fail_on_silos_hosting_nothing,
+            calls_a_fenced_silo_declined_fail_without_a_directory,
+            hosts_not_advertised_yet_take_the_grains_they_may_host,
             new_callers_of_a_drained_last_host_fail_at_once,
             senders_to_grains_nothing_ever_hosted_fail_at_once,
             frames_from_peers_to_grains_nothing_hosts_are_declined_at_once,
