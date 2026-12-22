@@ -81,7 +81,8 @@ use crate::host::Resolution;
 use crate::host::Resolver;
 use crate::host::Sink;
 use crate::host::recv_within;
-use crate::spawner::try_spawn_with;
+use crate::spawner::Underway;
+use crate::spawner::try_spawn_carrying;
 
 /// Collects the reply of a turn of a grain of interface `I` on silo `S`,
 /// holding it until the turn is saved, or until it ends when it skips or
@@ -254,19 +255,20 @@ type Deliver<S, M, K, R, F> = fn(
     <R as Outcome<M>>::Context,
     Result<<M as Message>::Reply, CallError>,
     EncodeReply<S, M>,
+    Underway<S>,
 ) -> F;
 
 /// The continuation of a [`CallInto`]: the outcome of the call becomes a
 /// message `R` to `reply_to`, sent by a task that `task` builds and the
 /// silo's spawner grain runs, so that waiting for room in `reply_to`'s
-/// mailbox holds up neither the callee nor the caller. While the spawner has
-/// no room for the task, the outcome goes [without one](without_task). A call
-/// crossing to
-/// another silo carries it encoded, and the callee's silo sends the outcome
-/// to `reply_to` itself; when the callee is here but `reply_to` lives on
-/// another silo, the task encodes the outcome with `reply` and sends it
-/// there in an outcome frame. `read` makes the reply the callee's turn gave
-/// the reply to `M`.
+/// mailbox holds up neither the callee nor the caller. The silo's drains wait
+/// for that task, from before the turn that led to the outcome finishes. While
+/// the spawner has no room for the task, the outcome goes [without
+/// one](without_task). A call crossing to another silo carries it encoded, and
+/// the callee's silo sends the outcome to `reply_to` itself; when the callee is
+/// here but `reply_to` lives on another silo, the task encodes the outcome with
+/// `reply` and sends it there in an outcome frame. `read` makes the reply the
+/// callee's turn gave the reply to `M`.
 struct IntoReply<S: Silo, M: Message, K: GrainInterface, R: Outcome<M>, F> {
     reply_to: K::Key,
     context: R::Context,
@@ -296,8 +298,8 @@ where
         } = *self;
         let outcome = outcome.and_then(|reply| Ok(read(reply)?));
         let value = (reply_to, context, outcome);
-        let started = try_spawn_with(silo, value, |(reply_to, context, outcome)| {
-            task(silo, reply_to, context, outcome, reply)
+        let started = try_spawn_carrying(silo, value, |(reply_to, context, outcome), underway| {
+            task(silo, reply_to, context, outcome, reply, underway)
         });
         if let Err((reply_to, context, outcome)) = started {
             without_task::<S, M, K, R>(silo, reply_to, (context, outcome), reply);
@@ -424,6 +426,10 @@ where
 /// to this silo's ingress, which delivers it here or sends it on as it does
 /// any frame. When neither takes it, as for a grain that is not pinned on a
 /// silo without a network, it is given up like any message this silo loses.
+///
+/// All of it happens before this returns, and so before the turn that led to
+/// the outcome finishes: the silo's drains wait for that turn, and then for
+/// what the ingress has queued.
 fn without_task<S, M, K, R>(
     silo: &'static S,
     to: K::Key,
@@ -459,6 +465,7 @@ pub(crate) fn send_local<S, M, K, R>(
     context: R::Context,
     outcome: Result<M::Reply, CallError>,
     reply: EncodeReply<S, M>,
+    underway: Underway<S>,
 ) -> LocalTask
 where
     S: Route<K>,
@@ -472,6 +479,7 @@ where
     let sent =
         local::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     let sending = async move {
+        let _held_until_it_left = underway;
         let Err(local::Refusal::Remote(_, to, (context, outcome))) = sent.await else {
             return;
         };
@@ -502,6 +510,7 @@ pub(crate) fn send_shared<S, M, K, R>(
     context: R::Context,
     outcome: Result<M::Reply, CallError>,
     reply: EncodeReply<S, M>,
+    underway: Underway<S>,
 ) -> SendTask
 where
     S: Route<K> + Sync,
@@ -518,12 +527,14 @@ where
     Resolver<K, S, Mail<K, S>>: Send,
     <S::Binding as Binding>::Sleep: Send,
     ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
 {
     #[cfg(feature = "tracing")]
     let span = crate::trace::detached::<K, S>(silo, &to, R::NAME);
     let sent =
         shared::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     let sending = async move {
+        let _held_until_it_left = underway;
         let Err(shared::Refusal::Remote(_, to, (context, outcome))) = sent.await else {
             return;
         };

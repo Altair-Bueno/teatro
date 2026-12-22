@@ -362,6 +362,9 @@ pub struct Envelope<I: GrainInterface, S: Silo, R = <I as GrainInterface>::Reque
     pub(crate) request: R,
     pub(crate) sink: Sink<S>,
     pub(crate) deadline: Option<Duration>,
+    /// Ends once the task ended that this request asks its grain to start,
+    /// when the silo's drains wait for that task.
+    pub(crate) outlasted: Option<Released<S>>,
     #[cfg(feature = "tracing")]
     cause: Option<Cause>,
 }
@@ -406,6 +409,7 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
             request,
             sink,
             deadline,
+            outlasted: None,
             #[cfg(feature = "tracing")]
             cause: None,
         }
@@ -415,6 +419,13 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
     /// which nobody misses, and which never expires.
     pub(crate) const fn internal(key: I::Key, request: R) -> Self {
         Self::new(key, request, Sink::nobody(), None)
+    }
+
+    /// This request, which asks its grain to start a task that the silo's
+    /// drains wait for until `ended` ends.
+    pub(crate) fn outlasted_by(mut self, ended: Released<S>) -> Self {
+        self.outlasted = Some(ended);
+        self
     }
 
     /// A request already built that nobody awaits, whose turn descends from
@@ -432,6 +443,7 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
             request: self.request.into(),
             sink: self.sink,
             deadline: self.deadline,
+            outlasted: self.outlasted,
             #[cfg(feature = "tracing")]
             cause: self.cause,
         }
@@ -548,6 +560,10 @@ pub enum Ask<S: Silo> {
     /// Tell this end of every request that finishes among those the grain
     /// runs and its mailbox holds, and drop it once they all did.
     Wait(Done<S>),
+    /// Tell this end of every task that ends among those the grain started,
+    /// or its mailbox asks it to start, to carry the outcome of a call, and
+    /// drop it once they all did.
+    Carried(Done<S>),
     /// The drain is about to return: tell this end how many one-way messages
     /// the grain runs and its mailbox holds.
     Look(Teller<S>),
@@ -557,10 +573,14 @@ pub enum Ask<S: Silo> {
     Started(Finished<S>),
 }
 
+/// Which of what a pinned grain or a pool has a drain waits for.
+pub(crate) type Awaited<S> = fn(Done<S>) -> Ask<S>;
+
 impl<S: Silo> fmt::Debug for Ask<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Wait(_) => "Wait",
+            Self::Carried(_) => "Carried",
             Self::Look(_) => "Look",
             Self::Started(_) => "Started",
         })
@@ -1155,8 +1175,13 @@ impl<S: Silo> Running<S> {
             let waited = silo.binding().now().saturating_sub(retired);
             if until.is_some() || waited < silo.config().response_timeout {
                 let mut settled = Drained::default();
-                for asked in [&activators, &pinned] {
-                    settled = settled.and(crate::backlog::settle(silo, asked, until).await);
+                let waits: [(_, Awaited<S>); 3] = [
+                    (&activators, Ask::Wait),
+                    (&pinned, Ask::Wait),
+                    (&pinned, Ask::Carried),
+                ];
+                for (asked, ask) in waits {
+                    settled = settled.and(crate::backlog::settle(silo, asked, ask, until).await);
                 }
                 if until.is_some() || !settled.cut_short {
                     settled = settled.and(landed.await);

@@ -6,6 +6,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
+use core::future::Future;
+use core::future::ready;
 use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::time::Duration;
@@ -16,13 +18,16 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::LocalCallInto;
 use teatro::LocalHandle;
 use teatro::LocalMessenger;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Stateless;
 use teatro::Worker;
@@ -112,6 +117,22 @@ type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 pub trait DockApi {
     #[accepts]
     fn moor(_: Moor);
+    /// Suite message `kit.quay.logged`: the outcome of a [`Moor`], which the
+    /// grain keeps.
+    fn logged(ship: Option<u32>);
+    /// Suite message `kit.quay.log`: the last outcome kept.
+    #[query]
+    fn log() -> Option<u32>;
+}
+
+impl Outcome<Moor> for Logged {
+    type Context = ();
+}
+
+impl From<((), Result<u32, CallError>)> for Logged {
+    fn from(((), moored): ((), Result<u32, CallError>)) -> Self {
+        Self { ship: moored.ok() }
+    }
 }
 
 /// Pools of one member.
@@ -130,8 +151,10 @@ pub trait TempApi {
 }
 
 /// A pinned grain.
-#[derive(Debug, teatro::LocalDispatch)]
-pub struct Dock;
+#[derive(Debug, Default, teatro::LocalDispatch)]
+pub struct Dock {
+    logged: Option<u32>,
+}
 
 impl Grain for Dock {
     type Interface = DockApi;
@@ -151,6 +174,23 @@ impl<B: Binding + SpawnLocal> LocalHandle<Moor, Cx<Quay<B>, DockApi>> for Dock {
                 .map_err(|_undelivered| NoReply)?;
         }
         Ok(ship)
+    }
+}
+
+impl<C> LocalHandle<Logged, C> for Dock {
+    fn handle(
+        &mut self,
+        Logged { ship }: Logged,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.logged = ship;
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalQuery<Log, C> for Dock {
+    fn query(&self, Log: Log, _: &mut C) -> impl Future<Output = Result<Option<u32>, NoReply>> {
+        ready(Ok(self.logged))
     }
 }
 
@@ -319,7 +359,11 @@ impl<B: Binding + SpawnLocal> Port<B> {
                 .response_timeout(RESPONSE_TIMEOUT)
                 .build(),
             spawner: local::pin_all(&mut boot, spawner, Winch(hoist)),
-            docks: local::pin(&mut boot, config(), [(HERE, Dock), (THERE, Dock)]),
+            docks: local::pin(
+                &mut boot,
+                config(),
+                [(HERE, Dock::default()), (THERE, Dock::default())],
+            ),
             cranes: local::pool::<Crane, _>(&mut boot, pool, [HERE]),
             temps: local::host_stateless::<Temp, _>(&mut boot, config()),
         }));
@@ -784,4 +828,48 @@ pub async fn drains_are_cut_short_when_their_time_passes_as_a_message_leaves<H: 
     binding.sleep(RESPONSE_TIMEOUT * 2).await;
     assert_eq!(drain.await, cut_short(0));
     drop(never);
+}
+
+/// A drain waits for the outcome of a turn that a pinned grain ends only
+/// while the drain waits for it: here the silo's spawner holds the task that
+/// carries it, and the drain says so.
+pub async fn drains_wait_for_outcomes_of_the_last_turns_of_pinned_grains<H: Harness>(
+    binding: H::Binding,
+) {
+    let (held, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (unhold, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let hoist = Some((held, released));
+    let mut port = Port::hoisting(binding.clone(), HostConfig::default(), hoist);
+    let (moor, release) = port.ship(7, None);
+    let (here, there) = (GrainId::new(HERE), GrainId::<DockApi>::new(THERE));
+    let mut client = port.client;
+    let called = LocalCallInto::<DockApi, Moor, DockApi, Logged>::call_into(
+        &mut client,
+        &here,
+        moor,
+        &there,
+        (),
+    );
+    assert!(called.await.is_ok(), "the grain took no call");
+    assert_eq!(port.next().await, Some(7));
+    // Each drain asks the pinned grains in the order the two were polled, so
+    // they all heard the first one once the second returned.
+    let first = pin!(port.running.drain(DrainConfig::default()));
+    let window = DrainConfig::builder().window(Some(RETIRING)).build();
+    let second = pin!(port.running.drain(window));
+    let Either::Right((drained, first)) = select(first, second).await else {
+        unreachable!("the drain waited for no turn");
+    };
+    assert_eq!(drained, cut_short(1));
+    let_go::<H::Binding>(&release);
+    let carried = <H::Binding as Binding>::Channels::recv(&mut holding).await;
+    assert!(carried.is_some(), "the spawner held no task");
+    assert_eq!(first.await, cut_short(1), "the outcome is still held");
+    let_go::<H::Binding>(&unhold);
+    drain_fully(&port.running).await;
+    let log = client.request_local(&there, Log).await;
+    let Ok(log) = log else {
+        unreachable!("the grain takes requests");
+    };
+    assert_eq!(log.reply().await, Ok(Some(7)));
 }

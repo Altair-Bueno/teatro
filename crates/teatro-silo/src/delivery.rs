@@ -1956,6 +1956,7 @@ delivery!(
         S: Sync,
         ChannelsOf<S>: crate::binding::SendChannels,
         crate::host::ReplySender<S>: Send,
+        crate::host::ReplyReceiver<S>: Send,
     ],
     [
         ChannelsOf<S>: crate::binding::SendChannels,

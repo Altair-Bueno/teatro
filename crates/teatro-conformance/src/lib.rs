@@ -14276,6 +14276,7 @@ macro_rules! conformance_tests {
             writes_behind_a_failed_save_are_answered_before_the_drain_returns,
             replies_of_activations_fenced_before_a_drain_leave_before_it_returns,
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns,
+            outcomes_between_drained_grains_leave_before_the_drain_returns,
             drains_wait_for_outcomes_sent_on_for_a_retiring_grain,
             local_requests_to_a_grain_retiring_from_a_draining_silo_come_back,
             outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_activation,
@@ -14513,6 +14514,7 @@ macro_rules! conformance_tests {
             drains_are_cut_short_by_frames_no_link_settles,
             drains_are_cut_short_when_their_time_passes_as_a_message_leaves,
             drains_return_although_an_activator_was_busy_as_a_grain_retired,
+            drains_wait_for_outcomes_of_the_last_turns_of_pinned_grains,
         );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
@@ -14531,8 +14533,6 @@ macro_rules! conformance_tests {
                 "open by design: a frame sent twice runs twice among members, who trust each other; the router refuses transports that allow replay",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
                 "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
-            outcomes_between_drained_grains_leave_before_the_drain_returns =>
-                "open: the outcome of a call made on the draining silo itself leaves from a task the drain does not wait for (drain lane D3)",
             drains_dropped_while_handing_on_lose_nothing_unseen =>
                 "open: dropping a drain's future drops the messages it was handing on unseen (an accepted limit)",
             messages_to_a_retired_grain_keep_their_order =>

@@ -1995,6 +1995,7 @@ flavor!(
         Inbox<SpawnApi<crate::binding::SendTask>, S>: Send,
         crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S>: Send,
         crate::host::ReplySender<S>: Send,
+        crate::host::ReplyReceiver<S>: Send,
     ],
     [
         ChannelsOf<S>: crate::binding::SendChannels,
