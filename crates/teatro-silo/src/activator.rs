@@ -288,7 +288,8 @@ pub struct Evict<I: GrainInterface, S: Silo> {
 
 /// Silo `from` found that `peer` holds `key`: remember it, when this silo
 /// knows `key` to live on `from`, and forget where it lives when `peer` is
-/// this silo. A notice from any other silo is ignored, as is one for a
+/// this silo. The new location is trusted no longer than the one it
+/// replaces. A notice from any other silo is ignored, as is one for a
 /// grain that runs or is being placed here.
 #[derive_where(Debug)]
 #[derive(Message)]
@@ -408,7 +409,8 @@ enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
         previous: Option<Active<I, S, Q>>,
         fenced: bool,
     },
-    /// The silo `peer` holds the grain, as learnt at `since`.
+    /// The silo `peer` holds the grain, as learnt from the directory at
+    /// `since`, or from the silo then remembered to hold it.
     Elsewhere { peer: PeerOf<S>, since: Duration },
 }
 
@@ -885,9 +887,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.mode == Mode::PerKey && silo.network().is_some()
     }
 
-    /// Remember that `peer` holds `key`, forgetting another location when
-    /// the activator remembers as many as it may.
-    fn remember(&mut self, silo: &'static S, key: I::Key, peer: PeerOf<S>) {
+    /// Remember that `peer` holds `key`, as the directory told at `since`,
+    /// forgetting another location when the activator remembers as many as
+    /// it may.
+    fn remember(&mut self, key: I::Key, peer: PeerOf<S>, since: Duration) {
         if let Capacity::Bounded(most) = self.locating.locations
             && self.remembered >= most.get()
         {
@@ -902,7 +905,6 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
         }
         self.remembered += 1;
-        let since = silo.binding().now();
         self.slots.insert(key, Slot::Elsewhere { peer, since });
     }
 
@@ -978,7 +980,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 if previous.is_some() {
                     self.keep(&key, previous);
                 } else {
-                    self.remember(silo, key, peer);
+                    self.remember(key, peer, silo.binding().now());
                 }
                 Plan::Done
             }
@@ -1017,7 +1019,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 if previous.is_some() {
                     self.keep(&key, previous);
                 } else {
-                    self.remember(silo, key, peer);
+                    self.remember(key, peer, silo.binding().now());
                 }
                 Plan::Done
             }
@@ -1204,17 +1206,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     fn relocated(&mut self, silo: &'static S, Relocated { key, peer, from }: Relocated<I, S>) {
-        let told_by_holder = matches!(
-            self.slots.get(&key),
-            Some(Slot::Elsewhere { peer: at, .. }) if *at == from
-        );
-        if !told_by_holder {
-            return;
-        }
+        // Only the holder is believed, and for no longer than what this silo
+        // learnt itself: the holder may only remember where the grain is.
+        let since = match self.slots.get(&key) {
+            Some(Slot::Elsewhere { peer: at, since }) if *at == from => *since,
+            Some(_) | None => return,
+        };
         self.slots.remove(&key);
         self.remembered = self.remembered.saturating_sub(1);
         if !is_me(silo, &peer) {
-            self.remember(silo, key, peer);
+            self.remember(key, peer, since);
         }
     }
 

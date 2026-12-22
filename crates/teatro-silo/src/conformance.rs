@@ -11785,6 +11785,31 @@ pub async fn moved_notices_from_the_holder_redirect_calls<H: Harness>(binding: H
     assert_eq!(join(asked, answered).await, (Ok(8), Some(THIRD)));
 }
 
+/// What another silo tells of where a grain moved is trusted no longer than
+/// what the directory told this silo: once that is too old, the directory
+/// is asked again, however recent the notice.
+pub async fn moved_notices_do_not_make_a_location_trusted_longer<H: Harness>(binding: H::Binding) {
+    let ttl = Duration::from_millis(200);
+    let tuning = Tuning {
+        short_location_ttl: Some(ttl),
+        ..Tuning::LOOSE
+    };
+    let (left, mut right, mut third) = watched_in::<H>(
+        binding.clone(),
+        ClusterConfig::default(),
+        tuning,
+        (None, None, None),
+    );
+    located_on_right(&binding, left, (&mut right, &mut third), 64).await;
+    binding.sleep(ttl * 3 / 4).await;
+    moved_notice(&binding, left, RIGHT, 64, THIRD).await;
+    // Too old since the directory told, and not yet since the notice.
+    binding.sleep(ttl * 2 / 5).await;
+    let asked = ask::<_, CounterApi, _>(Client::new(left), 64, Add(1));
+    let answered = answer_next(&binding, left, (&mut right, &mut third), 8);
+    assert_eq!(join(asked, answered).await, (Ok(8), Some(RIGHT)));
+}
+
 /// Release grain `key` of the suite's counters in the suite's directory as
 /// `holder`.
 async fn release_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32) {
@@ -13255,6 +13280,7 @@ macro_rules! conformance_tests {
             moved_notices_for_grains_never_asked_about_are_ignored,
             moved_notices_from_silos_not_holding_the_grain_are_ignored,
             moved_notices_from_the_holder_redirect_calls,
+            moved_notices_do_not_make_a_location_trusted_longer,
             calls_the_holder_never_acknowledged_ask_the_directory_again,
             replies_to_calls_never_made_are_dropped,
             remote_senders_wait_for_slow_grains,
