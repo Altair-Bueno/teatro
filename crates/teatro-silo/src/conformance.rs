@@ -5168,6 +5168,84 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
     );
 }
 
+/// A caller on another silo that never reached a grain, sending to it once
+/// the grain's only host drained, waits for a host until its message's
+/// deadline, as a caller that knew where the grain lived does, rather than
+/// failing as soon as the directory names no silo for it.
+pub async fn new_callers_of_a_drained_last_host_fail_only_at_the_deadline<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(20))
+        .build();
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 60;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
+    drain_fully(&running).await;
+    let sent = binding.now();
+    let added = ask::<_, CounterApi, _>(left, key, Add(1)).await;
+    let waited = binding.now().saturating_sub(sent);
+    assert_eq!(added, Err(NoReply));
+    assert!(
+        waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
+        "the caller gave up after {waited:?}"
+    );
+}
+
+/// Every one-way message sent to a grain retiring from a draining silo as
+/// the drain's window passes either reaches the grain's next activation or
+/// is reported to the silo's undelivered hooks, those whose senders had
+/// reserved room in the mailbox taking them in included.
+pub async fn messages_taken_in_as_a_window_passes_are_all_accounted_for<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 61;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    let grain = GrainId::<CounterApi>::new(key);
+    let busy = right
+        .request_local(
+            &grain,
+            Busy {
+                duration: WINDOW * 2,
+            },
+        )
+        .await
+        .ok();
+    let senders = (0..QUEUED * 4).map(|n| {
+        let binding = binding.clone();
+        let grain = grain.clone();
+        async move {
+            let before = WINDOW.saturating_sub(WINDOW / 8);
+            binding.sleep(before + WINDOW / 32 * n).await;
+            right.post_local(&grain, Add(1)).await.is_ok()
+        }
+    });
+    let config = DrainConfig::builder().window(Some(WINDOW)).build();
+    let (posted, report) = join(join_all(senders), running.drain(config)).await;
+    let posted = u32::try_from(posted.into_iter().filter(|posted| *posted).count()).unwrap_or(0);
+    assert!(report.cut_short, "the drain ended {report:?}");
+    assert_eq!(reply(busy).await, Ok(()));
+    let accounted = eventually(&binding, || async {
+        let arrived = count(left, key).await.map_or(0, |count| count - 4);
+        let refused = count(left, REFUSED).await.unwrap_or(0);
+        arrived + refused == posted
+    })
+    .await;
+    assert!(accounted, "messages were lost unseen");
+}
+
 /// How long the drain of [`drains_past_their_window_answer_waiting_senders`]
 /// may take.
 const WINDOW: Duration = RETIRING;
@@ -9005,6 +9083,10 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
+            new_callers_of_a_drained_last_host_fail_only_at_the_deadline =>
+                "open: an activator whose directory names no silo for a grain drops its senders at once (drain lane D3)",
+            messages_taken_in_as_a_window_passes_are_all_accounted_for =>
+                "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
             replies_of_the_last_turns_leave_before_the_drain_returns =>
                 "open: replies to other silos leave through the spawner, and a drain does not wait for them (drain lane D2)",
             drains_dropped_while_handing_on_lose_nothing_unseen =>
