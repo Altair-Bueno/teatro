@@ -319,10 +319,10 @@ type Incoming<S> = Inbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 /// it was handed on and its reply left, for the drains that wait for them. One
 /// to be sent again is taken in at once, and waits for its time from there.
 struct Requests<S: Silo> {
-    /// The ingress's mailbox, and what is queued [aside](super::Network) from
-    /// it, the one to read first in front: they take turns, so that neither
-    /// holds up the other for long.
-    inboxes: [Incoming<S>; 2],
+    /// The ingress's mailbox, what the silo queues [aside](super::Network)
+    /// from it, and what overflowed from it, the one to read first in front:
+    /// they take turns, so that none holds up the others for long.
+    inboxes: [Incoming<S>; 3],
     /// What the inboxes held as a drain that retired its activations was
     /// heard, which that drain waits for, and which goes first.
     queued: VecDeque<Held<S>>,
@@ -342,7 +342,7 @@ struct Requests<S: Silo> {
 }
 
 impl<S: Silo> Requests<S> {
-    fn new(inboxes: [Incoming<S>; 2], began: Stop<S>, retired: Stop<S>) -> Self {
+    fn new(inboxes: [Incoming<S>; 3], began: Stop<S>, retired: Stop<S>) -> Self {
         let (held, left) = ChannelsOf::<S>::channel(Capacity::ONE);
         Self {
             inboxes,
@@ -363,19 +363,23 @@ impl<S: Silo> Requests<S> {
         if let Some(queued) = self.queued.pop_front() {
             return Poll::Ready(Some(queued));
         }
-        let [first, second] = &mut self.inboxes;
-        let ended = match ChannelsOf::<S>::poll_recv(first, cx) {
-            Poll::Ready(Some(envelope)) => {
-                mem::swap(first, second);
-                return Poll::Ready(Some((envelope, self.held.clone())));
+        let mut ended = true;
+        for _ in 0..self.inboxes.len() {
+            let [first, ..] = &mut self.inboxes;
+            let next = ChannelsOf::<S>::poll_recv(first, cx);
+            self.inboxes.rotate_left(1);
+            match next {
+                Poll::Ready(Some(envelope)) => {
+                    return Poll::Ready(Some((envelope, self.held.clone())));
+                }
+                Poll::Ready(None) => {}
+                Poll::Pending => ended = false,
             }
-            Poll::Ready(None) => true,
-            Poll::Pending => false,
-        };
-        match ChannelsOf::<S>::poll_recv(second, cx) {
-            Poll::Ready(Some(envelope)) => Poll::Ready(Some((envelope, self.held.clone()))),
-            Poll::Ready(None) if ended => Poll::Ready(None),
-            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        }
+        if ended {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
         }
     }
 
@@ -1253,7 +1257,8 @@ macro_rules! flavor {
                     ),
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox);
-                let (aside, beside) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+                let (aside, own) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+                let (overflow, overflowed) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let ingress = Host::pinned(HashMap::new(), Some(mailbox));
                 let (withdraw, withdrawn) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let (leave, left) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -1286,7 +1291,7 @@ macro_rules! flavor {
                         undelivered: undelivered.leak(),
                         tasks: PhantomData,
                     };
-                    let ingress: $task = Box::pin(grain.run(silo, Requests::new([inbox, beside], began, retired)));
+                    let ingress: $task = Box::pin(grain.run(silo, Requests::new([inbox, own, overflowed], began, retired)));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
                     let renewing: $task = Box::pin(membership.run(silo, fences, alarms, withdrawn, (left, windows)));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
@@ -1322,6 +1327,7 @@ macro_rules! flavor {
                     landing,
                     ingress,
                     aside,
+                    overflow,
                 }
             }
 

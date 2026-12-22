@@ -79,7 +79,9 @@
 //! Queues the silo configures as unbounded by default, such as activator
 //! and spawner mailboxes, therefore make senders wait once `N` are queued,
 //! and hand their messages back if no room comes before the response
-//! timeout. Choose `N` above the largest burst of requests one interface
+//! timeout. Calls from other silos do not wait: those beyond the `N` that
+//! the mailbox of the silo's ingress holds are refused at once. Choose `N`
+//! above the largest burst of requests one interface
 //! usually receives before the driver runs again, so that senders rarely
 //! wait.
 //!

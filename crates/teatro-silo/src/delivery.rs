@@ -307,10 +307,10 @@ macro_rules! delivery {
             /// Queue `frame`, which a link read from `from`, for the silo's
             /// ingress, which tells `receipt` whether the silo took it. When
             /// the ingress's mailbox is full, a call is refused at once, and
-            /// any other frame is queued [aside], to be declined if the
+            /// any other frame is queued as its [overflow], to be declined if the
             /// ingress gets to it only after `until`. Whether it was queued.
             ///
-            /// [aside]: crate::cluster::Network
+            /// [overflow]: crate::cluster::Network
             pub(crate) async fn admit<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
@@ -333,11 +333,18 @@ macro_rules! delivery {
                 match queued {
                     Ok(()) => true,
                     Err(_) if call => false,
-                    Err(value) => aside(silo, Some(until), value, |(msg, receipt)| {
-                        Envelope::new((), msg.into(), Sink::awaiting(receipt), Some(until))
-                    })
-                    .await
-                    .is_ok(),
+                    Err((msg, receipt)) => {
+                        let room = silo.network().map(|network| reserve(silo, &network.overflow, Some(until)));
+                        let Some(room) = room else {
+                            return false;
+                        };
+                        let Some(permit) = room.await else {
+                            return false;
+                        };
+                        let envelope = Envelope::new((), msg.into(), Sink::awaiting(receipt), Some(until));
+                        ChannelsOf::<S>::send(permit, envelope);
+                        true
+                    }
                 }
             }
 

@@ -287,7 +287,9 @@ pub struct ClusterConfig {
     pub calls_mailbox: Capacity,
     /// Mailbox of the grain that takes the frames links receive. While it
     /// is full, a call from a peer is refused at once, and any other frame
-    /// waits next to it, still held by the task of the link that read it. It
+    /// waits in a queue next to it, without a bound but the binding's: it
+    /// stays there until the ingress reads it, even when the link that read
+    /// it no longer awaits [`Client::receive`](crate::Client::receive). It
     /// bounds nothing the silo hands to that grain itself, such as messages
     /// to send again and reports of lost ones.
     #[builder(default = Capacity::Unbounded)]
@@ -377,8 +379,9 @@ pub struct DrainConfig {
     /// silo's [undelivered](crate::Boot::on_undelivered) hooks hear of the
     /// one-way messages, and later senders to a grain still retiring are
     /// handed back undelivered. The drain then returns, reporting that it
-    /// was cut short, while the activations still running, and the replies
-    /// still on their way to other silos, are left to the executor; it
+    /// was cut short, while the activations still running, the requests still
+    /// waiting to be sent again, and the replies still on their way to other
+    /// silos, are left to the executor; it
     /// outlasts the window only while a link it already
     /// handed such a message to has not answered, the response timeout at
     /// most.

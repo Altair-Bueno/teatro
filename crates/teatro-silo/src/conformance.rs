@@ -5960,26 +5960,31 @@ pub async fn losses_reported_to_a_full_ingress_are_heard_before_a_drain_returns<
     alongside(scenario, deciding).await;
 }
 
-/// Fill the mailbox of the ingress of `silo`, which holds one frame, as the
-/// silo tells its hooks of a frame it dropped.
-fn refill<B: Binding>(silo: &'static Kit<B>, _: &Undeliverable<KitPeer>) {
-    let frame = add_one(0, Kind::NoReply(u64::MAX));
-    let mut filling = pin!(Client::new(silo).receive_local(LEFT, frame));
-    let _queued = filling
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()));
+/// More frames than an unbounded channel of any harness holds.
+const FLOOD: usize = 200;
+
+/// Queue all the frames of peers that the ingress of `silo` has room for, as
+/// the silo tells its hooks of a frame it dropped. The silo ignores them.
+fn flood<B: Binding>(silo: &'static Kit<B>, _: &Undeliverable<KitPeer>) {
+    for _ in 0..FLOOD {
+        let frame = add_one(0, Kind::NoReply(u64::MAX));
+        let mut filling = pin!(Client::new(silo).receive_local(LEFT, frame));
+        let _queued = filling
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+    }
 }
 
 /// The outcome of a request the silo gives up reaches the grain it is for,
-/// although the mailbox of the silo's ingress, which takes it there, is
-/// full.
+/// although peers sent the silo's ingress, which takes it there, more than
+/// it has room for.
 pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H::Binding) {
     let ((left, right, _running), _sever, deciding) = severable_cluster_with::<H>(
         binding.clone(),
         Cut::Refusing,
         one_frame(),
         Tuning::LOOSE,
-        |boot| boot.on_undelivered(refill),
+        |boot| boot.on_undelivered(flood),
     );
     let scenario = async {
         let (left, right) = (Client::new(left), Client::new(right));

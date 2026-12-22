@@ -589,12 +589,14 @@ pub struct Network<S: Silo> {
     pub(crate) calls: Host<CallsApi<S>, S>,
     pub(crate) landing: calls::Landing<S>,
     pub(crate) ingress: Ingresses<S>,
-    /// Where the silo queues what must not meet its ingress's mailbox, which
-    /// peers may fill: what it hands to the ingress itself, and the one-way
-    /// frames of peers that found that mailbox full, whose senders wait for
-    /// them. The ingress reads both in turn, and a drain waits for what
-    /// either holds.
+    /// Where the silo queues what it hands to its ingress itself, which must
+    /// not meet a queue that peers may fill. The ingress reads its mailbox,
+    /// this and `overflow` in turn, and a drain waits for what any of them
+    /// holds.
     pub(crate) aside: crate::host::Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
+    /// Where the frames of peers that found the ingress's mailbox full go,
+    /// all but calls, while their senders wait to hear of them.
+    pub(crate) overflow: crate::host::Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
 }
 
 impl<S: Silo> fmt::Debug for Network<S> {

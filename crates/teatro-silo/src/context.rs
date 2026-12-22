@@ -1216,7 +1216,8 @@ macro_rules! links_side {
             /// now on, as when it forwards it or reports it undelivered.
             /// While the ingress or that grain has no room, a call is refused
             /// at once, and any other frame waits until its deadline or the
-            /// response timeout; a drain of the silo waits for it. Links call it
+            /// response timeout, in a queue of the silo, which a drain waits
+            /// for: dropping the future does not take it back. Links call it
             /// from the task that reads their transport, one per frame, and
             /// answer the peer once it returns.
             ///

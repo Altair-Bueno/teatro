@@ -813,7 +813,8 @@ pub struct Drained {
     /// Whether the drain's [window](DrainConfig::window) passed first: it
     /// gave up what still waited for a retiring grain, and left the
     /// activations still running, the requests still on their way through
-    /// the silo's ingress with their replies, and the futures of
+    /// the silo's ingress with their replies, those waiting to be sent again
+    /// included, of which no hook hears, and the futures of
     /// [`Boot::on_drain`] still pending, to the executor. Also set, with or
     /// without a window, when a response timeout after the activations
     /// ended some of those requests, from other silos or the silo's own that
@@ -910,8 +911,9 @@ impl<S: Silo> Running<S> {
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,
     /// it gives up what still waits for a retiring grain, stops waiting
-    /// for the futures of [`Boot::on_drain`] and for the replies to other
-    /// silos, ends the lease, and returns
+    /// for the futures of [`Boot::on_drain`], for the requests waiting to be
+    /// sent again and for the replies to other silos, leaving them to the
+    /// executor, ends the lease, and returns
     /// [cut short](Drained::cut_short). It waits for the directory's answer
     /// to its first request to end the lease, but no longer past the
     /// window while the directory does not answer: the silo keeps asking,
