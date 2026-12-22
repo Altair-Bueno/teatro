@@ -14,13 +14,12 @@ Draining a silo without callers seeing errors. Built: `Running::drain`, `DrainCo
 
 ## Left to build, in order
 
-Step 1 is built; the others keep their numbers. The reasons of the ignored scenarios call step 2 "drain lane D2", and steps 3 and 4 "drain lane D3".
+The reasons of the ignored scenarios call steps 1 and 2 "drain lane D3".
 
-2. **Replies of the last turns leave before `drain()` returns**, to other silos too: check for a drain request before each turn and carry the drain's completion through the reply path until the link answers. No wire change. Done when the ignored scenario for replies leaving through the spawner passes.
-3. **Outcomes and replies are not dropped when the spawner is full.** `Proceed` is a synchronous callback and cannot wait; it would have to return a future. Done when the two ignored "spawner is full" scenarios in `conformance.rs` pass.
-4. **On embassy, an outcome for a retiring grain leaves before the drain returns** (the ignored `outcomes_for_a_retiring_grain_leave_before_the_drain_returns`).
-5. **Pin the per-silo store contract** with a scenario (proposed `per_silo_rows_do_not_follow_an_idle_grain`). Done when it shows a grain starting fresh elsewhere after idling out.
-6. **Rebalancing** (not designed): a per-key "retire now" that is not a drain, a policy and trigger, steering placement away from the current silo, and limits against moving a grain back and forth.
+1. **Outcomes and replies are not dropped when the spawner is full.** `Proceed` is a synchronous callback and cannot wait; it would have to return a future. Done when the two ignored "spawner is full" scenarios in `conformance.rs` pass.
+2. **The outcome of a call between two grains of the draining silo leaves before the drain returns** (the ignored `outcomes_between_drained_grains_leave_before_the_drain_returns`, seen on embassy). No request from another silo leads to it, so nothing holds the drain up: `IntoReply` would have to carry a hold of its own into its task.
+3. **Pin the per-silo store contract** with a scenario (proposed `per_silo_rows_do_not_follow_an_idle_grain`). Done when it shows a grain starting fresh elsewhere after idling out.
+4. **Rebalancing** (not designed): a per-key "retire now" that is not a drain, a policy and trigger, steering placement away from the current silo, and limits against moving a grain back and forth.
 
 Accepted limits, pinned by ignored scenarios: messages sent once an activation ended may overtake those still handed on, and dropping the `drain()` future drops what it was handing on.
 
