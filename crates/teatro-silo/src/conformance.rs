@@ -53,6 +53,7 @@ use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
+use teatro::InterfaceId;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalCallInto;
@@ -190,7 +191,6 @@ use crate::Subscribers;
 use crate::TimerHosts;
 use crate::TimersConfig;
 use crate::Undeliverable;
-use crate::cluster::DrainingApi;
 use crate::local;
 
 /// Runs the suite on a binding.
@@ -950,10 +950,13 @@ pub trait EchoApi {
     /// one way, answering whether it left.
     #[local]
     fn relay(to: u32, n: u32) -> bool;
+    /// Suite message `kit.echo.feel`: what bus `bus` of this silo answers.
+    #[local]
+    fn feel(bus: u32) -> Result<u32, CallError>;
 }
 
-/// Answers [`Name`] with its key, after a while, in read turns, and
-/// relays [`Relay`] to its counter.
+/// Answers [`Name`] with its key, after a while, in read turns, relays
+/// [`Relay`] to its counter, and [`Feel`] to its bus.
 #[derive(Debug, teatro::LocalDispatch)]
 pub struct Echo;
 
@@ -983,6 +986,16 @@ impl<B: Binding + SpawnLocal> LocalHandle<Relay, Cx<Kit<B>, EchoApi>> for Echo {
     ) -> Result<bool, Infallible> {
         let sent = LocalMessenger::send(cx, &GrainId::<CounterApi>::new(to), Add(n)).await;
         Ok(sent.is_ok())
+    }
+}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Feel, Cx<Kit<B>, EchoApi>> for Echo {
+    async fn handle(
+        &mut self,
+        Feel { bus }: Feel,
+        cx: &mut Cx<Kit<B>, EchoApi>,
+    ) -> Result<Result<u32, CallError>, Infallible> {
+        Ok(LocalOnSilo::<BusApi, Sense>::call_local(cx, &bus, Sense).await)
     }
 }
 
@@ -1310,6 +1323,7 @@ pub struct Kit<B: Binding> {
     meter_store: Host<StoreApi<Meter>, Self>,
     nobody: Host<NobodyApi, Self>,
     claims: Host<KitClaimsApi, Self>,
+    view: Host<DirectoryApi<Vec<u8>, KitPeer>, Self>,
     ticks: Host<TopicApi<Ticks>, Self>,
     tick_streams: Host<StreamApi<Ticks>, Self>,
     tick_store: Host<StoreApi<Stream<Ticks>>, Self>,
@@ -1483,6 +1497,7 @@ crate::routes!(impl<B: Binding> Kit<B> {
     StoreApi<Meter> => meter_store,
     NobodyApi => nobody,
     KitClaimsApi => claims,
+    DirectoryApi<Vec<u8>, KitPeer> => view,
     TopicApi<Ticks> => ticks,
     StreamApi<Ticks> => tick_streams,
     StoreApi<Stream<Ticks>> => tick_store,
@@ -1594,6 +1609,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             ),
             nobody: Host::nothing(),
             claims: Host::nothing(),
+            view: Host::nothing(),
             ticks: tick_hosts.ticks,
             tick_streams: tick_hosts.tick_streams,
             tick_store,
@@ -1797,13 +1813,26 @@ pub async fn overlapping_reads_know_their_grain<B: Binding + SpawnLocal>(binding
     assert_eq!((slow, fast), (Ok(1), Ok(2)));
 }
 
+/// The next value on `receiver`, unless none comes within `wait`.
+async fn recv_within<B: Binding, T: 'static>(
+    binding: &B,
+    receiver: &mut <B::Channels as Channels>::Receiver<T>,
+    wait: Duration,
+) -> Option<T> {
+    let next = pin!(B::Channels::recv(receiver));
+    match select(next, pin!(binding.sleep(wait))).await {
+        Either::Left((next, _)) => next,
+        Either::Right(((), _)) => None,
+    }
+}
+
 /// The next request a member of `silo`'s pool reports it started, within
 /// the response timeout.
 async fn next_start<B: Binding>(
     silo: &'static Kit<B>,
     starts: &mut <B::Channels as Channels>::Receiver<usize>,
 ) -> usize {
-    let started = crate::host::recv_within(silo, starts, RESPONSE_TIMEOUT).await;
+    let started = recv_within(silo.binding(), starts, RESPONSE_TIMEOUT).await;
     assert!(started.is_some(), "no request started in time");
     let Some(request) = started else {
         unreachable!("asserted above");
@@ -2165,8 +2194,30 @@ pub async fn full_activators_make_senders_wait<B: Binding + SpawnLocal>(binding:
     assert_eq!(count(client, 1).await, Ok(POSTS));
 }
 
-/// A task handed to a spawner whose mailbox is full is refused, and the one
-/// it took still runs.
+/// Send `msg` one way to the pinned grain `key` if its mailbox has room for
+/// it right now, and whether it had: a message that would have to wait is
+/// dropped with its sender.
+fn posted_at_once<B, I, M>(client: Client<Kit<B>>, key: I::Key, msg: M) -> bool
+where
+    B: Binding,
+    Kit<B>: Route<I>,
+    I: Accepts<M> + GrainInterface<Key: core::hash::Hash, Placement: Sends<Kit<B>, I, M>>,
+    M: Message,
+{
+    let grain = GrainId::<I>::new(key);
+    let posting = pin!(client.post_local(&grain, msg));
+    let posted = posting.poll(&mut Context::from_waker(Waker::noop()));
+    matches!(posted, Poll::Ready(Ok(())))
+}
+
+/// [`posted_at_once`], for a task handed to the spawner of `silo`.
+fn spawned_at_once<B: Binding>(silo: &'static Kit<B>, task: LocalTask) -> bool {
+    let spawn = teatro::system::Spawn(task);
+    posted_at_once::<B, SpawnApi<LocalTask>, _>(Client::new(silo), (), spawn)
+}
+
+/// A spawner whose mailbox is full takes no further task, which never runs
+/// once its sender stopped waiting, and the one it took still runs.
 pub async fn full_spawners_refuse_tasks<B: Binding + SpawnLocal>(binding: B) {
     let tight = Tight {
         spawner: Capacity::ONE,
@@ -2180,8 +2231,8 @@ pub async fn full_spawners_refuse_tasks<B: Binding + SpawnLocal>(binding: B) {
             let _test_gone = B::Channels::try_send(&ran, n);
         })
     };
-    assert!(crate::spawner::spawn_detached(silo, task(1)));
-    assert!(!crate::spawner::spawn_detached(silo, task(2)));
+    assert!(spawned_at_once(silo, task(1)));
+    assert!(!spawned_at_once(silo, task(2)));
     assert_eq!(B::Channels::recv(&mut runs).await, Some(1));
     silo.binding().sleep(Duration::from_millis(20)).await;
     assert_eq!(B::Channels::try_recv(&mut runs), None);
@@ -4293,7 +4344,7 @@ impl<B: Binding> HeldSpawner<B> {
 
 impl<B: Binding> Grain for HeldSpawner<B> {
     type Interface = SpawnApi<LocalTask>;
-    type Error = crate::spawner::Refused;
+    type Error = crate::Refused;
 }
 
 impl<B: Binding> Pinned for HeldSpawner<B> {}
@@ -4306,7 +4357,7 @@ impl<B: Binding + SpawnLocal>
         &mut self,
         teatro::system::Spawn(task): teatro::system::Spawn<LocalTask>,
         cx: &mut Cx<Kit<B>, SpawnApi<LocalTask>>,
-    ) -> Result<(), crate::spawner::Refused> {
+    ) -> Result<(), crate::Refused> {
         if let Some(gate) = &mut self.gate
             && B::Channels::try_recv(&mut gate.holds).is_some()
         {
@@ -4317,7 +4368,7 @@ impl<B: Binding + SpawnLocal>
             .binding()
             .offer_local(task)
             .await
-            .map_err(|_task| crate::spawner::Refused)
+            .map_err(|_task| crate::Refused)
     }
 }
 
@@ -4710,6 +4761,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let links = local::pin_all(&mut boot, config(), link);
         let views = tuning.views();
         let directory = local::pin_all(&mut boot, views, HeldDirectory::<B>::new(me, claiming));
+        let view = shared_or(Some(&directory), Host::nothing);
         let counters = tuning.counters(idle);
         let counters = match role {
             Role::Host => local::host_virtual::<Counter, _>(&mut boot, counters),
@@ -4750,6 +4802,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             meter_store,
             nobody: Host::nothing(),
             claims,
+            view,
             ticks: tick_hosts.ticks,
             tick_streams: tick_hosts.tick_streams,
             tick_store,
@@ -6930,6 +6983,18 @@ pub async fn senders_fail_at_once_while_the_directory_does_not_answer<H: Harness
 /// [`senders_to_a_crashed_last_host_fail_once_the_directory_forgets_it`]
 /// holds.
 const CRASH_LEASE: Duration = Duration::from_millis(100);
+
+/// The interface a draining silo advertises in place of `I`, stated here as
+/// it is on the wire: the suite's directory plays a real one, which knows
+/// interfaces by their fingerprints alone.
+#[teatro::interface(
+    name = "_teatro.draining",
+    version = 1,
+    key = (),
+    placement = SiloOnly,
+    params = &[InterfaceId::of::<I>()],
+)]
+trait DrainingApi<I: GrainInterface> {}
 
 /// The silo the suite's directory names as draining, of those that hosted
 /// counters.
@@ -10027,7 +10092,7 @@ pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H
             binding.sleep(RESPONSE_TIMEOUT / 10).await;
             let _first_claim_answered = <H::Binding as Binding>::Channels::try_send(&release, ());
             let wait = RESPONSE_TIMEOUT / 4;
-            let again = crate::host::recv_within(silo, &mut entering, wait).await;
+            let again = recv_within(&binding, &mut entering, wait).await;
             drop(release);
             again
         },
@@ -10114,18 +10179,11 @@ pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
     binding.sleep(Duration::from_millis(50)).await;
-    while crate::spawner::spawn_detached::<_, LocalTask>(silo, Box::pin(async {})) {}
-    if let Some(activator) = Route::<CounterApi>::host(silo).activator() {
-        let unknown = || {
-            let retired = crate::activator::Retired::<CounterApi> {
-                key: 0,
-                generation: 0,
-                unsaved: false,
-            };
-            Envelope::internal((), retired.into())
-        };
-        while <H::Binding as Binding>::Channels::try_send(activator, unknown()).is_ok() {}
-    }
+    while spawned_at_once(silo, Box::pin(async {})) {}
+    let counter = GrainId::<CounterApi>::new(12);
+    let asking = pin!(right.request_local(&counter, Get));
+    let asked = asking.poll(&mut Context::from_waker(Waker::noop()));
+    assert!(asked.is_pending(), "the activator was not asked");
     running.fencer().fence();
     assert_eq!(count(right, 12).await, Err(CallError::Refused));
 }
@@ -10702,17 +10760,14 @@ async fn hold_the_spawner<B: Binding + SpawnLocal>(
 ) {
     let idle = || -> LocalTask { Box::pin(async {}) };
     let _held = B::Channels::try_send(holds, ());
-    assert!(
-        crate::spawner::spawn_detached(silo, idle()),
-        "the spawner took no task"
-    );
+    assert!(spawned_at_once(silo, idle()), "the spawner took no task");
     assert_eq!(
         B::Channels::recv(held).await,
         Some(()),
         "the spawner never held its task"
     );
     assert!(
-        crate::spawner::spawn_detached(silo, idle()),
+        spawned_at_once(silo, idle()),
         "the spawner had no room left"
     );
 }
@@ -10889,14 +10944,8 @@ async fn fenced_while_the_activator_waits<H: Harness>(binding: H::Binding, spawn
                 Some(CLAIMED),
                 "the claim never reached the directory"
             );
-            let view = crate::cluster::directory(silo);
             let locate = || Locate::new(Fingerprint::interface::<CounterApi>(), 1, counter_key(0));
-            while view.is_some_and(|view| {
-                view.try_deliver(silo, (), locate(), |key, msg| {
-                    Envelope::message(key, msg, crate::host::Sink::ignore(), None)
-                })
-                .is_ok()
-            }) {}
+            while posted_at_once::<_, DirectoryApi<Vec<u8>, KitPeer>, _>(right, (), locate()) {}
             let _unclaimed = ask::<_, CounterApi, _>(right, UNCLAIMED, Add(1)).await;
         };
         unjam = Some(claimed);
@@ -12298,12 +12347,11 @@ pub async fn calls_to_a_full_grain_here_are_handed_back_and_never_handled<
 /// A turn that calls a capability its silo does not have learns that the
 /// call was refused.
 pub async fn calls_to_a_capability_the_silo_lacks_are_refused<B: Binding + SpawnLocal>(binding: B) {
-    let silo = Kit::start(binding, None);
-    let mut cx = Cx::<Kit<B>, CounterApi>::new(silo, GrainId::new(1), None);
-    let lacking = LocalOnSilo::<BusApi, Sense>::call_local(&mut cx, &(BUS + 1), Sense).await;
-    assert_eq!(lacking, Err(CallError::Refused));
-    let reached = LocalOnSilo::<BusApi, Sense>::call_local(&mut cx, &BUS, Sense).await;
-    assert!(reached.is_ok(), "{reached:?}");
+    let client = Client::new(Kit::start(binding, None));
+    let lacking = ask::<_, EchoApi, _>(client, 1, Feel { bus: BUS + 1 }).await;
+    assert_eq!(lacking, Ok(Err(CallError::Refused)));
+    let reached = ask::<_, EchoApi, _>(client, 1, Feel { bus: BUS }).await;
+    assert_eq!(reached, Ok(Ok(BUS * 10)));
 }
 
 /// The next call [`LEFT`] sends down `wire`, within the response timeout,

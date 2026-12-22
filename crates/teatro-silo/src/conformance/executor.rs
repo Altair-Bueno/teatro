@@ -63,6 +63,7 @@ use super::directory;
 use super::eventually;
 use super::handing_over;
 use super::hold_the_spawner;
+use super::spawned_at_once;
 use super::steered_cluster;
 use super::tick;
 use crate::Binding;
@@ -76,7 +77,7 @@ use crate::HostConfig;
 use crate::LocalDriver;
 use crate::LocalTask;
 use crate::SpawnLocal;
-use crate::topic::Spread;
+use crate::Spread;
 
 /// How many tasks a [`Narrow`] binding queues.
 const ROOM: usize = 4;
@@ -207,10 +208,7 @@ pub async fn tasks_the_executor_has_no_room_for_run_later<H: Harness>(binding: H
         let task: LocalTask = Box::pin(async move {
             let _test_gone = <H::Binding as Binding>::Channels::try_send(&ran, n);
         });
-        assert!(
-            crate::spawner::spawn_detached(silo, task),
-            "the spawner took no task"
-        );
+        assert!(spawned_at_once(silo, task), "the spawner took no task");
     }
     drop(ran);
     let mut seen = 0;
