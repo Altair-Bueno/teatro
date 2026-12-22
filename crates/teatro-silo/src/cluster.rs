@@ -589,6 +589,10 @@ pub struct Network<S: Silo> {
     pub(crate) calls: Host<CallsApi<S>, S>,
     pub(crate) landing: calls::Landing<S>,
     pub(crate) ingress: Ingresses<S>,
+    /// Where the silo queues what must not meet its ingress's mailbox, which
+    /// peers may fill: what it hands to the ingress itself. The ingress reads
+    /// both in turn, and a drain waits for what either holds.
+    pub(crate) aside: crate::host::Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
 }
 
 impl<S: Silo> fmt::Debug for Network<S> {
@@ -614,7 +618,7 @@ impl<S: Silo> Network<S> {
     }
 
     /// The host of the silo's ingress grain, where links deliver the frames
-    /// they read.
+    /// they read through [`Client::receive`](crate::Client::receive).
     pub const fn ingress(&self) -> &Ingresses<S> {
         &self.ingress
     }

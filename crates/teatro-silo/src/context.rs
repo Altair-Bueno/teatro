@@ -376,33 +376,34 @@ where
     })
 }
 
-/// Send the outcome of a call to grain `reply_to` of `K`, which lives on
-/// another silo, in an outcome frame routed through this silo's ingress:
-/// the reply encoded with `reply`, or no outcome when it failed or cannot
-/// be encoded.
+/// The frame carrying the outcome of a call to grain `reply_to` of `K`, which
+/// lives on another silo, for this silo's ingress to send on: the reply
+/// encoded with `reply`, or no outcome when it failed or cannot be encoded.
 fn outcome_elsewhere<S, M, K, R>(
     silo: &'static S,
     reply_to: &K::Key,
     context: &R::Context,
     outcome: &Result<M::Reply, NoReply>,
     reply: EncodeReply<S, M>,
-) where
+) -> Option<Frame<BufferOf<S>, PeerOf<S>>>
+where
     S: Silo,
     M: Message,
     K: GrainInterface,
     R: Outcome<M>,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    let Some(continuation) = continuation_of::<S, M, K, R>(silo, reply_to, context) else {
-        return;
-    };
+    let continuation = continuation_of::<S, M, K, R>(silo, reply_to, context)?;
     let reply = silo.network().and_then(|network| {
         let replied = outcome.as_ref().ok()?;
         reply(&network.codec, replied, network.frame(silo))
     });
-    let frame =
-        crate::cluster::outcome_frame::<S>(continuation, reply, crate::cluster::sender(silo));
-    let _ingress_full = crate::cluster::route(silo, frame);
+    let trace = crate::cluster::sender(silo);
+    Some(crate::cluster::outcome_frame::<S>(
+        continuation,
+        reply,
+        trace,
+    ))
 }
 
 /// A task delivering the outcome of a call to `to` on this silo, on the
@@ -427,8 +428,12 @@ where
     let sent =
         local::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     let sending = async move {
-        if let Err(local::Refusal::Remote(_, to, (context, outcome))) = sent.await {
-            outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
+        let Err(local::Refusal::Remote(_, to, (context, outcome))) = sent.await else {
+            return;
+        };
+        let frame = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
+        if let Some(frame) = frame {
+            local::reroute(silo, frame, Sink::ignore()).await;
         }
     };
     #[cfg(feature = "tracing")]
@@ -475,8 +480,12 @@ where
     let sent =
         shared::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     let sending = async move {
-        if let Err(shared::Refusal::Remote(_, to, (context, outcome))) = sent.await {
-            outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
+        let Err(shared::Refusal::Remote(_, to, (context, outcome))) = sent.await else {
+            return;
+        };
+        let frame = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
+        if let Some(frame) = frame {
+            shared::reroute(silo, frame, Sink::ignore()).await;
         }
     };
     #[cfg(feature = "tracing")]
@@ -1180,7 +1189,10 @@ fn deadline_of_frame<S: Silo>(silo: &S, header: &teatro::system::Header) -> Opti
 /// learnt that the silo took it. When the task delivering the frame ended
 /// without telling, a one-way frame counts as declined; a call may have
 /// reached its grain, so its caller must not hear that it was refused.
-async fn taken<S: Silo>(mut receipt: ReplyReceiver<S>, call: bool) -> Result<(), Declined> {
+pub(crate) async fn taken<S: Silo>(
+    mut receipt: ReplyReceiver<S>,
+    call: bool,
+) -> Result<(), Declined> {
     match ChannelsOf::<S>::recv(&mut receipt).await {
         Some(Ok(reply)) => match reply.0.downcast::<Declined>() {
             Ok(declined) => Err(*declined),
@@ -1252,8 +1264,7 @@ macro_rules! links_side {
             /// # Errors
             ///
             /// Hands the report back when the silo has no network, or its
-            /// ingress mailbox closed or stayed full until the response
-            /// timeout.
+            /// ingress is gone.
             pub fn $undelivered(
                 &self,
                 undeliverable: Undeliverable<PeerOf<S>>,
@@ -1261,14 +1272,7 @@ macro_rules! links_side {
             where
                 $($bounds)*
             {
-                $flavor::to_pinned(
-                    self.silo,
-                    crate::cluster::ingress::<S>,
-                    (),
-                    undeliverable,
-                    None,
-                    ignored_into,
-                )
+                $flavor::tell_lost(self.silo, undeliverable)
             }
 
             /// Tell the silo how `frame`, which its link to `to` took
@@ -1277,7 +1281,8 @@ macro_rules! links_side {
             /// the request that frame carried gives its place among those
             /// on their way to `to` to the next one, and the silo hears
             /// what [`Fate::aftermath`](teatro::system::Fate::aftermath)
-            /// says it must.
+            /// says it must. It does not wait until a request to be sent
+            /// again was.
             pub fn $settle(
                 &self,
                 to: PeerOf<S>,
@@ -1317,29 +1322,16 @@ macro_rules! links_side {
                         $flavor::retry(silo, from, frame, wait, loss).await;
                     }
                     if let Some((from, frame)) = forget {
-                        let _ingress_full = $flavor::to_pinned(
-                            silo,
-                            crate::cluster::ingress::<S>,
-                            (),
-                            Receive { from, frame },
-                            None,
-                            ignored_into,
-                        )
+                        let _ingress_gone = $flavor::aside(silo, None, Receive { from, frame }, |msg| {
+                            Envelope::internal((), msg.into())
+                        })
                         .await;
                     }
                     if let Some((origin, frame)) = unanswered {
                         $flavor::unanswered(silo, origin, frame).await;
                     }
                     if let Some(lost) = lost {
-                        let _ingress_full = $flavor::to_pinned(
-                            silo,
-                            crate::cluster::ingress::<S>,
-                            (),
-                            lost,
-                            None,
-                            ignored_into,
-                        )
-                        .await;
+                        let _ingress_gone = $flavor::tell_lost(silo, lost).await;
                     }
                 }
             }
@@ -1379,15 +1371,6 @@ links_side!(
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ]
 );
-
-/// A request nobody awaits the outcome of, converted into its interface's
-/// request.
-fn ignored_into<I: GrainInterface, S: Silo, T: Into<I::Request>>(
-    key: I::Key,
-    value: T,
-) -> Envelope<I, S> {
-    Envelope::internal(key, value.into())
-}
 
 /// A request nobody awaits the outcome of.
 fn ignored<I: GrainInterface, S: Silo>(key: I::Key, request: I::Request) -> Envelope<I, S> {

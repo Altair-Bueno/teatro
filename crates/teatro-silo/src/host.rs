@@ -95,9 +95,9 @@ impl<S: Silo, F: FnOnce(&'static S, Result<Reply, NoReply>, Owed<S>) + Send> Pro
 
 pub(crate) type Continue<S> = Box<dyn Proceed<S>>;
 
-/// Held by a request from another silo, then by its reply, while they are on
-/// their way through the silo, for its drains to wait for: an error sent on
-/// it tells them that the reply was lost. A channel for replies, as those
+/// Held by a request the silo's ingress took in, then by its reply, while they
+/// are on their way through the silo, for its drains to wait for: an error sent
+/// on it tells them that the reply was lost. A channel for replies, as those
 /// move between threads wherever a [`Sink`] does.
 pub(crate) type Hold<S> = ReplySender<S>;
 
@@ -812,13 +812,14 @@ pub struct Running<S: Silo> {
 pub struct Drained {
     /// Whether the drain's [window](DrainConfig::window) passed first: it
     /// gave up what still waited for a retiring grain, and left the
-    /// activations still running, the requests from other silos still on
-    /// their way through the silo with their replies, and the futures of
+    /// activations still running, the requests still on their way through
+    /// the silo's ingress with their replies, and the futures of
     /// [`Boot::on_drain`] still pending, to the executor. Also set, with or
-    /// without a window, when a reply to another silo, of any grain, did
-    /// not leave: a link refused it since the drain began, the silo's
-    /// spawner or ingress had no room for it, or it had not left a response
-    /// timeout after the activations ended.
+    /// without a window, when a response timeout after the activations
+    /// ended some of those requests, from other silos or the silo's own that
+    /// wait to be sent again, had not left, or when a reply to another
+    /// silo, of any grain, was lost since the drain began: a link refused
+    /// it, or the silo's spawner or ingress had no room for it.
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
@@ -883,17 +884,21 @@ impl<S: Silo> Running<S> {
     /// Resolves once every such activation ended, every message taken in
     /// for them was handed to the link of the silo holding the grain next,
     /// or given up, no sender waits for the directory to say where a
-    /// grain lives, and every request from another silo that the silo's
-    /// ingress had taken in by the time the activations ended was handed on
-    /// or answered, its reply taken by the link: replies of reads, failures
-    /// and outcomes of a [`CallInto`](teatro::CallInto) included, and those
-    /// of pinned and stateless grains too, as a drain should lose no reply.
+    /// grain lives, and every request that the silo's ingress had by the
+    /// time the activations ended was handed on or answered, its reply taken
+    /// by the link: replies of reads, failures and outcomes of a
+    /// [`CallInto`](teatro::CallInto) included, and those of pinned and
+    /// stateless grains too, as a drain should lose no reply. Those are the
+    /// requests from other silos, but those still waiting for room in the
+    /// ingress's [mailbox](crate::ClusterConfig::ingress_mailbox), and those
+    /// that another silo refused or never received, the silo's own or
+    /// sent on for another, which wait to be sent again.
     /// It waits for them for the response timeout at most once the
     /// activations ended, and reports that it was
     /// [cut short](Drained::cut_short) when one did not leave by then, or
-    /// was lost since the drain began. A request still waiting for room in
-    /// the ingress's [mailbox](crate::ClusterConfig::ingress_mailbox) is not
-    /// waited for, nor are the outcomes of calls the silo's own grains made.
+    /// was lost since the drain began. A request that a link took is not
+    /// waited for until its peer answers, nor are the outcomes of calls the
+    /// silo's own grains made.
     /// Pinned and stateless grains keep running, so that the last saves
     /// reach their stores. A silo in a cluster withdraws its advertisements
     /// as the drain starts, keeps renewing its lease while activations

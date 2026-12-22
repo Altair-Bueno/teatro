@@ -29,8 +29,11 @@ use core::future::ready;
 #[cfg(feature = "tracing")]
 use core::num::NonZeroU128;
 use core::num::NonZeroUsize;
+use core::pin::Pin;
 use core::pin::pin;
+use core::task::Context;
 use core::task::Poll;
+use core::task::Waker;
 use core::time::Duration;
 
 use derive_where::derive_where;
@@ -5752,6 +5755,24 @@ async fn retired<B: Binding + SpawnLocal>(
     };
 }
 
+/// Poll `future` once: what it resolved to, if it did.
+async fn once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
+}
+
+/// A frame telling counter `key` to add one, sent as `kind`.
+fn add_one(key: u32, kind: Kind) -> KitFrame {
+    let add = Fingerprint::message::<Add>();
+    raw::<CounterApi>(key, add, kind, 1_u32.to_le_bytes().to_vec())
+}
+
+/// A silo in whose ingress peers queue one frame at most.
+fn one_frame() -> ClusterConfig {
+    ClusterConfig::builder()
+        .ingress_mailbox(Capacity::ONE)
+        .build()
+}
+
 /// A call from another silo that still waits for room in the mailbox of the
 /// silo's ingress, as the drain is done with the silo's activations, is
 /// refused, or waited for: here the links of the draining silo refuse every
@@ -5803,6 +5824,132 @@ pub async fn calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen<H
     alongside(scenario, deciding).await;
 }
 
+/// A drain waits for a one-way message a peer refused and the silo is yet
+/// to send again.
+pub async fn messages_to_send_again_as_a_drain_ends_leave_before_it_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    sent_again_before_a_drain_returns::<H>(binding, Kind::Send).await;
+}
+
+/// A drain waits for a call of another silo that a peer refused and the
+/// silo is yet to send again.
+pub async fn calls_to_send_again_as_a_drain_ends_leave_before_it_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    sent_again_before_a_drain_returns::<H>(binding, Kind::Call(7)).await;
+}
+
+/// The other silo tells [`RIGHT`] that no silo hosts the grain of a request
+/// it sent on, sent as `kind`, because of a drain; it waits to be sent again
+/// as the drain of [`RIGHT`] is done with the silo's activations.
+async fn sent_again_before_a_drain_returns<H: Harness>(binding: H::Binding, kind: Kind) {
+    let config = ClusterConfig::builder().fenced_retry(RETIRING).build();
+    let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let ((left, right, running), sever, deciding) =
+        hooked_cluster::<H>(binding.clone(), config, hold);
+    let scenario = async {
+        let (left, right) = (Client::new(left), Client::new(right));
+        advertised(&binding, left).await;
+        let key = 42;
+        assert_eq!(count(left, key).await, Ok(0));
+        let mut draining = pin!(running.drain(DrainConfig::default()));
+        let release = <H::Binding as Binding>::Channels::try_recv(&mut holding);
+        assert!(release.is_some(), "the drain began without its hook");
+        retired(draining.as_mut(), right, key).await;
+        let mut frame = add_one(key, kind);
+        frame.peer = Some(LEFT);
+        let declined = Fate::Fenced(Duration::ZERO);
+        let mut settling = pin!(right.settle_local(LEFT, frame, declined, Duration::ZERO));
+        let _settled_or_waits = once(&mut settling).await;
+        if let Some(release) = release {
+            let _drain_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
+        }
+        let drained = draining.await;
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        assert!(drained.is_clean(), "the drain ended {drained:?}");
+        assert!(
+            settles_at(&binding, left, key, 1).await,
+            "the request to send again was lost"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// The silo's undelivered hooks hear, before a drain returns, of a one-way
+/// message a peer declined, although the mailbox of the silo's ingress is
+/// full as its link reports it.
+pub async fn losses_reported_to_a_full_ingress_are_heard_before_a_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let ((left, right, running), _sever, deciding) =
+        hooked_cluster::<H>(binding.clone(), one_frame(), hold);
+    let scenario = async {
+        let (left, right) = (Client::new(left), Client::new(right));
+        advertised(&binding, left).await;
+        let key = 44;
+        assert_eq!(count(left, key).await, Ok(0));
+        let mut draining = pin!(running.drain(DrainConfig::default()));
+        let release = <H::Binding as Binding>::Channels::try_recv(&mut holding);
+        assert!(release.is_some(), "the drain began without its hook");
+        retired(draining.as_mut(), right, key).await;
+        let mut filling = pin!(right.receive_local(LEFT, add_one(key, Kind::Send)));
+        assert_eq!(once(&mut filling).await, Poll::Pending);
+        let declined = add_one(key, Kind::Send);
+        let mut settling = pin!(right.settle_local(LEFT, declined, Fate::Declined, Duration::ZERO));
+        let _settled_or_waits = once(&mut settling).await;
+        if let Some(release) = release {
+            let _drain_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
+        }
+        let drained = draining.await;
+        assert!(drained.is_clean(), "the drain ended {drained:?}");
+        assert!(
+            settles_at(&binding, left, REFUSED, 1).await,
+            "no hook heard of the declined message"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// Fill the mailbox of the ingress of `silo`, which holds one frame, as the
+/// silo tells its hooks of a frame it dropped.
+fn refill<B: Binding>(silo: &'static Kit<B>, _: &Undeliverable<KitPeer>) {
+    let frame = add_one(0, Kind::NoReply(u64::MAX));
+    let mut filling = pin!(Client::new(silo).receive_local(LEFT, frame));
+    let _queued = filling
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+}
+
+/// The outcome of a request the silo gives up reaches the grain it is for,
+/// although the mailbox of the silo's ingress, which takes it there, is
+/// full.
+pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H::Binding) {
+    let ((left, right, _running), _sever, deciding) = severable_cluster_with::<H>(
+        binding.clone(),
+        Cut::Refusing,
+        one_frame(),
+        Tuning::LOOSE,
+        |boot| boot.on_undelivered(refill),
+    );
+    let scenario = async {
+        let (left, right) = (Client::new(left), Client::new(right));
+        advertised(&binding, left).await;
+        let (key, asker) = (45, 46);
+        assert_eq!(count(left, asker).await, Ok(0));
+        let add = Fingerprint::message::<Add>();
+        let mut unreadable = raw::<CounterApi>(key, add, Kind::Send, Vec::new());
+        unreadable.continuation = Some(reported_to(asker, key));
+        assert_eq!(right.receive_local(LEFT, unreadable).await, Ok(()));
+        let heard = eventually(&binding, || async {
+            ask::<_, CounterApi, _>(left, asker, LastReport).await == Ok(Some(Err(NoReply)))
+        });
+        assert!(heard.await, "the grain never heard that its request failed");
+    };
+    alongside(scenario, deciding).await;
+}
+
 /// A drain waits for the requests its silo received but did not look at
 /// yet: here a call from another silo, and a message sent again after a
 /// fenced silo refused it, are queued for the silo's ingress at the very
@@ -5810,9 +5957,12 @@ pub async fn calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen<H
 pub async fn requests_queued_as_a_drain_ends_are_handed_on_before_it_returns<H: Harness>(
     binding: H::Binding,
 ) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(20))
+        .build();
     let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let ((left, right, running), sever, deciding) =
-        hooked_cluster::<H>(binding.clone(), ClusterConfig::default(), hold);
+        hooked_cluster::<H>(binding.clone(), config, hold);
     let scenario = async {
         advertised(&binding, Client::new(left)).await;
         let key = 95;
@@ -5837,7 +5987,8 @@ pub async fn requests_queued_as_a_drain_ends_are_handed_on_before_it_returns<H: 
                             teatro::system::Retry {
                                 from: LEFT,
                                 frame,
-                                drained: false,
+                                wait: Duration::ZERO,
+                                loss: Loss::Unreachable,
                             }
                             .into()
                         } else {
@@ -11940,6 +12091,10 @@ macro_rules! conformance_tests {
             drains_report_outcomes_their_link_refused,
             drains_do_not_report_replies_lost_before_them,
             requests_queued_as_a_drain_ends_are_handed_on_before_it_returns,
+            messages_to_send_again_as_a_drain_ends_leave_before_it_returns,
+            calls_to_send_again_as_a_drain_ends_leave_before_it_returns,
+            losses_reported_to_a_full_ingress_are_heard_before_a_drain_returns,
+            outcomes_meeting_a_full_ingress_are_not_lost,
             replies_on_their_way_as_a_drain_begins_leave_before_it_returns,
             writes_behind_a_failed_save_are_answered_before_the_drain_returns,
             replies_of_activations_fenced_before_a_drain_leave_before_it_returns,

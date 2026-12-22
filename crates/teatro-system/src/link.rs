@@ -489,10 +489,10 @@ impl<P: 'static> Message for Undeliverable<P> {
     type Reply = ();
 }
 
-/// A request this silo sent that a fenced peer refused, once that peer's
-/// claims lapsed, or that never reached its peer: the silo delivers it again
-/// wherever its grain lives now, asking the directory afresh, without counting
-/// a forward, and answers the silo that sent it first. It waits and asks again
+/// A request this silo sent that a fenced peer refused, or that never
+/// reached its peer: once `wait` passed, the silo delivers it again wherever
+/// its grain lives now, asking the directory afresh, without counting a
+/// forward, and answers the silo that sent it first. It waits and asks again
 /// while the directory still names a silo that refuses it, until the frame's
 /// time runs out.
 #[derive(Debug)]
@@ -501,9 +501,13 @@ pub struct Retry<B, P> {
     pub from: P,
     /// The frame, with what is left of its time.
     pub frame: Frame<B, P>,
-    /// Whether the peer refused it because of a drain: the silo then waits
-    /// for a host while the directory names none, too.
-    pub drained: bool,
+    /// How long until the peer's claims lapse. Zero with
+    /// [`Loss::Fenced`] when the peer refused it because of a drain: the
+    /// silo then waits for a host while the directory names none, too.
+    pub wait: Duration,
+    /// Why the frame is given up when its time runs out before `wait`
+    /// passed.
+    pub loss: Loss,
 }
 
 impl<B: 'static, P: 'static> Message for Retry<B, P> {

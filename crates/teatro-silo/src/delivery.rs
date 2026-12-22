@@ -122,9 +122,9 @@ macro_rules! delivery {
     (
         $doc:literal,
         $flavor:ident,
-        $receive:ident,
         $trait:path => $reserve:ident,
         [$($send:tt)*],
+        [$($aside:tt)*],
         [$($offer:tt)*],
         [$($deliver:tt)*],
         [$($routed:tt)*],
@@ -153,11 +153,14 @@ macro_rules! delivery {
                 Answer, Awaits, Board, BufferOf, CodecOf, Decoder, Expect, Forget, Loss, PeerOf, Reach,
                 Sends, boards, calls, encode, encode_mail, links, routed,
             };
-            use crate::context::{Awaiting, Client, deadline_of};
+            use crate::context::{Awaiting, deadline_of};
             use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Resolved, Sink, Target, recv_within};
             use super::{Handed, Patience, Place, wait_out};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
+
+            /// What the silo's ingress takes in.
+            type Incoming<S> = Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 
             /// The instant until which a request with `deadline` may wait
             /// for room: its deadline, or the response timeout from now if
@@ -170,20 +173,27 @@ macro_rules! delivery {
                 deadline.map_or(timeout, |deadline| deadline.min(timeout))
             }
 
+            /// Room in `mailbox` once it has some; `None` when it closed, or
+            /// had none until `until`, if given.
             fn reserve<'a, S, T>(
                 silo: &'static S,
                 mailbox: &'a SenderOf<S, T>,
-                until: Duration,
+                until: Option<Duration>,
             ) -> impl Future<Output = Option<<ChannelsOf<S> as crate::binding::Channels>::Permit<'a, T>>>
             where
                 S: Silo,
                 T: 'static,
                 $($offer)*
             {
-                let wait = until.saturating_sub(silo.binding().now());
                 let reserve = <ChannelsOf<S> as $trait>::$reserve(mailbox);
-                let timeout = silo.binding().sleep(wait);
+                let timeout = until.map(|until| {
+                    let wait = until.saturating_sub(silo.binding().now());
+                    silo.binding().sleep(wait)
+                });
                 async move {
+                    let Some(timeout) = timeout else {
+                        return reserve.await;
+                    };
                     match select(pin!(reserve), pin!(timeout)).await {
                         Either::Left((permit, _)) => permit,
                         Either::Right(((), _)) => None,
@@ -210,7 +220,7 @@ macro_rules! delivery {
                     ChannelsOf::<S>::send(permit, wrap(value));
                     return Ok(());
                 }
-                match reserve(silo, &mailbox, until).await {
+                match reserve(silo, &mailbox, Some(until)).await {
                     Some(permit) => {
                         ChannelsOf::<S>::send(permit, wrap(value));
                         Ok(())
@@ -234,7 +244,7 @@ macro_rules! delivery {
                 $($offer)*
             {
                 let Some(timeout) = timeout else {
-                    return match <ChannelsOf<S> as $trait>::$reserve(&mailbox).await {
+                    return match reserve(silo, &mailbox, None).await {
                         Some(permit) => {
                             ChannelsOf::<S>::send(permit, wrap(value));
                             Ok(())
@@ -244,6 +254,54 @@ macro_rules! delivery {
                 };
                 let until = silo.binding().now().saturating_add(timeout);
                 offer(silo, mailbox, until, value, wrap).await
+            }
+
+            /// Queue `value`, wrapped into an envelope, for the silo's
+            /// ingress [aside](crate::cluster::Network) from the mailbox its
+            /// peers may fill, waiting for the room only a binding that
+            /// bounds unbounded channels too may lack, until `until` if
+            /// given. Hands `value` back when none came by then, or the silo
+            /// has no network. The ingress itself never awaits this, as it is
+            /// who makes the room.
+            pub(crate) async fn aside<S, U>(
+                silo: &'static S,
+                until: Option<Duration>,
+                value: U,
+                wrap: impl FnOnce(U) -> Incoming<S>,
+            ) -> Result<(), U>
+            where
+                S: Silo,
+                $($aside)*
+            {
+                let room = silo.network().map(|network| reserve(silo, &network.aside, until));
+                let Some(room) = room else {
+                    return Err(value);
+                };
+                match room.await {
+                    Some(permit) => {
+                        ChannelsOf::<S>::send(permit, wrap(value));
+                        Ok(())
+                    }
+                    None => Err(value),
+                }
+            }
+
+            /// Hand `frame` to the silo's own ingress, as if this silo had
+            /// received it, telling `receipt` whether the silo handed it on:
+            /// its grain's mailbox holds it, or the link of the silo holding
+            /// the grain took it.
+            pub(crate) async fn reroute<S>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<S>>, receipt: Sink<S>)
+            where
+                S: Silo,
+                $($aside)*
+            {
+                let Some(from) = silo.network().map(|network| network.me.clone()) else {
+                    return;
+                };
+                let _ingress_gone = aside(silo, None, Receive { from, frame }, |msg| {
+                    Envelope::new((), msg.into(), receipt, None)
+                })
+                .await;
             }
 
             /// The mailbox of the activation of `key`, as its activator
@@ -413,7 +471,7 @@ macro_rules! delivery {
                     if patience == Patience::Hasty {
                         return Err(Refusal::Refused(value));
                     }
-                    if let Some(permit) = reserve(silo, &mailbox, until).await {
+                    if let Some(permit) = reserve(silo, &mailbox, Some(until)).await {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
                         return Ok(());
                     }
@@ -791,9 +849,15 @@ macro_rules! delivery {
                     && let Some(network) = silo.network()
                     && let Some(lost) = undeliverable(silo, to, loss)
                 {
-                    let _ingress_full = network.ingress.try_deliver(silo, (), lost, |key, lost| {
-                        Envelope::internal(key, lost.into())
-                    });
+                    #[cfg(feature = "tracing")]
+                    let (header, origin) = (lost.header, lost.origin.clone());
+                    let reported = ChannelsOf::<S>::try_send(&network.aside, internal(lost));
+                    #[cfg(feature = "tracing")]
+                    if reported.is_err() {
+                        crate::trace::lost(&header, &origin, loss);
+                    }
+                    #[cfg(not(feature = "tracing"))]
+                    let _no_room = reported;
                 }
                 envelope.sink.fail();
             }
@@ -1544,8 +1608,9 @@ macro_rules! delivery {
             }
 
             /// Hand a call, already encoded, to the ingress of this silo,
-            /// `me`, as if another silo had sent it, its reply going to
-            /// `reply`; an error when the grain did not take it. `to` is as
+            /// `me`, as if another silo had sent it, except that no mailbox
+            /// its peers filled refuses it, its reply going to `reply`; an
+            /// error when the grain did not take it. `to` is as
             /// for [`transmit_encoded`].
             async fn enter<S>(
                 silo: &'static S,
@@ -1577,7 +1642,18 @@ macro_rules! delivery {
                     continuation: None,
                     peer: None,
                 };
-                let Err(declined) = Client::new(silo).$receive(me, frame).await else {
+                let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let until = until(silo, deadline);
+                let received = Receive { from: me, frame };
+                let entered = aside(silo, Some(until), received, |msg| {
+                    Envelope::new((), msg.into(), Sink::awaiting(sender), Some(until))
+                })
+                .await;
+                let taken = match entered {
+                    Ok(()) => crate::context::taken::<S>(receipt, true).await,
+                    Err(_) => Err(crate::Declined::Busy),
+                };
+                let Err(declined) = taken else {
                     return Ok(());
                 };
                 forget(silo, id).await;
@@ -1588,8 +1664,7 @@ macro_rules! delivery {
             }
 
             /// Tell the silo's undelivered hooks that this silo gave up a
-            /// message to a grain, for `loss`, waiting for room in its
-            /// ingress. `to` is as for [`transmit_encoded`]. A silo without
+            /// message to a grain, for `loss`. `to` is as for [`transmit_encoded`]. A silo without
             /// a network has no such hooks.
             pub(crate) async fn report<S>(silo: &'static S, to: (Fingerprint, u16, Fingerprint), loss: Loss)
             where
@@ -1598,8 +1673,7 @@ macro_rules! delivery {
                 $($ingress)*
             {
                 if let Some(lost) = undeliverable(silo, to, loss) {
-                    let ingress = crate::cluster::ingress::<S>;
-                    let _ingress_full = to_pinned(silo, ingress, (), lost, None, internal).await;
+                    let _ingress_gone = aside(silo, None, lost, internal).await;
                 }
             }
 
@@ -1625,12 +1699,13 @@ macro_rules! delivery {
 
             /// Deliver `frame` again, a request that the peer `from` refused,
             /// being fenced or, when `wait` is zero, because of a drain, or
-            /// that never reached it, once `wait` passed, or the
-            /// silo's [`fenced_retry`](crate::ClusterConfig::fenced_retry)
-            /// if that is longer: through the silo's ingress, wherever its
-            /// grain lives then. A frame whose time runs out first is given
-            /// up: a call learns it has no reply, and the silo's undelivered
-            /// hooks hear of anything else as `loss`.
+            /// that never reached it, once `wait` passed, or the silo's
+            /// [`fenced_retry`](crate::ClusterConfig::fenced_retry) if that is
+            /// longer: through the silo's ingress, wherever its grain lives
+            /// then. The ingress has it from now on, so that a drain waits for
+            /// it. A frame whose time runs out first is given up: a call learns
+            /// it has no reply, and the silo's undelivered hooks hear of it as
+            /// `loss`.
             pub(crate) async fn retry<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
@@ -1639,32 +1714,22 @@ macro_rules! delivery {
                 loss: Loss,
             ) where
                 S: Silo,
-                $($remote)*
-                $($ingress)*
+                $($aside)*
             {
-                let Some((me, floor)) = silo.network().map(|network| (network.me.clone(), network.fenced_retry)) else {
-                    return;
-                };
-                let drained = loss == crate::cluster::Loss::Fenced && wait.is_zero();
-                let wait = wait.max(floor);
-                silo.binding().sleep(wait).await;
-                let header = frame.header;
-                let origin = frame.peer.clone().unwrap_or(me);
-                let ingress = crate::cluster::ingress::<S>;
-                match (frame.aged(wait), header.kind) {
-                    (Some(frame), _) => {
-                        let retry = Retry { from, frame, drained };
-                        let _ingress_full = to_pinned(silo, ingress, (), retry, None, internal).await;
-                    }
-                    (None, Kind::Call(id)) => {
-                        let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
-                        unanswered(silo, origin, Frame::no_reply(header, id, empty)).await;
-                    }
-                    (None, _) => {
-                        let lost = Undeliverable { header, origin, loss };
-                        let _ingress_full = to_pinned(silo, ingress, (), lost, None, internal).await;
-                    }
-                }
+                let _ingress_gone = aside(silo, None, Retry { from, frame, wait, loss }, internal).await;
+            }
+
+            /// Tell the silo's undelivered hooks of a frame `lost`; hands it
+            /// back when the silo has no network.
+            pub(crate) async fn tell_lost<S>(
+                silo: &'static S,
+                lost: Undeliverable<PeerOf<S>>,
+            ) -> Result<(), Undeliverable<PeerOf<S>>>
+            where
+                S: Silo,
+                $($aside)*
+            {
+                aside(silo, None, lost, internal).await
             }
 
             /// Tell `origin`, the silo that made a call, that it has no
@@ -1677,9 +1742,7 @@ macro_rules! delivery {
                 $($ingress)*
             {
                 if silo.network().is_some_and(|network| network.me == origin) {
-                    let received = Receive { from: origin, frame };
-                    let _ingress_full =
-                        to_pinned(silo, crate::cluster::ingress::<S>, (), received, None, internal).await;
+                    reroute(silo, frame, Sink::ignore()).await;
                 } else {
                     let _link_full = to_pinned(silo, links::<S>, origin, frame, None, |key, frame| {
                         Envelope::internal(key, Transmit(frame).into())
@@ -1703,12 +1766,12 @@ macro_rules! delivery {
             }
 
             /// A message to the silo's ingress nobody awaits the outcome of.
-            fn internal<S, M>(key: (), msg: M) -> Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>
+            fn internal<S, M>(msg: M) -> Incoming<S>
             where
                 S: Silo,
                 M: Into<<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request>,
             {
-                Envelope::internal(key, msg.into())
+                Envelope::internal((), msg.into())
             }
 
             /// Reads any reply as an answer, whatever it holds.
@@ -1722,8 +1785,8 @@ macro_rules! delivery {
 delivery!(
     "Delivery whose futures stay on the current thread.",
     local,
-    receive_local,
     crate::binding::Channels => reserve,
+    [],
     [],
     [],
     [],
@@ -1738,9 +1801,13 @@ delivery!(
 delivery!(
     "Delivery whose futures move between threads.",
     shared,
-    receive,
     crate::binding::SendChannels => reserve_send,
     [+ Send],
+    [
+        S: Sync,
+        ChannelsOf<S>: crate::binding::SendChannels,
+        crate::host::ReplySender<S>: Send,
+    ],
     [
         ChannelsOf<S>: crate::binding::SendChannels,
         T: Send,
