@@ -30,10 +30,16 @@ pub struct EtcdConfig {
     /// TLS for `https://` endpoints; none by default.
     #[cfg(feature = "tls")]
     pub tls: Option<EtcdTls>,
-    /// How long connecting to etcd may take before the request that needs
-    /// it fails with [`Error::Etcd`](crate::Error::Etcd). It shows only when
-    /// shorter than [`request_timeout`](Self::request_timeout), which
-    /// includes the connecting a request needs.
+    /// How long opening a TCP connection to an etcd endpoint may take before
+    /// a request that waits for it fails with
+    /// [`Error::Etcd`](crate::Error::Etcd). Looking up the endpoint's name
+    /// and the TLS handshake do not count; only
+    /// [`request_timeout`](Self::request_timeout) limits how long a request
+    /// waits for those. A single request reaches this timeout only when it is
+    /// shorter than `request_timeout`, which includes the connecting. But a
+    /// connect outlives the request that began it and gave up: a later
+    /// request goes on with it, and may then fail before either time has
+    /// passed for that request.
     #[builder(default = Duration::from_secs(2))]
     pub connect_timeout: Duration,
     /// How long one etcd request may take, on the clock of the silo's
