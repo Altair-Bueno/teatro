@@ -79,6 +79,7 @@ use teatro::system::Claimed;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::Continuation;
+use teatro::system::Delist;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::ETag;
@@ -219,6 +220,7 @@ pub const BUS: u32 = 1;
 pub mod directory;
 pub mod executor;
 pub mod timers;
+pub mod topics;
 
 /// Suite message `kit.counter.add`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
@@ -2884,6 +2886,16 @@ impl KitWire for Enlist {
             interface: u64::from_le_bytes(interface.try_into().ok()?).into(),
             version: u16::from_le_bytes(version.try_into().ok()?),
         }))
+    }
+}
+
+impl KitWire for Delist {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        Enlist(self.0).write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        Enlist::read(bytes).map(|Enlist(subscribers)| Self(subscribers))
     }
 }
 
@@ -12078,6 +12090,11 @@ macro_rules! conformance_tests {
             hosted_subscribers_the_fanout_does_not_know_hear_items,
             items_a_fence_holds_back_are_reported_fenced,
         );
+        $crate::conformance_tests!(@topics $harness;
+            delisted_types_cost_items_nothing,
+            delisted_types_are_heard_again_once_one_subscribes,
+            silos_delist_types_they_do_not_reach,
+        );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
@@ -12124,6 +12141,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::conformance::Harness>::run(
                     $crate::conformance::executor::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@topics $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::conformance::Harness>::run(
+                    $crate::conformance::topics::$scenario::<$harness>,
                 );
             }
         )*

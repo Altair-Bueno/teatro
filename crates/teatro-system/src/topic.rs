@@ -77,6 +77,10 @@ impl<T: Topic> Message for Publish<T> {
 /// type keeps its own subscribers in the [`SubscribersApi`] grain of the same
 /// key, and the stream hands it every item. Types are erased to their
 /// [`SubscriberType`], so a stream runs on silos built without some of them.
+///
+/// A stream keeps a type until told to [`Delist`] it, although no silo serves
+/// it any more: it cannot tell a retired type from one whose only silo is
+/// away for a while.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.stream",
@@ -91,6 +95,8 @@ pub trait StreamApi<T: Topic> {
     fn publish(_: Publish<T>);
     #[accepts]
     fn enlist(_: Enlist);
+    #[accepts]
+    fn delist(_: Delist);
 }
 
 /// A type of subscriber, erased to the identity of the [`SubscribersApi`]
@@ -130,6 +136,28 @@ pub struct Enlist(pub SubscriberType);
 
 impl Message for Enlist {
     const NAME: &'static str = "_teatro.stream.enlist";
+    type Reply = ();
+}
+
+/// Hand no later item of the stream to the subscribers of this type, whatever
+/// the version it was enlisted with. Delisting a type the stream does not
+/// have changes nothing.
+///
+/// For whoever retires a type of subscriber, sent to each stream that had
+/// some: until then every item costs the attempts to deliver it to a type no
+/// silo serves. Any silo hosting the stream takes it, also one that does not
+/// know the type.
+///
+/// Do not delist a type while it has subscribers that should hear items. They
+/// hear nothing, although the [`SubscribersApi`] grain keeping them is still
+/// stored, until one of them subscribes again, which enlists the type for all
+/// of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Delist(pub SubscriberType);
+
+impl Message for Delist {
+    const NAME: &'static str = "_teatro.stream.delist";
     type Reply = ();
 }
 

@@ -28,6 +28,10 @@
 //! repeats only when a task took it but the reply telling so got lost or
 //! came too late.
 //!
+//! A [`Stream`] keeps a type of subscriber until told to [`Delist`] it. Until
+//! then, every item costs all its attempts, and a report, for a type that no
+//! silo serves any more.
+//!
 //! Streams and subscribers are saved through the silo's stores like any other
 //! virtual grain, with or without a network, so subscriptions last as long as
 //! those stores keep them.
@@ -79,6 +83,7 @@ use teatro::Undelivered;
 use teatro::Virtual;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
+use teatro::system::Delist;
 use teatro::system::Delivery;
 use teatro::system::Enlist;
 use teatro::system::LocalSubscriptions;
@@ -141,6 +146,11 @@ impl<T> Stream<T> {
             Some(known) => known.version = known.version.max(subscribers.version),
             None => self.types.push(subscribers),
         }
+    }
+
+    fn delist(&mut self, subscribers: SubscriberType) {
+        self.types
+            .retain(|known| known.interface != subscribers.interface);
     }
 }
 
@@ -569,6 +579,22 @@ macro_rules! flavor {
                 }
                 self.enlist(subscribers);
                 Ok(())
+            }
+        }
+
+        impl<T, S> $handle<Delist, Cx<S, StreamApi<T>>> for Stream<T>
+        where
+            T: Topic,
+            S: Silo,
+            $($common)*
+        {
+            fn handle(
+                &mut self,
+                Delist(subscribers): Delist,
+                _: &mut Cx<S, StreamApi<T>>,
+            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
+                self.delist(subscribers);
+                ready(Ok(()))
             }
         }
 

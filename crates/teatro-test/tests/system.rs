@@ -15,6 +15,7 @@ use teatro::Anywhere;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Continuation;
+use teatro::system::Delist;
 use teatro::system::Delivery;
 use teatro::system::Enlist;
 use teatro::system::Frame;
@@ -155,6 +156,10 @@ fn the_messages_of_a_topic_keep_their_encoding() {
         .sample(
             "enlist",
             &Enlist(SubscriberType::of::<Chatter, ListenerApi, Heard>()),
+        )
+        .sample(
+            "delist",
+            &Delist(SubscriberType::of::<Chatter, ListenerApi, Heard>()),
         )
         .sample(
             "subscribe",

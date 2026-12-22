@@ -3,9 +3,11 @@ source: examples/cloud-to-things/api/tests/wire.rs
 expression: wire
 ---
 _teatro.stream<devices/dead-letters> v1 83859e8d98eeebc6
+  8bf6449956aea5dd one-way _teatro.stream.delist
   55f5bf5110ed1424 one-way _teatro.stream.enlist
   b3429b80ef3c6966 query   _teatro.topic.publish
 _teatro.stream<devices/telemetry> v1 4150d9a2f63102cc
+  8bf6449956aea5dd one-way _teatro.stream.delist
   55f5bf5110ed1424 one-way _teatro.stream.enlist
   b3429b80ef3c6966 query   _teatro.topic.publish
 _teatro.subscribers<devices/dead-letters,hvac.support,hvac.support.command_lost> v1 524ab6ffd5584c38

@@ -4,5 +4,6 @@ expression: encodings.render()
 ---
 publish: ac02
 enlist: b38991b7dcdafdddac0101
+delist: b38991b7dcdafdddac0101
 subscribe: 0506
 unsubscribe: 05

@@ -58,6 +58,10 @@ pub struct SiloConfig {
     ///
     /// More than one attempt may deliver an item twice, when its subscriber
     /// took it but the reply did not arrive in time.
+    ///
+    /// Every item takes all these attempts for a type of subscriber that no
+    /// silo serves any more, until its stream is told to
+    /// [`Delist`](teatro::system::Delist) it.
     #[builder(default = Capacity::from_const(10))]
     pub delivery_attempts: Capacity,
     /// How long the topic backend waits after the first failed attempt, the

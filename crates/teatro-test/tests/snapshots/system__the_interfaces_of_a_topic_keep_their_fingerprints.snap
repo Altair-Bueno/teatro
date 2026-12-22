@@ -5,6 +5,7 @@ expression: wire
 _teatro.silos v1 141d348084d44911
   b3429b80ef3c6966 query   _teatro.topic.publish
 _teatro.stream<test.system.chatter> v1 fb3843883a699687
+  8bf6449956aea5dd one-way _teatro.stream.delist
   55f5bf5110ed1424 one-way _teatro.stream.enlist
   b3429b80ef3c6966 query   _teatro.topic.publish
 _teatro.subscribers<test.system.chatter,test.system.listener,test.system.listener.heard> v1 acbbf6d5c6e444b3
