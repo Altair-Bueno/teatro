@@ -16,6 +16,10 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
+#[cfg(feature = "certificate")]
+use teatro_silo::Client;
+#[cfg(feature = "certificate")]
+use teatro_silo::Route;
 use teatro_tonic::Listener;
 use teatro_tonic::NotTaken;
 use teatro_tonic::Outside;
@@ -30,6 +34,10 @@ use crate::exports::Reach;
 use crate::exports::Refusal;
 use crate::identity::Credentials;
 use crate::identity::Scheme;
+#[cfg(feature = "certificate")]
+use crate::local::Arrived;
+#[cfg(feature = "certificate")]
+use crate::local::LocalBorderApi;
 use crate::session::Inbound;
 use crate::session::OutsideFrame;
 use crate::session::SessionKey;
@@ -159,6 +167,68 @@ where
 {
     let handler = move |outside| handle(silo, router, outside);
     listener.serve_outside(handler, config, shutdown).await
+}
+
+/// [`serve`], for a border silo that keeps its grains on one thread, and hands
+/// each frame to its [`LocalBorder`](crate::LocalBorder) instead of a session.
+///
+/// That grain says who may be let in this way, and which certificates it
+/// knows. `listener` verifies them as for [`serve`], and the peer's silo hears
+/// the same answers. The returned future reads the frames, and stays on the
+/// thread of the silo.
+///
+/// `config` bounds the requests of one connection, and
+/// [`LocalBorderConfig::open_frames`](crate::LocalBorderConfig::open_frames)
+/// those of all together. Stop as with [`serve`]: drain the silo while this
+/// still serves, then resolve `shutdown`.
+///
+/// # Errors
+///
+/// As [`serve`].
+#[cfg(feature = "certificate")]
+pub async fn serve_local<S>(
+    listener: Listener,
+    silo: &'static S,
+    config: OutsideConfig,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), ServeError>
+where
+    S: Route<LocalBorderApi<ChannelsOf<S>>>,
+{
+    let handler = move |outside| handle_local(silo, outside);
+    listener
+        .serve_outside_local(handler, config, shutdown)
+        .await
+}
+
+/// Hand a frame to the silo's [`LocalBorder`](crate::LocalBorder), wait for
+/// what becomes of it, and say so.
+#[cfg(feature = "certificate")]
+async fn handle_local<S>(
+    silo: &'static S,
+    Outside {
+        frame,
+        certificates,
+    }: Outside,
+) -> Result<Option<Frame<Bytes, Peer>>, NotTaken>
+where
+    S: Route<LocalBorderApi<ChannelsOf<S>>>,
+{
+    let header = frame.header;
+    let waits = Waits::of(&frame);
+    let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let arrived = Arrived {
+        certificate: certificates.leaf().to_vec(),
+        frame: outside(frame, waits),
+        answer,
+    };
+    let border = GrainId::new(());
+    let answer = if Client::new(silo).post_local(&border, arrived).await.is_ok() {
+        ChannelsOf::<S>::recv(&mut answered).await
+    } else {
+        Some(Answer::Refused(Refusal::Busy))
+    };
+    verdict(header, waits, answer)
 }
 
 /// Hand a frame to its session, wait for what becomes of it, and say so.

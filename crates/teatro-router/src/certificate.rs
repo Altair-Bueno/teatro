@@ -182,6 +182,12 @@ where
     }
 }
 
+/// Who the peer is whose own certificate, which its transport verified, is
+/// the first of `chain`, by the rules of [`CertificateAuthenticator`].
+pub(crate) fn named(chain: &[u8]) -> Result<Identity, Refused> {
+    identity(&leaf(chain)?)
+}
+
 /// The first certificate of `chain`. The others are not read, but anything
 /// else after it means that this is no chain.
 fn leaf(chain: &[u8]) -> Result<X509Certificate<'_>, Refused> {

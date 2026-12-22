@@ -101,6 +101,8 @@ mod exports;
 #[cfg(feature = "http")]
 pub mod http;
 mod identity;
+#[cfg(feature = "certificate")]
+mod local;
 mod rules;
 mod session;
 #[cfg(feature = "token")]
@@ -143,6 +145,18 @@ pub use identity::Identity;
 pub use identity::Refused;
 pub use identity::Scheme;
 pub use identity::Subject;
+#[cfg(feature = "certificate")]
+pub use local::Arrived;
+#[cfg(feature = "certificate")]
+pub use local::LocalBorder;
+#[cfg(feature = "certificate")]
+pub use local::LocalBorderApi;
+#[cfg(feature = "certificate")]
+pub use local::LocalBorderConfig;
+#[cfg(feature = "certificate")]
+pub use local::LocalExports;
+#[cfg(feature = "certificate")]
+pub use local::pin_border;
 pub use rules::Rule;
 pub use rules::RulePolicy;
 pub use rules::RulePolicyConfig;

@@ -13,6 +13,7 @@ mod beyond;
 mod border;
 mod certificates;
 mod drain;
+mod edges;
 mod far;
 mod grpc;
 mod http;
