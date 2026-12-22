@@ -119,9 +119,34 @@ pub enum Decision {
     },
 }
 
-/// What a credential allows: one action on one message of an interface,
-/// for the keys a rule covers. Built in Rust with typed fingerprints, so a
-/// grant names a message that exists.
+impl Decision {
+    /// What `grants` allow together of `action` on `resource`, for the
+    /// session, or [`Deny`](Self::Deny) when none covers it.
+    pub(crate) fn granted<'a>(
+        grants: impl IntoIterator<Item = &'a Grant>,
+        resource: &Resource,
+        action: Action,
+    ) -> Self {
+        let mut rules: Vec<KeyRule> = grants
+            .into_iter()
+            .filter(|grant| grant.covers(resource, action))
+            .map(|grant| grant.keys.clone())
+            .collect();
+        let keys = match rules.len() {
+            0 => return Self::Deny,
+            1 => rules.swap_remove(0),
+            _ => KeyRule::AnyOf(rules),
+        };
+        Self::Permit {
+            keys,
+            cache: Cache::Session,
+        }
+    }
+}
+
+/// What a credential or a rule allows: one action on one message of an
+/// interface, for the keys a [`KeyRule`] covers. Built in Rust with typed
+/// fingerprints, so a grant names a message that exists.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Grant {
     /// Interface of the grain.
@@ -203,22 +228,7 @@ impl GrantsFromSubject {
     /// The decision for `subject` doing `action` on `resource`.
     #[must_use]
     pub fn decision(subject: &Subject, resource: &Resource, action: Action) -> Decision {
-        let mut rules: Vec<KeyRule> = subject
-            .grants
-            .iter()
-            .flatten()
-            .filter(|grant| grant.covers(resource, action))
-            .map(|grant| grant.keys.clone())
-            .collect();
-        let keys = match rules.len() {
-            0 => return Decision::Deny,
-            1 => rules.swap_remove(0),
-            _ => KeyRule::AnyOf(rules),
-        };
-        Decision::Permit {
-            keys,
-            cache: Cache::Session,
-        }
+        Decision::granted(subject.grants.iter().flatten(), resource, action)
     }
 }
 
