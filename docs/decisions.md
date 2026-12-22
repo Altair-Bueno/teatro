@@ -1,0 +1,63 @@
+# Decisions
+
+Decisions the project's owner took, with their reasons and the alternatives rejected, so they are not proposed again.
+A decision that no longer stands is replaced, not annotated. Open and unbuilt work lives in [backlog.md](backlog.md).
+
+## Principles
+
+- **Operations on silos must not affect running grains** (2026-12-21). The framework is meant to be transparent, so no design may be sensitive to downtime or lose messages by default.
+- **Peers on other silos should feel local** (2026-12-20). A difference a caller can observe between a local and a remote grain is avoided, also across a trust boundary (2026-12-21).
+- **The user picks what teatro cannot guarantee for every system, such as whether state follows a grain** (2026-12-21). Rejected: dehydrating state at a drain, handing it over, or letting peers read each other's stores.
+- **Every potential message loss gets a conformance scenario** (2026-12-21). One nobody fixes yet is still compiled, and ignored with its reason, in the `@open` list of `conformance_tests!`.
+- **All platforms behave the same** (2026-12-21). So no allocator hook that would pay off only on embedded targets; revisit once `allocator_ext` is stable.
+- **All use cases in [use-cases.md](use-cases.md) are supported** (2026-12-21). This is why remote grains must feel local across trust boundaries, and why a border router exists.
+
+## Channels and engine
+
+- **Channels stay pluggable** (2026-12-20). A binding must be able to bring its own `Channels`, for example persistent ones for replay. Rejected: pinning the multi-threaded flavour to tokio's or `async-channel`'s channel type.
+- **Trace hooks may default to OpenTelemetry behind the `opentelemetry` feature** (2026-12-21). `tracing` alone cannot link spans across silos. Elsewhere libraries use plain `tracing`, and wire header fields never depend on a cargo feature.
+
+## Drain and fences
+
+- **A fence drains before the claims lapse instead of dropping work** (2026-12-21). Messages must not disappear, so queued ones are served or handed back, and senders wait for the next holder. See `ClusterConfig::fence_margin`.
+- **A turn running at the fence deadline finishes** (2026-12-21). The owner accepted that a slow read may then answer with stale state; `fence_margin` is the knob.
+- **Order per sender is not guaranteed, including across a retirement** (2026-12-22). Ordering is out of scope, which lets a draining silo take messages in for a retiring grain without deadlocking self-sends.
+- **A drain waits for its last turns' replies, tracked through the reply path** (2026-12-22). Rejected: links confirming outbound frames, which needs a wire change. See [backlog.md](backlog.md).
+- **Senders of a grain no silo can host wait for a host only during a drain** (2026-12-22). Outside one, a grain that may be gone for good must not cost every caller the full timeout. See [backlog.md](backlog.md).
+
+## Timers and reminders
+
+- **One scheduling concept, with the backend chosen by the silo** (2026-12-21). A grain cannot choose durability per name. Rejected: separate timer and reminder APIs long term, and a third, activation-scoped timer. See [backlog.md](backlog.md).
+- **A timer has one cluster-wide identity, its target grain and name** (2026-12-21). Starting it again replaces it from anywhere. Rejected: per-silo timers, which fired twice after a grain moved, and ending the old copy as a stopgap.
+- **One stored reminder grain per target, and one clock grain per silo** (2026-12-21). Rejected: an Orleans-style pinned grain holding every timer of a silo, which loses that identity, and a task per timer, which lost or leaked schedules.
+- **A firing is a queued message, never a callback** (2026-12-21). Firings are sent with a continuation whose outcome comes back as a message; rejected: a task that waits for the acknowledgement. See [backlog.md](backlog.md).
+- **A stop may miss a timer kept in another silo's own store** (2026-12-21). Accepted and documented rather than keeping armed reminder grains alive; see the scenario `stops_from_another_silo_miss_timers_kept_in_per_silo_stores`.
+- **Starting timers must not be serialised behind saves** (2026-12-22). A start may defer its save on a store that does not outlive the silo. Rejected: merely batching saves, since starts arrive one at a time. See [backlog.md](backlog.md).
+
+## Calls and backpressure
+
+- **A one-way send succeeds once a link took the frame** (2026-12-21). A persistent channel can replay, and otherwise the loss is the architecture the consumer chose. Rejected: waiting for the peer's receipt.
+- **A frame whose link did not answer is never sent again** (2026-12-21). Retrying over a bad link risks delivering the message twice; only a `Refused` answer to `Transmit` shows the frame did not leave.
+- **Calls take no place and are refused at once by a full grain; one-way messages keep places** (2026-12-22). A refused call reaches its caller, but a refused one-way message would simply be lost.
+- **Refused calls get their own error, distinct from `NoReply`** (2026-12-22). A caller must know whether retrying is safe. See [backlog.md](backlog.md).
+- **Call ids are a counter in the `Calls` grain** (2026-12-22). They need only be unique per caller inside a trusted domain. Rejected: random, seed-derived or snowflake ids, which complicated minting.
+
+## Silo identity, directories and stores
+
+- **The application draws one `Seed` before the silo starts, and a failed draw fails the start** (2026-12-21). Rejected: `uuid` (same source, too wide for 64-bit ids, poor on embedded), a panicking entropy function, and a clock fallback.
+- **etcd picks lease ids, and `connect` retries while remembering its own leases** (2026-12-22). A nonce cannot tell a duplicate silo from a retry of the same one. See `EtcdConfig::connect_attempts`.
+- **No NATS session grain** (2026-12-20). Making renewals reads would refuse only about a second sooner during a hang, for a routed grain in every silo; safety already holds.
+
+## Trust and the router
+
+- **Silos of a cluster trust each other; untrusted peers meet a router at the domain border** (2026-12-21). So replay, replies matched by call id alone and forged outcomes are not patched inside the cluster. See `teatro-router`.
+- **Authentication and authorisation are separate plugs** (2026-12-21). Protocols that already provide them are used as they are; a SPIFFE-style verification chain is one option, not the model.
+- **Sessions still being authenticated get their own bound** (2026-12-22). Otherwise they can fill a shard. See [backlog.md](backlog.md).
+- **`Senders::Certified` stays the tonic default** (2026-12-22). Kept although it refuses a silo whose advertised host, such as a pod IP, is not in its certificate.
+
+## Dropped
+
+- **`teatro-std`** (2026-12-21): it had no practical use.
+- **`expose` as a way to control what a silo serves** (2026-12-21): it is not a security control; untrusted and heterogeneous peers are the router's job.
+- **The calls grain handing remote frames to the link itself** (2026-12-21): it only helps a caller the runtime blocks on, and leaves a gap when a caller is dropped.
+- **A compile-time codec guard, or a remote-path test kit, in `teatro-test`** (2026-12-20): a guard needs a codec type anyway, so `Stage::codec_check` stays the opt-in check.

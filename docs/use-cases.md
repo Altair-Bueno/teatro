@@ -114,7 +114,7 @@ These numbers decide what may be checked per message.
 | Transparency log append                         | E: about a second (batched signed tree head); an inclusion proof verifies in µs (log₂ n hashes) | proof verifiable on the device                                                                                                                     |                                                                                                                                                                                                                                                               |
 | Permissioned ledger commit                      | W: sub-second at >3,500 tx/s (Fabric, popular configurations)                                   | n/a                                                                                                                                                | [Androulaki et al., EuroSys 2018](https://arxiv.org/abs/1801.10228)                                                                                                                                                                                           |
 | Public chain finality (Ethereum)                | W: ~12.8–15 min                                                                                 | n/a                                                                                                                                                | [ethereum.org](https://ethereum.org/roadmap/single-slot-finality)                                                                                                                                                                                             |
-| **teatro today, for scale**                     | local call 2.2 µs; kit link 11.7 µs; gRPC call with reply 74–88 µs                              |                                                                                                                                                    | V: TODO items 36 and 44                                                                                                                                                                                                                                       |
+| **teatro today, for scale**                     | local call 2.2 µs; kit link 11.7 µs; gRPC call with reply 74–88 µs                              |                                                                                                                                                    | V: backlog items 36 and 44                                                                                                                                                                                                                                    |
 
 **Consequence.** A per-message Ed25519 signature and verification costs about 40–55 µs. That is 25× a local call and +50–70% on a gRPC call. On a microcontroller, verification caps it at tens of messages per second. So inside a cluster: **identity per session (mTLS or Noise), signatures per message only where provenance must outlive the session** (results, audit, multi-hop), and quotes per join or per epoch.
 
@@ -127,7 +127,7 @@ These numbers decide what may be checked per message.
 - An operator runs cloud silos.
 - Each building has a gateway silo (Linux, TPM) and a dozen embassy controllers on a field bus.
 - A building owner lets the operator control the units, but a compromised gateway must not command other buildings or forge their readings.
-- This is `examples/cloud-to-things` with the holes of TODO item 3 closed.
+- This is `examples/cloud-to-things` with the holes of backlog item 3 closed.
 
 ```
  [cloud silos, operator] ──mTLS──► [gateway silo, site A] ──bus──► [MCU silos]
@@ -148,7 +148,7 @@ These numbers decide what may be checked per message.
   - `Verifier`, virtual or stateless in the cloud;
   - `Attester`, pinned on each gateway (TPM);
   - `Policy`, a stateless worker on every silo, fed by a topic of revocations.
-- Directory claims for `DeviceApi` keyed by site: a claim must be bound to the claimant's identity (TODO 3: "a claim key carries no owner").
+- Directory claims for `DeviceApi` keyed by site: a claim must be bound to the claimant's identity (backlog item 3: "a claim key carries no owner").
 
 **Missing today (V).**
 
@@ -173,7 +173,7 @@ These numbers decide what may be checked per message.
 - The router admits interface _versions_ by policy, rather than trusting the header's `version`.
 - The golden fingerprints of 04b48cd become the verifier's reference values.
 
-**Verdict.** Asymmetric crypto plus TPM/DICE. No ledger is needed; a transparency log is needed only for the releases. Optionally use TODO 3's recommended per-site cluster with the router as its narrow gateway.
+**Verdict.** Asymmetric crypto plus TPM/DICE. No ledger is needed; a transparency log is needed only for the releases. Optionally use backlog item 3's recommended per-site cluster with the router as its narrow gateway.
 
 ### UC2. Energy flexibility across companies: a shared ledger that is justified
 
@@ -203,7 +203,7 @@ These numbers decide what may be checked per message.
 - `Ledger` is a pinned client grain, one per silo, which submits and watches; a reminder drives period closes.
 - Each company is its own cluster. The ledger is the only shared medium, so no silo of A ever calls a silo of B. This is the key design point: the router is not crossed at all.
 
-**Missing today.** A `Ledger` integration (TODO 28). A `Signer` grain on embedded. No engine change.
+**Missing today.** A `Ledger` integration (backlog item 28). A `Signer` grain on embedded. No engine change.
 
 **Cost.**
 
@@ -298,11 +298,11 @@ These numbers decide what may be checked per message.
  [depot silo, domain D] ──(drain, release claim)──► store ──(claim, load)──► [site silo, domain S]
 ```
 
-**What actually moves (V from the core docs and TODO 41 row 8, which says a per-silo store loses state on a move; the store path itself was not traced).** A virtual grain "is its persisted state". Moving means one silo releases or loses its claim and another claims the grain and loads it from the store. Nothing about the grain crosses the link. **So the trust boundary is the store and the directory claim, not the router.**
+**What actually moves (V from the core docs and backlog item 41 row 8, which says a per-silo store loses state on a move; the store path itself was not traced).** A virtual grain "is its persisted state". Moving means one silo releases or loses its claim and another claims the grain and loads it from the store. Nothing about the grain crosses the link. **So the trust boundary is the store and the directory claim, not the router.**
 
 **Attestation and checks.**
 
-1. **Directory.** Only a silo whose identity is in the grain's allowed set (D or S) may claim it. Claims must be bound to identity (TODO 3), and fencing must still hold across operators (TODO 32).
+1. **Directory.** Only a silo whose identity is in the grain's allowed set (D or S) may claim it. Claims must be bound to identity (backlog item 3), and fencing must still hold across operators (backlog item 32).
 2. **Store.** Either S can read D's store, which is a cross-domain store credential, or the state is handed over sealed: encrypted to S's attested key and signed by D. This is the Alder/TALOS problem: prevent rollback and cloning with a monotonic version in the signed state.
 3. **Receiving silo.** It checks the signature, the version and the code identity (the interface fingerprint and version, already in frames) before `Activated`.
 4. **Pinned and `SiloOnly` resources** (keys, bus handles) never move; a grain that needs them is placed `NextTo` and does not migrate.
@@ -312,7 +312,7 @@ These numbers decide what may be checked per message.
 - Virtual grain, directory claim, lease, fence, `Activated` turn, and `Persist` for the final save before release.
 - New: a `KeyStore` capability per silo; claims with owner and allowed domains; a sealed-handover store backend.
 
-**Missing.** Owned claims; a per-grain placement policy naming domains; state handover between stores. Per-silo `MemoryStores` already lose state on a move (TODO 41 row 8).
+**Missing.** Owned claims; a per-grain placement policy naming domains; state handover between stores. Per-silo `MemoryStores` already lose state on a move (backlog item 41 row 8).
 
 **Cost.** Per migration: one sign, one verify, one quote check if S is TEE-backed. Seconds-scale in total. Rare, so cheap.
 
@@ -342,13 +342,13 @@ These numbers decide what may be checked per message.
 
 **teatro mapping.**
 
-- Journal at the ingress or in a journal grain in front of the mailbox. TODO 30 says replay must happen where requests are already encoded; SILO-GROUPS says the same ("replay belongs at the frame ingress").
+- Journal at the ingress or in a journal grain in front of the mailbox. backlog item 30 says replay must happen where requests are already encoded; design/silo-groups says the same ("replay belongs at the frame ingress").
 - A `Journal` grain, pinned per silo, with a reminder for anchoring.
 - `Persist` semantics matter: a deferred save that later fails is "lost although its caller saw it succeed" (core docs). The journal must record the outcome after the save, or record both.
 
 **Missing.**
 
-- A serializable request form (TODO 30), and sender identity in the frame header.
+- A serializable request form (backlog item 30), and sender identity in the frame header.
 - Local calls never become frames, so a journal at the ingress misses them. It needs a hook on the activation path, or every audited interface must be reached only remotely.
 
 **Cost.** One hash chain step per turn (µs) and an optional signature per turn (15 µs server, ~4 ms MCU). One log anchor per minute or hour (E).
@@ -380,7 +380,7 @@ These numbers decide what may be checked per message.
 **teatro mapping.**
 
 - Embassy silo; `Signer` pinned `SiloOnly`, on the MCU's secure element if present.
-- Reminders deliver queued commands when the device appears. TIMERS-DESIGN: the reminder backend is the silo's choice.
+- Reminders deliver queued commands when the device appears. design/reminders: the reminder backend is the silo's choice.
 - A persistent channel that replays queued one-way sends (owner decision: channels are pluggable).
 - The TTL is a duration counted from arrival (V, link.rs:55): good, no clock needed. But a command queued for hours needs "valid until counter N" semantics, not a TTL.
 
@@ -420,8 +420,8 @@ Sorted by how many of UC1–UC7 need them. "Where" says which layer owns it: R =
 | 9   | **Embedded parity**: identity, admission and `Signer` must exist on embassy with `no_std` crypto, CBOR evidence (EAT) and no clock.                                                                                                                                                                                                                                                             | 1, 7                   | 2   | L, G                              |
 | 10  | **Hub relay with replies**: an edge calls a grain on another edge through the cloud; the hub re-admits under its own policy and carries the origin's identity onward.                                                                                                                                                                                                                           | 1, 7                   | 2   | R                                 |
 | 11  | **Trust classes in placement**: an interface may live only on silos of a class; rented silos see only the reply path.                                                                                                                                                                                                                                                                           | 4, 5                   | 2   | A plus R                          |
-| 12  | **Audit hook** at the ingress _and_ the activation path (local calls never become frames), with sender identity, feeding a `Journal` grain; needs serialisable requests (TODO 30).                                                                                                                                                                                                              | 2, 6                   | 2   | R plus activation                 |
-| 13  | **What crosses a trust domain**: `#[local]` messages and `SiloOnly` stores never do (`Crosses` already stops `#[local]`). Grain state crosses only sealed and signed. Silo-group siblings (SILO-GROUPS question 6) count as one domain only if they share an identity.                                                                                                                          | 5                      | 1   | compile-time plus store           |
+| 12  | **Audit hook** at the ingress _and_ the activation path (local calls never become frames), with sender identity, feeding a `Journal` grain; needs serialisable requests (backlog item 30).                                                                                                                                                                                                      | 2, 6                   | 2   | R plus activation                 |
+| 13  | **What crosses a trust domain**: `#[local]` messages and `SiloOnly` stores never do (`Crosses` already stops `#[local]`). Grain state crosses only sealed and signed. Silo-group siblings (design/silo-groups question 6) count as one domain only if they share an identity.                                                                                                                   | 5                      | 1   | compile-time plus store           |
 | 14  | **Offline peers**: known but asleep in the directory, with store-and-forward through a persistent channel.                                                                                                                                                                                                                                                                                      | 7                      | 1   | L, D                              |
 
 \* UC2 needs identity only toward the ledger. Requirement 4 is the most urgent: these are concrete holes in today's ingress, found by reading it, and mTLS alone does not close them.
@@ -456,7 +456,7 @@ Together they need 12 of the 14 requirements (all but 12 and 14) with only TPM-c
 
 **Candid objections.**
 
-1. **The router may duplicate TODO item 3's own recommendation.** A cluster per site behind a narrow authenticated gateway (MQTT, gRPC with mTLS) covers UC1 and UC7 with existing protocols. A router for untrusted peers pays off only if remote grains must still feel local _across_ that boundary: calls, replies, migration, topics. UC4 and UC5 need that; UC1 alone does not. Decide this first.
+1. **The router may duplicate backlog item 3's own recommendation.** A cluster per site behind a narrow authenticated gateway (MQTT, gRPC with mTLS) covers UC1 and UC7 with existing protocols. A router for untrusted peers pays off only if remote grains must still feel local _across_ that boundary: calls, replies, migration, topics. UC4 and UC5 need that; UC1 alone does not. Decide this first.
 2. **"Verifiable with blockchain" is the wrong default.** One of seven cases (UC2) justifies a shared ledger, and even there a regulator-run log may suffice. The value lies in identity, admission and fencing, which are unglamorous and missing today.
 3. **Grains as signers suit keys, not the hot path.** A `Signer` grain per frame adds a grain hop to tens of µs of crypto. Session crypto belongs in the link; `Signer` grains belong to provenance (results, audit, claims).
 
@@ -474,7 +474,7 @@ Together they need 12 of the 14 requirements (all but 12 and 14) with only TPM-c
 ## 6. Open questions for the owner
 
 1. **Target.** Which of the use cases is real for you: building or industrial fleets (UC1), cross-company data (UC2, UC3), or compute bursting (UC4)? The router's default policy differs: deny-by-default between operators versus trust inside one operator.
-2. **Router versus gateway.** Must remote grains feel local _across_ trust domains (calls, replies, migration), or is a narrow gateway between per-domain clusters acceptable (TODO 3's recommendation)?
+2. **Router versus gateway.** Must remote grains feel local _across_ trust domains (calls, replies, migration), or is a narrow gateway between per-domain clusters acceptable (backlog item 3's recommendation)?
 3. **Ledger operator.** If UC2-like cases matter, who would run the ledger nodes, and would a regulator- or consortium-run transparency log be acceptable instead?
 4. **Hardware assumptions.** May gateways be assumed to have a TPM 2.0? Do target MCUs have a secure element or DICE support? Are confidential VMs (SEV-SNP or TDX) available where UC4 runs?
 5. **Clocks.** May any embedded silo be assumed to have trusted time (GNSS, a network time service with authentication), or must everything be counter-based?

@@ -72,3 +72,21 @@ counts, buffer sizes, table names, limits.
   trait in front of it.
 - When adding a new tunable, add it to the relevant config struct in the same
   change; when removing the behaviour it tuned, remove the setting too.
+
+## Documents
+
+- [HACKING.md](HACKING.md): checks, tests, branches. Read it before changing code.
+- [REVIEW.md](REVIEW.md): what a review looks for.
+- [docs/decisions.md](docs/decisions.md): what was decided or rejected, and why. Read it before proposing a design.
+- [docs/backlog.md](docs/backlog.md): open work.
+- [docs/design/](docs/design/): constraints and plans of what is not built yet.
+
+A document holds only what the code, its rustdoc, its tests and `git log` do
+not say, and points to them by file or symbol for the rest, never by line.
+
+- **Edit one only when its facts change**, in the commit that changes them:
+  the owner decided something, open work appeared or was finished, a plan's
+  step was built (its text then goes; what matters moves to rustdoc).
+- **Never write progress, status, test results or session logs into a
+  document**, nor add one for them. Results go in the commit message; the
+  state of running work is in `git worktree list` and its branches.
