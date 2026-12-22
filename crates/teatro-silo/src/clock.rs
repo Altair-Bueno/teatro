@@ -163,8 +163,11 @@ impl<T: ClockFlavor> Message for WakeAt<T> {
     type Reply = Result<(), ClockFull>;
 }
 
-/// The clock already wakes as many grains as its
-/// [`ClockConfig::entries`] allows, and took no new one.
+/// The clock took no deadline: it already wakes as many grains as its
+/// [`ClockConfig::entries`] allows, or, flushed as its silo drains, the
+/// silo's spawner did not take the task telling the grain at once that it
+/// is due. A reminder grain then refuses the start that asked, or does not
+/// answer the `Due` that woke it, so that its sender tells it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClockFull;
 
@@ -909,8 +912,9 @@ duplicate::duplicate! {
         ) -> impl Future<Output = Result<Result<(), ClockFull>, NoReply>> maybe_send {
             let silo = cx.silo();
             if self.flushed {
-                if wake.at.is_some() {
-                    let _given_up_with_the_spawner = spawn_detached(silo, wake.wake.due());                }
+                if wake.at.is_some() && !spawn_detached(silo, wake.wake.due()) {
+                    return ready(Ok(Err(ClockFull)));
+                }
                 return ready(Ok(Ok(())));
             }
             let woken = self.wake_at(wake);
