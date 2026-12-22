@@ -1,0 +1,278 @@
+//! Routes beyond a silo's domain, in front of a directory of its own, on
+//! both kinds of executor.
+
+use core::convert::Infallible;
+use core::future::Future;
+use core::future::ready;
+use core::time::Duration;
+
+use duplicate::duplicate;
+use teatro::Anywhere;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::LocalHandle;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::runtime::Fingerprint;
+use teatro::system::Advertise;
+use teatro::system::Claim;
+use teatro::system::Claimed;
+use teatro::system::DirectoryApi;
+use teatro::system::Eligible;
+use teatro::system::Lapsed;
+use teatro::system::Leave;
+use teatro::system::Locate;
+use teatro::system::Release;
+use teatro::system::Renew;
+use teatro_router::Alone;
+use teatro_router::Beyond;
+use teatro_router::BeyondConfig;
+use teatro_router::Routes;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::Standalone;
+use teatro_silo::local;
+use teatro_silo::shared;
+use teatro_tokio::Tokio;
+use teatro_tokio::TokioLocal;
+use tokio::sync::mpsc;
+
+type Peer = u32;
+type Dir = DirectoryApi<Vec<u8>, Peer>;
+
+#[teatro::interface(name = "test.beyond.device", version = 1, key = u8, placement = Anywhere)]
+trait DeviceApi {}
+
+#[teatro::interface(name = "test.beyond.other", version = 1, key = u8, placement = Anywhere)]
+trait OtherApi {}
+
+/// Who holds what the domain's own directory is asked about.
+const HOLDER: Peer = 90;
+/// The peers with routes.
+const FIRST: Peer = 1;
+const SECOND: Peer = 2;
+const THIRD: Peer = 3;
+/// The one with a route for a key of its own.
+const KEYED: Peer = 7;
+
+/// The domain's own directory: tells the test what it is asked, and names
+/// [`HOLDER`] for every grain. It takes every message as a write.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[dispatch(writes)]
+struct Domain(mpsc::UnboundedSender<&'static str>);
+
+impl teatro::Grain for Domain {
+    type Interface = Dir;
+    type Error = Infallible;
+}
+
+impl Pinned for Domain {}
+
+duplicate! {
+[
+    handle_trait maybe_send message reply answer;
+    [LocalHandle] [] [Renew] [Result<(), Lapsed>] [Err(Lapsed)];
+    [LocalHandle] [] [Leave] [()] [()];
+    [LocalHandle] [] [Advertise<Vec<u8>>] [Result<(), Lapsed>] [Ok(())];
+    [LocalHandle] [] [Release<Vec<u8>>] [()] [()];
+    [LocalHandle] [] [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
+    [LocalHandle] [] [Locate<Vec<u8>, Peer>] [Option<Peer>] [Some(HOLDER)];
+    [Handle] [+ Send] [Renew] [Result<(), Lapsed>] [Err(Lapsed)];
+    [Handle] [+ Send] [Leave] [()] [()];
+    [Handle] [+ Send] [Advertise<Vec<u8>>] [Result<(), Lapsed>] [Ok(())];
+    [Handle] [+ Send] [Release<Vec<u8>>] [()] [()];
+    [Handle] [+ Send] [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
+    [Handle] [+ Send] [Locate<Vec<u8>, Peer>] [Option<Peer>] [Some(HOLDER)];
+]
+impl<C> handle_trait<message, C> for Domain {
+    fn handle(
+        &mut self,
+        _: message,
+        _: &mut C,
+    ) -> impl Future<Output = Result<reply, Infallible>> maybe_send {
+        let _test_gone = self.0.send(<message as Message>::NAME);
+        ready(Ok(answer))
+    }
+}
+}
+
+fn locate<J: GrainInterface>(key: u8) -> Locate<Vec<u8>, Peer> {
+    Locate::new(Fingerprint::interface::<J>(), 1, vec![key])
+}
+
+fn claim<J: GrainInterface>(key: u8) -> Claim<Vec<u8>, Peer> {
+    Claim::new(Fingerprint::interface::<J>(), vec![key])
+}
+
+fn routed(inner: Domain) -> Beyond<Domain, Peer> {
+    let routes = Routes::new()
+        .every::<DeviceApi>(FIRST, [SECOND, THIRD])
+        .key::<DeviceApi>([7], KEYED, [])
+        .key::<OtherApi>([7], KEYED, []);
+    Beyond::new(BeyondConfig::default(), routes, inner)
+}
+
+/// Runs a scenario where the grains of its silo run too.
+trait Drive {
+    async fn drive(&self, scenario: impl Future<Output = ()>);
+}
+
+impl Drive for TokioLocal {
+    async fn drive(&self, scenario: impl Future<Output = ()>) {
+        self.run_until(scenario).await;
+    }
+}
+
+impl Drive for Tokio {
+    async fn drive(&self, scenario: impl Future<Output = ()>) {
+        scenario.await;
+    }
+}
+
+macro_rules! scenarios {
+    ($name:ident, $flavour:ident, $binding:ty, $request:ident) => {
+        mod $name {
+            use super::*;
+
+            struct Node {
+                binding: $binding,
+                config: SiloConfig,
+                directory: Host<Dir, Self>,
+            }
+
+            impl Silo for Node {
+                type Binding = $binding;
+                type Cluster = Standalone;
+
+                fn binding(&self) -> &$binding {
+                    &self.binding
+                }
+
+                fn config(&self) -> &SiloConfig {
+                    &self.config
+                }
+            }
+
+            teatro_silo::routes!(Node { Dir => directory });
+
+            fn start(host: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>) -> &'static Node {
+                let mut boot = Boot::new();
+                let directory = host(&mut boot);
+                let silo: &'static Node = Box::leak(Box::new(Node {
+                    binding: <$binding>::current().unwrap(),
+                    config: SiloConfig::default(),
+                    directory,
+                }));
+                let _running = boot.start(silo).unwrap();
+                silo
+            }
+
+            async fn ask<M>(silo: &'static Node, msg: M) -> Result<M::Reply, NoReply>
+            where
+                M: Message<Reply: Send> + Send,
+                Dir: teatro::Receives<M>,
+            {
+                let asked = Client::new(silo).$request(&GrainId::<Dir>::new(()), msg);
+                let Ok(asked) = asked.await else {
+                    return Err(NoReply);
+                };
+                asked.reply().await.map_err(NoReply::from)
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn routes_answer_for_their_grains_and_leave_the_rest_to_the_domain() {
+                let (told, mut asked) = mpsc::unbounded_channel();
+                let silo = start(|boot| {
+                    $flavour::pin_all(boot, HostConfig::default(), routed(Domain(told)))
+                });
+                let scenario = async {
+                    for _ in 0..3 {
+                        assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Some(KEYED)));
+                        let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
+                        assert_eq!(claimed, Err(Claimed(KEYED)));
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                    assert_eq!(ask(silo, locate::<OtherApi>(7)).await, Ok(Some(KEYED)));
+                    assert!(asked.try_recv().is_err(), "the domain heard of a route");
+
+                    assert_eq!(ask(silo, locate::<OtherApi>(8)).await, Ok(Some(HOLDER)));
+                    let claimed = ask(silo, claim::<OtherApi>(8)).await.unwrap();
+                    assert_eq!(claimed, Err(Claimed(HOLDER)));
+                    let (interface, lease) =
+                        (Fingerprint::interface::<DeviceApi>(), Duration::from_secs(1));
+                    assert_eq!(ask(silo, Renew { lease }).await, Ok(Err(Lapsed)));
+                    let advertise = Advertise {
+                        interface,
+                        version: 1,
+                        eligible: Eligible::AnyKey,
+                        lease,
+                    };
+                    assert_eq!(ask(silo, advertise).await, Ok(Ok(())));
+                    let release = Release {
+                        interface,
+                        key: vec![7],
+                    };
+                    assert_eq!(ask(silo, release).await, Ok(()));
+                    assert_eq!(ask(silo, Leave).await, Ok(()));
+                    let mut heard = Vec::new();
+                    while let Ok(name) = asked.try_recv() {
+                        heard.push(name);
+                    }
+                    assert_eq!(
+                        heard,
+                        [
+                            Locate::<Vec<u8>, Peer>::NAME,
+                            Claim::<Vec<u8>, Peer>::NAME,
+                            Renew::NAME,
+                            Advertise::<Vec<u8>>::NAME,
+                            Release::<Vec<u8>>::NAME,
+                            Leave::NAME,
+                        ]
+                    );
+                };
+                silo.binding.drive(scenario).await;
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_route_goes_on_to_its_next_peer_and_back_to_the_first() {
+                let (told, _asked) = mpsc::unbounded_channel();
+                let silo = start(|boot| {
+                    $flavour::pin_all(boot, HostConfig::default(), routed(Domain(told)))
+                });
+                let scenario = async {
+                    for peer in [FIRST, SECOND, THIRD, FIRST] {
+                        assert_eq!(ask(silo, locate::<DeviceApi>(8)).await, Ok(Some(peer)));
+                        let claimed = ask(silo, claim::<DeviceApi>(9)).await.unwrap();
+                        assert_eq!(claimed, Err(Claimed(peer)));
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                };
+                silo.binding.drive(scenario).await;
+            }
+
+            #[tokio::test]
+            async fn a_silo_alone_holds_what_it_claims_until_it_leaves() {
+                let silo = start(|boot| $flavour::pin_all(boot, HostConfig::default(), Alone::new()));
+                let scenario = async {
+                    let lease = Duration::from_secs(1);
+                    assert_eq!(ask(silo, Renew { lease }).await, Ok(Ok(())));
+                    assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(None));
+                    assert_eq!(ask(silo, claim::<DeviceApi>(7)).await.unwrap(), Ok(()));
+                    assert_eq!(ask(silo, Leave).await, Ok(()));
+                    assert_eq!(ask(silo, Renew { lease }).await, Err(NoReply));
+                    assert!(ask(silo, claim::<DeviceApi>(7)).await.is_err());
+                };
+                silo.binding.drive(scenario).await;
+            }
+        }
+    };
+}
+
+scenarios!(on_one_thread, local, TokioLocal, request_local);
+scenarios!(on_any_thread, shared, Tokio, request);

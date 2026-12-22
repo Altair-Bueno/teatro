@@ -89,6 +89,7 @@
 extern crate alloc;
 
 mod authorize;
+mod beyond;
 #[cfg(feature = "certificate")]
 mod certificate;
 mod config;
@@ -113,6 +114,10 @@ pub use authorize::Grant;
 pub use authorize::GrantsFromSubject;
 pub use authorize::KeyRule;
 pub use authorize::Resource;
+pub use beyond::Alone;
+pub use beyond::Beyond;
+pub use beyond::BeyondConfig;
+pub use beyond::Routes;
 #[cfg(feature = "certificate")]
 pub use certificate::AttributeTable;
 #[cfg(feature = "certificate")]

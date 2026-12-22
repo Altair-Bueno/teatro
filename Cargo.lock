@@ -4143,6 +4143,7 @@ dependencies = [
  "axum",
  "bon",
  "bytes",
+ "duplicate",
  "futures-util",
  "hashbrown 0.17.2",
  "hex",
