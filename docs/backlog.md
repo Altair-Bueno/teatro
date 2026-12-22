@@ -76,7 +76,6 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## Tests
 
-- **21. The in-memory directories are laxer than the real ones.** In `KitClaims` an advertisement has no lease of its own and a silo that left and joins again at the same address revives its record; the kit's links also carry no incarnation.
 - **67. NATS stays without a leader now and then in a failover test.** `presence_survives_nats_losing_its_leaders` (failover profile) failed in 1 of 120 runs on a busy machine because nothing was told of a silo that had left. A traced failure, 1 of 143 runs, had NATS answer nothing for the 78 seconds it was watched, after the same server was killed twice within 7 seconds: no announcement was late or lost. The untraced failure may have the same cause, which is not shown. The test now waits for the stream to have a leader before it expects an announcement, and names NATS when it gets none. Open: whether NATS or the fixture keeps the cluster from recovering, which the servers' logs, now kept when a test fails, should tell. Then mend it, and drop the retry in `.config/nextest.toml`.
 - **16. Test helpers copied per file,** such as `ask` and `network`. Recommended: share one when a third identical copy appears. **Waits:** a third identical copy.
 - **23. teatro-test limits.** Hosted grains and exactly compared messages must be `Send`, a hosted turn must finish in one poll, and generic helpers need long bounds. Recommended: document until a test needs one lifted. **Waits:** a test that needs one of them lifted.
