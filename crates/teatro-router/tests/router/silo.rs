@@ -49,12 +49,15 @@ use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
 use teatro_router::pin_sessions;
 use teatro_router::shard_of;
+use teatro_silo::Asks;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
+use teatro_silo::Done;
 use teatro_silo::Envelope;
+use teatro_silo::Finished;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Mailbox;
@@ -618,6 +621,9 @@ where
     S: Border + Sync,
     ReplySender<S>: Send,
     ReplyReceiver<S>: Send,
+    Asks<S>: Send,
+    Done<S>: Send,
+    Finished<S>: Send,
     Host<SessionsApi<ChannelsOf<S>>, S>: Sync,
     Mailbox<SessionsApi<ChannelsOf<S>>, S>: Send,
     <ChannelsOf<S> as Channels>::Receiver<Envelope<SessionsApi<ChannelsOf<S>>, S>>: Send,
