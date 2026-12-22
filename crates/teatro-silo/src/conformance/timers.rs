@@ -34,6 +34,7 @@ use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::Virtual;
@@ -76,6 +77,7 @@ use crate::SiloConfig;
 use crate::Slots;
 use crate::SpawnLocal;
 use crate::Standalone;
+use crate::Stores;
 use crate::TimerHosts;
 use crate::TimersConfig;
 use crate::local;
@@ -349,6 +351,109 @@ where
     }
 }
 
+/// Hands out one [`LossyStore`], and tells the test what refuses its saves.
+struct LossyStores<B: Binding> {
+    refuse: <B::Channels as Channels>::Sender<Refuse<B>>,
+}
+
+impl<B: Binding> Stores<BellReminders> for LossyStores<B> {
+    type Grain = LossyStore<B>;
+
+    fn grain(&self) -> LossyStore<B> {
+        let (refuse, refused) = B::Channels::channel(Capacity::Unbounded);
+        let _test_gone = B::Channels::try_send(&self.refuse, refuse);
+        LossyStore {
+            store: MemoryStore::default(),
+            refused,
+            refusing: false,
+        }
+    }
+}
+
+/// What lets one save held by a [`GatedStore`] through.
+pub type Release<B> = <<B as Binding>::Channels as Channels>::Sender<()>;
+
+/// A store for the reminder grains of a tower that takes requests side by
+/// side, as one in front of a remote database does, and holds each save of
+/// the table of bell [`HELD`] until the test lets it through with what the
+/// store sent it. It keeps nothing: it is for reminder grains that never
+/// retire.
+#[derive(LocalDispatch)]
+#[dispatch(reads)]
+pub struct GatedStore<B: Binding> {
+    held: <B::Channels as Channels>::Sender<Release<B>>,
+}
+
+impl<B: Binding> fmt::Debug for GatedStore<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GatedStore")
+    }
+}
+
+impl<B: Binding> Grain for GatedStore<B> {
+    type Interface = StoreApi<BellReminders>;
+    type Error = Infallible;
+}
+
+impl<B: Binding> Pinned for GatedStore<B> {}
+
+impl<B: Binding, C> LocalQuery<Load<BellReminders>, C> for GatedStore<B> {
+    fn query(
+        &self,
+        _: Load<BellReminders>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<(BellReminders, ETag)>, Infallible>> {
+        ready(Ok(None))
+    }
+}
+
+impl<B: Binding, C> LocalQuery<Clear<BellReminders>, C> for GatedStore<B> {
+    fn query(
+        &self,
+        _: Clear<BellReminders>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> {
+        ready(Ok(Ok(())))
+    }
+}
+
+impl<B, C> LocalQuery<Save<BellReminders>, C> for GatedStore<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<BellReminders>>,
+{
+    async fn query(
+        &self,
+        Save { grain, .. }: Save<BellReminders>,
+        cx: &mut C,
+    ) -> Result<Saved<BellReminders>, Infallible> {
+        if *cx.id().key().key() == HELD {
+            let (release, mut released) = B::Channels::channel(Capacity::ONE);
+            let _test_gone = B::Channels::try_send(&self.held, release);
+            let _released_or_gone = B::Channels::recv(&mut released).await;
+        }
+        Ok(Saved {
+            grain,
+            outcome: Ok(ETag(1)),
+        })
+    }
+}
+
+/// Hands out a [`GatedStore`].
+struct GatedStores<B: Binding> {
+    held: <B::Channels as Channels>::Sender<Release<B>>,
+}
+
+impl<B: Binding> Stores<BellReminders> for GatedStores<B> {
+    type Grain = GatedStore<B>;
+
+    fn grain(&self) -> GatedStore<B> {
+        GatedStore {
+            held: self.held.clone(),
+        }
+    }
+}
+
 /// The silo the timer scenarios run.
 pub struct Tower<B: Binding> {
     binding: B,
@@ -403,6 +508,9 @@ const ATTEMPTS: u32 = 500;
 
 const BELL: u32 = 1;
 
+/// The bell whose reminder grain's saves a [`GatedStore`] holds.
+pub const HELD: u32 = 2;
+
 impl<B: Binding + SpawnLocal> Tower<B> {
     fn start(binding: B, idle: Option<Duration>) -> &'static Self {
         Self::start_with(
@@ -420,7 +528,14 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         clock: ClockConfig,
     ) -> &'static Self {
         let bells = HostConfig::builder().idle(idle).build();
-        Self::assembled(binding, bells, timers, clock, SiloConfig::default(), None)
+        Self::assembled(
+            binding,
+            bells,
+            timers,
+            clock,
+            SiloConfig::default(),
+            MemoryStores,
+        )
     }
 
     /// A tower whose bells' mailboxes hold `mailbox` requests, set up by
@@ -433,44 +548,45 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         silo: SiloConfig,
     ) -> &'static Self {
         let bells = HostConfig::builder().mailbox(mailbox).build();
-        Self::assembled(binding, bells, timers, clock, silo, None)
+        Self::assembled(binding, bells, timers, clock, silo, MemoryStores)
     }
 
     /// A tower whose reminder grains keep their tables in a [`LossyStore`],
     /// and what refuses or lets through that store's saves.
     fn start_lossy(binding: B, timers: &TimersConfig) -> (&'static Self, Refuse<B>) {
-        let (refuse, refused) = B::Channels::channel(Capacity::Unbounded);
-        let lossy = LossyStore {
-            store: MemoryStore::default(),
-            refused,
-            refusing: false,
+        let (refuse, mut refusing) = B::Channels::channel(Capacity::ONE);
+        let silo = Self::start_storing(binding, timers, LossyStores::<B> { refuse });
+        let Some(refuse) = B::Channels::try_recv(&mut refusing) else {
+            unreachable!("hosting the timers asks for their store");
         };
-        let bells = HostConfig::default();
-        let config = SiloConfig::default();
-        let silo = Self::assembled(
-            binding,
-            bells,
-            timers,
-            ClockConfig::default(),
-            config,
-            Some(lossy),
-        );
         (silo, refuse)
     }
 
-    fn assembled(
+    /// A tower whose reminder grains keep their tables in what `stores`
+    /// hands out.
+    fn start_storing<P, G>(binding: B, timers: &TimersConfig, stores: P) -> &'static Self
+    where
+        P: Stores<BellReminders, Grain = G>,
+        G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
+    {
+        let bells = HostConfig::default();
+        let clock = ClockConfig::default();
+        Self::assembled(binding, bells, timers, clock, SiloConfig::default(), stores)
+    }
+
+    fn assembled<P, G>(
         binding: B,
         bells: HostConfig,
         timers: &TimersConfig,
         clock: ClockConfig,
         config: SiloConfig,
-        lossy: Option<LossyStore<B>>,
-    ) -> &'static Self {
+        stores: P,
+    ) -> &'static Self
+    where
+        P: Stores<BellReminders, Grain = G>,
+        G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
+    {
         let mut boot = Boot::new();
-        let mut reminders = local::host_timers(&mut boot, *timers, MemoryStores);
-        if let Some(lossy) = lossy {
-            reminders.reminders.store = local::pin_all(&mut boot, HostConfig::default(), lossy);
-        }
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config,
@@ -482,7 +598,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
                 KitStore::<Bell>::default(),
             ),
             clock: local::clock(&mut boot, clock),
-            timers: reminders,
+            timers: local::host_timers(&mut boot, *timers, stores),
         }));
         assert!(
             boot.start(silo).is_ok(),
@@ -1202,6 +1318,37 @@ pub async fn periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period<
     silo.timer(BELL, "beat", Stop).await;
 }
 
+/// A start and a stop for one grain are answered while the store still holds
+/// the save of a start for another grain.
+pub async fn starts_do_not_wait_for_saves_of_other_grains<H: TimerHarness>(binding: H::Binding) {
+    let (held, mut saves) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let stores = GatedStores::<H::Binding> { held };
+    let silo = Tower::start_storing(binding, &TimersConfig::default(), stores);
+    let far = || Start::new(SETTLED * 100, None, Bell::mail(Strike { n: 1 }));
+    let timer = GrainId::<TimerApi<BellApi, BellMail>>::new((GrainId::new(HELD), "far"));
+    let Ok(waiting) = Client::new(silo).request_local(&timer, far()).await else {
+        unreachable!("the timer grain's mailbox is unbounded");
+    };
+    let Some(release) = <H::Binding as Binding>::Channels::recv(&mut saves).await else {
+        unreachable!("the store outlives the scenario");
+    };
+    assert_eq!(
+        silo.try_timer(BELL, "far", far()).await,
+        Ok(()),
+        "a start waited for the save of another grain's table"
+    );
+    assert_eq!(
+        silo.try_timer(BELL, "far", Stop).await,
+        Ok(()),
+        "a stop waited for the save of another grain's table"
+    );
+    assert!(
+        <H::Binding as Binding>::Channels::try_send(&release, ()).is_ok(),
+        "the held save ended by itself"
+    );
+    assert_eq!(waiting.reply().await, Ok(()));
+}
+
 /// Expands one `#[test]` per timer scenario for a [`TimerHarness`], and
 /// one ignored `#[test]` per open scenario, which fails today, with the
 /// reason it is open.
@@ -1235,6 +1382,7 @@ macro_rules! timer_tests {
             timers_started_again_while_a_firing_is_on_its_way_keep_their_schedule,
             outcomes_of_a_stopped_timer_do_not_end_its_successor,
             periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period,
+            starts_do_not_wait_for_saves_of_other_grains,
         );
         $crate::timer_tests!(@open $harness;);
     };

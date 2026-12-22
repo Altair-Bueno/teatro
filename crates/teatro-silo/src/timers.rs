@@ -770,6 +770,13 @@ where
 /// reminder grain did not keep, or whose request this silo cannot encode
 /// for another silo holding the reminder grain, is answered with no reply.
 ///
+/// It takes starts and stops in read turns, side by side, so none waits
+/// until the reminder grain of another target answered. They keep no order
+/// among themselves: await a start before stopping its timer. A stop sent
+/// while the start is on its way may be taken first, as it is when the
+/// reminder grain lives on another silo, to which a start takes one step
+/// more, and the timer then stays.
+///
 /// It stays because grains reach their timers through
 /// [`LocalSetTimer`](teatro::system::LocalSetTimer), a capability of their
 /// context that calls a grain pinned on their silo, and because a typed
@@ -781,6 +788,7 @@ where
 /// [`shared::host_timers`](crate::shared::host_timers) for all keys.
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
+#[dispatch(reads)]
 pub struct Timers<I: GrainInterface, Q> {
     config: TimersConfig,
     requests: PhantomData<fn() -> (I, Q)>,
@@ -873,6 +881,7 @@ macro_rules! flavor {
     (
         $flavor:ident,
         $handle:ident,
+        $query:ident,
         $task:ty,
         $kind:ty,
         $request:ident,
@@ -1219,7 +1228,7 @@ macro_rules! flavor {
                 }
             }
 
-            impl<S, I, Q> teatro::$handle<Start<I, Q>, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
+            impl<S, I, Q> teatro::$query<Start<I, Q>, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
             where
                 S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
                 I: GrainInterface<Key: Hash>,
@@ -1232,8 +1241,8 @@ macro_rules! flavor {
                 Implemented<I, S>: From<Q>,
                 $($front)*
             {
-                fn handle(
-                    &mut self,
+                fn query(
+                    &self,
                     start: Start<I, Q>,
                     cx: &mut Cx<S, TimerApi<I, Q>>,
                 ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
@@ -1242,7 +1251,7 @@ macro_rules! flavor {
                 }
             }
 
-            impl<S, I, Q> teatro::$handle<Stop, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
+            impl<S, I, Q> teatro::$query<Stop, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
             where
                 S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
                 I: GrainInterface<Key: Hash>,
@@ -1255,8 +1264,8 @@ macro_rules! flavor {
                 Implemented<I, S>: From<Q>,
                 $($front)*
             {
-                fn handle(
-                    &mut self,
+                fn query(
+                    &self,
                     Stop: Stop,
                     cx: &mut Cx<S, TimerApi<I, Q>>,
                 ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
@@ -1374,6 +1383,7 @@ macro_rules! flavor {
 flavor!(
     local,
     LocalHandle,
+    LocalQuery,
     crate::binding::LocalTask,
     crate::clock::Local,
     request_local,
@@ -1388,6 +1398,7 @@ flavor!(
 flavor!(
     shared,
     Handle,
+    Query,
     crate::binding::SendTask,
     crate::clock::Shared,
     request,
