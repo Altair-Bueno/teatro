@@ -4027,7 +4027,6 @@ dependencies = [
  "embassy-time",
  "futures-executor",
  "futures-util",
- "getrandom 0.4.4",
  "hashbrown 0.17.2",
  "send_wrapper",
  "teatro",

@@ -1,32 +1,30 @@
 //! The sleeps of the binding, which the task driving a silo keeps.
 
-#![expect(clippy::unwrap_used, reason = "the pool outlives its spawner")]
-
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::future::Future;
 use core::future::poll_fn;
-use core::iter;
+use core::future::ready;
 use core::pin::pin;
 use core::task::Context;
-use core::task::Poll;
 use core::time::Duration;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 
-use futures_executor::LocalPool;
-use futures_util::StreamExt as _;
 use futures_util::future::Either;
 use futures_util::future::join_all;
 use futures_util::future::select;
-use futures_util::stream::FuturesUnordered;
 use futures_util::task::ArcWake;
-use futures_util::task::LocalSpawnExt as _;
 use futures_util::task::waker;
 use teatro_embassy::Embassy;
+use teatro_embassy::EmbassyChannels;
 use teatro_embassy::drive;
 use teatro_silo::Binding as _;
+use teatro_silo::Capacity;
+use teatro_silo::Channels as _;
+
+use crate::clock;
 
 /// The driving task takes in four sleeps at a time.
 type Small = Embassy<4, 4>;
@@ -35,28 +33,21 @@ const SHORT: Duration = Duration::from_millis(5);
 /// Longer than any of these tests, unless what it guards is broken.
 const LONG: Duration = Duration::from_secs(30);
 
-/// Runs `test` next to the driving task, polled only when it is woken, and
-/// returns how often the driving task was polled.
+/// Runs `test` next to the driving task, and returns how often that was
+/// polled.
 fn run<const T: usize, F>(test: impl FnOnce(Embassy<4, T>) -> F) -> usize
 where
     F: Future<Output = ()> + 'static,
 {
     let (binding, tasks) = Embassy::new();
     let (polled, polls) = mpsc::channel();
-    let mut pool = LocalPool::new();
     let mut driving = Box::pin(drive(tasks));
     let counted = poll_fn(move |cx| {
         let _ended = polled.send(());
         driving.as_mut().poll(cx).map(|never| match never {})
     });
-    pool.spawner().spawn_local(counted).unwrap();
-    pool.run_until(alone(test(binding)).next());
+    clock::run_beside(counted, test(binding));
     polls.try_iter().count()
-}
-
-/// `task` with a waker of its own, so that waking another does not poll it.
-fn alone<T: Future>(task: T) -> FuturesUnordered<T> {
-    iter::once(task).collect()
 }
 
 /// Reports when the last of its wakers is dropped.
@@ -76,10 +67,13 @@ impl Drop for Forgotten {
 fn poll_elsewhere(sleep: impl Future<Output = ()>) -> Receiver<()> {
     let (forgotten, forgets) = mpsc::channel();
     let waker = waker(Arc::new(Forgotten(forgotten)));
-    let _pending = pin!(sleep).poll(&mut Context::from_waker(&waker));
+    let polled = pin!(sleep).poll(&mut Context::from_waker(&waker));
+    assert!(polled.is_pending());
     forgets
 }
 
+/// The driving task looks for dropped sleeps once it keeps one more than
+/// twice those that lived at its last look, two here at most.
 #[test]
 fn dropped_sleeps_are_forgotten_before_their_deadline() {
     run(|binding: Small| async move {
@@ -89,11 +83,11 @@ fn dropped_sleeps_are_forgotten_before_their_deadline() {
         let mut kept = Vec::new();
         for _ in 0..1000 {
             kept.push(poll_elsewhere(binding.sleep(LONG)));
-            binding.sleep(Duration::from_micros(1)).await;
+            binding.sleep(Duration::from_millis(1)).await;
         }
         let kept = kept.iter().filter(|kept| kept.try_recv().is_err());
         let kept = kept.count();
-        assert!(kept < 10, "{kept} dropped sleeps are kept");
+        assert!(kept <= 5, "{kept} dropped sleeps are kept");
     });
 }
 
@@ -107,15 +101,14 @@ fn many_sleeps_end_on_time_without_a_busy_loop() {
         let sleeps = (1..=MANY).rev().map(|n| {
             let (binding, polled) = (binding.clone(), polled.clone());
             async move {
-                let wait = SHORT + Duration::from_micros(10) * u32::try_from(n).unwrap();
-                let due = binding.now() + wait;
+                let wait = Duration::from_millis(u64::try_from(n).unwrap());
                 let mut sleep = pin!(binding.sleep(wait));
                 poll_fn(|cx| {
                     let _counted = polled.send(());
                     sleep.as_mut().poll(cx)
                 })
                 .await;
-                assert!(binding.now() >= due, "sleep {n} ended early");
+                assert_eq!(binding.now(), wait);
             }
         });
         join_all(sleeps).await;
@@ -131,22 +124,22 @@ fn a_sleep_moved_to_another_task_ends_there() {
         let mut sleep = binding.sleep(SHORT);
         let _forgets = poll_elsewhere(&mut sleep);
         sleep.await;
+        assert_eq!(binding.now(), SHORT);
     });
 }
 
 #[test]
 fn sleeps_end_on_time_when_the_tasks_of_others_are_dropped() {
     run(|binding: Small| async move {
-        let started = binding.now();
         let (before, after) = (binding.sleep(SHORT), binding.sleep(SHORT * 3));
         let (mut before, mut after) = (pin!(before), pin!(after));
-        let _pending = select(&mut before, core::future::ready(())).await;
+        let _pending = select(&mut before, ready(())).await;
         let _forgets = poll_elsewhere(binding.sleep(SHORT * 2));
-        let _pending = select(&mut after, core::future::ready(())).await;
+        let _pending = select(&mut after, ready(())).await;
         before.await;
-        assert!(binding.now() >= started + SHORT);
+        assert_eq!(binding.now(), SHORT);
         after.await;
-        assert!(binding.now() >= started + SHORT * 3);
+        assert_eq!(binding.now(), SHORT * 3);
     });
 }
 
@@ -159,27 +152,41 @@ fn a_sleep_earlier_than_those_waiting_ends_first() {
             binding.sleep(SHORT).await;
         };
         assert!(matches!(select(long, pin!(short)).await, Either::Right(_)));
+        assert_eq!(binding.now(), SHORT * 2);
     });
 }
 
-/// Sleeps of tasks beside the driving one, five times as many as the
-/// binding has room to take in and to wake at once.
+/// Far more sleeps than the driving task takes in at a time. It is polled
+/// at most twice for each time it takes in as many as it has room for: to
+/// do so, and once more for what woke it meanwhile.
 #[test]
 fn sleeps_that_found_no_room_to_ask_all_end() {
-    run(|binding: Small| async move {
-        join_all((0..40).map(|_| binding.sleep(SHORT))).await;
+    const MANY: usize = 400;
+    const ROOM: usize = 4;
+    let driven = run(|binding: Embassy<4, ROOM>| async move {
+        join_all((0..MANY).map(|_| binding.sleep(SHORT))).await;
+        assert_eq!(binding.now(), SHORT);
     });
+    let bound = 2 * MANY / ROOM;
+    assert!(driven <= bound, "their driver was polled {driven} times");
 }
 
 /// A sleep polled before the driving task first runs ends once it does.
 #[test]
 fn a_sleep_that_asked_before_the_driving_task_runs_ends() {
     let (binding, tasks) = Small::new();
-    let mut pool = LocalPool::new();
-    let mut sleep = alone(binding.sleep(SHORT));
-    let _pending = pool.run_until(poll_fn(|cx| Poll::Ready(sleep.poll_next_unpin(cx))));
-    pool.spawner()
-        .spawn_local(async move { drive(tasks).await })
-        .unwrap();
-    pool.run_until(sleep.next());
+    let (start, mut started) = EmbassyChannels::<4>::channel(Capacity::ONE);
+    let driving = async move {
+        assert_eq!(EmbassyChannels::recv(&mut started).await, Some(()));
+        drive(tasks).await;
+    };
+    clock::run_beside(driving, async move {
+        let sleep = pin!(binding.sleep(SHORT));
+        let Either::Right(((), sleep)) = select(sleep, ready(())).await else {
+            panic!("the sleep ended at once");
+        };
+        assert!(EmbassyChannels::try_send(&start, ()).is_ok());
+        sleep.await;
+        assert_eq!(binding.now(), SHORT);
+    });
 }

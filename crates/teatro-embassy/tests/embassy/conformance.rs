@@ -1,5 +1,6 @@
-//! The conformance suite on the embassy binding, with the driver polled by
-//! a plain `block_on` next to each scenario.
+//! The conformance suite on the embassy binding, with the driver polled next
+//! to each scenario by a plain pool of futures, on the test [`clock`], which
+//! only moves when every task waits.
 //!
 //! The scenarios send bursts of 20 requests to queues they leave
 //! unbounded, and start 20 activations at once, which the binding caps at
@@ -7,13 +8,10 @@
 //! them.
 
 use core::future::Future;
-use core::pin::pin;
 
-use futures_executor::block_on;
-use futures_util::future::Either;
-use futures_util::future::select;
 use teatro_embassy::Embassy;
-use teatro_embassy::drive;
+
+use crate::clock;
 
 /// Channel and task queue capacity above the suite's largest burst.
 const SUITE_CAPACITY: usize = 64;
@@ -24,10 +22,7 @@ impl teatro_silo::conformance::Harness for Harness {
     type Binding = Embassy<SUITE_CAPACITY, SUITE_CAPACITY>;
 
     fn seed() -> teatro_silo::Seed {
-        let mut key = [0; 16];
-        let filled = getrandom::fill(&mut key);
-        assert!(filled.is_ok(), "no random seed: {filled:?}");
-        teatro_silo::Seed::from_bytes(key)
+        teatro_silo::Seed::from_bytes([0x7e; 16])
     }
 
     fn run<F, T>(test: F)
@@ -36,15 +31,13 @@ impl teatro_silo::conformance::Harness for Harness {
         T: Future<Output = ()> + 'static,
     {
         let (binding, tasks) = Embassy::new();
-        let test = pin!(test(binding));
-        match block_on(select(test, pin!(drive(tasks)))) {
-            Either::Left(((), _)) => {}
-            Either::Right((never, _)) => match never {},
-        }
+        clock::run(tasks, test(binding));
     }
 }
 
-impl teatro_silo::conformance::timers::TimerHarness for Harness {}
+impl teatro_silo::conformance::timers::TimerHarness for Harness {
+    const EXACT_CLOCK: bool = true;
+}
 
 teatro_silo::conformance_tests!(Harness);
 
