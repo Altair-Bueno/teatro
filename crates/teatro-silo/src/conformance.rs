@@ -3260,6 +3260,9 @@ pub trait KitClaimsApi {
     fn renewals(_: Renewals);
     #[accepts]
     #[local]
+    fn advertises(_: Advertises);
+    #[accepts]
+    #[local]
     fn join(_: Join);
     #[accepts]
     #[local]
@@ -3364,6 +3367,15 @@ pub struct Unanswered(pub KitPeer);
 impl Message for Unanswered {
     const NAME: &'static str = "kit.claims.unanswered";
     type Reply = usize;
+}
+
+/// Whether the silo `0` advertises the interface `1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Advertises(pub KitPeer, pub Fingerprint);
+
+impl Message for Advertises {
+    const NAME: &'static str = "kit.claims.advertises";
+    type Reply = bool;
 }
 
 /// How often the lease of the silo `0` was renewed since it last ended.
@@ -3923,6 +3935,20 @@ duplicate! {
             _: &mut C,
         ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
             ready(Ok(self.sought.iter().filter(|sought| **sought == key).count()))
+        }
+    }
+
+    impl<C> handle_trait<Advertises, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Advertises(silo, interface): Advertises,
+            _: &mut C,
+        ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
+            let advertises = self
+                .advertised
+                .iter()
+                .any(|(at, _, peer, _)| *at == interface && *peer == silo);
+            ready(Ok(advertises))
         }
     }
 
@@ -9065,6 +9091,12 @@ pub async fn timers_armed_as_their_silo_drains_fire_once<H: Harness>(binding: H:
         ClusterConfig::default(),
     );
     let (left, right) = (Client::new(left), Client::new(right));
+    let reminders = Fingerprint::interface::<CounterReminders>();
+    let taking_over = eventually(&binding, || async {
+        directory(left, Advertises(LEFT, reminders)).await == Ok(true)
+    })
+    .await;
+    assert!(taking_over, "the other silo never advertised its reminders");
     time(right, 204, "warm", adding(TIMER_PERIOD * 300, None, 1)).await;
     let due = TIMER_PERIOD * 30;
     join(
