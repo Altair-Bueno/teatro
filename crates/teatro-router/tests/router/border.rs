@@ -80,7 +80,7 @@ fn refused(refusal: Refusal) -> Answer {
 }
 
 /// Wait until the counters saw `name`, and hand back what they saw.
-async fn until_seen(border: &mut Started, name: &str) -> Vec<(u32, &'static str)> {
+pub(crate) async fn until_seen(border: &mut Started, name: &str) -> Vec<(u32, &'static str)> {
     let mut seen = Vec::new();
     for _ in 0..1000 {
         seen.extend(border.seen());
@@ -669,6 +669,32 @@ async fn an_authoriser_that_never_answers_denies() {
         Some(refused(Refusal::Denied))
     );
     assert_eq!(border.seen(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_waiting_for_a_decision_is_not_idle() {
+    let idle = Duration::from_millis(1);
+    let config = RouterConfig::builder()
+        .session_shards(NonZeroU16::MIN)
+        .session_idle(idle)
+        .build();
+    let border = start(config, |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), table()),
+            shared::pin_all(boot, HostConfig::default(), Mute),
+        )
+    });
+    let held = border.post("a", Some("alice"), call(7, &Get)).await;
+    tokio::time::sleep(idle * 2).await;
+    assert_eq!(
+        border.submit("nobody", None, call(7, &Get)).await,
+        Some(refused(Refusal::Closed))
+    );
+    assert_eq!(
+        recv(held).await,
+        Some(refused(Refusal::Denied)),
+        "the session was dropped with the frame it held"
+    );
 }
 
 #[tokio::test(start_paused = true)]

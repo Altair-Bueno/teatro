@@ -438,6 +438,14 @@ impl<K: Channels> Session<K> {
                 .is_none_or(|until| now < until.saturating_add(grace))
     }
 
+    /// Whether a frame or a refresh of the session waits for a plug.
+    fn waits(&self) -> bool {
+        let undecided = |known: &Known<K>| matches!(known, Known::Asking { .. });
+        !self.asking.is_empty()
+            || !self.refreshing.is_empty()
+            || self.decisions.values().any(undecided)
+    }
+
     /// Refuse every frame the session holds.
     fn refuse_held(&mut self, refusal: Refusal) {
         for (_, known) in self.decisions.drain() {
@@ -648,9 +656,7 @@ where
         );
         self.shard.sweep = now.saturating_add(idle);
         self.shard.open.retain(|_, session| {
-            let quiet = session.pending.is_empty()
-                && session.asking.is_empty()
-                && session.refreshing.is_empty();
+            let quiet = session.pending.is_empty() && !session.waits();
             let idle = quiet && !session.retired && now >= session.used.saturating_add(idle);
             let expired = session.expired(now, grace);
             if expired {
