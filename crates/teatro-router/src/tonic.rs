@@ -118,7 +118,16 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// | a one-way message undelivered | it is reported [lost](teatro::system::Loss::Lost), since it may still arrive |
 ///
 /// The caller cannot tell one refusal from another. Its silo's link logs which
-/// it was, in one word.
+/// it was, in one word, except for a `call_into`, whose refusal the border
+/// answers with a failed outcome.
+///
+/// The request of a `call_into` has no limit of its own at the peer's silo,
+/// so that an outcome made after the message's time to live still finds its
+/// way. A connection that breaks, or a status that is not the router's, ends
+/// without an outcome: the grain hears nothing, and the peer silo's
+/// [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
+/// message. A border that never answers holds such a message's place among
+/// those on their way to it.
 ///
 /// # Stopping
 ///

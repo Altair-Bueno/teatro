@@ -55,9 +55,10 @@ pub struct RouterConfig {
     pub pending_per_session: Capacity,
     /// Frames of one session held while its credentials are being
     /// authenticated. Beyond it, they are refused as busy. By default as many
-    /// as a silo outside sends at once
+    /// as the one-way messages a silo outside sends at once
     /// ([`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight)), so
-    /// that its first messages are not.
+    /// that its first ones are not. `in_flight` does not bound calls: a peer
+    /// that starts more than this at once on a new session has some refused.
     #[builder(default = Capacity::from_const(64))]
     pub admission_backlog: Capacity,
     /// Frames of one session held while the authorisation plug decides
