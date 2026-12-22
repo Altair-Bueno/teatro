@@ -19,16 +19,17 @@ A message to a full grain on another silo waits on the sender's silo, as it woul
 
 ## What each receipt means
 
-| What the silo asked finds                                                                                                                              | Receipt                                                     | What the sender's silo does                                 |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- | ----------------------------------------------------------- |
-| mailbox open, no room                                                                                                                                  | "full" (new)                                                | queues the message                                          |
-| mailbox closed as its activation ended                                                                                                                 | none yet                                                    | nothing: the grain's silo looks the grain up again          |
-| a fence or a drain                                                                                                                                     | `Declined::Fenced`                                          | sends it again once that is over, as today                  |
-| it cannot take the grain: not hosted, placement forbids it, no activation started, its pinned grain is gone, or `SiloConfig::resolve_attempts` ran out | `Declined::Busy`                                            | the call ends as `Refused`, the one-way message is reported |
-| its ingress is full                                                                                                                                    | `Declined::Busy`                                            | the same                                                    |
-| the grain lives on a third silo, to which it sends the message on                                                                                      | taken, as soon as its ingress holds the frame with a `Hold` | nothing more: the silo asked answers for the message now    |
+| What the silo asked finds                                                                                                                              | Receipt                                                                                           | What the sender's silo does                                 |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| mailbox open, no room                                                                                                                                  | "full" (new)                                                                                      | queues the message                                          |
+| mailbox closed as its activation ended                                                                                                                 | none yet                                                                                          | nothing: the grain's silo looks the grain up again          |
+| a fence or a drain                                                                                                                                     | `Declined::Fenced`                                                                                | sends it again once that is over, as today                  |
+| it cannot take the grain: not hosted, placement forbids it, no activation started, its pinned grain is gone, or `SiloConfig::resolve_attempts` ran out | `Declined::Busy`                                                                                  | the call ends as `Refused`, the one-way message is reported |
+| its ingress is full, for a call                                                                                                                        | `Declined::Busy`                                                                                  | the call ends as `Refused`                                  |
+| its ingress is full, for a one-way message                                                                                                             | none until the ingress has room, and `Declined::Busy` if that takes until the message's time ends | waits for the receipt, then as above                        |
+| the grain lives on a third silo, to which it sends the message on                                                                                      | taken, as soon as its ingress holds the frame with a `Hold`                                       | nothing more: the silo asked answers for the message now    |
 
-The last row differs from today, where that silo answers only once its own link took the frame. If it queued the message first, the sender's `in_flight` places would fill up. Item 115 is changing what counts towards `resolve_attempts`.
+The last row differs from today, where that silo answers only once its own link took the frame. If it queued the message first, the sender's `in_flight` places would fill up.
 
 `Refusal::Refused` in `delivery.rs` stands for the first and the fourth row today, a closed mailbox included, and has to be split.
 
@@ -37,8 +38,8 @@ The last row differs from today, where that silo answers only once its own link 
 - **Nothing runs twice.** Only a receipt that proves a message was not queued lets it be sent again. The calls grain alone says how a call ended: a caller whose timeout ends asks it, hears `Refused` if the call is waiting and `NoReply` if it is away, and the call is then forgotten. One forgotten gets no turn, and is dropped if it comes back.
 - **At most `W` offered messages of one silo wait at a full grain's silo**, even over a link that loses receipts. An offer of unknown fate frees its turn only once its leave has ended; one that certainly never arrived frees it at once. A queue is dropped only when nothing waits in it and none of its turns is out. A leave starts as the message arrives, so the bound may be passed for as long as the message travelled.
 - **After a crash of the grain's silo, a queue may stand still** until the leaves of its lost offers end. Those calls end as `NoReply`, since they may have run, and what runs out of time meanwhile ends as `Refused`.
-- **A queue holds up only senders of its grain.** A message given back frees its `in_flight` place, and an offer takes a turn of its grain's queue instead of one. Two full grains calling each other, or a grain calling itself through another silo, wait until their deadlines, as on one silo.
-- **Links must not let withheld receipts hold up other frames.** A link keeps reading while receipts are withheld, so no limit on what it takes in may count a frame until its receipt: offers could use it up and keep replies from being read.
+- **A queue holds up only senders of its grain**, as long as the ingress of the grain's silo is not full. A message given back frees its `in_flight` place, and an offer takes a turn of its grain's queue instead of one. Two full grains calling each other, or a grain calling itself through another silo, wait until their deadlines, as on one silo.
+- **Links must not let withheld receipts hold up other frames.** A link keeps reading while receipts are withheld, so no limit that stops it from reading may count a frame until its receipt: offers could use it up and keep replies from being read.
 - **Replies and outcomes never queue.** A full grain's silo lets an outcome wait for room and withholds its receipt, as today, and never answers it with "full".
 - **A one-way message is always held by something a drain of the sender's silo waits for** (item 83): its `in_flight` place, the `Hold` of the ingress, or its turn as an offer. The ingress holds one given back before its place or turn is freed, and lets go of it only once it has a turn. A drain waits for offers as for places, until their fate is known or their loss was told.
 - **A waiting call is never dropped without an answer** while its silo runs, also when a drain ends: its caller may be on another silo. When a drain's window passes first, `Drained::cut_short` tells, as for any message waiting to be sent again.
@@ -69,11 +70,14 @@ Each ends at its deadline at the latest. Later messages stay with their senders,
 
 ## What bounds a silo's frames from its peers
 
-**The limit must come back with this work, for every link alike.** The owner's rule is that a full ingress refuses, but today nothing limits the frames a silo holds between reading them and their receipt: `ClusterConfig::ingress_mailbox` counts them only until the ingress read them, and teatro-nats lost its own limit, as one that stops the listener also stops replies. So the ingress has to count the requests of peers it holds, among them offers, calls whose grain is still activating and messages it sends on, in a setting that is documented by what it costs.
+**A limit must come back with this work, for every link alike.** The owner's rule is that a full ingress refuses, but a silo sets no limit today on the requests it holds between reading them and their receipt: `ClusterConfig::ingress_mailbox` counts them only until the ingress read them. One-way messages are limited by each sender's `ClusterConfig::in_flight` alone. So the ingress has to count what it holds until the receipt, or until it left again if this silo sends it on, in a setting documented by what it costs: first attempts, among them calls whose grain is still activating, offers, outcomes that wait for room, and messages it sends on. At the limit:
 
-- Past the limit it refuses a call at once with `Declined::Busy`. A one-way message must not be lost for it, so its receipt has to say that it was not taken, and its sender's silo keeps it and offers it later.
-- It refuses, and never stops reading. Replies are never refused, nor held up.
-- Outcomes that wait for room count too, but refusing one would lose it. How they are bounded is for the build to settle.
+- **A call is refused** at once with `Declined::Busy`, an offered one too.
+- **A one-way message or an outcome waits unread**, its receipt withheld, as in the overflow of a full mailbox today, and is read once the silo holds fewer. Nothing is given back, so nothing has to be woken elsewhere. One-way messages that wait there keep their `in_flight` places or their turns, which bounds them; outcomes are bounded only by the `call_into` this silo's grains made.
+- **Replies and `Moved` notices** are neither counted nor held up: they must not wait behind requests, so they need a way into the ingress of their own.
+- **The link keeps reading.**
+
+Offers of many full grains can use the limit up, and then idle grains of that silo are refused calls as well. That is meant: the silo is full then, and not only a grain of it. A grain that is full alone never does it, as long as the limit is above `W` times the number of sending silos.
 
 ## What senders hear
 
@@ -105,7 +109,7 @@ These hold on tokio and on embassy, each as a conformance scenario unless anothe
 - a call whose timeout ends just as it is offered, delivered at home, or sent again after a fence is never `Refused` and then run;
 - a call to a grain that the other silo does not host, or cannot start, is refused at once and not sent again;
 - a call without a TTL that a second silo sent on waits there, and its caller hears `Refused` before its own timeout;
-- calls and one-way messages to an idle grain are not held up by a full one on the same peer;
+- calls and one-way messages to an idle grain are not held up by a full one on the same peer, whose ingress is not full;
 - one-way senders wait once the queue exists, and nothing given back is lost;
 - two full grains calling each other, and a grain calling itself through another silo, end at their deadlines;
 - waiting messages follow a grain that moved, was drained or was fenced;
@@ -120,5 +124,5 @@ These hold on tokio and on embassy, each as a conformance scenario unless anothe
 - a caller that gave up is not served;
 - offers get their turn among local senders to a full grain, on tokio only;
 - a full ingress still refuses a call at once;
-- requests from peers that a silo holds stay within the limit of its ingress, for each kind the section above names, and beyond it calls are refused, one-way messages arrive later and replies still pass;
+- requests from peers that a silo holds stay within the limit of its ingress, for each kind "What bounds a silo's frames from its peers" names, and at the limit calls are refused, one-way messages arrive later and replies still pass;
 - a sender's shorter wait for room ends in `Refused` at that time.
