@@ -21,38 +21,22 @@ pub(crate) enum Handed {
 /// A place a request holds, or is about to be granted, among the requests
 /// on their way to a peer. Dropping it gives the place back, unless the
 /// request was handed to a link, whose answer gives it back unless the link
-/// took the request, which gives it back once the peer answered. The grant
-/// carries a `T`: an empty reply for a request, the correlation id for a
-/// call.
-pub(crate) struct Place<
-    S: crate::binding::Silo,
-    T: 'static = Result<crate::host::Reply, teatro::NoReply>,
-> {
+/// took the request, which gives it back once the peer answered.
+pub(crate) struct Place<S: crate::binding::Silo> {
     silo: &'static S,
     peer: Option<crate::cluster::PeerOf<S>>,
-    grant: Option<<crate::host::ChannelsOf<S> as crate::binding::Channels>::Receiver<T>>,
+    grant: Option<crate::host::ReplyReceiver<S>>,
 }
 
-impl<S: crate::binding::Silo, T: 'static> Place<S, T> {
+impl<S: crate::binding::Silo> Place<S> {
     /// The request is handed to a link: the peer whose place the link's
     /// answer gives back.
     fn hand(mut self) -> Option<crate::cluster::PeerOf<S>> {
         self.peer.take()
     }
-
-    /// The place, granted: what its grant carried, and the place, which no
-    /// longer waits for one.
-    fn seated(mut self, carried: T) -> (Place<S>, T) {
-        let place = Place {
-            silo: self.silo,
-            peer: self.peer.take(),
-            grant: None,
-        };
-        (place, carried)
-    }
 }
 
-impl<S: crate::binding::Silo, T: 'static> Drop for Place<S, T> {
+impl<S: crate::binding::Silo> Drop for Place<S> {
     fn drop(&mut self) {
         use crate::binding::Channels as _;
         let Some(peer) = self.peer.take() else {
@@ -99,6 +83,9 @@ pub(crate) enum Patience {
     Wait,
     /// Hand the value back at once, with how long until the claims lapse.
     Refuse,
+    /// [`Refuse`](Self::Refuse), and hand the value back at once as well
+    /// when the grain's mailbox is full, rather than wait for room.
+    Hasty,
 }
 
 /// Wait until a fenced silo's claims lapsed `lapse_in` from now, or for
@@ -311,7 +298,9 @@ macro_rules! delivery {
             /// placement forbids it here, no activation could be started
             /// for it, or its mailbox stayed full; or when another silo
             /// holds the grain. While the silo is fenced, it waits as
-            /// `patience` says until then, or hands `value` back at once.
+            /// `patience` says until then, or hands `value` back at once;
+            /// a [hasty](Patience::Hasty) delivery waits for no room
+            /// either.
             #[expect(
                 clippy::too_many_arguments,
                 reason = "every argument is part of the delivery and none belongs with another"
@@ -347,6 +336,13 @@ macro_rules! delivery {
                     return Err(Refusal::Refused(value));
                 };
                 let activator = match target {
+                    Either::Left(mailbox) if patience == Patience::Hasty => {
+                        let Some(permit) = ChannelsOf::<S>::try_reserve(&mailbox) else {
+                            return Err(Refusal::Refused(value));
+                        };
+                        ChannelsOf::<S>::send(permit, wrap(key, value));
+                        return Ok(());
+                    }
                     Either::Left(mailbox) => {
                         return offer(silo, mailbox, until, (key, value), |(key, value)| {
                             wrap(key, value)
@@ -363,7 +359,7 @@ macro_rules! delivery {
                     let mailbox = match resolved {
                         None => return Err(Refusal::Refused(value)),
                         Some(Resolved::Remote(peer)) => return Err(Refusal::Remote(peer, key, value)),
-                        Some(Resolved::Fenced(lapse_in)) if patience == Patience::Refuse => {
+                        Some(Resolved::Fenced(lapse_in)) if patience != Patience::Wait => {
                             return Err(Refusal::Fenced(lapse_in, key, value));
                         }
                         Some(Resolved::Fenced(lapse_in)) => {
@@ -378,6 +374,9 @@ macro_rules! delivery {
                     if let Some(permit) = ChannelsOf::<S>::try_reserve(&mailbox) {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
                         return Ok(());
+                    }
+                    if patience == Patience::Hasty {
+                        return Err(Refusal::Refused(value));
                     }
                     if let Some(permit) = reserve(silo, &mailbox, until).await {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
@@ -811,25 +810,25 @@ macro_rules! delivery {
                 )
                 .await
                 .ok()?;
-                seat(silo, place, until).await.and_then(|(place, granted)| granted.is_ok().then_some(place))
+                seat(silo, place, until).await
             }
 
-            /// Wait until `place` is granted, or until `until`, and hand
-            /// back what its grant carried. `None` when no grant came in
-            /// time, or the grant closed unheard.
-            async fn seat<S, T>(silo: &'static S, mut place: Place<S, T>, until: Duration) -> Option<(Place<S>, T)>
+            /// Wait until `place` is granted, or until `until`. `None` when
+            /// no grant came in time, or the grant closed unheard.
+            async fn seat<S>(silo: &'static S, mut place: Place<S>, until: Duration) -> Option<Place<S>>
             where
                 S: Silo,
-                T: 'static,
                 $($remote)*
             {
                 let wait = until.saturating_sub(silo.binding().now());
                 let timeout = silo.binding().sleep(wait);
                 let grant = place.grant.as_mut()?;
                 match select(ChannelsOf::<S>::recv(grant), pin!(timeout)).await {
-                    Either::Left((Some(carried), _)) => Some(place.seated(carried)),
-                    Either::Left((None, _)) | Either::Right(((), _)) => None,
+                    Either::Left((Some(Ok(_)), _)) => {}
+                    Either::Left((Some(Err(_)) | None, _)) | Either::Right(((), _)) => return None,
                 }
+                place.grant = None;
+                Some(place)
             }
 
             /// Give back the place a request took on its way to `peer`.
@@ -996,24 +995,22 @@ macro_rules! delivery {
                     return Offered::Failed((), sink);
                 }
                 let now = silo.binding().now();
-                let (kind, place) = match (sink.awaited(), terms.decode.or_else(|| sink.decoder())) {
-                    (None, _) => (Kind::Send, None),
+                let kind = match (sink.awaited(), terms.decode.or_else(|| sink.decoder())) {
+                    (None, _) => Kind::Send,
                     (Some(_), None) => return Offered::Failed((), sink),
                     (Some(reply), Some(decode)) => {
                         let until = until(silo, terms.deadline);
-                        let peer = boards(silo, Kind::Call(0)).then(|| peer.clone());
-                        let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
-                        let place = Place { silo, peer: peer.clone(), grant: Some(granted) };
-                        let expect = Expect::<S> { reply, decode, until, peer, grant };
+                        let (grant, mut granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+                        let expect = Expect::<S> { reply, decode, until, grant };
                         let expected =
                             to_pinned(silo, calls::<S>, (), expect, None, expected::<S>).await;
                         if expected.is_err() {
                             return Offered::Failed((), sink);
                         }
-                        let Some((place, id)) = seat(silo, place, until).await else {
+                        let Some(id) = ChannelsOf::<S>::recv(&mut granted).await else {
                             return Offered::Failed((), sink);
                         };
-                        (Kind::Call(id), Some(place))
+                        Kind::Call(id)
                     }
                 };
                 let frame = Frame {
@@ -1032,10 +1029,7 @@ macro_rules! delivery {
                     peer: None,
                 };
                 let until = until(silo, terms.deadline);
-                let handed = match place {
-                    Some(place) => depart(silo, peer, frame, terms.deadline, until, Some(place)).await,
-                    None => hand(silo, peer, frame, terms.deadline, until).await,
-                };
+                let handed = hand(silo, peer, frame, terms.deadline, until).await;
                 if handed == Handed::Taken {
                     sink.release();
                     return Offered::Sent;

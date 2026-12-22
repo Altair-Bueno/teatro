@@ -600,7 +600,9 @@ macro_rules! flavor {
             /// and any other waits for them to lapse, until its deadline.
             /// A frame whose grain this silo remembers on the silo it came
             /// from is not sent back there: this silo distrusts that
-            /// location and asks again where the grain lives.
+            /// location and asks again where the grain lives. A call from a
+            /// peer whose grain has no room is declined at once, unanswered,
+            /// and its caller's silo answers it with no reply.
             fn inbound<I, S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -631,7 +633,8 @@ macro_rules! flavor {
                     #[cfg(feature = "tracing")]
                     let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
                     let until = delivery::until(silo, deadline);
-                    let waits = retried || receipt.awaited().is_none();
+                    let (waits, call) = (retried || receipt.awaited().is_none(), matches!(header.kind, Kind::Call(_)));
+                    let hasty = !waits && call;
                     let mut fresh = header.hops > 0 || retried;
                     let mut key = key;
                     let mut value = (request, sink);
@@ -645,7 +648,7 @@ macro_rules! flavor {
                             value,
                             deadline,
                             fresh,
-                            crate::delivery::Patience::Refuse,
+                            if hasty { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse },
                             move |key, (request, sink)| {
                                 let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, deadline);
                                 #[cfg(feature = "tracing")]
@@ -703,10 +706,8 @@ macro_rules! flavor {
                                 }
                                 (at, value)
                             }
-                            delivery::Refusal::Refused(_)
-                                if receipt.awaited().is_some() && !matches!(header.kind, Kind::Call(_)) =>
-                            {
-                                return receipt.fail();
+                            delivery::Refusal::Refused((_, sink)) if receipt.awaited().is_some() && (hasty || !call) => {
+                                if hasty { sink.release(); } return receipt.fail();
                             }
                             delivery::Refusal::Refused(_) => {
                                 lose(silo, hooks, header, &origin, Loss::Refused);

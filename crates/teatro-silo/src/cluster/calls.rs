@@ -64,11 +64,9 @@ pub trait CallsApi<S: Silo> {
 /// A call is about to leave: its reply, decoded with `decode`, goes to
 /// `reply`, unless it arrives after `until`. `grant` hears the call's
 /// correlation id, drawn from the silo's seed and awaited by no other call,
-/// once the silo awaits the call and, when the call boards for `peer`, once
-/// it also took a place among the requests on their way there, as
-/// [`Board`] would; it closes unheard when the silo awaits too many calls
-/// already: that call must not leave. A caller that stops waiting closes
-/// `grant`, and the silo stops awaiting its call once it finds it closed.
+/// once the silo awaits the call; it closes unheard when the silo awaits
+/// too many calls already: that call must not leave. Calls take no place
+/// among the requests on their way to their peer.
 #[derive(Message)]
 #[message(name = "_teatro.calls.expect", reply = ())]
 pub struct Expect<S: Silo> {
@@ -78,11 +76,7 @@ pub struct Expect<S: Silo> {
     pub decode: Decoder<S>,
     /// When the caller stops waiting.
     pub until: Duration,
-    /// The peer the call goes to, when it takes a place among the requests
-    /// on their way there.
-    pub peer: Option<PeerOf<S>>,
-    /// Where the caller hears the call's correlation id once it is awaited,
-    /// and boarded.
+    /// Where the caller hears the call's correlation id once it is awaited.
     pub grant: IdSender<S>,
 }
 
@@ -90,7 +84,6 @@ impl<S: Silo> fmt::Debug for Expect<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Expect")
             .field("until", &self.until)
-            .field("peer", &self.peer)
             .finish_non_exhaustive()
     }
 }
@@ -153,35 +146,7 @@ pub(crate) type Landings<S> = <ChannelsOf<S> as Channels>::Receiver<PeerOf<S>>;
 /// place among them.
 struct Lane<S: Silo> {
     flying: usize,
-    waiting: VecDeque<Waiting<S>>,
-}
-
-/// A sender waiting for a place: one of a request, or one of a call the
-/// silo awaits as `id`.
-enum Waiting<S: Silo> {
-    Request(ReplySender<S>),
-    Call(u64, IdSender<S>),
-}
-
-impl<S: Silo> Waiting<S> {
-    /// Give the sender its place, and a call its id, unless the sender
-    /// stopped waiting.
-    fn granted(&self) -> bool {
-        match self {
-            Self::Request(grant) => {
-                ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(())))).is_ok()
-            }
-            Self::Call(id, grant) => ChannelsOf::<S>::try_send(grant, *id).is_ok(),
-        }
-    }
-
-    /// The call the silo awaits for the sender, if it sends one.
-    const fn call(&self) -> Option<u64> {
-        match self {
-            Self::Request(_) => None,
-            Self::Call(id, _) => Some(*id),
-        }
-    }
+    waiting: VecDeque<ReplySender<S>>,
 }
 
 struct Pending<S: Silo> {
@@ -244,22 +209,23 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    /// Give `waiting` a place among the requests on their way to `peer`, or
-    /// queue it for one. `false` when its sender stopped waiting.
-    fn board(&mut self, peer: PeerOf<S>, waiting: Waiting<S>) -> bool {
+    /// Give a place to `grant`, unless its sender stopped waiting.
+    fn granted(grant: &ReplySender<S>) -> bool {
+        ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(())))).is_ok()
+    }
+
+    /// Give `grant` a place among the requests on their way to `peer`, or
+    /// queue it for one.
+    fn board(&mut self, Board { peer, grant }: Board<S>) {
         let lane = self.lanes.entry(peer).or_insert_with(|| Lane {
             flying: 0,
             waiting: VecDeque::new(),
         });
         if self.flying >= self.room || self.in_flight.is_some_and(|most| lane.flying >= most) {
-            lane.waiting.push_back(waiting);
-            true
-        } else if waiting.granted() {
+            lane.waiting.push_back(grant);
+        } else if Self::granted(&grant) {
             lane.flying += 1;
             self.flying += 1;
-            true
-        } else {
-            false
         }
     }
 
@@ -275,12 +241,9 @@ impl<S: Silo> Calls<S> {
         let Some(lane) = self.lanes.get_mut(peer) else {
             return;
         };
-        while let Some(waiting) = lane.waiting.pop_front() {
-            if waiting.granted() {
+        while let Some(grant) = lane.waiting.pop_front() {
+            if Self::granted(&grant) {
                 return;
-            }
-            if let Some(id) = waiting.call() {
-                self.pending.remove(&id);
             }
         }
         lane.flying = lane.flying.saturating_sub(1);
@@ -302,14 +265,11 @@ impl<S: Silo> Calls<S> {
             if in_flight.is_some_and(|most| lane.flying >= most) {
                 continue;
             }
-            while let Some(waiting) = lane.waiting.pop_front() {
-                if waiting.granted() {
+            while let Some(grant) = lane.waiting.pop_front() {
+                if Self::granted(&grant) {
                     lane.flying += 1;
                     self.flying += 1;
                     return;
-                }
-                if let Some(id) = waiting.call() {
-                    self.pending.remove(&id);
                 }
             }
         }
@@ -340,7 +300,6 @@ impl<S: Silo> Calls<S> {
             reply,
             decode,
             until,
-            peer,
             grant,
         }: Expect<S>,
     ) {
@@ -358,11 +317,7 @@ impl<S: Silo> Calls<S> {
             return;
         }
         let id = self.mint();
-        let waiting = Waiting::Call(id, grant);
-        let awaited = match peer {
-            Some(peer) => self.board(peer, waiting),
-            None => waiting.granted(),
-        };
+        let awaited = ChannelsOf::<S>::try_send(&grant, id).is_ok();
         if awaited {
             self.pending.insert(
                 id,
@@ -432,11 +387,11 @@ macro_rules! handlers {
         {
             fn handle(
                 &mut self,
-                Board { peer, grant }: Board<S>,
+                msg: Board<S>,
                 _: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 self.absorb();
-                let _waiting = self.board(peer, Waiting::Request(grant));
+                self.board(msg);
                 ready(Ok(()))
             }
         }
@@ -502,7 +457,6 @@ mod tests {
     use crate::seed::Seed;
 
     const SEED: Seed = Seed::from_bytes([7; 16]);
-    const PEER: u8 = 2;
 
     /// Channels over tokio's, which need no runtime.
     struct Wires;
@@ -622,9 +576,8 @@ mod tests {
         (silo, calls)
     }
 
-    /// Register a call to `peer`, or to no peer in particular, and hand
-    /// back where its grant arrives.
-    fn expect(calls: &mut Calls<Probe>, silo: &'static Probe, peer: Option<u8>) -> Granted {
+    /// Register a call, and hand back where its grant arrives.
+    fn expect(calls: &mut Calls<Probe>, silo: &'static Probe) -> Granted {
         let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         calls.expect(
@@ -633,7 +586,6 @@ mod tests {
                 reply,
                 decode: |_, _| None,
                 until: Duration::MAX,
-                peer,
                 grant,
             },
         );
@@ -648,7 +600,7 @@ mod tests {
     fn call_ids_are_the_seeds_draws_in_order() {
         let (silo, mut calls) = calls();
         let ids: Vec<u64> = (0..3)
-            .map(|_| granted(&mut expect(&mut calls, silo, None)).unwrap())
+            .map(|_| granted(&mut expect(&mut calls, silo)).unwrap())
             .collect();
         let mut draws = SEED.draws(Domain::CallId);
         let expected: Vec<u64> = (0..3).map(|_| draws.draw()).collect();
@@ -659,9 +611,9 @@ mod tests {
     #[test]
     fn an_id_already_awaited_is_drawn_again() {
         let (silo, mut calls) = calls();
-        let first = granted(&mut expect(&mut calls, silo, None)).unwrap();
+        let first = granted(&mut expect(&mut calls, silo)).unwrap();
         calls.draws = SEED.draws(Domain::CallId);
-        let second = granted(&mut expect(&mut calls, silo, None)).unwrap();
+        let second = granted(&mut expect(&mut calls, silo)).unwrap();
         assert_ne!(first, second);
         assert_eq!(calls.pending.len(), 2);
     }
@@ -678,22 +630,9 @@ mod tests {
                 reply,
                 decode: |_, _| None,
                 until: Duration::MAX,
-                peer: None,
                 grant,
             },
         );
         assert!(calls.pending.is_empty());
-    }
-
-    #[test]
-    fn a_caller_that_gave_up_waiting_for_a_place_is_no_longer_awaited() {
-        let (silo, mut calls) = calls();
-        let first = granted(&mut expect(&mut calls, silo, Some(PEER))).unwrap();
-        let mut queued = expect(&mut calls, silo, Some(PEER));
-        assert_eq!(granted(&mut queued), None, "one call at a time travels");
-        assert_eq!(calls.pending.len(), 2);
-        drop(queued);
-        calls.land(&PEER);
-        assert_eq!(calls.pending.keys().copied().collect::<Vec<_>>(), [first]);
     }
 }

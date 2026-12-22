@@ -635,12 +635,13 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
 }
 
 /// Whether a frame of `kind` that `silo` sends takes a place among the
-/// requests on their way to its peer: requests do while the silo bounds
-/// them, answers never, so that no answer waits behind the requests a grain
+/// requests on their way to its peer: one-way requests do while the silo
+/// bounds them; calls never, as a peer with no room refuses them at once;
+/// answers never, so that no answer waits behind the requests a grain
 /// awaiting it holds up.
 pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
     use teatro::system::Kind;
-    matches!(kind, Kind::Send | Kind::Call(_))
+    matches!(kind, Kind::Send)
         && silo
             .network()
             .is_some_and(|network| network.in_flight.limit().is_some())

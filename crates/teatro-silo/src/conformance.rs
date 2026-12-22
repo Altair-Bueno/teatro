@@ -4731,7 +4731,8 @@ async fn settles_at<B: Binding>(binding: &B, client: Client<Kit<B>>, key: u32, t
 
 /// A call from another silo to a grain whose silo drains reaches the
 /// grain's next activation and gets its reply, and one-way messages sent
-/// meanwhile each arrive once, without waiting to ask again.
+/// meanwhile each arrive once, without waiting to ask again. The call takes
+/// no place, so it may overtake one-way messages sent before it.
 pub async fn calls_from_other_silos_during_a_drain_get_their_reply<H: Harness>(
     binding: H::Binding,
 ) {
@@ -4770,7 +4771,10 @@ pub async fn calls_from_other_silos_during_a_drain_get_their_reply<H: Harness>(
     .await;
     assert_eq!(reply(busy).await, Ok(()));
     assert_eq!(posted, QUEUED, "one-way messages were undelivered");
-    assert_eq!(called, Ok(5 + QUEUED + 1));
+    assert!(
+        called.is_ok_and(|count| (6..=5 + QUEUED + 1).contains(&count)),
+        "{called:?}"
+    );
     assert!(
         took < fenced_retry,
         "the senders waited {took:?} to ask again"
