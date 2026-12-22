@@ -16,9 +16,8 @@ Grain timers that survive idle retirement and drains. Built: the reminder grain 
 
 Names not in the code are proposed.
 
-1. **Lane 4: settle the retry settings** of `FiringConfig`, and what a drain does while the next silo's clock is full (item 51 of [backlog.md](../backlog.md)). Acknowledged firing itself is built.
-2. **Lane 5: durable timers.** An encoded table, a wall clock for deadlines (turso's `WallClock` is the model; store nanoseconds since the epoch; the epoch source is configurable; embassy without an RTC hosts only memory timers), and crash wake-up. Done when timers fire after their silo restarts (turso) and after it dies (shared store), and downtime produces one late firing each.
-3. **Lane 6: one API.** Remove `TimerApi`/`ReminderApi` duplication: the turso and NATS reminder backends, their files and streams, and teatro-test's separate timer support; port the example. Done when the example's tests pass on the one API.
+1. **Lane 5: durable timers.** An encoded table, a wall clock for deadlines (turso's `WallClock` is the model; store nanoseconds since the epoch; the epoch source is configurable; embassy without an RTC hosts only memory timers), and crash wake-up. Done when timers fire after their silo restarts (turso) and after it dies (shared store), and downtime produces one late firing each.
+2. **Lane 6: one API.** Remove `TimerApi`/`ReminderApi` duplication: the turso and NATS reminder backends, their files and streams, and teatro-test's separate timer support; port the example. Done when the example's tests pass on the one API.
 
 ## Crash wake-up options
 

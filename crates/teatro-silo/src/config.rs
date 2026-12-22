@@ -146,10 +146,12 @@ pub struct FiringConfig {
     /// delivered again. Each further time in a row that a firing is lost or
     /// its turn fails, the wait doubles, up to
     /// [`retry_max`](Self::retry_max). A firing that could not leave the
-    /// reminder grain, as when the mailbox of the timer's grain on the same
-    /// silo was full, always waits `retry_every`, a periodic timer's too, and
-    /// that one only until the next period's is due. The reminder grain never
-    /// waits for room in that mailbox, so this is how often it looks for some.
+    /// reminder grain always waits `retry_every`, a periodic timer's too, and
+    /// that one only until the next period's is due. That is so when the
+    /// mailbox of the timer's grain on the same silo was full, and also when
+    /// no silo was found to hold that grain: the reminder grain does not tell
+    /// the two apart. It never waits for room in that mailbox, so this is how
+    /// often it looks for some.
     /// It is also the longest a turn of the reminder grain waits to learn
     /// where the timer's grain lives.
     #[builder(default = Duration::from_secs(1))]

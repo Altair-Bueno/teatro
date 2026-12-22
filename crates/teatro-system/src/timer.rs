@@ -42,6 +42,10 @@ use teatro_core::runtime::Pick;
 /// that holds it; when no silo holds the grain, it is activated where the
 /// directory places it.
 ///
+/// A start is answered `Ok` once the timer is kept, whether or not a silo
+/// can hold the target grain. While none can, each firing fails to leave and
+/// is tried again.
+///
 /// Timers live where the silo's store for reminder grains keeps them: use
 /// [`ReminderApi`](crate::ReminderApi) for deliveries that must survive
 /// restarts. With a store of each silo's own, such as a memory store, the
