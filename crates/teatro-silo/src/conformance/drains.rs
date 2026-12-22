@@ -53,6 +53,7 @@ use super::tick;
 use super::time;
 use crate::Binding;
 use crate::Boot;
+use crate::Capacity;
 use crate::Channels;
 use crate::Client;
 use crate::ClusterConfig;
@@ -68,7 +69,6 @@ use crate::Silo;
 use crate::SiloConfig;
 use crate::SpawnLocal;
 use crate::Standalone;
-use crate::binding::Capacity;
 use crate::local;
 
 /// Suite message `kit.quay.moor`: tell the test that turn `ship` began,
