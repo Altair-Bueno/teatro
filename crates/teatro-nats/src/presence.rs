@@ -538,3 +538,36 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Member;
+    use super::Standing;
+    use crate::ledger::SessionId;
+
+    #[test]
+    fn members_are_stored_as_before() {
+        const LEFT: u64 = 0x0102_0304_0506_0708;
+        let records = [
+            (Standing::Joining, 0, 0),
+            (Standing::Joining, LEFT, 0),
+            (Standing::Joined, 0, 1),
+            (Standing::Leaving, 0, 2),
+            (Standing::Announcing, 0, 3),
+            (Standing::Announcing, LEFT, 3),
+        ];
+        for (standing, left, byte) in records {
+            let member = Member {
+                standing,
+                left,
+                session: SessionId(0x1112_1314_1516_1718),
+                peer: b"peer",
+            };
+            let mut bytes = vec![byte];
+            bytes.extend_from_slice(&left.to_be_bytes());
+            bytes.extend_from_slice(&crate::ledger::signed(member.session, member.peer));
+            assert_eq!(member.encode(), bytes, "{member:?}");
+            assert_eq!(Member::decode(&bytes), Some(member));
+        }
+    }
+}
