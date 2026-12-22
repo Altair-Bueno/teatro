@@ -4670,6 +4670,9 @@ struct Tuning {
     clock: Capacity,
     /// Whether the counters' hosts claim them before asking the directory.
     prefer_local: bool,
+    /// How long a silo trusts where it was told a counter lives, when not
+    /// as long as [`HostConfig`]'s default.
+    short_location_ttl: Option<Duration>,
 }
 
 impl Tuning {
@@ -4688,6 +4691,7 @@ impl Tuning {
         prefer_local: true,
         reminders: Capacity::Unbounded,
         firing_attempts: Capacity::Unbounded,
+        short_location_ttl: None,
     };
 
     /// The settings of each silo's clock, which tells a grain again five
@@ -4707,14 +4711,18 @@ impl Tuning {
     /// The settings of the host of a silo's counters, which retire after
     /// `idle`.
     fn counters(&self, idle: Option<Duration>) -> HostConfig {
-        HostConfig::builder()
+        let mut counters = HostConfig::builder()
             .idle(idle)
             .mailbox(self.tight.mailbox)
             .activator(self.tight.activator)
             .defer_turns(self.defer_turns)
             .defer_for(self.defer_for)
             .prefer_local(self.prefer_local)
-            .build()
+            .build();
+        if let Some(ttl) = self.short_location_ttl {
+            counters.location_ttl = Some(ttl);
+        }
+        counters
     }
 
     /// The settings of a silo tuned so: the suite's response timeout, and
@@ -8223,6 +8231,62 @@ pub async fn stale_locations_are_forwarded<H: Harness>(binding: H::Binding) {
     assert_eq!(claimed, Ok(Ok(())));
     assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(6));
     assert_eq!(count(right, 11).await, Ok(6));
+}
+
+/// A silo goes on asking the holder it remembers, although that one hangs
+/// and its lease ended, only until the location is too old to be trusted:
+/// a later call is answered by a new activation while an earlier one still
+/// waits.
+pub async fn calls_leave_a_hung_holder_once_its_location_lapsed<H: Harness>(binding: H::Binding) {
+    let ttl = Duration::from_millis(200);
+    let tuning = Tuning {
+        short_location_ttl: Some(ttl),
+        ..Tuning::LOOSE
+    };
+    let (silo, mut to_right, _to_third) = watched_as::<H>(
+        binding.clone(),
+        Role::Host,
+        ClusterConfig::default(),
+        tuning,
+        (None, None, None),
+    );
+    let left = Client::new(silo);
+    advertised(&binding, left).await;
+    let key = 83;
+    claim_as(left, RIGHT, key).await;
+    let knowing = async {
+        let Some((Receive { frame, .. }, receipt)) =
+            <H::Binding as Binding>::Channels::recv(&mut to_right).await
+        else {
+            unreachable!("the silo outlives the scenario");
+        };
+        let Kind::Call(id) = frame.header.kind else {
+            unreachable!("only the call was sent");
+        };
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+        let add = Fingerprint::message::<Add>();
+        let answer = raw::<CounterApi>(key, add, Kind::Reply(id), 4_u32.to_le_bytes().to_vec());
+        from_right(silo, answer).await;
+    };
+    let (known, ()) = join(ask::<_, CounterApi, _>(left, key, Add(1)), knowing).await;
+    assert_eq!(known, Ok(4));
+
+    // From here on `RIGHT` hangs: the wire takes its frames, and nothing
+    // confirms or answers them.
+    assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+    let first = pin!(ask::<_, CounterApi, _>(left, key, Add(1)));
+    let second = async {
+        // Kept, as a receipt dropped would tell the silo the frame is lost.
+        let hung = <H::Binding as Binding>::Channels::recv(&mut to_right).await;
+        assert!(hung.is_some(), "the first call was not sent to the holder");
+        binding.sleep(ttl).await;
+        (ask::<_, CounterApi, _>(left, key, Add(1)).await, hung)
+    };
+    let Either::Right(((added, _hung), first)) = select(first, pin!(second)).await else {
+        unreachable!("the first call ended before a later one was answered");
+    };
+    assert_eq!(added, Ok(1));
+    assert_eq!(first.await, Err(CallError::NoReply));
 }
 
 /// A silo that is not to forward requests any further drops one whose
@@ -13098,6 +13162,7 @@ macro_rules! conformance_tests {
             drains_past_their_window_give_up_what_they_still_hand_on,
             drains_of_the_last_host_give_parked_messages_up_together,
             stale_locations_are_forwarded,
+            calls_leave_a_hung_holder_once_its_location_lapsed,
             drained_silos_withdraw_their_advertisements,
             drains_cut_short_during_a_directory_outage_leave_once_it_answers,
             draining_silos_withdraw_their_advertisements_once_the_directory_answers,
