@@ -3260,6 +3260,9 @@ pub trait KitClaimsApi {
     fn renewals(_: Renewals);
     #[accepts]
     #[local]
+    fn repeated(_: Repeated);
+    #[accepts]
+    #[local]
     fn advertises(_: Advertises);
     #[accepts]
     #[local]
@@ -3319,20 +3322,25 @@ pub enum Asked {
     Advert,
     /// To advertise that the silo's counters drain.
     Draining,
-    /// To withdraw an advertisement.
+    /// To withdraw the advertisement of the silo's counters.
+    CountersWithdrawal,
+    /// To withdraw any other advertisement.
     Withdrawal,
 }
 
 impl From<&Advertise<Vec<u8>>> for Asked {
     fn from(advert: &Advertise<Vec<u8>>) -> Self {
-        if advert.lease.is_zero() {
-            Self::Withdrawal
-        } else if advert.interface == Fingerprint::interface::<DrainingApi<CounterApi>>() {
-            Self::Draining
-        } else if advert.interface == Fingerprint::interface::<CounterApi>() {
-            Self::Counters
-        } else {
-            Self::Advert
+        let counters = advert.interface == Fingerprint::interface::<CounterApi>();
+        match (counters, advert.lease.is_zero()) {
+            (true, true) => Self::CountersWithdrawal,
+            (true, false) => Self::Counters,
+            (false, true) => Self::Withdrawal,
+            (false, false)
+                if advert.interface == Fingerprint::interface::<DrainingApi<CounterApi>>() =>
+            {
+                Self::Draining
+            }
+            (false, false) => Self::Advert,
         }
     }
 }
@@ -3366,6 +3374,18 @@ pub struct Unanswered(pub KitPeer);
 
 impl Message for Unanswered {
     const NAME: &'static str = "kit.claims.unanswered";
+    type Reply = usize;
+}
+
+/// How often the silo `0` advertised or withdrew an interface while it
+/// still waited for the answer to an earlier such request, which it does
+/// for [`RESPONSE_TIMEOUT`]. Requests may take a little longer to arrive
+/// than the next, so the last tenth of that time does not count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repeated(pub KitPeer);
+
+impl Message for Repeated {
+    const NAME: &'static str = "kit.claims.repeated";
     type Reply = usize;
 }
 
@@ -3503,6 +3523,10 @@ pub struct KitClaims {
     hanging_once_told: Vec<KitPeer>,
     /// How many advertisements of each silo were left unanswered.
     unanswered: HashMap<KitPeer, usize>,
+    /// When each silo last asked about an interface without an answer.
+    waiting: HashMap<(KitPeer, Fingerprint), Duration>,
+    /// How often each silo asked again meanwhile.
+    repeated: HashMap<KitPeer, usize>,
     /// The counters looked up among the silos that drain.
     sought: Vec<Vec<u8>>,
     down: bool,
@@ -3781,7 +3805,13 @@ duplicate! {
             let asking = *cx.id().key();
             self.expire(cx.silo().binding().now());
             let asked = Asked::from(&advert);
+            let now = cx.silo().binding().now();
+            let before = self.waiting.get(&(asking, advert.interface));
+            if before.is_some_and(|before| now < *before + RESPONSE_TIMEOUT * 9 / 10) {
+                *self.repeated.entry(asking).or_default() += 1;
+            }
             if self.hangs(asking, asked) {
+                self.waiting.insert((asking, advert.interface), now);
                 self.leave_unanswered(asking, asked);
                 return ready(Err(NoReply));
             }
@@ -3935,6 +3965,16 @@ duplicate! {
             _: &mut C,
         ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
             ready(Ok(self.sought.iter().filter(|sought| **sought == key).count()))
+        }
+    }
+
+    impl<C> handle_trait<Repeated, C> for KitClaims {
+        fn handle(
+            &mut self,
+            Repeated(asking): Repeated,
+            _: &mut C,
+        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
+            ready(Ok(self.repeated.get(&asking).copied().unwrap_or_default()))
         }
     }
 
@@ -10125,7 +10165,6 @@ async fn renewing_while_advertisements_hang<H: Harness>(binding: H::Binding, dra
         leased_cluster::<H>(&binding, renew_every * 10, renew_every).await;
     let left = Client::new(left);
     let held = held_turn(&binding, Client::new(right), &mut entering).await;
-    let started = binding.now();
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::Advert)).await,
         Ok(())
@@ -10151,10 +10190,7 @@ async fn renewing_while_advertisements_hang<H: Harness>(binding: H::Binding, dra
             "one advertisement held up the others: {hanging:?}"
         );
         renewed(11).await;
-        let still = directory(left, Unanswered(RIGHT)).await;
-        if binding.now().saturating_sub(started) < RESPONSE_TIMEOUT {
-            assert_eq!(still, hanging, "an advertisement was asked for twice");
-        }
+        assert_eq!(directory(left, Repeated(RIGHT)).await, Ok(0));
         drop(release);
         assert_eq!(reply(held).await, Ok(1));
     };
@@ -10180,11 +10216,13 @@ pub async fn draining_silos_renew_their_lease_while_advertisements_hang<H: Harne
 
 /// A silo whose lease lapsed advertises again as soon as a renewal told it
 /// so, even while other advertisements hang: the directory names it again
-/// before it is asked for another renewal.
+/// before it is asked for another renewal. Nor do those that hung wait for
+/// one: the silo asks for them again as soon as it gave them up, and not
+/// before.
 pub async fn silos_whose_lease_lapsed_are_found_again_at_once<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder()
         .lease(Duration::from_secs(60))
-        .renew_every(RESPONSE_TIMEOUT / 2)
+        .renew_every(RESPONSE_TIMEOUT * 3 / 4)
         .build();
     let (left, _right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
@@ -10202,6 +10240,39 @@ pub async fn silos_whose_lease_lapsed_are_found_again_at_once<H: Harness>(bindin
     assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
     advertised(&binding, left).await;
     assert_eq!(directory(left, Renewals(RIGHT)).await, Ok(1));
+    let before = directory(left, Unanswered(RIGHT)).await.unwrap_or_default();
+    let again = eventually(&binding, || async {
+        matches!(directory(left, Unanswered(RIGHT)).await, Ok(hanging) if hanging > before)
+    })
+    .await;
+    assert!(again, "the silo never asked again for what hung");
+    assert_eq!(
+        directory(left, Renewals(RIGHT)).await,
+        Ok(1),
+        "what hung waited for another renewal"
+    );
+    assert_eq!(directory(left, Repeated(RIGHT)).await, Ok(0));
+}
+
+/// A drain tries the withdrawals once: when one goes unanswered, the silo
+/// asks again as it goes on renewing its lease, but the drain does not wait
+/// for it.
+pub async fn drains_return_while_withdrawals_hang<H: Harness>(binding: H::Binding) {
+    let renew_every = RESPONSE_TIMEOUT / 50;
+    let ((left, _right, running), _gated) =
+        leased_cluster::<H>(&binding, renew_every * 10, renew_every).await;
+    let left = Client::new(left);
+    assert_eq!(
+        directory(left, HangFrom(RIGHT, Asked::CountersWithdrawal)).await,
+        Ok(())
+    );
+    let drain = pin!(running.drain(DrainConfig::default()));
+    let limit = pin!(binding.sleep(RESPONSE_TIMEOUT * 5));
+    assert!(
+        matches!(select(drain, limit).await, Either::Left(_)),
+        "the drain waited for every withdrawal"
+    );
+    assert!(matches!(directory(left, Unanswered(RIGHT)).await, Ok(hung) if hung > 0));
 }
 
 /// A silo that renews its lease only as it ends is fenced each time, and
@@ -13379,6 +13450,7 @@ macro_rules! conformance_tests {
             silos_renew_their_lease_while_advertisements_hang,
             draining_silos_renew_their_lease_while_advertisements_hang,
             silos_whose_lease_lapsed_are_found_again_at_once,
+            drains_return_while_withdrawals_hang,
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
             fenced_activations_hand_their_queued_requests_on,

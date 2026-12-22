@@ -1851,8 +1851,11 @@ macro_rules! flavor {
                                 ask = adverts.ask();
                             }
                             News::Advertised(at, confirmed) => ask.extend(adverts.answered(at, confirmed)),
-                            News::Withdrawn(true) => withdrawing = &[],
-                            News::Withdrawn(false) => {}
+                            News::Withdrawn(confirmed) => {
+                                withdrawing = if confirmed { &[] } else { withdrawing };
+                                withdraws = false;
+                                draining = None;
+                            }
                             News::Due => {
                                 fenced |= heard::<S>(alarms);
                                 asked = silo.binding().now();
