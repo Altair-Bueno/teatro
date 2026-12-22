@@ -104,12 +104,14 @@ pub struct CertificateAuthenticatorConfig {
 ///
 /// It is pinned with its config, and reads the time from the silo's
 /// [`Clock`], whose instant must convert into the time since the Unix
-/// epoch. A clock that counts from the start of the silo would find that no
-/// certificate ever expires. So a certificate that is not good yet
-/// (`notBefore`) by that clock is refused as well, and a border without the
-/// time of day accepts nobody: a deployment has to get the time first, from
-/// NTP or a real-time clock, or authenticate its peers with a grain of its
-/// own. The transport checks both dates too. Where its clock is ahead of the
+/// epoch. **A silo whose clock does not tell that must not use this
+/// authenticator**: by a clock that counts from the start of the silo no
+/// certificate ever expires. A deployment has to get the time first, from NTP
+/// or a real-time clock, or authenticate its peers with a grain of its own.
+/// As a guard, a certificate that is not good yet (`notBefore`) by the clock is
+/// refused, which such a silo finds of every certificate issued later after
+/// 1970 than it has been running. One said to be good since 1970 or before
+/// passes. The transport checks both dates too. Where its clock is ahead of the
 /// silo's, a certificate issued moments ago may be refused until the silo's
 /// clock catches up.
 #[derive(Debug, Dispatch)]

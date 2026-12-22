@@ -455,6 +455,10 @@ fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
     for since_start in [Duration::ZERO, second, Duration::from_hours(10_000)] {
         assert_eq!(at(since_start), Err(Refused), "{since_start:?}");
     }
+    // The guard has a limit, which the rustdoc of the authenticator names.
+    params.not_before = date_time_ymd(1970, 1, 1);
+    let always = verified(signed(&params));
+    assert!(authenticator().subject(&always, Duration::ZERO).is_ok());
 }
 
 /// A pinned grain that panics is gone, and every later peer with it.

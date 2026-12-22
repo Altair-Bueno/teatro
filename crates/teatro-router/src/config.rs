@@ -54,12 +54,17 @@ pub struct RouterConfig {
     #[builder(default = Capacity::from_const(64))]
     pub pending_per_session: Capacity,
     /// Frames of one session held while its credentials are being
-    /// authenticated. Beyond it, they are refused as busy.
-    #[builder(default = Capacity::from_const(16))]
+    /// authenticated. Beyond it, they are refused as busy. By default as many
+    /// as a silo outside sends at once
+    /// ([`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight)), so
+    /// that its first messages are not.
+    #[builder(default = Capacity::from_const(64))]
     pub admission_backlog: Capacity,
     /// Frames of one session held while the authorisation plug decides
-    /// about one message. Beyond it, they are refused as busy.
-    #[builder(default = Capacity::from_const(16))]
+    /// about one message. Beyond it, they are refused as busy. By default as
+    /// many as [`admission_backlog`](Self::admission_backlog), for the same
+    /// reason.
+    #[builder(default = Capacity::from_const(64))]
     pub decision_backlog: Capacity,
     /// The longest identity a subject may have, in bytes. A longer one is
     /// refused as unauthenticated.
