@@ -60,6 +60,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 - **21. The in-memory directories are laxer than the real ones.** In `KitClaims` an advertisement has no lease of its own and a silo that left and joins again at the same address revives its record; the kit's links also carry no incarnation.
 - **58. The etcd failover test checks less than the NATS one.** `grains_of_a_silo_that_died_go_on_elsewhere_with_etcd` (teatro-nats `failover.rs`) checks the dead silo's session less strictly.
+- **67. Two NATS presence tests fail about once in twenty runs,** in the failover profile and in the default one: `presence_survives_nats_losing_its_leaders` and `changes_nobody_was_publishing_are_made_up_for`, both at the same wait in teatro-nats `presence.rs`. It is not known whether an event is lost or only late, and it can fail a landing.
 - **16. Test helpers copied per file,** such as `ask` and `network`. Recommended: share one when a third identical copy appears. **Waits:** a third identical copy.
 - **23. teatro-test limits.** Hosted grains and exactly compared messages must be `Send`, a hosted turn must finish in one poll, and generic helpers need long bounds. Recommended: document until a test needs one lifted. **Waits:** a test that needs one of them lifted.
 - **39. Small test hazards.** The server watchdog in `teatro-fixtures/src/server.rs` is unix-only, `grains_have_one_holder_for_long` runs only by hand (run it before a release), and no test asserts the derive-where `Debug` output.
