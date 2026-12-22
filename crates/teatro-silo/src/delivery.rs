@@ -441,15 +441,16 @@ macro_rules! delivery {
                 $($deliver)*
             {
                 let until = until(silo, deadline);
-                let target = {
+                let (target, idle) = {
                     let Some(host) = host(silo) else {
                         return Err(Refusal::Refused(value));
                     };
-                    match host.target(silo, &key) {
+                    let target = match host.target(silo, &key) {
                         Target::Refused => None,
                         Target::Grain(mailbox) => Some(Either::Left(mailbox.clone())),
                         Target::Activator(activator) => Some(Either::Right(activator.clone())),
-                    }
+                    };
+                    (target, host.idle())
                 };
                 let Some(target) = target else {
                     return Err(Refusal::Refused(value));
@@ -477,7 +478,7 @@ macro_rules! delivery {
                 loop {
                     let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, (fresh, crosses)).await;
                     *drained |= matches!(resolved, Some(Resolved::Draining));
-                    let mailbox = match resolved {
+                    let (mailbox, prepared) = match resolved {
                         None if !*drained => {
                             return Err(match fenced {
                                 Some(lapse_in) => Refusal::Fenced(lapse_in, key, value),
@@ -506,7 +507,7 @@ macro_rules! delivery {
                             fresh = true;
                             continue;
                         }
-                        Some(Resolved::Local(mailbox)) => mailbox,
+                        Some(Resolved::Local(mailbox, prepared)) => (mailbox, prepared),
                     };
                     if let Some(permit) = ChannelsOf::<S>::try_reserve(&mailbox) {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
@@ -519,8 +520,15 @@ macro_rules! delivery {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
                         return Ok(());
                     }
-                    attempts -= 1;
-                    if attempts == 0 || silo.binding().now() >= until {
+                    let now = silo.binding().now();
+                    if now >= until {
+                        return Err(Refusal::Refused(value));
+                    }
+                    let lived = now.saturating_sub(prepared);
+                    if idle.is_none_or(|idle| lived < idle) {
+                        attempts -= 1;
+                    }
+                    if attempts == 0 {
                         return Err(Refusal::Refused(value));
                     }
                 }

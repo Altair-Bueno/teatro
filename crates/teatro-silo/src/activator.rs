@@ -326,7 +326,8 @@ pub(crate) enum Mode {
 type Parking<I, S, Q> = (Mailbox<I, S, Q>, Inbox<I, S, Q>);
 
 /// The latest activation of a key: its mailbox, the channel that ends when
-/// it does, the one that asks it to retire, and whether a fence retired it:
+/// it does, the one that asks it to retire, when it was prepared, which is
+/// before it could begin to idle, and whether a fence retired it:
 /// the silo may no longer hold the grain, so nothing more is handed to it
 /// nor to an activation following it. A fence's deadline reaches it
 /// through `fence`, and the activation it follows through `before`: one
@@ -344,6 +345,7 @@ struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     finished: Finished<S>,
     generation: u64,
     stopper: Stopper<S>,
+    prepared: Duration,
     fenced: bool,
     fence: Option<DeadlineSender<S>>,
     before: Option<DeadlineSender<S>>,
@@ -362,6 +364,11 @@ impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
             fence: self.fence,
         };
         (self.finished, predecessor)
+    }
+
+    /// The answer that sends a sender to it.
+    fn resolved(&self) -> Resolved<I, S, Q> {
+        Resolved::Local(self.mailbox.clone(), self.prepared)
     }
 
     /// Tell it, and the activation it follows, that the silo was fenced,
@@ -558,8 +565,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Active(active))
                 if !active.fenced && ChannelsOf::<S>::room(&active.mailbox).is_some() =>
             {
-                let _caller_gone =
-                    ChannelsOf::<S>::try_send(&reply, Resolved::Local(active.mailbox.clone()));
+                let _caller_gone = ChannelsOf::<S>::try_send(&reply, active.resolved());
                 return Plan::Done;
             }
             Some(Slot::Pending { parked, since, .. })
@@ -585,7 +591,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Active(active)) if active.fenced => {
                 self.place(silo, key, reply, now, Some(active))
             }
-            Some(Slot::Active(active)) => self.prepare(key, Some(active.lineage()), vec![reply]),
+            Some(Slot::Active(active)) => {
+                self.prepare(silo, key, Some(active.lineage()), vec![reply])
+            }
             Some(Slot::Elsewhere { .. }) => {
                 self.remembered = self.remembered.saturating_sub(1);
                 self.place(silo, key, reply, now, None)
@@ -624,7 +632,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         match self.slots.get_mut(&key) {
             Some(Slot::Active(_)) if overdue => return Plan::Done,
             Some(Slot::Active(active)) if crosses => {
-                Self::take_in(active, &reply, most);
+                Self::take_in(active, &reply, most, now);
                 return Plan::Done;
             }
             Some(Slot::Active(active)) => {
@@ -662,11 +670,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// retiring while the silo drains, made with room for `most` of them:
     /// once it is full, a sender waits for room as it does for a full
     /// mailbox, until its deadline.
-    fn take_in(active: &mut Active<I, S, Q>, reply: &Resolver<I, S, Q>, most: Capacity) {
+    fn take_in(
+        active: &mut Active<I, S, Q>,
+        reply: &Resolver<I, S, Q>,
+        most: Capacity,
+        now: Duration,
+    ) {
         let (parking, _) = active
             .parking
             .get_or_insert_with(|| ChannelsOf::<S>::channel(most));
-        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Local(parking.clone()));
+        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Local(parking.clone(), now));
     }
 
     /// Add `reply` to the senders `parked`, at most `most` of them still
@@ -722,7 +735,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let local = self.local(silo, &key);
         if silo.network().is_none() || (local && self.mode == Mode::PerRequest) {
             return if local {
-                self.prepare(key, previous.map(Active::lineage), vec![reply])
+                self.prepare(silo, key, previous.map(Active::lineage), vec![reply])
             } else {
                 Plan::Done
             };
@@ -747,6 +760,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// with, answering `replies` once it starts.
     fn prepare(
         &mut self,
+        silo: &'static S,
         key: I::Key,
         previous: Option<(Finished<S>, Predecessor<S>)>,
         replies: Vec<Resolver<I, S, Q>>,
@@ -774,6 +788,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             finished,
             generation: self.generations,
             stopper,
+            prepared: silo.binding().now(),
             fenced: false,
             fence,
             before: previous
@@ -812,8 +827,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             None => {
                 for reply in replies {
-                    let _caller_gone =
-                        ChannelsOf::<S>::try_send(reply, Resolved::Local(active.mailbox.clone()));
+                    let _caller_gone = ChannelsOf::<S>::try_send(reply, active.resolved());
                 }
             }
         }
@@ -841,6 +855,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                     finished: after,
                     generation: previous.generation,
                     stopper: previous.stopper,
+                    prepared: silo.binding().now(),
                     fenced: previous.fenced,
                     fence: previous.fence,
                     before: None,
@@ -930,7 +945,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
         match settlement {
             Settlement::Claimed if !fenced => {
-                self.prepare(key, previous.map(Active::lineage), parked)
+                self.prepare(silo, key, previous.map(Active::lineage), parked)
             }
             Settlement::Claimed => self.claim(silo, key, parked, previous),
             Settlement::Placed | Settlement::Nowhere | Settlement::Draining
@@ -939,7 +954,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 match self.mode {
                     Mode::PerKey => self.claim(silo, key, parked, previous),
                     Mode::PerRequest | Mode::Remote => {
-                        self.prepare(key, previous.map(Active::lineage), parked)
+                        self.prepare(silo, key, previous.map(Active::lineage), parked)
                     }
                 }
             }

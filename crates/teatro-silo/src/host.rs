@@ -467,8 +467,12 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
 /// this silo, or to the peer that holds the grain; or nowhere yet, as the
 /// silo is fenced, or the only silos that may have hosted the grain drain.
 pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>::Request> {
-    /// The mailbox of an activation on this silo.
-    Local(Mailbox<I, S, R>),
+    /// The mailbox of an activation on this silo, or, while the silo
+    /// drains, the one kept for the messages of an activation retiring; and
+    /// the binding's time as the activator prepared the activation, or
+    /// answered with the kept one. An activation that closed its mailbox
+    /// sooner than its idle timeout after that instant did not idle out.
+    Local(Mailbox<I, S, R>, Duration),
     /// The silo holding the grain.
     Remote(PeerOf<S>),
     /// The silo is fenced, and claims no grain until it renewed its lease:
@@ -486,7 +490,7 @@ pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>
 impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Local(_) => f.write_str("Local"),
+            Self::Local(..) => f.write_str("Local"),
             Self::Remote(peer) => f.debug_tuple("Remote").field(peer).finish(),
             Self::Fenced(lapse_in) => f.debug_tuple("Fenced").field(lapse_in).finish(),
             Self::Draining => f.write_str("Draining"),

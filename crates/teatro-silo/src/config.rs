@@ -37,9 +37,16 @@ pub struct SiloConfig {
     pub spawn_timeout: Option<Duration>,
     /// How many activations of a virtual grain a request may be offered
     /// to: the one its activator named, and more if each ended before the
-    /// request reached it, as an idle activation does. Activations ending
-    /// every time mean the grain cannot be activated now, and the request
-    /// is handed back undelivered.
+    /// request reached it. Activations ending every time mean the grain
+    /// cannot be activated now, and the request is handed back undelivered.
+    ///
+    /// An activation found ended [`HostConfig::idle`] or longer after the
+    /// activator prepared it may have idled out, as those of a healthy grain
+    /// do, and does not count: the request is offered on until its deadline,
+    /// or for [`response_timeout`](Self::response_timeout) if that is
+    /// shorter. So a grain that cannot be activated is refused after this
+    /// many only while its activations fail sooner than `idle`; a very
+    /// short `idle` leaves the end to the deadline.
     #[builder(default = NonZeroU32::MIN.saturating_add(1))]
     pub resolve_attempts: NonZeroU32,
     /// How many times the cluster's topic backend tries to hand an item to

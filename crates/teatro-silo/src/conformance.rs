@@ -223,6 +223,7 @@ pub const UNCLEARABLE: u32 = 18;
 /// Key of the only bus the suite pins.
 pub const BUS: u32 = 1;
 
+pub mod delivery;
 pub mod directory;
 pub mod executor;
 pub mod timers;
@@ -12689,6 +12690,11 @@ macro_rules! conformance_tests {
             hosted_subscribers_the_fanout_does_not_know_hear_items,
             items_a_fence_holds_back_are_reported_fenced,
         );
+        $crate::conformance_tests!(@delivery $harness;
+            messages_outlast_activations_that_idle_out,
+            messages_missing_idle_activations_end_at_the_deadline,
+            grains_that_never_start_refuse_after_every_attempt,
+        );
         $crate::conformance_tests!(@topics $harness;
             delisted_types_cost_items_nothing,
             delisted_types_are_heard_again_once_one_subscribes,
@@ -12738,6 +12744,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::conformance::Harness>::run(
                     $crate::conformance::executor::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@delivery $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::conformance::Harness>::run(
+                    $crate::conformance::delivery::$scenario::<$harness>,
                 );
             }
         )*
