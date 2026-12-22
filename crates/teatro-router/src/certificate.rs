@@ -100,12 +100,18 @@ pub struct CertificateAuthenticatorConfig {
 /// lists for its identity, and a policy such as
 /// [`RulePolicy`](crate::RulePolicy) decides what it may do. The subject's
 /// [`renew_after`](Subject::renew_after) is the time left until the
-/// certificate's `notAfter`. An expired one is refused. That it is good
-/// already (`notBefore`) is the transport's to check.
+/// certificate's `notAfter`. An expired one is refused.
 ///
 /// It is pinned with its config, and reads the time from the silo's
 /// [`Clock`], whose instant must convert into the time since the Unix
-/// epoch.
+/// epoch. A clock that counts from the start of the silo would find that no
+/// certificate ever expires. So a certificate that is not good yet
+/// (`notBefore`) by that clock is refused as well, and a border without the
+/// time of day accepts nobody: a deployment has to get the time first, from
+/// NTP or a real-time clock, or authenticate its peers with a grain of its
+/// own. The transport checks both dates too. Where its clock is ahead of the
+/// silo's, a certificate issued moments ago may be refused until the silo's
+/// clock catches up.
 #[derive(Debug, Dispatch)]
 pub struct CertificateAuthenticator {
     config: CertificateAuthenticatorConfig,
@@ -131,8 +137,8 @@ impl CertificateAuthenticator {
     /// # Errors
     ///
     /// [`Refused`] when the credentials are not a certificate chain the
-    /// transport verified, or its first certificate names no peer or has
-    /// expired at `now`.
+    /// transport verified, or its first certificate names no peer or is not
+    /// good at `now`.
     pub fn subject(&self, credentials: &Credentials, now: Duration) -> Result<Subject, Refused> {
         if credentials.scheme != Scheme::Certificate || !credentials.transport_verified {
             return Err(Refused);
@@ -142,6 +148,10 @@ impl CertificateAuthenticator {
         let validity = leaf.validity();
         // A date before 1970 has no such time.
         let since_epoch = |date: ASN1Time| u64::try_from(date.timestamp()).ok();
+        let good_from = since_epoch(validity.not_before).unwrap_or(0);
+        if Duration::from_secs(good_from) > now {
+            return Err(Refused);
+        }
         let good_until = since_epoch(validity.not_after).ok_or(Refused)?;
         let left = Duration::from_secs(good_until).saturating_sub(now);
         if left.is_zero() {
@@ -151,7 +161,7 @@ impl CertificateAuthenticator {
             attributes: self.config.attributes.attributes(&identity),
             identity,
             grants: None,
-            revision: since_epoch(validity.not_before).unwrap_or(0),
+            revision: good_from,
             renew_after: Some(left),
         })
     }

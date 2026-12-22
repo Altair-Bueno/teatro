@@ -440,6 +440,21 @@ fn dates_at_the_limits_are_read() {
     assert_eq!(until(start), Err(Refused), "it expires right now");
 }
 
+#[test]
+fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
+    let mut params = params(vec![uri(SEVEN)], Duration::from_hours(1));
+    params.not_before = date_time_ymd(1970, 1, 1) + EPOCH;
+    let issued = verified(signed(&params));
+    let at = |now| authenticator().subject(&issued, now).map(|_| ());
+    assert_eq!(at(EPOCH), Ok(()), "it is good right now");
+    let second = Duration::from_secs(1);
+    assert_eq!(at(EPOCH.saturating_sub(second)), Err(Refused));
+    // The clock of a silo that counts from its start.
+    for since_start in [Duration::ZERO, second, Duration::from_hours(10_000)] {
+        assert_eq!(at(since_start), Err(Refused), "{since_start:?}");
+    }
+}
+
 /// A pinned grain that panics is gone, and every later peer with it.
 #[test]
 fn no_change_to_a_certificate_makes_the_authenticator_panic() {
