@@ -913,12 +913,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// The activation in `seed`, held under `claim`, was never started: keep
     /// waiting on the one it would have followed, which now holds that claim.
-    /// Returns the key and the claim to release when nothing runs for it.
+    /// That one was in no slot when the silo was fenced meanwhile, with claims
+    /// that lapse at `fenced`, so it learns of that fence now, even when the
+    /// fence was lifted since. Returns the key and the claim to release when
+    /// nothing runs for it.
     fn unstarted(
         &mut self,
         silo: &'static S,
         seed: Seed<I, S, Q>,
         claim: Option<ClaimNumber>,
+        fenced: Option<Duration>,
     ) -> Option<(I::Key, ClaimNumber)> {
         let Seed {
             key,
@@ -928,22 +932,23 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         } = seed;
         if let (Some(after), Some(previous)) = (lineage.after, previous) {
             let (mailbox, _closed) = ChannelsOf::<S>::channel(Capacity::ONE);
-            self.slots.insert(
-                key,
-                Slot::Active(Active {
-                    mailbox,
-                    finished: Some(after),
-                    generation: previous.generation,
-                    stopper: previous.stopper,
-                    prepared: silo.binding().now(),
-                    fenced: previous.fenced,
-                    fence: previous.fence,
-                    before: None,
-                    parking: None,
-                    waiting: Vec::new(),
-                    claim,
-                }),
-            );
+            let mut active = Active {
+                mailbox,
+                finished: Some(after),
+                generation: previous.generation,
+                stopper: previous.stopper,
+                prepared: silo.binding().now(),
+                fenced: previous.fenced,
+                fence: previous.fence,
+                before: None,
+                parking: None,
+                waiting: Vec::new(),
+                claim,
+            };
+            if let Some(lapse) = fenced {
+                active.fence(Self::deadline(silo, lapse));
+            }
+            self.slots.insert(key, Slot::Active(active));
             return None;
         }
         claim.map(|claim| (key, claim))
@@ -1798,10 +1803,7 @@ macro_rules! dispatch {
                                 this.started(silo, key, active, &replies, fenced);
                             }
                             (Err(seed), fenced) => {
-                                let unclaimed = this.unstarted(silo, seed, active.claim);
-                                if let Some(lapse) = fenced {
-                                    this.fence(silo, lapse);
-                                }
+                                let unclaimed = this.unstarted(silo, seed, active.claim, fenced);
                                 if let Some((key, claim)) = unclaimed {
                                     let releasing = release::<I, S>(silo, key, claim);
                                     let ((), _fenced) = fencing(this, silo, releasing).await;

@@ -10,8 +10,7 @@
 //!
 //! - an answer that is never reported: a claim served after its own release
 //!   stands then;
-//! - the end of a drain's window ([`Overdue`](super::Overdue)), and a fence
-//!   that lands while the spawner is asked;
+//! - the end of a drain's window ([`Overdue`](super::Overdue));
 //! - what other silos tell of the grain ([`Evict`](super::Evict),
 //!   [`Relocated`](super::Relocated));
 //! - keys that may not run here, stateless grains, and more grains than one.
@@ -184,7 +183,26 @@ enum Event {
     Drain,
     /// The spawner takes the next activation no more.
     Refuses,
+    /// These happen to the silo's lease while the activator next asks the
+    /// spawner.
+    Meanwhile(&'static [Lease]),
 }
+
+/// What happens to the silo's lease, as [`Event`] tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lease {
+    Fence,
+    Renewal,
+    Lapse,
+}
+
+/// What may happen to the silo's lease while the spawner is asked: a fence,
+/// alone or lifted by a renewal, before its claims lapse or after.
+const MEANWHILE: [&[Lease]; 3] = [
+    &[Lease::Fence],
+    &[Lease::Fence, Lease::Renewal],
+    &[Lease::Fence, Lease::Lapse, Lease::Renewal],
+];
 
 /// How often each event that nothing else brings about may happen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -197,6 +215,7 @@ struct Budget {
     fences: u8,
     drains: u8,
     refusals: u8,
+    meanwhiles: u8,
 }
 
 struct Activation {
@@ -205,7 +224,7 @@ struct Activation {
     inbox: Option<Inbox<ModelApi, Node, u32>>,
     fence: Option<DeadlineReceiver<Node>>,
     fenced: bool,
-    /// Whether the claims of the silo lapsed since it started.
+    /// Whether the claims of the silo lapsed since it was prepared.
     lapsed: bool,
     _held: (Done<Node>, Stop<Node>, Option<Finished<Node>>),
 }
@@ -214,6 +233,8 @@ struct Activation {
 struct Sender {
     answer: Resolution<ModelApi, Node, u32>,
     draining: bool,
+    /// Whether the silo was fenced at any time since it asked.
+    fenced: bool,
 }
 
 struct World {
@@ -234,9 +255,13 @@ struct World {
     accounted: usize,
     /// Senders of a draining silo dropped without an answer.
     dropped: usize,
+    /// Senders told of a fence that did not stand since they asked.
+    misled: usize,
     fenced: bool,
     lapsed: bool,
     refusing: bool,
+    /// What happens to the lease while the activator next asks the spawner.
+    meanwhile: &'static [Lease],
     left: Budget,
 }
 
@@ -271,9 +296,11 @@ impl World {
             taken_in: 0,
             accounted: 0,
             dropped: 0,
+            misled: 0,
             fenced: false,
             lapsed: false,
             refusing: false,
+            meanwhile: &[],
             left,
         }
     }
@@ -288,12 +315,25 @@ impl World {
             Plan::Hand(_, claim, question) => {
                 self.requests.push(Request::Release(claim, Some(question)));
             }
-            Plan::Start(seed, active, _) if core::mem::take(&mut self.refusing) => {
-                if let Some((_, claim)) = self.activator.unstarted(self.silo, seed, active.claim) {
-                    self.requests.push(Request::Release(claim, None));
-                }
-            }
             Plan::Start(seed, active, replies) => {
+                let mut fenced = None;
+                let meanwhile = core::mem::take(&mut self.meanwhile);
+                for event in meanwhile {
+                    if *event == Lease::Fence {
+                        fenced = Some(NOW);
+                    }
+                    self.lease(*event);
+                }
+                if core::mem::take(&mut self.refusing) {
+                    let unclaimed = self
+                        .activator
+                        .unstarted(self.silo, seed, active.claim, fenced);
+                    if let Some((_, claim)) = unclaimed {
+                        self.requests.push(Request::Release(claim, None));
+                    }
+                    self.activator.settle_drain();
+                    return;
+                }
                 let Seed {
                     inbox,
                     lineage,
@@ -308,14 +348,38 @@ impl World {
                     inbox: Some(inbox),
                     fence: lineage.fence,
                     fenced: false,
-                    lapsed: false,
+                    lapsed: meanwhile.contains(&Lease::Lapse),
                     _held: (lineage.done, lineage.stop, lineage.after),
                 });
                 self.activator
-                    .started(self.silo, GRAIN, active, &replies, None);
+                    .started(self.silo, GRAIN, active, &replies, fenced);
             }
         }
         self.activator.settle_drain();
+    }
+
+    /// Do what `event` does to the silo's lease.
+    fn lease(&mut self, event: Lease) {
+        match event {
+            Lease::Fence => {
+                self.fenced = true;
+                for sender in &mut self.senders {
+                    sender.fenced = true;
+                }
+                self.activator.stand(self.silo, Standing::Fenced(NOW));
+            }
+            Lease::Renewal => {
+                (self.fenced, self.lapsed) = (false, false);
+                self.activator.stand(self.silo, Standing::Renewed);
+            }
+            Lease::Lapse => {
+                self.lapsed = true;
+                for activation in &mut self.running {
+                    activation.lapsed = true;
+                }
+                self.holder = self.holder.filter(|(silo, _)| *silo != THIS);
+            }
+        }
     }
 
     fn serve(&mut self, request: Request) {
@@ -397,6 +461,7 @@ impl World {
                 self.senders.push(Sender {
                     answer,
                     draining: self.activator.draining,
+                    fenced: self.fenced,
                 });
                 let resolve = Resolve {
                     key: GRAIN,
@@ -436,20 +501,10 @@ impl World {
             Event::OtherReleases => self.holder = None,
             Event::Fence => {
                 self.left.fences -= 1;
-                self.fenced = true;
-                self.activator.stand(self.silo, Standing::Fenced(NOW));
+                self.lease(Lease::Fence);
             }
-            Event::Renewal => {
-                (self.fenced, self.lapsed) = (false, false);
-                self.activator.stand(self.silo, Standing::Renewed);
-            }
-            Event::Lapse => {
-                self.lapsed = true;
-                for activation in &mut self.running {
-                    activation.lapsed = true;
-                }
-                self.holder = self.holder.filter(|(silo, _)| *silo != THIS);
-            }
+            Event::Renewal => self.lease(Lease::Renewal),
+            Event::Lapse => self.lease(Lease::Lapse),
             Event::Drain => {
                 self.left.drains -= 1;
                 let (done, _) = Wires::channel(Capacity::ONE);
@@ -461,6 +516,10 @@ impl World {
             Event::Refuses => {
                 self.left.refusals -= 1;
                 self.refusing = true;
+            }
+            Event::Meanwhile(events) => {
+                self.left.meanwhiles -= 1;
+                self.meanwhile = events;
             }
         }
         self.listen();
@@ -485,6 +544,7 @@ impl World {
                     let sent = Wires::try_send(&parking, message);
                     self.taken_in += usize::from(sent.is_ok());
                 }
+                Some(Resolved::Fenced(_)) => self.misled += usize::from(!sender.fenced),
                 Some(_) => {}
                 None => self.dropped += usize::from(sender.draining),
             }
@@ -555,6 +615,9 @@ impl World {
         if left.refusals > 0 && !self.refusing {
             events.push(Event::Refuses);
         }
+        if left.meanwhiles > 0 && self.meanwhile.is_empty() {
+            events.extend(MEANWHILE.map(Event::Meanwhile));
+        }
         events
     }
 
@@ -601,6 +664,9 @@ impl World {
         }
         if self.dropped > 0 {
             return Some("a sender of a draining silo was dropped");
+        }
+        if self.misled > 0 {
+            return Some("a silo that is not fenced refused a sender as fenced");
         }
         None
     }
@@ -732,11 +798,14 @@ impl World {
                 self.fenced,
                 self.lapsed,
                 self.refusing,
+                self.activator.lapse.is_some(),
             ],
+            meanwhile: self.meanwhile.len(),
             owed: (
                 self.taken_in - self.accounted,
                 self.senders.len(),
                 self.senders.iter().filter(|it| it.draining).count(),
+                self.senders.iter().filter(|it| it.fenced).count(),
             ),
             left: self.left,
         }
@@ -767,9 +836,13 @@ struct State {
     running: Vec<(usize, Option<usize>, [bool; 3])>,
     ended: Vec<usize>,
     holder: Option<(u8, usize)>,
-    flags: [bool; 5],
-    /// Messages not accounted for, senders waiting, and those of a drain.
-    owed: (usize, usize, usize),
+    flags: [bool; 6],
+    /// How much happens to the lease while the activator next asks the
+    /// spawner, which tells the lists in [`MEANWHILE`] apart.
+    meanwhile: usize,
+    /// Messages not accounted for, senders waiting, those of a drain, and
+    /// those that waited through a fence.
+    owed: (usize, usize, usize, usize),
     left: Budget,
 }
 
@@ -873,6 +946,7 @@ impl Explorer {
 #[case::serving(Budget { asks: 3, timeouts: 2, losses: 1, claims: 1, ..Budget::default() })]
 #[case::retiring(Budget { asks: 3, timeouts: 1, closes: 2, claims: 1, refusals: 1, ..Budget::default() })]
 #[case::fenced(Budget { asks: 3, timeouts: 1, fences: 2, claims: 1, ..Budget::default() })]
+#[case::fenced_while_starting(Budget { asks: 3, closes: 1, claims: 1, refusals: 1, meanwhiles: 1, ..Budget::default() })]
 #[case::draining(Budget { asks: 4, timeouts: 1, losses: 1, drains: 1, claims: 1, ..Budget::default() })]
 #[case::fenced_and_draining(Budget { asks: 3, timeouts: 1, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
 fn every_order_keeps_one_claim_for_one_activation(
@@ -955,4 +1029,49 @@ fn claims_granted_after_a_later_one_was_refused_are_given_back() {
     let world = take(true, budget, &events);
     assert_eq!(world.requests, [Request::Release(last, None)]);
     assert_eq!(world.finish(), None);
+}
+
+/// The spawner refuses an activation after a fence, its renewal and a later
+/// fence: the one before it hears of the first, and the silo stays fenced as
+/// the last says.
+#[test]
+fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
+    let budget = Budget {
+        asks: 1,
+        closes: 1,
+        ..Budget::default()
+    };
+    let claim = ClaimNumber(1);
+    let events = [
+        Event::Asks { crosses: false },
+        Event::Serves(Request::Claim(claim)),
+        Event::Answers(Question::Claim(claim)),
+        Event::Closes(1),
+    ];
+    let mut world = take(true, budget, &events);
+    let (reply, _answer) = Wires::channel(Capacity::ONE);
+    let resolve = Resolve {
+        key: GRAIN,
+        reply,
+        fresh: false,
+        crosses: false,
+    };
+    let Plan::Start(seed, active, _) = world.activator.decide(world.silo, resolve) else {
+        panic!("no activation follows the one that closed");
+    };
+    let (early, late) = (NOW, NOW * 2);
+    for standing in [
+        Standing::Fenced(early),
+        Standing::Renewed,
+        Standing::Fenced(late),
+    ] {
+        world.activator.stand(world.silo, standing);
+    }
+    let unclaimed = world
+        .activator
+        .unstarted(world.silo, seed, active.claim, Some(early));
+    assert!(unclaimed.is_none());
+    let fence = world.running[0].fence.as_mut();
+    assert_eq!(fence.and_then(Wires::try_recv), Some(early));
+    assert_eq!(world.activator.lapse, Some(late));
 }
