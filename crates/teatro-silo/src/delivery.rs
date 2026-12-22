@@ -474,7 +474,9 @@ macro_rules! delivery {
             /// on any silo, such as a timer's: when another silo holds the
             /// grain, the request goes there encoded, as a one-way frame.
             /// Hands `request` back when it went nowhere, including when
-            /// it cannot be encoded for the silo that holds the grain.
+            /// it cannot be encoded for the silo that holds the grain. A
+            /// request that can cross is taken in at once for a grain
+            /// retiring from a draining silo, to be handed on.
             pub(crate) async fn deliver_anywhere<J, S>(
                 silo: &'static S,
                 key: J::Key,
@@ -493,6 +495,9 @@ macro_rules! delivery {
                 let until = until(silo, None);
                 let mut key = key;
                 let mut request = request;
+                let crosses = silo.network().is_some_and(|network| {
+                    <S as Route<J>>::Implements::encode_mail(&network.codec, &request, &mut []).is_some()
+                });
                 loop {
                     let delivered = deliver_to::<J, S, _, _>(
                         silo,
@@ -501,7 +506,7 @@ macro_rules! delivery {
                         request,
                         None,
                         false,
-                        false,
+                        crosses,
                         Patience::Wait,
                         |key, request| Envelope::request(key, S::mail(request), None),
                     )
