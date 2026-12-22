@@ -10527,6 +10527,7 @@ macro_rules! conformance_tests {
             timers_armed_as_their_silo_drains_fire_once,
             timers_of_a_drained_silo_with_its_own_store_are_lost,
             timers_of_a_drain_cut_short_still_fire_once,
+            timers_whose_hand_over_waits_past_the_window_still_fire,
             timers_of_many_grains_move_through_a_narrow_directory,
             stops_from_another_silo_win_while_the_timer_s_grain_is_busy,
             stops_win_while_the_timer_s_grain_is_busy_elsewhere,
@@ -10585,8 +10586,6 @@ macro_rules! conformance_tests {
             calls_refused_while_the_spawner_is_full_are_answered,
         );
         $crate::conformance_tests!(@open $harness;
-            timers_whose_hand_over_waits_past_the_window_still_fire =>
-                "open: the Due a drain gives up at its window is never sent again, so the timer never fires (reminder lane 4)",
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
             calls_are_answered_only_to_their_sender =>
