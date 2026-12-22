@@ -69,9 +69,10 @@ impl From<CallError> for NoReply {
 /// caller can make it again without running it twice.
 ///
 /// Both cases mean the same wherever the grain lives. A call its own silo
-/// cannot take comes back at once as [`Undelivered`], with its message; one
-/// that already left, encoded, for a grain on another silo is reported
-/// refused here, without it.
+/// cannot take comes back as [`Undelivered`], with its message: at once, or,
+/// when the grain has no room, once it waited for some until its deadline or
+/// the silo's response timeout. One that already left, encoded, for a grain
+/// on another silo is reported refused here, without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallError {
     /// The call never reached its grain's mailbox and never will: its turn
