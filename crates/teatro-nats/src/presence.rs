@@ -1,6 +1,7 @@
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
+use core::num::NonZeroU64;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::HashSet;
@@ -48,11 +49,12 @@ use crate::trace;
 /// How far the cluster was told about a silo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// It joined, which is to be announced.
-    Joining,
+    /// It joined, which is to be announced, after the revision at which it
+    /// `left` before if that is to be announced as well.
+    Joining { left: Option<NonZeroU64> },
     /// It joined, which somebody may have heard: it was about to be
-    /// announced, and may have been.
-    Announcing,
+    /// announced, and may have been. It still owes `left` as when joining.
+    Announcing { left: Option<NonZeroU64> },
     /// It was announced.
     Joined,
     /// It left, which is to be announced.
@@ -69,41 +71,41 @@ enum Standing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Member<'a> {
     standing: Standing,
-    /// The revision at which the silo left before it joined again, if that
-    /// is to be announced as well, first; zero otherwise.
-    left: u64,
     session: SessionId,
     peer: &'a [u8],
 }
 
 impl<'a> Member<'a> {
     fn encode(&self) -> Bytes {
-        let standing = match self.standing {
-            Standing::Joining => 0,
-            Standing::Joined => 1,
-            Standing::Leaving => 2,
-            Standing::Announcing => 3,
+        let (standing, left) = match self.standing {
+            Standing::Joining { left } => (0, left),
+            Standing::Joined => (1, None),
+            Standing::Leaving => (2, None),
+            Standing::Announcing { left } => (3, left),
         };
         let mut value = vec![standing];
-        value.extend_from_slice(&self.left.to_be_bytes());
+        value.extend_from_slice(&left.map_or(0, NonZeroU64::get).to_be_bytes());
         value.extend_from_slice(&signed(self.session, self.peer));
         value.into()
     }
 
+    /// A number stored for a silo [`Joined`](Standing::Joined) or
+    /// [`Leaving`](Standing::Leaving) is dropped: none is written for one,
+    /// and nothing would announce it from there.
     fn decode(value: &'a [u8]) -> Option<Self> {
         let (standing, value) = value.split_first()?;
+        let (left, value) = value.split_first_chunk::<8>()?;
+        let left = NonZeroU64::new(u64::from_be_bytes(*left));
         let standing = match standing {
-            0 => Standing::Joining,
+            0 => Standing::Joining { left },
             1 => Standing::Joined,
             2 => Standing::Leaving,
-            3 => Standing::Announcing,
+            3 => Standing::Announcing { left },
             _ => return None,
         };
-        let (left, value) = value.split_first_chunk::<8>()?;
         let (session, peer) = signature(value)?;
         Some(Self {
             standing,
-            left: u64::from_be_bytes(*left),
             session,
             peer,
         })
@@ -126,12 +128,11 @@ pub(crate) async fn enroll(
         let left = match before {
             Some(before) if before.session == session => return Ok(()),
             Some(before) => match before.standing {
-                Standing::Joining => before.left,
-                Standing::Leaving => sequence,
-                Standing::Announcing | Standing::Joined => {
+                Standing::Joining { left } => left,
+                Standing::Leaving => NonZeroU64::new(sequence),
+                Standing::Announcing { .. } | Standing::Joined => {
                     let leaving = Member {
                         standing: Standing::Leaving,
-                        left: 0,
                         ..before
                     };
                     let written = ledger.write(&subject, sequence, leaving.encode(), None);
@@ -139,14 +140,13 @@ pub(crate) async fn enroll(
                         continue;
                     };
                     sequence = written;
-                    sequence
+                    NonZeroU64::new(sequence)
                 }
             },
-            None => 0,
+            None => None,
         };
         let joining = Member {
-            standing: Standing::Joining,
-            left,
+            standing: Standing::Joining { left },
             session,
             peer: me,
         };
@@ -172,8 +172,7 @@ pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
         let Some(member) = found.value.as_deref().and_then(Member::decode) else {
             continue;
         };
-        if member.standing == Standing::Joining
-            && member.left == 0
+        if member.standing == (Standing::Joining { left: None })
             && ledger.ended(member.session).await?
         {
             let _joined_meanwhile = ledger.erase(&subject, Some(found.sequence)).await?;
@@ -244,7 +243,7 @@ fn matters(message: &async_nats::jetstream::Message, members: &str) -> bool {
         value
             .as_deref()
             .and_then(Member::decode)
-            .is_some_and(|member| member.standing == Standing::Joining)
+            .is_some_and(|member| matches!(member.standing, Standing::Joining { .. }))
     } else {
         value.is_none()
     }
@@ -479,8 +478,8 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
         let Ok(silo) = self.codec.decode(member.peer) else {
             return Ok(true);
         };
-        if member.standing == Standing::Joining {
-            member.standing = Standing::Announcing;
+        if let Standing::Joining { left } = member.standing {
+            member.standing = Standing::Announcing { left };
             let Ok(written) = self
                 .ledger
                 .write(subject, revision, member.encode(), None)
@@ -490,13 +489,15 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
             };
             revision = written;
         }
-        if member.standing == Standing::Announcing {
-            let before = Presence::Left {
-                silo: silo.clone(),
-                revision: member.left,
-            };
-            if member.left > 0 && !tell(before).await {
-                return Ok(false);
+        if let Standing::Announcing { left } = member.standing {
+            if let Some(left) = left {
+                let before = Presence::Left {
+                    silo: silo.clone(),
+                    revision: left.get(),
+                };
+                if !tell(before).await {
+                    return Ok(false);
+                }
             }
             let joined = Presence::Joined {
                 silo: silo.clone(),
@@ -506,7 +507,6 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
                 return Ok(false);
             }
             member.standing = Standing::Joined;
-            member.left = 0;
             let Ok(written) = self
                 .ledger
                 .write(subject, revision, member.encode(), None)
@@ -541,6 +541,8 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroU64;
+
     use super::Member;
     use super::Standing;
     use crate::ledger::SessionId;
@@ -548,18 +550,18 @@ mod tests {
     #[test]
     fn members_are_stored_as_before() {
         const LEFT: u64 = 0x0102_0304_0506_0708;
+        let owed = NonZeroU64::new(LEFT);
         let records = [
-            (Standing::Joining, 0, 0),
-            (Standing::Joining, LEFT, 0),
+            (Standing::Joining { left: None }, 0, 0),
+            (Standing::Joining { left: owed }, LEFT, 0),
             (Standing::Joined, 0, 1),
             (Standing::Leaving, 0, 2),
-            (Standing::Announcing, 0, 3),
-            (Standing::Announcing, LEFT, 3),
+            (Standing::Announcing { left: None }, 0, 3),
+            (Standing::Announcing { left: owed }, LEFT, 3),
         ];
         for (standing, left, byte) in records {
             let member = Member {
                 standing,
-                left,
                 session: SessionId(0x1112_1314_1516_1718),
                 peer: b"peer",
             };
@@ -568,6 +570,22 @@ mod tests {
             bytes.extend_from_slice(&crate::ledger::signed(member.session, member.peer));
             assert_eq!(member.encode(), bytes, "{member:?}");
             assert_eq!(Member::decode(&bytes), Some(member));
+        }
+    }
+
+    #[test]
+    fn a_member_told_of_owes_no_earlier_departure() {
+        let session = SessionId(1);
+        for byte in [1, 2] {
+            let record = |left: u64| {
+                let mut bytes = vec![byte];
+                bytes.extend_from_slice(&left.to_be_bytes());
+                bytes.extend_from_slice(&crate::ledger::signed(session, b"peer"));
+                bytes
+            };
+            let read = record(7);
+            let member = Member::decode(&read).expect("a record that must not be ignored");
+            assert_eq!(member.encode(), record(0), "{member:?}");
         }
     }
 }
