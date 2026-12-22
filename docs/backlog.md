@@ -28,8 +28,13 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 ## Router and trust
 
 - **3. Untrusted edges as full cluster members.** A compromised edge can claim another edge's devices (claim keys carry no owner), supersede or fence other edges by name and forge join and leave events, and with tonic `Senders::Certified` silos sharing a host can send as each other; the `provision` binary of `examples/cloud-to-things` has only run in its test. Recommended: keep untrusted edges outside the cluster, behind the router of [design/router.md](design/router.md).
-- **4. Message attestation and the other frame holes.** Left are attestation, the signed origin of relayed or stored frames, and border bindings that keep a replay window of their own, where the transport or a relay could replay: lanes 9, 10 and 8b of the build plan in [design/router.md](design/router.md).
+- **4. What the router still lacks for untrusted edges.** Certificates with a rule policy, attached peers, and revocation: lanes 3, 5 and 6 of the build plan in [design/router.md](design/router.md).
 - **81. A report can wait beside a mailbox full of expired messages.** An expired message takes no turn (`run_pinned` in teatro-silo `activation.rs`), so what a session shard's tasks reported while its mailbox held nothing else waits for the shard's next message (`Sessions` in `teatro-router/src/session.rs`). Only a border binding that is itself a grain passing on its deadline can cause it. Found by reading, not reproduced. Recommended: let a pinned grain's loop take a turn then, or give every grain a hook for it, only if a real binding meets this. **Waits:** a border binding that is a grain.
+- **93. Federation, hub calls included.** One domain calls grains of another through their routers: lane 7 of [design/router.md](design/router.md). **Waits:** a second domain whose grains this one must call, or edges that must call each other through a hub.
+- **94. The other border bindings.** SPIFFE trust bundles, a NATS border binding and Noise on embassy: lane 8b of [design/router.md](design/router.md). **Waits:** an operator that issues SPIFFE identities, or an untrusted peer reachable only over NATS or from an embedded silo.
+- **95. Attestation and registry plugs.** Lane 9 of [design/router.md](design/router.md). **Waits:** a policy that has to refuse a peer without evidence.
+- **96. Provenance.** The signed origin of relayed or stored frames: lane 10 of [design/router.md](design/router.md). **Waits:** frames that reach a domain through a relay or a store it does not trust.
+- **97. Migration across a boundary.** Lane 11 of [design/router.md](design/router.md). **Waits:** a grain that has to move between domains.
 
 ## Clusters and directories
 
