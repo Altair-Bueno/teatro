@@ -35,6 +35,7 @@ use crate::silo::forget;
 use crate::silo::start;
 use crate::tally::Ballast;
 use crate::tally::Bump;
+use crate::tally::Nap;
 use crate::tally::Read;
 use crate::tally::TallyApi;
 
@@ -364,4 +365,58 @@ async fn listeners_take_their_incarnation_from_their_seed(#[future(awt)] nats: O
         .await
         .unwrap();
     assert_ne!(one.me().incarnation, other.me().incarnation);
+}
+
+/// Replies sent to an earlier incarnation of a silo, under every
+/// correlation id its present incarnation may be awaiting, go to a subject
+/// nobody listens on: the call it awaits gets its own reply, once its
+/// grain answers, and no stale one before.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replies_for_an_earlier_incarnation_never_answer_a_call(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (left, right) = pair(&server, false).await;
+    let earlier = Peer {
+        incarnation: left.me.incarnation.wrapping_add(1),
+        ..left.me.clone()
+    };
+    let stale = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let link = GrainId::<LinkApi<Bytes, Peer>>::new(earlier);
+        for id in 0..64 {
+            let frame = Frame {
+                header: Header {
+                    interface: Fingerprint::interface::<TallyApi>(),
+                    version: TallyApi::VERSION,
+                    message: Fingerprint::message::<Nap>(),
+                    kind: Kind::Reply(id),
+                    ttl: None,
+                    hops: 0,
+                    trace: None,
+                },
+                key: Bytes::new(),
+                payload: Bytes::new(),
+                continuation: None,
+                peer: None,
+            };
+            let taken = right
+                .client
+                .request(&link, Transmit(frame))
+                .await
+                .unwrap()
+                .reply()
+                .await;
+            assert_eq!(taken, Ok(Ok(())), "the link refused stale reply {id}");
+        }
+    };
+    let asked = Instant::now();
+    let (napped, ()) = tokio::join!(ask(left.client, 3, Nap { millis: 500 }), stale);
+    assert_eq!(napped, Ok(()));
+    assert!(
+        asked.elapsed() >= Duration::from_millis(400),
+        "a stale reply answered the call after {:?}",
+        asked.elapsed()
+    );
 }

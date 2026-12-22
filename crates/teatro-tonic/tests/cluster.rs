@@ -913,6 +913,62 @@ async fn grains_have_one_activation_across_silos() {
     }
 }
 
+/// Replies sent to an earlier incarnation of a silo, under every
+/// correlation id its present incarnation may be awaiting, are refused by
+/// its listener: the call it awaits gets its own reply, once its grain
+/// answers, and no stale one before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replies_for_an_earlier_incarnation_never_answer_a_call() {
+    let (left_ear, right_ear) = (listener(), listener());
+    let mut earlier = left_ear.me().clone();
+    earlier.incarnation = earlier.incarnation.wrapping_add(1);
+    let (left, left_boot) = node(left_ear.me().clone(), false, None);
+    let (right, right_boot) = node(right_ear.me().clone(), true, Some(left));
+    let _left = serve(left, left_boot, left_ear);
+    let _right = serve(right, right_boot, right_ear);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert!(
+        advertised(left, &anyone()).await,
+        "no silo advertised tallies"
+    );
+    let stale = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let link = GrainId::<LinkApi<Bytes, Peer>>::new(earlier);
+        for id in 0..64 {
+            let frame = Frame {
+                header: Header {
+                    interface: Fingerprint::interface::<TallyApi>(),
+                    version: TallyApi::VERSION,
+                    message: Fingerprint::message::<Nap>(),
+                    kind: Kind::Reply(id),
+                    ttl: None,
+                    hops: 0,
+                    trace: None,
+                },
+                key: Bytes::new(),
+                payload: Bytes::new(),
+                continuation: None,
+                peer: None,
+            };
+            let taken = right
+                .request(&link, Transmit(frame))
+                .await
+                .unwrap()
+                .reply()
+                .await;
+            assert_eq!(taken, Ok(Ok(())), "the link refused stale reply {id}");
+        }
+    };
+    let asked = Instant::now();
+    let (napped, ()) = tokio::join!(ask(left, 3, Nap { millis: 500 }), stale);
+    assert_eq!(napped, Ok(()));
+    assert!(
+        asked.elapsed() >= Duration::from_millis(400),
+        "a stale reply answered the call after {:?}",
+        asked.elapsed()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frames_for_an_earlier_incarnation_are_refused() {
     let (left_ear, right_ear) = (listener(), listener());

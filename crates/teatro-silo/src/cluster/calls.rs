@@ -453,10 +453,6 @@ mod tests {
     use crate::cluster::Standalone;
     use crate::config::SiloConfig;
     use crate::host::ChannelsOf;
-    use crate::seed::Domain;
-    use crate::seed::Seed;
-
-    const SEED: Seed = Seed::from_bytes([7; 16]);
 
     /// Channels over tokio's, which need no runtime.
     struct Wires;
@@ -557,82 +553,68 @@ mod tests {
         }
     }
 
-    type Granted = <ChannelsOf<Probe> as Channels>::Receiver<u64>;
-
-    /// A silo to run the calls grain's turns on, and the grain, which lets
-    /// one call at a time travel to each peer.
-    fn calls() -> (&'static Probe, Calls<Probe>) {
+    /// A silo to run the calls grain's turns on, and the grain, which
+    /// awaits at most `capacity` calls at once.
+    fn calls(capacity: Option<usize>) -> (&'static Probe, Calls<Probe>) {
         let silo = Box::leak(Box::new(Probe {
             binding: Still,
             config: SiloConfig::default(),
         }));
         let (landing, landings) = ChannelsOf::<Probe>::channel(Capacity::Unbounded);
-        let calls = Calls::new(
-            None,
-            Some(1),
-            (&landing, landings),
-            SEED.draws(Domain::CallId),
-        );
+        let calls = Calls::new(capacity, Some(1), (&landing, landings));
         (silo, calls)
     }
 
-    /// Register a call, and hand back where its grant arrives.
-    fn expect(calls: &mut Calls<Probe>, silo: &'static Probe) -> Granted {
+    /// Register a call, and hand back its correlation id, if the grain
+    /// awaits it.
+    fn expect(calls: &mut Calls<Probe>, silo: &'static Probe) -> Option<u64> {
         let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
-        let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         calls.expect(
             silo,
             Expect {
                 reply,
                 decode: |_, _| None,
                 until: Duration::MAX,
-                grant,
             },
+        )
+    }
+
+    #[test]
+    fn call_ids_count_up() {
+        let (silo, mut calls) = calls(None);
+        let ids: Vec<Option<u64>> = (0..3).map(|_| expect(&mut calls, silo)).collect();
+        assert_eq!(ids, [Some(0), Some(1), Some(2)]);
+        assert!(
+            ids.iter()
+                .flatten()
+                .all(|id| calls.pending.contains_key(id))
         );
-        granted
-    }
-
-    fn granted(granted: &mut Granted) -> Option<u64> {
-        ChannelsOf::<Probe>::try_recv(granted)
     }
 
     #[test]
-    fn call_ids_are_the_seeds_draws_in_order() {
-        let (silo, mut calls) = calls();
-        let ids: Vec<u64> = (0..3)
-            .map(|_| granted(&mut expect(&mut calls, silo)).unwrap())
-            .collect();
-        let mut draws = SEED.draws(Domain::CallId);
-        let expected: Vec<u64> = (0..3).map(|_| draws.draw()).collect();
-        assert_eq!(ids, expected);
-        assert!(ids.iter().all(|id| calls.pending.contains_key(id)));
-    }
-
-    #[test]
-    fn an_id_already_awaited_is_drawn_again() {
-        let (silo, mut calls) = calls();
-        let first = granted(&mut expect(&mut calls, silo)).unwrap();
-        calls.draws = SEED.draws(Domain::CallId);
-        let second = granted(&mut expect(&mut calls, silo)).unwrap();
-        assert_ne!(first, second);
+    fn an_id_still_awaited_is_skipped() {
+        let (silo, mut calls) = calls(None);
+        assert_eq!(expect(&mut calls, silo), Some(0));
+        calls.next = 0;
+        assert_eq!(expect(&mut calls, silo), Some(1));
         assert_eq!(calls.pending.len(), 2);
     }
 
     #[test]
-    fn a_caller_gone_before_its_grant_is_not_awaited() {
-        let (silo, mut calls) = calls();
-        let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
-        let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
-        drop(granted);
-        calls.expect(
-            silo,
-            Expect {
-                reply,
-                decode: |_, _| None,
-                until: Duration::MAX,
-                grant,
-            },
-        );
-        assert!(calls.pending.is_empty());
+    fn the_counter_wraps_around_past_ids_still_awaited() {
+        let (silo, mut calls) = calls(None);
+        assert_eq!(expect(&mut calls, silo), Some(0));
+        calls.next = u64::MAX;
+        assert_eq!(expect(&mut calls, silo), Some(u64::MAX));
+        assert_eq!(expect(&mut calls, silo), Some(1));
+        assert_eq!(calls.pending.len(), 3);
+    }
+
+    #[test]
+    fn calls_beyond_the_capacity_get_no_id() {
+        let (silo, mut calls) = calls(Some(1));
+        assert_eq!(expect(&mut calls, silo), Some(0));
+        assert_eq!(expect(&mut calls, silo), None);
+        assert_eq!(calls.pending.len(), 1);
     }
 }
