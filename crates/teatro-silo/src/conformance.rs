@@ -13618,6 +13618,7 @@ macro_rules! conformance_tests {
             drains_wait_until_peers_took_what_links_carry,
             drains_send_again_what_peers_decline_meanwhile,
             drains_are_cut_short_by_frames_no_link_settles,
+            drains_are_cut_short_when_their_time_passes_as_a_message_leaves,
             drains_return_although_an_activator_was_busy_as_a_grain_retired,
         );
         $crate::conformance_tests!(@open $harness;

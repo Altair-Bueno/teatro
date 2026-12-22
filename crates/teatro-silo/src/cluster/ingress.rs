@@ -1554,8 +1554,9 @@ macro_rules! flavor {
             /// its peer, and what came back of it, to be sent again or reported
             /// lost, was handed on by the silo's ingress: by `until`, or,
             /// without it, within the response timeout. Whether all that
-            /// happened. A request that comes back takes to the air again, so it
-            /// asks until nothing more did.
+            /// happened, which it did not when the calls grain gave no answer. A
+            /// request that comes back takes to the air again, so it asks until
+            /// nothing more did.
             async fn landed<S>(
                 silo: &'static S,
                 retire: crate::host::Stopper<S>,
@@ -1569,22 +1570,23 @@ macro_rules! flavor {
                     until.saturating_sub(silo.binding().now())
                 });
                 let landing = pin!(async {
-                    let mut before = sounded(silo).await;
+                    let mut before = sounded(silo).await?;
                     loop {
                         steer::<S>(retire.clone()).await;
-                        let returned = sounded(silo).await;
+                        let returned = sounded(silo).await?;
                         if returned == before {
-                            return;
+                            return Some(());
                         }
                         before = returned;
                     }
                 });
                 let lapsed = pin!(silo.binding().sleep(left));
-                matches!(select(landing, lapsed).await, Either::Left(_))
+                matches!(select(landing, lapsed).await, Either::Left((Some(()), _)))
             }
 
             /// How many requests came back to the ingress so far, once nothing
-            /// that is on its way now is; `None` when the calls grain is gone.
+            /// that is on its way now is; `None` when the calls grain is gone or does not
+            /// answer.
             async fn sounded<S>(silo: &'static S) -> Option<usize>
             where
                 S: Silo,

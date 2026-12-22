@@ -1069,7 +1069,10 @@ impl<S: Silo> Running<S> {
     /// silo's links carry to them, and until what came back was sent again or
     /// reported lost. That takes until no message is on its way to any of
     /// these peers for a moment, within the window, or one response timeout
-    /// without one, and is skipped when the wait before was cut short.
+    /// without one, and is skipped when the wait before was cut short. Without
+    /// a window it is skipped too, along with the waits for stateless and
+    /// pinned grains, when the requests before took the whole response
+    /// timeout, and the drain is then cut short.
     ///
     /// Pinned and stateless grains keep running, so that the last saves
     /// reach their stores. A silo in a cluster withdraws its advertisements
@@ -1150,6 +1153,8 @@ impl<S: Silo> Running<S> {
                     settled = settled.and(landed.await);
                 }
                 report = report.and(settled);
+            } else {
+                report.cut_short = true;
             }
             let report = report.and(left.await);
             let looks = activators.into_iter().chain(pinned);

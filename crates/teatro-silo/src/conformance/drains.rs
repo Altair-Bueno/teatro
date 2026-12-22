@@ -759,3 +759,29 @@ pub async fn drains_return_although_an_activator_was_busy_as_a_grain_retired<H: 
     let returned = matches!(select(drain, patience).await, Either::Left(_));
     assert!(returned, "the drain waits for a grain that ended before it");
 }
+
+/// A drain without a window whose response timeout passes as the message it
+/// waited for to be sent again left says that it was cut short: it does not
+/// wait for that message to be taken.
+pub async fn drains_are_cut_short_when_their_time_passes_as_a_message_leaves<H: Harness>(
+    binding: H::Binding,
+) {
+    let (client, running, mut right, _third) =
+        outbound::<H>(&binding, Capacity::from_const(8)).await;
+    let Some(declined) = afloat(client, &mut right).await else {
+        unreachable!("no frame left");
+    };
+    let lapse = Err(Declined::Fenced(RESPONSE_TIMEOUT / 4));
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&declined, lapse);
+    let mut drain = pin!(running.drain(DrainConfig::default()));
+    let soon = pin!(binding.sleep(RESPONSE_TIMEOUT / 8));
+    let waiting = matches!(select(drain.as_mut(), soon).await, Either::Right(_));
+    assert!(waiting, "the drain did not wait for the declined message");
+    // Unpolled from here, the drain sees at once that the message left and
+    // that the time for it passed.
+    let never = next_send::<H::Binding>(&mut right).await;
+    assert!(never.is_some(), "the frame did not leave again");
+    binding.sleep(RESPONSE_TIMEOUT * 2).await;
+    assert_eq!(drain.await, cut_short(0));
+    drop(never);
+}
