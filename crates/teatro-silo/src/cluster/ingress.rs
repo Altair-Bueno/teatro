@@ -282,7 +282,7 @@ macro_rules! flavor {
             use crate::delivery::Handed;
             use crate::host::{Boot, ChannelsOf, Continue, Envelope, Hooks, Host, Sink, Standing};
             use crate::placement::Placed;
-            use crate::spawner::{Refused, spawn_detached};
+            use crate::spawner::{Refused, spawn_detached, try_spawn_detached};
 
             /// A task handing `frame` to the link to `peer`, or to the
             /// silo's own ingress when `peer` is this silo.
@@ -1280,7 +1280,10 @@ macro_rules! flavor {
             {
                 /// File, deliver or refuse one frame from `from`, or one this
                 /// silo `retried` after `from` refused it for being fenced,
-                /// and tell `receipt` whether the silo took it.
+                /// and tell `receipt` whether the silo took it. The answer to
+                /// a call it cannot take leaves from a task of the silo's
+                /// spawner, or, while the spawner has no room, from the
+                /// ingress itself, waiting for room at the link.
                 async fn receive(
                     &self,
                     silo: &'static S,
@@ -1330,7 +1333,10 @@ macro_rules! flavor {
                             match (header.kind, continuation) {
                                 (Kind::Call(id), _) => {
                                     let refusal = answer_frame::<S>(header, id, None);
-                                    let _spawner_full = spawn_detached(silo, send_frame(silo, origin, refusal));
+                                    let answering = send_frame(silo, origin, refusal);
+                                    if let Err(answering) = try_spawn_detached(silo, answering) {
+                                        answering.await;
+                                    }
                                 }
                                 (Kind::Send, Some(continuation)) => {
                                     let _ingress_full = route(silo, outcome_frame::<S>(continuation, None, header.trace));

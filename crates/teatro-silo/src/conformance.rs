@@ -10027,10 +10027,9 @@ macro_rules! conformance_tests {
             senders_waiting_for_a_place_to_a_draining_silo_lose_nothing,
             silos_drawing_the_same_call_ids_answer_each_other,
             claims_answered_while_the_spawner_is_full_are_not_lost,
+            calls_refused_while_the_spawner_is_full_are_answered,
         );
         $crate::conformance_tests!(@open $harness;
-            calls_refused_while_the_spawner_is_full_are_answered =>
-                "open: a refused call's answer goes through the spawner, which drops it when full",
             timers_whose_hand_over_waits_past_the_window_still_fire =>
                 "open: the Due a drain gives up at its window is never sent again, so the timer never fires (reminder lane 4)",
             timers_of_many_grains_move_through_a_narrow_directory =>
