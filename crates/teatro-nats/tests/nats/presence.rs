@@ -583,7 +583,9 @@ async fn silos_that_may_have_been_heard_of_leave_before_they_join_again(
 
 /// Every silo publishes, and the server leading the stream dies over and
 /// over: whoever hears it all must end up knowing who is there. A session may
-/// lapse on the way, so the silo staying may leave and join again.
+/// lapse on the way, so the silo staying may leave and join again. Nothing
+/// can be told while NATS has no leader, so the wait for a silo that left
+/// starts once it has one.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn presence_survives_nats_losing_its_leaders(#[future(awt)] nats_cluster: Option<Trio>) {
@@ -601,6 +603,7 @@ async fn presence_survives_nats_losing_its_leaders(#[future(awt)] nats_cluster: 
             .await;
         let leaving = silos.remove(0);
         leaving.leave().await;
+        trio.recovered("teatro-directory").await;
         let joined = feed.joined(&leaving.me).await;
         assert!(feed.left(&leaving.me).await > joined);
     }

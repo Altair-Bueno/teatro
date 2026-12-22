@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
+use async_nats::jetstream::stream::RawMessageErrorKind;
 use async_nats::jetstream::stream::Stream;
 use rstest::fixture;
 use tokio::process::Command;
@@ -32,8 +33,9 @@ pub struct NatsClusterSetup {
     /// default their logs tell of elections, which only debug logs do.
     #[builder(default = vec![String::from("--debug")])]
     pub flags: Vec<String>,
-    /// How long the cluster may take to keep a stream on every server, and
-    /// a restarted server to answer, before the test fails.
+    /// How long the cluster may take to keep a stream on every server, a
+    /// restarted server to answer, and a stream to have a leader again,
+    /// before the test fails.
     #[builder(default = Duration::from_secs(30))]
     pub ready_within: Duration,
     /// How often the cluster is asked whether it is ready while it starts.
@@ -265,6 +267,28 @@ impl NatsCluster {
         );
         self.members[index].child = child;
         self.listening(index).await;
+    }
+
+    /// Wait until `stream` has a leader that answers a read, as it does once
+    /// the servers have recovered from losing one.
+    ///
+    /// # Panics
+    ///
+    /// If that takes longer than `setup.ready_within`.
+    pub async fn recovered(&self, stream: &str) {
+        let jetstream = async_nats::jetstream::new(self.connect().await);
+        let what = format!("NATS did not recover: no leader of {stream} answered a read");
+        self.until(&what, || async {
+            let (_, stream) = led(&jetstream, stream).await?;
+            let last = stream.cached_info().state.last_sequence.max(1);
+            match stream.get_raw_message(last).await {
+                Err(error) if error.kind() != RawMessageErrorKind::NoMessageFound => {
+                    Err(error.into())
+                }
+                Ok(_) | Err(_) => Ok(()),
+            }
+        })
+        .await;
     }
 
     /// The name of the server leading `stream`.
