@@ -26,6 +26,7 @@ embassy-time = { workspace = true, features = ["std", "generic-queue-64"] }
 futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
+send_wrapper = { workspace = true }
 
 [lints]
 workspace = true

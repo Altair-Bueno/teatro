@@ -158,6 +158,26 @@ macro_rules! conformance {
             }
 
             #[test]
+            fn waiting_senders_do_not_wake_each_other() {
+                channels::waiting_senders_do_not_wake_each_other::<$channels>();
+            }
+
+            #[test]
+            fn waiting_senders_are_all_served() {
+                channels::waiting_senders_are_all_served::<$channels>(20);
+            }
+
+            #[test]
+            fn woken_senders_that_leave_lose_no_room() {
+                channels::woken_senders_that_leave_lose_no_room::<$channels>();
+            }
+
+            #[test]
+            fn waiting_senders_are_woken_through_their_last_waker() {
+                channels::waiting_senders_are_woken_through_their_last_waker::<$channels>();
+            }
+
+            #[test]
             fn producers_arrive_in_order_each() {
                 super::producers_arrive_in_order_each::<$channels>();
             }

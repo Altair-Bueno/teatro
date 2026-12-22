@@ -8,6 +8,8 @@
     reason = "the checks fail the test that runs them, which each says"
 )]
 
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::future::Future;
 use core::future::poll_fn;
@@ -115,9 +117,13 @@ pub fn close_stops_senders_and_drains<C: Channels>() {
 pub fn close_wakes_waiting_senders<C: Channels>() {
     let (sender, mut receiver) = C::channel::<u32>(bounded(1));
     assert!(C::try_send(&sender, 1).is_ok());
+    let (woken, order) = mpsc::channel();
+    let waker = waker(Arc::new(Wake { id: 1, woken }));
     let mut waiting = pin!(C::reserve(&sender));
-    assert!(is_pending(&mut waiting));
+    let polled = waiting.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(polled.is_pending());
     C::close(&mut receiver);
+    assert_eq!(order.try_iter().next(), Some(1));
     assert!(waiting.now_or_never().unwrap().is_none());
     assert_eq!(C::try_recv(&mut receiver), Some(1));
 }
@@ -136,9 +142,13 @@ pub fn receiver_drop_refuses_reservations<C: Channels>() {
 pub fn receiver_drop_wakes_waiting_senders<C: Channels>() {
     let (sender, receiver) = C::channel::<u32>(bounded(1));
     assert!(C::try_send(&sender, 1).is_ok());
+    let (woken, order) = mpsc::channel();
+    let waker = waker(Arc::new(Wake { id: 1, woken }));
     let mut waiting = pin!(C::reserve(&sender));
-    assert!(is_pending(&mut waiting));
+    let polled = waiting.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(polled.is_pending());
     drop(receiver);
+    assert_eq!(order.try_iter().next(), Some(1));
     assert!(waiting.now_or_never().unwrap().is_none());
 }
 
@@ -236,4 +246,114 @@ pub fn waiting_senders_are_woken_in_order<C: Channels>() {
             .poll(&mut Context::from_waker(&second_waker))
             .is_ready()
     );
+}
+
+/// A sender polled again while it waits for room wakes no other that waits
+/// for it, which would poll in turn and wake the first, for ever.
+pub fn waiting_senders_do_not_wake_each_other<C: Channels>() {
+    let (woken, order) = mpsc::channel();
+    let wakers = [1, 2, 3].map(|id| {
+        waker(Arc::new(Wake {
+            id,
+            woken: woken.clone(),
+        }))
+    });
+    let (sender, _receiver) = C::channel::<u32>(bounded(1));
+    assert!(C::try_send(&sender, 0).is_ok());
+    let mut waiting = [(); 3].map(|()| Box::pin(C::reserve(&sender)));
+    for _ in 0..2 {
+        for (waiting, waker) in waiting.iter_mut().zip(&wakers) {
+            let polled = waiting.as_mut().poll(&mut Context::from_waker(waker));
+            assert!(polled.is_pending());
+        }
+    }
+    assert_eq!(order.try_iter().next(), None, "a waiting sender was woken");
+}
+
+/// `waiters` senders wait for the one place of a channel, and the first of
+/// them gives up. Each of the others is served although it is only polled
+/// again once woken.
+pub fn waiting_senders_are_all_served<C: Channels>(waiters: usize) {
+    let (woken, order) = mpsc::channel();
+    let (sender, mut receiver) = C::channel::<u32>(bounded(1));
+    assert!(C::try_send(&sender, 0).is_ok());
+    let mut waiting: BTreeMap<u32, _> = (0..)
+        .take(waiters)
+        .map(|id| {
+            let waker = waker(Arc::new(Wake {
+                id,
+                woken: woken.clone(),
+            }));
+            (id, (Box::pin(C::reserve(&sender)), waker))
+        })
+        .collect();
+    for (reserving, waker) in waiting.values_mut() {
+        let polled = reserving.as_mut().poll(&mut Context::from_waker(waker));
+        assert!(polled.is_pending());
+    }
+    drop(waiting.remove(&0));
+    while !waiting.is_empty() {
+        assert!(C::try_recv(&mut receiver).is_some());
+        loop {
+            let Some(id) = order.try_iter().next() else {
+                panic!("there is room, and nobody waiting for it was woken");
+            };
+            let Some((reserving, waker)) = waiting.get_mut(&id) else {
+                continue;
+            };
+            let polled = reserving.as_mut().poll(&mut Context::from_waker(waker));
+            if let Poll::Ready(permit) = polled {
+                C::send(permit.unwrap(), id);
+                drop(waiting.remove(&id));
+                break;
+            }
+        }
+    }
+}
+
+/// Room that woke a sender which leaves before taking it goes to the next
+/// one waiting, which is woken for it.
+pub fn woken_senders_that_leave_lose_no_room<C: Channels>() {
+    let (woken, order) = mpsc::channel();
+    let [first_waker, second_waker] = [1, 2].map(|id| {
+        waker(Arc::new(Wake {
+            id,
+            woken: woken.clone(),
+        }))
+    });
+    let (sender, mut receiver) = C::channel::<u32>(bounded(1));
+    assert!(C::try_send(&sender, 0).is_ok());
+    let mut first = Box::pin(C::reserve(&sender));
+    let mut second = Box::pin(C::reserve(&sender));
+    let mut cx = Context::from_waker(&first_waker);
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let mut cx = Context::from_waker(&second_waker);
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(C::try_recv(&mut receiver), Some(0));
+    drop(first);
+    assert!(
+        order.try_iter().any(|id| id == 2),
+        "the sender still waiting was not woken"
+    );
+    assert!(second.as_mut().poll(&mut cx).is_ready());
+}
+
+/// A sender polled again with another waker is woken through that one.
+pub fn waiting_senders_are_woken_through_their_last_waker<C: Channels>() {
+    let (woken, order) = mpsc::channel();
+    let wakers = [1, 2].map(|id| {
+        waker(Arc::new(Wake {
+            id,
+            woken: woken.clone(),
+        }))
+    });
+    let (sender, mut receiver) = C::channel::<u32>(bounded(1));
+    assert!(C::try_send(&sender, 0).is_ok());
+    let mut waiting = pin!(C::reserve(&sender));
+    for waker in &wakers {
+        let polled = waiting.as_mut().poll(&mut Context::from_waker(waker));
+        assert!(polled.is_pending());
+    }
+    assert_eq!(C::try_recv(&mut receiver), Some(0));
+    assert!(order.try_iter().any(|id| id == 2));
 }

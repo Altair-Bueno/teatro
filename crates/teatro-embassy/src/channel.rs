@@ -6,6 +6,7 @@ use core::future::Future;
 use core::future::poll_fn;
 use core::task::Context;
 use core::task::Poll;
+use core::task::Waker;
 
 use derive_where::derive_where;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -45,12 +46,18 @@ use teatro_silo::Channels;
 /// Room is a second channel of `()` tokens, one per free slot, filled when
 /// the channel is made. A permit is a token taken from it: the token goes
 /// back when the receiver takes a value or when the permit is dropped
-/// unused, and a value sent through the permit spends it. Closing and
-/// dropping the receiver post a token to wake a waiting sender, who sees
-/// the channel closed and passes the wake on. The token channel stores `()`,
-/// so it costs the bookkeeping of one embassy channel, the same as the
-/// signalling channel it replaces. Embassy channels keep a single waker, so
-/// senders waiting for room at once wake each other in turn.
+/// unused, and a value sent through the permit spends it.
+///
+/// An embassy channel keeps a single waker, so senders waiting for room
+/// queue theirs in a third channel, each task once. A token given back,
+/// closing and dropping the receiver wake them all: waking one would lose
+/// the room if that one had stopped waiting. The first to run takes the
+/// token and the others wait again. The third channel holds `N` wakers, two
+/// pointers each, in every channel. When more than `N` tasks wait, the one
+/// finding it full queues its waker in place of the oldest, and only then
+/// wakes that one, whose wake may itself give room back. So none is
+/// forgotten, but they keep waking each other until enough of them are
+/// served.
 #[derive(Clone, Copy)]
 pub struct EmbassyChannels<const N: usize>;
 
@@ -66,6 +73,7 @@ struct Queue<T, const N: usize> {
     values: Channel<NoopRawMutex, T, N>,
     closed: Channel<NoopRawMutex, (), 1>,
     slots: Channel<NoopRawMutex, (), N>,
+    waiting: Channel<NoopRawMutex, Waker, N>,
 }
 
 impl<T, const N: usize> Queue<T, N> {
@@ -75,6 +83,38 @@ impl<T, const N: usize> Queue<T, N> {
 
     fn give_back(&self) {
         let _all_slots_free = self.slots.try_send(());
+        self.wake_waiting();
+    }
+
+    /// Wakes every sender waiting for room. Those that queue meanwhile
+    /// looked for room when it was already there.
+    fn wake_waiting(&self) {
+        for _ in 0..self.waiting.len() {
+            if let Ok(waiting) = self.waiting.try_receive() {
+                waiting.wake();
+            }
+        }
+    }
+
+    /// Has `waker` woken by the next [`Queue::wake_waiting`].
+    fn wait(&self, waker: &Waker) {
+        let mut queued = false;
+        for _ in 0..self.waiting.len() {
+            if let Ok(waiting) = self.waiting.try_receive() {
+                queued |= waiting.will_wake(waker);
+                let _just_taken_from_there = self.waiting.try_send(waiting);
+            }
+        }
+        if queued {
+            return;
+        }
+        if let Err(TrySendError::Full(waker)) = self.waiting.try_send(waker.clone()) {
+            let oldest = self.waiting.try_receive();
+            let _just_taken_from_there = self.waiting.try_send(waker);
+            if let Ok(oldest) = oldest {
+                oldest.wake();
+            }
+        }
     }
 }
 
@@ -120,7 +160,8 @@ impl<T, const N: usize> fmt::Debug for EmbassyReceiver<T, N> {
 
 impl<T, const N: usize> Drop for EmbassyReceiver<T, N> {
     fn drop(&mut self) {
-        self.queue.give_back();
+        self.open = None;
+        self.queue.wake_waiting();
     }
 }
 
@@ -161,6 +202,7 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
             values: Channel::new(),
             closed: Channel::new(),
             slots: Channel::new(),
+            waiting: Channel::new(),
         });
         for _ in 0..limit {
             let _within_capacity = queue.slots.try_send(());
@@ -201,12 +243,9 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
             let Some(queue) = sender.0.queue() else {
                 return Poll::Ready(None);
             };
-            if queue.slots.poll_receive(cx).is_pending() {
+            if queue.slots.try_receive().is_err() {
+                queue.wait(cx.waker());
                 return Poll::Pending;
-            }
-            if sender.0.queue().is_none() {
-                queue.give_back();
-                return Poll::Ready(None);
             }
             Poll::Ready(Some(EmbassyPermit {
                 sender,
@@ -233,7 +272,7 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
 
     fn close<T: 'static>(receiver: &mut Self::Receiver<T>) {
         receiver.open = None;
-        receiver.queue.give_back();
+        receiver.queue.wake_waiting();
     }
 
     fn room<T: 'static>(sender: &Self::Sender<T>) -> Option<usize> {
