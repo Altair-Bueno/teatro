@@ -1154,7 +1154,8 @@ macro_rules! flavor {
                 /// a fence, wherever it came from, once a renewal asked
                 /// after it was confirmed.
                 ///
-                /// As the silo drains, it withdraws the advertisements and
+                /// As the silo drains, it withdraws the advertisements, again
+                /// with every renewal while the directory did not answer, and
                 /// renews only the lease; once drained, it ends the lease.
                 async fn run(
                     self,
@@ -1167,6 +1168,7 @@ macro_rules! flavor {
                     $($bounds)*
                 {
                     let mut adverts = self.adverts.as_slice();
+                    let mut withdrawing: &[_] = &[];
                     let mut confirmed = silo.binding().now();
                     let mut fenced = false;
                     let mut alarmed = None::<Duration>;
@@ -1234,6 +1236,11 @@ macro_rules! flavor {
                                 }
                             }
                         }
+                        if !withdrawing.is_empty()
+                            && advertise(silo, withdrawing, Duration::ZERO).await != Renewal::Unconfirmed
+                        {
+                            withdrawing = &[];
+                        }
                         let unconfirmed = confirmed
                             .saturating_add(self.lease)
                             .saturating_sub(silo.binding().now());
@@ -1251,7 +1258,9 @@ macro_rules! flavor {
                         match select(wait, next).await {
                             Either::Left(_) => {}
                             Either::Right((Phase::Draining(_done), _)) => {
-                                let _unconfirmed = advertise(silo, adverts, Duration::ZERO).await;
+                                if advertise(silo, adverts, Duration::ZERO).await == Renewal::Unconfirmed {
+                                    withdrawing = adverts;
+                                }
                                 adverts = &[];
                             }
                             Either::Right((Phase::Drained(_done), _)) => {

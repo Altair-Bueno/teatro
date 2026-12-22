@@ -9930,6 +9930,7 @@ macro_rules! conformance_tests {
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
             drains_cut_short_during_a_directory_outage_leave_once_it_answers,
+            draining_silos_withdraw_their_advertisements_once_the_directory_answers,
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
             silos_whose_renewals_hang_fence_in_time,
@@ -10049,8 +10050,6 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
-            draining_silos_withdraw_their_advertisements_once_the_directory_answers =>
-                "open: a draining silo tries once to withdraw its advertisements, and stays advertised until it leaves when the directory did not answer then (drain lane D3)",
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
                 "open: an outcome for a grain retiring from a draining silo waits for the activation to end and is then sent on by the task that received it, which the drain does not wait for; on embassy the links are cut first and the outcome arrives only once the calling silo sends it again, past the response timeout (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
