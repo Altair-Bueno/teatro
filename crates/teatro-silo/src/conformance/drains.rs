@@ -48,6 +48,8 @@ use super::RETIRING;
 use super::RIGHT;
 use super::Role;
 use super::Sense;
+use super::SpawnGate;
+use super::Tight;
 use super::Total;
 use super::Tuning;
 use super::WorkerApi;
@@ -59,6 +61,7 @@ use super::count;
 use super::drain_fully;
 use super::draining_cluster;
 use super::eventually;
+use super::steered_cluster;
 use super::tick;
 use super::time;
 use super::watched_draining;
@@ -708,4 +711,51 @@ pub async fn drains_are_cut_short_by_frames_no_link_settles<H: Harness>(binding:
         assert!(took < left + RESPONSE_TIMEOUT, "{window:?}: {took:?}");
     }
     drop(never);
+}
+
+/// A drain without a window returns although an activation ended before it
+/// while its activator's mailbox stayed full for longer than the response
+/// timeout: the activator hears of that end all the same.
+pub async fn drains_return_although_an_activator_was_busy_as_a_grain_retired<H: Harness>(
+    binding: H::Binding,
+) {
+    let (holds, asked) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (unhold, release) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let spawns = SpawnGate {
+        holds: asked,
+        entered,
+        release,
+    };
+    let tuning = Tuning {
+        tight: Tight {
+            activator: Capacity::ONE,
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let (_left, right, running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        Some(RETIRING / 5),
+        ClusterConfig::default(),
+        tuning,
+        (None, (None, None), None, None, Some(spawns)),
+    );
+    let right = Client::new(right);
+    assert_eq!(ask::<_, CounterApi, _>(right, 740, Add(1)).await, Ok(1));
+    let _spawner_gone = <H::Binding as Binding>::Channels::try_send(&holds, ());
+    let ids: Vec<_> = (741..750).map(GrainId::<CounterApi>::new).collect();
+    let posts = join_all(ids.iter().map(|to| right.post_local(to, Add(1))));
+    let (_posted, ()) = join(posts, async {
+        let _held: Option<()> = <H::Binding as Binding>::Channels::recv(&mut held).await;
+        binding.sleep(RESPONSE_TIMEOUT * 2).await;
+        let _spawner_gone = <H::Binding as Binding>::Channels::try_send(&unhold, ());
+    })
+    .await;
+    let drain = pin!(running.drain(DrainConfig::default()));
+    let patience = pin!(binding.sleep(RESPONSE_TIMEOUT * 4));
+    let returned = matches!(select(drain, patience).await, Either::Left(_));
+    assert!(returned, "the drain waits for a grain that ended before it");
 }

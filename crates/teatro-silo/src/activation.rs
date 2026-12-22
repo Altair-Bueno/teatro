@@ -303,22 +303,17 @@ macro_rules! flavor {
             }
 
             /// Tell the activator of `I` that the activation `generation`
-            /// of `key` ended, and whether it lost the turns it deferred.
+            /// of `key` ended, and whether it lost the turns it deferred. The
+            /// activator must hear it, however long its mailbox stays full:
+            /// a drain waits until it did.
             async fn retired<I, S>(silo: &'static S, key: I::Key, generation: u64, unsaved: bool)
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
                 $($reach)*
             {
-                let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
-                    return;
-                };
-                let until = delivery::until(silo, None);
-                let msg = Retired::<I> { key, generation, unsaved };
-                let _activator_gone = delivery::offer(silo, activator, until, msg, |msg| {
-                    Envelope::internal((), msg.into())
-                })
-                .await;
+                let _heard_or_gone =
+                    tell::<I, S, _>(silo, Retired::<I> { key, generation, unsaved }).await;
             }
 
             /// Hand `msg` to the activator of `I`, waiting for room while
