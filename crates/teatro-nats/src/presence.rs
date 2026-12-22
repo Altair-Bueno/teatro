@@ -203,6 +203,13 @@ pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
 /// once if it finished [draining](teatro_silo::Running::drain) or another
 /// one took its name, otherwise when the session expires. One whose session
 /// lapsed while it kept running leaves and joins again.
+///
+/// Nothing can be written while the stream has no leader, though its servers
+/// may be up. No further change is announced until it has one again. A silo
+/// that finishes draining meanwhile tries to end its session for up to a
+/// [`lease`](teatro_silo::ClusterConfig::lease), and only if no try succeeds
+/// is it told to have left when the session expires. Silos that keep running
+/// cannot renew their lease either, and fence once it ends.
 pub struct Publisher<P, C> {
     ledger: Ledger,
     me: Bytes,
