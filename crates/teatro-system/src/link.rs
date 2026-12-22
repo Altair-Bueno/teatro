@@ -453,8 +453,10 @@ pub enum Loss {
     /// the silo sending the message could not encode it.
     Undecodable,
     /// The grain could not take it: its silo may not host it, no
-    /// activation could start, or its mailbox stayed full until the frame's
-    /// deadline or the response timeout. A peer declining a one-way frame
+    /// activation could start, as when its store could not load it, or its
+    /// mailbox stayed full until the frame's deadline or the response
+    /// timeout; or it waited behind a turn that the store refused to save,
+    /// and no next activation took it by then. A peer declining a one-way frame
     /// for this reason has the silo that sent it report it.
     Refused,
     /// It was forwarded as often as the silo allows, chasing a grain that

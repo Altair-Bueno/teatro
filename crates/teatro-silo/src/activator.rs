@@ -102,6 +102,9 @@ pub trait ActivatorApi<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInter
     fn retired(_: Retired<I>);
     #[accepts]
     #[local]
+    fn handing(_: Handing<S>);
+    #[accepts]
+    #[local]
     fn drain(_: Drain<I, S, Q>);
     #[accepts]
     #[local]
@@ -180,6 +183,23 @@ pub struct Retired<I: GrainInterface> {
     pub unsaved: bool,
 }
 
+/// An activation that ends hands the requests it never ran on to its
+/// grain's next activation, which goes on once the activator forgot it: a
+/// drain waits for that too.
+#[derive(Message)]
+#[message(name = "_teatro.activator.handing", reply = ())]
+pub struct Handing<S: Silo> {
+    /// Where every drain sends a [`Done`], held until the last request was
+    /// handed on or given up.
+    pub stopper: Stopper<S>,
+}
+
+impl<S: Silo> fmt::Debug for Handing<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Handing")
+    }
+}
+
 /// Retire every activation and start no more: each activation holds a
 /// clone of `done` until it ends. Every later [`Resolve`] goes to the silo
 /// holding the grain, without claiming the grain; on a standalone silo it
@@ -191,7 +211,8 @@ pub struct Retired<I: GrainInterface> {
 #[message(name = "_teatro.activator.drain", reply = ())]
 pub struct Drain<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
     /// Dropped by the activator once no activation runs and no sender waits
-    /// for the directory, and by every activation once it ends.
+    /// for the directory, and by every activation once it ended and handed
+    /// on what it never ran.
     pub done: Done<S>,
     /// Where the activator tells the drain what it must still do.
     pub report: DrainReporter<I, S, Q>,
@@ -481,6 +502,8 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     drained: Option<Done<S>>,
     /// Where the drain hears what it must still do, held with `drained`.
     report: Option<DrainReporter<I, S, Q>>,
+    /// Reaches the activations that ended but may still hand requests on.
+    handing: Vec<Stopper<S>>,
     /// Mailboxes kept for the messages of retiring grains that no drain
     /// took, given up by the end of the turn.
     abandoned: Vec<Inbox<I, S, Q>>,
@@ -545,6 +568,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             overdue: false,
             drained: None,
             report: None,
+            handing: Vec::new(),
             abandoned: Vec::new(),
             fences,
             lapse: None,
@@ -1152,8 +1176,21 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 let _ended = ChannelsOf::<S>::try_send(&active.stopper, done.clone());
             }
         }
+        self.handing
+            .retain(|stopper| ChannelsOf::<S>::try_send(stopper, done.clone()).is_ok());
         self.drained = Some(done);
         self.report = Some(report);
+    }
+
+    /// Have the drains, one already running too, wait for the activation
+    /// behind `stopper`, which hands requests on.
+    fn handing(&mut self, stopper: Stopper<S>) {
+        if let Some(done) = &self.drained {
+            let _ended = ChannelsOf::<S>::try_send(&stopper, done.clone());
+        }
+        self.handing
+            .retain(|stopper| ChannelsOf::<S>::room(stopper).is_some());
+        self.handing.push(stopper);
     }
 
     /// Let a drain finish once no activation runs here any more, and no
@@ -1334,6 +1371,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Retired<I>, I,
 {
     fn decide(&mut self, silo: &'static S, retired: Retired<I>) -> Plan<I, S, Q> {
         self.retired(silo, retired)
+    }
+}
+
+impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Handing<S>, I, S, Q>
+    for Activator<I, S, F, Q>
+{
+    fn decide(&mut self, _: &'static S, Handing { stopper }: Handing<S>) -> Plan<I, S, Q> {
+        self.handing(stopper);
+        Plan::Done
     }
 }
 

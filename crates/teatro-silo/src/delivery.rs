@@ -729,13 +729,15 @@ macro_rules! delivery {
                 })
             }
 
-            /// Hand what a fenced activation of the grain `key` still
-            /// queued back to the silo's delivery path, all at once, so that
-            /// one that cannot go yet holds none of the others back: each
+            /// Hand what an activation of the grain `key` never ran, as it
+            /// was fenced or its store refused a turn, or what queued while
+            /// one retired, back to the silo's delivery path, all at once,
+            /// so that one that cannot go yet holds none of the others back: each
             /// goes to the grain's next activation once its activator knows
             /// where that is, or is given up as `loss` once its own
             /// deadline, the response timeout from now, or `cutoff`, passed
-            /// first.
+            /// first; or as [lost](Loss::Lost) when its link never told
+            /// whether it took it, as it may have run then.
             pub(crate) async fn hand_back<J, S>(
                 silo: &'static S,
                 key: J::Key,
@@ -759,7 +761,9 @@ macro_rules! delivery {
             /// Hand `envelope` on to the grain `key`, asking its activator
             /// again whenever it does not know where the grain lives yet,
             /// or the silo it names did not take it, until `until`, then
-            /// give it up as `loss`.
+            /// give it up as `loss`, or as [`hand_back`] says when it may
+            /// have run. A silo without a network gives up the first time:
+            /// the grain can live nowhere else, so nothing would change.
             async fn hand_on<J, S>(
                 silo: &'static S,
                 key: J::Key,
@@ -795,7 +799,7 @@ macro_rules! delivery {
                                 Crossed::Sent => return,
                                 Crossed::Unconfirmed(envelope) => {
                                     evict::<J, S>(silo, at, peer, None).await;
-                                    give_up::<J, S>(silo, envelope, None, loss);
+                                    give_up::<J, S>(silo, envelope, None, Loss::Lost);
                                     return;
                                 }
                                 Crossed::Unfit(envelope) => envelope,
@@ -807,19 +811,34 @@ macro_rules! delivery {
                         }
                         (Err(Refusal::Refused(envelope) | Refusal::Remote(_, _, envelope) | Refusal::Fenced(_, _, envelope)), _) => envelope,
                     };
-                    if !wait_out(silo, Duration::ZERO, until).await {
-                        let message = match handover {
-                            Some(handover) => {
-                                let (mail, crossing) = handover(silo, &key, envelope.request);
-                                envelope.request = mail;
-                                crossing.map(|(message, _, _)| message)
-                            }
-                            None => None,
-                        };
-                        give_up::<J, S>(silo, envelope, message, loss);
+                    let elsewhere = silo.network().is_some();
+                    if !elsewhere || !wait_out(silo, Duration::ZERO, until).await {
+                        give_up_queued::<J, S>(silo, &key, envelope, loss);
                         return;
                     }
                 }
+            }
+
+            /// [`give_up`] on `envelope`, queued for the grain `key`, naming
+            /// its message if it can cross to another silo.
+            pub(crate) fn give_up_queued<J, S>(
+                silo: &'static S,
+                key: &J::Key,
+                mut envelope: Envelope<J, S, Mail<J, S>>,
+                loss: Loss,
+            ) where
+                J: GrainInterface,
+                S: Route<J>,
+            {
+                let message = match Route::<J>::host(silo).handover() {
+                    Some(handover) => {
+                        let (mail, crossing) = handover(silo, key, envelope.request);
+                        envelope.request = mail;
+                        crossing.map(|(message, _, _)| message)
+                    }
+                    None => None,
+                };
+                give_up::<J, S>(silo, envelope, message, loss);
             }
 
             /// What became of a request handed to another silo.
@@ -836,7 +855,7 @@ macro_rules! delivery {
                 Unconfirmed(T),
             }
 
-            /// Send `envelope`, a request for the grain `key` that a fenced
+            /// Send `envelope`, a request for the grain `key` that an
             /// activation handed back, to `peer`, which holds the grain now,
             /// encoded by `handover`. Its outcome goes where it would have
             /// gone here: straight back to the silo that sent it, when that

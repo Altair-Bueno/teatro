@@ -161,6 +161,7 @@ pub use activator::DrainReporter;
 pub use activator::DrainReports;
 pub use activator::Evict;
 pub use activator::Fence;
+pub use activator::Handing;
 pub use activator::Overdue;
 pub use activator::Question;
 pub use activator::Relocated;

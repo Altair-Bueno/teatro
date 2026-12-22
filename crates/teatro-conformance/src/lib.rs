@@ -231,6 +231,9 @@ pub const UNCLEARABLE: u32 = 18;
 /// The number [`KitCodec`] panics on reading.
 pub const PANICKING: u32 = 0x5041_4e49;
 
+/// Key of the counter whose saves all conflict.
+pub const UNSAVABLE: u32 = 904;
+
 /// Key of the only bus the suite pins.
 pub const BUS: u32 = 1;
 
@@ -239,6 +242,7 @@ pub mod directory;
 pub mod drains;
 pub mod executor;
 pub mod panics;
+pub mod refusals;
 pub mod timeouts;
 pub mod timers;
 pub mod topics;
@@ -597,8 +601,8 @@ impl<C> LocalQuery<LastReport, C> for Counter {
 
 /// Stores grains of type `G` in memory; loads of [`UNREADABLE`] fail, the
 /// second save of [`CONFLICTING`] conflicts: the first write turn after the
-/// `Activated` turn of its first activation, and clears of [`UNCLEARABLE`]
-/// conflict.
+/// `Activated` turn of its first activation, and every save of
+/// [`UNSAVABLE`] and clear of [`UNCLEARABLE`] conflicts.
 #[derive_where(Default)]
 #[derive(teatro::LocalDispatch)]
 pub struct KitStore<G> {
@@ -654,7 +658,7 @@ where
         if key == CONFLICTING {
             self.conflicting_saves += 1;
         }
-        let conflict = key == CONFLICTING && self.conflicting_saves == 2;
+        let conflict = key == UNSAVABLE || (key == CONFLICTING && self.conflicting_saves == 2);
         let outcome = if !conflict && current == expected {
             self.issued += 1;
             let tag = ETag(self.issued);
@@ -6314,10 +6318,10 @@ pub async fn replies_of_the_last_reads_leave_before_the_drain_returns<H: Harness
     alongside(scenario, deciding).await;
 }
 
-/// The callers on another silo of a grain's last turns on a draining silo
-/// that fail, or that never run because the grain could not be saved before
-/// them, are told so before the drain returns, rather than left to their
-/// response timeout.
+/// The caller on another silo of a grain's last turn on a draining silo that
+/// fails is told so before the drain returns, rather than left to its
+/// response timeout; and one whose turn never ran there, because the grain
+/// could not be saved before it, is answered by the grain's next activation.
 pub async fn failures_of_the_last_turns_leave_before_the_drain_returns<H: Harness>(
     binding: H::Binding,
 ) {
@@ -6355,11 +6359,12 @@ pub async fn failures_of_the_last_turns_leave_before_the_drain_returns<H: Harnes
             },
         )
         .await;
-        for (answer, waited) in [(failed.0.map(|()| 0), failed.1), (unsaved.0, unsaved.1)] {
-            assert_eq!(answer, Err(CallError::NoReply));
+        assert_eq!(failed.0, Err(CallError::NoReply));
+        assert_eq!(unsaved.0, Ok(1));
+        for waited in [failed.1, unsaved.1] {
             assert!(
                 waited < RESPONSE_TIMEOUT / 2,
-                "a caller heard of the failure after {waited:?}"
+                "a caller was answered after {waited:?}"
             );
         }
     };
@@ -7037,10 +7042,10 @@ pub async fn requests_queued_as_a_drain_ends_are_handed_on_before_it_returns<H: 
     alongside(scenario, deciding).await;
 }
 
-/// The caller on another silo of a write that waited behind the reads of a
-/// grain on a draining silo, and that never runs because the turns the
-/// grain deferred could not be saved before it, is told so before the drain
-/// returns.
+/// A write from another silo that waited behind the reads of a grain on a
+/// draining silo, and that never ran there because the turns the grain
+/// deferred could not be saved before it, is handed on before the drain
+/// returns: the grain's next activation answers it.
 pub async fn writes_behind_a_failed_save_are_answered_before_the_drain_returns<H: Harness>(
     binding: H::Binding,
 ) {
@@ -7091,10 +7096,10 @@ pub async fn writes_behind_a_failed_save_are_answered_before_the_drain_returns<H
                 unfinished: 0,
             }
         );
-        assert_eq!(added, Err(CallError::NoReply));
+        assert_eq!(added, Ok(1));
         assert!(
             waited < RESPONSE_TIMEOUT / 2,
-            "the caller heard of the failure after {waited:?}"
+            "the caller was answered after {waited:?}"
         );
     };
     alongside(scenario, deciding).await;
@@ -14388,6 +14393,17 @@ macro_rules! conformance_tests {
             replies_that_overtake_their_links_answer_are_heard,
             items_for_unknown_types_are_given_up_after_one_timeout,
         );
+        $crate::conformance_tests!(@refusals $harness;
+            requests_behind_a_refused_save_run_once,
+            requests_behind_a_refused_clear_run_once,
+            requests_behind_a_refused_flush_run_once,
+            messages_for_a_grain_that_cannot_be_loaded_are_reported,
+            messages_for_a_grain_that_cannot_be_activated_are_reported,
+            requests_behind_a_save_lost_to_a_takeover_reach_the_new_holder,
+            messages_handed_on_and_never_confirmed_are_reported_lost,
+            drains_wait_for_what_a_refused_save_left_behind,
+            drains_of_a_lone_silo_give_up_what_a_refused_save_left,
+        );
         $crate::conformance_tests!(@topics $harness;
             delisted_types_cost_items_nothing,
             delisted_types_are_heard_again_once_one_subscribes,
@@ -14469,6 +14485,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::timeouts::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@refusals $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::refusals::$scenario::<$harness>,
                 );
             }
         )*
