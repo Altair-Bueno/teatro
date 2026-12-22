@@ -5,9 +5,13 @@
 //! test lets its wait lapse, and a shard's turn lasts as long as the test
 //! holds its [`Stall`].
 
+use alloc::sync::Arc;
+use alloc::task::Wake;
 use core::convert::Infallible;
 use core::future::Future;
 use core::num::NonZeroU16;
+use core::task::Context;
+use core::task::Waker;
 use core::time::Duration;
 
 use teatro::Dispatch;
@@ -245,6 +249,41 @@ async fn an_answered_message_gives_its_place_back() {
         Some(replied(&0_u32)),
         "an answered message kept its place"
     );
+}
+
+/// A peer that holds up whoever hands it something, until the test, which
+/// it hands a [`Stall`], lets go of that.
+struct Slow(mpsc::UnboundedSender<Stall>);
+
+impl Wake for Slow {
+    fn wake(self: Arc<Self>) {
+        let (stall, stalled) = std::sync::mpsc::channel();
+        let _test_gone = self.0.send(stall);
+        let _let_go = stalled.recv();
+    }
+}
+
+/// The task that answers the peer is held up right after the answer left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_with_its_answer_finds_the_place_free() {
+    let cramped = Cramped::start().await;
+    let mut held = cramped.border.post("s", None, call(7, &Hold)).await;
+    let (slow, mut stalls) = mpsc::unbounded_channel();
+    let slow = Waker::from(Arc::new(Slow(slow)));
+    assert!(
+        held.poll_recv(&mut Context::from_waker(&slow)).is_pending(),
+        "the message was answered before the test let it"
+    );
+    assert!(cramped.border.gate.send(5).is_ok());
+    let stall = stalls.recv().await.unwrap();
+    assert_eq!(held.try_recv(), Ok(replied(&5_u32)));
+    assert_eq!(
+        cramped.get().await,
+        Some(replied(&0_u32)),
+        "the answer left before the message gave its place back"
+    );
+    drop(stall);
+    cramped.settled().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

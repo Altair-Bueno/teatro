@@ -109,6 +109,7 @@ pub use session::Close;
 pub use session::Inbound;
 pub use session::OutsideFrame;
 pub use session::Refresh;
+pub use session::Report;
 pub use session::Reported;
 pub use session::SessionKey;
 pub use session::Sessions;

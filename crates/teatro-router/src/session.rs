@@ -197,9 +197,19 @@ impl Message for Reported {
     type Reply = ();
 }
 
-/// What a task a shard spawned found out, queued on the shard's own
-/// channel, which no full mailbox can keep it from.
-enum Report {
+/// What a task of a shard reports to it, on a channel of the shard's own.
+/// Opaque: it is public only so that code hosting [`Sessions`] on any silo
+/// can name the ends of that channel in its bounds.
+pub struct Report(Finding);
+
+impl fmt::Debug for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Report").finish_non_exhaustive()
+    }
+}
+
+/// What a task a shard spawned found out.
+enum Finding {
     /// The authentication plug answered request `ticket` of `session`:
     /// `None` when it refused or did not answer.
     Authenticated {
@@ -226,22 +236,31 @@ struct Reporter<S: Silo> {
 }
 
 impl<S: Border> Reporter<S> {
-    /// Queue `report`, then wake the shard to read it. A wake-up that finds
-    /// the mailbox full may be lost: what fills the mailbox was taken from
-    /// it after `report` was queued, so its turn reads `report`. Only if
-    /// every message there expired, which takes no turn, does `report` wait
-    /// for the next one that comes.
-    async fn report(self, report: Report) {
-        let Self {
-            silo,
-            shard,
-            reports,
-        } = self;
-        if ChannelsOf::<S>::try_send(&reports, report).is_err() {
-            return;
+    /// Queue `finding` for the shard to read in its next turn, and hand
+    /// back what [wakes](Wakeup::wake) it to one.
+    fn report(self, finding: Finding) -> Wakeup<S> {
+        let _shard_gone = ChannelsOf::<S>::try_send(&self.reports, Report(finding));
+        Wakeup {
+            silo: self.silo,
+            shard: self.shard,
         }
-        drop(reports);
-        let _shard_busy = silo.tell(shard, Reported).await;
+    }
+}
+
+/// Wakes a shard after a report to it was queued.
+#[must_use = "the shard reads the report only in a turn"]
+struct Wakeup<S: Silo> {
+    silo: &'static S,
+    shard: GrainId<SessionsApi<ChannelsOf<S>>>,
+}
+
+impl<S: Border> Wakeup<S> {
+    /// Post the wake-up. One that finds the mailbox full may be lost: what
+    /// fills the mailbox was taken from it after the report was queued, so
+    /// its turn reads the report. Only if every message there expired, which
+    /// takes no turn, does the report wait for the next one that comes.
+    async fn wake(self) {
+        let _shard_busy = self.silo.tell(self.shard, Reported).await;
     }
 }
 
@@ -430,10 +449,22 @@ fn room(capacity: Capacity, used: usize) -> bool {
 ///
 /// The tasks a shard spawns report on a channel of its own, which every turn
 /// reads before its message. So the shard's mailbox may be bounded: a full
-/// one loses no answer of a plug and no place of an answered message.
+/// one loses no answer of a plug and no place of an answered message. They
+/// wait for the shard's next message, though, when all that filled the
+/// mailbox expired before its turn. That takes a border binding that is a
+/// grain itself and passes on the deadline of its own message.
 ///
 /// The credentials of a session expire on its shard's turns, not by a
 /// timer: no frame enters without a turn, which checks them first.
+///
+/// # Hosting on any silo
+///
+/// Code generic over its silo `S` needs `S: Border`, and has to state these
+/// bounds on the ends of the binding's channels, beside what
+/// [`shared::pin`](teatro_silo::shared::pin) asks for: the senders of
+/// [`Answer`], [`Report`] and [`Infallible`] and the receiver of [`Report`]
+/// are `Send + Sync`, and the receiver of [`Infallible`] is `Send`. On a
+/// silo named in full, the compiler sees that by itself.
 #[derive(Dispatch)]
 pub struct Sessions<S: Silo> {
     config: RouterConfig,
@@ -548,18 +579,18 @@ where
     /// Act on everything the shard's tasks reported since the last turn.
     fn absorb(&mut self) {
         while let Some(report) = ChannelsOf::<S>::try_recv(&mut self.shard.reported) {
-            match report {
-                Report::Authenticated {
+            match report.0 {
+                Finding::Authenticated {
                     session,
                     ticket,
                     subject,
                 } => self.authenticated(&session, ticket, subject),
-                Report::Decided {
+                Finding::Decided {
                     session,
                     ticket,
                     decision,
                 } => self.decided(&session, ticket, decision),
-                Report::Settled { session, call } => self.settled(&session, call),
+                Finding::Settled { session, call } => self.settled(&session, call),
             }
         }
     }
@@ -710,12 +741,12 @@ where
                 .and_then(Result::ok)
                 .and_then(Result::ok)
                 .filter(|subject| subject.identity.0.len() <= max);
-            let report = Report::Authenticated {
+            let finding = Finding::Authenticated {
                 session,
                 ticket,
                 subject,
             };
-            reporter.report(report).await;
+            reporter.report(finding).wake().await;
         }
     }
 
@@ -927,12 +958,12 @@ where
                 .await
                 .and_then(Result::ok)
                 .unwrap_or(Decision::Deny);
-            let report = Report::Decided {
+            let finding = Finding::Decided {
                 session,
                 ticket,
                 decision,
             };
-            reporter.report(report).await;
+            reporter.report(finding).wake().await;
         };
         if !self.spawn(Box::pin(task)) {
             self.decided(&key, ticket, Decision::Deny);
@@ -1017,8 +1048,11 @@ where
         let Held { answer, .. } = held;
         let task = async move {
             let answered = proxied.await;
+            // The place comes back first: once the peer has its answer, its
+            // next message finds the place free.
+            let wakeup = reporter.report(Finding::Settled { session, call });
             let _peer_gone = ChannelsOf::<S>::try_send(&answer, answered);
-            reporter.report(Report::Settled { session, call }).await;
+            wakeup.wake().await;
         };
         if !self.spawn(Box::pin(task))
             && let Some(session) = self.shard.open.get_mut(key)

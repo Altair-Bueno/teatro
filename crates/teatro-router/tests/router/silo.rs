@@ -35,12 +35,15 @@ use teatro::system::SpawnApi;
 use teatro_router::Answer;
 use teatro_router::AuthenticateApi;
 use teatro_router::AuthorizeApi;
+use teatro_router::Border;
+use teatro_router::ChannelsOf;
 use teatro_router::Close;
 use teatro_router::Credentials;
 use teatro_router::Exports;
 use teatro_router::Inbound;
 use teatro_router::OutsideFrame;
 use teatro_router::Refresh;
+use teatro_router::Report;
 use teatro_router::RouterConfig;
 use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
@@ -51,8 +54,12 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
+use teatro_silo::Envelope;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
+use teatro_silo::Mailbox;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
@@ -511,6 +518,30 @@ struct Hosting {
     still: Option<mpsc::UnboundedSender<Wait>>,
 }
 
+/// Host the session shards of any border silo: what a library that builds
+/// silos writes, which shows that it can name every bound it needs.
+fn host_shards<S>(
+    boot: &mut Boot<S>,
+    hosted: HostConfig,
+    router: RouterConfig,
+    exports: &Arc<Exports<S>>,
+) -> Host<SessionsApi<ChannelsOf<S>>, S>
+where
+    S: Border + Sync,
+    ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Host<SessionsApi<ChannelsOf<S>>, S>: Sync,
+    Mailbox<SessionsApi<ChannelsOf<S>>, S>: Send,
+    <ChannelsOf<S> as Channels>::Receiver<Envelope<SessionsApi<ChannelsOf<S>>, S>>: Send,
+    <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Sender<Report>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Report>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Sender<Infallible>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
+{
+    shared::pin(boot, hosted, sessions(router, exports))
+}
+
 fn start_on(
     router: RouterConfig,
     hosting: Hosting,
@@ -537,7 +568,7 @@ fn start_on(
         counters: shared::pin_all(&mut boot, hosting.counters, counters),
         authenticate,
         authorize,
-        sessions: shared::pin(&mut boot, hosting.shards, sessions(router, &exports)),
+        sessions: host_shards(&mut boot, hosting.shards, router, &exports),
         router,
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
