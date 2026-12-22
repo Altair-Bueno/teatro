@@ -1,8 +1,6 @@
 //! A turso store hosted by silos: grains retire and reload from SQLite, and
 //! grains of different types save at once through one database grain.
 
-extern crate alloc;
-
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;

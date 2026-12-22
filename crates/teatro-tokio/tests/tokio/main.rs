@@ -1,0 +1,14 @@
+//! The integration tests of teatro-tokio, in one binary.
+
+extern crate alloc;
+
+mod bundles;
+mod cluster;
+mod conformance;
+mod conformance_paused;
+mod directory;
+mod seed;
+mod shared;
+mod timers;
+mod topics;
+mod topics_standalone;

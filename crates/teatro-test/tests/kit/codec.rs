@@ -157,7 +157,7 @@ fn messages_within_the_frame_limit_pass() {
 
 #[test]
 #[should_panic(
-    expected = "the message `codec::Hear` cannot be encoded within the frame limit of 16 bytes"
+    expected = "the message `kit::codec::Hear` cannot be encoded within the frame limit of 16 bytes"
 )]
 fn a_message_sent_over_the_frame_limit_fails_the_turn() {
     let words = "hear ye ".repeat(3);
@@ -170,7 +170,7 @@ fn a_message_sent_over_the_frame_limit_fails_the_turn() {
 
 #[test]
 #[should_panic(
-    expected = "the message `codec::Hear` cannot be encoded within the frame limit of 16 bytes"
+    expected = "the message `kit::codec::Hear` cannot be encoded within the frame limit of 16 bytes"
 )]
 fn a_message_received_over_the_frame_limit_fails_the_turn() {
     crier()
@@ -199,7 +199,7 @@ fn a_reply_over_the_frame_limit_fails_the_turn() {
 }
 
 #[test]
-#[should_panic(expected = "the message `codec::Post` does not decode from its encoding")]
+#[should_panic(expected = "the message `kit::codec::Post` does not decode from its encoding")]
 fn a_message_that_does_not_decode_back_fails_the_turn() {
     crier().on(Post { letter: OneWay }).replies(()).run();
 }
@@ -258,7 +258,7 @@ fn a_reply_to_a_call_over_the_frame_limit_fails_the_turn() {
 }
 
 #[test]
-#[should_panic(expected = "the message `codec::Post` does not decode from its encoding")]
+#[should_panic(expected = "the message `kit::codec::Post` does not decode from its encoding")]
 fn a_reminder_whose_message_does_not_decode_back_fails_the_turn() {
     crier()
         .on(Remember)

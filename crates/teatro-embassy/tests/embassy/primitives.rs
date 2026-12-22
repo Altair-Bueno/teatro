@@ -1,7 +1,5 @@
 //! The channels of the binding, on their own.
 
-extern crate alloc;
-
 use alloc::sync::Arc;
 use core::task::Context;
 use core::task::Poll;

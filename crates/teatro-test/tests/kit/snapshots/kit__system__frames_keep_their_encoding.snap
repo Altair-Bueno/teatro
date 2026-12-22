@@ -1,5 +1,5 @@
 ---
-source: crates/teatro-test/tests/system.rs
+source: crates/teatro-test/tests/kit/system.rs
 expression: encodings.render()
 ---
 Send: ef9bafcdf8acd191010290e4d0b287d3aeeefe0100011e050101909eb8e8c0e1828589909cb0d080c181820298aed8a8c1e28489110101070301020301c488cd99a3c4c888110301088891debbe7ccd9aa550209090104

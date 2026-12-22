@@ -1162,7 +1162,7 @@ async fn earlier_incarnation() {
 async fn earlier(endpoint: &str, cluster: &str) -> Child {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
-            "earlier_incarnation",
+            "cluster::earlier_incarnation",
             "--exact",
             "--nocapture",
             "--test-threads=1",

@@ -1,5 +1,5 @@
 ---
-source: crates/teatro-test/tests/system.rs
+source: crates/teatro-test/tests/kit/system.rs
 expression: encodings.render()
 ---
 silo joined: 0003ac02
