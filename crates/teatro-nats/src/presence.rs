@@ -454,9 +454,13 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
     }
 
     /// Tell what is due of one silo, and whether nothing is left to try again.
-    /// A record changed meanwhile is left to the next look, which the change
-    /// causes, unless another publisher may have made it: that one may be gone
-    /// before it announced the silo, and nothing would wake this one.
+    ///
+    /// A record that changed before it could be written is left to try again:
+    /// another publisher may have changed it and be gone before it told the
+    /// topic, and nothing would wake this one. Not so the last erasing: the
+    /// record of a silo leaving is changed only by another publisher erasing
+    /// it, which leaves nothing to tell, or by the silo joining again, which
+    /// wakes this one.
     async fn settle<F: Future<Output = bool>>(
         &self,
         subject: &str,
@@ -501,7 +505,7 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
                 .write(subject, revision, member.encode(), None)
                 .await?
             else {
-                return Ok(true);
+                return Ok(false);
             };
             revision = written;
         }
@@ -515,7 +519,7 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
                 .write(subject, revision, member.encode(), None)
                 .await?
             else {
-                return Ok(true);
+                return Ok(false);
             };
             revision = written;
         }
