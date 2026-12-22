@@ -5,6 +5,7 @@
 
 #![expect(clippy::panic, reason = "test fixtures fail loudly")]
 
+use alloc::rc::Rc;
 use alloc::sync::Arc;
 use core::future::Future as _;
 use core::pin::Pin;
@@ -1065,4 +1066,57 @@ async fn a_message_that_a_border_never_answers_gives_its_place_back_once_expired
     );
     next.answer(Ok(None));
     drop(held);
+}
+
+/// Its handler holds what cannot leave the thread, as the grains of a silo on
+/// one thread do, and runs for several frames at once. A peer that gives up
+/// drops the handler's future.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_border_on_one_thread_answers_there_and_drops_what_nobody_waits_for() {
+    let trusted = authority();
+    let settings = settings(&trusted, &trusted);
+    let ear = Listener::bind(&settings, teatro_tokio::seed().unwrap()).unwrap();
+    let me = ear.me().clone();
+    let (asking, mut asked) = unbounded_channel();
+    let asking = Rc::new(asking);
+    let handler = |outside| {
+        let asking = Rc::clone(&asking);
+        async move {
+            let (answer, answered) = oneshot::channel();
+            let _test_gone = asking.send(Asked { outside, answer });
+            answered.await.unwrap_or(Err(NotTaken::Unknown))
+        }
+    };
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = ear.serve_outside_local(handler, OutsideConfig::default(), async {
+        let _stopped = stopped.await;
+    });
+    let peer = client(&me, &settings_for(&trusted, &trusted, Some(&["peer.test"])));
+    let ask = |key| {
+        let (mut peer, sent) = (peer.clone(), bump(&me, key));
+        tokio::spawn(async move { peer.deliver(sent).await })
+    };
+    let scenario = async {
+        let first = ask(1);
+        let held = timeout(PATIENCE, asked.recv()).await.unwrap().unwrap();
+        let second = ask(2);
+        let next = timeout(PATIENCE, asked.recv()).await.unwrap().unwrap();
+        next.reply(20);
+        let reply = second.await.unwrap().unwrap().into_inner().reply.unwrap();
+        assert_eq!(reply.payload, encoded(20));
+
+        first.abort();
+        let Asked { mut answer, .. } = held;
+        let dropped = timeout(PATIENCE, answer.closed()).await;
+        assert!(dropped.is_ok(), "the handler still runs");
+
+        let third = ask(3);
+        let refused = timeout(PATIENCE, asked.recv()).await.unwrap().unwrap();
+        refused.answer(Err(NotTaken::Refused("no")));
+        let status = third.await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        stop.send(()).unwrap();
+    };
+    let (served, ()) = tokio::join!(timeout(PATIENCE, serving), scenario);
+    assert!(served.unwrap().is_ok());
 }

@@ -18,6 +18,8 @@ use futures_util::StreamExt as _;
 use futures_util::future::Either;
 #[cfg(feature = "tls")]
 use futures_util::future::select;
+#[cfg(feature = "tls")]
+use futures_util::stream::FuturesUnordered;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro_silo::Binding;
@@ -365,6 +367,65 @@ impl Listener {
         }
     }
 
+    /// [`serve_outside`](Self::serve_outside), for a silo that keeps its
+    /// grains on the current thread. The server itself may share its runtime
+    /// or not: frames cross to the returned future over a channel, which runs
+    /// `handler` for all of them side by side and stays on the thread of the
+    /// silo. A peer that disconnects or stops waiting drops the future of
+    /// `handler` here too.
+    ///
+    /// # Errors
+    ///
+    /// As [`serve_outside`](Self::serve_outside).
+    #[cfg(feature = "tls")]
+    pub async fn serve_outside_local<H, F>(
+        self,
+        handler: H,
+        config: OutsideConfig,
+        shutdown: impl Future<Output = ()> + Send,
+    ) -> Result<(), ServeError>
+    where
+        H: Fn(Outside) -> F,
+        F: Future<Output = Result<Option<Frame<Bytes, Peer>>, NotTaken>>,
+    {
+        let (arrivals, mut arrived) = unbounded_channel::<Knocking>();
+        let forward = move |outside| {
+            let (answer, answered) = oneshot::channel();
+            let knocked = arrivals.send(Knocking { outside, answer });
+            async move {
+                if knocked.is_err() {
+                    return Err(NotTaken::Refused("closed"));
+                }
+                answered.await.unwrap_or(Err(NotTaken::Unknown))
+            }
+        };
+        let answering = async {
+            let mut open = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    Some(Knocking { outside, mut answer }) = arrived.recv() => {
+                        let handling = handler(outside);
+                        open.push(async move {
+                            let told = tokio::select! {
+                                told = handling => told,
+                                () = answer.closed() => return,
+                            };
+                            let _peer_gone = answer.send(told);
+                        });
+                    }
+                    Some(()) = open.next() => {}
+                    else => return core::future::pending().await,
+                }
+            }
+        };
+        let serving = self.serve_outside(forward, config, shutdown);
+        // The server is the one that ends: by then it wrote every answer it
+        // owed, or cut its connections.
+        match select(pin!(serving), pin!(answering)).await {
+            Either::Left((served, _)) | Either::Right((served, _)) => served,
+        }
+    }
+
     async fn run<I, T>(
         self,
         link: impl Link,
@@ -471,6 +532,14 @@ struct Arrival {
     from: Peer,
     frame: Frame<Bytes, Peer>,
     taken: oneshot::Sender<Result<(), Declined>>,
+}
+
+/// A frame from outside for a handler on another task, which says on `answer`
+/// what became of it.
+#[cfg(feature = "tls")]
+struct Knocking {
+    outside: Outside,
+    answer: oneshot::Sender<Result<Option<Frame<Bytes, Peer>>, NotTaken>>,
 }
 
 /// The link service of a silo kept on one thread, handing frames to the
