@@ -9786,8 +9786,7 @@ pub async fn senders_waiting_for_a_place_to_a_draining_silo_lose_nothing<H: Harn
 
 /// A request to a grain no silo holds yet is served while the silo's
 /// spawner has no room: the directory's answer to the grain's claim still
-/// reaches the activator. Open: the answer goes through the spawner, which
-/// refuses it, and the request waits until its deadline.
+/// reaches the activator.
 pub async fn claims_answered_while_the_spawner_is_full_are_not_lost<H: Harness>(
     binding: H::Binding,
 ) {
@@ -9801,6 +9800,71 @@ pub async fn claims_answered_while_the_spawner_is_full_are_not_lost<H: Harness>(
     })
     .await;
     assert_eq!(added, Ok(1), "the request was not served");
+}
+
+/// How long the counters of the spawner scenarios stay busy, so that they
+/// do not idle out while the spawner of [`RIGHT`] is held.
+const HOLDING: Duration = Duration::from_millis(50);
+
+/// The outcome of a call reaches the grain that made it while the silo's
+/// spawner has no room.
+pub async fn outcomes_answered_while_the_spawner_is_full_are_not_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    let capacities = (Capacity::ONE, Capacity::Unbounded);
+    let mut succession = succession::<H>(binding.clone(), capacities).await;
+    let right = Client::new(succession.right);
+    let (key, other) = (72, 73);
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
+    assert_eq!(ask::<_, CounterApi, _>(right, other, Add(3)).await, Ok(3));
+    for counter in [key, other] {
+        let busy = Busy { duration: HOLDING };
+        let posted = right
+            .post_local(&GrainId::<CounterApi>::new(counter), busy)
+            .await;
+        assert!(posted.is_ok(), "counter {counter} took no busy turn");
+    }
+    succession.hold_the_spawner().await;
+    let surveyed = right
+        .request_local(&GrainId::<CounterApi>::new(key), Survey { other })
+        .await
+        .ok();
+    binding.sleep(HOLDING * 2).await;
+    let _running = succession.release();
+    assert_eq!(reply(surveyed).await, Ok(()));
+    let reported = eventually(&binding, || async {
+        ask::<_, CounterApi, _>(right, key, LastReport).await == Ok(Some(Ok(3)))
+    })
+    .await;
+    assert!(
+        reported,
+        "the outcome never reached the grain: {:?}",
+        ask::<_, CounterApi, _>(right, key, LastReport).await
+    );
+}
+
+/// A call from another silo is answered while the spawner of the silo
+/// holding its grain has no room.
+pub async fn replies_to_other_silos_while_the_spawner_is_full_are_answered<H: Harness>(
+    binding: H::Binding,
+) {
+    let capacities = (Capacity::ONE, Capacity::Unbounded);
+    let mut succession = succession::<H>(binding.clone(), capacities).await;
+    let (left, right) = (Client::new(succession.left), Client::new(succession.right));
+    let key = 74;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
+    let busy = Busy { duration: HOLDING };
+    let posted = right
+        .post_local(&GrainId::<CounterApi>::new(key), busy)
+        .await;
+    assert!(posted.is_ok(), "the counter took no busy turn");
+    succession.hold_the_spawner().await;
+    let (added, _running) = join(ask::<_, CounterApi, _>(left, key, Add(1)), async {
+        binding.sleep(HOLDING * 2).await;
+        succession.release()
+    })
+    .await;
+    assert_eq!(added, Ok(2), "the call from another silo was not answered");
 }
 
 /// A call from another silo to an interface this silo does not serve is
@@ -10046,6 +10110,10 @@ macro_rules! conformance_tests {
                 "open: an outcome frame reaches a grain that made no call (router lane 2 takes outcomes only under tokens it minted)",
             continuations_of_strangers_are_not_followed =>
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
+            outcomes_answered_while_the_spawner_is_full_are_not_lost =>
+                "open: an outcome leaves for its grain from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
+            replies_to_other_silos_while_the_spawner_is_full_are_answered =>
+                "open: a reply to another silo leaves from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
