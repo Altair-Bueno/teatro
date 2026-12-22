@@ -41,7 +41,7 @@ The last row differs from today, where that silo answers only once its own link 
 - **A queue holds up only senders of its grain**, as long as the ingress of the grain's silo is not full. A message given back frees its `in_flight` place, and an offer takes a turn of its grain's queue instead of one. Two full grains calling each other, or a grain calling itself through another silo, wait until their deadlines, as on one silo.
 - **Links must not let withheld receipts hold up other frames.** A link keeps reading while receipts are withheld, so no limit that stops it from reading may count a frame until its receipt: offers could use it up and keep replies from being read.
 - **Replies and outcomes never queue.** A full grain's silo lets an outcome wait for room and withholds its receipt, as today, and never answers it with "full".
-- **A one-way message is always held by something a drain of the sender's silo waits for** (item 83): its `in_flight` place, the `Hold` of the ingress, or its turn as an offer. The ingress holds one given back before its place or turn is freed, and lets go of it only once it has a turn. A drain waits for offers as for places, until their fate is known or their loss was told.
+- **A one-way message is always held by something a drain of the sender's silo waits for** (item 83): its `in_flight` place, the `Hold` of the ingress, or its turn as an offer. The ingress holds one given back before its place or turn is freed, and lets go of it only once it has a turn. A drain waits for offers as for places, until their fate is known or their loss was told. Today it asks the calls grain about places alone (`Sounding` in `cluster/calls.rs`), so it has to ask about queues and turns too, also as a message moves from one to the other, and `Client::settle` has to count a message given back as full among those that returned.
 - **A waiting call is never dropped without an answer** while its silo runs, also when a drain ends: its caller may be on another silo. When a drain's window passes first, `Drained::cut_short` tells, as for any message waiting to be sent again.
 - **The silo that sent the message last holds it.** If silo B sent a call of silo A on, B queues it, and tells A whether it was refused or its fate is unknown. It does so the margin of the settings below before A's caller stops waiting, or half of what is left if that is less, whether the call was offered or not: otherwise the caller hears `NoReply` first.
 - **A caller that gave up is not served.** Its call is dropped when its turn comes, unless it was already offered.
@@ -77,7 +77,7 @@ Each ends at its deadline at the latest. Later messages stay with their senders,
 - **Replies and `Moved` notices** are neither counted nor held up: they must not wait behind requests, so they need a way into the ingress of their own.
 - **The link keeps reading.**
 
-Offers of many full grains can use the limit up, and then idle grains of that silo are refused calls as well. That is meant: the silo is full then, and not only a grain of it. A grain that is full alone never does it, as long as the limit is above `W` times the number of sending silos.
+Offers of many full grains can use the limit up, and then idle grains of that silo are refused calls as well. That is meant: the silo is full then, and not only a grain of it. The offers of one full grain never do it, as long as the limit is above `W` times the number of sending silos; the outcomes that wait for it and the calls sent on to it have no such bound.
 
 ## What senders hear
 
