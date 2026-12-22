@@ -4684,6 +4684,8 @@ enum Mishap {
     Lose,
     /// The silo declines the frame, as one whose grain had no room for it.
     Refuse,
+    /// The silo's reader takes the frame, and the silo never sees it.
+    Keep,
 }
 
 /// How a test steers the requests of one interface that a silo reads: each
@@ -4866,6 +4868,10 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                         Some(Mishap::Lose) => continue,
                         Some(Mishap::Refuse) => {
                             let _sender_gone = B::Channels::try_send(&receipt, Err(Declined::Busy));
+                            continue;
+                        }
+                        Some(Mishap::Keep) => {
+                            let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
                             continue;
                         }
                         None => {}
@@ -5630,9 +5636,26 @@ fn severable_cluster_with<H: Harness>(
     Sever<H::Binding>,
     impl Future<Output = ()>,
 ) {
+    severable_cluster_steered::<H>(binding, cut, config, tuning, None, prepare)
+}
+
+/// [`severable_cluster_with`], [`RIGHT`] reading the frames from [`LEFT`]
+/// as `steer` says, when given.
+fn severable_cluster_steered<H: Harness>(
+    binding: H::Binding,
+    cut: Cut,
+    config: ClusterConfig,
+    tuning: Tuning,
+    steer: Option<Steer<H::Binding>>,
+    prepare: impl FnOnce(&mut Boot<Kit<H::Binding>>),
+) -> (
+    Pair<H::Binding>,
+    Sever<H::Binding>,
+    impl Future<Output = ()>,
+) {
     let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (sever, mut severed) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
-    let gates = (None, (None, Some(hold)), None, None, None);
+    let gates = (None, (None, Some(hold)), steer, None, None);
     let roles = (Role::Host, Role::Host);
     let pair = wired_cluster::<H>(binding, roles, None, config, tuning, gates, (None, prepare)).0;
     let deciding = async move {
@@ -6108,6 +6131,21 @@ fn hooked_cluster<H: Harness>(
     Sever<H::Binding>,
     impl Future<Output = ()>,
 ) {
+    hooked_cluster_steered::<H>(binding, config, None, hold)
+}
+
+/// [`hooked_cluster`], [`RIGHT`] reading the frames from [`LEFT`] as `steer`
+/// says, when given.
+fn hooked_cluster_steered<H: Harness>(
+    binding: H::Binding,
+    config: ClusterConfig,
+    steer: Option<Steer<H::Binding>>,
+    hold: <<H::Binding as Binding>::Channels as Channels>::Sender<Unhook<H::Binding>>,
+) -> (
+    Pair<H::Binding>,
+    Sever<H::Binding>,
+    impl Future<Output = ()>,
+) {
     let prepare = |boot: &mut Boot<Kit<H::Binding>>| {
         boot.on_drain(move |_| {
             let (release, mut released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
@@ -6118,7 +6156,8 @@ fn hooked_cluster<H: Harness>(
             }
         });
     };
-    severable_cluster_with::<H>(binding, Cut::Refusing, config, Tuning::LOOSE, prepare)
+    let (cut, tuning) = (Cut::Refusing, Tuning::LOOSE);
+    severable_cluster_steered::<H>(binding, cut, config, tuning, steer, prepare)
 }
 
 /// Run the drain of `right`, which waits at its hook and hosts no counter,
@@ -6391,89 +6430,57 @@ pub async fn requests_queued_as_a_drain_ends_are_handed_on_before_it_returns<H: 
         .fenced_retry(Duration::from_millis(20))
         .build();
     let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (plan, plans) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (seen, mut crossed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let steer = Steer {
+        interface: Fingerprint::interface::<CounterApi>(),
+        plans,
+        seen,
+    };
     let ((left, right, running), sever, deciding) =
-        hooked_cluster::<H>(binding.clone(), config, hold);
+        hooked_cluster_steered::<H>(binding.clone(), config, Some(steer), hold);
     let scenario = async {
-        advertised(&binding, Client::new(left)).await;
-        let key = 95;
-        assert_eq!(count(Client::new(left), key).await, Ok(0));
-        let (called, mut answer) = expected_call(left).await;
+        let (left, right) = (Client::new(left), Client::new(right));
+        advertised(&binding, left).await;
+        let (key, elsewhere) = (95, 47);
+        assert_eq!(count(left, key).await, Ok(0));
+        claim_as(right, RIGHT, elsewhere).await;
+        let _kept = <H::Binding as Binding>::Channels::try_send(&plan, Mishap::Keep);
+        let asked = left
+            .request_local(&GrainId::<CounterApi>::new(elsewhere), Add(1))
+            .await
+            .ok();
+        let called = <H::Binding as Binding>::Channels::recv(&mut crossed).await;
+        let Some(called) = called else {
+            unreachable!("the silo outlives the scenario");
+        };
         let mut draining = pin!(running.drain(DrainConfig::default()));
         let release = <H::Binding as Binding>::Channels::try_recv(&mut holding);
         assert!(release.is_some(), "the drain began without its hook");
-        retired(draining.as_mut(), Client::new(right), key).await;
-        for (kind, again) in [(called, false), (Kind::Send, true)] {
-            let frame = raw::<CounterApi>(
-                key,
-                Fingerprint::message::<Add>(),
-                kind,
-                1_u32.to_le_bytes().to_vec(),
-            );
-            let queued = right.network().is_some_and(|network| {
-                network
-                    .ingress
-                    .try_deliver(right, (), frame, |key, frame| {
-                        let request = if again {
-                            teatro::system::Retry {
-                                from: LEFT,
-                                frame,
-                                wait: Duration::ZERO,
-                                loss: Loss::Unreachable,
-                            }
-                            .into()
-                        } else {
-                            Receive { from: LEFT, frame }.into()
-                        };
-                        Envelope::internal(key, request)
-                    })
-                    .is_ok()
-            });
-            assert!(queued, "the ingress had no room");
-        }
+        retired(draining.as_mut(), right, key).await;
+        let mut receiving = pin!(right.receive_local(LEFT, add_one(key, called)));
+        assert_eq!(once(&mut receiving).await, Poll::Pending);
+        let mut again = add_one(key, Kind::Send);
+        again.peer = Some(RIGHT);
+        let mut settling = pin!(right.settle_local(LEFT, again, Fate::Unreachable, Duration::ZERO));
+        let _settled_or_waits = once(&mut settling).await;
         if let Some(release) = release {
             let _drain_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
         }
         let drained = draining.await;
         let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
         assert!(drained.is_clean(), "the drain ended {drained:?}");
-        let answered = crate::host::recv_within(left, &mut answer, RESPONSE_TIMEOUT).await;
+        let answered = reply(asked).await;
         assert!(
-            matches!(answered, Some(Ok(_))),
+            answered.is_ok(),
             "the drain ended {drained:?}, and the caller got {answered:?}"
         );
         assert!(
-            settles_at(&binding, Client::new(left), key, 2).await,
+            settles_at(&binding, left, key, 2).await,
             "the message sent again was lost"
         );
     };
     alongside(scenario, deciding).await;
-}
-
-/// Have the calls grain of `silo` await the reply to an [`Add`] no caller
-/// sent, for the response timeout: the kind of the call's frame, and where
-/// its reply arrives.
-async fn expected_call<B: Binding>(silo: &'static Kit<B>) -> (Kind, ReplyReceiver<Kit<B>>) {
-    let (reply, answer) = B::Channels::channel(Capacity::ONE);
-    let (told, mut id) = B::Channels::channel(Capacity::ONE);
-    let expect = crate::cluster::Expect::<Kit<B>> {
-        reply,
-        decode: crate::cluster::decoder::<Kit<B>, CounterApi, Add>(),
-        until: silo.binding().now().saturating_add(RESPONSE_TIMEOUT * 2),
-    };
-    let asked = crate::cluster::calls(silo).is_some_and(|calls| {
-        calls
-            .try_deliver(silo, (), expect, |key, msg| {
-                Envelope::new(key, msg.into(), crate::host::Sink::awaiting(told), None)
-            })
-            .is_ok()
-    });
-    assert!(asked, "the calls grain had no room");
-    let id = match B::Channels::recv(&mut id).await {
-        Some(Ok(reply)) => reply.0.downcast::<Option<u64>>().ok().and_then(|id| *id),
-        Some(Err(_)) | None => None,
-    };
-    assert!(id.is_some(), "the calls grain awaits no more calls");
-    (Kind::Call(id.unwrap_or_default()), answer)
 }
 
 /// The caller on another silo of a write that waited behind the reads of a
