@@ -5,6 +5,8 @@
     reason = "rustc's unreachable_pub asks for pub(super) on what the files share"
 )]
 
+extern crate alloc;
+
 mod accepted;
 mod alike;
 mod cluster;

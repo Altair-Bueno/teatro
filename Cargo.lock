@@ -4219,6 +4219,8 @@ dependencies = [
  "bytes",
  "duplicate",
  "futures-util",
+ "h2",
+ "http-body-util",
  "postcard",
  "prost",
  "protoc-bin-vendored",
@@ -4234,11 +4236,13 @@ dependencies = [
  "teatro-tokio",
  "teatro-turso",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tonic-health",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
  "tracing",
 ]
 

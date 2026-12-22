@@ -11,6 +11,7 @@ use bytes::Bytes;
 use duplicate::duplicate;
 use futures_util::future::Either;
 use futures_util::future::select;
+use http_body_util::BodyExt as _;
 use teatro::Activation as _;
 use teatro::Grain;
 use teatro::Handle;
@@ -19,6 +20,7 @@ use teatro::Pinned;
 use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
+use teatro::system::Kind;
 use teatro::system::LinkApi;
 use teatro::system::Loss;
 use teatro::system::Refused;
@@ -44,8 +46,11 @@ use tonic::Code;
 use tonic::ConnectError;
 use tonic::Request;
 use tonic::Status;
+use tonic::body::Body;
+use tonic::codegen::http::Response;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
+use tower::util::MapResponse;
 
 use crate::config::TonicConfig;
 use crate::proto::Delivery;
@@ -60,10 +65,31 @@ struct Report {
     unreachable: bool,
 }
 
+/// A connection to a peer, whose answers are [`harmless`].
+type Guarded = MapResponse<Channel, fn(Response<Body>) -> Response<Body>>;
+
+/// The header with the details of a status, in base64. Tonic panics on one
+/// that does not decode, wherever a server puts it.
+const DETAILS: &str = "grpc-status-details-bin";
+
+/// `response` without the details of its status, which the link does not
+/// read, neither in its headers nor in its trailers.
+fn harmless(mut response: Response<Body>) -> Response<Body> {
+    response.headers_mut().remove(DETAILS);
+    response.map(|body| {
+        Body::new(body.map_frame(|mut frame| {
+            if let Some(trailers) = frame.trailers_mut() {
+                trailers.remove(DETAILS);
+            }
+            frame
+        }))
+    })
+}
+
 /// The connection to one peer.
 #[derive(Debug)]
 struct Route {
-    client: LinkClient<Channel>,
+    client: LinkClient<Guarded>,
     unreachable_since: Option<Duration>,
 }
 
@@ -97,10 +123,16 @@ struct Reach {
 /// border may be hostile too. A call to a border thus keeps its place among
 /// those on their way to it
 /// ([`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight))
-/// until it is answered. A border that never answers one keeps the place until
-/// the message's time to live ran out, or for ever if it has none
-/// ([`Message::TTL`](teatro::Message::TTL)): this holds up messages to that
-/// border only.
+/// until it is answered, or the message's time to live
+/// ([`Message::TTL`](teatro::Message::TTL)) ran out, or, if it has none, the
+/// silo's [`response_timeout`](teatro_silo::SiloConfig::response_timeout). A
+/// one-way message without a time to live
+/// has no such limit: a border that never answers one keeps its place for
+/// ever, and holds up the messages to that border.
+///
+/// A reply from a border is input from outside the cluster. So decoding the
+/// reply types of the messages sent through one must not panic, whatever the
+/// bytes, and a type that holds itself needs a limit to how deep it may nest.
 ///
 /// Only the silo that made a call can take a reply that comes this way. A
 /// silo outside must therefore call a border itself: a call that another
@@ -183,7 +215,8 @@ impl TonicLink {
         if let Some(tls) = &self.reach.tls {
             target = target.tls_config(tls.clone()).ok()?;
         }
-        let client = LinkClient::new(target.connect_lazy())
+        let harmless: fn(Response<Body>) -> Response<Body> = harmless;
+        let client = LinkClient::new(MapResponse::new(target.connect_lazy(), harmless))
             .max_decoding_message_size(self.reach.max_message)
             .max_encoding_message_size(self.reach.max_message);
         Some(Route {
@@ -239,7 +272,7 @@ struct Settled {
 
 /// A frame about to leave for `to`.
 struct Departure {
-    client: LinkClient<Channel>,
+    client: LinkClient<Guarded>,
     me: Peer,
     to: Peer,
     frame: Frame<Bytes, Peer>,
@@ -247,7 +280,8 @@ struct Departure {
 }
 
 impl Departure {
-    /// Deliver the frame, and tell what came of it.
+    /// Deliver the frame, and tell what came of it. A call without a time to
+    /// live waits for its answer no longer than `patience`.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         target = "teatro::cluster",
         level = "debug",
@@ -259,7 +293,7 @@ impl Departure {
             trace = self.frame.header.trace.map(tracing::field::display),
         ),
     ))]
-    async fn deliver<B: Binding>(self, binding: &B) -> Settled {
+    async fn deliver<B: Binding>(self, binding: &B, patience: Duration) -> Settled {
         let Self {
             mut client,
             me,
@@ -276,7 +310,10 @@ impl Departure {
             from: Some(me.into()),
             to: to.incarnation,
         });
-        let delivered = match header.ttl {
+        let limit = header
+            .ttl
+            .or_else(|| matches!(header.kind, Kind::Call(_)).then_some(patience));
+        let delivered = match limit {
             Some(ttl) => {
                 // Longer than any frame can say, a timeout makes tonic panic.
                 request.set_timeout(ttl.min(Duration::from_nanos(u64::MAX)));
@@ -404,7 +441,7 @@ where
         let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
             let task = Box::pin(async move {
                 let to = departure.to.clone();
-                let settled = departure.deliver(silo.binding()).await;
+                let settled = departure.deliver(silo.binding(), silo.config().response_timeout).await;
                 let Settled { fate, frame, elapsed, reply } = settled;
                 let silo = Client::new(silo);
                 silo.settle_method(to.clone(), frame, fate, elapsed).await;

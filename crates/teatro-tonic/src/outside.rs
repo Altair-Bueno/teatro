@@ -1,14 +1,27 @@
 use alloc::sync::Arc;
+use core::convert::Infallible;
 use core::future::Future;
+use core::pin::Pin;
+use core::task::Context;
+use core::task::Poll;
 use core::time::Duration;
+use std::io;
 
 use bytes::Bytes;
+use futures_util::FutureExt as _;
+use futures_util::future::Shared;
 use rustls_pki_types::CertificateDer;
 use teatro::system::Frame;
 use teatro_silo::Capacity;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::io::ReadBuf;
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
+use tonic::transport::server::Connected;
 
 use crate::proto::Accepted;
 use crate::proto::Delivery;
@@ -33,11 +46,76 @@ pub struct OutsideConfig {
     /// the `ServerTlsConfig` of the settings says; `None` leaves it to that.
     #[builder(required, default = Some(Duration::from_secs(5)))]
     pub handshake_timeout: Option<Duration>,
+    /// How long the server waits, once told to shut down, for clients to read
+    /// the answers it owes them and to end their streams, before it cuts their
+    /// connections; `None` waits for as long as they like. What was asked but
+    /// not answered by then is not: drain the silo first, and only the writing
+    /// is left.
+    #[builder(required, default = Some(Duration::from_secs(10)))]
+    pub shutdown_grace: Option<Duration>,
 }
 
 impl Default for OutsideConfig {
     fn default() -> Self {
         Self::builder().build()
+    }
+}
+
+/// A connection that ends, for both sides, once the sender of `uncut` is gone.
+/// The server reads from every connection all the time, and so hears of it.
+pub(crate) struct Severable {
+    pub(crate) tcp: TcpStream,
+    pub(crate) uncut: Shared<oneshot::Receiver<Infallible>>,
+}
+
+impl Connected for Severable {
+    type ConnectInfo = <TcpStream as Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.tcp.connect_info()
+    }
+}
+
+impl AsyncRead for Severable {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.uncut.poll_unpin(cx).is_ready() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Severable {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
     }
 }
 

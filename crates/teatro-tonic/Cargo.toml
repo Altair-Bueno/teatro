@@ -18,7 +18,8 @@ teatro-silo = { workspace = true }
 bon = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
 duplicate = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
+http-body-util = { workspace = true }
 prost = { workspace = true, features = ["std", "derive"] }
 rustls-pki-types = { workspace = true, optional = true }
 rustls-webpki = { workspace = true, optional = true }
@@ -28,6 +29,7 @@ tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true, features = ["transport", "codegen", "router"] }
 tonic-health = { workspace = true }
 tonic-prost = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 tracing = { workspace = true, features = ["attributes"], optional = true }
 
 [build-dependencies]
@@ -40,9 +42,11 @@ teatro-etcd = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro-tokio = { workspace = true }
 teatro-turso = { workspace = true }
+h2 = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }
 rstest = { workspace = true }
+tokio-rustls = { workspace = true, features = ["ring"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

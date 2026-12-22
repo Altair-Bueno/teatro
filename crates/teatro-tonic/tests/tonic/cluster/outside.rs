@@ -5,16 +5,39 @@
 
 #![expect(clippy::panic, reason = "test fixtures fail loudly")]
 
+use alloc::sync::Arc;
+use core::future::Future as _;
+use core::pin::Pin;
+use core::task::Context;
+use core::task::Poll;
+use core::task::ready;
+use std::io;
+
+use h2::client::ResponseFuture;
+use prost::Message as _;
+use rcgen::CertificateParams;
+use rcgen::KeyPair;
 use teatro_tonic::ClientCertificates;
 use teatro_tonic::NotTaken;
 use teatro_tonic::Outside;
 use teatro_tonic::OutsideConfig;
 use teatro_tonic::ServeError;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::io::ReadBuf;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls;
+use tokio_rustls::rustls::RootCertStore;
+use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
+use tokio_rustls::rustls::pki_types::ServerName;
 use tonic::Code;
-use tonic::Status;
+use tonic::codegen::http;
 use tonic::transport::Channel;
 
 use super::Advertise;
@@ -31,6 +54,8 @@ use super::Endpoint;
 use super::Fingerprint;
 use super::Frame;
 use super::GrainId;
+use super::HealthCheckRequest;
+use super::HealthClient;
 use super::HostConfig;
 use super::Instant;
 use super::Kind;
@@ -128,6 +153,8 @@ struct Border {
     me: Peer,
     trusted: Authority,
     asked: UnboundedReceiver<Asked>,
+    stop: oneshot::Sender<()>,
+    served: JoinHandle<Result<(), ServeError>>,
 }
 
 impl Border {
@@ -142,8 +169,27 @@ impl Border {
             let _test_gone = asking.send(Asked { outside, answer });
             async move { answered.await.unwrap_or(Err(NotTaken::Unknown)) }
         };
-        tokio::spawn(ear.serve_outside(handler, config, core::future::pending()));
-        Self { me, trusted, asked }
+        let (stop, stopped) = oneshot::channel();
+        let served = tokio::spawn(ear.serve_outside(handler, config, async {
+            if stopped.await.is_err() {
+                core::future::pending::<()>().await;
+            }
+        }));
+        Self {
+            me,
+            trusted,
+            asked,
+            stop,
+            served,
+        }
+    }
+
+    /// Stop the server, and wait until it ended.
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        let served = timeout(PATIENCE, self.served).await;
+        assert!(served.is_ok(), "the server never ends");
+        assert!(served.unwrap().unwrap().is_ok());
     }
 
     async fn next(&mut self) -> Asked {
@@ -156,14 +202,18 @@ impl Border {
     }
 }
 
-/// A plain gRPC client of the link service at `to`, on a connection of its
-/// own, as `settings` say.
-fn client(to: &Peer, settings: &TonicConfig) -> LinkClient<Channel> {
+/// A connection of its own to `to`, as `settings` say.
+fn channel(to: &Peer, settings: &TonicConfig) -> Channel {
     let mut endpoint = Endpoint::from_shared(to.endpoint.clone()).unwrap();
     if let Some(tls) = &settings.tls {
         endpoint = endpoint.tls_config(tls.client.clone()).unwrap();
     }
-    LinkClient::new(endpoint.connect_lazy())
+    endpoint.connect_lazy()
+}
+
+/// A plain gRPC client of the link service at `to`.
+fn client(to: &Peer, settings: &TonicConfig) -> LinkClient<Channel> {
+    LinkClient::new(channel(to, settings))
 }
 
 /// A call of [`Bump`] for tally `key`, as it crosses the wire to `to`.
@@ -196,15 +246,7 @@ async fn outsider(
     settings: &TonicConfig,
     cluster: ClusterConfig,
 ) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
-    let me = Peer {
-        endpoint: "https://outside.test:1".to_owned(),
-        incarnation: 1,
-    };
-    let (lost, losses) = unbounded_channel();
-    let host = HostConfig::default();
-    let (silo, boot): (_, Boot<Node>) =
-        build_with(me, false, None, settings, Some(lost), host, cluster);
-    let _running = boot.start(silo).unwrap();
+    let (silo, losses) = start(false, settings, cluster);
     let hosts = Advertise::<Bytes> {
         interface: Fingerprint::interface::<TallyApi>(),
         version: 1,
@@ -217,8 +259,26 @@ async fn outsider(
     (silo, losses)
 }
 
+/// A silo outside, which `hosts` tallies or not, with an empty directory.
+fn start(
+    hosts: bool,
+    settings: &TonicConfig,
+    cluster: ClusterConfig,
+) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
+    let me = Peer {
+        endpoint: "https://outside.test:1".to_owned(),
+        incarnation: 1,
+    };
+    let (lost, losses) = unbounded_channel();
+    let host = HostConfig::default();
+    let (silo, boot): (_, Boot<Node>) =
+        build_with(me, hosts, None, settings, Some(lost), host, cluster);
+    let _running = boot.start(silo).unwrap();
+    (silo, losses)
+}
+
 /// [`ask`] in a task of its own.
-fn asking(silo: &'static Node, key: u32) -> tokio::task::JoinHandle<Result<u32, CallError>> {
+fn asking(silo: &'static Node, key: u32) -> JoinHandle<Result<u32, CallError>> {
     tokio::spawn(ask(Client::new(silo), key, Bump { by: 1 }))
 }
 
@@ -358,36 +418,185 @@ async fn a_peer_that_disconnects_drops_its_request() {
     assert_eq!(dropped, Ok(()), "the handler still waits");
 }
 
+/// `delivery` as the body of a gRPC request.
+fn framed(delivery: &proto::Delivery) -> Bytes {
+    let message = delivery.encode_to_vec();
+    let length = u32::try_from(message.len()).unwrap();
+    [&[0], length.to_be_bytes().as_slice(), &message]
+        .concat()
+        .into()
+}
+
+/// A connection that reads nothing until the sender of `reads` is gone.
+struct Deaf<T> {
+    io: T,
+    reads: Option<oneshot::Receiver<()>>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Deaf<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(reads) = &mut self.reads {
+            let _hears = ready!(Pin::new(reads).poll(cx));
+            self.reads = None;
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Deaf<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// A client of the border that is not tonic, on a connection of `http`'s
+/// settings: its `count` requests in flight. It reads no word of the border,
+/// neither what that allows, until the sender returned with them is dropped.
+#[expect(
+    deprecated,
+    reason = "tonic brings only this provider, and nothing here is secret"
+)]
+async fn raw(
+    border: &Border,
+    http: &h2::client::Builder,
+    count: u32,
+) -> (Vec<ResponseFuture>, oneshot::Sender<()>) {
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::default()
+        .signed_by(&key, &border.trusted)
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(border.trusted.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![certificate.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let address = border.me.endpoint.strip_prefix("https://").unwrap();
+    let tcp = TcpStream::connect(address).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let tls = TlsConnector::from(Arc::new(tls)).connect(name, tcp).await;
+    let (listen, reads) = oneshot::channel();
+    let deaf = Deaf {
+        io: tls.unwrap(),
+        reads: Some(reads),
+    };
+    let (mut requests, connection) = http.handshake(deaf).await.unwrap();
+    let mut responses = Vec::new();
+    for key in 0..count {
+        let request = http::Request::post("https://localhost/teatro.link.v1.Link/Deliver")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .unwrap();
+        let (response, mut body) = requests.send_request(request, false).unwrap();
+        body.send_data(framed(&bump(&border.me, key)), true)
+            .unwrap();
+        responses.push(response);
+    }
+    tokio::spawn(async move {
+        let _open_until_then = requests;
+        let _ended = connection.await;
+    });
+    (responses, listen)
+}
+
+/// The border refuses the third request on the wire while two are open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_has_no_more_requests_open_than_the_settings_say() {
     let config = OutsideConfig::builder()
         .requests_per_connection(teatro_silo::Capacity::from_const(2))
         .build();
     let mut border = Border::start(config);
+    let (mut responses, listen) = raw(&border, &h2::client::Builder::new(), 3).await;
+    let open = [border.next().await, border.next().await];
+    drop(listen);
+    let third = timeout(PATIENCE, responses.pop().unwrap()).await.unwrap();
+    let refused = third.map(|response| response.status()).unwrap_err();
+    assert_eq!(refused.reason(), Some(h2::Reason::REFUSED_STREAM));
+    assert!(border.asked.try_recv().is_err(), "a handler was asked");
+    for asked in open {
+        asked.answer(Ok(None));
+    }
+    for response in responses {
+        assert!(response.await.is_ok());
+    }
+}
+
+fn impatient() -> OutsideConfig {
+    OutsideConfig::builder()
+        .shutdown_grace(Some(Duration::from_millis(100)))
+        .build()
+}
+
+/// A client needs no certificate to watch the health of the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_that_never_ends_does_not_keep_the_server_from_ending() {
+    let border = Border::start(impatient());
+    let nobody = settings_for(&border.trusted, &border.trusted, None);
+    let mut health = HealthClient::new(channel(&border.me, &nobody));
+    let asked = HealthCheckRequest {
+        service: String::new(),
+    };
+    let mut watch = health.watch(asked).await.unwrap().into_inner();
+    assert!(watch.message().await.unwrap().is_some());
+    border.stop().await;
+    let cut = timeout(PATIENCE, watch.message()).await.unwrap();
+    assert!(!matches!(cut, Ok(Some(_))), "the stream goes on: {cut:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_reads_no_answer_does_not_keep_the_server_from_ending() {
+    let mut border = Border::start(impatient());
+    let mut closed = h2::client::Builder::new();
+    closed.initial_window_size(0);
+    let (mut responses, listen) = raw(&border, &closed, 1).await;
+    drop(listen);
+    border.next().await.answer(Ok(None));
+    // The headers need no room in the window, unlike the message.
+    let _unread = timeout(PATIENCE, responses.pop().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    border.stop().await;
+}
+
+/// What the server hands to a peer that reads it is not cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_ends_still_answers_what_it_took() {
+    let mut border = Border::start(OutsideConfig::default());
     let mut peer = client(&border.me, &border.peer("peer.test"));
-    // Its answer shows that the client heard the limit.
-    let (first, ()) = tokio::join!(peer.deliver(bump(&border.me, 0)), async {
-        border.next().await.answer(Ok(None));
+    let sent = bump(&border.me, 3);
+    let asked = tokio::spawn(async move { peer.deliver(sent).await });
+    let handed = border.next().await;
+    let (answered, ()) = tokio::join!(asked, async {
+        let stopping = tokio::spawn(border.stop());
+        handed.reply(5);
+        stopping.await.unwrap();
     });
-    assert!(first.is_ok(), "{first:?}");
-    let mut requests = tokio::task::JoinSet::new();
-    for key in 0..8 {
-        let (mut peer, sent) = (peer.clone(), bump(&border.me, key));
-        requests.spawn(async move { peer.deliver(sent).await });
-    }
-    let mut open = Vec::new();
-    for _answered in 0..8 {
-        if open.is_empty() {
-            open.push(border.next().await);
-        }
-        while let Ok(asked) = border.asked.try_recv() {
-            open.push(asked);
-        }
-        assert!(open.len() <= 2, "{} requests are open", open.len());
-        open.remove(0).answer(Ok(None));
-    }
-    let answered: Vec<Result<_, Status>> = requests.join_all().await;
-    assert!(answered.iter().all(Result::is_ok), "{answered:?}");
+    assert!(answered.unwrap().is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -587,4 +796,86 @@ async fn a_frame_with_the_longest_time_to_live_arrives() {
         Some(Duration::from_nanos(u64::MAX))
     );
     asked.answer(Ok(None));
+}
+
+/// How a server that is not tonic answers a request.
+#[derive(Debug, Clone, Copy)]
+enum Answering {
+    Headers,
+    Trailers,
+    Declined,
+}
+
+/// Answer the requests of one connection as `answers` say, in turn.
+async fn hostile(listener: TcpListener, answers: Vec<Answering>) {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut requests = h2::server::handshake(tcp).await.unwrap();
+    let mut answers = answers.into_iter();
+    while let Some(Ok((_request, mut respond))) = requests.accept().await {
+        let mut status = http::HeaderMap::new();
+        let details = http::HeaderValue::from_static("!no base64!");
+        let mut response = http::Response::new(());
+        let headers = response.headers_mut();
+        headers.insert("content-type", "application/grpc".parse().unwrap());
+        match answers.next().unwrap() {
+            Answering::Headers => {
+                headers.insert("grpc-status", "5".parse().unwrap());
+                headers.insert("grpc-status-details-bin", details);
+                respond.send_response(response, true).unwrap();
+            }
+            Answering::Trailers => {
+                status.insert("grpc-status", "5".parse().unwrap());
+                status.insert("grpc-status-details-bin", details.clone());
+                status.append("grpc-status-details-bin", details);
+                let mut body = respond.send_response(response, false).unwrap();
+                body.send_trailers(status).unwrap();
+            }
+            Answering::Declined => {
+                headers.insert("grpc-status", "8".parse().unwrap());
+                respond.send_response(response, true).unwrap();
+            }
+        }
+    }
+}
+
+/// Tonic panics on details of a status that are no base64. The task that
+/// sends a frame would end with it, and the frame keep its place, here the
+/// only one, for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_that_does_not_decode_is_only_a_frame_not_taken() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let border = Peer {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        incarnation: 1,
+    };
+    let answers = vec![Answering::Headers, Answering::Trailers, Answering::Declined];
+    let _server = tokio::spawn(hostile(listener, answers));
+    let one = ClusterConfig::builder()
+        .in_flight(teatro_silo::Capacity::ONE)
+        .build();
+    let (silo, _losses) = outsider(&border, &localhost(), one).await;
+    let asked_at = Instant::now();
+    assert_eq!(asking(silo, 1).await.unwrap(), Err(CallError::NoReply));
+    assert_eq!(asking(silo, 1).await.unwrap(), Err(CallError::NoReply));
+    assert_eq!(asking(silo, 1).await.unwrap(), Err(CallError::Refused));
+    assert!(asked_at.elapsed() < RESPONSE_TIMEOUT);
+}
+
+/// Nobody waits for the reply to a call after the response timeout, so it
+/// gives its place back then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_border_that_never_answers_a_call_gives_its_place_back() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let one = ClusterConfig::builder()
+        .in_flight(teatro_silo::Capacity::ONE)
+        .build();
+    let (silo, _losses) = outsider(&border.me, &settings, one).await;
+    let mute = asking(silo, 1);
+    let mut held = border.next().await;
+    assert_eq!(mute.await.unwrap(), Err(CallError::NoReply));
+    let next = asking(silo, 1);
+    border.next().await.reply(4);
+    assert_eq!(next.await.unwrap(), Ok(4));
+    assert_eq!(timeout(PATIENCE, held.answer.closed()).await, Ok(()));
 }

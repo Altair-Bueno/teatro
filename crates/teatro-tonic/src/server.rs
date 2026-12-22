@@ -1,10 +1,23 @@
+#[cfg(feature = "tls")]
+use core::convert::Infallible;
+use core::convert::identity;
 use core::fmt;
 use core::future::Future;
 use core::net::SocketAddr;
+#[cfg(feature = "tls")]
+use core::pin::pin;
 use core::time::Duration;
 use std::io;
 
 use bytes::Bytes;
+#[cfg(feature = "tls")]
+use futures_util::FutureExt as _;
+#[cfg(feature = "tls")]
+use futures_util::StreamExt as _;
+#[cfg(feature = "tls")]
+use futures_util::future::Either;
+#[cfg(feature = "tls")]
+use futures_util::future::select;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro_silo::Binding;
@@ -21,14 +34,18 @@ use teatro_silo::Seed;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
+use tokio_stream::Stream;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::transport::Server;
+use tonic::transport::server::Connected;
 use tonic_health::ServingStatus;
 use tonic_health::pb::health_server::HealthServer;
 use tonic_health::server::HealthReporter;
@@ -45,6 +62,8 @@ use crate::outside::NotTaken;
 use crate::outside::Outside;
 #[cfg(feature = "tls")]
 use crate::outside::OutsideConfig;
+#[cfg(feature = "tls")]
+use crate::outside::Severable;
 use crate::proto::Accepted;
 use crate::proto::Delivery;
 use crate::proto::link_server::Link;
@@ -230,7 +249,8 @@ impl Listener {
         ReplyReceiver<S>: Send,
     {
         let gate = self.gate;
-        self.run(Ingress { silo, gate }, None, shutdown).await
+        self.run(Ingress { silo, gate }, None, shutdown, identity)
+            .await
     }
 
     /// [`serve`](Self::serve), for a silo keeping its grains on the current
@@ -260,7 +280,7 @@ impl Listener {
             }
         };
         let forwarder = Forwarder { arrivals, gate };
-        let (served, ()) = tokio::join!(self.run(forwarder, None, shutdown), hand_over);
+        let (served, ()) = tokio::join!(self.run(forwarder, None, shutdown, identity), hand_over);
         served
     }
 
@@ -274,8 +294,8 @@ impl Listener {
     /// is one, or [not](NotTaken). The reply travels in the answer to the
     /// peer's own request. So the server opens no connection to an address a
     /// peer names, peers behind a NAT are served too, and a graceful shutdown
-    /// waits until the reply is written. A peer that disconnects or stops
-    /// waiting drops the future of `handler`.
+    /// waits until the reply is written, as long as `config` allows. A peer
+    /// that disconnects or stops waiting drops the future of `handler`.
     ///
     /// Of what a peer says about itself nothing is checked, and nothing is
     /// believed: `handler` gets the frame as it came, and neither its sender
@@ -288,8 +308,10 @@ impl Listener {
     /// connection, and this server takes no TLS early data, as nothing in
     /// tonic enables it.
     ///
-    /// `config` bounds what one connection may hold. How many connections
-    /// there are is not bounded here: limit that in front of the server.
+    /// `config` bounds what one connection may hold, and for how long clients
+    /// may keep the server from ending. How many connections there are is not
+    /// bounded here: limit that in front of the server. When the future is
+    /// dropped, so are the connections.
     ///
     /// # Errors
     ///
@@ -315,15 +337,45 @@ impl Listener {
             .requests_per_connection
             .limit()
             .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
-        self.run(Border(handler), requests, shutdown).await
+        let (began, begins) = oneshot::channel();
+        let shutdown = async {
+            shutdown.await;
+            let _nobody_waits = began.send(());
+        };
+        let (cut, uncut) = oneshot::channel::<Infallible>();
+        let uncut = uncut.shared();
+        let serving = self.run(Border(handler), requests, shutdown, |accepted| {
+            accepted.map(move |tcp| {
+                let uncut = uncut.clone();
+                Ok(Severable { tcp: tcp?, uncut })
+            })
+        });
+        let cutting = async {
+            if let (Ok(()), Some(grace)) = (begins.await, config.shutdown_grace) {
+                tokio::time::sleep(grace).await;
+                drop(cut);
+            } else {
+                let _uncut = cut;
+                core::future::pending::<()>().await;
+            }
+        };
+        match select(pin!(serving), pin!(cutting)).await {
+            Either::Left((served, _)) => served,
+            Either::Right(((), serving)) => serving.await,
+        }
     }
 
-    async fn run(
+    async fn run<I, T>(
         self,
         link: impl Link,
         requests_per_connection: Option<u32>,
         shutdown: impl Future<Output = ()> + Send,
-    ) -> Result<(), ServeError> {
+        accepted: impl FnOnce(TcpListenerStream) -> I,
+    ) -> Result<(), ServeError>
+    where
+        I: Stream<Item = io::Result<T>> + Send,
+        T: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    {
         let listener = tokio::net::TcpListener::from_std(self.socket).map_err(ServeError::Io)?;
         let health = HealthServer::new(HealthService::from_health_reporter(self.reporter.clone()));
         let link = LinkServer::new(link)
@@ -341,7 +393,7 @@ impl Listener {
         server
             .add_service(health)
             .add_service(link)
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+            .serve_with_incoming_shutdown(accepted(TcpListenerStream::new(listener)), shutdown)
             .await
             .map_err(ServeError::Transport)
     }
