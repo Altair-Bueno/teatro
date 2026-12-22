@@ -328,13 +328,12 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
                         trace::cluster("publishing silo presence", error);
                     }
                 }
-                Ok(Turn::Other(Some(publishing))) => match self.stand_by(publishing).await {
-                    Ok(()) => {
-                        pace.reset();
-                        continue;
+                Ok(Turn::Other(Some(publishing))) => {
+                    match self.stand_by(publishing, &mut pace).await {
+                        Ok(()) => continue,
+                        Err(error) => trace::cluster("standing by to publish silo presence", error),
                     }
-                    Err(error) => trace::cluster("standing by to publish silo presence", error),
-                },
+                }
                 Ok(Turn::Other(None)) => {}
                 Err(error) => trace::cluster("bidding to publish silo presence", error),
             }
@@ -372,13 +371,21 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
     }
 
     /// Wait until the session `publishing` ends.
-    async fn stand_by(&self, publishing: SessionId) -> Result<(), async_nats::Error> {
+    async fn stand_by(
+        &self,
+        publishing: SessionId,
+        pace: &mut Pace,
+    ) -> Result<(), async_nats::Error> {
         let session = format!("session.{:016x}", publishing.0);
         let mut changes = self.ledger.watch(&[&session]).await?;
-        while !self.ledger.ended(publishing).await? {
+        loop {
+            let ended = self.ledger.ended(publishing).await?;
+            pace.reset();
+            if ended {
+                return Ok(());
+            }
             self.wake(&mut changes, self.retry_every).await?;
         }
-        Ok(())
     }
 
     /// Announce changes for as long as it is this silo's turn.
