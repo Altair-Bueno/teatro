@@ -152,6 +152,8 @@ pub(crate) fn route<S: Silo>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<
 /// its grains.
 pub(crate) struct Served<S: Silo> {
     pub(crate) interface: Fingerprint,
+    /// The interface advertised in its place while the silo drains.
+    pub(crate) draining: Fingerprint,
     pub(crate) version: u16,
     pub(crate) inbound: Inbound<S>,
     pub(crate) eligibility: Eligibility<S>,
@@ -280,8 +282,8 @@ macro_rules! flavor {
             use super::{Ingress, PhantomData, Served, Serves, decline, held, lose, outcome_frame, route, took};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::{
-                Answer, BufferOf, Calls, CodecOf, Encoded, Joining, Loss, Network, OnUndelivered,
-                PeerOf,
+                Answer, BufferOf, Calls, CodecOf, DrainingApi, Encoded, Joining, Loss, Network,
+                OnUndelivered, PeerOf,
             };
             use crate::config::HostConfig;
             use crate::delivery::$flavor as delivery;
@@ -843,6 +845,7 @@ macro_rules! flavor {
             {
                 boot.serve(Served {
                     interface: Fingerprint::interface::<I>(),
+                    draining: Fingerprint::interface::<DrainingApi<I>>(),
                     version: I::VERSION,
                     inbound: received::<I, S>,
                     eligibility,
@@ -953,6 +956,10 @@ macro_rules! flavor {
                         adverts: served
                             .iter()
                             .map(|served| (served.interface, served.version, served.eligibility))
+                            .collect(),
+                        draining: served
+                            .iter()
+                            .map(|served| (served.draining, served.version, served.eligibility))
                             .collect(),
                         lease,
                         renew_every,
@@ -1118,6 +1125,9 @@ macro_rules! flavor {
             /// directory.
             struct Membership<S: Silo> {
                 adverts: Vec<(Fingerprint, u16, crate::cluster::Eligibility<S>)>,
+                /// What the silo advertises in place of `adverts` while it
+                /// drains.
+                draining: Vec<(Fingerprint, u16, crate::cluster::Eligibility<S>)>,
                 lease: Duration,
                 renew_every: Duration,
             }
@@ -1177,6 +1187,19 @@ macro_rules! flavor {
                     drop(done);
                 }
 
+                /// Advertise that the silo drains, then withdraw its other
+                /// advertisements, and hand back those still to withdraw:
+                /// all of them when the directory did not answer.
+                async fn retreat(&self, silo: &'static S) -> &[(Fingerprint, u16, crate::cluster::Eligibility<S>)]
+                where
+                    $($bounds)*
+                {
+                    if advertise(silo, &self.draining, self.lease).await == Renewal::Unconfirmed {
+                        return &self.adverts;
+                    }
+                    withdraw(silo, &self.adverts).await
+                }
+
                 /// The instant the directory lets the silo's claims lapse at
                 /// the earliest, when it last confirmed the lease renewed
                 /// at `confirmed`: it keeps them for the renewal period past
@@ -1197,9 +1220,12 @@ macro_rules! flavor {
                 /// a fence, wherever it came from, once a renewal asked
                 /// after it was confirmed.
                 ///
-                /// As the silo drains, it withdraws the advertisements, again
-                /// with every renewal while the directory did not answer, and
-                /// renews only the lease; once drained, it ends the lease.
+                /// As the silo drains, it advertises that it drains, under
+                /// [`DrainingApi`], and only then withdraws the
+                /// advertisements, so that the directory tells at any time
+                /// either that it may host their grains or that it drains;
+                /// while the directory did not answer, it tries again with
+                /// every renewal. Once drained, it ends the lease.
                 async fn run(
                     self,
                     silo: &'static S,
@@ -1279,7 +1305,7 @@ macro_rules! flavor {
                                 }
                             }
                         }
-                        withdrawing = withdraw(silo, withdrawing).await;
+                        withdrawing = if renewal == Renewal::Unconfirmed { withdrawing } else { withdraw(silo, withdrawing).await };
                         let unconfirmed = confirmed
                             .saturating_add(self.lease)
                             .saturating_sub(silo.binding().now());
@@ -1297,8 +1323,8 @@ macro_rules! flavor {
                         match select(wait, next).await {
                             Either::Left(_) => {}
                             Either::Right((Phase::Draining(_done), _)) => {
-                                withdrawing = withdraw(silo, adverts).await;
-                                adverts = &[];
+                                adverts = &self.draining;
+                                withdrawing = self.retreat(silo).await;
                             }
                             Either::Right((Phase::Drained(done), _)) => {
                                 let until = ChannelsOf::<S>::try_recv(&mut windows);

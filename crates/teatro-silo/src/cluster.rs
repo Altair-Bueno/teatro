@@ -30,6 +30,7 @@ pub(crate) use ingress::shared;
 pub use lookup::pick_advertiser;
 use teatro::Anywhere;
 use teatro::GrainInterface;
+use teatro::InterfaceId;
 use teatro::Message;
 use teatro::NextTo;
 use teatro::SiloOnly;
@@ -704,6 +705,20 @@ impl<S: Silo> fmt::Debug for Joining<S> {
             .finish_non_exhaustive()
     }
 }
+
+/// The interface a draining silo advertises in place of `I`, for the grains
+/// of `I` it advertised before, until it left the directory. No silo hosts
+/// a grain of it: a silo whose directory names no silo for a grain of `I`
+/// looks the grain up again under this interface, to learn whether a silo
+/// that may have hosted it is still draining.
+#[teatro::interface(
+    name = "_teatro.draining",
+    version = 1,
+    key = (),
+    placement = SiloOnly,
+    params = &[InterfaceId::of::<I>()],
+)]
+pub(crate) trait DrainingApi<I: GrainInterface> {}
 
 /// Which grains of an interface a silo advertises it may host, given the
 /// capabilities it hosts.

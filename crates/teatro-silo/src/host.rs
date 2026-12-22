@@ -404,8 +404,10 @@ pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>
     /// The silo is fenced, and claims no grain until it renewed its lease:
     /// another silo may take the grain over once its claims lapse, this
     /// long from now. A draining silo answers zero while no other silo may
-    /// host the grain yet, or while too many senders wait for it already:
-    /// the sender asks again after the silo's fenced retry.
+    /// host the grain yet, or while too many senders wait for it already,
+    /// and any silo answers zero while no silo may host the grain but one
+    /// that may have hosted it still drains: the sender asks again after
+    /// the silo's fenced retry.
     Fenced(Duration),
 }
 

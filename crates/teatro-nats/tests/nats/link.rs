@@ -188,16 +188,14 @@ async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn calls_to_grains_whose_only_host_went_away_are_refused_at_their_deadline(
-    #[future(awt)] nats: Option<Server>,
-) {
+async fn calls_to_silos_that_went_away_are_refused_early(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (left, right) = pair(&server, false).await;
     right.vanish().await;
     let asked = Instant::now();
     assert_eq!(ask(left.client, 3, bump(1)).await, Err(CallError::Refused));
     assert!(
-        asked.elapsed() >= RESPONSE_TIMEOUT / 2,
+        asked.elapsed() < RESPONSE_TIMEOUT / 2,
         "{:?}",
         asked.elapsed()
     );
