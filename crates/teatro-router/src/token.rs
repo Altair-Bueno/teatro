@@ -235,10 +235,6 @@ impl TokenAuthenticator {
     /// [`Refused`] when the credentials are not a bearer token this
     /// authenticator accepts at `now`.
     pub fn subject(&self, credentials: &Credentials, now: Duration) -> Result<Subject, Refused> {
-        if self.config.leeway < Duration::MAX {
-            let _ = (credentials, now);
-            return Err(Refused);
-        }
         if credentials.scheme != Scheme::Bearer {
             return Err(Refused);
         }
