@@ -20,4 +20,4 @@ Look for what the tools cannot see:
 - **Usable from outside.** Code of a user, generic over the silo, must be able to name every type and bound a public item asks for. Tests on concrete silos do not show it.
 - **Every binding.** The change must hold on embassy as well: no `std`, a small bounded executor, futures that are not `Send`.
 - **Tests that prove it.** A fix comes with a conformance scenario that failed before it and that uses only the engine's public API. A sleep standing in for an event is a fault, and so is a check that can never fail.
-- **Rustdoc and settings.** Behaviour described in rustdoc changes in the same commit, and it promises no more than the code does: look for "every", "never" and "always".
+- **Rustdoc and settings.** Behaviour described in rustdoc changes in the same commit, and it promises no more than the code does: look for "every", "never" and "always". A recipe in a document is checked like code, including which messages or turns it skips without a word.

@@ -81,4 +81,5 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 - **25. Commit messages that need correcting.** 8d1fb43 overclaims (see item 5) and f4159b7 lacks its `BREAKING CHANGE` footer. Recommended: note both in the changelog, not rewrite history. **Waits:** a changelog.
 - **30. Replayable messages.** `Channels` values are envelopes with in-process reply senders, which can't be journalled. **Waits:** an application that has to replay messages, and says for what: recovery, audit or debugging. Until then a stored grain can keep a journal of its own.
+- **111. A turn cannot learn who sent its message.** Behind a router nothing vouches for the sender a message names, so a record of who asked for what (UC6 in [use-cases.md](use-cases.md)) proves nothing about the sender. **Waits:** an application that has to keep such a record.
 - **28. Integrations.** MQTT, Kafka, Redis, Kubernetes, Mongo, Postgres, wasm-pack and wasmer. **Waits:** an application that needs one of them. For MQTT the design is settled: a client of a trusted broker that calls grains from a closed table of routes and acknowledges only once a grain took the message.
