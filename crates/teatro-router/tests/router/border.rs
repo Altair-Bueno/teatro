@@ -518,3 +518,20 @@ async fn an_authoriser_that_never_answers_denies() {
     );
     assert_eq!(border.seen(), []);
 }
+
+#[tokio::test(start_paused = true)]
+#[ignore = "open: sessions being authenticated count against sessions_per_shard, so peers presenting tokens a slow authenticator never accepts keep real peers out for plug_timeout; no bound per source exists yet"]
+async fn sessions_being_opened_do_not_keep_others_out() {
+    let config = RouterConfig::builder()
+        .session_shards(core::num::NonZeroU16::MIN)
+        .sessions_per_shard(Capacity::from_const(1))
+        .plug_timeout(Duration::from_secs(10))
+        .build();
+    let border = border(config);
+    let _stuck = border.post("x", Some("silent"), call(7, &Get)).await;
+    assert_eq!(
+        border.submit("a", Some("alice"), call(7, &Get)).await,
+        Some(replied(&0_u32)),
+        "a session nobody could authenticate kept a real peer out"
+    );
+}
