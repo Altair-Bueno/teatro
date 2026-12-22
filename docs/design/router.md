@@ -1,6 +1,6 @@
 # The router for untrusted peers
 
-How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator`, `GrantsFromSubject`, `RulePolicy` and the HTTP front-end, all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
+How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator`, `GrantsFromSubject`, `RulePolicy`, the HTTP front-end and the gRPC border binding, all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
 
 ## Trust and threat model
 
@@ -35,9 +35,8 @@ Untrusted peers are a compromised edge gateway, a tenant's silo or another opera
 
 Test first, with hostile scenarios failing before each fix. Names not in the code are proposed.
 
-1. **Lane 3: the tonic border binding.** It hands frames read from outside peers over gRPC with mTLS to their sessions, with the client's chain as `Credentials::presented`, for `CertificateAuthenticator` and `RulePolicy` to judge. Done when a peer with a client certificate reaches what its rule grants over a real connection, one without is refused, and a session closes with its connection.
-2. **Lane 5: attached peers**: they talk only to their router through a static directory, and name at connect the keys they host. The router asks `Action::Host` for each and advertises only those granted, under its own silo's lease; presence comes from authenticated open and close. Done when claiming another edge's device, fencing it or forging `Joined` fails, and edges are out of the cluster directory.
-3. **Lane 6: revocation and attribute changes**: `SubjectChanged` and `Revoked` on a router topic, and `reauthorize_every` as the guarantee, since the topic is best effort. Done when a revoked identity is cut off mid-session (pending calls answer `NoReply`, advertisements withdrawn) and a lowered attribute takes effect within the bound.
+1. **Lane 5: attached peers**: they talk only to their router through a static directory, and name at connect the keys they host. The router asks `Action::Host` for each and advertises only those granted, under its own silo's lease; presence comes from authenticated open and close, which this step has to define, as a session does not end with a connection. Done when claiming another edge's device, fencing it or forging `Joined` fails, and edges are out of the cluster directory.
+2. **Lane 6: revocation and attribute changes**: `SubjectChanged` and `Revoked` on a router topic, and `reauthorize_every` as the guarantee, since the topic is best effort. Done when a revoked identity is cut off mid-session (pending calls answer `NoReply`, advertisements withdrawn) and a lowered attribute takes effect within the bound.
 
 ## Steps that wait
 
