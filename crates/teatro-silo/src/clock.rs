@@ -12,6 +12,7 @@ use core::future::poll_fn;
 use core::future::ready;
 use core::hash::BuildHasher as _;
 use core::hash::Hasher;
+use core::pin::Pin;
 use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -58,6 +59,11 @@ pub trait Wake<K: ClockFlavor>: Any {
     /// grain, so that the clock tells it again.
     fn due(&self) -> K::Task;
 
+    /// The task telling the grain it is due, and waiting until the grain
+    /// answered: `true` once it did, `false` when it did not, as for
+    /// [`due`](Self::due), sending nothing more.
+    fn tell(&self) -> K::Telling;
+
     /// Feed what tells the grain apart into `state`.
     fn hash_into(&self, state: &mut dyn Hasher);
 
@@ -73,6 +79,8 @@ pub trait Wake<K: ClockFlavor>: Any {
 pub trait ClockFlavor: Sized + 'static {
     /// The task telling a grain it is due.
     type Task: Future<Output = ()> + Unpin + 'static;
+    /// The task telling a grain it is due, and whether it answered.
+    type Telling: Future<Output = bool> + Unpin + 'static;
     /// The [`Wake`] of a grain, boxed in a [`WakeAt`].
     type Wake: ?Sized + Wake<Self>;
     /// What takes what a clock hands over, boxed in a [`Flush`].
@@ -91,12 +99,14 @@ pub enum Shared {}
 
 impl ClockFlavor for Local {
     type Task = LocalTask;
+    type Telling = Pin<Box<dyn Future<Output = bool>>>;
     type Wake = dyn Wake<Self>;
     type HandOver = dyn FnOnce(Flushed<Self>);
 }
 
 impl ClockFlavor for Shared {
     type Task = SendTask;
+    type Telling = Pin<Box<dyn Future<Output = bool> + Send>>;
     type Wake = dyn Wake<Self> + Send + Sync;
     type HandOver = dyn FnOnce(Flushed<Self>) + Send;
 }
@@ -284,6 +294,9 @@ impl Default for ClockConfig {
     }
 }
 
+/// The grains a clock hands over as it is flushed.
+type Wakes<T> = Vec<Box<<T as ClockFlavor>::Wake>>;
+
 /// One grain the clock wakes.
 struct Entry<T: ClockFlavor> {
     /// Its deadline; `None` once it was told and has not asked again.
@@ -314,14 +327,15 @@ struct Entry<T: ClockFlavor> {
 /// come back.
 ///
 /// When its silo drains, the clock is sent [`Flush`]: it hands back a task
-/// telling every grain it holds an entry for that it is due, keeps none,
-/// and ends its sleeper. Each grain told so is then activated where it
-/// lives next, through the draining silo's activators, and asks the clock
-/// of that silo for its deadline. From then on the clock tells any grain
-/// asking it for a deadline at once, without keeping it, so that a grain
-/// still retiring on the drained silo is woken on the next one too; one
-/// that did not answer is told again after `retry`, by a task of the
-/// drained silo, for as long as that silo runs.
+/// telling every grain it holds an entry for that it is due, again after
+/// each `retry` until the grain answered, keeps none, and ends its sleeper.
+/// Each grain told so is then activated where it lives next, through the
+/// draining silo's activators, and asks the clock of that silo for its
+/// deadline. From then on the clock tells any grain asking it for a
+/// deadline at once, without keeping it, so that a grain still retiring on
+/// the drained silo is woken on the next one too; one of those that did
+/// not answer is told again after `retry`, by a task of the drained silo,
+/// for as long as that silo runs.
 ///
 /// Hosted with [`local::clock`](crate::local::clock) or
 /// [`shared::clock`](crate::shared::clock).
@@ -572,13 +586,13 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
     /// Take [`Flush`]: forget every entry, handing back the tasks telling
     /// their grains, stop the sleeper, handing back what closes once it
     /// ended, and from then on keep no entry.
-    fn flush(&mut self) -> (Vec<T::Task>, Option<C::Receiver<()>>) {
+    fn flush(&mut self) -> (Wakes<T>, Option<C::Receiver<()>>) {
         self.flushed = true;
         let due = self
             .slots
             .drain(..)
             .flatten()
-            .map(|entry| entry.wake.due())
+            .map(|entry| entry.wake)
             .collect();
         self.free.clear();
         self.index.clear();
@@ -760,15 +774,16 @@ duplicate::duplicate! {
         /// over to the silo where that grain lives next: it tells each one
         /// it is due, through the silo's activators, which send it on to
         /// that silo, and the grain asks that silo's clock for its
-        /// deadline. The drain returns once each grain answered, or its
-        /// message was given up at its deadline, and the clock's sleeper
-        /// ended; the clock then holds no entry. The grains are told by a
-        /// task of their own, which a drain cut short by its window leaves
-        /// running; a grain that did not answer, such as one whose message
-        /// the drain gave up at the window, waiting for a grain still
-        /// retiring or for the directory, is told again after the clock's
-        /// retry, by a task of the drained silo, for as long as that silo
-        /// runs. A grain whose state stays
+        /// deadline. A grain that did not answer, because its message was
+        /// given up on its way, waiting for a grain still retiring or for
+        /// the directory, or because no clock keeps its deadline, is told
+        /// again after the clock's retry. The drain returns once each grain
+        /// answered and the clock's sleeper ended, or at its window; the
+        /// clock then holds no entry. The grains are told by a task of
+        /// their own, which a drain cut short by its window leaves running,
+        /// telling them again for as long as the drained silo runs: one
+        /// still unanswered when the silo stops is lost. A grain whose
+        /// state stays
         /// in the drained silo's own store, such as a reminder grain on
         /// [`MemoryStores`](crate::MemoryStores), forgets its deadlines on
         /// the next silo.
@@ -828,9 +843,21 @@ duplicate::duplicate! {
         fn handle(
             &mut self,
             Flush { hand_over }: Flush<kind>,
-            _: &mut Cx<S, ClockApi<kind>>,
+            cx: &mut Cx<S, ClockApi<kind>>,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            let (due, ended) = self.flush();
+            let silo = cx.silo();
+            let retry = self.retry;
+            let (wakes, ended) = self.flush();
+            let due = wakes
+                .into_iter()
+                .map(|wake| -> task {
+                    Box::pin(async move {
+                        while !wake.tell().await {
+                            silo.binding().sleep(retry).await;
+                        }
+                    })
+                })
+                .collect();
             let sleeper = ended.map(|ended| -> task {
                 Box::pin(until_ended::<crate::host::ChannelsOf<S>>(ended))
             });

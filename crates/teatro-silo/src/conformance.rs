@@ -6844,6 +6844,11 @@ pub async fn timers_of_many_grains_move_through_a_narrow_directory<H: Harness>(
     let armed = binding.now();
     drain_fully(&running).await;
     clock_handed_over(right).await;
+    assert_eq!(
+        clock_slots(left).await,
+        Ok(usize::try_from(MANY).unwrap_or(usize::MAX)),
+        "the drain returned before every reminder grain was woken on the next silo"
+    );
     binding
         .sleep((armed + due).saturating_sub(binding.now()))
         .await;

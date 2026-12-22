@@ -442,10 +442,10 @@ enum Told {
 /// that needs every stop to win hands the reminder grains a store that all
 /// silos share, such as the `NatsStore` of `teatro-nats`.
 ///
-/// When its silo drains, the silo's clock tells it once that it is due, and
-/// that `Due` reaches it on the silo where it lives next, which it then
-/// tells its deadline: with a store all silos share, its timers keep
-/// firing there on schedule, a firing that fell due during the move late
+/// When its silo drains, the silo's clock tells it that it is due, until it
+/// answers, and that `Due` reaches it on the silo where it lives next, whose
+/// clock it then tells its deadline: with a store all silos share, its timers
+/// keep firing there on schedule, a firing that fell due during the move late
 /// by at most the move, and with a store of each silo's own they are lost
 /// with the table. Deadlines are kept on the binding's monotonic clock, so
 /// the schedule holds across silos that share that clock's origin, such as
@@ -461,9 +461,10 @@ enum Told {
 /// wakes as many grains as it may, does not answer that `Due`: the clock
 /// that sent it, such as that of the silo it was handed over from, tells it
 /// again after its retry, and keeps its timers firing, each late by at most
-/// that retry, for as long as that silo runs. Nothing wakes a reminder grain
-/// whose silo crashed, or stays cut off from the directory, until something
-/// touches it.
+/// that retry, for as long as that silo runs; a drain of that silo waits
+/// for it until its timers are spent or the drain's window passes. Nothing
+/// wakes a reminder grain whose silo crashed, or stays cut off from the
+/// directory, until something touches it.
 ///
 /// A copy of the grain, such as a store keeps, forgets what the activation
 /// told the clock, and the firings of periodic timers on their way.
@@ -892,6 +893,18 @@ macro_rules! flavor {
                 >,
             $($wake)*
         {
+            fn tell(&self) -> <$kind as crate::clock::ClockFlavor>::Telling {
+                let silo = self.silo;
+                let key = self.key.clone();
+                Box::pin(async move {
+                    let grain = GrainId::<J>::new(key);
+                    match crate::context::Client::new(silo).$request::<J, Due>(&grain, Due).await {
+                        Ok(awaiting) => awaiting.reply().await.is_ok(),
+                        Err(_) => false,
+                    }
+                })
+            }
+
             fn due(&self) -> $task {
                 let silo = self.silo;
                 let key = self.key.clone();
