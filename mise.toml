@@ -7,6 +7,7 @@ min_version = "2026.12"
 "github:nats-io/nats-server" = "2.14"
 "aqua:oxc-project/oxc/oxfmt" = "0.83"
 cargo-nextest = "0.9"
+mr-boxington = "2.5"
 cargo-deny = "0.22"
 typos = "1.53"
 ast-grep = "0.51"
@@ -18,6 +19,7 @@ pitchfork = "2.39"
 version = '{% set cargo = read_toml(path="Cargo.toml") %}{{ cargo.workspace.package["rust-version"] }}'
 components = "clippy,rustfmt,rust-analyzer"
 targets = "thumbv7em-none-eabi"
+mr_boxington = true
 
 [settings]
 experimental = true

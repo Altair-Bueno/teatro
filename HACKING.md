@@ -82,7 +82,7 @@ A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, 
 **Limits**, set by the disk, 16 GB of memory and 10 cores:
 
 - at most three leads, and no new one with less than 40 GB of disk free, since the build of one worktree reaches 20 GB;
-- `CARGO_BUILD_JOBS=4` and `--test-threads 4` in every worktree;
+- cargo runs through [mr-boxington](https://mr-boxington.jdx.dev), as `mise.toml` sets up: every worktree shares its cache, and all builds and test runs share its pool of cores, so nobody passes job or thread counts of their own. Its limits are set per machine: `mbx settings set gc.max_total_size 50GiB`, `gc.min_free_size 20GiB`, `scheduler.tests true` and `learned_incremental false`;
 - the whole suite runs only in `mise run verify`, and benchmarks only with nothing else running;
 - a builder on Sonnet for mechanical items, on Opus for the engine, the directories and the router;
 - nobody polls a running agent or repeats its work.

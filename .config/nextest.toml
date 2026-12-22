@@ -2,6 +2,9 @@
 # on how fast NATS elects leaders and catches up its schedules: they are
 # slow and not fully deterministic, so only the failover profile runs them.
 [profile.default]
+# Leaves cores to the builds of other worktrees, with which test runs share
+# the pool of mr-boxington.
+test-threads = 6
 fail-fast = false
 default-filter = "not (package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|reminders::periodic_reminders_catch_up_once_after_nats_was_down)$/))"
 
