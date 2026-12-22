@@ -456,7 +456,12 @@ enum Told {
 /// answer, given up on its way or answered too late, is sent again after the
 /// clock's [`retry`](crate::ClockConfig::retry), unless the grain told its
 /// deadline meanwhile; the grain may so take a `Due` more than once, and a
-/// `Due` with nothing due delivers nothing. Nothing wakes a reminder grain
+/// `Due` with nothing due delivers nothing. A reminder grain whose own
+/// silo's clock refuses its deadline in a `Due` turn, because that clock
+/// wakes as many grains as it may, does not answer that `Due`: the clock
+/// that sent it, such as that of the silo it was handed over from, tells it
+/// again after its retry, and keeps its timers firing, each late by at most
+/// that retry, for as long as that silo runs. Nothing wakes a reminder grain
 /// whose silo crashed, or stays cut off from the directory, until something
 /// touches it.
 ///
@@ -1175,8 +1180,11 @@ macro_rules! flavor {
                         }
                     }
                     self.told = super::Told::Unknown;
-                    let _kept_for_its_deadline = self.$flavor(silo, &key).await;
+                    let told = self.$flavor(silo, &key).await;
                     cx.persist(self.persistence(change));
+                    if told.is_err() && !self.table.is_empty() {
+                        return Err(NoReply);
+                    }
                     Ok(())
                 }
             }

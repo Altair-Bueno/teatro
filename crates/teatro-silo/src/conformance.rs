@@ -7018,8 +7018,9 @@ pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
 }
 
 /// A reminder grain whose silo drains is woken on a silo whose clock wakes
-/// as many grains as it may: its timer is to fire still, or its loss be
-/// reported, rather than be dropped without a word.
+/// as many grains as it may: its timer fires still, once, as the drained
+/// silo's clock, which the reminder grain does not answer while no clock
+/// keeps its deadline, tells it again that it is due.
 pub async fn timers_moved_onto_a_full_clock_still_fire<H: Harness>(binding: H::Binding) {
     let tuning = Tuning {
         clock: Capacity::from_const(1),
@@ -7046,6 +7047,8 @@ pub async fn timers_moved_onto_a_full_clock_still_fire<H: Harness>(binding: H::B
         eventually(&binding, || async { count(left, 207).await == Ok(1) }).await,
         "the timer moved onto a full clock never fired"
     );
+    binding.sleep(due).await;
+    assert_eq!(count(left, 207).await, Ok(1), "the timer fired twice");
 }
 
 /// The lease settings of the fence scenarios for timers: a short lease, so
@@ -10469,6 +10472,7 @@ macro_rules! conformance_tests {
             stops_from_another_silo_win_while_the_timer_s_grain_is_busy,
             stops_win_while_the_timer_s_grain_is_busy_elsewhere,
             one_shots_given_up_are_reported,
+            timers_moved_onto_a_full_clock_still_fire,
             timers_due_while_their_silo_is_fenced_fire_once,
             timers_due_while_their_silo_stays_fenced_past_the_response_timeout_fire_once,
             periodic_timers_keep_firing_across_a_fence,
@@ -10522,8 +10526,6 @@ macro_rules! conformance_tests {
         $crate::conformance_tests!(@open $harness;
             timers_whose_hand_over_waits_past_the_window_still_fire =>
                 "open: the Due a drain gives up at its window is never sent again, so the timer never fires (reminder lane 4)",
-            timers_moved_onto_a_full_clock_still_fire =>
-                "open: a reminder grain whose clock refuses its deadline in a Due turn is never woken again, and nobody hears of it (reminder lane 4)",
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
             calls_are_answered_only_to_their_sender =>
