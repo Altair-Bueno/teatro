@@ -447,7 +447,6 @@ fn without_task<S, M, K, R>(
 
 /// A task delivering the outcome of a call to `to` on this silo, on the
 /// current thread, as message `R` built from `context` and `outcome`; or,
-/// current thread, as message `R` built from `context` and `outcome`; or,
 /// when `to` lives on another silo, sending it there encoded.
 pub(crate) fn send_local<S, M, K, R>(
     silo: &'static S,
