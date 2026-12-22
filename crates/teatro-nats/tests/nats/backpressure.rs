@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use futures_util::future::join_all;
 use rstest::rstest;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::system::Loss;
 use teatro::system::Undeliverable;
@@ -19,9 +20,12 @@ use crate::server::Server;
 use crate::server::nats;
 use crate::silo::Node;
 use crate::silo::Plan;
+use crate::silo::RESPONSE_TIMEOUT;
 use crate::silo::ask;
 use crate::silo::cluster;
+use crate::silo::eventually;
 use crate::silo::start;
+use crate::tally::Bump;
 use crate::tally::Nap;
 use crate::tally::Read;
 use crate::tally::TallyApi;
@@ -136,6 +140,47 @@ async fn local_senders_wait_for_slow_grains(#[future(awt)] nats: Option<Server>)
         burst.longest_post >= Duration::from_millis(NAP),
         "{burst:?}"
     );
+}
+
+/// A call to a tally on another silo that has no room for it is reported
+/// refused at once, and never handled; one whose turn outlasts the response
+/// timeout got no reply.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (tx, _lost) = unbounded_channel();
+    let left = Box::pin(start(&server, plan(false, &tx))).await;
+    let right = Box::pin(start(
+        &server,
+        Plan {
+            shared: Some(left.silo),
+            ..plan(true, &tx)
+        },
+    ))
+    .await;
+    let bump = |by| Bump { by, failures: 0 };
+    let nap = u64::try_from(RESPONSE_TIMEOUT.as_millis()).unwrap() + 500;
+    let napping = tokio::spawn(ask(left.client, 1, Nap { millis: nap }));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let to = GrainId::<TallyApi>::new(1);
+    for _ in 0..2 {
+        assert!(left.client.post(&to, bump(1)).await.is_ok());
+    }
+    let asked = Instant::now();
+    assert_eq!(ask(left.client, 1, bump(10)).await, Err(CallError::Refused));
+    assert!(
+        asked.elapsed() < RESPONSE_TIMEOUT / 2,
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(napping.await.unwrap(), Err(CallError::NoReply));
+    let handled = || async { ask(right.client, 1, Read {}).await.map(|(count, _)| count) };
+    assert!(eventually(|| async { handled().await == Ok(3) }).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(handled().await, Ok(3), "the refused call was handled");
 }
 
 /// A sender on another silo than the tally's waits for room as a local one
