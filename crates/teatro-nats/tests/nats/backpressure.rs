@@ -1,6 +1,10 @@
 use core::time::Duration;
 use std::time::Instant;
 
+use async_nats::Request;
+use async_nats::RequestErrorKind;
+use bytes::Bytes;
+use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::future::join_all;
 use rstest::rstest;
@@ -21,7 +25,10 @@ use teatro_silo::HostConfig;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot;
 
+use crate::gate::GateApi;
+use crate::gate::Pass;
 use crate::server::Server;
 use crate::server::nats;
 use crate::silo::Node;
@@ -290,4 +297,88 @@ async fn idle_grain_answers(server: &Server) {
     assert_eq!(ask(left.client, 2, bump.clone()).await, Ok(1));
     // The posts still wait: the tally has no room.
     assert_eq!(ask(left.client, 1, bump).await, Err(CallError::Refused));
+}
+
+/// A silo that stops listening does so at once, even while a full grain
+/// keeps it from taking a frame, which it still takes later.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silo_that_stops_listening_still_takes_the_frames_it_holds(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let test = tokio::time::timeout(Duration::from_secs(30), stop_while_holding(&server));
+    test.await.unwrap();
+}
+
+async fn stop_while_holding(server: &Server) {
+    let (open, shut) = oneshot::channel();
+    let left = Box::pin(start(server, Plan::default())).await;
+    let mut right = Box::pin(start(
+        server,
+        Plan {
+            shared: Some(left.silo),
+            response_timeout: Some(BUSY),
+            gate: Some(shut),
+            ..Plan::default()
+        },
+    ))
+    .await;
+    // A frame of the left silo, to send the right one again.
+    let spy = server.connect().await;
+    let subject = format!(
+        "teatro.link.{}.{:016x}.{}.{:016x}",
+        right.me.name, right.me.incarnation, left.me.name, left.me.incarnation
+    );
+    let mut published = spy.subscribe(subject.clone()).await.unwrap();
+    spy.flush().await.unwrap();
+    let gate = GrainId::<GateApi>::new(1);
+    left.client.post(&gate, Pass {}).await.unwrap();
+    let pass = loop {
+        let message = published.next().await.unwrap();
+        let parcel: Parcel = Postcard.decode(&message.payload).unwrap();
+        let header = parcel.frame.header;
+        if header.kind == Kind::Send && header.interface == Fingerprint::interface::<GateApi>() {
+            break message.payload;
+        }
+    };
+    // Only the right silo is to be found on the subject.
+    published.unsubscribe().await.unwrap();
+    let send = |payload: Bytes, patience: Duration| {
+        let request = Request::new().payload(payload).timeout(Some(patience));
+        spy.send_request(subject.clone(), request)
+    };
+
+    // One turn waits at the gate and the mailbox holds one more.
+    let queued = send(pass.clone(), BUSY).await.unwrap();
+    assert_eq!(queued.payload.as_ref(), b"accepted");
+    let inbox = spy.new_inbox();
+    let mut receipt = spy.subscribe(inbox.clone()).await.unwrap();
+    spy.publish_with_reply(subject.clone(), inbox, pass)
+        .await
+        .unwrap();
+    // The server has `held` before this probe, and so the right silo reads
+    // it first.
+    spy.flush().await.unwrap();
+    let probe = |patience| send(Bytes::from_static(b"probe"), patience);
+    let listening = probe(BUSY).await.unwrap();
+    assert_eq!(listening.payload.as_ref(), b"unreadable");
+
+    right.hang_up();
+    // A silo that listens but no longer reads answers nothing.
+    let gone = || async {
+        probe(Duration::from_millis(100))
+            .await
+            .is_err_and(|error| error.kind() == RequestErrorKind::NoResponders)
+    };
+    let unsubscribed = async { while !gone().await {} };
+    let unsubscribed = tokio::time::timeout(Duration::from_secs(10), unsubscribed).await;
+    assert!(unsubscribed.is_ok(), "the silo still listens");
+    // Whatever the server delivered to `receipt` before this flush is in.
+    spy.flush().await.unwrap();
+    assert!(receipt.next().now_or_never().is_none(), "the gate was full");
+
+    open.send(()).unwrap();
+    assert_eq!(receipt.next().await.unwrap().payload.as_ref(), b"accepted");
+    right.served().await;
 }

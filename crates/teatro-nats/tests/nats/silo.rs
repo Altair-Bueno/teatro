@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::GrainInterface;
 use teatro::Message;
 use teatro::runtime::Decodes;
 use teatro::runtime::Encode as _;
@@ -42,6 +43,7 @@ use teatro_nats::SendDelivery;
 use teatro_nats::StoreConfig;
 use teatro_nats::Upkeep;
 use teatro_silo::Boot;
+use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
@@ -65,6 +67,8 @@ use tokio::task::JoinHandle;
 use crate::directory::Registry;
 use crate::directory::RegistryApi;
 use crate::directory::View;
+use crate::gate::Gate;
+use crate::gate::GateApi;
 use crate::presence::Watcher;
 use crate::server::Server;
 use crate::tally::Bump;
@@ -102,6 +106,7 @@ pub(crate) struct Node {
     links: Host<LinkApi<Bytes, Peer>, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
     feed: Host<TopicApi<Silos<Peer>>, Self>,
+    gate: Host<GateApi, Self>,
     lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     network: Option<Network<Self>>,
 }
@@ -132,6 +137,7 @@ teatro_silo::routes!(Node {
     LinkApi<Bytes, Peer> => links,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
+    GateApi => gate,
 });
 
 /// Tell the test of a frame the silo reports undelivered.
@@ -166,6 +172,8 @@ pub(crate) struct Plan {
     pub(crate) tallies: Option<HostConfig>,
     /// The silo's response timeout, rather than [`RESPONSE_TIMEOUT`].
     pub(crate) response_timeout: Option<Duration>,
+    /// Hosts the gate, shut until sent on, with a mailbox of one message.
+    pub(crate) gate: Option<oneshot::Receiver<()>>,
 }
 
 /// What the silos of a cluster share besides NATS links and reminders.
@@ -198,7 +206,7 @@ pub(crate) struct Started {
     pub(crate) me: Peer,
     running: Running<Node>,
     firings: Option<Firings<TallyApi, Node, SendDelivery>>,
-    hang_up: oneshot::Sender<()>,
+    hang_up: Option<oneshot::Sender<()>>,
     serving: JoinHandle<()>,
     publishing: Option<JoinHandle<()>>,
 }
@@ -230,10 +238,20 @@ impl Started {
     }
 
     /// Stop answering peers, as a silo that went away.
-    pub(crate) async fn vanish(self) {
+    pub(crate) async fn vanish(mut self) {
         assert!(self.running.drain(DrainConfig::default()).await.is_clean());
-        self.hang_up.send(()).unwrap();
-        self.serving.await.unwrap();
+        self.hang_up();
+        self.served().await;
+    }
+
+    /// Stop listening to peers, without draining.
+    pub(crate) fn hang_up(&mut self) {
+        self.hang_up.take().unwrap().send(()).unwrap();
+    }
+
+    /// Wait until the silo served its last frame.
+    pub(crate) async fn served(&mut self) {
+        (&mut self.serving).await.unwrap();
     }
 }
 
@@ -357,6 +375,28 @@ async fn store(
         })
 }
 
+/// Wait until the registry learnt of what the silo `me` hosts.
+async fn await_adverts(client: Client<Node>, me: &Peer, tallies: bool, gate: bool) {
+    if tallies {
+        let known = advertised::<TallyApi>(client, me).await;
+        assert!(known, "{me:?} advertised no tallies");
+    }
+    if gate {
+        let known = advertised::<GateApi>(client, me).await;
+        assert!(known, "{me:?} advertised no gate");
+    }
+}
+
+/// The host of the gate, and whether it is here, shut: when `shut` is given.
+fn gate(boot: &mut Boot<Node>, shut: Option<oneshot::Receiver<()>>) -> (Host<GateApi, Node>, bool) {
+    let Some(shut) = shut else {
+        let remote = shared::host_remote::<GateApi, _>(boot, HostConfig::default());
+        return (remote, false);
+    };
+    let one = HostConfig::builder().mailbox(Capacity::ONE).build();
+    (shared::pin_all(boot, one, Gate { shut: Some(shut) }), true)
+}
+
 /// Less than a silo's session in NATS outlives its last renewal, whenever
 /// that was: what a silo that ended its session at once must beat.
 pub(crate) fn session() -> Duration {
@@ -409,6 +449,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         directory: settings,
         tallies: tally_host,
         response_timeout,
+        gate: shut,
     } = plan;
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
         .await
@@ -442,6 +483,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let directory_host = directory.share().unwrap();
     let publishes = watcher.is_some();
     let feed = shared::pin_all(&mut boot, config(), watcher.unwrap_or_default());
+    let (gate, gated) = gate(&mut boot, shut);
     let tallies = if hosts {
         shared::host_virtual::<Tally, _>(&mut boot, tally_host.unwrap_or_default())
     } else {
@@ -469,6 +511,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         links: link_host,
         directory: directory_host,
         feed,
+        gate,
         lost,
         network: Some(network),
     }));
@@ -481,16 +524,14 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         }
     }));
     let client = Client::new(silo);
-    if hosts && in_memory {
-        assert!(advertised(client, &me).await, "{me:?} advertised nothing");
-    }
+    await_adverts(client, &me, in_memory && hosts, in_memory && gated).await;
     Started {
         silo,
         client,
         me,
         running,
         firings: Some(firings),
-        hang_up,
+        hang_up: Some(hang_up),
         serving,
         publishing,
     }
@@ -523,10 +564,10 @@ pub(crate) fn encoded(key: u32) -> Bytes {
     Bytes::copy_from_slice(&buf[..written])
 }
 
-/// Whether the registry learnt in time of a silo hosting tallies.
-async fn advertised(client: Client<Node>, me: &Peer) -> bool {
+/// Whether the registry learnt in time of a silo hosting `I`.
+async fn advertised<I: GrainInterface<Key = u32>>(client: Client<Node>, me: &Peer) -> bool {
     eventually(|| async {
-        let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, encoded(0));
+        let locate = Locate::new(Fingerprint::interface::<I>(), 1, encoded(0));
         let asked = client
             .request(&GrainId::<RegistryApi>::new(me.clone()), locate)
             .await;

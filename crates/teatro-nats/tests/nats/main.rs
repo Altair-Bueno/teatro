@@ -20,6 +20,7 @@ mod contract;
 mod directory;
 mod etcd;
 mod failover;
+mod gate;
 mod link;
 mod local;
 mod members;

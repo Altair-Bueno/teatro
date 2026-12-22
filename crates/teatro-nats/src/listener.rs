@@ -5,7 +5,11 @@ use async_nats::Client as Nats;
 use async_nats::Message;
 use async_nats::Subscriber;
 use bytes::Bytes;
+use futures_util::Stream;
 use futures_util::StreamExt as _;
+use futures_util::future;
+use futures_util::future::Either;
+use futures_util::stream;
 use teatro::runtime::Decode;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
@@ -178,19 +182,32 @@ impl<D: Decode<Parcel>> NatsListener<D> {
     {
         let Self {
             nats,
-            mut frames,
+            frames,
             codec,
             ..
         } = self;
-        let take = |message| take(&nats, &codec, &receive, message);
-        frames
-            .by_ref()
-            .take_until(shutdown)
-            .for_each_concurrent(None, take)
+        arriving(frames, shutdown)
+            .for_each_concurrent(None, |message| take(&nats, &codec, &receive, message))
             .await;
-        let _client_closed = frames.drain().await;
-        frames.for_each_concurrent(None, take).await;
     }
+}
+
+/// The frames of `frames`, unsubscribing once `shutdown` resolves: those
+/// that arrived before still follow, and then the stream ends. It ends too
+/// once the NATS client closed.
+fn arriving(frames: Subscriber, shutdown: impl Future<Output = ()>) -> impl Stream<Item = Message> {
+    let listening = Some(Box::pin(shutdown));
+    stream::unfold((frames, listening), |(mut frames, mut listening)| async {
+        if let Some(shutdown) = listening.as_mut() {
+            if let Either::Right((message, _)) = future::select(shutdown, frames.next()).await {
+                return message.map(|message| (message, (frames, listening)));
+            }
+            listening = None;
+            let _client_closed = frames.drain().await;
+        }
+        let message = frames.next().await?;
+        Some((message, (frames, listening)))
+    })
 }
 
 /// Hand the frame of `message` to `receive`, from the sender its subject
