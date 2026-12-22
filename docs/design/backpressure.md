@@ -38,7 +38,7 @@ The last row differs from today, where that silo answers only once its own link 
 - **At most `W` offered messages of one silo wait at a full grain's silo**, even over a link that loses receipts. An offer of unknown fate frees its turn only once its leave has ended; one that certainly never arrived frees it at once. A queue is dropped only when nothing waits in it and none of its turns is out. A leave starts as the message arrives, so the bound may be passed for as long as the message travelled.
 - **After a crash of the grain's silo, a queue may stand still** until the leaves of its lost offers end. Those calls end as `NoReply`, since they may have run, and what runs out of time meanwhile ends as `Refused`.
 - **A queue holds up only senders of its grain.** A message given back frees its `in_flight` place, and an offer takes a turn of its grain's queue instead of one. Two full grains calling each other, or a grain calling itself through another silo, wait until their deadlines, as on one silo.
-- **Links must not let withheld receipts hold up other frames.** `LinkConfig::serving` of teatro-nats counts a frame until its receipt, so offers could use it up and keep replies from being read. It has to count a frame only until the ingress took it in, with the wait for its receipt outside that count.
+- **Links must not let withheld receipts hold up other frames.** A link keeps reading while receipts are withheld, so no limit on what it takes in may count a frame until its receipt: offers could use it up and keep replies from being read.
 - **Replies and outcomes never queue.** A full grain's silo lets an outcome wait for room and withholds its receipt, as today, and never answers it with "full".
 - **A one-way message is always held by something a drain of the sender's silo waits for** (item 83): its `in_flight` place, the `Hold` of the ingress, or its turn as an offer. The ingress holds one given back before its place or turn is freed, and lets go of it only once it has a turn. A drain waits for offers as for places, until their fate is known or their loss was told.
 - **A waiting call is never dropped without an answer** while its silo runs, also when a drain ends: its caller may be on another silo. When a drain's window passes first, `Drained::cut_short` tells, as for any message waiting to be sent again.
@@ -112,5 +112,4 @@ These hold on tokio and on embassy, each as a conformance scenario unless anothe
 - a caller that gave up is not served;
 - offers get their turn among local senders to a full grain, on tokio only;
 - a full ingress still refuses a call at once;
-- a sender's shorter wait for room ends in `Refused` at that time;
-- replies and messages to idle grains pass while more offers wait than `LinkConfig::serving` allows, as a test of teatro-nats.
+- a sender's shorter wait for room ends in `Refused` at that time.
