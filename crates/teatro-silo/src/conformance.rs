@@ -3310,8 +3310,9 @@ impl Message for Hang {
 pub enum Asked {
     /// To renew the silo's lease.
     Renewal,
-    /// To advertise an interface other than as [`Draining`](Self::Draining)
-    /// says.
+    /// To advertise the silo's counters.
+    Counters,
+    /// To advertise any other interface.
     Advert,
     /// To advertise that the silo's counters drain.
     Draining,
@@ -3325,6 +3326,8 @@ impl From<&Advertise<Vec<u8>>> for Asked {
             Self::Withdrawal
         } else if advert.interface == Fingerprint::interface::<DrainingApi<CounterApi>>() {
             Self::Draining
+        } else if advert.interface == Fingerprint::interface::<CounterApi>() {
+            Self::Counters
         } else {
             Self::Advert
         }
@@ -3363,7 +3366,7 @@ impl Message for Unanswered {
     type Reply = usize;
 }
 
-/// How often the lease of the silo `0` was renewed.
+/// How often the lease of the silo `0` was renewed since it last ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Renewals(pub KitPeer);
 
@@ -3464,7 +3467,7 @@ struct KitLease {
     /// Whether a silo joined under this lease, rather than being seen
     /// asking first.
     joined: bool,
-    /// How often it was renewed.
+    /// How often it was renewed since it last ended.
     renewals: usize,
 }
 
@@ -3695,6 +3698,7 @@ impl KitClaims {
     fn lapse(&mut self, asking: KitPeer) {
         self.drop_holdings(asking);
         let at = self.find(asking, KitLeaseState::Lapsed);
+        self.leases[at].renewals = 0;
         if self.leases[at].state == KitLeaseState::Held {
             self.enter(at, KitLeaseState::Lapsed);
         }
@@ -10077,6 +10081,97 @@ pub async fn draining_silos_renew_their_lease_while_withdrawals_hang<H: Harness>
     .await;
 }
 
+/// A silo whose directory answers its renewals, but not its advertisements,
+/// asks for them side by side and goes on renewing: it is not fenced, and a
+/// turn its grain runs is answered after more renewals, `renew_every`
+/// apart, than its claims would have lasted without one. Nor does it ask
+/// again for an advertisement the directory has yet to answer. It may drain
+/// meanwhile.
+async fn renewing_while_advertisements_hang<H: Harness>(binding: H::Binding, drains: bool) {
+    let renew_every = RESPONSE_TIMEOUT / 50;
+    let ((left, right, running), (mut entering, release)) =
+        leased_cluster::<H>(&binding, renew_every * 10, renew_every).await;
+    let left = Client::new(left);
+    let held = held_turn(&binding, Client::new(right), &mut entering).await;
+    let started = binding.now();
+    assert_eq!(
+        directory(left, HangFrom(RIGHT, Asked::Advert)).await,
+        Ok(())
+    );
+    let renewed = async |times: usize| {
+        let before = directory(left, Renewals(RIGHT)).await.unwrap_or_default();
+        let renewed = eventually(&binding, || async {
+            matches!(directory(left, Renewals(RIGHT)).await, Ok(now) if now >= before + times)
+        })
+        .await;
+        assert!(renewed, "the silo stopped renewing its lease");
+    };
+    let hanging = eventually(&binding, || async {
+        matches!(directory(left, Unanswered(RIGHT)).await, Ok(hanging) if hanging > 0)
+    })
+    .await;
+    assert!(hanging, "the silo never advertised");
+    let during = async {
+        renewed(2).await;
+        let hanging = directory(left, Unanswered(RIGHT)).await;
+        assert!(
+            matches!(hanging, Ok(hanging) if hanging >= 3),
+            "one advertisement held up the others: {hanging:?}"
+        );
+        renewed(11).await;
+        let still = directory(left, Unanswered(RIGHT)).await;
+        if binding.now().saturating_sub(started) < RESPONSE_TIMEOUT {
+            assert_eq!(still, hanging, "an advertisement was asked for twice");
+        }
+        drop(release);
+        assert_eq!(reply(held).await, Ok(1));
+    };
+    if drains {
+        while_draining(&running, during).await;
+    } else {
+        during.await;
+    }
+}
+
+/// A silo goes on renewing its lease while its advertisements hang.
+pub async fn silos_renew_their_lease_while_advertisements_hang<H: Harness>(binding: H::Binding) {
+    renewing_while_advertisements_hang::<H>(binding, false).await;
+}
+
+/// A silo that starts draining while its advertisements hang goes on
+/// renewing its lease as it waits for them.
+pub async fn draining_silos_renew_their_lease_while_advertisements_hang<H: Harness>(
+    binding: H::Binding,
+) {
+    renewing_while_advertisements_hang::<H>(binding, true).await;
+}
+
+/// A silo whose lease lapsed advertises again as soon as a renewal told it
+/// so, even while other advertisements hang: the directory names it again
+/// before it is asked for another renewal.
+pub async fn silos_whose_lease_lapsed_are_found_again_at_once<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(RESPONSE_TIMEOUT / 2)
+        .build();
+    let (left, _right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let left = Client::new(left);
+    advertised(&binding, left).await;
+    assert_eq!(
+        directory(left, HangFrom(RIGHT, Asked::Advert)).await,
+        Ok(())
+    );
+    let hanging = eventually(&binding, || async {
+        matches!(directory(left, Unanswered(RIGHT)).await, Ok(hanging) if hanging > 0)
+    })
+    .await;
+    assert!(hanging, "the silo never advertised");
+    assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+    advertised(&binding, left).await;
+    assert_eq!(directory(left, Renewals(RIGHT)).await, Ok(1));
+}
+
 /// A silo that renews its lease only as it ends is fenced each time, and
 /// serves again each time the directory confirms the renewal.
 pub async fn silos_renewing_as_their_lease_ends_serve_again<H: Harness>(binding: H::Binding) {
@@ -13249,6 +13344,9 @@ macro_rules! conformance_tests {
             drains_past_their_window_stop_asking_a_directory_that_hangs,
             draining_silos_renew_their_lease_while_withdrawals_hang,
             silos_renewing_as_their_lease_ends_serve_again,
+            silos_renew_their_lease_while_advertisements_hang,
+            draining_silos_renew_their_lease_while_advertisements_hang,
+            silos_whose_lease_lapsed_are_found_again_at_once,
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
             fenced_activations_hand_their_queued_requests_on,

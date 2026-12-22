@@ -237,14 +237,16 @@ pub struct ClusterConfig {
     /// name, a silo is known by its address alone.
     #[builder(into)]
     pub name: Option<String>,
-    /// How long the directory keeps the silo's advertisements. A silo that
-    /// could not renew them for that long is fenced: its virtual
-    /// activations stop serving before its claims lapse, since another
-    /// silo may claim their grains then.
+    /// How long the silo's lease in the directory holds without renewal,
+    /// and what the silo claimed and advertised with it. A silo that could
+    /// not renew its lease for that long is fenced: its virtual activations
+    /// stop serving before its claims lapse, since another silo may claim
+    /// their grains then. An advertisement left unanswered fences nothing;
+    /// the silo asks for it again with its renewals.
     #[builder(default = Duration::from_secs(30))]
     pub lease: Duration,
-    /// How often the silo renews its advertisements; shorter than the
-    /// lease, so a renewal or two may fail without losing it.
+    /// How often the silo renews its lease and advertises again; shorter
+    /// than the lease, so a renewal or two may fail without losing it.
     ///
     /// Directories keep a silo's claims for this long past its lease, at
     /// least, so a silo fenced once its lease went unconfirmed still holds
