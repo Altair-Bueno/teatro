@@ -13577,6 +13577,7 @@ macro_rules! conformance_tests {
             senders_waiting_for_a_place_to_a_draining_silo_lose_nothing,
             silos_drawing_the_same_call_ids_answer_each_other,
             claims_answered_while_the_spawner_is_full_are_not_lost,
+            outcomes_answered_while_the_spawner_is_full_are_not_lost,
             calls_refused_while_the_spawner_is_full_are_answered,
         );
         $crate::conformance_tests!(@executor $harness;
@@ -13584,6 +13585,7 @@ macro_rules! conformance_tests {
             grains_the_executor_has_no_room_for_are_activated_later,
             items_the_executor_has_no_room_for_are_delivered_later,
             outcomes_the_executor_has_no_room_for_arrive_later,
+            outcomes_reach_pinned_grains_without_a_task,
             calls_the_executor_has_no_room_for_are_answered_later,
             drains_return_although_the_executor_is_gone,
             drivers_queue_waiting_tasks_or_hand_them_back,
@@ -13643,8 +13645,6 @@ macro_rules! conformance_tests {
                 "open: an outcome frame reaches a grain that made no call (router lane 2 takes outcomes only under tokens it minted)",
             continuations_of_strangers_are_not_followed =>
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
-            outcomes_answered_while_the_spawner_is_full_are_not_lost =>
-                "open: an outcome leaves for its grain from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
             replies_to_other_silos_while_the_spawner_is_full_are_answered =>
                 "open: a reply to another silo leaves from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
             replayed_frames_run_once =>

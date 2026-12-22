@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::future::pending;
+use core::future::ready;
 use core::marker::PhantomData;
 use core::pin::pin;
 use core::time::Duration;
@@ -17,10 +18,20 @@ use futures_util::future::join_all;
 use futures_util::future::select;
 use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt as _;
+use teatro::Activation;
+use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Grain;
 use teatro::GrainId;
+use teatro::LocalCallInto;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::NoReply;
+use teatro::Outcome;
+use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Enlist;
+use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
@@ -67,15 +78,21 @@ use super::spawned_at_once;
 use super::steered_cluster;
 use super::tick;
 use crate::Binding;
+use crate::Boot;
 use crate::Capacity;
 use crate::Channels;
 use crate::Client;
 use crate::ClusterConfig;
 use crate::DrainConfig;
+use crate::Host;
 use crate::HostConfig;
 use crate::LocalDriver;
 use crate::LocalTask;
+use crate::Silo;
+use crate::SiloConfig;
 use crate::SpawnLocal;
+use crate::Standalone;
+use crate::local;
 
 /// How many tasks a [`Narrow`] binding queues.
 const ROOM: usize = 4;
@@ -281,6 +298,140 @@ pub async fn outcomes_the_executor_has_no_room_for_arrive_later<H: Harness>(bind
         "{} of {BURST} reported",
         reported().await
     );
+}
+
+/// A pinned grain that tells what it was called, and keeps what another
+/// call came to.
+#[teatro::interface(
+    name = "kit.namesake",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+)]
+trait NamesakeApi {
+    /// The grain's key.
+    fn name() -> u32;
+    #[outcome(Name)]
+    fn named(name: Result<u32, NoReply>);
+    /// The last outcome that came.
+    fn last_named() -> Option<Result<u32, NoReply>>;
+}
+
+impl Outcome<Name> for Named {
+    type Context = ();
+}
+
+impl From<((), Result<u32, NoReply>)> for Named {
+    fn from(((), name): ((), Result<u32, NoReply>)) -> Self {
+        Self { name }
+    }
+}
+
+#[derive(Debug, Default, Clone, LocalDispatch)]
+struct Namesake {
+    named: Option<Result<u32, NoReply>>,
+}
+
+impl Grain for Namesake {
+    type Interface = NamesakeApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Namesake {}
+
+impl<C: Activation<Interface = NamesakeApi>> LocalHandle<Name, C> for Namesake {
+    fn handle(&mut self, Name: Name, cx: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(*cx.id().key()))
+    }
+}
+
+impl<C> LocalHandle<Named, C> for Namesake {
+    fn handle(
+        &mut self,
+        Named { name }: Named,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.named = Some(name);
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalHandle<LastNamed, C> for Namesake {
+    fn handle(
+        &mut self,
+        LastNamed: LastNamed,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<Result<u32, NoReply>>, NoReply>> {
+        ready(Ok(self.named))
+    }
+}
+
+/// A standalone silo without a spawner, so that nothing on it ever starts a
+/// task to carry an outcome.
+struct Spawnless<B: Binding> {
+    binding: B,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
+    namesakes: Host<NamesakeApi, Self>,
+}
+
+impl<B: Binding> fmt::Debug for Spawnless<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Spawnless")
+    }
+}
+
+impl<B: Binding> Silo for Spawnless<B> {
+    type Binding = B;
+    type Cluster = Standalone;
+
+    fn binding(&self) -> &B {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+}
+
+crate::routes!(impl<B: Binding> Spawnless<B> {
+    SpawnApi<LocalTask> => spawner,
+    NamesakeApi => namesakes,
+});
+
+/// The outcome of a call reaches a pinned grain of the same silo although no
+/// task can carry it there, on a silo without a network too.
+pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H::Binding) {
+    let mut boot = Boot::new();
+    let silo: &'static Spawnless<H::Binding> = Box::leak(Box::new(Spawnless {
+        binding: binding.clone(),
+        config: SiloConfig::default(),
+        spawner: Host::nothing(),
+        namesakes: local::pin(
+            &mut boot,
+            HostConfig::default(),
+            [(1, Namesake::default()), (2, Namesake::default())],
+        ),
+    }));
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    let (named, asker) = (GrainId::new(1), GrainId::new(2));
+    let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
+        &mut Client::new(silo),
+        &named,
+        Name,
+        &asker,
+        (),
+    )
+    .await;
+    assert!(called.is_ok(), "the call was handed back");
+    let arrived = eventually(&binding, || async {
+        match Client::new(silo).request_local(&asker, LastNamed).await {
+            Ok(awaiting) => awaiting.reply().await == Ok(Some(Ok(1))),
+            Err(_) => false,
+        }
+    })
+    .await;
+    assert!(arrived, "the outcome never reached the grain");
 }
 
 /// More calls from another silo than the executor has room for at once are
