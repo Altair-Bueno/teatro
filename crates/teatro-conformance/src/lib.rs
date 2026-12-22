@@ -4328,12 +4328,16 @@ pub const UNANSWERED: u32 = 19;
 /// from its second claim until it is released.
 pub const REGAINED: u32 = 20;
 
+/// Key of the counter whose first claim a [`HeldDirectory`] refuses.
+pub const STALLED: u32 = 21;
+
 /// A [`KitDirectory`] that serves some counters badly when it has a
 /// [`SaveGate`], as a directory out of reach or serving requests side by side
 /// does:
 ///
-/// - claims of [`CLAIMED`], and those of [`UNANSWERED`] and [`REGAINED`] after
-///   the first, wait at the gate, telling it the key;
+/// - claims of [`CLAIMED`] and [`STALLED`], and those of [`UNANSWERED`] and
+///   [`REGAINED`] after the first, wait at the gate, telling it the key;
+/// - the first claim of [`STALLED`] is not made then, and gets no reply;
 /// - those of [`UNANSWERED`] then stand, but get no reply;
 /// - after that of [`REGAINED`] renewals get no reply, and do not renew, until
 ///   a release of the counter came;
@@ -4401,13 +4405,16 @@ where
         let again = counter.is_some_and(|counter| self.claimed.contains(&counter));
         self.claimed.extend(counter.filter(|_| !again));
         let waits = match counter {
-            Some(CLAIMED) => true,
+            Some(CLAIMED | STALLED) => true,
             Some(UNANSWERED | REGAINED) => again,
             Some(_) | None => false,
         };
         if let Some(counter) = counter.filter(|_| waits) {
             let _test_gone = B::Channels::try_send(&gate.entered, counter);
             let _released_or_gone = B::Channels::recv(&mut gate.release).await;
+        }
+        if counter == Some(STALLED) && !again {
+            return Err(NoReply);
         }
         let overtaken = self.overtaken.take_if(|_| counter == Some(OVERTAKEN));
         let answer = LocalHandle::handle(&mut self.directory, claim, cx).await;
@@ -10840,6 +10847,47 @@ pub async fn grains_claimed_twice_are_given_back<H: Harness>(binding: H::Binding
     assert!(freed.await, "a claim of the retired grain still stands");
 }
 
+/// The answer to a claim that a silo asked before its last one settles
+/// nothing: told late that its first claim failed, the silo still waits for
+/// the second, and holds the grain under that one.
+pub async fn answers_to_an_earlier_claim_settle_nothing<H: Harness>(binding: H::Binding) {
+    let renew_every = Duration::from_millis(10);
+    let ((left, silo, _running), (mut entering, release)) =
+        claiming_cluster::<H>(binding.clone(), renew_every, None);
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    let pause = RESPONSE_TIMEOUT / 10;
+    let first = ask::<_, CounterApi, _>(right, STALLED, Add(1)).await;
+    assert!(first.is_err(), "{first:?} without a claim");
+    let first_claim = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+    assert_eq!(first_claim, Some(STALLED));
+    binding.sleep(pause).await;
+    let later = async {
+        binding.sleep(pause).await;
+        let _first_claim_refused = <H::Binding as Binding>::Channels::try_send(&release, ());
+        let second_claim = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+        assert_eq!(second_claim, Some(STALLED));
+        binding.sleep(pause).await;
+        let granting = async {
+            binding.sleep(pause).await;
+            let _second_claim_granted = <H::Binding as Binding>::Channels::try_send(&release, ());
+        };
+        join(ask::<_, CounterApi, _>(right, STALLED, Add(1)), granting)
+            .await
+            .0
+    };
+    let (_second, third) = join(ask::<_, CounterApi, _>(right, STALLED, Add(1)), later).await;
+    assert!(third.is_ok(), "{third:?}");
+    for _ in 0..10 {
+        assert_eq!(
+            claims_as(left, LEFT, STALLED).await,
+            Ok(Err(Claimed(RIGHT))),
+            "another silo may claim a grain that runs"
+        );
+        binding.sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Have `right` claim `counter` once more while its fenced activation still
 /// runs a turn of `duration`, and hold that claim at the gate: nobody waits
 /// for the grain any more. Hands back the reply to that turn, which gets
@@ -13786,6 +13834,7 @@ macro_rules! conformance_tests {
             claims_answered_after_a_fence_are_made_again,
             grains_claimed_again_outlive_a_late_release,
             grains_claimed_twice_are_given_back,
+            answers_to_an_earlier_claim_settle_nothing,
             claims_granted_while_fenced_are_given_back,
             unanswered_claims_do_not_keep_a_grain_on_a_draining_silo,
             activations_ending_while_the_directory_is_asked_leave_no_claim,

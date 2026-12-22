@@ -1,0 +1,943 @@
+//! The activator against a directory and another silo, in every order of a
+//! few events: what the table of its slots promises holds after each.
+//!
+//! The directory follows the contract of
+//! [`conformance::directory`](crate::conformance::directory). Requests under
+//! way are served in any order, and answers arrive in any order, or as a
+//! failure although the request was served. Left out are a claim served after
+//! its own release whose answer never comes, which stands, and what a fenced
+//! activation still ending meets once its claim is released beside it: only
+//! activations never fenced are held to run under a claim.
+
+extern crate std;
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::task::Context;
+use core::task::Poll;
+use core::task::Waker;
+use core::time::Duration;
+
+use hashbrown::HashMap;
+use rstest::rstest;
+use teatro::system::ClaimNumber;
+
+use super::Activator;
+use super::Decide as _;
+use super::Drain;
+use super::DrainReport;
+use super::DrainReports;
+use super::Mode;
+use super::Plan;
+use super::Question;
+use super::Resolve;
+use super::Retired;
+use super::Seed;
+use super::Settled;
+use super::Settlement;
+use super::Slot;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
+use crate::binding::Silo;
+use crate::cluster::Cluster;
+use crate::cluster::Network;
+use crate::cluster::Standalone;
+use crate::config::Locating;
+use crate::config::SiloConfig;
+use crate::host::ChannelsOf;
+use crate::host::DeadlineReceiver;
+use crate::host::Done;
+use crate::host::Envelope;
+use crate::host::Finished;
+use crate::host::Host;
+use crate::host::Inbox;
+use crate::host::Resolution;
+use crate::host::Resolved;
+use crate::host::Sink;
+use crate::host::Standing;
+use crate::host::StandingSender;
+use crate::host::Stop;
+use crate::still::Still;
+
+#[teatro::interface(
+    name = "model.grain",
+    version = 1,
+    key = u8,
+    placement = teatro::Anywhere,
+)]
+trait ModelApi {}
+
+/// The only grain, and the two silos.
+const GRAIN: u8 = 0;
+const THIS: u8 = 1;
+const OTHER: u8 = 2;
+
+/// Where the clock stands: far enough from its origin for a question asked
+/// there to have waited too long.
+const NOW: Duration = Duration::from_secs(3_600);
+
+struct Wire;
+
+impl Cluster for Wire {
+    type Codec = Standalone;
+    type Buffer = Vec<u8>;
+    type Peer = u8;
+}
+
+struct Node {
+    binding: Still,
+    config: SiloConfig,
+    network: Network<Self>,
+}
+
+impl Silo for Node {
+    type Binding = Still;
+    type Cluster = Wire;
+
+    fn binding(&self) -> &Still {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        Some(&self.network)
+    }
+}
+
+type Wires = ChannelsOf<Node>;
+
+fn node() -> &'static Node {
+    let (alarm, _) = Wires::channel(Capacity::ONE);
+    let (landing, _) = Wires::channel(Capacity::ONE);
+    let (aside, _) = Wires::channel(Capacity::ONE);
+    let (overflow, _) = Wires::channel(Capacity::ONE);
+    Box::leak(Box::new(Node {
+        binding: Still(NOW),
+        config: SiloConfig::default(),
+        network: Network {
+            me: THIS,
+            codec: Standalone,
+            seed: crate::Seed::from_bytes([7; 16]),
+            frame_limit: 1,
+            max_forwards: 1,
+            fence_margin: Duration::ZERO,
+            fenced_retry: Duration::ZERO,
+            alarm,
+            links: Host::nothing(),
+            directory: Host::nothing(),
+            calls: Host::nothing(),
+            landing,
+            ingress: Host::nothing(),
+            aside,
+            overflow,
+        },
+    }))
+}
+
+/// What is under way to the directory. The lookup after a hand-over waits
+/// for its release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Claim(ClaimNumber),
+    Lookup(Question),
+    Release(ClaimNumber, Option<Question>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    /// A sender asks for the grain, with a message that may cross to another
+    /// silo or not, which matters in a drain only.
+    Asks {
+        crosses: bool,
+    },
+    /// The last question went unanswered for the response timeout.
+    TimesOut,
+    /// The directory serves a request.
+    Serves(Request),
+    /// The answer to a question arrives.
+    Answers(Question),
+    /// An answer is lost, and reported as a failure.
+    Loses(Question),
+    /// An idle activation closes its mailbox.
+    Closes(u64),
+    /// An activation ends, and its end is reported later.
+    Ends(u64),
+    Reports(u64),
+    OtherClaims,
+    OtherReleases,
+    Fence,
+    Renewal,
+    /// The claims of the fenced silo lapse in the directory.
+    Lapse,
+    Drain,
+    /// The spawner takes the next activation no more.
+    Refuses,
+}
+
+/// How often each event that nothing else brings about may happen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Budget {
+    asks: u8,
+    timeouts: u8,
+    losses: u8,
+    closes: u8,
+    claims: u8,
+    fences: u8,
+    drains: u8,
+    refusals: u8,
+}
+
+struct Activation {
+    generation: u64,
+    after: Option<u64>,
+    inbox: Option<Inbox<ModelApi, Node, u32>>,
+    fence: Option<DeadlineReceiver<Node>>,
+    fenced: bool,
+    _held: (Done<Node>, Stop<Node>, Option<Finished<Node>>),
+}
+
+/// A sender still waiting to hear where its message goes.
+struct Sender {
+    answer: Resolution<ModelApi, Node, u32>,
+    draining: bool,
+}
+
+struct World {
+    silo: &'static Node,
+    activator: Activator<ModelApi, Node, (), u32>,
+    _fences: StandingSender<Node>,
+    /// The silo holding the grain, and under which claim.
+    holder: Option<(u8, ClaimNumber)>,
+    requests: Vec<Request>,
+    answers: Vec<(Question, Settlement<u8>)>,
+    running: Vec<Activation>,
+    ended: Vec<u64>,
+    senders: Vec<Sender>,
+    reports: Option<DrainReports<ModelApi, Node, u32>>,
+    /// Messages taken in for the grain while it retired, and those of them
+    /// handed to the drain or given up.
+    taken_in: usize,
+    accounted: usize,
+    /// Senders of a draining silo dropped without an answer.
+    dropped: usize,
+    fenced: bool,
+    lapsed: bool,
+    refusing: bool,
+    left: Budget,
+}
+
+impl World {
+    fn new(silo: &'static Node, prefer_local: bool, left: Budget) -> Self {
+        let (fences, standings) = Wires::channel(Capacity::Unbounded);
+        let (starting, _) = Wires::channel(Capacity::ONE);
+        let locating = Locating {
+            locations: Capacity::Unbounded,
+            ttl: None,
+            prefer_local,
+        };
+        let mailbox = Capacity::from_const(8);
+        Self {
+            silo,
+            activator: Activator::new(
+                |_, _, _, _| (),
+                |_, _| true,
+                Mode::PerKey,
+                mailbox,
+                locating,
+                (standings, starting),
+            ),
+            _fences: fences,
+            holder: None,
+            requests: Vec::new(),
+            answers: Vec::new(),
+            running: Vec::new(),
+            ended: Vec::new(),
+            senders: Vec::new(),
+            reports: None,
+            taken_in: 0,
+            accounted: 0,
+            dropped: 0,
+            fenced: false,
+            lapsed: false,
+            refusing: false,
+            left,
+        }
+    }
+
+    /// Do what a turn of the activator does with its plan.
+    fn act(&mut self, plan: Plan<ModelApi, Node, u32>) {
+        match plan {
+            Plan::Done => {}
+            Plan::Claim(_, claim) => self.requests.push(Request::Claim(claim)),
+            Plan::Locate(_, question) => self.requests.push(Request::Lookup(question)),
+            Plan::Release(_, claim) => self.requests.push(Request::Release(claim, None)),
+            Plan::Hand(_, claim, question) => {
+                self.requests.push(Request::Release(claim, Some(question)));
+            }
+            Plan::Start(seed, active, _) if core::mem::take(&mut self.refusing) => {
+                if let Some((_, claim)) = self.activator.unstarted(self.silo, seed, active.claim) {
+                    self.requests.push(Request::Release(claim, None));
+                }
+            }
+            Plan::Start(seed, active, replies) => {
+                let Seed {
+                    inbox,
+                    lineage,
+                    previous,
+                    ..
+                } = seed;
+                self.running.push(Activation {
+                    generation: lineage.generation,
+                    after: previous
+                        .map(|previous| previous.generation)
+                        .filter(|after| self.running.iter().any(|it| it.generation == *after)),
+                    inbox: Some(inbox),
+                    fence: lineage.fence,
+                    fenced: false,
+                    _held: (lineage.done, lineage.stop, lineage.after),
+                });
+                self.activator
+                    .started(self.silo, GRAIN, active, &replies, None);
+            }
+        }
+        self.activator.settle_drain();
+    }
+
+    fn serve(&mut self, request: Request) {
+        let at = self
+            .requests
+            .iter()
+            .position(|under_way| *under_way == request);
+        self.requests.remove(at.unwrap());
+        match request {
+            Request::Claim(claim) => {
+                let settlement = match &mut self.holder {
+                    _ if self.lapsed => Settlement::Failed,
+                    Some((THIS, number)) => {
+                        *number = claim.max(*number);
+                        Settlement::Claimed
+                    }
+                    Some((other, _)) => Settlement::Held(*other),
+                    None => {
+                        self.holder = Some((THIS, claim));
+                        Settlement::Claimed
+                    }
+                };
+                self.answers.push((Question::Claim(claim), settlement));
+            }
+            Request::Lookup(question) => {
+                let settlement = match self.holder {
+                    Some((THIS, _)) => Settlement::Placed,
+                    Some((other, _)) => Settlement::Held(other),
+                    None => Settlement::Nowhere,
+                };
+                self.answers.push((question, settlement));
+            }
+            Request::Release(claim, then) => {
+                self.holder = self
+                    .holder
+                    .filter(|(silo, number)| *silo != THIS || *number > claim);
+                self.requests.extend(then.map(Request::Lookup));
+            }
+        }
+    }
+
+    fn answer(&mut self, question: Question, lost: bool) {
+        let at = self.answers.iter().position(|(of, _)| *of == question);
+        let (_, settlement) = self.answers.remove(at.unwrap());
+        let settlement = if lost { Settlement::Failed } else { settlement };
+        let settled = Settled {
+            key: GRAIN,
+            settlement,
+            question,
+        };
+        let plan = self.activator.decide(self.silo, settled);
+        self.act(plan);
+    }
+
+    fn end(&mut self, generation: u64) {
+        self.running.retain(|it| it.generation != generation);
+        for following in &mut self.running {
+            following.after = following.after.filter(|after| *after != generation);
+        }
+        self.ended.push(generation);
+    }
+
+    fn report(&mut self, generation: u64) {
+        self.ended.retain(|ended| *ended != generation);
+        let retired = Retired {
+            key: GRAIN,
+            generation,
+            unsaved: false,
+        };
+        let plan = self.activator.decide(self.silo, retired);
+        self.act(plan);
+    }
+
+    fn step(&mut self, event: Event) {
+        match event {
+            Event::Asks { crosses } => {
+                self.left.asks -= 1;
+                let (reply, answer) = Wires::channel(Capacity::ONE);
+                self.senders.push(Sender {
+                    answer,
+                    draining: self.activator.draining,
+                });
+                let resolve = Resolve {
+                    key: GRAIN,
+                    reply,
+                    fresh: false,
+                    crosses,
+                };
+                let plan = self.activator.decide(self.silo, resolve);
+                self.act(plan);
+            }
+            Event::TimesOut => {
+                self.left.timeouts -= 1;
+                if let Some(Slot::Pending { since, .. }) = self.activator.slots.get_mut(&GRAIN) {
+                    *since = Duration::ZERO;
+                }
+            }
+            Event::Serves(request) => self.serve(request),
+            Event::Answers(question) => self.answer(question, false),
+            Event::Loses(question) => {
+                self.left.losses -= 1;
+                self.answer(question, true);
+            }
+            Event::Closes(generation) => {
+                self.left.closes -= 1;
+                for closing in &mut self.running {
+                    if closing.generation == generation {
+                        closing.inbox = None;
+                    }
+                }
+            }
+            Event::Ends(generation) => self.end(generation),
+            Event::Reports(generation) => self.report(generation),
+            Event::OtherClaims => {
+                self.left.claims -= 1;
+                self.holder = Some((OTHER, ClaimNumber(1)));
+            }
+            Event::OtherReleases => self.holder = None,
+            Event::Fence => {
+                self.left.fences -= 1;
+                self.fenced = true;
+                self.activator.stand(self.silo, Standing::Fenced(NOW));
+            }
+            Event::Renewal => {
+                (self.fenced, self.lapsed) = (false, false);
+                self.activator.stand(self.silo, Standing::Renewed);
+            }
+            Event::Lapse => {
+                self.lapsed = true;
+                self.holder = self.holder.filter(|(silo, _)| *silo != THIS);
+            }
+            Event::Drain => {
+                self.left.drains -= 1;
+                let (done, _) = Wires::channel(Capacity::ONE);
+                let (report, reports) = Wires::channel(Capacity::Unbounded);
+                self.reports = Some(reports);
+                let plan = self.activator.decide(self.silo, Drain { done, report });
+                self.act(plan);
+            }
+            Event::Refuses => {
+                self.left.refusals -= 1;
+                self.refusing = true;
+            }
+        }
+        self.listen();
+    }
+
+    /// Let activations hear of fences, senders of their answers, and the
+    /// drain of what it must hand on.
+    fn listen(&mut self) {
+        for activation in &mut self.running {
+            let fence = activation.fence.as_mut();
+            activation.fenced |= fence.is_some_and(|fence| Wires::try_recv(fence).is_some());
+        }
+        let cx = &mut Context::from_waker(Waker::noop());
+        self.senders.retain_mut(|sender| {
+            let answer = match Wires::poll_recv(&mut sender.answer, cx) {
+                Poll::Pending => return true,
+                Poll::Ready(answer) => answer,
+            };
+            match answer {
+                Some(Resolved::Local(parking, _)) if sender.draining => {
+                    let message = Envelope::new(GRAIN, 0, Sink::nobody(), None);
+                    let sent = Wires::try_send(&parking, message);
+                    self.taken_in += usize::from(sent.is_ok());
+                }
+                Some(_) => {}
+                None => self.dropped += usize::from(sender.draining),
+            }
+            false
+        });
+        let mut handed = core::mem::take(&mut self.activator.abandoned);
+        while let Some(DrainReport::Parked(_, inbox)) =
+            self.reports.as_mut().and_then(Wires::try_recv)
+        {
+            handed.push(inbox);
+        }
+        for mut inbox in handed {
+            while Wires::try_recv(&mut inbox).is_some() {
+                self.accounted += 1;
+            }
+        }
+    }
+
+    /// What may happen next.
+    fn events(&self) -> Vec<Event> {
+        let left = self.left;
+        let mut events = Vec::new();
+        if left.asks > 0 {
+            events.push(Event::Asks { crosses: false });
+            if self.activator.draining {
+                events.push(Event::Asks { crosses: true });
+            }
+        }
+        let waiting = matches!(
+            self.activator.slots.get(&GRAIN),
+            Some(Slot::Pending { since, .. }) if !since.is_zero()
+        );
+        if left.timeouts > 0 && waiting {
+            events.push(Event::TimesOut);
+        }
+        events.extend(self.requests.iter().copied().map(Event::Serves));
+        for (question, settlement) in &self.answers {
+            events.push(Event::Answers(*question));
+            if left.losses > 0 && *settlement != Settlement::Failed {
+                events.push(Event::Loses(*question));
+            }
+        }
+        for it in self.running.iter().filter(|it| it.after.is_none()) {
+            let open = it.inbox.is_some() && !it.fenced && !self.activator.draining;
+            if !open {
+                events.push(Event::Ends(it.generation));
+            } else if left.closes > 0 {
+                events.push(Event::Closes(it.generation));
+            }
+        }
+        events.extend(self.ended.iter().copied().map(Event::Reports));
+        match self.holder {
+            None if left.claims > 0 => events.push(Event::OtherClaims),
+            Some((OTHER, _)) => events.push(Event::OtherReleases),
+            Some(_) | None => {}
+        }
+        if self.fenced {
+            events.push(Event::Renewal);
+            if !self.lapsed {
+                events.push(Event::Lapse);
+            }
+        } else if left.fences > 0 {
+            events.push(Event::Fence);
+        }
+        if left.drains > 0 {
+            events.push(Event::Drain);
+        }
+        if left.refusals > 0 && !self.refusing {
+            events.push(Event::Refuses);
+        }
+        events
+    }
+
+    /// The highest claim the slot of the grain covers.
+    fn covered(&self) -> Option<ClaimNumber> {
+        match self.activator.slots.get(&GRAIN) {
+            Some(Slot::Active(active)) => active.claim,
+            Some(Slot::Pending { claim, .. }) => *claim,
+            Some(Slot::Elsewhere { .. }) | None => None,
+        }
+    }
+
+    /// The claim of this silo that stands.
+    fn claim(&self) -> Option<ClaimNumber> {
+        self.holder
+            .and_then(|(silo, claim)| (silo == THIS).then_some(claim))
+    }
+
+    /// What is wrong now.
+    fn wrong(&self) -> Option<&'static str> {
+        let mut serving = self.running.iter().filter(|it| !it.fenced);
+        let claim = self.claim();
+        if claim.is_none() && serving.clone().next().is_some() {
+            return Some("an activation runs without a claim");
+        }
+        let begun = serving.by_ref().filter(|it| it.after.is_none()).count();
+        if begun > 1 {
+            return Some("two activations run");
+        }
+        let covered = claim.is_none_or(|claim| {
+            self.covered() >= Some(claim)
+                || self
+                    .requests
+                    .iter()
+                    .any(|request| matches!(request, Request::Release(upto, _) if *upto >= claim))
+                || self
+                    .answers
+                    .iter()
+                    .any(|(question, _)| *question == Question::Claim(claim))
+        });
+        if !covered {
+            return Some("nobody will give a claim back");
+        }
+        if self.dropped > 0 {
+            return Some("a sender of a draining silo was dropped");
+        }
+        None
+    }
+
+    /// Deliver everything and end every activation, and tell what is wrong
+    /// then.
+    fn finish(mut self) -> Option<&'static str> {
+        loop {
+            if let Some(request) = self.requests.first().copied() {
+                self.serve(request);
+            } else if let Some((question, _)) = self.answers.first() {
+                self.answer(*question, false);
+            } else if let Some(generation) = self.ended.first().copied() {
+                self.report(generation);
+            } else if let Some(first) = self.running.iter().find(|it| it.after.is_none()) {
+                self.end(first.generation);
+            } else {
+                break;
+            }
+            self.listen();
+        }
+        if self.holder.is_some_and(|(silo, _)| silo == THIS) {
+            return Some("a claim stands in the end");
+        }
+        if self.accounted < self.taken_in {
+            return Some("a message taken in vanished");
+        }
+        if matches!(
+            self.activator.slots.get(&GRAIN),
+            Some(Slot::Active(_) | Slot::Pending { .. })
+        ) {
+            return Some("a slot waits for nothing");
+        }
+        if self.activator.draining && self.activator.drained.is_some() {
+            return Some("the drain never ends");
+        }
+        self.wrong()
+    }
+
+    /// Everything the rest of an order depends on. Of the numbers of
+    /// questions and activations only their order matters, so each stands
+    /// for how many lower ones are left.
+    fn state(&self) -> State {
+        let slot = self.activator.slots.get(&GRAIN);
+        let (question, claim) = match slot {
+            Some(Slot::Pending {
+                question, claim, ..
+            }) => (Some(*question), *claim),
+            Some(Slot::Active(active)) => (None, active.claim),
+            Some(Slot::Elsewhere { .. }) | None => (None, None),
+        };
+        let mut asked: Vec<u64> = self.requests.iter().flat_map(Request::numbers).collect();
+        asked.extend(self.answers.iter().map(|(question, _)| question.number()));
+        asked.extend(question.map(Question::number));
+        asked.extend(claim.into_iter().chain(self.claim()).map(|claim| claim.0));
+        asked.sort_unstable();
+        asked.dedup();
+        let rank = |number: u64| asked.partition_point(|lower| *lower < number);
+        let of = |question: Question| {
+            let claims = matches!(question, Question::Claim(_));
+            (claims, rank(question.number()))
+        };
+        let previous = match slot {
+            Some(Slot::Pending { previous, .. }) => previous.as_ref(),
+            Some(Slot::Active(active)) => Some(active),
+            Some(Slot::Elsewhere { .. }) | None => None,
+        };
+        let held = previous.map(|it| it.generation);
+        let mut known: Vec<u64> = self.running.iter().map(|it| it.generation).collect();
+        known.extend(self.ended.iter().copied().chain(held));
+        known.sort_unstable();
+        known.dedup();
+        let age = |generation: u64| known.partition_point(|older| *older < generation);
+        let waits = match slot {
+            Some(Slot::Pending {
+                parked,
+                since,
+                fenced,
+                ..
+            }) => (1, parked.len(), since.is_zero(), *fenced),
+            Some(Slot::Active(active)) => (
+                2,
+                active.waiting.len(),
+                active.parking.is_some(),
+                active.fenced,
+            ),
+            Some(Slot::Elsewhere { .. }) => (3, 0, false, false),
+            None => (0, 0, false, false),
+        };
+        let mut requests: Vec<_> = self
+            .requests
+            .iter()
+            .map(|request| match *request {
+                Request::Claim(claim) => (0, rank(claim.0), None),
+                Request::Lookup(question) => (1, rank(question.number()), None),
+                Request::Release(claim, then) => (2, rank(claim.0), then.map(of)),
+            })
+            .collect();
+        requests.sort_unstable();
+        let mut answers: Vec<_> = self
+            .answers
+            .iter()
+            .map(|(question, settlement)| (of(*question), told(settlement)))
+            .collect();
+        answers.sort_unstable();
+        State {
+            waits,
+            settles: (question.map(of), claim.map(|claim| rank(claim.0))),
+            held: held.map(age),
+            requests,
+            answers,
+            running: self
+                .running
+                .iter()
+                .map(|it| {
+                    let after = it.after.map(age);
+                    (age(it.generation), after, it.inbox.is_some(), it.fenced)
+                })
+                .collect(),
+            ended: self.ended.iter().copied().map(age).collect(),
+            holder: self.holder.map(|(silo, claim)| {
+                let number = if silo == THIS { rank(claim.0) } else { 0 };
+                (silo, number)
+            }),
+            flags: [
+                self.activator.draining,
+                self.activator.drained.is_some(),
+                self.fenced,
+                self.lapsed,
+                self.refusing,
+            ],
+            owed: (
+                self.taken_in - self.accounted,
+                self.senders.len(),
+                self.senders.iter().filter(|it| it.draining).count(),
+            ),
+            left: self.left,
+        }
+    }
+}
+
+/// A number for each kind of answer.
+const fn told(settlement: &Settlement<u8>) -> u8 {
+    match settlement {
+        Settlement::Claimed => 0,
+        Settlement::Placed => 1,
+        Settlement::Held(_) => 2,
+        Settlement::Nowhere => 3,
+        Settlement::Draining => 4,
+        Settlement::Failed => 5,
+    }
+}
+
+/// See [`World::state`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct State {
+    /// What the slot is, how many wait in it, and two flags of its own.
+    waits: (u8, usize, bool, bool),
+    settles: (Option<Asked>, Option<usize>),
+    held: Option<usize>,
+    requests: Vec<(u8, usize, Option<Asked>)>,
+    answers: Vec<(Asked, u8)>,
+    running: Vec<(usize, Option<usize>, bool, bool)>,
+    ended: Vec<usize>,
+    holder: Option<(u8, usize)>,
+    flags: [bool; 5],
+    /// Messages not accounted for, senders waiting, and those of a drain.
+    owed: (usize, usize, usize),
+    left: Budget,
+}
+
+/// Whether a question is a claim, and its place among those left.
+type Asked = (bool, usize);
+
+impl Question {
+    const fn number(self) -> u64 {
+        match self {
+            Self::Claim(ClaimNumber(number)) | Self::Lookup(number) => number,
+        }
+    }
+}
+
+impl Request {
+    /// The numbers it names.
+    fn numbers(&self) -> impl Iterator<Item = u64> + use<> {
+        let (number, then) = match *self {
+            Self::Claim(claim) => (claim.0, None),
+            Self::Lookup(question) => (question.number(), None),
+            Self::Release(claim, then) => (claim.0, then),
+        };
+        [Some(number), then.map(Question::number)]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// `events`, one to a line.
+fn listed(events: &[Event]) -> String {
+    let lines: Vec<_> = events.iter().map(|it| format!("\n  {it:?}")).collect();
+    lines.concat()
+}
+
+/// Runs every order of the events a budget allows, each until nothing can
+/// happen any more, checking after each event, and wherever nothing is under
+/// way also what is left once every activation ended. From a state seen
+/// before, an order goes on as from there.
+struct Explorer {
+    silo: &'static Node,
+    prefer_local: bool,
+    budget: Budget,
+    /// How many orders lead on from each state.
+    seen: HashMap<State, u64>,
+    /// The order being run.
+    events: Vec<Event>,
+}
+
+impl Explorer {
+    fn new(prefer_local: bool, budget: Budget) -> Self {
+        Self {
+            silo: node(),
+            prefer_local,
+            budget,
+            seen: HashMap::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// The world the events so far lead to.
+    fn world(&self) -> World {
+        let mut world = World::new(self.silo, self.prefer_local, self.budget);
+        for event in &self.events {
+            world.step(*event);
+        }
+        world
+    }
+
+    /// Run every order that goes on from `world`, to which the events so far
+    /// lead. Tells how many there are, or what is wrong in the first that
+    /// fails, with its events.
+    fn explore(&mut self, world: World) -> Result<u64, String> {
+        if let Some(wrong) = world.wrong() {
+            return Err(format!("{wrong} after{}", listed(&self.events)));
+        }
+        let state = world.state();
+        if let Some(orders) = self.seen.get(&state) {
+            return Ok(*orders);
+        }
+        let quiet = world.requests.is_empty() && world.answers.is_empty() && world.ended.is_empty();
+        let next = world.events();
+        let mut world = Some(world);
+        if quiet && let Some(wrong) = world.take().and_then(World::finish) {
+            let events = listed(&self.events);
+            return Err(format!("{wrong} once all activations ended after{events}"));
+        }
+        let mut orders = u64::from(next.is_empty());
+        for event in next {
+            let mut following = world.take().unwrap_or_else(|| self.world());
+            following.step(event);
+            self.events.push(event);
+            orders += self.explore(following)?;
+            self.events.pop();
+        }
+        self.seen.insert(state, orders);
+        Ok(orders)
+    }
+}
+
+#[rstest]
+#[case::serving(Budget { asks: 3, timeouts: 2, losses: 1, claims: 1, ..Budget::default() })]
+#[case::retiring(Budget { asks: 3, timeouts: 1, closes: 2, claims: 1, refusals: 1, ..Budget::default() })]
+#[case::fenced(Budget { asks: 3, timeouts: 1, fences: 2, claims: 1, ..Budget::default() })]
+#[case::draining(Budget { asks: 4, timeouts: 1, losses: 1, drains: 1, claims: 1, ..Budget::default() })]
+#[case::fenced_and_draining(Budget { asks: 3, timeouts: 1, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
+fn every_order_keeps_one_claim_for_one_activation(
+    #[case] budget: Budget,
+    #[values(true, false)] prefer_local: bool,
+) {
+    let mut explorer = Explorer::new(prefer_local, budget);
+    let world = explorer.world();
+    match explorer.explore(world) {
+        Ok(orders) => {
+            let states = explorer.seen.len();
+            std::eprintln!("{orders} orders through {states} states");
+        }
+        Err(wrong) => panic!("{wrong}"),
+    }
+}
+
+/// Take `events` one by one, checking after each.
+fn take(prefer_local: bool, budget: Budget, events: &[Event]) -> World {
+    let mut world = World::new(node(), prefer_local, budget);
+    for event in events {
+        world.step(*event);
+        assert_eq!(world.wrong(), None, "after {event:?}");
+    }
+    world
+}
+
+/// A draining silo stops waiting for a claim, hands the grain over, and only
+/// then the claim lands and is answered: nothing waits for it, so it is given
+/// back.
+#[test]
+fn claims_that_land_after_a_hand_over_are_given_back() {
+    let budget = Budget {
+        asks: 2,
+        timeouts: 1,
+        drains: 1,
+        ..Budget::default()
+    };
+    let claim = ClaimNumber(1);
+    let (lookup, next) = (Question::Lookup(2), Question::Lookup(3));
+    let events = [
+        Event::Asks { crosses: false },
+        Event::TimesOut,
+        Event::Drain,
+        Event::Asks { crosses: false },
+        Event::Serves(Request::Lookup(lookup)),
+        Event::Answers(lookup),
+        Event::Serves(Request::Release(claim, Some(next))),
+        Event::Serves(Request::Claim(claim)),
+        Event::Answers(Question::Claim(claim)),
+    ];
+    let world = take(true, budget, &events);
+    assert!(world.requests.contains(&Request::Release(claim, None)));
+    assert_eq!(world.finish(), None);
+}
+
+/// The last claim finds the grain on another silo, which lets go of it before
+/// an earlier claim is served: that one is granted, and given back although
+/// the last answer names another holder.
+#[test]
+fn claims_granted_after_a_later_one_was_refused_are_given_back() {
+    let budget = Budget {
+        asks: 2,
+        timeouts: 1,
+        claims: 1,
+        ..Budget::default()
+    };
+    let (first, last) = (ClaimNumber(1), ClaimNumber(2));
+    let events = [
+        Event::OtherClaims,
+        Event::Asks { crosses: false },
+        Event::TimesOut,
+        Event::Asks { crosses: false },
+        Event::Serves(Request::Claim(last)),
+        Event::OtherReleases,
+        Event::Serves(Request::Claim(first)),
+        Event::Answers(Question::Claim(first)),
+        Event::Answers(Question::Claim(last)),
+    ];
+    let world = take(true, budget, &events);
+    assert_eq!(world.requests, [Request::Release(last, None)]);
+    assert_eq!(world.finish(), None);
+}

@@ -28,6 +28,7 @@ tracing = { workspace = true, features = ["attributes"], optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
+rstest = { workspace = true }
 teatro-tokio = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }

@@ -162,6 +162,7 @@ pub use activator::DrainReports;
 pub use activator::Evict;
 pub use activator::Fence;
 pub use activator::Overdue;
+pub use activator::Question;
 pub use activator::Relocated;
 pub use activator::Resolve;
 pub use activator::Retired;

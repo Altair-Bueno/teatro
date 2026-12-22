@@ -4176,6 +4176,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "opentelemetry",
  "opentelemetry_sdk",
+ "rstest",
  "serde",
  "siphasher",
  "teatro",
