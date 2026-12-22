@@ -1,0 +1,318 @@
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::fmt;
+use core::future::Future;
+use core::future::ready;
+use core::time::Duration;
+
+use hashbrown::HashMap;
+use jsonwebtoken::Algorithm;
+use jsonwebtoken::DecodingKey;
+use jsonwebtoken::Validation;
+use serde::de::DeserializeOwned;
+use serde_json::Map;
+use serde_json::Value;
+use teatro::Clock;
+use teatro::Dispatch;
+use teatro::Grain;
+use teatro::Pinned;
+use teatro::Query;
+use teatro::runtime::Encode;
+use teatro_silo::FrameSize;
+use teatro_silo::encode_growing;
+
+use crate::authorize::Grant;
+use crate::identity::Attributes;
+use crate::identity::Authenticate;
+use crate::identity::AuthenticateApi;
+use crate::identity::Credentials;
+use crate::identity::Identity;
+use crate::identity::Refused;
+use crate::identity::Scheme;
+use crate::identity::Subject;
+
+/// A key tokens may be signed with.
+#[derive(Clone)]
+pub struct TokenKey {
+    /// The `kid` a token's header names for this key, or `None` for a key
+    /// tried on tokens that name none.
+    pub id: Option<String>,
+    /// The algorithm tokens signed with it must declare.
+    pub algorithm: Algorithm,
+    /// The key that verifies their signatures.
+    pub key: DecodingKey,
+}
+
+impl fmt::Debug for TokenKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenKey")
+            .field("id", &self.id)
+            .field("algorithm", &self.algorithm)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Turns a claim's JSON value into an attribute value, given how large
+/// it may be.
+type Encoder = Arc<dyn Fn(&Value, FrameSize) -> Option<Vec<u8>> + Send + Sync>;
+
+/// A claim of a token that becomes an attribute of its subject.
+#[derive(Clone)]
+pub struct ClaimAttribute {
+    /// The claim.
+    pub claim: String,
+    /// The attribute it becomes.
+    pub attribute: Vec<u8>,
+    encode: Encoder,
+}
+
+impl fmt::Debug for ClaimAttribute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClaimAttribute")
+            .field("claim", &self.claim)
+            .field("attribute", &self.attribute)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClaimAttribute {
+    /// Claim `claim`, read as a `T` and encoded in `codec`, becomes
+    /// attribute `attribute`: what a
+    /// [`KeyRule::EqualsAttribute`](crate::KeyRule::EqualsAttribute) needs
+    /// when `T` is the key of an interface and `codec` the one its exports
+    /// use. A claim that is not a `T` gives no attribute.
+    #[must_use]
+    pub fn encoded<T, D>(claim: impl Into<String>, attribute: impl Into<Vec<u8>>, codec: D) -> Self
+    where
+        T: DeserializeOwned,
+        D: Encode<T> + Send + Sync + 'static,
+    {
+        Self {
+            claim: claim.into(),
+            attribute: attribute.into(),
+            encode: Arc::new(move |value, size: FrameSize| {
+                let value = T::deserialize(value).ok()?;
+                encode_growing(size.first, size.limit, |buffer| {
+                    codec.encode(&value, buffer)
+                })
+                .ok()
+            }),
+        }
+    }
+
+    /// Claim `claim`, a string, becomes attribute `attribute` as its UTF-8
+    /// bytes. A claim that is not a string gives no attribute.
+    #[must_use]
+    pub fn text(claim: impl Into<String>, attribute: impl Into<Vec<u8>>) -> Self {
+        Self {
+            claim: claim.into(),
+            attribute: attribute.into(),
+            encode: Arc::new(|value, size: FrameSize| {
+                let text = value.as_str()?;
+                (text.len() <= size.limit).then(|| text.as_bytes().to_vec())
+            }),
+        }
+    }
+}
+
+/// What each scope of a token grants: built in Rust, with the typed
+/// fingerprints of [`Grant`].
+///
+/// ```ignore
+/// let grants = GrantTable::new().scope(
+///     "hvac.device:switch",
+///     Grant::call::<DeviceApi, Switch>(KeyRule::EqualsAttribute(b"device".to_vec())),
+/// );
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantTable(HashMap<String, Vec<Grant>>);
+
+impl GrantTable {
+    /// A table granting nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Also let scope `scope` grant `grant`.
+    #[must_use]
+    pub fn scope(mut self, scope: impl Into<String>, grant: Grant) -> Self {
+        self.0.entry(scope.into()).or_default().push(grant);
+        self
+    }
+
+    /// What the scopes `scopes` grant together.
+    pub fn grants<'a>(
+        &'a self,
+        scopes: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = &'a Grant> {
+        scopes
+            .into_iter()
+            .filter_map(|scope| self.0.get(scope))
+            .flatten()
+    }
+}
+
+/// Settings of a [`TokenAuthenticator`]: which keys, issuers and audiences
+/// it accepts, and how a token's claims become a subject.
+#[derive(Debug, Clone, bon::Builder)]
+pub struct TokenAuthenticatorConfig {
+    /// The keys tokens may be signed with. A token is checked against the
+    /// key its header's `kid` names, or against those without an id when it
+    /// names none.
+    #[builder(default)]
+    pub keys: Vec<TokenKey>,
+    /// The issuers whose tokens are accepted, as their `iss`. With none,
+    /// every token is refused.
+    #[builder(default)]
+    pub issuers: Vec<String>,
+    /// The audiences a token must name one of in its `aud`. With none,
+    /// every token is refused.
+    #[builder(default)]
+    pub audiences: Vec<String>,
+    /// How far the border's clock may be behind or ahead of the issuer's
+    /// when checking `exp` and `nbf`. A token stays good until `exp` plus
+    /// this.
+    #[builder(default = Duration::from_secs(60))]
+    pub leeway: Duration,
+    /// The claim whose string value is the subject's identity.
+    #[builder(default = String::from("sub"))]
+    pub identity_claim: String,
+    /// The claim listing the token's scopes: a string of scopes separated
+    /// by spaces, or an array of strings.
+    #[builder(default = String::from("scope"))]
+    pub scope_claim: String,
+    /// The claims that become attributes of the subject.
+    #[builder(default)]
+    pub attributes: Vec<ClaimAttribute>,
+    /// How large an attribute value a claim may give, in bytes, and the
+    /// size of the first buffer tried for one; a longer one gives no
+    /// attribute.
+    #[builder(default = FrameSize { first: 16, limit: 1024 })]
+    pub attribute_size: FrameSize,
+    /// What each scope grants.
+    #[builder(default)]
+    pub grants: GrantTable,
+}
+
+/// The authentication plug for JSON Web Tokens: it verifies a bearer
+/// token's signature with the keys of its config, checks its `iss`, `aud`,
+/// `exp` and `nbf`, the last two against the silo's clock, and maps its
+/// claims to the subject: the identity, attributes, and the grants of its
+/// scopes, which [`GrantsFromSubject`](crate::GrantsFromSubject) then
+/// enforces. The subject's [`renew_after`](Subject::renew_after) is the
+/// time left until `exp`, plus the leeway.
+///
+/// It is pinned with its config, and reads the time from the silo's
+/// [`Clock`], whose instant must convert into the time since the Unix
+/// epoch.
+#[derive(Debug, Dispatch)]
+pub struct TokenAuthenticator {
+    config: TokenAuthenticatorConfig,
+}
+
+impl Grain for TokenAuthenticator {
+    type Interface = AuthenticateApi;
+    type Error = Infallible;
+}
+
+impl Pinned for TokenAuthenticator {}
+
+impl TokenAuthenticator {
+    /// An authenticator with `config`.
+    #[must_use]
+    pub const fn new(config: TokenAuthenticatorConfig) -> Self {
+        Self { config }
+    }
+
+    /// The subject `credentials` establish at `now`, the time since the
+    /// Unix epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the credentials are not a bearer token this
+    /// authenticator accepts at `now`.
+    pub fn subject(&self, credentials: &Credentials, now: Duration) -> Result<Subject, Refused> {
+        if self.config.leeway < Duration::MAX {
+            let _ = (credentials, now);
+            return Err(Refused);
+        }
+        if credentials.scheme != Scheme::Bearer {
+            return Err(Refused);
+        }
+        let config = &self.config;
+        if config.issuers.is_empty() || config.audiences.is_empty() {
+            return Err(Refused);
+        }
+        let token = credentials.presented.as_slice();
+        let header = jsonwebtoken::decode_header(token).map_err(|_| Refused)?;
+        let key = config
+            .keys
+            .iter()
+            .find(|key| key.id == header.kid && key.algorithm == header.alg)
+            .ok_or(Refused)?;
+        let mut validation = Validation::new(key.algorithm);
+        validation.validate_exp = false;
+        validation.validate_nbf = false;
+        validation.leeway = 0;
+        validation.set_issuer(&config.issuers);
+        validation.set_audience(&config.audiences);
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+        let claims = jsonwebtoken::decode::<Map<String, Value>>(token, &key.key, &validation)
+            .map_err(|_| Refused)?
+            .claims;
+        let seconds = |claim: &str| {
+            claims
+                .get(claim)
+                .and_then(Value::as_u64)
+                .map(Duration::from_secs)
+        };
+        let good_until = seconds("exp").ok_or(Refused)?.saturating_add(config.leeway);
+        if now >= good_until {
+            return Err(Refused);
+        }
+        if seconds("nbf").is_some_and(|nbf| nbf > now.saturating_add(config.leeway)) {
+            return Err(Refused);
+        }
+        let identity = claims
+            .get(&config.identity_claim)
+            .and_then(Value::as_str)
+            .ok_or(Refused)?;
+        let attributes = config
+            .attributes
+            .iter()
+            .filter_map(|wanted| {
+                let value = claims.get(&wanted.claim)?;
+                let encoded = (wanted.encode)(value, config.attribute_size)?;
+                Some((wanted.attribute.clone(), encoded))
+            })
+            .collect();
+        let scopes: Vec<&str> = match claims.get(&config.scope_claim) {
+            Some(Value::String(scopes)) => scopes.split(' ').collect(),
+            Some(Value::Array(scopes)) => scopes.iter().filter_map(Value::as_str).collect(),
+            Some(_) | None => Vec::new(),
+        };
+        Ok(Subject {
+            identity: Identity(identity.as_bytes().to_vec()),
+            attributes: Attributes(attributes),
+            grants: Some(config.grants.grants(scopes).cloned().collect()),
+            revision: seconds("iat").map_or(0, |iat| iat.as_secs()),
+            renew_after: Some(good_until.saturating_sub(now)),
+        })
+    }
+}
+
+impl<C> Query<Authenticate, C> for TokenAuthenticator
+where
+    C: Clock<Instant: Into<Duration>> + Send,
+{
+    fn query(
+        &self,
+        msg: Authenticate,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+        ready(Ok(self.subject(&msg.credentials, cx.now().into())))
+    }
+}

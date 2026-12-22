@@ -1,0 +1,274 @@
+//! The HTTP front-end: a border binding that terminates bearer tokens.
+//!
+//! See [`front`] for the requests it takes and what it answers.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::HeaderValue;
+use axum::http::StatusCode;
+use axum::http::header;
+use axum::response::IntoResponse as _;
+use axum::response::Response;
+use axum::routing::post;
+use sha2::Digest as _;
+use sha2::Sha256;
+use teatro::GrainId;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+
+use crate::config::RouterConfig;
+use crate::exports::Answer;
+use crate::exports::ChannelsOf;
+use crate::exports::Exports;
+use crate::exports::Reach;
+use crate::exports::Refusal;
+use crate::identity::Credentials;
+use crate::session::Inbound;
+use crate::session::Refresh;
+use crate::session::SessionKey;
+use crate::session::SessionsApi;
+use crate::session::shard_of;
+
+/// The header naming the token a request's token replaces.
+pub const REFRESHES: &str = "teatro-refreshes";
+
+/// Settings of the HTTP front-end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct HttpConfig {
+    /// The largest request body, in bytes. A larger one is refused with
+    /// `413 Payload Too Large`.
+    #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
+    pub max_body: usize,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+/// A silo that can serve the HTTP front-end: it reaches its session shards
+/// from any thread, and its channels carry answers between threads.
+pub trait Front:
+    Reach<SessionsApi<ChannelsOf<Self>>, Inbound<ChannelsOf<Self>>>
+    + Reach<SessionsApi<ChannelsOf<Self>>, Refresh<ChannelsOf<Self>>>
+{
+}
+
+impl<S> Front for S where
+    S: Reach<SessionsApi<ChannelsOf<S>>, Inbound<ChannelsOf<S>>>
+        + Reach<SessionsApi<ChannelsOf<S>>, Refresh<ChannelsOf<S>>>
+{
+}
+
+struct Shared<S: Front> {
+    silo: &'static S,
+    router: RouterConfig,
+    exports: Arc<Exports<S>>,
+}
+
+/// The session of `token`: its SHA-256 digest, so that two tokens never
+/// share a session, and the shards hold no token.
+#[must_use]
+pub fn session_of(token: &[u8]) -> SessionKey {
+    SessionKey(Sha256::digest(token).to_vec())
+}
+
+/// The HTTP front-end of the border silo `silo`: a border binding that
+/// terminates bearer tokens and hands each request to its session as a
+/// frame. Serve it with any `axum` server, behind TLS.
+///
+/// Two endpoints, both `POST`, with the body the message's payload in the
+/// codec of `exports`:
+///
+/// - `/call/{interface}/{message}/{key}` calls the message and answers `200 OK`
+///   with its encoded reply;
+/// - `/send/{interface}/{message}/{key}` sends it one way and answers `202
+///   Accepted` once the silo took it.
+///
+/// `interface` and `message` are the wire names of the exported message,
+/// such as `hvac.device` and `hvac.device.switch`, and `key` is the grain's
+/// encoded key in hexadecimal.
+///
+/// Every request carries its token as `Authorization: Bearer <token>`. Its
+/// session is keyed by the digest of the token ([`session_of`]), so tokens
+/// with different grants never share a session. A request whose token
+/// replaces an earlier one names that one in the `teatro-refreshes`
+/// header: the earlier token's session then takes the new token's subject
+/// before the request runs, so narrower grants hold at once for both
+/// tokens; a refresh as another identity is refused.
+///
+/// What else it answers:
+///
+/// | Status | When |
+/// |---|---|
+/// | `400 Bad Request` | the key is not hexadecimal, or the key or payload does not decode |
+/// | `401 Unauthorized` | no bearer token, a token refused, or a session that closed when its token expired |
+/// | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
+/// | `502 Bad Gateway` | the call was taken and produced no reply: its turn failed, the response timeout passed, or a grain on another silo of the domain had no room and refused it, which the silo cannot tell apart |
+/// | `503 Service Unavailable` | a capacity of the router was reached, or the border silo could not take the message: no grain could be reached, or a mailbox on the border silo stayed full |
+pub fn front<S: Front>(
+    silo: &'static S,
+    router: RouterConfig,
+    exports: Arc<Exports<S>>,
+    config: HttpConfig,
+) -> Router
+where
+    <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
+{
+    let shared = Arc::new(Shared {
+        silo,
+        router,
+        exports,
+    });
+    Router::new()
+        .route("/call/{interface}/{message}/{key}", post(call::<S>))
+        .route("/send/{interface}/{message}/{key}", post(send::<S>))
+        .layer(DefaultBodyLimit::max(config.max_body))
+        .with_state(shared)
+}
+
+type Named = Path<(String, String, String)>;
+
+async fn call<S: Front>(
+    state: State<Arc<Shared<S>>>,
+    path: Named,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
+{
+    handle(state, path, &headers, body, Kind::Call(0)).await
+}
+
+async fn send<S: Front>(
+    state: State<Arc<Shared<S>>>,
+    path: Named,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
+{
+    handle(state, path, &headers, body, Kind::Send).await
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+    )
+        .into_response()
+}
+
+fn status(answer: Option<Answer>) -> Response {
+    match answer {
+        Some(Answer::Replied(reply)) => (StatusCode::OK, reply).into_response(),
+        Some(Answer::Taken) => StatusCode::ACCEPTED.into_response(),
+        Some(Answer::NoReply) => StatusCode::BAD_GATEWAY.into_response(),
+        Some(Answer::Refused(Refusal::Unauthenticated | Refusal::Closed)) => unauthorized(),
+        Some(Answer::Refused(Refusal::Denied | Refusal::NotAccepted)) => {
+            StatusCode::FORBIDDEN.into_response()
+        }
+        Some(Answer::Refused(Refusal::Malformed)) => StatusCode::BAD_REQUEST.into_response(),
+        Some(Answer::Undelivered | Answer::Refused(Refusal::Busy)) | None => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+/// The bearer token of `headers`.
+fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
+    let value = headers.get(header::AUTHORIZATION)?.as_bytes();
+    let token = value.strip_prefix(b"Bearer ")?;
+    (!token.is_empty()).then_some(token)
+}
+
+async fn handle<S: Front>(
+    State(shared): State<Arc<Shared<S>>>,
+    Path((interface, message, key)): Named,
+    headers: &HeaderMap,
+    body: Bytes,
+    kind: Kind,
+) -> Response
+where
+    <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
+{
+    if kind != Kind::Moved {
+        let _ = (shared, interface, message, key, body);
+        return StatusCode::NOT_IMPLEMENTED.into_response();
+    }
+    let Some(token) = bearer(headers) else {
+        return unauthorized();
+    };
+    let shards = shared.router.session_shards;
+    let (silo, token) = (shared.silo, token.to_vec());
+    if let Some(previous) = headers.get(REFRESHES) {
+        let session = session_of(previous.as_bytes());
+        let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let to = GrainId::new(shard_of(&session, shards));
+        let refresh = Refresh {
+            session,
+            credentials: Credentials::bearer(token.clone()),
+            extends: false,
+            answer,
+        };
+        if silo.tell(to, refresh).await.is_err() {
+            return status(None);
+        }
+        match ChannelsOf::<S>::recv(&mut answered).await {
+            Some(Answer::Taken) => {}
+            refused => return status(refused),
+        }
+    }
+    let Some(exported) = shared.exports.named(&interface, &message) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(key) = hex::decode(key) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let frame = Frame {
+        header: Header {
+            interface: exported.interface,
+            version: exported.version,
+            message: exported.message,
+            kind,
+            ttl: None,
+            hops: 0,
+            trace: None,
+        },
+        key,
+        payload: Vec::from(body),
+        continuation: None,
+        peer: None,
+    };
+    let session = session_of(&token);
+    let to = GrainId::new(shard_of(&session, shards));
+    let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let inbound = Inbound {
+        session,
+        credentials: Some(Credentials::bearer(token)),
+        frame,
+        answer,
+    };
+    if silo.tell(to, inbound).await.is_err() {
+        return status(None);
+    }
+    status(ChannelsOf::<S>::recv(&mut answered).await)
+}

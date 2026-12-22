@@ -42,5 +42,9 @@ tokio = { workspace = true, features = [
 ] }
 tower = { workspace = true, features = ["util"] }
 
+[[test]]
+name = "router"
+required-features = ["token", "http"]
+
 [lints]
 workspace = true

@@ -64,8 +64,12 @@ extern crate alloc;
 mod authorize;
 mod config;
 mod exports;
+#[cfg(feature = "http")]
+pub mod http;
 mod identity;
 mod session;
+#[cfg(feature = "token")]
+mod token;
 
 pub use authorize::Action;
 pub use authorize::AuthorizeApi;
@@ -106,3 +110,13 @@ pub use session::SessionsApi;
 pub use session::Settled;
 pub use session::sessions;
 pub use session::shard_of;
+#[cfg(feature = "token")]
+pub use token::ClaimAttribute;
+#[cfg(feature = "token")]
+pub use token::GrantTable;
+#[cfg(feature = "token")]
+pub use token::TokenAuthenticator;
+#[cfg(feature = "token")]
+pub use token::TokenAuthenticatorConfig;
+#[cfg(feature = "token")]
+pub use token::TokenKey;
