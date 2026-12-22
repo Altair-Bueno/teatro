@@ -363,9 +363,15 @@ pub trait Route<I: GrainInterface>: Silo {
 ///   [`Client::request_encoded`](crate::Client::request_encoded) does for a
 ///   reminder. The send is otherwise refused, and naming the message with
 ///   `Known::knowing` of a reminder store does not compile.
-/// - to keep such a message of a timer, as the silo does that holds the
-///   reminder grain of its grain, wherever the timer was started. Otherwise the
-///   start gets no reply. Its timers are then routed `TimerApi<LampApi, _>`.
+/// - to keep and fire such a message of a timer, as every silo does that the
+///   reminder grain of its grain is placed on or may move to, wherever the
+///   timer was started. Where that grain is without it at the start, the start
+///   gets no reply; where it moves to such a silo later, the timer never fires
+///   and nothing is reported. Their timers are routed `TimerApi<LampApi, _>`.
+///
+/// A silo that delivers fired reminders of a store shared with others must
+/// know every message any of them registers, or it uses up their attempts.
+/// One that cannot does not run its `Firings`.
 ///
 /// ```
 /// use teatro::system::{SpawnApi, StoreApi};

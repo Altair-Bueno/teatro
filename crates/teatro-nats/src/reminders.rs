@@ -82,6 +82,11 @@ pub type SendDelivery = Pin<Box<dyn Future<Output = bool> + Send>>;
 /// The messages that reminders of grains of interface `I` may deliver from
 /// silo `S`. Reminders with other messages are refused.
 ///
+/// Silos share the reminders of a stream. One that runs its
+/// [`Firings`] must know every message any of them registers: a reminder it
+/// draws and does not know uses up an attempt, and may be given up. A silo
+/// that cannot does not run them, which [`reminders`] allows.
+///
 /// `F` is [`SendDelivery`] for silos hosting grains on any thread, and
 /// [`LocalDelivery`] for silos keeping them on one.
 #[derive_where(Default)]

@@ -57,7 +57,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **Refused calls get their own error, distinct from `NoReply`** (2026-12-22). A caller must know whether retrying is safe. Whatever is uncertain is `NoReply`; see `CallError`.
 - **Call ids are a counter in the `Calls` grain** (2026-12-22). They need only be unique per caller inside a trusted domain. Rejected: random, seed-derived or snowflake ids, which complicated minting.
 - **The last parameter of the bundles follows the silo's route** (2026-12-22). `Stored<Lamp, Self>` and `TimerHosts<LampApi, Self>` are right however the grain is routed. Rejected: an alias per bundle, a second name for each to learn.
-- **`host_remote` routes are not checked against a grain** (2026-12-22). A silo that only reaches grains should not need their type. What must decode private messages is checked where it is declared (`Known::knowing`, at compile time) or refused to the caller (a timer start). See `routes!`.
+- **`host_remote` routes are not checked against a grain** (2026-12-22). A silo that only reaches grains should not need their type. Not every missing `as Grain` is caught: `Known::knowing` checks only the messages a silo names (backlog item 113), and a timer start is refused only where its reminder grain is then, so every silo that grain may move to needs `as Grain`. See `routes!`.
 
 ## Silo identity, directories and stores
 
