@@ -9,6 +9,7 @@ publish = false
 description = "The border router of a teatro domain: sessions for untrusted peers, default deny, and pluggable authentication and authorisation."
 
 [features]
+default = ["http", "token"]
 token = ["dep:jsonwebtoken", "jsonwebtoken/rust_crypto", "dep:serde", "dep:serde_json"]
 http = ["dep:axum", "dep:hex", "dep:sha2"]
 

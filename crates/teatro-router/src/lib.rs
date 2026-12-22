@@ -54,6 +54,8 @@
 //!
 //! # Features
 //!
+//! Both are on by default.
+//!
 //! - `token`: `TokenAuthenticator`, which verifies JSON Web Tokens with the
 //!   `jsonwebtoken` crate and maps their claims to attributes and grants.
 //! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.
