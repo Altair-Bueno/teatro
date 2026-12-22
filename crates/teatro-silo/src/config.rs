@@ -285,9 +285,11 @@ pub struct ClusterConfig {
     /// count of the requests on their way to each peer.
     #[builder(default = Capacity::Unbounded)]
     pub calls_mailbox: Capacity,
-    /// Mailbox of the grain that takes the frames links receive. It bounds
-    /// nothing the silo hands to that grain itself, such as messages to send
-    /// again and reports of lost ones.
+    /// Mailbox of the grain that takes the frames links receive. While it
+    /// is full, a call from a peer is refused at once, and any other frame
+    /// waits next to it, still held by the task of the link that read it. It
+    /// bounds nothing the silo hands to that grain itself, such as messages
+    /// to send again and reports of lost ones.
     #[builder(default = Capacity::Unbounded)]
     pub ingress_mailbox: Capacity,
 }

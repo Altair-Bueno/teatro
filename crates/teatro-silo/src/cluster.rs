@@ -590,8 +590,10 @@ pub struct Network<S: Silo> {
     pub(crate) landing: calls::Landing<S>,
     pub(crate) ingress: Ingresses<S>,
     /// Where the silo queues what must not meet its ingress's mailbox, which
-    /// peers may fill: what it hands to the ingress itself. The ingress reads
-    /// both in turn, and a drain waits for what either holds.
+    /// peers may fill: what it hands to the ingress itself, and the one-way
+    /// frames of peers that found that mailbox full, whose senders wait for
+    /// them. The ingress reads both in turn, and a drain waits for what
+    /// either holds.
     pub(crate) aside: crate::host::Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
 }
 
@@ -671,11 +673,6 @@ pub(crate) fn links<S: Silo>(silo: &'static S) -> Option<&'static Links<S>> {
 /// The silo's view of the directory.
 pub(crate) fn directory<S: Silo>(silo: &'static S) -> Option<&'static Directory<S>> {
     silo.network().map(|network| &network.directory)
-}
-
-/// The silo's ingress grain.
-pub(crate) fn ingress<S: Silo>(silo: &'static S) -> Option<&'static Ingresses<S>> {
-    silo.network().map(|network| &network.ingress)
 }
 
 /// The silo's calls grain.

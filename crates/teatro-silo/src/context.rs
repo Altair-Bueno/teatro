@@ -1164,9 +1164,10 @@ impl<S: Silo> Client<S> {
 /// link's [`Fate`](teatro::system::Fate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Declined {
-    /// Its ingress had no room, or the grain the frame is for stayed too
-    /// busy for it until the frame's deadline or the response timeout: the
-    /// peer learns the frame was [declined](teatro::system::Fate::Declined).
+    /// Its ingress or the grain the frame is for had no room: for a call, as
+    /// it arrived, and for any other frame, until its deadline or the
+    /// response timeout. The peer learns the frame was
+    /// [declined](teatro::system::Fate::Declined).
     Busy,
     /// The silo is fenced and claims nothing until it renewed its lease;
     /// its claims lapse this long from now, when another silo may take the
@@ -1213,18 +1214,20 @@ macro_rules! links_side {
             /// grain, and wait until the silo took it: until the mailbox of
             /// the grain it is for holds it, or the silo answers for it from
             /// now on, as when it forwards it or reports it undelivered.
-            /// While the ingress or that grain has no room, it waits until
-            /// the frame's deadline or the response timeout. Links call it
+            /// While the ingress or that grain has no room, a call is refused
+            /// at once, and any other frame waits until its deadline or the
+            /// response timeout; a drain of the silo waits for it. Links call it
             /// from the task that reads their transport, one per frame, and
             /// answer the peer once it returns.
             ///
             /// # Errors
             ///
             /// [`Declined::Busy`] when the silo has no network, or the
-            /// ingress or the grain stayed full until the frame's deadline
-            /// or the response timeout: the peer then reports the frame
-            /// refused, and a caller that its call never ran, so a link
-            /// that lost this answer must not say so itself.
+            /// ingress or the grain was full, for a call, or stayed full
+            /// until the frame's deadline or the response timeout: the peer
+            /// then reports the frame refused, and a caller that its call
+            /// never ran, so a link that lost this answer must not say so
+            /// itself.
             /// [`Declined::Fenced`] when the silo is fenced and
             /// claims the grain no more: the peer then sends the frame
             /// again once the silo's claims lapsed. With a duration of zero,
@@ -1243,16 +1246,12 @@ macro_rules! links_side {
                 let deadline = deadline_of_frame(silo, &frame.header);
                 let call = matches!(frame.header.kind, teatro::system::Kind::Call(_));
                 let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let received = $flavor::to_pinned(
-                    silo,
-                    crate::cluster::ingress::<S>,
-                    (),
-                    Receive { from, frame },
-                    deadline,
-                    move |key, msg| Envelope::new(key, msg.into(), Sink::awaiting(sender), None),
-                );
+                let until = $flavor::until(silo, deadline);
+                let queued = $flavor::admit(silo, from, frame, sender, until);
                 async move {
-                    received.await.map_err(|_| Declined::Busy)?;
+                    if !queued.await {
+                        return Err(Declined::Busy);
+                    }
                     taken::<S>(receipt, call).await
                 }
             }

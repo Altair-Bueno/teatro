@@ -304,6 +304,43 @@ macro_rules! delivery {
                 .await;
             }
 
+            /// Queue `frame`, which a link read from `from`, for the silo's
+            /// ingress, which tells `receipt` whether the silo took it. When
+            /// the ingress's mailbox is full, a call is refused at once, and
+            /// any other frame is queued [aside], to be declined if the
+            /// ingress gets to it only after `until`. Whether it was queued.
+            ///
+            /// [aside]: crate::cluster::Network
+            pub(crate) async fn admit<S>(
+                silo: &'static S,
+                from: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                receipt: crate::host::ReplySender<S>,
+                until: Duration,
+            ) -> bool
+            where
+                S: Silo,
+                $($aside)*
+            {
+                let call = matches!(frame.header.kind, Kind::Call(_));
+                let value = (Receive { from, frame }, receipt);
+                let queued = match silo.network() {
+                    Some(network) => network.ingress.try_deliver(silo, (), value, |key, (msg, receipt)| {
+                        Envelope::new(key, msg.into(), Sink::awaiting(receipt), None)
+                    }),
+                    None => return false,
+                };
+                match queued {
+                    Ok(()) => true,
+                    Err(_) if call => false,
+                    Err(value) => aside(silo, Some(until), value, |(msg, receipt)| {
+                        Envelope::new((), msg.into(), Sink::awaiting(receipt), Some(until))
+                    })
+                    .await
+                    .is_ok(),
+                }
+            }
+
             /// The mailbox of the activation of `key`, as its activator
             /// answers before `until`, asked as [`Resolve`] says with
             /// `fresh` and `crosses`.

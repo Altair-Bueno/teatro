@@ -41,6 +41,7 @@ use duplicate::duplicate;
 use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
+use futures_util::future::maybe_done;
 use futures_util::future::select;
 use teatro::Accepts;
 use teatro::Activated;
@@ -5773,53 +5774,65 @@ fn one_frame() -> ClusterConfig {
         .build()
 }
 
-/// A call from another silo that still waits for room in the mailbox of the
-/// silo's ingress, as the drain is done with the silo's activations, is
-/// refused, or waited for: here the links of the draining silo refuse every
-/// frame by then, so a drain that waited for the call reports it lost.
+/// A call from another silo that finds the mailbox of the silo's ingress
+/// full, as the drain is done with the silo's activations, is refused, or
+/// waited for: here the links of the draining silo refuse every frame by
+/// then, so a drain that waited for the call reports it lost.
 pub async fn calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen<H: Harness>(
     binding: H::Binding,
 ) {
-    let config = ClusterConfig::builder()
-        .ingress_mailbox(Capacity::ONE)
-        .build();
     let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let ((left, right, running), sever, deciding) =
-        hooked_cluster::<H>(binding.clone(), config, hold);
+        hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        advertised(&binding, Client::new(left)).await;
+        let (left, right) = (Client::new(left), Client::new(right));
+        advertised(&binding, left).await;
         let key = 96;
-        assert_eq!(count(Client::new(left), key).await, Ok(0));
+        assert_eq!(count(left, key).await, Ok(0));
         let mut draining = pin!(running.drain(DrainConfig::default()));
         let release = <H::Binding as Binding>::Channels::try_recv(&mut holding);
         assert!(release.is_some(), "the drain began without its hook");
-        retired(draining.as_mut(), Client::new(right), key).await;
-        let frame = |kind| {
-            let add = Fingerprint::message::<Add>();
-            raw::<CounterApi>(key, add, kind, 1_u32.to_le_bytes().to_vec())
-        };
-        let filled = right.network().is_some_and(|network| {
-            let frame = frame(Kind::NoReply(u64::MAX));
-            network
-                .ingress
-                .try_deliver(right, (), Receive { from: LEFT, frame }, |key, msg| {
-                    Envelope::internal(key, msg.into())
-                })
-                .is_ok()
-        });
-        assert!(filled, "the ingress had no room");
-        let mut calling = pin!(Client::new(right).receive_local(LEFT, frame(Kind::Call(7))));
-        let waits = poll_fn(|cx| Poll::Ready(calling.as_mut().poll(cx).is_pending())).await;
-        assert!(waits, "the full ingress took the call");
+        retired(draining.as_mut(), right, key).await;
+        let mut filling = pin!(right.receive_local(LEFT, add_one(key, Kind::Send)));
+        assert_eq!(once(&mut filling).await, Poll::Pending);
+        let mut calling = pin!(maybe_done(
+            right.receive_local(LEFT, add_one(key, Kind::Call(7)))
+        ));
+        let _refused_or_waits = once(&mut calling).await;
         let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
         if let Some(release) = release {
             let _drain_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
         }
-        let (drained, received) = join(draining, calling).await;
+        let (drained, ()) = join(draining, calling.as_mut()).await;
+        let received = calling.as_mut().take_output();
         assert!(
-            drained.cut_short || received.is_err(),
+            drained.cut_short || matches!(received, Some(Err(_))),
             "the call was lost and nobody heard: the drain ended {drained:?}, the link {received:?}"
         );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// A call from another silo that finds the mailbox of the silo's ingress
+/// full is refused at once, as by a grain whose mailbox is full.
+pub async fn calls_to_a_full_ingress_are_refused_at_once<H: Harness>(binding: H::Binding) {
+    let (hold, _holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let ((left, right, _running), _sever, deciding) =
+        hooked_cluster::<H>(binding.clone(), one_frame(), hold);
+    let scenario = async {
+        let (left, right) = (Client::new(left), Client::new(right));
+        advertised(&binding, left).await;
+        let key = 41;
+        assert_eq!(count(left, key).await, Ok(0));
+        let mut filling = pin!(right.receive_local(LEFT, add_one(key, Kind::Send)));
+        assert_eq!(once(&mut filling).await, Poll::Pending);
+        let mut calling = pin!(right.receive_local(LEFT, add_one(key, Kind::Call(7))));
+        assert_eq!(
+            once(&mut calling).await,
+            Poll::Ready(Err(Declined::Busy)),
+            "the call waits for room"
+        );
+        assert_eq!(filling.await, Ok(()));
     };
     alongside(scenario, deciding).await;
 }
@@ -5871,6 +5884,41 @@ async fn sent_again_before_a_drain_returns<H: Harness>(binding: H::Binding, kind
         assert!(
             settles_at(&binding, left, key, 1).await,
             "the request to send again was lost"
+        );
+    };
+    alongside(scenario, deciding).await;
+}
+
+/// A drain waits for a one-way message from another silo that found the
+/// mailbox of the silo's ingress full.
+pub async fn one_way_frames_beyond_a_full_ingress_leave_before_a_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let ((left, right, running), sever, deciding) =
+        hooked_cluster::<H>(binding.clone(), one_frame(), hold);
+    let scenario = async {
+        let (left, right) = (Client::new(left), Client::new(right));
+        advertised(&binding, left).await;
+        let key = 43;
+        assert_eq!(count(left, key).await, Ok(0));
+        let mut draining = pin!(running.drain(DrainConfig::default()));
+        let release = <H::Binding as Binding>::Channels::try_recv(&mut holding);
+        assert!(release.is_some(), "the drain began without its hook");
+        retired(draining.as_mut(), right, key).await;
+        let mut filling = pin!(right.receive_local(LEFT, add_one(key, Kind::Send)));
+        assert_eq!(once(&mut filling).await, Poll::Pending);
+        let mut beyond = pin!(right.receive_local(LEFT, add_one(key, Kind::Send)));
+        assert_eq!(once(&mut beyond).await, Poll::Pending);
+        if let Some(release) = release {
+            let _drain_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
+        }
+        let drained = draining.await;
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        assert!(drained.is_clean(), "the drain ended {drained:?}");
+        assert!(
+            settles_at(&binding, left, key, 2).await,
+            "the message that found the ingress full was lost"
         );
     };
     alongside(scenario, deciding).await;
@@ -12091,8 +12139,11 @@ macro_rules! conformance_tests {
             drains_report_outcomes_their_link_refused,
             drains_do_not_report_replies_lost_before_them,
             requests_queued_as_a_drain_ends_are_handed_on_before_it_returns,
+            calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen,
+            calls_to_a_full_ingress_are_refused_at_once,
             messages_to_send_again_as_a_drain_ends_leave_before_it_returns,
             calls_to_send_again_as_a_drain_ends_leave_before_it_returns,
+            one_way_frames_beyond_a_full_ingress_leave_before_a_drain_returns,
             losses_reported_to_a_full_ingress_are_heard_before_a_drain_returns,
             outcomes_meeting_a_full_ingress_are_not_lost,
             replies_on_their_way_as_a_drain_begins_leave_before_it_returns,
@@ -12269,8 +12320,6 @@ macro_rules! conformance_tests {
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
                 "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
-            calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen =>
-                "open: a call whose sender waits for room in the full mailbox of the silo's ingress holds up no drain, so it is lost while the drain ends cleanly (backlog item 49)",
             outcomes_between_drained_grains_leave_before_the_drain_returns =>
                 "open: the outcome of a call made on the draining silo itself leaves from a task the drain does not wait for (drain lane D3)",
             drains_dropped_while_handing_on_lose_nothing_unseen =>

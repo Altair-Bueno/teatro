@@ -889,9 +889,9 @@ impl<S: Silo> Running<S> {
     /// by the link: replies of reads, failures and outcomes of a
     /// [`CallInto`](teatro::CallInto) included, and those of pinned and
     /// stateless grains too, as a drain should lose no reply. Those are the
-    /// requests from other silos, but those still waiting for room in the
-    /// ingress's [mailbox](crate::ClusterConfig::ingress_mailbox), and those
-    /// that another silo refused or never received, the silo's own or
+    /// requests from other silos, one-way ones that found the ingress's
+    /// [mailbox](crate::ClusterConfig::ingress_mailbox) full included, and
+    /// those that another silo refused or never received, the silo's own or
     /// sent on for another, which wait to be sent again.
     /// It waits for them for the response timeout at most once the
     /// activations ended, and reports that it was
