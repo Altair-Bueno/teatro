@@ -5,12 +5,13 @@ use core::time::Duration;
 use std::time::Instant;
 
 use async_nats::jetstream;
+use async_nats::jetstream::message::StreamMessage;
+use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use rstest::rstest;
 use teatro::CallError;
 use teatro::GrainId;
-use teatro::GrainInterface as _;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
@@ -206,34 +207,12 @@ fn doomed(
     drop(runtime);
 }
 
-/// Where the directory of `silo` says tally `key` lives, once it answers.
-async fn located(silo: &Started, key: u32) -> Option<Peer> {
-    let directory = GrainId::<DirectoryApi<Bytes, Peer>>::new(());
-    let asked = Instant::now();
-    loop {
-        let locate = Locate::new(
-            Fingerprint::interface::<TallyApi>(),
-            TallyApi::VERSION,
-            encoded(key),
-        );
-        if let Ok(awaiting) = silo.client.request(&directory, locate).await
-            && let Ok(found) = awaiting.reply().await
-        {
-            return found;
-        }
-        assert!(
-            asked.elapsed() < Duration::from_secs(60),
-            "the directory never answered"
-        );
-    }
-}
-
 /// What makes a silo the holder of a grain in the directory.
 enum Hold {
     /// In NATS: the session at this subject, which the claim names.
     Session(String),
-    /// In etcd: the claim, which goes with the silo's lease.
-    Claim,
+    /// In etcd, asked through this client: the lease the claim is under.
+    Lease(Box<etcd_client::Client>, i64),
 }
 
 async fn ledger(server: &Server) -> jetstream::stream::Stream {
@@ -243,57 +222,71 @@ async fn ledger(server: &Server) -> jetstream::stream::Stream {
         .unwrap()
 }
 
+/// The last record at `subject` of the directory in NATS, if there is one.
+/// Fails the test when NATS does not tell.
+async fn last(server: &Server, subject: &str) -> Option<StreamMessage> {
+    let asked = ledger(server)
+        .await
+        .get_last_raw_message_by_subject(subject)
+        .await;
+    match asked {
+        Ok(last) => Some(last),
+        Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => None,
+        Err(error) => panic!("NATS did not tell what is at {subject}: {error}"),
+    }
+}
+
 /// Whether the record at `subject` of the directory in NATS stands: it was
 /// neither erased nor did it expire.
 async fn standing(server: &Server, subject: &str) -> bool {
-    ledger(server)
-        .await
-        .get_last_raw_message_by_subject(subject)
-        .await
-        .is_ok_and(|last| {
-            ["KV-Operation", "Nats-Marker-Reason"]
-                .iter()
-                .all(|header| last.headers.get(*header).is_none())
-        })
+    last(server, subject).await.is_some_and(|last| {
+        ["KV-Operation", "Nats-Marker-Reason"]
+            .iter()
+            .all(|header| last.headers.get(*header).is_none())
+    })
 }
 
-/// What makes the silo at `dead` the holder of tally `key`, if it is.
-async fn hold(
-    server: &Server,
-    shares: &Shares,
-    survivor: &Started,
-    key: u32,
-    dead: Peer,
-) -> Option<Hold> {
-    let Shares::Nats(_) = shares else {
-        return (located(survivor, key).await == Some(dead)).then_some(Hold::Claim);
-    };
+/// What makes the silo at `dead` the holder of tally `key`, if it is. Asks
+/// what keeps the directory, not a silo's view of it.
+async fn hold(server: &Server, shares: &Shares, key: u32, dead: &Peer) -> Option<Hold> {
     let interface = Fingerprint::interface::<TallyApi>().get();
-    let claim = format!(
-        "teatro.directory.claim.{interface:016x}.k{}",
-        hex::encode(encoded(key))
-    );
-    let claim = ledger(server)
-        .await
-        .get_last_raw_message_by_subject(&claim)
-        .await
-        .ok()?;
-    let (session, peer) = claim.payload.split_first_chunk::<8>()?;
+    let key = hex::encode(encoded(key));
     let mut buf = [0; 16];
-    let written = Postcard.encode(&dead, &mut buf).unwrap();
-    let session = format!(
-        "teatro.directory.session.{:016x}",
-        u64::from_be_bytes(*session)
-    );
-    let held = peer == &buf[..written] && standing(server, &session).await;
-    held.then_some(Hold::Session(session))
+    let written = Postcard.encode(dead, &mut buf).unwrap();
+    let dead = &buf[..written];
+    match shares {
+        Shares::Memory => panic!("a directory in memory dies with its silo"),
+        Shares::Etcd(endpoint) => {
+            let connecting = Box::pin(etcd_client::Client::connect([endpoint], None));
+            let mut etcd = Box::new(connecting.await.unwrap());
+            let claim = format!("/teatro/default/claims/{interface:016x}/{key}");
+            let found = etcd.get(claim, None).await.unwrap();
+            let claim = found.kvs().first()?;
+            (claim.value() == dead).then(|| Hold::Lease(etcd, claim.lease()))
+        }
+        Shares::Nats(_) => {
+            let claim = format!("teatro.directory.claim.{interface:016x}.k{key}");
+            let claim = last(server, &claim).await?;
+            let (session, peer) = claim.payload.split_first_chunk::<8>()?;
+            let session = format!(
+                "teatro.directory.session.{:016x}",
+                u64::from_be_bytes(*session)
+            );
+            let held = peer == dead && standing(server, &session).await;
+            held.then_some(Hold::Session(session))
+        }
+    }
 }
 
-/// Whether what made the silo at `dead` the holder of tally `key` stands.
-async fn stands(server: &Server, survivor: &Started, key: u32, dead: Peer, hold: &Hold) -> bool {
+/// Whether what made a silo the holder of a grain still stands. Fails the
+/// test when that cannot be told.
+async fn stands(server: &Server, hold: Hold) -> bool {
     match hold {
-        Hold::Session(session) => standing(server, session).await,
-        Hold::Claim => located(survivor, key).await == Some(dead),
+        Hold::Session(session) => standing(server, &session).await,
+        Hold::Lease(mut etcd, lease) => {
+            let living = etcd.leases().await.unwrap();
+            living.leases().iter().any(|living| living.id() == lease)
+        }
     }
 }
 
@@ -315,7 +308,7 @@ async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, 
     tokio::task::spawn_blocking(|| dying.join().unwrap())
         .await
         .unwrap();
-    let Some(hold) = hold(server, &shares(), survivor, key, dead.clone()).await else {
+    let Some(hold) = hold(server, &shares(), key, &dead).await else {
         assert!(
             born.elapsed() >= cluster().lease,
             "the silo let go of tally {key} {:?} after it started",
@@ -328,7 +321,7 @@ async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, 
     loop {
         if let Ok(read) = ask(survivor.client, key, Read {}).await {
             assert!(
-                !stands(server, survivor, key, dead, &hold).await,
+                !stands(server, hold).await,
                 "tally {key} was served while the silo that died still held it"
             );
             assert_eq!(read, (2, 0));
