@@ -1,8 +1,12 @@
 //! Scenarios for the requests queued behind a turn whose save, clear or
 //! flush the store refuses, or for a grain it cannot load.
 
+use alloc::boxed::Box;
 use core::future::Future;
+use core::future::poll_fn;
+use core::num::NonZeroU32;
 use core::pin::pin;
+use core::task::Poll;
 use core::time::Duration;
 
 use futures_util::future::Either;
@@ -10,28 +14,38 @@ use futures_util::future::join;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::system::Loss;
+use teatro::system::Undeliverable;
 use teatro_silo::Binding;
+use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::HostConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo as _;
+use teatro_silo::SiloConfig;
+use teatro_silo::SpawnLocal;
 
+use super::ALSO_UNREADABLE;
 use super::Activations;
 use super::Add;
+use super::Bump;
 use super::Busy;
 use super::CONFLICTING;
 use super::CounterApi;
 use super::Erase;
 use super::FENCE_MARGIN;
+use super::FENCED;
 use super::Gates;
 use super::HELD;
 use super::Harness;
 use super::Kit;
 use super::KitDecision;
+use super::KitPeer;
 use super::Lapse;
 use super::NEAR;
 use super::NEVER_RECEIVED;
@@ -40,11 +54,15 @@ use super::Pair;
 use super::Poke;
 use super::QUIET;
 use super::REFUSED;
+use super::RELAPSING;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
 use super::Role;
 use super::SETTLE;
 use super::SaveGate;
+use super::Slow;
+use super::Tallied;
+use super::TallyApi;
 use super::Tuning;
 use super::UNCLEARABLE;
 use super::UNREADABLE;
@@ -57,9 +75,12 @@ use super::drain_fully;
 use super::drainable;
 use super::eventually;
 use super::fenced_config;
+use super::once;
+use super::posted_at_once;
 use super::reply;
 use super::steered_cluster;
 use super::tuned_cluster;
+use super::wired_cluster;
 
 type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 
@@ -100,7 +121,7 @@ struct SaveHold<B: Binding> {
     release: Sender<B, ()>,
 }
 
-impl<B: Binding + teatro_silo::SpawnLocal> SaveHold<B> {
+impl<B: Binding + SpawnLocal> SaveHold<B> {
     /// Have the store hold all it is asked from now on, until the sender
     /// returned is dropped.
     async fn close(mut self, left: Client<Kit<B>>) -> Sender<B, ()> {
@@ -246,14 +267,19 @@ struct TakenOver<B: Binding> {
     frames: Receiver<B, KitDecision<B>>,
 }
 
-async fn taken_over<H: Harness>(binding: &H::Binding) -> TakenOver<H::Binding> {
+/// Have a counter [`TakenOver`], on silos that offer a message again `retry`
+/// after a silo did not take it.
+async fn taken_over<H: Harness>(binding: &H::Binding, retry: Duration) -> TakenOver<H::Binding> {
     let (hold, mut frames) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let gates: Gates<H::Binding> = (None, (None, Some(hold)), None, None, None);
     let pair = steered_cluster::<H>(
         binding.clone(),
         (Role::Host, Role::Host),
         None,
-        fenced_config(FENCE_MARGIN),
+        ClusterConfig {
+            fenced_retry: retry,
+            ..fenced_config(FENCE_MARGIN)
+        },
         Tuning::LOOSE,
         gates,
     );
@@ -334,7 +360,7 @@ pub async fn requests_behind_a_save_lost_to_a_takeover_reach_the_new_holder<H: H
         pair: (left, _right, _running),
         asked,
         mut frames,
-    } = taken_over::<H>(&binding).await;
+    } = taken_over::<H>(&binding, FENCE_MARGIN).await;
     let left = Client::new(left);
     while_taking::<H::Binding, _>(&mut frames, async {
         let answered = reply(asked).await;
@@ -363,7 +389,7 @@ pub async fn messages_handed_on_and_never_confirmed_are_reported_lost<H: Harness
         pair: (_left, right, _running),
         asked,
         mut frames,
-    } = taken_over::<H>(&binding).await;
+    } = taken_over::<H>(&binding, FENCE_MARGIN).await;
     let right = Client::new(right);
     let undecided = leaving(&binding, &mut frames).await;
     while_taking::<H::Binding, _>(&mut frames, async {
@@ -378,31 +404,45 @@ pub async fn messages_handed_on_and_never_confirmed_are_reported_lost<H: Harness
     drop(undecided);
 }
 
-/// A drain that starts only once the activation behind a refused save
-/// ended still waits until what it queued was handed on.
-pub async fn drains_wait_for_what_a_refused_save_left_behind<H: Harness>(binding: H::Binding) {
+/// How long the queue of a [`TakenOver`] counter waits between two attempts
+/// to hand it on in the scenarios about drains: long enough for a drain that
+/// does not wait for it to return.
+const BETWEEN: Duration = RESPONSE_TIMEOUT.checked_div(3).expect("three is not zero");
+
+/// A drain that begins once the activation behind a refused save ended,
+/// after `given_up` others whose futures were dropped, while the link of the
+/// grain's new holder refused what that activation left behind and it waits
+/// to be handed on again: it returns only once all of it was.
+async fn drained_between_attempts<H: Harness>(binding: H::Binding, given_up: usize) {
     let TakenOver {
         pair: (left, _right, running),
         asked,
         mut frames,
-    } = taken_over::<H>(&binding).await;
+    } = taken_over::<H>(&binding, BETWEEN).await;
     let left = Client::new(left);
-    let first = leaving(&binding, &mut frames).await;
+    for _ in 0..2 {
+        let refused = leaving(&binding, &mut frames).await;
+        let _link_gone =
+            refused.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, false));
+    }
+    for _ in 0..given_up {
+        let begun = once(&mut pin!(running.drain(DrainConfig::default()))).await;
+        assert!(begun.is_pending(), "a drain left what was still handed on");
+        yielded().await;
+    }
     let draining = pin!(running.drain(DrainConfig::default()));
-    let waiting = match select(draining, pin!(binding.sleep(SETTLE))).await {
+    let again = Box::pin(leaving(&binding, &mut frames));
+    let (draining, decide) = match select(draining, again).await {
         Either::Left((drained, _)) => {
             unreachable!("the drain left what was still handed on: {drained:?}")
         }
-        Either::Right(((), draining)) => draining,
+        Either::Right((decide, draining)) => (draining, decide),
     };
-    let _link_gone = first.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
-    let answered = async { join(waiting, reply(asked)).await };
-    let (drained, answered) = in_time(
-        &binding,
-        "the drain",
-        while_taking::<H::Binding, _>(&mut frames, answered),
-    )
-    .await;
+    let _link_gone =
+        decide.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
+    let answered = async { join(draining, reply(asked)).await };
+    let taking = while_taking::<H::Binding, _>(&mut frames, answered);
+    let (drained, answered) = in_time(&binding, "the drain", taking).await;
     assert_eq!(drained, Drained::default());
     assert!(answered.is_ok(), "the call had no reply: {answered:?}");
     let ran = eventually(
@@ -411,6 +451,20 @@ pub async fn drains_wait_for_what_a_refused_save_left_behind<H: Harness>(binding
     )
     .await;
     assert!(ran, "the one-way message was lost to the drain");
+}
+
+/// A drain that starts only once the activation behind a refused save
+/// ended still waits until what it queued was handed on.
+pub async fn drains_wait_for_what_a_refused_save_left_behind<H: Harness>(binding: H::Binding) {
+    drained_between_attempts::<H>(binding, 0).await;
+}
+
+/// However many drains were given up while what a refused save left behind
+/// is handed on, the next one still waits for it.
+pub async fn repeated_drains_wait_for_what_a_refused_save_left_behind<H: Harness>(
+    binding: H::Binding,
+) {
+    drained_between_attempts::<H>(binding, GIVEN_UP).await;
 }
 
 /// A standalone silo that drains has no next activation for what waits
@@ -428,8 +482,217 @@ pub async fn drains_of_a_lone_silo_give_up_what_a_refused_save_left<H: Harness>(
     let refused = client.request_local(&grain, busy).await.ok();
     let asked = client.request_local(&grain, Add(1)).await.ok();
     assert!(client.post_local(&grain, Add(1)).await.is_ok());
-    let answers = async { (reply(refused).await, reply(asked).await) };
+    let asking = silo.binding().now();
+    let answers = async {
+        let answers = (reply(refused).await, reply(asked).await);
+        (answers, silo.binding().now().saturating_sub(asking))
+    };
     let ended = join(answers, drain_fully(&running));
-    let (answers, ()) = in_time(silo.binding(), "the drain of a lone silo", ended).await;
+    let ((answers, waited), ()) = in_time(silo.binding(), "the drain of a lone silo", ended).await;
     assert_eq!(answers, (Err(CallError::NoReply), Err(CallError::NoReply)));
+    assert!(
+        waited < RESPONSE_TIMEOUT / 2,
+        "what was left behind was given up only after {waited:?}"
+    );
+}
+
+/// Let every other task that can run do so once.
+async fn yielded() {
+    let mut ran = false;
+    poll_fn(|cx| {
+        if ran {
+            return Poll::Ready(());
+        }
+        ran = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// How many drains are given up while a queue is handed on: more than any
+/// binding of the suite holds values in an unbounded channel.
+const GIVEN_UP: usize = 70;
+
+/// A message left behind by a refused save, which a fence that came only
+/// afterwards keeps from every activation until its time is over, is
+/// reported lost to the fence.
+pub async fn messages_a_fence_keeps_after_a_refused_save_are_reported_fenced<H: Harness>(
+    binding: H::Binding,
+) {
+    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let (entered, mut claiming) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (claim, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let claims = SaveGate {
+        entered,
+        release: released,
+    };
+    let (left, right, running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        fenced_config(FENCE_MARGIN),
+        Tuning::LOOSE,
+        (Some(saves), (None, None), None, Some(claims), None),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert!(<H::Binding as Binding>::Channels::try_send(&claim, ()).is_ok());
+    assert_eq!(count(right, CONFLICTING).await, Ok(0));
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut claiming).await,
+        Some(CONFLICTING)
+    );
+    let release = SaveHold { entering, release }.close(left).await;
+    let grain = GrainId::<CounterApi>::new(CONFLICTING);
+    let refused = right.request_local(&grain, Add(1)).await.ok();
+    assert!(right.post_local(&grain, Add(10)).await.is_ok());
+    drop(release);
+    assert_eq!(reply(refused).await, Err(CallError::NoReply));
+    let asked_again = <H::Binding as Binding>::Channels::recv(&mut claiming);
+    assert_eq!(
+        in_time(&binding, "claiming the grain again", asked_again).await,
+        Some(CONFLICTING)
+    );
+    running.fencer().fence();
+    let reported = async {
+        while ask::<_, TallyApi, _>(right, FENCED, Tallied).await == Ok(0) {
+            binding.sleep(Duration::from_millis(5)).await;
+        }
+        ask::<_, TallyApi, _>(right, FENCED, Tallied).await
+    };
+    let reported = in_time(
+        &binding,
+        "reporting the message lost to the fence",
+        reported,
+    );
+    assert_eq!(reported.await, Ok(1));
+    drop(claim);
+}
+
+/// On a silo without a network, a call left behind by a refused save is not
+/// given up because as many activations as it may be offered to ended
+/// before it found room: it waits, and the next one answers it.
+pub async fn requests_behind_a_refused_save_outlast_activations_that_never_start<H: Harness>(
+    binding: H::Binding,
+) {
+    let (entered, mut loading) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gate = SaveGate {
+        entered,
+        release: released,
+    };
+    let deferred = Duration::from_millis(10);
+    let counters = HostConfig::builder()
+        .mailbox(Capacity::ONE)
+        .defer_turns(Capacity::from_const(10))
+        .defer_for(Some(deferred))
+        .build();
+    let config = SiloConfig::builder()
+        .response_timeout(RESPONSE_TIMEOUT)
+        .delivery_retry_every(deferred)
+        .resolve_attempts(NonZeroU32::MIN)
+        .build();
+    let (silo, _running) = Kit::assembled(
+        binding.clone(),
+        counters,
+        HostConfig::default(),
+        HostConfig::default(),
+        (Some(gate), config),
+    );
+    let client = Client::new(silo);
+    assert!(<H::Binding as Binding>::Channels::try_send(&release, ()).is_ok());
+    assert_eq!(
+        ask::<_, CounterApi, _>(client, RELAPSING, Note { n: 1 }).await,
+        Ok(1)
+    );
+    let grain = GrainId::<CounterApi>::new(RELAPSING);
+    let slow = Slow {
+        duration: deferred * 3,
+    };
+    let read = client.request_local(&grain, slow).await.ok();
+    let first = client.request_local(&grain, Add(10)).await.ok();
+    let second = client.request_local(&grain, Add(100)).await.ok();
+    assert_eq!(reply(read).await, Ok(1));
+    for _ in 0..2 {
+        let load = <H::Binding as Binding>::Channels::recv(&mut loading);
+        assert_eq!(
+            in_time(&binding, "loading the grain", load).await,
+            Some(RELAPSING)
+        );
+    }
+    binding.sleep(SETTLE).await;
+    drop(release);
+    assert_eq!(
+        reply(first).await,
+        Err(CallError::NoReply),
+        "the activation that could not load the grain gives up its queue"
+    );
+    assert_eq!(reply(second).await, Ok(100));
+}
+
+/// The tally of the messages reported refused, kept without a task each, so
+/// that it counts a burst no executor has room for.
+const BURST_REFUSED: u32 = 93;
+
+/// Tally a message `undeliverable` was refused, at once.
+fn tally_refused<B: Binding + SpawnLocal>(
+    silo: &'static Kit<B>,
+    undeliverable: &Undeliverable<KitPeer>,
+) {
+    if undeliverable.loss == Loss::Refused {
+        let _tallied = posted_at_once::<B, TallyApi, _>(Client::new(silo), BURST_REFUSED, Bump);
+    }
+}
+
+/// How many messages wait for each grain of a burst: two such queues hold
+/// more than any binding of the suite holds in an unbounded channel, and one
+/// fits a mailbox.
+const QUEUE: u32 = 40;
+
+/// The messages queued for two grains that fail to start together are all
+/// reported, however little room there is to report them at once.
+pub async fn bursts_for_grains_that_cannot_be_loaded_are_all_reported<H: Harness>(
+    binding: H::Binding,
+) {
+    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gate = SaveGate {
+        entered,
+        release: released,
+    };
+    let gates: Gates<H::Binding> = (Some(gate), (None, None), None, None, None);
+    let roles = (Role::Host, Role::Host);
+    let prepare = |boot: &mut Boot<Kit<H::Binding>>| {
+        boot.on_undelivered(tally_refused::<H::Binding>);
+    };
+    let config = ClusterConfig::default();
+    let joining = (None, prepare);
+    let ((left, right, _running), _wires) = wired_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        config,
+        Tuning::LOOSE,
+        gates,
+        joining,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let release = SaveHold { entering, release }.close(left).await;
+    for key in [UNREADABLE, ALSO_UNREADABLE] {
+        let grain = GrainId::<CounterApi>::new(key);
+        for _ in 0..QUEUE {
+            assert!(right.post_local(&grain, Add(1)).await.is_ok());
+        }
+    }
+    drop(release);
+    let tallied = || async move { ask::<_, TallyApi, _>(right, BURST_REFUSED, Tallied).await };
+    let reported = eventually(&binding, || async move { tallied().await == Ok(QUEUE * 2) }).await;
+    assert!(reported, "reported {:?} of {}", tallied().await, QUEUE * 2);
 }

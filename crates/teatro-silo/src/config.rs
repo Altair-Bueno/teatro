@@ -82,6 +82,12 @@ pub struct SiloConfig {
     /// How long the topic backend waits after the first failed attempt, the
     /// shortest wait. Each further failure in a row doubles the wait, up to
     /// [`delivery_retry_max`](Self::delivery_retry_max).
+    ///
+    /// A silo without a network also waits this long, every time, before it
+    /// offers a request that an ended activation left behind to the grain's
+    /// next activations again, once as many as
+    /// [`resolve_attempts`](Self::resolve_attempts) ended before taking it.
+    /// Zero has it try without a pause.
     #[builder(default = Duration::from_secs(1))]
     pub delivery_retry_every: Duration,
     /// The longest the topic backend waits between attempts to hand over one

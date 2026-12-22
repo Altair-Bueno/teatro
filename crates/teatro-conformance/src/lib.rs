@@ -222,6 +222,9 @@ pub const RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Key of the counter whose stored value cannot be read.
 pub const UNREADABLE: u32 = 13;
 
+/// Key of another such counter.
+pub const ALSO_UNREADABLE: u32 = 906;
+
 /// Key of the counter whose first write after `Activated` conflicts.
 pub const CONFLICTING: u32 = 14;
 
@@ -233,6 +236,10 @@ pub const PANICKING: u32 = 0x5041_4e49;
 
 /// Key of the counter whose saves all conflict.
 pub const UNSAVABLE: u32 = 904;
+
+/// Key of the counter whose second save conflicts, as that of
+/// [`CONFLICTING`] does, and whose second load fails.
+pub const RELAPSING: u32 = 905;
 
 /// Key of the only bus the suite pins.
 pub const BUS: u32 = 1;
@@ -599,16 +606,20 @@ impl<C> LocalQuery<LastReport, C> for Counter {
     }
 }
 
-/// Stores grains of type `G` in memory; loads of [`UNREADABLE`] fail, the
+/// Stores grains of type `G` in memory; loads of [`UNREADABLE`] and
+/// [`ALSO_UNREADABLE`] fail, the
 /// second save of [`CONFLICTING`] conflicts: the first write turn after the
 /// `Activated` turn of its first activation, and every save of
-/// [`UNSAVABLE`] and clear of [`UNCLEARABLE`] conflicts.
+/// [`UNSAVABLE`] and clear of [`UNCLEARABLE`] conflicts. The second save of
+/// [`RELAPSING`] conflicts too, and its second load fails.
 #[derive_where(Default)]
 #[derive(teatro::LocalDispatch)]
 pub struct KitStore<G> {
     grains: BTreeMap<u32, (G, ETag)>,
     issued: u64,
     conflicting_saves: u32,
+    /// The loads and the saves of [`RELAPSING`].
+    relapsing: (u32, u32),
 }
 
 impl<G> fmt::Debug for KitStore<G> {
@@ -635,11 +646,18 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<Option<(G, ETag)>, ()>> {
         let key = *cx.id().key().key();
-        ready(if key == UNREADABLE {
-            Err(())
-        } else {
-            Ok(self.grains.get(&key).map(|(g, tag)| (g.clone(), *tag)))
-        })
+        if key == RELAPSING {
+            self.relapsing.0 += 1;
+        }
+        ready(
+            if matches!(key, UNREADABLE | ALSO_UNREADABLE)
+                || (key == RELAPSING && self.relapsing.0 == 2)
+            {
+                Err(())
+            } else {
+                Ok(self.grains.get(&key).map(|(g, tag)| (g.clone(), *tag)))
+            },
+        )
     }
 }
 
@@ -658,7 +676,12 @@ where
         if key == CONFLICTING {
             self.conflicting_saves += 1;
         }
-        let conflict = key == UNSAVABLE || (key == CONFLICTING && self.conflicting_saves == 2);
+        if key == RELAPSING {
+            self.relapsing.1 += 1;
+        }
+        let conflict = key == UNSAVABLE
+            || (key == CONFLICTING && self.conflicting_saves == 2)
+            || (key == RELAPSING && self.relapsing.1 == 2);
         let outcome = if !conflict && current == expected {
             self.issued += 1;
             let tag = ETag(self.issued);
@@ -774,7 +797,7 @@ where
         cx: &mut C,
     ) -> Result<Option<(Counter, ETag)>, ()> {
         let key = *cx.id().key().key();
-        if key == STARTING
+        if (key == STARTING || key == RELAPSING)
             && let Some(gate) = &mut self.gate
         {
             let _test_gone = B::Channels::try_send(&gate.entered, key);
@@ -1561,7 +1584,14 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             .build();
         let counter_store = HostConfig::builder().mailbox(tight.store).build();
         let spawner = HostConfig::builder().mailbox(tight.spawner).build();
-        Self::assembled(binding, counters, counter_store, spawner).0
+        Self::assembled(
+            binding,
+            counters,
+            counter_store,
+            spawner,
+            (None, kit_config()),
+        )
+        .0
     }
 
     /// A silo hosting every suite grain on `binding`, with `counters` for
@@ -1576,15 +1606,24 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         counters: HostConfig,
         counter_store: HostConfig,
     ) -> (&'static Self, Running<Self>) {
-        Self::assembled(binding, counters, counter_store, HostConfig::default())
+        let spawner = HostConfig::default();
+        Self::assembled(
+            binding,
+            counters,
+            counter_store,
+            spawner,
+            (None, kit_config()),
+        )
     }
 
-    /// [`running`](Self::running), with `spawner` for the spawner.
+    /// [`running`](Self::running), with `spawner` for the spawner, the
+    /// counters' store holding at `gate`, and the silo set as `config` says.
     fn assembled(
         binding: B,
         counters: HostConfig,
         counter_store: HostConfig,
         spawner: HostConfig,
+        (gate, config): (Option<SaveGate<B>>, SiloConfig),
     ) -> (&'static Self, Running<Self>) {
         let mut boot = Boot::new();
         let tick_hosts = TickHosts::new(&mut boot);
@@ -1600,12 +1639,10 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         );
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
-            config: SiloConfig::builder()
-                .response_timeout(RESPONSE_TIMEOUT)
-                .build(),
+            config,
             spawner: local::spawner(&mut boot, spawner),
             counters: local::host_virtual::<Counter, _>(&mut boot, counters),
-            counter_store: local::pin_all(&mut boot, counter_store, KitStore::<Counter>::default()),
+            counter_store: local::pin_all(&mut boot, counter_store, HeldStore::<B>::new(gate)),
             counter_timers: TimerHosts::nothing(),
             clock: Host::nothing(),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
@@ -1640,6 +1677,14 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         };
         (silo, running)
     }
+}
+
+/// The settings of the suite's lone silos.
+fn kit_config() -> SiloConfig {
+    SiloConfig::builder()
+        .response_timeout(RESPONSE_TIMEOUT)
+        .delivery_retry_every(Duration::from_millis(10))
+        .build()
 }
 
 async fn ask<B, I, M>(client: Client<Kit<B>>, key: u32, msg: M) -> Result<M::Reply, CallError>
@@ -4477,7 +4522,7 @@ where
         let again = counter.is_some_and(|counter| self.claimed.contains(&counter));
         self.claimed.extend(counter.filter(|_| !again));
         let waits = match counter {
-            Some(CLAIMED | STALLED) => true,
+            Some(CLAIMED | CONFLICTING | STALLED) => true,
             Some(HELD | UNANSWERED | REGAINED) => again,
             Some(_) | None => false,
         };
@@ -14403,6 +14448,10 @@ macro_rules! conformance_tests {
             messages_handed_on_and_never_confirmed_are_reported_lost,
             drains_wait_for_what_a_refused_save_left_behind,
             drains_of_a_lone_silo_give_up_what_a_refused_save_left,
+            repeated_drains_wait_for_what_a_refused_save_left_behind,
+            messages_a_fence_keeps_after_a_refused_save_are_reported_fenced,
+            requests_behind_a_refused_save_outlast_activations_that_never_start,
+            bursts_for_grains_that_cannot_be_loaded_are_all_reported,
         );
         $crate::conformance_tests!(@topics $harness;
             delisted_types_cost_items_nothing,

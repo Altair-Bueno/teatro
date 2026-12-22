@@ -111,16 +111,19 @@ pub(crate) enum Patience {
 
 /// Wait until a fenced silo's claims lapsed `lapse_in` from now, or for
 /// the silo's [`fenced_retry`](crate::ClusterConfig::fenced_retry) if that
-/// is longer, but not past `until`; whether `until` is still ahead then.
+/// is longer, or without a network its
+/// [`delivery_retry_every`](crate::SiloConfig::delivery_retry_every), but not
+/// past `until`; whether `until` is still ahead then.
 pub(crate) async fn wait_out<S: crate::binding::Silo>(
     silo: &'static S,
     lapse_in: core::time::Duration,
     until: core::time::Duration,
 ) -> bool {
     use crate::binding::Binding as _;
-    let floor = silo
-        .network()
-        .map_or(core::time::Duration::ZERO, |network| network.fenced_retry);
+    let floor = silo.network().map_or_else(
+        || silo.config().delivery_retry_every,
+        |network| network.fenced_retry,
+    );
     let left = until.saturating_sub(silo.binding().now());
     if left.is_zero() {
         return false;
@@ -396,8 +399,12 @@ macro_rules! delivery {
 
             /// Why a value did not reach a grain of `J` on this silo.
             pub(crate) enum Refusal<J: GrainInterface, S: Silo, T> {
-                /// It can go nowhere.
+                /// It can go nowhere, or found no room in time.
                 Refused(T),
+                /// Every activation it was offered to ended first, as often
+                /// as [`resolve_attempts`](crate::SiloConfig::resolve_attempts)
+                /// allows: a later one may still take it.
+                Ended(T),
                 /// The grain `J::Key` lives on another silo.
                 Remote(PeerOf<S>, J::Key, T),
                 /// The silo is fenced, and claims the grain `J::Key` no
@@ -412,7 +419,7 @@ macro_rules! delivery {
                 /// The value handed back.
                 pub(crate) fn into_value(self) -> T {
                     match self {
-                        Self::Refused(value) | Self::Remote(_, _, value) | Self::Fenced(_, _, value) => {
+                        Self::Refused(value) | Self::Ended(value) | Self::Remote(_, _, value) | Self::Fenced(_, _, value) => {
                             value
                         }
                     }
@@ -525,9 +532,9 @@ macro_rules! delivery {
                         }
                         Some(Resolved::Fenced(lapse_in)) => {
                             if !wait_out(silo, lapse_in, until).await {
-                                return Err(Refusal::Fenced(lapse_in, key, value));
+                                return Err(Refusal::Fenced(lapse_in.max(Duration::from_nanos(1)), key, value));
                             }
-                            fenced = Some(lapse_in);
+                            fenced = Some(lapse_in.max(Duration::from_nanos(1)));
                             fresh = true;
                             continue;
                         }
@@ -553,7 +560,7 @@ macro_rules! delivery {
                         attempts -= 1;
                     }
                     if attempts == 0 {
-                        return Err(Refusal::Refused(value));
+                        return Err(Refusal::Ended(value));
                     }
                 }
             }
@@ -680,7 +687,7 @@ macro_rules! delivery {
                 .await;
                 let (sent, sink) = match delivered {
                     Ok(()) => return true,
-                    Err(Refusal::Refused((_, sink)) | Refusal::Fenced(_, _, (_, sink))) => (false, sink),
+                    Err(Refusal::Refused((_, sink)) | Refusal::Ended((_, sink)) | Refusal::Fenced(_, _, (_, sink))) => (false, sink),
                     Err(Refusal::Remote(_, at, (request, sink))) => {
                         let frame = crossing::<J, S>(silo, &at, &request, &sink);
                         (frame.is_some_and(|frame| crate::cluster::route(silo, frame)), sink)
@@ -734,16 +741,16 @@ macro_rules! delivery {
             /// one retired, back to the silo's delivery path, all at once,
             /// so that one that cannot go yet holds none of the others back: each
             /// goes to the grain's next activation once its activator knows
-            /// where that is, or is given up as `loss` once its own
-            /// deadline, the response timeout from now, or `cutoff`, passed
-            /// first; or as [lost](Loss::Lost) when its link never told
-            /// whether it took it, as it may have run then.
+            /// where that is, or is given up once its own deadline, the
+            /// response timeout from now, or `cutoff`, passed first: as
+            /// [fenced](Loss::Fenced) or [refused](Loss::Refused), whichever
+            /// kept it back last; or as [lost](Loss::Lost) when its link
+            /// never told whether it took it, as it may have run then.
             pub(crate) async fn hand_back<J, S>(
                 silo: &'static S,
                 key: J::Key,
                 leftovers: alloc::vec::Vec<Envelope<J, S, Mail<J, S>>>,
                 cutoff: Option<Duration>,
-                loss: Loss,
             ) where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
@@ -753,7 +760,7 @@ macro_rules! delivery {
                 let handing = leftovers.into_iter().map(|envelope| {
                     let until = until(silo, envelope.deadline);
                     let until = cutoff.map_or(until, |cutoff| until.min(cutoff));
-                    hand_on::<J, S>(silo, key.clone(), envelope, until, loss)
+                    hand_on::<J, S>(silo, key.clone(), envelope, until)
                 });
                 futures_util::future::join_all(handing).await;
             }
@@ -761,15 +768,14 @@ macro_rules! delivery {
             /// Hand `envelope` on to the grain `key`, asking its activator
             /// again whenever it does not know where the grain lives yet,
             /// or the silo it names did not take it, until `until`, then
-            /// give it up as `loss`, or as [`hand_back`] says when it may
-            /// have run. A silo without a network gives up the first time:
-            /// the grain can live nowhere else, so nothing would change.
+            /// give it up as [`hand_back`] says. A silo without a network
+            /// that answers for no activation, as while it drains, gives it
+            /// up at once: the grain can live nowhere else.
             async fn hand_on<J, S>(
                 silo: &'static S,
                 key: J::Key,
                 envelope: Envelope<J, S, Mail<J, S>>,
                 until: Duration,
-                loss: Loss,
             ) where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
@@ -792,7 +798,9 @@ macro_rules! delivery {
                         |_, envelope| envelope,
                     )
                     .await;
-                    envelope = match (delivered, handover) {
+                    let nowhere = silo.network().is_none() && matches!(delivered, Err(Refusal::Refused(_)));
+                    let loss;
+                    (envelope, loss) = match (delivered, handover) {
                         (Ok(()), _) => return,
                         (Err(Refusal::Remote(peer, at, envelope)), Some(handover)) => {
                             match cross::<J, S>(silo, peer.clone(), &at, envelope, handover).await {
@@ -802,33 +810,39 @@ macro_rules! delivery {
                                     give_up::<J, S>(silo, envelope, None, Loss::Lost);
                                     return;
                                 }
-                                Crossed::Unfit(envelope) => envelope,
+                                Crossed::Unfit(envelope) => (envelope, Loss::Refused),
                                 Crossed::Refused(envelope) => {
                                     evict::<J, S>(silo, at, peer, None).await;
-                                    envelope
+                                    (envelope, Loss::Refused)
                                 }
                             }
                         }
-                        (Err(Refusal::Refused(envelope) | Refusal::Remote(_, _, envelope) | Refusal::Fenced(_, _, envelope)), _) => envelope,
+                        (Err(Refusal::Fenced(lapse_in, _, envelope)), _) if !lapse_in.is_zero() => {
+                            (envelope, Loss::Fenced)
+                        }
+                        (Err(refusal), _) => (refusal.into_value(), Loss::Refused),
                     };
-                    let elsewhere = silo.network().is_some();
-                    if !elsewhere || !wait_out(silo, Duration::ZERO, until).await {
-                        give_up_queued::<J, S>(silo, &key, envelope, loss);
+                    if nowhere || !wait_out(silo, Duration::ZERO, until).await {
+                        let until = self::until(silo, None);
+                        give_up_queued::<J, S>(silo, &key, envelope, loss, until).await;
                         return;
                     }
                 }
             }
 
             /// [`give_up`] on `envelope`, queued for the grain `key`, naming
-            /// its message if it can cross to another silo.
-            pub(crate) fn give_up_queued<J, S>(
+            /// its message if it can cross to another silo, and waiting
+            /// until `until` for room to tell the hooks.
+            pub(crate) async fn give_up_queued<J, S>(
                 silo: &'static S,
                 key: &J::Key,
                 mut envelope: Envelope<J, S, Mail<J, S>>,
                 loss: Loss,
+                until: Duration,
             ) where
-                J: GrainInterface,
+                J: GrainInterface<Key: Hash>,
                 S: Route<J>,
+                $($aside)*
             {
                 let message = match Route::<J>::host(silo).handover() {
                     Some(handover) => {
@@ -838,7 +852,24 @@ macro_rules! delivery {
                     }
                     None => None,
                 };
-                give_up::<J, S>(silo, envelope, message, loss);
+                #[cfg(feature = "tracing")]
+                crate::trace::undelivered::<J>(&envelope.key, None);
+                let interface = Fingerprint::interface::<J>();
+                let to = (interface, J::VERSION, message.unwrap_or(interface));
+                let unheard = envelope.sink.ignored();
+                envelope.sink.fail();
+                let Some(lost) = unheard.then(|| undeliverable(silo, to, loss)).flatten() else {
+                    return;
+                };
+                #[cfg(feature = "tracing")]
+                let (header, origin) = (lost.header, lost.origin.clone());
+                let reported = aside(silo, Some(until), lost, internal).await;
+                #[cfg(feature = "tracing")]
+                if reported.is_err() {
+                    crate::trace::lost(&header, &origin, loss);
+                }
+                #[cfg(not(feature = "tracing"))]
+                let _no_room = reported;
             }
 
             /// What became of a request handed to another silo.
@@ -1392,7 +1423,7 @@ macro_rules! delivery {
                     .await;
                     let (peer, at, (msg, sink)) = match delivered {
                         Ok(()) => return Ok(()),
-                        Err(Refusal::Refused(refused)) => {
+                        Err(Refusal::Refused(refused) | Refusal::Ended(refused)) => {
                             value = refused;
                             break Loss::Refused;
                         }
@@ -1637,7 +1668,7 @@ macro_rules! delivery {
                     .await;
                     let (peer, at, (mail, sink)) = match delivered {
                         Ok(()) => return Ok(Awaiting::called(silo, receiver, ends)),
-                        Err(Refusal::Refused(_) | Refusal::Fenced(..)) => return Err(CallError::Refused),
+                        Err(Refusal::Refused(_) | Refusal::Ended(_) | Refusal::Fenced(..)) => return Err(CallError::Refused),
                         Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
                     };
                     let encoded = silo

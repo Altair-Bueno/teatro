@@ -440,6 +440,10 @@ struct Predecessor<S: Silo> {
 /// What an activator still has of a grain while it asks the directory about
 /// it: the fenced activation that may still be ending, and the highest number
 /// it asked to claim the grain under and did not release.
+/// What the activations that hand requests on must be sent for the drains
+/// to wait for them.
+type Holds<S> = Vec<(Stopper<S>, Done<S>)>;
+
 type Held<I, S, Q> = (Option<Active<I, S, Q>>, Option<ClaimNumber>);
 
 /// What the activator knows about a key.
@@ -504,6 +508,9 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     report: Option<DrainReporter<I, S, Q>>,
     /// Reaches the activations that ended but may still hand requests on.
     handing: Vec<Stopper<S>>,
+    /// What those must still be sent by the end of the turn, for a drain to
+    /// wait for them.
+    asking: Holds<S>,
     /// Mailboxes kept for the messages of retiring grains that no drain
     /// took, given up by the end of the turn.
     abandoned: Vec<Inbox<I, S, Q>>,
@@ -569,6 +576,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             drained: None,
             report: None,
             handing: Vec::new(),
+            asking: Vec::new(),
             abandoned: Vec::new(),
             fences,
             lapse: None,
@@ -1177,7 +1185,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
         }
         self.handing
-            .retain(|stopper| ChannelsOf::<S>::try_send(stopper, done.clone()).is_ok());
+            .retain(|stopper| ChannelsOf::<S>::room(stopper).is_some());
+        let handing = self.handing.iter().cloned();
+        self.asking
+            .extend(handing.map(|stopper| (stopper, done.clone())));
         self.drained = Some(done);
         self.report = Some(report);
     }
@@ -1186,7 +1197,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// behind `stopper`, which hands requests on.
     fn handing(&mut self, stopper: Stopper<S>) {
         if let Some(done) = &self.drained {
-            let _ended = ChannelsOf::<S>::try_send(&stopper, done.clone());
+            self.asking.push((stopper.clone(), done.clone()));
         }
         self.handing
             .retain(|stopper| ChannelsOf::<S>::room(stopper).is_some());
@@ -1751,6 +1762,20 @@ macro_rules! dispatch {
             }
         }
 
+        /// Have the activations that still hand requests on hold each drain
+        /// of `asking`.
+        async fn ask_to_hold<I, S>(silo: &'static S, asking: Holds<S>)
+        where
+            I: GrainInterface,
+            S: Route<SpawnApi<$task>>,
+            $($bounds)*
+        {
+            for (stopper, done) in asking {
+                let sending = crate::delivery::$delivery::offer_for(silo, stopper, None, done, |done| done);
+                let _ended = sending.await;
+            }
+        }
+
         fn turn<I, S, Q>(
             this: &mut Activator<I, S, $task, Q>,
             silo: &'static S,
@@ -1858,6 +1883,8 @@ macro_rules! dispatch {
                         }
                     }
                 }
+                let asking = core::mem::take(&mut this.asking);
+                let ((), _fenced) = fencing(this, silo, ask_to_hold::<I, S>(silo, asking)).await;
                 this.settle_drain();
                 Ok(())
             }
@@ -1913,6 +1940,7 @@ mod local_flavor {
     use super::Future;
     use super::GrainInterface;
     use super::Hash;
+    use super::Holds;
     use super::Infallible;
     use super::LocalHandle;
     use super::LocalTask;
@@ -1967,6 +1995,7 @@ mod shared_flavor {
     use super::GrainInterface;
     use super::Handle;
     use super::Hash;
+    use super::Holds;
     use super::Infallible;
     use super::Locate;
     use super::Mail;

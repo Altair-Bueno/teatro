@@ -1066,13 +1066,13 @@ macro_rules! flavor {
                                 }
                                 (at, value)
                             }
-                            delivery::Refusal::Refused((_, sink)) if receipt.awaited().is_some() && (hasty || !call) => {
+                            delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Ended((_, sink)) if receipt.awaited().is_some() && (hasty || !call) => {
                                 if hasty {
                                     sink.release();
                                 }
                                 return decline(receipt, crate::Declined::Busy);
                             }
-                            delivery::Refusal::Refused(_) => {
+                            delivery::Refusal::Refused(_) | delivery::Refusal::Ended(_) => {
                                 lose(silo, hooks, header, &origin, Loss::Refused);
                                 return gave_up(receipt);
                             }

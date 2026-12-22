@@ -259,14 +259,14 @@ macro_rules! flavor {
         pub mod $flavor {
             use alloc::boxed::Box;
             use alloc::vec::Vec;
-            use core::future::{Future as _, poll_fn};
+            use core::future::{Future as _, pending, poll_fn};
             use core::hash::Hash;
             use core::num::NonZeroUsize;
             use core::pin::{Pin, pin};
             use core::task::{Context, Poll};
             use core::time::Duration;
 
-            use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _};
+            use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, select};
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
             use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
@@ -445,7 +445,7 @@ macro_rules! flavor {
                     }
                     let parked = alloc::vec![envelope];
                     let until = Some(cutoff);
-                    delivery::hand_back::<I, S>(silo, key.clone(), parked, until, Loss::Refused).await;
+                    delivery::hand_back::<I, S>(silo, key.clone(), parked, until).await;
                     if silo.binding().now() < cutoff {
                         cutoff = next();
                     }
@@ -470,15 +470,14 @@ macro_rules! flavor {
             /// activation following it start, and tell its activator, and
             /// whether it lost the turns it deferred, `unsaved`; then hand
             /// the `leftovers` it never ran back to the silo's delivery
-            /// path, which gives those that find no activation in time up
-            /// for the loss next to them. Drains wait until each went one
-            /// way or the other, those that begin meanwhile too.
+            /// path. Drains wait until each was handed on or given up, those
+            /// that begin meanwhile too.
             async fn end<I, S>(
                 silo: &'static S,
                 key: I::Key,
                 done: Done<S>,
                 generation: u64,
-                (leftovers, loss): (Vec<Envelope<I, S, Mail<I, S>>>, Loss),
+                leftovers: Vec<Envelope<I, S, Mail<I, S>>>,
                 unsaved: bool,
             )
             where
@@ -493,10 +492,23 @@ macro_rules! flavor {
                 }
                 let (stopper, stop) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let _activator_gone = tell::<I, S, _>(silo, Handing::<S> { stopper }).await;
-                drop(done);
-                retired::<I, S>(silo, key.clone(), generation, unsaved).await;
-                delivery::hand_back::<I, S>(silo, key, leftovers, None, loss).await;
-                drop(stop);
+                let handing = Box::pin(async move {
+                    drop(done);
+                    retired::<I, S>(silo, key.clone(), generation, unsaved).await;
+                    delivery::hand_back::<I, S>(silo, key, leftovers, None).await;
+                });
+                select(handing, pin!(hold_drains::<S>(stop))).await;
+            }
+
+            /// Hold every drain that asks on `stop` until dropped. It keeps
+            /// reading, as a binding may bound unbounded channels too.
+            async fn hold_drains<S: Silo>(mut stop: Stop<S>) {
+                let mut held: Vec<Done<S>> = Vec::new();
+                while let Some(done) = ChannelsOf::<S>::recv(&mut stop).await {
+                    held.retain(|done| ChannelsOf::<S>::room(done).is_some());
+                    held.push(done);
+                }
+                pending::<()>().await;
             }
 
             /// Ask the store of `G` with `msg` and await its reply.
@@ -1071,8 +1083,7 @@ macro_rules! flavor {
             }
 
             /// The [`leftovers`] of an activation of the grain `key` to hand
-            /// on, and the loss to give those up for that find no next
-            /// activation in time. There are none when it `served` no
+            /// on. There are none when it `served` no
             /// request, unless it was `fenced`: the next activation would
             /// most likely fail to start the same way, and handing them on
             /// could go on for ever, so they are given up here.
@@ -1083,22 +1094,22 @@ macro_rules! flavor {
                 held: Option<Envelope<I, S, Mail<I, S>>>,
                 served: bool,
                 fenced: bool,
-            ) -> (Vec<Envelope<I, S, Mail<I, S>>>, Loss)
+            ) -> Vec<Envelope<I, S, Mail<I, S>>>
             where
-                I: GrainInterface,
+                I: GrainInterface<Key: Hash>,
                 S: Route<I>,
+                $($reach)*
+                $($handback)*
             {
                 let leftovers = leftovers::<I, S>(&mut inbox, held).await;
-                if fenced {
-                    return (leftovers, Loss::Fenced);
+                if fenced || served {
+                    return leftovers;
                 }
-                if served {
-                    return (leftovers, Loss::Refused);
-                }
+                let until = delivery::until(silo, None);
                 for envelope in leftovers {
-                    delivery::give_up_queued::<I, S>(silo, key, envelope, Loss::Refused);
+                    delivery::give_up_queued::<I, S>(silo, key, envelope, Loss::Refused, until).await;
                 }
-                (Vec::new(), Loss::Refused)
+                Vec::new()
             }
 
             async fn run_virtual<G, S>(
@@ -1201,7 +1212,7 @@ macro_rules! flavor {
                         None => break unsaved.lost(),
                     }
                 };
-                let (leftovers, loss) =
+                let leftovers =
                     unserved::<Of<G>, S>(silo, &key, inbox, held, served, fence.heard()).await;
                 #[cfg(feature = "tracing")]
                 tracing::debug!(
@@ -1211,7 +1222,7 @@ macro_rules! flavor {
                     handed_back = leftovers.len(),
                     "grain retired"
                 );
-                end::<Of<G>, S>(silo, key, done, generation, (leftovers, loss), lost).await;
+                end::<Of<G>, S>(silo, key, done, generation, leftovers, lost).await;
                 drop(retiring);
             }
 

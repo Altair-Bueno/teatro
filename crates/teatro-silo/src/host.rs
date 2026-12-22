@@ -1037,10 +1037,12 @@ impl<S: Silo> Running<S> {
     ///
     /// Resolves once every such activation ended, every message taken in
     /// for them was handed to the link of the silo holding the grain next,
-    /// or given up, no sender waits for the directory to say where a
-    /// grain lives, and every request that the silo's ingress had by the
-    /// time the activations ended was handed on or answered, its reply taken
-    /// by the link: replies of reads, failures and outcomes of a
+    /// or given up, every activation that had ended before, as when its
+    /// store refused a save or the silo was fenced, was done handing on or
+    /// giving up the requests it never ran, no sender waits for the directory
+    /// to say where a grain lives, and every request that the silo's ingress
+    /// had by the time the activations ended was handed on or answered, its
+    /// reply taken by the link: replies of reads, failures and outcomes of a
     /// [`CallInto`](teatro::CallInto) included, and those of pinned and
     /// stateless grains too, as a drain should lose no reply. Those are the
     /// requests from other silos, one-way ones that found the ingress's
@@ -1081,16 +1083,16 @@ impl<S: Silo> Running<S> {
     /// retire, replies leave and pinned grains catch up, and ends the lease
     /// after that, so other silos
     /// may take its grains at once. Draining again waits for the same
-    /// activations, and anew for pinned and stateless grains. The report counts
-    /// the activations that ended without saving the turns they deferred, as [`unsaved`](Drained::unsaved).
+    /// activations, those still handing requests on included, and anew for
+    /// pinned and stateless grains. The report counts the activations that ended without saving the turns they deferred, as [`unsaved`](Drained::unsaved).
     ///
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,
     /// it gives up what still waits for a retiring grain, stops waiting
-    /// for the futures of [`Boot::on_drain`], for the requests waiting to be
-    /// sent again, for the replies to other silos and for pinned and
-    /// stateless grains, leaving them to the executor, ends the lease, and
-    /// returns
+    /// for what ended activations still hand on, for the futures of
+    /// [`Boot::on_drain`], for the requests waiting to be sent again, for the
+    /// replies to other silos and for pinned and stateless grains, leaving them
+    /// to the executor, ends the lease, and returns
     /// [cut short](Drained::cut_short). It waits for the directory's answer
     /// to its first request to end the lease, but no longer past the
     /// window while the directory does not answer: the silo keeps asking,
