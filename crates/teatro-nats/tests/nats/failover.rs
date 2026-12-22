@@ -108,9 +108,9 @@ async fn silos_share_grains_through_nats_alone(#[future(awt)] nats: Option<Serve
     silos_share_grains(&server, || Shares::Nats(1)).await;
 }
 
-/// A caller of a grain nobody holds waits while the only silo that may host
-/// it drains, and gets no reply once that silo left, before its deadline;
-/// a later caller gets none at once.
+/// A caller of a grain nobody holds, asking while the only silo that may
+/// host it drains, waits for a host until its deadline, also once that silo
+/// left; a later caller is refused at once.
 async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl Fn() -> Shares) {
     let caller = Plan {
         hosts: false,
@@ -119,23 +119,26 @@ async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl F
     let left = Box::pin(start(server, caller)).await;
     let right = Box::pin(start(server, plan(shares()))).await;
     assert!(eventually(|| async { ask(left.client, 99, Read {}).await.is_ok() }).await);
+    let hosted = || async {
+        let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, encoded(2));
+        let view = GrainId::<DirectoryApi<Bytes, Peer>>::new(());
+        let asked = left.client.request(&view, locate).await.unwrap();
+        asked.reply().await.unwrap().is_some()
+    };
     let nap = Nap { millis: 2_000 };
-    let (napped, (), waited) = tokio::join!(
-        ask(right.client, 1, nap),
-        async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            right.leave().await;
-        },
-        async {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            let asked = Instant::now();
-            assert_eq!(ask(left.client, 2, bump(1)).await, Err(CallError::Refused));
-            asked.elapsed()
-        }
+    let napping = right.client.request(&GrainId::<TallyApi>::new(1), nap);
+    let napping = napping.await.unwrap();
+    let ((), waited) = tokio::join!(right.leave(), async {
+        assert!(eventually(|| async { !hosted().await }).await);
+        let asked = Instant::now();
+        assert_eq!(ask(left.client, 2, bump(1)).await, Err(CallError::Refused));
+        asked.elapsed()
+    });
+    assert_eq!(napping.reply().await, Ok(()));
+    assert!(
+        waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(100)),
+        "{waited:?}"
     );
-    assert_eq!(napped, Ok(()));
-    assert!(waited >= Duration::from_secs(1), "{waited:?}");
-    assert!(waited < RESPONSE_TIMEOUT, "{waited:?}");
     let asked = Instant::now();
     assert_eq!(ask(left.client, 3, bump(1)).await, Err(CallError::Refused));
     assert!(
