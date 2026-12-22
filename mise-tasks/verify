@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+#MISE description="Run every check once on the tip of sweep and move master to it when all pass"
+set -euo pipefail
+
+common="$(git rev-parse --path-format=absolute --git-common-dir)"
+locked() {
+  local lock="$common/$1"
+  shift
+  if command -v flock >/dev/null; then flock "$lock" "$@"; else lockf -k "$lock" "$@"; fi
+}
+
+if [ -z "${VERIFY_LOCKED:-}" ]; then
+  export VERIFY_LOCKED=1
+  locked verify.lock "$0" "$@"
+  exit
+fi
+
+tip="$(git rev-parse sweep)"
+base="$(git rev-parse master)"
+if [ "$tip" = "$base" ]; then
+  echo "NOTHING TO VERIFY: master is at sweep"
+  exit
+fi
+
+# A worktree of its own: branches land on sweep while the checks run, and
+# its build output is kept from one run to the next.
+work="$(dirname "$common")/.claude/worktrees/verify"
+[ -d "$work" ] || git worktree add --quiet --detach "$work" "$tip"
+git -C "$work" checkout --quiet --detach "$tip"
+cd "$work"
+
+logs="$work/target/verify"
+mkdir -p "$logs"
+export CI=true
+failed=()
+not_verified() {
+  {
+    echo "NOT VERIFIED: ${failed[*]}. master stays at $base; on sweep since then:"
+    git log --format='%h %s' "$base..$tip"
+  } >&2
+  exit 1
+}
+check() {
+  local log="$logs/$1.log"
+  if mise run "$1" >"$log" 2>&1; then
+    echo "ok $1"
+  else
+    grep -aE '^(error|warning: unused)|^ +(FAIL|SIGABRT|TIMEOUT)|panicked at|Summary' "$log" | sort -u | head -n 40 >&2 || true
+    echo "failed $1, see $log" >&2
+    failed+=("$1")
+  fi
+  grep -aE '^ +FLAKY' "$log" | sort -u || true
+}
+
+quick=(check-fmt typos)
+builds=(deny lint check-docs check-embedded)
+tests=(test test-failover)
+if git diff --quiet "$base" "$tip" -- . ':(exclude)docs' ':(exclude,glob)*.md' ':(exclude).claude'; then
+  builds=()
+  tests=()
+fi
+for task in "${quick[@]}" ${builds[@]+"${builds[@]}"}; do
+  check "$task"
+  [ "${#failed[@]}" -eq 0 ] || not_verified
+done
+for task in ${tests[@]+"${tests[@]}"}; do
+  check "$task"
+done
+[ "${#failed[@]}" -eq 0 ] || not_verified
+
+at="$(git worktree list --porcelain | awk '
+  /^worktree /{ path = substr($0, 10) } $0 == "branch refs/heads/master" { print path }')"
+if [ -n "$at" ]; then
+  locked land.lock git -C "$at" merge --quiet --ff-only "$tip"
+else
+  locked land.lock git branch --force master "$tip"
+fi
+echo "VERIFIED $tip"

@@ -51,7 +51,7 @@ A change is ready when `lint`, `check-fmt`, `typos`, `check-docs`, `check-embedd
 
 Write the test first. Who decides what is in [docs/vision.md](docs/vision.md).
 
-Conventional Commits, with `!` and a `BREAKING CHANGE` footer when an API or a behaviour breaks. The history is the changelog: put there what changed, why, and what was measured. Work reaches `master` only through `mise run land`, which takes a reviewed branch, rebases it, runs every check once and fast-forwards `master`. Nothing is pushed without the owner.
+Conventional Commits, with `!` and a `BREAKING CHANGE` footer when an API or a behaviour breaks. The history is the changelog: put there what changed, why, and what was measured. Work reaches `master` in two steps. `mise run land` rebases a reviewed branch onto `sweep`, checks only formatting and spelling, and moves `sweep` to it. `mise run verify` then runs every check once on whatever `sweep` holds by then, and fast-forwards `master` when all pass. So `master` always passed every check, while `sweep` may be broken for a while. Nothing is pushed without the owner.
 
 Each piece of parallel work has its own git worktree and branch.
 
@@ -73,7 +73,9 @@ Work runs without anyone waiting for the owner. Each role hands on only its resu
 1. The reviewer reads the diff against [REVIEW.md](REVIEW.md), without the builder's report.
 2. On `FIX`, the builder mends the findings, or the lead rejects one with a reason, and the same reviewer reads what changed.
 3. After two rounds with real faults left, the lead stops and the coordinator decides: another design, a smaller item, or none.
-4. On `LAND`, `mise run land` checks that the reviewed commit is the one landing and runs every check once.
+4. On `LAND`, `mise run land` checks that the reviewed commit is the one landing and puts it on `sweep`.
+
+**Verifying.** Nobody runs a check that `verify` runs anyway, except on what they touch: failing late costs less than checking twice. The coordinator starts `mise run verify` whenever `sweep` is ahead of `master` and none is running. When it fails, `master` stays, and the lead whose change broke it mends it in a new branch or reverts it; until then only that mend matters for `sweep`.
 
 A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, a lint. A question that had to be settled from the vision, and that other work will meet too, is recorded in [docs/decisions.md](docs/decisions.md); if it changes what a review must look for, it also goes into REVIEW.md.
 
@@ -81,11 +83,11 @@ A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, 
 
 - at most three leads, and no new one with less than 40 GB of disk free, since the build of one worktree reaches 20 GB;
 - `CARGO_BUILD_JOBS=4` and `--test-threads 4` in every worktree;
-- the whole suite runs only while landing, one branch at a time, and benchmarks only with nothing else running;
+- the whole suite runs only in `mise run verify`, and benchmarks only with nothing else running;
 - a builder on Sonnet for mechanical items, on Opus for the engine, the directories and the router;
 - nobody polls a running agent or repeats its work.
 
-**The loop stops** when the backlog holds only items marked **Waits**, or when `master` fails a check: then mending it is the only work.
+**The loop stops** when the backlog holds only items marked **Waits**, or when `master` fails a check, which `verify` should make impossible: then mending it is the only work.
 
 ## Documents
 

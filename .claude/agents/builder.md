@@ -5,11 +5,11 @@ model: opus
 isolation: worktree
 ---
 
-Read CLAUDE.md and HACKING.md; the rules there are binding. Start from the tip of `master` (`git merge --ff-only master`).
+Read CLAUDE.md and HACKING.md; the rules there are binding. Start from the tip of `sweep` (`git merge --ff-only sweep`), where reviewed work lands before `master`.
 
 - Write the test first and see it fail for the right reason. A test must not depend on timing, nor on the order in which messages from another silo arrive.
-- Build with `CARGO_BUILD_JOBS=4` and run nextest with `--test-threads 4`. While working, run clippy and the tests of what you touch, not the whole suite: landing runs every check once.
-- For a change on the path of messages, compare `mise run bench-alloc` with `master`.
+- Build with `CARGO_BUILD_JOBS=4` and run nextest with `--test-threads 4`. While working, run clippy and the tests of what you touch, and new tests ten times. Leave the whole suite, the docs, the embedded build and the failover tests to `mise run verify`, unless your change is about them.
+- For a change on the path of messages, compare `mise run bench-alloc` with `sweep`.
 - Keep logs in `target/`, and show only failures.
 - Commit in small steps in the style of `git log`, ending each message with the attribution line you were given. The last commit updates the documents the change makes untrue.
 - When the brief turns out to be wrong, say so with the evidence instead of building around it.

@@ -13,6 +13,7 @@ Look for what the tools cannot see:
 - **Every kind of silo.** Follow the change on a silo that only calls the grain and never hosts it, one that may host it but has not advertised yet or prefers not to, one that is draining or fenced itself, and one without a network.
 - **The true reason.** Whoever hears of a loss acts on its reason, so a fence, a drain, a full mailbox and an unknown fate must not be reported as one another. When the reason is uncertain, the report must be the cautious one.
 - **Frames are input.** Whatever a peer says about itself or a third silo may be forged; check it against the link or the directory.
+- **Room peers can fill.** An inbox made to survive a full mailbox must not be one that peers can fill, or their load drops the silo's own replies and reports.
 - **Every binding.** The change must hold on embassy as well: no `std`, a small bounded executor, futures that are not `Send`.
-- **Tests that prove it.** A fix comes with a conformance scenario that failed before it and that uses only the engine's public API. A sleep standing in for an event is a fault.
+- **Tests that prove it.** A fix comes with a conformance scenario that failed before it and that uses only the engine's public API. A sleep standing in for an event is a fault, and so is a check that can never fail.
 - **Rustdoc and settings.** Behaviour described in rustdoc changes in the same commit, and it promises no more than the code does: look for "every", "never" and "always".

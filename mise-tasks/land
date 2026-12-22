@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-#MISE description="Rebase a reviewed branch, run every check once and move sweep and master to it"
+#MISE description="Rebase a reviewed branch onto sweep and move sweep to it; `mise run verify` checks sweep later"
 #USAGE arg "<branch>" help="Branch to land, checked out in a worktree of its own"
 #USAGE flag "--reviewed <sha>" help="Tip of the branch that was reviewed" required=#true
-#USAGE flag "--repeat <filter>" help="Nextest filter of the new and changed tests, run ten times"
 set -euo pipefail
 
 branch="$usage_branch"
@@ -25,53 +24,26 @@ work="$(worktree_of "$branch")"
 [ -z "$(git -C "$work" status --porcelain)" ] || fail "$work has uncommitted changes"
 [ "$(git -C "$work" rev-parse HEAD)" = "$(git rev-parse "$usage_reviewed^{commit}")" ] ||
   fail "the tip of $branch is not the commit that was reviewed"
-for target in master sweep; do
-  git show-ref --quiet "refs/heads/$target" || continue
-  git merge-base --is-ancestor "$target" master || fail "$target holds commits master does not"
-done
+git show-ref --quiet refs/heads/sweep || git branch sweep master
+git merge-base --is-ancestor master sweep || fail "master holds commits sweep does not"
 
 cd "$work"
-git -c rebase.autoStash=false rebase --quiet master || {
+git -c rebase.autoStash=false rebase --quiet sweep || {
   conflicts="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
   git rebase --abort
-  fail "conflicts with master in $conflicts"
+  fail "conflicts with sweep in $conflicts"
 }
 
-logs="$work/target/land"
-mkdir -p "$logs"
-export CI=true
-failed=()
-passes() {
-  local name="$1"
-  shift
-  if "$@" >"$logs/$name.log" 2>&1; then
-    echo "ok $name"
-  else
-    grep -aE '^(error|warning: unused)|^ +(FAIL|SIGABRT|TIMEOUT)|panicked at|Summary' "$logs/$name.log" | sort -u | head -n 40 >&2 || true
-    echo "failed $name, see $logs/$name.log" >&2
-    return 1
-  fi
-}
-for task in check-fmt typos deny lint check-docs check-embedded; do
-  passes "$task" mise run "$task" || fail "$task"
+for task in check-fmt typos; do
+  output="$(mise run "$task" 2>&1)" || { echo "$output" | tail -n 40 >&2; fail "$task"; }
 done
-for task in test test-failover; do
-  passes "$task" mise run "$task" || failed+=("$task")
-done
-if [ -n "${usage_repeat:-}" ]; then
-  passes repeat cargo nextest run --workspace -E "$usage_repeat" --stress-count 10 || failed+=(repeat)
-fi
-[ "${#failed[@]}" -eq 0 ] || fail "${failed[*]}"
 
 tip="$(git rev-parse HEAD)"
-for target in master sweep; do
-  git show-ref --quiet "refs/heads/$target" || continue
-  at="$(worktree_of "$target")"
-  if [ -n "$at" ]; then
-    git -C "$at" merge --quiet --ff-only "$tip"
-  else
-    git branch --force "$target" "$tip"
-  fi
-done
+at="$(worktree_of sweep)"
+if [ -n "$at" ]; then
+  git -C "$at" merge --quiet --ff-only "$tip"
+else
+  git branch --force sweep "$tip"
+fi
 cargo clean --quiet
-echo "LANDED $tip"
+echo "LANDED on sweep $tip"
