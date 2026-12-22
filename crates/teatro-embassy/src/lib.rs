@@ -6,8 +6,9 @@
 //!   [`embassy_time`]. It hosts grains implementing
 //!   [`LocalDispatch`](teatro::runtime::LocalDispatch).
 //! - Embassy tasks are allocated statically, so a silo cannot spawn one per
-//!   activation. The binding queues every activation to a [`Driver`] instead,
-//!   and a single embassy task runs them all with [`drive`].
+//!   activation. The binding queues every activation to its [`Tasks`] instead,
+//!   and a single embassy task runs them all with [`drive`], which also wakes
+//!   whatever sleeps in the silo.
 //! - [`MemoryStore`] is a system grain kept in memory; timers are hosted with
 //!   [`host_timers`](teatro_silo::local::host_timers), and woken by the silo's
 //!   [`EmbassyClock`], on embassy's clock and channels.
@@ -50,22 +51,34 @@
 //! differ on every boot of every board: a weak generator or an image cloned
 //! with its seed gives silos the same ids.
 //!
-//! # Timer queue
+//! # Sleeping
 //!
-//! The driver runs many activations inside one embassy task, and polls each
-//! with a waker of its own rather than the task's. Embassy's integrated
-//! timer queue only accepts wakers of embassy tasks, and panics on any
-//! other, so applications must enable one of the `generic-queue-*` features
-//! of `embassy-time`.
+//! Embassy keeps an entry for a timer until its deadline, even after the
+//! timer is dropped, in a queue of fixed size that keeps its tasks awake
+//! when it is full. A silo drops most of its timers early: every request
+//! answered in time leaves a response timeout behind. So a [`Sleep`] of the
+//! binding is no embassy timer. It asks the task running [`drive`] to wake
+//! it, and that task holds one embassy timer, for the earliest deadline,
+//! and forgets the sleeps that were dropped. How many sleep at once is
+//! bounded by the allocator only.
 //!
-//! The generic queue keeps one entry per waker. Size it for everything that
-//! may sleep at once: the silo's clock, which sleeps once however many
-//! timers are armed, each activation awaiting
-//! an idle timeout or a reply with its response timeout, each read turn
-//! awaiting a reply, each activation waiting for room in a full mailbox,
-//! plus the application's own timers. Over capacity, the queue wakes its
-//! most recent entry to make room, which polls it again and makes it
-//! register again: correct, but a busy loop while it lasts.
+//! - Sleeps end only while [`drive`] runs. Those polled before it starts end
+//!   once it does, and none ends after its [`Tasks`] are dropped.
+//! - The driving task reads up to `T` sleeps, the second parameter of
+//!   [`Embassy`], each time it reads its queue, and makes room for more as it
+//!   does. More that start at once wait for that room.
+//! - That one timer works with embassy's integrated timer queue if an embassy
+//!   task awaits [`drive`] directly.
+//!
+//! The code of grains, and all else that [`drive`] runs, must sleep with the
+//! binding's [`sleep`](Binding::sleep). [`drive`] polls it with wakers of its
+//! own, and an `embassy_time::Timer` polled with those panics on embassy's
+//! integrated queue. An application whose grains await embassy timers,
+//! themselves or inside a driver they call, must enable one of the
+//! `generic-queue-*` features of `embassy-time`. Such a queue keeps the entry
+//! of each of those timers until its deadline, dropped or not, and must have
+//! room for them all: when it is full, its entries wake each other, and the
+//! board does not sleep until some expire.
 //!
 //! # Capacity
 //!
@@ -85,7 +98,7 @@
 //! usually receives before the driver runs again, so that senders rarely
 //! wait.
 //!
-//! The [`Driver`]'s task queue has a capacity of its own, `T`, the second
+//! The queue of tasks to start has a capacity of its own, `T`, the second
 //! parameter of [`Embassy`]. It must hold every task handed to the binding
 //! before the driver runs: one per pinned grain and activator when the
 //! silo starts. A task the queue cannot take then makes
@@ -98,9 +111,12 @@
 extern crate alloc;
 
 mod channel;
+mod sleep;
 
 use core::fmt;
 use core::future::Future;
+use core::future::poll_fn;
+use core::pin::pin;
 use core::time::Duration;
 
 pub use channel::EmbassyChannels;
@@ -108,7 +124,9 @@ pub use channel::EmbassyPermit;
 pub use channel::EmbassyReceiver;
 pub use channel::EmbassySender;
 use embassy_time::Instant;
-use embassy_time::Timer;
+pub use sleep::Sleep;
+use sleep::Sleepers;
+use sleep::Sleeps;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::LocalDriver;
@@ -122,13 +140,9 @@ use teatro_silo::SpawnLocal;
 /// [Capacity](crate#capacity).
 pub const CAPACITY: usize = 8;
 
-/// Default number of tasks the [`Driver`] of an [`Embassy`] binding queues
-/// before its [`Tasks`] pick them up; see [Capacity](crate#capacity).
+/// Default number of tasks an [`Embassy`] binding queues before its
+/// [`Tasks`] pick them up; see [Capacity](crate#capacity).
 pub const TASK_CAPACITY: usize = 16;
-
-/// Queues up to `T` activations of an [`Embassy`] binding for its
-/// [`Tasks`].
-pub type Driver<const T: usize = TASK_CAPACITY> = LocalDriver<EmbassyChannels<T>>;
 
 /// The clock of a silo on an [`Embassy`] binding with channels of `N` slots:
 /// the one grain of the silo that sleeps, on embassy's clock, until the
@@ -138,26 +152,36 @@ pub type Driver<const T: usize = TASK_CAPACITY> = LocalDriver<EmbassyChannels<T>
 pub type EmbassyClock<const N: usize = CAPACITY> =
     teatro_silo::Clock<teatro_silo::Local, EmbassyChannels<N>>;
 
-/// Runs the activations queued to its [`Driver`]s inside one embassy task;
-/// see [`drive`].
-pub type Tasks<const T: usize = TASK_CAPACITY> = LocalTasks<EmbassyChannels<T>>;
+/// The activations of an [`Embassy`] binding and its clones, and their
+/// sleeps, for one embassy task to run with [`drive`].
+pub struct Tasks<const T: usize = TASK_CAPACITY> {
+    activations: LocalTasks<EmbassyChannels<T>>,
+    sleepers: Sleepers<T>,
+}
+
+impl<const T: usize> fmt::Debug for Tasks<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Tasks")
+    }
+}
 
 /// The binding of silos running on embassy.
 ///
 /// - `N` is the capacity of every channel of the silo: no mailbox or reply
 ///   channel holds more than `N` values, whatever its configured capacity.
-/// - `T` is the capacity of the [`Driver`]'s task queue: it must hold every
+/// - `T` is the capacity of the queue of tasks to start: it must hold every
 ///   task the silo starts before the driver runs, such as the pinned grains and
 ///   activators [`Boot::start`](teatro_silo::Boot::start) hands it.
 ///
 /// See [Capacity](crate#capacity).
 ///
-/// Activations are queued to a [`Driver`] whose [`Tasks`] one embassy task
-/// runs with [`drive`]. Clones of the binding share the driver.
+/// Activations are queued to the binding's [`Tasks`], which one embassy task
+/// runs with [`drive`]. Clones of the binding share them.
 #[derive(Clone)]
 pub struct Embassy<const N: usize = CAPACITY, const T: usize = TASK_CAPACITY> {
     origin: Instant,
-    driver: Driver<T>,
+    driver: LocalDriver<EmbassyChannels<T>>,
+    sleeps: Sleeps<T>,
 }
 
 impl<const N: usize, const T: usize> fmt::Debug for Embassy<N, T> {
@@ -171,29 +195,28 @@ impl<const N: usize, const T: usize> fmt::Debug for Embassy<N, T> {
 }
 
 impl<const N: usize, const T: usize> Embassy<N, T> {
-    /// A binding queuing activations to a new driver holding up to `T`
-    /// tasks not yet picked up, and the runner of those tasks. Its clock
-    /// starts now.
+    /// A binding queuing up to `T` activations not yet picked up, and the
+    /// runner of those activations and of its sleeps. Its clock starts now.
     #[must_use]
     pub fn new() -> (Self, Tasks<T>) {
-        let (driver, tasks) = Driver::new(Capacity::Unbounded);
-        (Self::with_driver(driver), tasks)
-    }
-
-    /// A binding queuing activations to `driver`, such as one made with
-    /// [`LocalDriver::new`] for a smaller task queue. Its clock starts now.
-    #[must_use]
-    pub fn with_driver(driver: Driver<T>) -> Self {
-        Self {
+        let (driver, activations) = LocalDriver::new(Capacity::Unbounded);
+        let (sleeps, sleepers) = Sleepers::new();
+        let binding = Self {
             origin: Instant::now(),
             driver,
-        }
+            sleeps,
+        };
+        let tasks = Tasks {
+            activations,
+            sleepers,
+        };
+        (binding, tasks)
     }
 }
 
 impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
     type Channels = EmbassyChannels<N>;
-    type Sleep = Timer;
+    type Sleep = Sleep<T>;
 
     fn now(&self) -> Duration {
         Instant::now()
@@ -201,8 +224,8 @@ impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
             .map_or_default(Duration::from)
     }
 
-    fn sleep(&self, duration: Duration) -> Timer {
-        Timer::at(deadline(Instant::now(), duration))
+    fn sleep(&self, duration: Duration) -> Sleep<T> {
+        self.sleeps.until(deadline(Instant::now(), duration))
     }
 }
 
@@ -216,10 +239,20 @@ impl<const N: usize, const T: usize> SpawnLocal for Embassy<N, T> {
     }
 }
 
-/// Run every activation queued to the drivers of `tasks`, forever. Await it
-/// from the one embassy task dedicated to the silo.
+/// Runs every activation queued to `tasks` and wakes their sleeps, forever.
+/// Await it from the one embassy task dedicated to the silo.
 pub async fn drive<const T: usize>(tasks: Tasks<T>) -> ! {
-    match tasks.run().await {}
+    let Tasks {
+        activations,
+        mut sleepers,
+    } = tasks;
+    let mut activations = pin!(activations.run());
+    let ended = poll_fn(|cx| {
+        let ended = activations.as_mut().poll(cx);
+        sleepers.poll(cx);
+        ended
+    });
+    match ended.await {}
 }
 
 /// The instant `after` past `from`, rounded up to the next tick; the end of

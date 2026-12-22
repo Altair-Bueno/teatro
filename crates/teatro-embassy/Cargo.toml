@@ -22,6 +22,7 @@ teatro-fixtures = { workspace = true }
 teatro-silo = { workspace = true, features = ["conformance"] }
 critical-section = { workspace = true, features = ["std"] }
 embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }
+# Room for more timers than the tests of dropped sleeps let the silo keep.
 embassy-time = { workspace = true, features = ["std", "generic-queue-64"] }
 futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true }
