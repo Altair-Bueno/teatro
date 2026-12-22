@@ -240,7 +240,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     let settings = ReminderConfig::builder()
         .retry_every(Duration::from_millis(100))
         .build();
-    edge_with(server, binding, holder, config, &settings).await
+    Box::pin(edge_with(server, binding, holder, config, &settings)).await
 }
 
 /// Start a silo on `binding`, delivering reminders as `settings` say, which
@@ -492,22 +492,21 @@ async fn silos_on_one_thread_deliver_messages_only_their_grain_takes(
 async fn slow_turns_on_one_thread_are_not_delivered_again(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let binding = TokioLocal::current().unwrap();
-    binding
-        .run_until(async {
-            let config = SiloConfig::builder()
-                .response_timeout(Duration::from_secs(20))
-                .build();
-            let settings = ReminderConfig::builder()
-                .ack_wait(Duration::from_secs(6))
-                .retry_every(Duration::from_millis(100))
-                .build();
-            let edge = Box::pin(edge_with(&server, &binding, None, config, &settings)).await;
-            let silo = edge.client;
-            let nap = Nap { millis: 7_000 };
-            assert_eq!(ask(silo, 1, ArmNap { nap }).await, Ok(true));
-            assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((1, 0)) }).await);
-            assert!(eventually(|| async { stored(&server).await == 0 }).await);
-            assert_eq!(ask(silo, 1, Read {}).await, Ok((1, 0)));
-        })
-        .await;
+    let turns = Box::pin(async {
+        let config = SiloConfig::builder()
+            .response_timeout(Duration::from_secs(20))
+            .build();
+        let settings = ReminderConfig::builder()
+            .ack_wait(Duration::from_secs(6))
+            .retry_every(Duration::from_millis(100))
+            .build();
+        let edge = Box::pin(edge_with(&server, &binding, None, config, &settings)).await;
+        let silo = edge.client;
+        let nap = Nap { millis: 7_000 };
+        assert_eq!(ask(silo, 1, ArmNap { nap }).await, Ok(true));
+        assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((1, 0)) }).await);
+        assert!(eventually(|| async { stored(&server).await == 0 }).await);
+        assert_eq!(ask(silo, 1, Read {}).await, Ok((1, 0)));
+    });
+    binding.run_until(turns).await;
 }
