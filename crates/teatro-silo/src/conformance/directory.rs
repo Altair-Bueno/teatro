@@ -76,7 +76,7 @@ pub trait DirectoryHarness {
     /// Open the directory again as the silo last opened under `silo`, with
     /// its identity and its seed, as a second process started from the same
     /// seed would, while the first still runs: `None` when the backend
-    /// refuses it, as it must.
+    /// refuses it, as it must while the first holds its lease.
     fn reopen(&mut self, silo: u8) -> impl Future<Output = Option<Self::Member>>;
 
     /// End the lease of every silo of the cluster behind their backs, as an
@@ -347,6 +347,19 @@ pub async fn left_silos_are_refused<H: DirectoryHarness>(mut cluster: H) {
     assert_eq!(other.locate(tallies(), 1, b"k").await, Ok(None));
 }
 
+/// A silo that left stays gone when its identity comes back: whether the
+/// backend refuses or admits the silo that brings it, the first is still
+/// refused.
+pub async fn left_silos_stay_gone_when_their_identity_returns<H: DirectoryHarness>(mut cluster: H) {
+    let mut first = cluster.open(1).await;
+    assert_eq!(first.leave().await, Ok(()));
+    let _second = cluster.reopen(1).await;
+    assert_eq!(first.renew(LEASE).await, Err(NoReply));
+    let advertised = first.advertise(tallies(), 1, Eligible::AnyKey, LEASE).await;
+    assert_eq!(advertised, Err(NoReply));
+    assert_eq!(first.claim(tallies(), b"k").await, Err(NoReply));
+}
+
 /// A silo that left may still release and look grains up, but advertises
 /// nothing again, not even a withdrawal: its advertisements went with it.
 pub async fn left_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluster: H) {
@@ -508,6 +521,7 @@ macro_rules! directory_scenarios {
             ending_a_lease_already_gone_succeeds,
             left_silos_are_refused,
             left_silos_only_release_and_look_up,
+            left_silos_stay_gone_when_their_identity_returns,
             lapsed_silos_only_release_and_look_up,
             restarted_silos_supersede_their_earlier_incarnation,
             claims_outlive_the_last_renewal,

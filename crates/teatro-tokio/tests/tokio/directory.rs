@@ -442,6 +442,22 @@ async fn presence_follows_leases() {
     assert_eq!(feed.changes(right.peer()).len(), 2, "{:?}", feed.heard);
 }
 
+/// An address that joined is not joined again, even once its lease lapsed:
+/// the silo there gets its lease back by renewing. Held of the kit alone, as
+/// other directories may admit such a silo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lapsed_addresses_are_not_joined_again() {
+    let mut cluster = Cluster::start();
+    let mut first = cluster.open(1).await;
+    cluster.lapse().await;
+    assert!(
+        cluster.reopen(1).await.is_none(),
+        "the address joined twice"
+    );
+    assert_eq!(first.renew(LEASE).await, Ok(Err(Lapsed)));
+    assert_eq!(first.renew(LEASE).await, Ok(Ok(())));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leases_lapse_with_time() {
     let mut cluster = Cluster::start();
