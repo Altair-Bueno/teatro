@@ -26,10 +26,8 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## Router and trust
 
-- **53. Bound sessions that are still being authenticated.** They can fill a shard of `teatro-router` (`session.rs`) and keep real peers out, as an ignored test in its `tests/router/border.rs` shows. Decided: give them a separate bound of their own.
 - **3. Untrusted edges as full cluster members.** A compromised edge can claim another edge's devices (claim keys carry no owner), supersede or fence other edges by name and forge join and leave events, and with tonic `Senders::Certified` silos sharing a host can send as each other; the `provision` binary of `examples/cloud-to-things` has only run in its test. Recommended: keep untrusted edges outside the cluster, behind the router of [design/router.md](design/router.md).
 - **4. Message attestation, replay protection and the other frame holes** are covered by the build plan in [design/router.md](design/router.md). Decided: a window per session, only where the transport gives no protection, and no promise that a message runs exactly once.
-- **54. Open points of the router's first version.** Refresh relies on the client sending `teatro-refreshes`, so narrowing can't be enforced without it (`http.rs`); plugs are `SiloOnly` pinned grains; session deadlines are only checked on a shard's turns. Decided: the header and the pinned plugs stay, a deadline checked on the shard's turns is enough because nothing enters without one, and revocation enforces narrowing. Say so in the rustdoc.
 
 ## Clusters and directories
 

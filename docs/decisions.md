@@ -60,7 +60,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 
 - **Silos of a cluster trust each other; untrusted peers meet a router at the domain border** (2026-12-21). So replay, replies matched by call id alone and forged outcomes are not patched inside the cluster. See `teatro-router`.
 - **Authentication and authorisation are separate plugs** (2026-12-21). Protocols that already provide them are used as they are; a SPIFFE-style verification chain is one option, not the model.
-- **Sessions still being authenticated get their own bound** (2026-12-22). Otherwise they can fill a shard. See [backlog.md](backlog.md).
+- **Sessions still being authenticated get their own bound, and the oldest yields once it had some time** (2026-12-22). Counted with the open ones, peers who never authenticate fill a shard. Rejected: only refusing newcomers when the bound is full, since silent peers then hold every place for the whole `plug_timeout` with a trickle of new sessions; and always evicting the oldest, since a rush of honest peers at a slow authenticator then evicts everyone before anyone finishes. A bound per source is left to the border binding, the only one that knows sources. See `RouterConfig::authenticating_per_shard`.
 - **Replay protection is a window per session, only where the transport gives none** (2026-12-22). Rejected: a promise that a message runs exactly once, which the engine's own resending rules out.
 - **Hub calls come back only as router imports** (2026-12-22). See [design/router.md](design/router.md).
 - **A session's deadline is checked on its shard's turns, not by a timer** (2026-12-22). Nothing enters without a turn. Narrowing is enforced by revocation, not by the `teatro-refreshes` header.
