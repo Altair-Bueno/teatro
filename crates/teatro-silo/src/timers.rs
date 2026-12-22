@@ -323,6 +323,10 @@ struct Entry<Q> {
     /// How many times the timer was fired since a firing of it was last
     /// delivered.
     attempts: usize,
+    /// How many of a one-shot's firings in a row were lost, or taken by a
+    /// turn that failed. Those that could not leave do not count. One
+    /// delivered ends the timer, so nothing starts this over.
+    failures: u32,
 }
 
 impl<Q> Entry<Q> {
@@ -349,6 +353,28 @@ impl<Q> Entry<Q> {
             self.again = None;
         }
         true
+    }
+
+    /// Have the timer's firing delivered again after its `retry_every`, as
+    /// it could not leave at `now`: a periodic timer's only until its next
+    /// one is due.
+    fn unsent(&mut self, now: Duration) {
+        let again = now.checked_add(self.firings.retry_after(0));
+        if self.period.is_some() {
+            self.again = again;
+        } else {
+            self.due = again;
+        }
+    }
+
+    /// Note that the timer's firing was lost, or its turn failed, which was
+    /// known at `at`: a one-shot's is delivered again, after a longer wait
+    /// each time, and a periodic timer's is not.
+    fn failed(&mut self, at: Duration) {
+        if self.period.is_none() {
+            self.failures = self.failures.saturating_add(1);
+            self.due = at.checked_add(self.firings.retry_after(self.failures));
+        }
     }
 
     /// Whether the timer fired as often as it may.
@@ -506,14 +532,23 @@ enum Told {
 /// way. Its timers' settings, their [`FiringConfig`], decide the rest:
 ///
 /// - A one-shot timer stays in the table until its firing was delivered, that
-///   is until a turn of its grain handled it. One not delivered, whose grain
-///   had no room for it, lost, or whose turn failed, is delivered again after
-///   `retry_every`, without a limit unless `attempts` sets one; past it, the
-///   timer is dropped and the firing reported to the silo's undelivered hooks,
-///   or only traced on a silo outside a cluster, or nowhere when the silo can
-///   no longer decode it. A firing whose outcome did not come within `ack_wait`
-///   is delivered again too, so a firing may arrive more than once: firings are
-///   at least once.
+///   is until a turn of its grain handled it. One that could not leave, as when
+///   its grain's mailbox had no room for it, is delivered again after
+///   `retry_every`. One that was lost, or whose turn failed, is too, and after
+///   twice as long each further time, up to `retry_max`. There is no limit to
+///   how often unless `attempts` sets one; past it, the timer is dropped and
+///   the firing reported to the silo's undelivered hooks, or only traced on a
+///   silo outside a cluster, or nowhere when the silo can no longer decode it.
+///   A firing whose outcome did not come within `ack_wait` counts as lost, and
+///   may still arrive, so a firing may arrive more than once: firings are at
+///   least once.
+/// - A firing holds no place in line for a full mailbox, as it could not be
+///   taken back from there, and a stop must win over it. A grain on the
+///   reminder grain's silo whose mailbox is full whenever the reminder grain
+///   looks for room may so wait long for a firing, which is not dropped for
+///   that unless `attempts` sets a limit. A grain on another silo is only heard
+///   to have not handled the firing, so one with no room for it there until the
+///   response timeout counts as lost.
 /// - A periodic timer moves on to its next deadline as it fires, and sends no
 ///   firing while one is on its way, so firings for a grain that cannot take
 ///   them do not pile up: once it can, it takes one, then the timer's pace. A
@@ -667,14 +702,17 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// up, removed from the table, with what they delivered; and what
     /// changed. A periodic timer moves on to its next deadline whether it
     /// fires or still has a firing on its way, so firings never pile up; a
-    /// firing whose outcome did not come within its `ack_wait` is sent
-    /// again.
+    /// firing whose outcome did not come within its `ack_wait` counts as
+    /// lost.
     fn fire(&mut self, now: Duration) -> Fire<Q> {
         let mut firings = Vec::new();
         let mut change = Change::Nothing;
         let mut numbered = self.numbered;
         let given_up = self.table.extract(|name, entry| {
-            let _overdue = entry.flight.take_if(|flight| flight.until <= now);
+            if let Some(overdue) = entry.flight.take_if(|flight| flight.until <= now) {
+                entry.failed(overdue.until);
+                change = change.max(Change::Deferrable);
+            }
             if !entry.ripe(now) {
                 return false;
             }
@@ -715,26 +753,22 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
         }
     }
 
-    /// Take the firing `firing`, which could not leave at `now`: a one-shot's
-    /// is due again after its `retry_every`, and so is a periodic timer's
-    /// unless its next one is due first.
+    /// Take the firing `firing`, which could not leave at `now`.
     fn unsent(&mut self, firing: Firing, now: Duration) {
-        let fired = Fired {
-            firing,
-            delivered: false,
-        };
-        let _deferred_already = self.fired(fired, now);
         self.table.change(firing.name, |entry| {
-            if entry.period.is_some() {
-                entry.again = now.checked_add(entry.firings.retry_every);
+            let current = entry
+                .flight
+                .take_if(|flight| flight.firing == firing.number);
+            if current.is_some() {
+                entry.unsent(now);
             }
         });
     }
 
     /// Take the outcome of the firing `firing` of the timer `name` at
     /// `now`: a one-shot delivered is removed, one not delivered is due
-    /// again after its `retry_every`, and a periodic timer only waits no
-    /// more. What changed in the table.
+    /// again later, and a periodic timer only waits no more. What changed in
+    /// the table.
     fn fired(&mut self, Fired { firing, delivered }: Fired, now: Duration) -> Change {
         let Some(entry) = self
             .table
@@ -757,7 +791,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
                 entry.attempts = 0;
             }
             if current && !delivered && entry.period.is_none() {
-                entry.due = now.checked_add(entry.firings.retry_every);
+                entry.failed(now);
                 return Change::Deferrable;
             }
             Change::Nothing
@@ -1162,6 +1196,7 @@ macro_rules! flavor {
                     armed: 0,
                     flight: None,
                     attempts: 0,
+                    failures: 0,
                 }
             }
 
@@ -1670,6 +1705,7 @@ mod tests {
                 armed,
                 flight: None,
                 attempts: 0,
+                failures: 0,
             }
         }
     }
@@ -1743,5 +1779,53 @@ mod tests {
             check(&mut reminders, step, done);
         }
         assert!(given_up > 0, "no one-shot was given up");
+    }
+
+    #[test]
+    fn only_firings_lost_or_failed_make_a_one_shot_wait_longer() {
+        let ms = Duration::from_millis;
+        let mut dice = Dice {
+            hasher: SipHasher24::new(),
+            thrown: 0,
+        };
+        let mut reminders = Timed::default();
+        let name = dice.name();
+        let entry = Entry {
+            due: Some(Duration::ZERO),
+            period: None,
+            firings: FiringConfig::builder()
+                .retry_every(ms(10))
+                .retry_max(ms(50))
+                .ack_wait(ms(100))
+                .build(),
+            ..dice.entry(0, Duration::ZERO)
+        };
+        reminders.table.insert(name, entry);
+        let mut now = Duration::ZERO;
+        let mut waits = alloc::vec![];
+        for step in ["failed", "unsent", "silent", "unsent", "failed", "silent"] {
+            let [sending] = &reminders.fire(now).firings[..] else {
+                unreachable!("the timer is due");
+            };
+            let firing = sending.firing;
+            let delivered = false;
+            match step {
+                "failed" => {
+                    reminders.fired(Fired { firing, delivered }, now);
+                }
+                "unsent" => reminders.unsent(firing, now),
+                _ => {
+                    now += ms(100);
+                    assert!(reminders.fire(now).firings.is_empty(), "fired at once");
+                    let late = Fired { firing, delivered };
+                    reminders.fired(late, now);
+                }
+            }
+            reminders = reminders.clone();
+            let due = reminders.table.earliest().unwrap();
+            waits.push(due.saturating_sub(now));
+            now = due;
+        }
+        assert_eq!(waits, [10, 10, 20, 10, 40, 50].map(ms));
     }
 }

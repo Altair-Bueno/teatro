@@ -18,6 +18,7 @@
 //! arrive.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
@@ -36,6 +37,7 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
+use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
@@ -123,6 +125,9 @@ pub trait BellApi {
     /// Suite message `kit.bell.plod`: the bell takes `duration` over its
     /// turn, taking nothing else meanwhile.
     fn plod(duration: Duration);
+    /// Suite message `kit.bell.stumbles`: when, on the binding's clock,
+    /// each turn a [`Stumble`] started failed.
+    fn stumbles() -> Vec<Duration>;
 }
 
 /// What only a bell's timers deliver to it, which no other grain can send.
@@ -145,6 +150,10 @@ pub trait BellTimers {
     /// scenario, keeping how long that took.
     #[message(name = "kit.bell.chain")]
     fn chain(n: u32);
+    /// Suite message `kit.bell.stumble`: the bell fails its turn, keeping
+    /// when, until `failures` of them failed, and then strikes itself with 1.
+    #[message(name = "kit.bell.stumble")]
+    fn stumble(failures: usize);
 }
 
 /// What a bell takes: the requests of [`BellApi`], [`Activated`] and those of
@@ -159,11 +168,12 @@ pub struct Bell {
     activations: u32,
     struck_at: Option<Duration>,
     slowest_arm: Duration,
+    stumbles: Vec<Duration>,
 }
 
 impl Grain for Bell {
     type Interface = BellApi;
-    type Error = Infallible;
+    type Error = NoReply;
 }
 
 impl Virtual for Bell {}
@@ -173,7 +183,7 @@ impl<B: Binding> LocalHandle<Strike, Cx<Tower<B>, BellApi>> for Bell {
         &mut self,
         Strike { n }: Strike,
         cx: &mut Cx<Tower<B>, BellApi>,
-    ) -> impl Future<Output = Result<(), Infallible>> {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         self.struck.total += n;
         self.struck.activation = self.activations;
         self.struck_at = Some(cx.silo().binding.now());
@@ -186,7 +196,7 @@ impl<C> LocalHandle<StruckAt, C> for Bell {
         &mut self,
         StruckAt: StruckAt,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Duration>, Infallible>> {
+    ) -> impl Future<Output = Result<Option<Duration>, NoReply>> {
         ready(Ok(self.struck_at))
     }
 }
@@ -196,9 +206,36 @@ impl<B: Binding> LocalHandle<Plod, Cx<Tower<B>, BellApi>> for Bell {
         &mut self,
         Plod { duration }: Plod,
         cx: &mut Cx<Tower<B>, BellApi>,
-    ) -> Result<(), Infallible> {
+    ) -> Result<(), NoReply> {
         cx.silo().binding.sleep(duration).await;
         Ok(())
+    }
+}
+
+impl<B: Binding> LocalHandle<Stumble, Cx<Tower<B>, BellApi>> for Bell {
+    fn handle(
+        &mut self,
+        Stumble { failures }: Stumble,
+        cx: &mut Cx<Tower<B>, BellApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        let now = cx.silo().binding.now();
+        if self.stumbles.len() < failures {
+            self.stumbles.push(now);
+            return ready(Err(NoReply));
+        }
+        self.struck.total += 1;
+        self.struck_at = Some(now);
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalHandle<Stumbles, C> for Bell {
+    fn handle(
+        &mut self,
+        Stumbles: Stumbles,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<Duration>, NoReply>> {
+        ready(Ok(self.stumbles.clone()))
     }
 }
 
@@ -207,7 +244,7 @@ impl<C> LocalHandle<SlowestArm, C> for Bell {
         &mut self,
         SlowestArm: SlowestArm,
         _: &mut C,
-    ) -> impl Future<Output = Result<Duration, Infallible>> {
+    ) -> impl Future<Output = Result<Duration, NoReply>> {
         ready(Ok(self.slowest_arm))
     }
 }
@@ -220,7 +257,7 @@ where
         &mut self,
         Chain { n }: Chain,
         cx: &mut Cx<Tower<B>, BellApi>,
-    ) -> Result<(), Infallible> {
+    ) -> Result<(), NoReply> {
         self.struck.total += n;
         let started = cx.silo().binding.now();
         let _kept_or_not = cx.after("chained", SETTLED * 100, Strike { n }).await;
@@ -231,7 +268,7 @@ where
 }
 
 impl<C: LocalSetTimer<Self>> LocalHandle<Relay, C> for Bell {
-    async fn handle(&mut self, Relay { n }: Relay, cx: &mut C) -> Result<(), Infallible> {
+    async fn handle(&mut self, Relay { n }: Relay, cx: &mut C) -> Result<(), NoReply> {
         self.struck.total += n;
         self.struck.activation = self.activations;
         let relayed = cx.after("relayed", PERIOD, Strike { n }).await;
@@ -245,7 +282,7 @@ impl<C> LocalHandle<Listen, C> for Bell {
         &mut self,
         Listen: Listen,
         _: &mut C,
-    ) -> impl Future<Output = Result<Struck, Infallible>> {
+    ) -> impl Future<Output = Result<Struck, NoReply>> {
         ready(Ok(self.struck))
     }
 }
@@ -255,7 +292,7 @@ impl<C: LocalSetTimer<Self>> LocalHandle<Ring, C> for Bell {
         &mut self,
         Ring { due, period, n }: Ring,
         cx: &mut C,
-    ) -> Result<Result<(), CallError>, Infallible> {
+    ) -> Result<Result<(), CallError>, NoReply> {
         let strike = Strike { n };
         Ok(match period {
             Some(period) => cx.every("ring", due, period, strike).await,
@@ -265,7 +302,7 @@ impl<C: LocalSetTimer<Self>> LocalHandle<Ring, C> for Bell {
 }
 
 impl<C> LocalHandle<Activated, C> for Bell {
-    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
     }
@@ -968,7 +1005,7 @@ pub async fn one_clock_wakes_many_reminder_grains_at_their_deadlines<H: TimerHar
     const BELLS: u32 = 6;
     const STOPPED: u32 = 2;
     let silo = Tower::start(binding, None);
-    let mut expected = alloc::vec::Vec::new();
+    let mut expected = Vec::new();
     for bell in 1..=BELLS {
         let due = PERIOD * (10 + bell);
         expected.push(silo.binding.now() + due);
@@ -1289,6 +1326,96 @@ pub async fn firings_heard_of_late_may_arrive_more_than_once<H: TimerHarness>(bi
     silo.slots_reach(0).await;
 }
 
+/// Check that `waits` passed between `instants`: exactly, on a clock that
+/// moves only while every task waits, and at least that long on any other,
+/// where a late task only makes them longer.
+fn spaced<H: TimerHarness>(instants: &[Duration], waits: &[Duration]) {
+    let gaps = instants
+        .iter()
+        .zip(instants.iter().skip(1))
+        .map(|(from, to)| to.saturating_sub(*from));
+    let gaps: Vec<_> = gaps.collect();
+    assert_eq!(gaps.len(), waits.len(), "{gaps:?}");
+    if H::EXACT_CLOCK {
+        assert_eq!(gaps, waits);
+    } else {
+        assert!(
+            gaps.iter().zip(waits).all(|(gap, wait)| gap >= wait),
+            "fired again after {gaps:?}, sooner than {waits:?}"
+        );
+    }
+}
+
+/// The firings of a one-shot timer whose turn keeps failing are delivered
+/// again after waits that double up to `retry_max`, until one is delivered;
+/// the timer started after that waits `retry_every` again.
+pub async fn one_shots_whose_turn_keeps_failing_wait_longer_each_time<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    const FAILURES: usize = 5;
+    let mut timers = firing_timers(Capacity::Unbounded, SETTLED * 100);
+    timers.firings.retry_max = PERIOD * 4;
+    let silo = Tower::start_with(binding, None, &timers, ClockConfig::default());
+    let stumble = |failures| Bell::mail(Stumble { failures });
+    silo.once_mail(BELL, "once", PERIOD, stumble(FAILURES))
+        .await;
+    silo.reaches(BELL, 1).await;
+    let mut fired = silo.ask(BELL, Stumbles).await.unwrap_or_default();
+    fired.extend(silo.ask(BELL, StruckAt).await.ok().flatten());
+    spaced::<H>(&fired, &[1, 2, 4, 4, 4].map(|periods| PERIOD * periods));
+    silo.once_mail(BELL, "once", PERIOD, stumble(FAILURES + 1))
+        .await;
+    silo.reaches(BELL, 2).await;
+    let failed = silo.ask(BELL, Stumbles).await.unwrap_or_default();
+    let struck = silo.ask(BELL, StruckAt).await.ok().flatten();
+    let again: Vec<_> = failed.into_iter().skip(FAILURES).chain(struck).collect();
+    spaced::<H>(&again, &[PERIOD]);
+    silo.slots_reach(0).await;
+}
+
+/// A firing whose outcome does not come within `ack_wait` counts as one
+/// that failed: each time, the next is delivered after a longer wait, so
+/// that a grain busy for long finds few of them in its mailbox.
+pub async fn one_shots_nobody_hears_of_wait_longer_each_time<H: TimerHarness>(binding: H::Binding) {
+    let mut timers = firing_timers(Capacity::Unbounded, PERIOD * 2);
+    timers.firings.retry_max = PERIOD * 100;
+    let silo = Tower::start_with(binding, None, &timers, ClockConfig::default());
+    let busy = silo.binding.now() + PERIOD * 21;
+    silo.plod(BELL, PERIOD * 21).await;
+    silo.once(BELL, "once", PERIOD, 1).await;
+    silo.sleep_until(busy).await;
+    silo.reaches(BELL, 1).await;
+    let struck = silo.silent(BELL).await;
+    if H::EXACT_CLOCK {
+        // Fired after 1 period, then 2 + 1, 2 + 2, 2 + 4 and 2 + 8 later.
+        assert_eq!(struck, 4, "firings for a grain busy for 21 periods");
+    }
+    silo.slots_reach(0).await;
+}
+
+/// A grain that has no room for a one-shot timer's firing, however often,
+/// makes no later wait longer: it takes the firing within `retry_every` of
+/// having room.
+pub async fn full_mailboxes_do_not_make_firings_wait_longer<H: TimerHarness>(binding: H::Binding) {
+    let mut timers = firing_timers(Capacity::Unbounded, SETTLED * 100);
+    timers.firings.retry_max = SETTLED * 100;
+    let silo = busy_tower(binding, &timers);
+    let plod = PERIOD * 25;
+    let free = silo.binding.now() + plod;
+    silo.busy(BELL, plod).await;
+    silo.once(BELL, "once", PERIOD, 1).await;
+    silo.sleep_until(free).await;
+    silo.reaches(BELL, 1).await;
+    let struck = silo.ask(BELL, StruckAt).await.ok().flatten();
+    if H::EXACT_CLOCK {
+        assert!(
+            struck.is_some_and(|struck| struck <= free + PERIOD),
+            "struck at {struck:?}, although there was room from {free:?}"
+        );
+    }
+    silo.slots_reach(0).await;
+}
+
 /// A timer started again while the firing of the one it replaces is on its
 /// way keeps its own schedule: the outcome of that firing, which arrives,
 /// changes nothing for the new timer, which fires once at its own deadline.
@@ -1461,6 +1588,9 @@ macro_rules! timer_tests {
             stops_win_over_firings_on_their_way,
             one_shots_whose_attempts_run_out_are_given_up,
             firings_heard_of_late_may_arrive_more_than_once,
+            one_shots_whose_turn_keeps_failing_wait_longer_each_time,
+            one_shots_nobody_hears_of_wait_longer_each_time,
+            full_mailboxes_do_not_make_firings_wait_longer,
             timers_started_again_while_a_firing_is_on_its_way_keep_their_schedule,
             outcomes_of_a_stopped_timer_do_not_end_its_successor,
             periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period,

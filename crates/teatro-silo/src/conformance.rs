@@ -2945,6 +2945,7 @@ impl KitWire for Disarm {
 impl KitWire for FiringConfig {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         let at = self.retry_every.write(out)?;
+        let at = at + self.retry_max.write(out.get_mut(at..)?)?;
         let at = at + self.ack_wait.write(out.get_mut(at..)?)?;
         let attempts = self
             .attempts
@@ -2955,10 +2956,12 @@ impl KitWire for FiringConfig {
 
     fn read(bytes: &[u8]) -> Option<Self> {
         let (retry_every, bytes) = bytes.split_at_checked(4)?;
+        let (retry_max, bytes) = bytes.split_at_checked(4)?;
         let (ack_wait, attempts) = bytes.split_at_checked(4)?;
         let attempts = usize::try_from(u32::read(attempts)?).ok()?;
         Some(Self {
             retry_every: Duration::read(retry_every)?,
+            retry_max: Duration::read(retry_max)?,
             ack_wait: Duration::read(ack_wait)?,
             attempts: Capacity::from_const(attempts),
         })
@@ -3020,7 +3023,7 @@ impl KitWire for ArmEncoded {
         let (periodic, bytes) = bytes.split_first()?;
         let (period, bytes) = bytes.split_at_checked(4)?;
         let (delayed, bytes) = bytes.split_first()?;
-        let (firings, bytes) = bytes.split_at_checked(12)?;
+        let (firings, bytes) = bytes.split_at_checked(16)?;
         let (message, payload) = bytes.split_at_checked(8)?;
         Some(Self {
             name: Disarm::read(name)?.name,

@@ -136,27 +136,36 @@ pub enum Pacing {
 /// A firing counts as delivered once a turn of the timer's grain handled
 /// it, on whichever silo that grain lives. One that was not, refused, lost,
 /// or whose turn failed, is delivered again; and a firing whose outcome the
-/// reminder grain did not hear of within [`ack_wait`](Self::ack_wait) is
-/// delivered again, so a firing may arrive twice: firings are at least
-/// once.
+/// reminder grain did not hear of within [`ack_wait`](Self::ack_wait) counts
+/// as lost, and is delivered again although it may still arrive: firings are
+/// at least once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, bon::Builder)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FiringConfig {
     /// How long after a one-shot timer's firing was not delivered it is
-    /// delivered again. A periodic timer's firing is delivered again only
-    /// when it could not leave the reminder grain, as when the mailbox of
-    /// the timer's grain was full, and only until the next period's is due.
-    /// The reminder grain never waits for room in that mailbox, so this is
-    /// how often it looks for some. It is also the longest a turn of the
-    /// reminder grain waits to learn where the timer's grain lives.
+    /// delivered again. Each further time in a row that a firing is lost or
+    /// its turn fails, the wait doubles, up to
+    /// [`retry_max`](Self::retry_max). A firing that could not leave the
+    /// reminder grain, as when the mailbox of the timer's grain on the same
+    /// silo was full, always waits `retry_every`, a periodic timer's too, and
+    /// that one only until the next period's is due. The reminder grain never
+    /// waits for room in that mailbox, so this is how often it looks for some.
+    /// It is also the longest a turn of the reminder grain waits to learn
+    /// where the timer's grain lives.
     #[builder(default = Duration::from_secs(1))]
     pub retry_every: Duration,
+    /// The longest a one-shot timer's firing that was lost, or whose turn
+    /// failed, waits to be delivered again, however often that happened.
+    /// Less than [`retry_every`](Self::retry_every) counts as that long.
+    #[builder(default = Duration::from_secs(60))]
+    pub retry_max: Duration,
     /// How long a reminder grain waits to hear whether a firing it sent was
     /// handled before it delivers it again. That takes as long as the
     /// firing waits in the mailbox of the timer's grain, and its turn runs,
     /// so `ack_wait` should outlast both, or the grain is delivered a
     /// firing it still holds a second time. A firing whose outcome is lost,
-    /// as with a silo that crashed, is delivered again only then.
+    /// as with a silo that crashed, counts as lost only then. This wait
+    /// never grows.
     #[builder(default = Duration::from_secs(90))]
     pub ack_wait: Duration,
     /// How many times a one-shot timer's firing is delivered before the
@@ -170,6 +179,17 @@ pub struct FiringConfig {
     /// the timer is stopped or replaced.
     #[builder(default = Capacity::Unbounded)]
     pub attempts: Capacity,
+}
+
+impl FiringConfig {
+    /// How long a firing that was not delivered waits to be delivered
+    /// again, after `failures` in a row were lost or failed their turn.
+    pub(crate) fn retry_after(&self, failures: u32) -> Duration {
+        let doubled = failures.saturating_sub(1);
+        self.retry_every
+            .saturating_mul(2_u32.saturating_pow(doubled))
+            .min(self.retry_max.max(self.retry_every))
+    }
 }
 
 impl Default for FiringConfig {
@@ -483,5 +503,42 @@ impl Locating {
             ttl: config.location_ttl,
             prefer_local: config.prefer_local,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use super::FiringConfig;
+
+    const fn seconds(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn waits_double_with_each_failure_up_to_a_minute() {
+        let config = FiringConfig::default();
+        let waits = [0, 1, 2, 3, 6, 7, u32::MAX].map(|failures| config.retry_after(failures));
+        assert_eq!(waits, [1, 1, 2, 4, 32, 60, 60].map(seconds));
+    }
+
+    #[test]
+    fn waits_too_long_to_represent_do_not_overflow() {
+        let config = FiringConfig::builder()
+            .retry_every(Duration::MAX / 3)
+            .retry_max(Duration::MAX)
+            .build();
+        assert_eq!(config.retry_after(3), Duration::MAX);
+        assert_eq!(config.retry_after(u32::MAX), Duration::MAX);
+    }
+
+    #[test]
+    fn a_limit_under_the_first_wait_never_shortens_it() {
+        let config = FiringConfig::builder()
+            .retry_every(seconds(5))
+            .retry_max(seconds(1))
+            .build();
+        assert_eq!([1, 2, 9].map(|n| config.retry_after(n)), [seconds(5); 3]);
     }
 }
