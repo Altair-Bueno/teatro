@@ -104,6 +104,10 @@ impl Binding for Cores {
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         self.0.sleep(duration)
     }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.0.since_epoch()
+    }
 }
 
 impl Spawn for Cores {

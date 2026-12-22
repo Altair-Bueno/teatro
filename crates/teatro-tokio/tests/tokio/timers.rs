@@ -434,6 +434,10 @@ impl Binding for Lagging {
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         self.inner.sleep(duration + self.lag)
     }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.inner.since_epoch()
+    }
 }
 
 impl Spawn for Lagging {

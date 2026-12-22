@@ -36,6 +36,7 @@ impl teatro_conformance::Harness for Harness {
         T: Future<Output = ()> + 'static,
     {
         let (binding, tasks) = Embassy::new();
+        let binding = binding.with_since_epoch(clock::SINCE_EPOCH);
         clock::run(tasks, test(binding));
     }
 }

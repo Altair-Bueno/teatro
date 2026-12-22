@@ -8,6 +8,7 @@ mod conformance;
 mod conformance_paused;
 mod crashes;
 mod directory;
+mod epoch;
 mod seed;
 mod shared;
 mod timers;

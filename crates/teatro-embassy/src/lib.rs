@@ -51,6 +51,14 @@
 //! differ on every boot of every board: a weak generator or an image cloned
 //! with its seed gives silos the same ids.
 //!
+//! # The time of day
+//!
+//! Embassy's clock counts from the start of the board. An application that
+//! knows the time, from a real-time clock or a time server, gives it to the
+//! binding with [`Embassy::with_since_epoch`] before it builds the silo.
+//! Without it, a silo refuses timers whose store outlives it, such as one in
+//! flash; those in a [`MemoryStores`] need no time of day.
+//!
 //! # Sleeping
 //!
 //! Embassy keeps an entry for a timer until its deadline, even after the
@@ -180,6 +188,8 @@ impl<const T: usize> fmt::Debug for Tasks<T> {
 #[derive(Clone)]
 pub struct Embassy<const N: usize = CAPACITY, const T: usize = TASK_CAPACITY> {
     origin: Instant,
+    /// The time since the Unix epoch, and when it was that.
+    epoch: Option<(Duration, Instant)>,
     driver: LocalDriver<EmbassyChannels<T>>,
     sleeps: Sleeps<T>,
 }
@@ -188,6 +198,7 @@ impl<const N: usize, const T: usize> fmt::Debug for Embassy<N, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Embassy")
             .field("origin", &self.origin)
+            .field("epoch", &self.epoch)
             .field("capacity", &N)
             .field("task_capacity", &T)
             .finish_non_exhaustive()
@@ -203,6 +214,7 @@ impl<const N: usize, const T: usize> Embassy<N, T> {
         let (sleeps, sleepers) = Sleepers::new();
         let binding = Self {
             origin: Instant::now(),
+            epoch: None,
             driver,
             sleeps,
         };
@@ -212,6 +224,25 @@ impl<const N: usize, const T: usize> Embassy<N, T> {
         };
         (binding, tasks)
     }
+
+    /// This binding, telling that `since_epoch` passed since the Unix epoch
+    /// by now, as a real-time clock or a time server said. It needs that to
+    /// keep timers in a store that outlives the silo. Clones made before keep
+    /// telling what they told.
+    #[must_use]
+    pub fn with_since_epoch(self, since_epoch: Duration) -> Self {
+        Self {
+            epoch: Some((since_epoch, Instant::now())),
+            ..self
+        }
+    }
+}
+
+/// How long ago `then` was.
+fn elapsed(then: Instant) -> Duration {
+    Instant::now()
+        .checked_duration_since(then)
+        .map_or_default(Duration::from)
 }
 
 impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
@@ -219,13 +250,16 @@ impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
     type Sleep = Sleep<T>;
 
     fn now(&self) -> Duration {
-        Instant::now()
-            .checked_duration_since(self.origin)
-            .map_or_default(Duration::from)
+        elapsed(self.origin)
     }
 
     fn sleep(&self, duration: Duration) -> Sleep<T> {
         self.sleeps.until(deadline(Instant::now(), duration))
+    }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        let (since_epoch, read) = self.epoch?;
+        since_epoch.checked_add(elapsed(read))
     }
 }
 

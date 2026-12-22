@@ -43,6 +43,18 @@ pub trait Binding: 'static {
 
     /// Wait for `duration`.
     fn sleep(&self, duration: Duration) -> Self::Sleep;
+
+    /// The time since the Unix epoch, for what is kept longer than the silo
+    /// runs, such as the deadlines of timers in a store that outlives it.
+    /// `None`, the default, when the binding does not know it: the silo then
+    /// refuses such timers.
+    ///
+    /// It advances as [`now`](Self::now) does, from one reading of the wall
+    /// clock, so that a wall clock set while the silo runs moves no deadline.
+    /// A binding that wraps another passes it on.
+    fn since_epoch(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// Run activations of grains implementing

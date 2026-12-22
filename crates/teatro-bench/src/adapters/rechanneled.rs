@@ -51,6 +51,10 @@ impl<B: Binding, C: Channels> Binding for Rechanneled<B, C> {
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         self.inner.sleep(duration)
     }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.inner.since_epoch()
+    }
 }
 
 impl<B: SpawnLocal, C: Channels> SpawnLocal for Rechanneled<B, C> {

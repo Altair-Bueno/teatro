@@ -189,6 +189,10 @@ impl<B: Binding> Binding for Narrow<B> {
     fn sleep(&self, duration: Duration) -> B::Sleep {
         self.inner.sleep(duration)
     }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.inner.since_epoch()
+    }
 }
 
 impl<B: Binding + SpawnLocal> SpawnLocal for Narrow<B> {

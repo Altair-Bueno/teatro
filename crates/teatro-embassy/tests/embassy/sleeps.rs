@@ -200,3 +200,15 @@ fn a_sleep_that_asked_before_the_driving_task_runs_ends() {
         assert_eq!(binding.now(), SHORT);
     });
 }
+
+#[test]
+fn the_time_since_the_epoch_is_told_once_given_and_advances() {
+    run(|binding: Embassy<4>| async move {
+        assert_eq!(binding.since_epoch(), None);
+        binding.sleep(SHORT).await;
+        let binding = binding.with_since_epoch(clock::SINCE_EPOCH);
+        assert_eq!(binding.since_epoch(), Some(clock::SINCE_EPOCH));
+        binding.sleep(SHORT).await;
+        assert_eq!(binding.since_epoch(), Some(clock::SINCE_EPOCH + SHORT));
+    });
+}

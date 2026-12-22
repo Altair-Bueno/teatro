@@ -63,6 +63,7 @@ impl teatro_conformance::Harness for Harness {
         let (done, finished) = mpsc::channel();
         let executor: &'static mut Executor = Box::leak(Box::new(Executor::new()));
         let (binding, tasks) = Embassy::new();
+        let binding = binding.with_since_epoch(clock::SINCE_EPOCH);
         let test: Pin<Box<dyn Future<Output = ()>>> = Box::pin(test(binding));
         executor.run_until(
             |spawner: Spawner| {

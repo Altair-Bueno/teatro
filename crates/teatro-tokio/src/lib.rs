@@ -27,6 +27,10 @@
 //! [`tokio::runtime::Builder`], with its timer enabled, and hand its
 //! [`Handle`] to the binding.
 //!
+//! Both read the system's clock once, as they are built, and tell the time
+//! since the Unix epoch from there on by tokio's clock, which a runtime with
+//! paused time moves as well; `with_since_epoch` gives another time.
+//!
 //! Timers, hosted with
 //! [`host_timers`](teatro_silo::local::host_timers), are woken by the silo's
 //! [`TokioClock`], which sleeps on tokio's timer, and [`MemoryStore`] keeps
@@ -42,6 +46,7 @@ use alloc::rc::Rc;
 use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
+use std::time::UNIX_EPOCH;
 
 pub use channels::MAX_BOUNDED;
 pub use channels::TokioChannels;
@@ -89,6 +94,8 @@ pub type TokioClock<K = teatro_silo::Local> = teatro_silo::Clock<K, TokioChannel
 struct Clock {
     handle: Handle,
     origin: Instant,
+    /// The time since the Unix epoch, and when it was that.
+    epoch: Option<(Duration, Instant)>,
 }
 
 impl Clock {
@@ -97,7 +104,29 @@ impl Clock {
             let _context = handle.enter();
             Instant::now()
         };
-        Self { handle, origin }
+        let epoch = UNIX_EPOCH.elapsed().ok().map(|since| (since, origin));
+        Self {
+            handle,
+            origin,
+            epoch,
+        }
+    }
+
+    fn with_since_epoch(self, since_epoch: Duration) -> Self {
+        let read = {
+            let _context = self.handle.enter();
+            Instant::now()
+        };
+        Self {
+            epoch: Some((since_epoch, read)),
+            ..self
+        }
+    }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        let (since_epoch, read) = self.epoch?;
+        let _context = self.handle.enter();
+        since_epoch.checked_add(read.elapsed())
     }
 
     fn now(&self) -> Duration {
@@ -138,6 +167,16 @@ impl Tokio {
         Handle::try_current().map(Self::new)
     }
 
+    /// This binding, telling that `since_epoch` passed since the Unix epoch
+    /// by now, instead of what the system's clock said as it was built.
+    /// Clones made before keep telling what they told.
+    #[must_use]
+    pub fn with_since_epoch(self, since_epoch: Duration) -> Self {
+        Self {
+            clock: self.clock.with_since_epoch(since_epoch),
+        }
+    }
+
     /// The runtime activations run on.
     #[must_use]
     pub const fn handle(&self) -> &Handle {
@@ -164,6 +203,10 @@ impl Binding for Tokio {
 
     fn sleep(&self, duration: Duration) -> Sleep {
         self.clock.sleep(duration)
+    }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.clock.since_epoch()
     }
 }
 
@@ -212,6 +255,17 @@ impl TokioLocal {
         Handle::try_current().map(Self::new)
     }
 
+    /// This binding, telling that `since_epoch` passed since the Unix epoch
+    /// by now, instead of what the system's clock said as it was built.
+    /// Clones made before keep telling what they told.
+    #[must_use]
+    pub fn with_since_epoch(self, since_epoch: Duration) -> Self {
+        Self {
+            clock: self.clock.with_since_epoch(since_epoch),
+            ..self
+        }
+    }
+
     /// The runtime timing activations.
     #[must_use]
     pub const fn handle(&self) -> &Handle {
@@ -254,6 +308,10 @@ impl Binding for TokioLocal {
 
     fn sleep(&self, duration: Duration) -> Sleep {
         self.clock.sleep(duration)
+    }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.clock.since_epoch()
     }
 }
 
