@@ -10119,7 +10119,7 @@ pub async fn drains_past_their_window_stop_asking_a_directory_that_hangs<H: Harn
     );
 }
 
-/// A draining silo whose directory answers its renewals, but none of its
+/// A draining silo whose directory answers its renewals, but not all of its
 /// withdrawals, keeps its lease and is not fenced: a turn its grain runs is
 /// answered after more renewals, `renew_every` apart, than its claims would
 /// have lasted without one.
@@ -10254,9 +10254,8 @@ pub async fn silos_whose_lease_lapsed_are_found_again_at_once<H: Harness>(bindin
     assert_eq!(directory(left, Repeated(RIGHT)).await, Ok(0));
 }
 
-/// A drain tries the withdrawals once: when one goes unanswered, the silo
-/// asks again as it goes on renewing its lease, but the drain does not wait
-/// for it.
+/// A drain tries the withdrawals once, and does not wait for another try
+/// when one goes unanswered.
 pub async fn drains_return_while_withdrawals_hang<H: Harness>(binding: H::Binding) {
     let renew_every = RESPONSE_TIMEOUT / 50;
     let ((left, _right, running), _gated) =
