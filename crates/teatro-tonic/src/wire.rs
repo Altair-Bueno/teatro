@@ -195,12 +195,15 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
     })
 }
 
-/// What `answer` brings to the frame `sent`, if that waits for it: the reply
-/// to that very call, or the outcome for the grain that frame names. Nothing
-/// of what the peer wrote is kept but whether there is one, and its bytes.
+/// What `answer` brings to the frame `sent` by the silo `me`, if that waits
+/// for it: the reply to that very call, or the outcome for the grain that
+/// frame names. Nothing of what the peer wrote is kept but whether there is
+/// one, and its bytes. An outcome is from `me`: whoever sends it on, to a
+/// grain that moved, tells no peer outside where that grain went.
 pub(crate) fn answer_to(
     sent: &Frame<Bytes, Peer>,
     answer: proto::Frame,
+    me: &Peer,
 ) -> Option<Frame<Bytes, Peer>> {
     let answered = unkind(answer.kind, answer.correlation).ok()?;
     let header = sent.header;
@@ -233,7 +236,7 @@ pub(crate) fn answer_to(
             key: to.key.clone(),
             payload,
             continuation: Some(to),
-            peer: None,
+            peer: Some(me.clone()),
         },
         _ => Frame {
             header,
@@ -394,6 +397,10 @@ mod tests {
             key: Bytes::from_static(b"foreign"),
             ..own.clone()
         };
+        let me = Peer {
+            endpoint: "https://me.test:1".to_owned(),
+            incarnation: 3,
+        };
         let answer = |kind| {
             frame(Frame {
                 continuation: Some(foreign.clone()),
@@ -404,16 +411,18 @@ mod tests {
             continuation: Some(own.clone()),
             ..sent(Kind::Send, None)
         };
-        let outcome = answer_to(&into, answer(Kind::Outcome)).unwrap();
+        let outcome = answer_to(&into, answer(Kind::Outcome), &me).unwrap();
         assert_eq!(outcome.continuation, Some(own.clone()));
         assert_eq!(outcome.key, own.key);
+        // A grain that moved since makes no notice to the border.
+        assert_eq!(outcome.peer.as_ref(), Some(&me));
         assert_eq!(outcome.header.message, own.message);
         assert_eq!(outcome.payload, Bytes::from_static(b"payload"));
-        let none = answer_to(&into, answer(Kind::NoOutcome)).unwrap();
+        let none = answer_to(&into, answer(Kind::NoOutcome), &me).unwrap();
         assert_eq!((none.continuation, none.payload), (Some(own), Bytes::new()));
 
         let call = sent(Kind::Call(7), None);
-        let reply = answer_to(&call, answer(Kind::Reply(7))).unwrap();
+        let reply = answer_to(&call, answer(Kind::Reply(7)), &me).unwrap();
         assert_eq!((reply.header.ttl, reply.continuation), (None, None));
         let every = [
             Kind::Send,
@@ -425,7 +434,7 @@ mod tests {
             Kind::Moved,
         ];
         let takes = |sent: &Frame<Bytes, Peer>| {
-            let taken = |kind: &Kind| answer_to(sent, answer(*kind)).is_some();
+            let taken = |kind: &Kind| answer_to(sent, answer(*kind), &me).is_some();
             every.into_iter().filter(taken).collect::<Vec<_>>()
         };
         assert_eq!(takes(&call), [Kind::Reply(7), Kind::NoReply(7)]);

@@ -307,15 +307,22 @@ impl Departure {
         let header = frame.header;
         let started = binding.now();
         let kept = frame.clone();
+        let local = me.clone();
         let sent_on = kept.peer.as_ref().is_some_and(|origin| *origin != me);
         let mut request = Request::new(Delivery {
             frame: Some(wire::frame(frame)),
             from: Some(me.into()),
             to: to.incarnation,
         });
-        let limit = header
-            .ttl
-            .or_else(|| matches!(header.kind, Kind::Call(_)).then_some(patience));
+        // The outcome comes with the answer, whenever the grain made it: the
+        // time to live bounds the wait for the turn, which is the peer's.
+        let limit = if header.kind == Kind::Send && kept.continuation.is_some() {
+            None
+        } else {
+            header
+                .ttl
+                .or_else(|| matches!(header.kind, Kind::Call(_)).then_some(patience))
+        };
         let delivered = match limit {
             Some(ttl) => {
                 // Longer than any frame can say, a timeout makes tonic panic.
@@ -351,7 +358,7 @@ impl Departure {
             );
         }
         let mut fate = status.as_ref().map_or(Fate::Arrived, fate_of);
-        let mut reply = brought.and_then(|brought| wire::answer_to(&kept, brought));
+        let mut reply = brought.and_then(|brought| wire::answer_to(&kept, brought, &local));
         if sent_on && matches!(header.kind, Kind::Call(_)) && reply.is_some() {
             // The call of another silo, under an id of that silo's: filed
             // here, the reply could complete a call of this one.
