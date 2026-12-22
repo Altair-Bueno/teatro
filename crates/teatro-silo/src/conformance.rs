@@ -4557,6 +4557,62 @@ duplicate! {
     }
 }
 
+/// A call or one-way frame [`WideLink`] holds.
+struct Held<B: Binding> {
+    /// The encoded key of the frame's grain.
+    key: Vec<u8>,
+    /// Where the test decides whether the link takes the frame.
+    decide: KitDecision<B>,
+}
+
+/// A [`KitLink`] that holds any number of calls and one-way frames at once,
+/// each until the test decides whether it takes it.
+#[derive(teatro::LocalDispatch)]
+#[dispatch(reads)]
+struct WideLink<B: Binding> {
+    link: KitLink<B>,
+    hold: <B::Channels as Channels>::Sender<Held<B>>,
+}
+
+impl<B: Binding> Grain for WideLink<B> {
+    type Interface = LinkApi<Vec<u8>, KitPeer>;
+    type Error = Infallible;
+}
+
+impl<B: Binding> Pinned for WideLink<B> {}
+
+impl<B, S> LocalQuery<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for WideLink<B>
+where
+    B: Binding + SpawnLocal,
+    S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
+{
+    async fn query(
+        &self,
+        Transmit(frame): Transmit<Vec<u8>, KitPeer>,
+        cx: &mut Cx<S, LinkApi<Vec<u8>, KitPeer>>,
+    ) -> Result<Result<(), Refused>, Infallible> {
+        if matches!(frame.header.kind, Kind::Call(_) | Kind::Send) {
+            let (decide, mut decided) = B::Channels::channel(Capacity::ONE);
+            let key = frame.key.clone();
+            let _test_gone = B::Channels::try_send(&self.hold, Held { key, decide });
+            if B::Channels::recv(&mut decided).await != Some(true) {
+                return Ok(Err(Refused));
+            }
+        }
+        let mut link = KitLink::<B>::new(self.link.me, self.link.peers.clone());
+        LocalHandle::handle(&mut link, Transmit(frame), cx).await
+    }
+}
+
+/// How the links of a silo hold frames until the test decides whether they
+/// take them.
+enum Holding<B: Binding> {
+    /// One at a time, as [`KitLink::severing`] says.
+    InTurn(KitHold<B>, bool),
+    /// Any number at once, as [`WideLink`] does.
+    Abreast(<B::Channels as Channels>::Sender<Held<B>>),
+}
+
 /// Whether a silo of the suite's cluster runs counters or reaches them on
 /// the other silo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4580,9 +4636,8 @@ struct Joint<'a, B: Binding> {
     seed: crate::Seed,
     config: ClusterConfig,
     tuning: Tuning,
-    /// Where the silo's links hold its calls, when they do, and whether
-    /// they hold every frame, replies included.
-    hold: Option<(KitHold<B>, bool)>,
+    /// How the silo's links hold its frames, when they do.
+    hold: Option<Holding<B>>,
 }
 
 /// Capacities and settings of the suite's cluster silos.
@@ -4756,11 +4811,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let mut peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
         peers.extend(wires.third.clone().map(|third| (THIRD, third)));
         let link = KitLink::<B>::new(me, peers);
-        let link = match hold {
-            Some((hold, every)) => link.severing(hold.clone(), *every),
-            None => link,
-        };
-        let links = local::pin_all(&mut boot, config(), link);
+        let links = Self::links(&mut boot, link, hold.as_ref());
         let views = tuning.views();
         let directory = local::pin_all(&mut boot, views, HeldDirectory::<B>::new(me, claiming));
         let view = shared_or(Some(&directory), Host::nothing);
@@ -4847,6 +4898,25 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                 local::host_remote::<LendingApi, _>(boot, config()),
                 local::host_remote::<KeeperApi, _>(boot, config()),
             ),
+        }
+    }
+
+    /// The silo's links, holding its frames as `hold` says, when given.
+    fn links(
+        boot: &mut Boot<Self>,
+        link: KitLink<B>,
+        hold: Option<&Holding<B>>,
+    ) -> Host<LinkApi<Vec<u8>, KitPeer>, Self> {
+        let config = HostConfig::default();
+        match hold {
+            Some(Holding::InTurn(hold, every)) => {
+                local::pin_all(boot, config, link.severing(hold.clone(), *every))
+            }
+            Some(Holding::Abreast(hold)) => {
+                let hold = hold.clone();
+                local::pin_all(boot, config, WideLink { link, hold })
+            }
+            None => local::pin_all(boot, config, link),
         }
     }
 
@@ -5025,9 +5095,9 @@ fn tuned_cluster<H: Harness>(
 /// where those of [`RIGHT`] hold every frame, how [`RIGHT`] reads the
 /// frames from [`LEFT`], where the directory of [`RIGHT`] holds claims, and
 /// where the spawner of [`RIGHT`] holds tasks, each when given.
-type Gates<B> = (
+type Gates<B, L = KitHold<B>> = (
     Option<SaveGate<B>>,
-    (Option<KitHold<B>>, Option<KitHold<B>>),
+    (Option<L>, Option<L>),
     Option<Steer<B>>,
     Option<SaveGate<B>>,
     Option<SpawnGate<B>>,
@@ -5056,6 +5126,27 @@ fn wired_cluster<H: Harness>(
     config: ClusterConfig,
     tuning: Tuning,
     (saves, (hold, right_hold), steer, claims, spawns): Gates<H::Binding>,
+    joining: (
+        Option<KitFrames<H::Binding>>,
+        impl FnOnce(&mut Boot<Kit<H::Binding>>),
+    ),
+) -> (Pair<H::Binding>, Wires<H::Binding>) {
+    let holds = (
+        hold.map(|hold| Holding::InTurn(hold, false)),
+        right_hold.map(|hold| Holding::InTurn(hold, true)),
+    );
+    let gates = (saves, holds, steer, claims, spawns);
+    linked_cluster::<H>(binding, (left, right), idle, config, tuning, gates, joining)
+}
+
+/// [`wired_cluster`], the links of its silos holding frames as `gates` says.
+fn linked_cluster<H: Harness>(
+    binding: H::Binding,
+    (left, right): (Role, Role),
+    idle: Option<Duration>,
+    config: ClusterConfig,
+    tuning: Tuning,
+    (saves, (hold, right_hold), steer, claims, spawns): Gates<H::Binding, Holding<H::Binding>>,
     (third, prepare): (
         Option<KitFrames<H::Binding>>,
         impl FnOnce(&mut Boot<Kit<H::Binding>>),
@@ -5075,7 +5166,7 @@ fn wired_cluster<H: Harness>(
         seed: H::seed(),
         config,
         tuning,
-        hold: hold.map(|hold| (hold, false)),
+        hold,
     };
     let (l, left_boot) = Kit::member(
         binding.clone(),
@@ -5087,7 +5178,7 @@ fn wired_cluster<H: Harness>(
         (saves, None, None),
     );
     let joint = Joint {
-        hold: right_hold.map(|hold| (hold, true)),
+        hold: right_hold,
         ..joint
     };
     let gates = (None, claims, spawns);
@@ -5106,6 +5197,142 @@ fn wired_cluster<H: Harness>(
     Kit::read(r, right_frames, steer);
     ((l, r, running), wires)
 }
+
+/// The counter whose messages take the places to [`RIGHT`], which hosts it.
+const TO_RIGHT: u32 = 301;
+
+/// The counter whose messages take the places to [`LEFT`], once it claimed
+/// it.
+const TO_LEFT: u32 = 302;
+
+/// The counter whose messages take the places to [`GONE`], once it claimed
+/// it.
+const TO_GONE: u32 = 303;
+
+/// The places among the requests on their way from one silo of a
+/// [`laned_cluster`] to each of its peers, taken by real one-way messages:
+/// the silo's links hold every request, so that a message has a place when
+/// its frame reached its link, and has none while its frame does not.
+struct Lanes<B: Binding> {
+    binding: B,
+    /// The silo whose links hold its requests.
+    from: Client<Kit<B>>,
+    holding: <B::Channels as Channels>::Receiver<Held<B>>,
+    /// The frames held that the test did not ask for yet.
+    others: Vec<Held<B>>,
+}
+
+/// [`draining_cluster`], none of its grains retiring, the links of
+/// [`RIGHT`] when `from_right`, and of [`LEFT`] when not, holding each
+/// request until the test decides, and the lanes of that silo.
+fn laned_cluster<H: Harness>(
+    binding: H::Binding,
+    from_right: bool,
+    config: ClusterConfig,
+) -> (Pair<H::Binding>, Lanes<H::Binding>) {
+    let (hold, holding) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let hold = Some(Holding::Abreast(hold));
+    let holds = if from_right {
+        (None, hold)
+    } else {
+        (hold, None)
+    };
+    let pair = linked_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        config,
+        Tuning::LOOSE,
+        (None, holds, None, None, None),
+        (None, |_| {}),
+    )
+    .0;
+    let from = Client::new(if from_right { pair.1 } else { pair.0 });
+    let lanes = Lanes {
+        binding,
+        from,
+        holding,
+        others: Vec::new(),
+    };
+    (pair, lanes)
+}
+
+impl<B: Binding + SpawnLocal> Lanes<B> {
+    /// Wait until the frame of a request to counter `key` reached its link:
+    /// where the test decides whether the link takes it.
+    async fn reached(&mut self, key: u32) -> KitDecision<B> {
+        let key = counter_key(key);
+        if let Some(at) = self.others.iter().position(|held| held.key == key) {
+            return self.others.remove(at).decide;
+        }
+        loop {
+            let held = B::Channels::recv(&mut self.holding).await;
+            let Some(held) = held else {
+                unreachable!("the silo outlives the scenario");
+            };
+            if held.key == key {
+                return held.decide;
+            }
+            self.others.push(held);
+        }
+    }
+
+    /// Have the link take the next request to counter `key`.
+    async fn let_through(&mut self, key: u32) {
+        let taken = B::Channels::try_send(&self.reached(key).await, true);
+        assert!(taken.is_ok(), "the link stopped holding the request");
+    }
+
+    /// How many requests to counter `key` reached their link and wait for
+    /// the test to decide.
+    fn undecided(&mut self, key: u32) -> usize {
+        while let Some(held) = B::Channels::try_recv(&mut self.holding) {
+            self.others.push(held);
+        }
+        let key = counter_key(key);
+        self.others.iter().filter(|held| held.key == key).count()
+    }
+
+    /// Send counter `key` a one-way message, whose sender stops waiting
+    /// after `patience` or once the frame reached its link. The message
+    /// keeps its place until the value returned is dropped, when the link
+    /// refuses it and nobody is left to send it again; `None` when it got
+    /// no place.
+    async fn board(&mut self, key: u32, patience: Duration) -> Option<KitDecision<B>> {
+        let timeout = self.binding.sleep(patience);
+        let grain = GrainId::<CounterApi>::new(key);
+        let posting = self.from.post_local(&grain, Add(1));
+        let boarding = pin!(async {
+            match select(pin!(self.reached(key)), pin!(posting)).await {
+                Either::Left((held, _)) => Some(held),
+                Either::Right(_) => None,
+            }
+        });
+        match select(boarding, pin!(timeout)).await {
+            Either::Left((held, _)) => held,
+            Either::Right(((), _)) => None,
+        }
+    }
+
+    /// Whether exactly one more request finds a place on its way to
+    /// [`RIGHT`], once the places come back.
+    async fn one_left(&mut self) -> bool {
+        let first = self.board(TO_RIGHT, RESPONSE_TIMEOUT).await;
+        first.is_some() && self.board(TO_RIGHT, NO_PLACE).await.is_none()
+    }
+
+    /// Whether two requests at once find a place on their way to [`RIGHT`],
+    /// once the places come back.
+    async fn two_left(&mut self) -> bool {
+        let first = self.board(TO_RIGHT, RESPONSE_TIMEOUT).await;
+        let second = self.board(TO_RIGHT, RESPONSE_TIMEOUT).await;
+        first.is_some() && second.is_some()
+    }
+}
+
+/// How long a message waits for a place before a scenario holds that there
+/// is none for it.
+const NO_PLACE: Duration = Duration::from_millis(50);
 
 /// Wait until `check` holds, or give up after the response timeout.
 async fn eventually<B: Binding, F: Future<Output = bool>>(
@@ -11696,22 +11923,17 @@ pub async fn remote_grains_that_stay_busy_hand_messages_back<H: Harness>(binding
 /// another is taken, and a place whose request was dropped comes back.
 pub async fn places_are_kept_per_peer_and_come_back_when_dropped<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
-    let (left, _right, _running) =
-        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let soon = || binding.now().saturating_add(Duration::from_millis(50));
-    let held = crate::delivery::local::board(left, RIGHT, soon()).await;
+    let ((left, _right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
+    advertised(&binding, Client::new(left)).await;
+    claim_as(Client::new(left), GONE, TO_GONE).await;
+    let held = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(held.is_some(), "the first request found no place");
-    let started = binding.now();
-    let elsewhere = crate::delivery::local::board(left, GONE, soon()).await;
+    let elsewhere = lanes.board(TO_GONE, NO_PLACE).await;
     assert!(elsewhere.is_some(), "a full peer held up another one");
-    assert!(
-        binding.now().saturating_sub(started) < Duration::from_millis(50),
-        "a request to another peer waited"
-    );
-    let full = crate::delivery::local::board(left, RIGHT, soon()).await;
+    let full = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(full.is_none(), "a second request found a place");
     drop(held);
-    let again = crate::delivery::local::board(left, RIGHT, soon()).await;
+    let again = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(again.is_some(), "the dropped place never came back");
 }
 
@@ -11720,20 +11942,22 @@ pub async fn places_are_kept_per_peer_and_come_back_when_dropped<H: Harness>(bin
 /// handled once, and leaves the places to the requests holding them.
 pub async fn calls_leave_while_every_place_to_their_peer_is_taken<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
-    let (left, right, _running) =
-        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
     let (client, host) = (Client::new(left), Client::new(right));
     advertised(&binding, client).await;
-    let soon = || binding.now().saturating_add(Duration::from_millis(50));
-    let held = crate::delivery::local::board(left, RIGHT, soon()).await;
+    let held = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(held.is_some(), "the first request found no place");
     let started = binding.now();
-    let replied = ask::<_, CounterApi, _>(client, 53, Add(1)).await;
+    let asked = ask::<_, CounterApi, _>(client, 53, Add(1));
+    let replied = match select(pin!(asked), pin!(lanes.let_through(53))).await {
+        Either::Left((replied, _)) => replied,
+        Either::Right(((), asked)) => asked.await,
+    };
     let waited = binding.now().saturating_sub(started);
     assert_eq!(replied, Ok(1), "the call while every place was taken");
     assert!(waited < RESPONSE_TIMEOUT / 2, "the call waited {waited:?}");
     assert_eq!(count(host, 53).await, Ok(1), "the call was handled twice");
-    let full = crate::delivery::local::board(left, RIGHT, soon()).await;
+    let full = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(full.is_none(), "the call gave back a place it never took");
     drop(held);
 }
@@ -11745,20 +11969,13 @@ pub async fn calls_beyond_those_awaited_are_refused_locally<H: Harness>(binding:
         .in_flight(Capacity::ONE)
         .pending_calls(Capacity::ONE)
         .build();
-    let (left, right, _running) =
-        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
     let (client, host) = (Client::new(left), Client::new(right));
     advertised(&binding, client).await;
     let counter = GrainId::<CounterApi>::new(54);
-    let soon = || binding.now().saturating_add(Duration::from_millis(50));
-    let slow = client
-        .request_local(
-            &counter,
-            Plod {
-                duration: RESPONSE_TIMEOUT / 4,
-            },
-        )
-        .await;
+    let duration = RESPONSE_TIMEOUT / 4;
+    let slow = client.request_local(&counter, Plod { duration });
+    let (slow, ()) = join(slow, lanes.let_through(54)).await;
     assert!(slow.is_ok(), "the first call did not leave");
     let started = binding.now();
     let beyond = client
@@ -11772,7 +11989,7 @@ pub async fn calls_beyond_those_awaited_are_refused_locally<H: Harness>(binding:
     let waited = binding.now().saturating_sub(started);
     assert!(beyond.is_err(), "the call beyond the limit left");
     assert!(waited < RESPONSE_TIMEOUT / 8, "the refusal took {waited:?}");
-    let place = crate::delivery::local::board(left, RIGHT, soon()).await;
+    let place = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(place.is_some(), "the call refused took a place");
     drop(place);
     let replied = match slow {
@@ -11785,17 +12002,17 @@ pub async fn calls_beyond_those_awaited_are_refused_locally<H: Harness>(binding:
 
 /// What [`dropped_at_the_link`] sets up.
 type DroppedAtTheLink<B> = (
-    &'static Kit<B>,
+    Lanes<B>,
     Client<Kit<B>>,
-    crate::delivery::Place<Kit<B>>,
+    Option<KitDecision<B>>,
     KitDecision<B>,
 );
 
 /// The suite's two silos, [`LEFT`] reaching the counters [`RIGHT`] hosts
 /// with at most two requests on their way at once, through links that hold
-/// each call until the test decides; one of those places, held; a call to
-/// `counter` dropped while the link holds it; and where the test decides
-/// whether the link takes it.
+/// each request until the test decides; the lanes of [`LEFT`]; one of those
+/// places, held; a call to `counter` dropped while the link holds it; and
+/// where the test decides whether the link takes it.
 async fn dropped_at_the_link<H: Harness>(
     binding: &H::Binding,
     counter: u32,
@@ -11803,59 +12020,24 @@ async fn dropped_at_the_link<H: Harness>(
     let config = ClusterConfig::builder()
         .in_flight(Capacity::from_const(2))
         .build();
-    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let roles = (Role::Remote, Role::Host);
-    let (left, right, _running) = tuned_cluster::<H>(
-        binding.clone(),
-        roles,
-        None,
-        config,
-        Tuning::LOOSE,
-        None,
-        Some(hold),
-    );
+    let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
     let (client, host) = (Client::new(left), Client::new(right));
     advertised(binding, client).await;
-    let soon = binding.now().saturating_add(Duration::from_millis(50));
-    let kept = crate::delivery::local::board(left, RIGHT, soon).await;
+    let kept = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(kept.is_some(), "the first request found no place");
-    let Some(kept) = kept else {
-        unreachable!("asserted above");
-    };
     let decide = {
-        let call = client.request_local(
-            &GrainId::<CounterApi>::new(counter),
-            Plod {
-                duration: Duration::ZERO,
-            },
-        );
-        let holding = <H::Binding as Binding>::Channels::recv(&mut decisions);
-        match select(pin!(call), pin!(holding)).await {
-            Either::Right((decide, _)) => decide,
+        let id = GrainId::<CounterApi>::new(counter);
+        let duration = Duration::ZERO;
+        let call = client.request_local(&id, Plod { duration });
+        match select(pin!(call), pin!(lanes.reached(counter))).await {
+            Either::Right((decide, _)) => Some(decide),
             Either::Left(_) => None,
         }
     };
-    assert!(decide.is_some(), "the call never reached its link");
     let Some(decide) = decide else {
-        unreachable!("asserted above");
+        unreachable!("the call never reached its link");
     };
-    (left, host, kept, decide)
-}
-
-/// Whether exactly one more request finds a place on its way from `left`
-/// to [`RIGHT`], once the places come back, while another request holds
-/// the other.
-async fn one_place_left<B: Binding + SpawnLocal>(binding: &B, left: &'static Kit<B>) -> bool {
-    let soon = || binding.now().saturating_add(Duration::from_millis(50));
-    let free = eventually(binding, || async {
-        crate::delivery::local::board(left, RIGHT, soon())
-            .await
-            .is_some()
-    })
-    .await;
-    let first = crate::delivery::local::board(left, RIGHT, soon()).await;
-    let second = crate::delivery::local::board(left, RIGHT, soon()).await;
-    free && first.is_some() && second.is_none()
+    (lanes, host, kept, decide)
 }
 
 /// A call dropped while its link still decides whether to take its frame
@@ -11863,8 +12045,8 @@ async fn one_place_left<B: Binding + SpawnLocal>(binding: &B, left: &'static Kit
 pub async fn calls_dropped_at_their_link_hold_no_place_and_arrive_once_taken<H: Harness>(
     binding: H::Binding,
 ) {
-    let (left, host, kept, decide) = dropped_at_the_link::<H>(&binding, 55).await;
-    let free = one_place_left(&binding, left).await;
+    let (mut lanes, host, kept, decide) = dropped_at_the_link::<H>(&binding, 55).await;
+    let free = lanes.one_left().await;
     let taken = <H::Binding as Binding>::Channels::try_send(&decide, true);
     assert!(taken.is_ok(), "the link stopped holding the call");
     assert!(
@@ -11874,7 +12056,7 @@ pub async fn calls_dropped_at_their_link_hold_no_place_and_arrive_once_taken<H: 
     );
     assert!(free, "a call its link still held took a place");
     assert!(
-        one_place_left(&binding, left).await,
+        lanes.one_left().await,
         "a place went missing once the call arrived"
     );
     drop(kept);
@@ -11887,13 +12069,13 @@ pub async fn calls_dropped_at_their_link_hold_no_place_and_are_not_handled_once_
 >(
     binding: H::Binding,
 ) {
-    let (left, host, kept, decide) = dropped_at_the_link::<H>(&binding, 56).await;
-    let free = one_place_left(&binding, left).await;
+    let (mut lanes, host, kept, decide) = dropped_at_the_link::<H>(&binding, 56).await;
+    let free = lanes.one_left().await;
     let refused = <H::Binding as Binding>::Channels::try_send(&decide, false);
     assert!(refused.is_ok(), "the link stopped holding the call");
     assert!(free, "a call its link still held took a place");
     assert!(
-        one_place_left(&binding, left).await,
+        lanes.one_left().await,
         "a place went missing once the call was refused"
     );
     assert_eq!(count(host, 56).await, Ok(0), "the refused call was handled");
@@ -11913,21 +12095,10 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
     let config = ClusterConfig::builder()
         .in_flight(Capacity::from_const(2))
         .build();
-    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let roles = (Role::Remote, Role::Host);
-    let (left, right, _running) = tuned_cluster::<H>(
-        binding.clone(),
-        roles,
-        None,
-        config,
-        Tuning::LOOSE,
-        None,
-        Some(hold),
-    );
+    let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
     let (client, host) = (Client::new(left), Client::new(right));
     advertised(&binding, client).await;
     let id = GrainId::<CounterApi>::new(counter);
-    let soon = || binding.now().saturating_add(Duration::from_millis(50));
     let sent = async {
         if call {
             match client.request_local(&id, Add(1)).await {
@@ -11939,10 +12110,10 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
         }
     };
     let waited = async {
-        let decide = <H::Binding as Binding>::Channels::recv(&mut decisions).await;
+        let decide = lanes.reached(counter).await;
         binding.sleep(RESPONSE_TIMEOUT * 2).await;
-        let first = crate::delivery::local::board(left, RIGHT, soon()).await;
-        let second = crate::delivery::local::board(left, RIGHT, soon()).await;
+        let first = lanes.board(TO_RIGHT, NO_PLACE).await;
+        let second = lanes.board(TO_RIGHT, NO_PLACE).await;
         (decide, first.is_some() && second.is_some() == call)
     };
     let (sent, (decide, kept_its_own)) = join(sent, waited).await;
@@ -11954,9 +12125,6 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
         kept_its_own,
         "the held request did not keep exactly the places it took"
     );
-    let Some(decide) = decide else {
-        unreachable!("the request never reached its link");
-    };
     let taken = <H::Binding as Binding>::Channels::try_send(&decide, true);
     assert!(taken.is_ok(), "the link stopped holding the request");
     assert!(
@@ -11965,9 +12133,9 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
         count(host, counter).await
     );
     binding.sleep(RESPONSE_TIMEOUT).await;
-    let again = <H::Binding as Binding>::Channels::try_recv(&mut decisions);
-    assert!(
-        again.is_none(),
+    assert_eq!(
+        lanes.undecided(counter),
+        0,
         "a second frame of the request reached its link"
     );
     assert_eq!(
@@ -11975,12 +12143,7 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
         Ok(1),
         "the request was handled twice"
     );
-    let back = eventually(&binding, || async {
-        let first = crate::delivery::local::board(left, RIGHT, soon()).await;
-        let second = crate::delivery::local::board(left, RIGHT, soon()).await;
-        first.is_some() && second.is_some()
-    })
-    .await;
+    let back = lanes.two_left().await;
     assert!(back, "the place of the held request never came back");
 }
 
@@ -12140,45 +12303,50 @@ pub async fn calls_their_link_never_confirmed_ask_the_directory_again<H: Harness
 }
 
 /// Places given back while the mailbox of the silo's calls grain is full
-/// all come back.
+/// all come back: here the senders of two one-way messages stop waiting
+/// once each was granted a place, right after more calls than that mailbox
+/// holds were registered there.
 pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(binding: H::Binding) {
+    const CALLS: u32 = 4;
     let config = ClusterConfig::builder()
         .in_flight(Capacity::from_const(2))
         .calls_mailbox(Capacity::from_const(2))
         .build();
-    let (left, _right, _running) =
-        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let soon = || binding.now().saturating_add(Duration::from_millis(50));
-    let first = crate::delivery::local::board(left, RIGHT, soon()).await;
-    let second = crate::delivery::local::board(left, RIGHT, soon()).await;
-    assert!(
-        first.is_some() && second.is_some(),
-        "the requests found no place"
-    );
-    let calls = crate::cluster::calls(left);
-    assert!(calls.is_some(), "the silo has no calls grain");
-    let mut filled = 0_u64;
-    while calls.is_some_and(|calls| {
-        calls
-            .try_deliver(
-                left,
-                (),
-                crate::cluster::Forget { id: filled },
-                |key, msg| Envelope::internal(key, msg.into()),
-            )
-            .is_ok()
-    }) {
-        filled += 1;
+    let ((left, _right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
+    let client = Client::new(left);
+    advertised(&binding, client).await;
+    let known = lanes.board(TO_RIGHT, RESPONSE_TIMEOUT).await;
+    assert!(known.is_some(), "the first request found no place");
+    drop(known);
+    let grain = GrainId::<CounterApi>::new(TO_RIGHT);
+    let mut unsent: Vec<_> = (0..2)
+        .map(|_| Box::pin(client.post_local(&grain, Add(1))))
+        .collect();
+    // The first turn asks where the grain lives, the second for a place.
+    for _ in 0..2 {
+        for posting in &mut unsent {
+            assert!(once(posting).await.is_pending(), "a message left");
+        }
+        binding.sleep(Duration::from_millis(10)).await;
     }
-    assert!(filled > 0, "the calls grain took nothing");
-    drop((first, second));
-    let again = eventually(&binding, || async {
-        let first = crate::delivery::local::board(left, RIGHT, soon()).await;
-        let second = crate::delivery::local::board(left, RIGHT, soon()).await;
-        first.is_some() && second.is_some()
-    })
-    .await;
-    assert!(again, "a place given back to a full calls grain was lost");
+    let full = lanes.board(TO_RIGHT, NO_PLACE).await;
+    assert!(full.is_none(), "the messages were granted no place");
+    let mut calls: Vec<_> = (0..CALLS)
+        .map(|_| Box::pin(client.request_local(&grain, Add(1))))
+        .collect();
+    for call in &mut calls {
+        assert!(once(call).await.is_pending(), "a call left");
+    }
+    binding.sleep(Duration::from_millis(10)).await;
+    for call in &mut calls {
+        assert!(once(call).await.is_pending(), "a call left");
+    }
+    drop(unsent);
+    drop(calls);
+    assert!(
+        lanes.two_left().await,
+        "a place given back to a full calls grain was lost"
+    );
 }
 
 /// The suite's two silos, [`LEFT`] reaching the counters [`RIGHT`] hosts,
@@ -12500,40 +12668,37 @@ const FILLABLE: usize = 1024;
 
 /// Places among the requests on their way to all peers together are
 /// capped by what the binding's channels hold, whatever `in_flight` allows
-/// each peer: with every place out, a request to any peer waits, and a
-/// place that comes back from one peer goes to a request waiting for
+/// each peer beyond that: with every place out, a request to any peer waits,
+/// and a place that comes back from one peer goes to a request waiting for
 /// another. A binding whose channels hold more than `FILLABLE` values
 /// caps nothing a silo can reach, and has nothing to check.
 pub async fn places_to_all_peers_together_are_capped_and_shared<H: Harness>(binding: H::Binding) {
-    let config = ClusterConfig::builder()
-        .in_flight(Capacity::Unbounded)
-        .build();
-    let (left, _right, _running) =
-        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let room = left
-        .network()
-        .and_then(|network| <H::Binding as Binding>::Channels::room(&network.landing));
+    let (probe, _probed) =
+        <H::Binding as Binding>::Channels::channel::<KitPeer>(Capacity::Unbounded);
+    let room = <H::Binding as Binding>::Channels::room(&probe);
     let Some(total) = room.filter(|room| *room <= FILLABLE) else {
         return;
     };
-    let soon = || binding.now().saturating_add(Duration::from_millis(50));
+    let config = ClusterConfig::builder()
+        .in_flight(Capacity::from_const(FILLABLE * 2))
+        .build();
+    let ((left, _right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
+    advertised(&binding, Client::new(left)).await;
+    claim_as(Client::new(left), GONE, TO_GONE).await;
     let mut held = Vec::new();
     for at in 0..total {
-        let peer = if at == 0 { GONE } else { RIGHT };
-        held.push(crate::delivery::local::board(left, peer, soon()).await);
+        let key = if at == 0 { TO_GONE } else { TO_RIGHT };
+        held.push(lanes.board(key, NO_PLACE).await);
     }
     assert!(
         held.iter().all(Option::is_some),
         "a place within the cap was refused"
     );
     assert!(
-        crate::delivery::local::board(left, GONE, soon())
-            .await
-            .is_none(),
+        lanes.board(TO_GONE, NO_PLACE).await.is_none(),
         "a request found a place beyond the cap"
     );
-    let later = binding.now().saturating_add(RESPONSE_TIMEOUT / 2);
-    let (seated, ()) = join(crate::delivery::local::board(left, GONE, later), async {
+    let (seated, ()) = join(lanes.board(TO_GONE, RESPONSE_TIMEOUT / 2), async {
         binding.sleep(Duration::from_millis(20)).await;
         drop(held.pop());
     })
@@ -12551,13 +12716,12 @@ pub async fn replies_cross_full_lanes_back_to_their_caller<H: Harness>(binding: 
     let config = ClusterConfig::builder()
         .in_flight(Capacity::from_const(2))
         .build();
-    let (left, right, _running) =
-        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), true, config);
     let (client, host) = (Client::new(left), Client::new(right));
     advertised(&binding, client).await;
-    let soon = || binding.now().saturating_add(Duration::from_millis(50));
-    let first = crate::delivery::local::board(right, LEFT, soon()).await;
-    let second = crate::delivery::local::board(right, LEFT, soon()).await;
+    claim_as(client, LEFT, TO_LEFT).await;
+    let first = lanes.board(TO_LEFT, NO_PLACE).await;
+    let second = lanes.board(TO_LEFT, NO_PLACE).await;
     assert!(
         first.is_some() && second.is_some(),
         "the requests back to the caller found no place"
@@ -12565,9 +12729,7 @@ pub async fn replies_cross_full_lanes_back_to_their_caller<H: Harness>(binding: 
     assert_eq!(ask::<_, CounterApi, _>(client, 65, Add(1)).await, Ok(1));
     assert_eq!(count(host, 65).await, Ok(1), "the call was handled twice");
     assert!(
-        crate::delivery::local::board(right, LEFT, soon())
-            .await
-            .is_none(),
+        lanes.board(TO_LEFT, NO_PLACE).await.is_none(),
         "the reply gave a place back it never took"
     );
     drop((first, second));
