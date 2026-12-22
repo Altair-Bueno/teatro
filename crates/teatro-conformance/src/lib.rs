@@ -4335,8 +4335,9 @@ pub const STALLED: u32 = 21;
 /// [`SaveGate`], as a directory out of reach or serving requests side by side
 /// does:
 ///
-/// - claims of [`CLAIMED`] and [`STALLED`], and those of [`UNANSWERED`] and
-///   [`REGAINED`] after the first, wait at the gate, telling it the key;
+/// - claims of [`CLAIMED`] and [`STALLED`], and those of [`HELD`],
+///   [`UNANSWERED`] and [`REGAINED`] after the first, wait at the gate, telling
+///   it the key;
 /// - the first claim of [`STALLED`] is not made then, and gets no reply;
 /// - those of [`UNANSWERED`] then stand, but get no reply;
 /// - after that of [`REGAINED`] renewals get no reply, and do not renew, until
@@ -4406,7 +4407,7 @@ where
         self.claimed.extend(counter.filter(|_| !again));
         let waits = match counter {
             Some(CLAIMED | STALLED) => true,
-            Some(UNANSWERED | REGAINED) => again,
+            Some(HELD | UNANSWERED | REGAINED) => again,
             Some(_) | None => false,
         };
         if let Some(counter) = counter.filter(|_| waits) {
@@ -10916,7 +10917,7 @@ async fn claim_beside_a_fenced_turn<H: Harness>(
 
 /// A claim granted once the silo was fenced is given back itself, not only
 /// the former claim of the activation that is still ending: another silo may
-/// claim the grain then, rather than once the lease ran out.
+/// claim the grain once that one ended, rather than once the lease ran out.
 pub async fn claims_granted_while_fenced_are_given_back<H: Harness>(binding: H::Binding) {
     let renew_every = Duration::from_millis(10);
     let ((left, silo, running), (mut entering, release)) =
@@ -10924,7 +10925,7 @@ pub async fn claims_granted_while_fenced_are_given_back<H: Harness>(binding: H::
     let (left, right) = (Client::new(left), Client::new(silo));
     advertised(&binding, left).await;
     let fencer = running.fencer();
-    let turn = (REGAINED, RESPONSE_TIMEOUT);
+    let turn = (REGAINED, RETIRING);
     let _ending = claim_beside_a_fenced_turn::<H>(right, &fencer, &mut entering, turn).await;
     fencer.fence();
     drop(release);
@@ -11012,6 +11013,75 @@ pub async fn activations_ending_while_the_directory_is_asked_leave_no_claim<H: H
     );
     assert!(freed, "the draining silo kept its claim");
     let _drained = draining.await;
+}
+
+/// A silo keeps the claim of a grain while a fenced activation of it still
+/// runs a turn, although a drain started before the directory granted that
+/// claim: no other silo runs the grain beside that turn, and the message that
+/// caused the claim is served by the grain's next activation.
+pub async fn draining_silos_keep_the_claims_of_fenced_turns<H: Harness>(binding: H::Binding) {
+    let (saving, mut saves) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (let_save, held_save) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (claiming, mut claims) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (grant, granted) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let saving = SaveGate {
+        entered: saving,
+        release: held_save,
+    };
+    let claiming = SaveGate {
+        entered: claiming,
+        release: granted,
+    };
+    let gates = (Some(saving), (None, None), None, Some(claiming), None);
+    let roles = (Role::Host, Role::Host);
+    let config = fenced_config(FENCE_MARGIN);
+    let (left, silo, running) =
+        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    let grain = GrainId::<CounterApi>::new(HELD);
+    let plod = Plod {
+        duration: Duration::ZERO,
+    };
+    let turn = right.request_local(&grain, plod).await.ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut saves).await,
+        Some(HELD),
+        "the turn never saved"
+    );
+    running.fencer().fence();
+    let mut posting = pin!(right.post_local(&grain, Add(1)));
+    let claimed_again = matches!(
+        select(
+            &mut posting,
+            pin!(<H::Binding as Binding>::Channels::recv(&mut claims)),
+        )
+        .await,
+        Either::Right((Some(HELD), _))
+    );
+    assert!(claimed_again, "the grain was never claimed again");
+    let mut draining = pin!(running.drain(DrainConfig::default()));
+    let started = select(&mut draining, ready(())).await;
+    assert!(
+        matches!(started, Either::Right(_)),
+        "the drain did not wait for the turn"
+    );
+    drop(grant);
+    assert!(posting.await.is_ok(), "the message was refused");
+    assert_eq!(
+        claims_as(left, LEFT, HELD).await,
+        Ok(Err(Claimed(RIGHT))),
+        "another silo may claim a grain whose turn still runs"
+    );
+    drop(let_save);
+    assert_eq!(reply(turn).await, Err(CallError::NoReply));
+    let drained = draining.await;
+    assert!(drained.is_clean(), "the drain ended {drained:?}");
+    assert!(settles_at(&binding, left, HELD, 2).await);
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, HELD, Activations).await,
+        Ok(2)
+    );
 }
 
 /// A grain whose activation a fence retired is claimed again by its next
@@ -13838,6 +13908,7 @@ macro_rules! conformance_tests {
             claims_granted_while_fenced_are_given_back,
             unanswered_claims_do_not_keep_a_grain_on_a_draining_silo,
             activations_ending_while_the_directory_is_asked_leave_no_claim,
+            draining_silos_keep_the_claims_of_fenced_turns,
             fenced_grains_are_served_again_once_claimed,
             activations_fenced_while_starting_serve_nothing,
             fences_pass_full_mailboxes,
