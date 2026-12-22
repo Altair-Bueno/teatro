@@ -1,6 +1,6 @@
 # The router for untrusted peers
 
-How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `GrantsFromSubject` and the HTTP front-end, all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
+How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator`, `GrantsFromSubject`, `RulePolicy` and the HTTP front-end, all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
 
 ## Trust and threat model
 
@@ -35,7 +35,7 @@ Untrusted peers are a compromised edge gateway, a tenant's silo or another opera
 
 Test first, with hostile scenarios failing before each fix. Names not in the code are proposed.
 
-1. **Lane 3: `TransportAuthenticator` over tonic mTLS, and `RulePolicy`** (ABAC rules in a `bon` config: match attributes, grant message and action, give a `KeyRule`). The authenticator derives identity from the certificate (URI SAN, which covers operator-issued SPIFFE IDs) and attributes from a static table. `Exports` still bounds every decision. Done when: credentials the transport did not verify are refused; a key outside `EqualsAttribute(device)` is denied; an overlong identity is refused; an expired certificate with no refresh closes the session after the grace.
+1. **Lane 3: the tonic border binding.** It hands frames read from outside peers over gRPC with mTLS to their sessions, with the client's chain as `Credentials::presented`, for `CertificateAuthenticator` and `RulePolicy` to judge. Done when a peer with a client certificate reaches what its rule grants over a real connection, one without is refused, and a session closes with its connection.
 2. **Lane 5: attached peers**: they talk only to their router through a static directory, and name at connect the keys they host. The router asks `Action::Host` for each and advertises only those granted, under its own silo's lease; presence comes from authenticated open and close. Done when claiming another edge's device, fencing it or forging `Joined` fails, and edges are out of the cluster directory.
 3. **Lane 6: revocation and attribute changes**: `SubjectChanged` and `Revoked` on a router topic, and `reauthorize_every` as the guarantee, since the topic is best effort. Done when a revoked identity is cut off mid-session (pending calls answer `NoReply`, advertisements withdrawn) and a lowered attribute takes effect within the bound.
 
@@ -51,4 +51,4 @@ Each is an item of [backlog.md](../backlog.md), which names the need that starts
 
 ## Prior art for the unbuilt steps
 
-[Zenoh access control](https://zenoh.io/docs/manual/access-control/) (transport attributes against per-key rules, step 1). [Akka remote security](https://doc.akka.io/libraries/akka-core/2.9/remote-security.html): its deny-list of message kinds is insufficient alone, hence default deny. NATS account imports and exports (federation).
+[Akka remote security](https://doc.akka.io/libraries/akka-core/2.9/remote-security.html): its deny-list of message kinds is insufficient alone, hence default deny. NATS account imports and exports (federation).
