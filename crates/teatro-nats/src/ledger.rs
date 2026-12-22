@@ -20,11 +20,9 @@ use futures_util::future::Either;
 use futures_util::future::select;
 
 use crate::config::DirectoryConfig;
+use crate::server::OPERATION;
+use crate::server::PURGE;
 use crate::timer::Timer;
-
-/// The header of a record that stands for nothing: a session this crate
-/// ended, or a claim it released.
-const GONE: &str = "Teatro-Gone";
 
 /// The header of what the server leaves where a record expired.
 const EXPIRED: &str = "Nats-Marker-Reason";
@@ -223,14 +221,15 @@ impl Ledger {
     }
 
     /// Mark `subject` as gone, if its last message is still `expected` when
-    /// given. The mark expires.
+    /// given. The mark expires, and is a purge so that what is written over it
+    /// meanwhile stands.
     pub(crate) async fn erase(
         &self,
         subject: &str,
         expected: Option<u64>,
     ) -> Result<Result<u64, Outdated>, async_nats::Error> {
         let mut headers = HeaderMap::new();
-        headers.insert(GONE, "1");
+        headers.insert(OPERATION, PURGE);
         headers.insert("Nats-TTL", seconds(self.marker_ttl));
         self.append(subject, expected, headers, Bytes::new()).await
     }
@@ -403,7 +402,7 @@ fn seconds(ttl: Duration) -> String {
 }
 
 pub(crate) fn record(sequence: u64, headers: &HeaderMap, payload: Bytes) -> Record {
-    let gone = headers.get(GONE).is_some() || headers.get(EXPIRED).is_some();
+    let gone = headers.get(OPERATION).is_some() || headers.get(EXPIRED).is_some();
     Record {
         sequence,
         value: (!gone).then_some(payload),

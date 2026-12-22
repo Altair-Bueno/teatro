@@ -23,11 +23,13 @@ use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
+use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
+use teatro_fixtures::Patience;
 use teatro_nats::DirectoryConfig;
 use teatro_nats::DirectoryError;
 use teatro_nats::NatsDirectory;
@@ -123,6 +125,15 @@ fn hasty(replicas: usize) -> DirectoryConfig {
         .marker_ttl(Duration::from_secs(2))
         .request_timeout(Duration::from_secs(2))
         .build()
+}
+
+/// Sessions that outlast a test without being renewed.
+fn lasting() -> DirectoryConfig {
+    DirectoryConfig {
+        ttl_margin: Duration::from_secs(120),
+        coalesce: Duration::from_secs(60),
+        ..hasty(1)
+    }
 }
 
 fn cluster() -> ClusterConfig {
@@ -313,7 +324,7 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
 /// or left nothing.
 async fn ended(ledger: &stream::Stream, subject: &str) -> bool {
     match ledger.get_last_raw_message_by_subject(subject).await {
-        Ok(last) => ["Teatro-Gone", "Nats-Marker-Reason"]
+        Ok(last) => ["KV-Operation", "Nats-Marker-Reason"]
             .iter()
             .any(|header| last.headers.get(*header).is_some()),
         Err(error) => error.kind() == LastRawMessageErrorKind::NoMessageFound,
@@ -339,6 +350,81 @@ async fn claims_of_an_earlier_session_are_taken_over_by_writing(
     let after = ledger.get_last_raw_message_by_subject(claim).await.unwrap();
     assert!(after.sequence > before.sequence);
     assert_ne!(after.payload, before.payload);
+}
+
+/// The subjects under `kind`, each with what its last message says it does.
+async fn operations(ledger: &stream::Stream, kind: &str) -> Vec<Option<String>> {
+    let subjects: Vec<String> = ledger
+        .info_with_subjects(format!("teatro.directory.{kind}.>"))
+        .await
+        .unwrap()
+        .map(|found| found.unwrap().0)
+        .collect()
+        .await;
+    let mut operations = Vec::new();
+    for subject in subjects {
+        let last = ledger.get_last_raw_message_by_subject(&subject).await;
+        let headers = last.unwrap().headers;
+        operations.push(headers.get("KV-Operation").map(ToString::to_string));
+    }
+    operations
+}
+
+/// Where a mark of any other kind expires, the server writes one of its own,
+/// which may erase what was written there meanwhile.
+#[rstest]
+#[tokio::test]
+async fn ended_records_are_marked_with_purges(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let settings = DirectoryConfig {
+        marker_ttl: Duration::from_secs(120),
+        ..lasting()
+    };
+    let mut left = join(server.connect().await, LEFT, &settings).await;
+    assert_eq!(left.claim(b"k").await, Ok(Ok(())));
+    assert_eq!(left.release(b"k").await, Ok(()));
+    for lease in [LEASE, Duration::ZERO] {
+        let advertised = left.advertise(1, Eligible::AnyKey, lease).await;
+        assert_eq!(advertised, Ok(Ok(())));
+    }
+    assert_eq!(left.ask(Leave).await, Ok(()));
+    let ledger = ledger(&server).await;
+    for kind in ["claim", "advert", "session"] {
+        let found = operations(&ledger, kind).await;
+        assert_eq!(found, [Some("PURGE".to_owned())], "{kind}");
+    }
+}
+
+/// How long the server may take to expire what lasts a second.
+const PATIENCE: Patience = Patience {
+    within: Duration::from_secs(30),
+    every: Duration::from_millis(50),
+};
+
+/// A marker of the server's own would erase a claim made as the mark of the
+/// released one expires. Nothing else writes to the stream meanwhile: the
+/// only silo neither renews its session nor sweeps.
+#[rstest]
+#[tokio::test]
+async fn released_claims_expire_without_the_server_writing(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let settings = DirectoryConfig {
+        marker_ttl: Duration::from_secs(1),
+        ..lasting()
+    };
+    let mut left = join(server.connect().await, LEFT, &settings).await;
+    let ledger = ledger(&server).await;
+    assert_eq!(left.claim(b"k").await, Ok(Ok(())));
+    let claimed = ledger.get_info().await.unwrap().state.last_sequence;
+    assert_eq!(left.release(b"k").await, Ok(()));
+    let claim = "teatro.directory.claim.0000000000000007.k6b";
+    let empty = || async {
+        let last = ledger.get_last_raw_message_by_subject(claim).await;
+        last.is_err_and(|error| error.kind() == LastRawMessageErrorKind::NoMessageFound)
+    };
+    assert!(PATIENCE.eventually(empty).await, "the mark never expired");
+    let last = ledger.get_info().await.unwrap().state.last_sequence;
+    assert_eq!(last, claimed + 1, "something was written after the release");
 }
 
 /// As when NATS lost what it had confirmed.
@@ -382,11 +468,7 @@ async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
 #[tokio::test]
 async fn lookups_fail_among_more_silos_than_nats_hands_out(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
-    let lasting = DirectoryConfig {
-        ttl_margin: Duration::from_secs(120),
-        ..hasty(1)
-    };
-    let mut left = join(server.connect().await, LEFT, &lasting).await;
+    let mut left = join(server.connect().await, LEFT, &lasting()).await;
     let any = Eligible::AnyKey;
     assert_eq!(left.advertise(1, any, LEASE).await, Ok(Ok(())));
     let jetstream = jetstream::new(server.connect().await);

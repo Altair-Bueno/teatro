@@ -34,11 +34,9 @@ use teatro::system::Saved;
 use teatro::system::StoreApi;
 
 use crate::config::StoreConfig;
+use crate::server::OPERATION;
 use crate::trace;
 use crate::wire::encode;
-
-/// The header telling a deleted entry's marker from a value.
-const OPERATION: &str = "KV-Operation";
 
 /// Why the bucket of a [`NatsStore`] could not be opened.
 #[derive(Debug)]

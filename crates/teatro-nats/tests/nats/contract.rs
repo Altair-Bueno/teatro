@@ -214,7 +214,7 @@ impl Cluster {
             let last = ledger.get_last_raw_message_by_subject(&session).await;
             let live = last.is_ok_and(|last| {
                 last.headers.get("Nats-Marker-Reason").is_none()
-                    && last.headers.get("Teatro-Gone").is_none()
+                    && last.headers.get("KV-Operation").is_none()
             });
             if live {
                 held.push(session);

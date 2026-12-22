@@ -251,7 +251,7 @@ async fn standing(server: &Server, subject: &str) -> bool {
         .get_last_raw_message_by_subject(subject)
         .await
         .is_ok_and(|last| {
-            ["Teatro-Gone", "Nats-Marker-Reason"]
+            ["KV-Operation", "Nats-Marker-Reason"]
                 .iter()
                 .all(|header| last.headers.get(*header).is_none())
         })

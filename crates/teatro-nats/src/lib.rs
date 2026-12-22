@@ -57,6 +57,7 @@ mod link;
 mod listener;
 mod presence;
 mod reminders;
+mod server;
 mod store;
 mod timer;
 mod trace;
