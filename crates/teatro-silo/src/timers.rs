@@ -14,6 +14,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::cmp::Reverse;
 use core::fmt;
 use core::hash::Hash;
 use core::hash::Hasher;
@@ -361,6 +362,97 @@ impl<Q> Entry<Q> {
     }
 }
 
+/// Which timer of a [`Table`] the reminder grain is to look at first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Earliest {
+    /// Not known until the table is scanned.
+    #[default]
+    Unknown,
+    /// The timer with the earliest [`wake`](Entry::wake), and that wake;
+    /// `None` when none has one.
+    Known(Option<(ReminderName, Duration)>),
+}
+
+/// The timers of a reminder grain by name, and which of them it is to look
+/// at first, kept as they change: the table is scanned for it only once
+/// that timer is gone or wakes later, or every timer changed.
+#[derive_where(Default)]
+struct Table<Q> {
+    entries: HashMap<ReminderName, Entry<Q>>,
+    earliest: Earliest,
+}
+
+impl<Q> Table<Q> {
+    /// Put `entry` under `name`, returning the one it replaces.
+    fn insert(&mut self, name: ReminderName, entry: Entry<Q>) -> Option<Entry<Q>> {
+        let before = self.entries.insert(name, entry);
+        self.changed(name);
+        before
+    }
+
+    fn remove(&mut self, name: ReminderName) -> Option<Entry<Q>> {
+        let removed = self.entries.remove(&name);
+        self.changed(name);
+        removed
+    }
+
+    /// Change the timer `name`, if there is one, with `change`.
+    fn change<R>(
+        &mut self,
+        name: ReminderName,
+        change: impl FnOnce(&mut Entry<Q>) -> R,
+    ) -> Option<R> {
+        let changed = self.entries.get_mut(&name).map(change);
+        self.changed(name);
+        changed
+    }
+
+    /// Change every timer with `change`, removing and returning those it
+    /// returns `true` for.
+    fn extract(
+        &mut self,
+        mut change: impl FnMut(ReminderName, &mut Entry<Q>) -> bool,
+    ) -> Vec<Entry<Q>> {
+        self.earliest = Earliest::Unknown;
+        self.entries
+            .extract_if(|name, entry| change(*name, entry))
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
+    /// Keep [`earliest`](Self::earliest) right after the timer `name` alone
+    /// changed, came or went.
+    fn changed(&mut self, name: ReminderName) {
+        let Earliest::Known(earliest) = self.earliest else {
+            return;
+        };
+        let wake = self.entries.get(&name).and_then(Entry::wake);
+        self.earliest = match (earliest, wake) {
+            (None, wake) => Earliest::Known(wake.map(|wake| (name, wake))),
+            (Some((_, at)), Some(wake)) if wake <= at => Earliest::Known(Some((name, wake))),
+            (Some((earliest, _)), _) if earliest == name => Earliest::Unknown,
+            (Some(_), _) => return,
+        };
+    }
+
+    /// When the earliest timer wakes. Of several that wake at once the last
+    /// one in the table's order is kept: the timers of one
+    /// [`fire`](Reminders::fire) do, and end in that order, so that only the
+    /// end of the last one has the table scanned again.
+    fn earliest(&mut self) -> Option<Duration> {
+        let earliest = match self.earliest {
+            Earliest::Known(earliest) => earliest,
+            Earliest::Unknown => self
+                .entries
+                .iter()
+                .filter_map(|(name, entry)| Some((*name, entry.wake()?)))
+                .max_by_key(|(_, wake)| Reverse(*wake)),
+        };
+        self.earliest = Earliest::Known(earliest);
+        earliest.map(|(_, wake)| wake)
+    }
+}
+
 /// What this activation of a reminder grain last told the silo's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Told {
@@ -474,7 +566,7 @@ enum Told {
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Reminders<I: GrainInterface, Q = <I as GrainInterface>::Request> {
-    table: HashMap<ReminderName, Entry<Q>>,
+    table: Table<Q>,
     /// The last number given to a start or a firing.
     numbered: u64,
     told: Told,
@@ -483,8 +575,9 @@ pub struct Reminders<I: GrainInterface, Q = <I as GrainInterface>::Request> {
 
 impl<I: GrainInterface, Q: Clone> Clone for Reminders<I, Q> {
     fn clone(&self) -> Self {
-        let table = self
+        let entries = self
             .table
+            .entries
             .iter()
             .map(|(name, entry)| {
                 let entry = Entry {
@@ -495,7 +588,10 @@ impl<I: GrainInterface, Q: Clone> Clone for Reminders<I, Q> {
             })
             .collect();
         Self {
-            table,
+            table: Table {
+                entries,
+                earliest: Earliest::Unknown,
+            },
             numbered: self.numbered,
             told: Told::Unknown,
             interface: PhantomData,
@@ -506,7 +602,7 @@ impl<I: GrainInterface, Q: Clone> Clone for Reminders<I, Q> {
 impl<I: GrainInterface, Q> fmt::Debug for Reminders<I, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reminders")
-            .field("timers", &self.table.len())
+            .field("timers", &self.table.entries.len())
             .field("numbered", &self.numbered)
             .field("told", &self.told)
             .finish()
@@ -531,11 +627,6 @@ fn next_due(pacing: Pacing, due: Duration, now: Duration, period: Duration) -> O
 }
 
 impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
-    /// The deadline the clock should hold for this grain, if any.
-    fn earliest(&self) -> Option<Duration> {
-        self.table.values().filter_map(Entry::wake).min()
-    }
-
     /// The number for a start at `now`: no earlier start of a timer of this
     /// grain had it, not even one that the grain, cleared once its table was
     /// empty, no longer knows of.
@@ -547,26 +638,17 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
 
     /// What the clock should hold for this grain, when it does not know it
     /// yet.
-    fn untold(&self) -> Option<Told> {
-        let wanted = self.earliest().map_or(Told::Nothing, Told::At);
+    fn untold(&mut self) -> Option<Told> {
+        let wanted = self.table.earliest().map_or(Told::Nothing, Told::At);
         (self.told != wanted).then_some(wanted)
     }
 
-    /// Put `entry` under `name`, returning the one it replaces.
-    fn put(&mut self, name: ReminderName, entry: Entry<Q>) -> Option<Entry<Q>> {
-        self.table.insert(name, entry)
-    }
-
-    /// Put back what [`put`](Self::put) replaced.
+    /// Put back what a start replaced under `name`.
     fn restore(&mut self, name: ReminderName, before: Option<Entry<Q>>) {
         match before {
-            Some(before) => {
-                self.table.insert(name, before);
-            }
-            None => {
-                self.table.remove(&name);
-            }
-        }
+            Some(before) => self.table.insert(name, before),
+            None => self.table.remove(name),
+        };
     }
 
     /// Fire the timers due at `now` that have no firing on their way: the
@@ -577,37 +659,33 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// firing whose outcome did not come within its `ack_wait` is sent
     /// again.
     fn fire(&mut self, now: Duration) -> Fire<Q> {
-        let mut fire = Fire {
-            firings: Vec::new(),
-            given_up: Vec::new(),
-            change: Change::Nothing,
-        };
+        let mut firings = Vec::new();
+        let mut change = Change::Nothing;
         let mut numbered = self.numbered;
-        let mut spent = Vec::new();
-        for (name, entry) in &mut self.table {
+        let given_up = self.table.extract(|name, entry| {
             let _overdue = entry.flight.take_if(|flight| flight.until <= now);
             if !entry.ripe(now) {
-                continue;
+                return false;
             }
             if entry.period.is_some() {
-                fire.change = fire.change.max(Change::Deadlines);
+                change = change.max(Change::Deadlines);
             }
             if entry.flight.is_some() {
-                continue;
+                return false;
             }
             if entry.spent() {
-                spent.push(*name);
-                continue;
+                change = Change::Timers;
+                return true;
             }
             numbered = numbered.wrapping_add(1);
             entry.flight = Some(Flight {
                 firing: numbered,
                 until: now.saturating_add(entry.firings.ack_wait),
             });
-            fire.change = fire.change.max(Change::Deadlines);
-            fire.firings.push(Sending {
+            change = change.max(Change::Deadlines);
+            firings.push(Sending {
                 firing: Firing {
-                    name: *name,
+                    name,
                     armed: entry.armed,
                     number: numbered,
                 },
@@ -616,15 +694,14 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
                 fresh: entry.attempts > 0,
             });
             entry.attempts = entry.attempts.saturating_add(1);
-        }
+            false
+        });
         self.numbered = numbered;
-        for name in spent {
-            if let Some(entry) = self.table.remove(&name) {
-                fire.change = Change::Timers;
-                fire.given_up.push(entry.request);
-            }
+        Fire {
+            firings,
+            given_up: given_up.into_iter().map(|entry| entry.request).collect(),
+            change,
         }
-        fire
     }
 
     /// Take the firing `firing`, which could not leave at `now`: a one-shot's
@@ -636,11 +713,11 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
             delivered: false,
         };
         let _deferred_already = self.fired(fired, now);
-        if let Some(entry) = self.table.get_mut(&firing.name)
-            && entry.period.is_some()
-        {
-            entry.again = now.checked_add(entry.firings.retry_every);
-        }
+        self.table.change(firing.name, |entry| {
+            if entry.period.is_some() {
+                entry.again = now.checked_add(entry.firings.retry_every);
+            }
+        });
     }
 
     /// Take the outcome of the firing `firing` of the timer `name` at
@@ -650,29 +727,31 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     fn fired(&mut self, Fired { firing, delivered }: Fired, now: Duration) -> Change {
         let Some(entry) = self
             .table
-            .get_mut(&firing.name)
+            .entries
+            .get(&firing.name)
             .filter(|entry| entry.armed == firing.armed)
         else {
             return Change::Nothing;
         };
-        let current = entry
-            .flight
-            .take_if(|flight| flight.firing == firing.number)
-            .is_some();
-        if delivered {
-            entry.attempts = 0;
+        if delivered && entry.period.is_none() {
+            self.table.remove(firing.name);
+            return Change::Timers;
         }
-        match (delivered, entry.period) {
-            (true, None) => {
-                self.table.remove(&firing.name);
-                Change::Timers
+        let changed = self.table.change(firing.name, |entry| {
+            let current = entry
+                .flight
+                .take_if(|flight| flight.firing == firing.number)
+                .is_some();
+            if delivered {
+                entry.attempts = 0;
             }
-            (false, None) if current => {
+            if current && !delivered && entry.period.is_none() {
                 entry.due = now.checked_add(entry.firings.retry_every);
-                Change::Deadlines
+                return Change::Deadlines;
             }
-            (true | false, _) => Change::Nothing,
-        }
+            Change::Nothing
+        });
+        changed.unwrap_or(Change::Nothing)
     }
 
     /// How the turn that left this table ends: cleared once empty, saved
@@ -681,7 +760,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// otherwise.
     fn persistence(&self, change: Change) -> teatro::Persistence {
         match change {
-            _ if self.table.is_empty() => teatro::Persistence::Clear,
+            _ if self.table.entries.is_empty() => teatro::Persistence::Clear,
             Change::Timers => teatro::Persistence::Save,
             Change::Deadlines => teatro::Persistence::Defer,
             Change::Nothing => teatro::Persistence::Skip,
@@ -1028,7 +1107,7 @@ macro_rules! flavor {
                 {
                     let armed = reminders.number(cx.silo().binding().now());
                     let entry = Entry { armed, ..entry };
-                    let before = reminders.put(name, entry);
+                    let before = reminders.table.insert(name, entry);
                     let key = cx.id().key().clone();
                     let told = reminders.$flavor(cx.silo(), &key).await;
                     if told.is_err() {
@@ -1166,7 +1245,7 @@ macro_rules! flavor {
                     Disarm { name }: Disarm,
                     cx: &mut Cx<S, Api<I, Q>>,
                 ) -> Result<(), NoReply> {
-                    let removed = self.table.remove(&name).is_some();
+                    let removed = self.table.remove(name).is_some();
                     let key = cx.id().key().clone();
                     let _kept_for_its_deadline = self.$flavor(cx.silo(), &key).await;
                     cx.persist(self.persistence(removed.into()));
@@ -1204,7 +1283,7 @@ macro_rules! flavor {
                     self.told = super::Told::Unknown;
                     let told = self.$flavor(silo, &key).await;
                     cx.persist(self.persistence(change));
-                    if told.is_err() && !self.table.is_empty() {
+                    if told.is_err() && !self.table.entries.is_empty() {
                         return Err(NoReply);
                     }
                     Ok(())
@@ -1485,3 +1564,150 @@ flavor!(
         crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
     ]
 );
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use siphasher::sip::SipHasher24;
+    use teatro::Anywhere;
+    use teatro::system::ReminderName;
+
+    use super::Entry;
+    use super::Fired;
+    use super::Firing;
+    use super::Reminders;
+    use super::Request;
+    use crate::binding::Capacity;
+    use crate::config::FiringConfig;
+    use crate::config::Pacing;
+
+    #[teatro::interface(
+        name = "test.timed",
+        version = 1,
+        key = u32,
+        placement = Anywhere,
+        derive(Debug, Clone, Copy, PartialEq, Eq),
+        mailbox(derive(Debug, Clone)),
+    )]
+    trait TimedApi {
+        fn tick();
+    }
+
+    type Timed = Reminders<TimedApi, ()>;
+
+    /// Numbers that differ from step to step and not from run to run.
+    struct Dice {
+        hasher: SipHasher24,
+        thrown: u64,
+    }
+
+    impl Dice {
+        fn below(&mut self, sides: u64) -> u64 {
+            self.thrown += 1;
+            self.hasher.hash(&self.thrown.to_le_bytes()) % sides
+        }
+
+        fn millis(&mut self, most: u64) -> Duration {
+            Duration::from_millis(1 + self.below(most))
+        }
+
+        fn name(&mut self) -> ReminderName {
+            ReminderName::new(&alloc::format!("timer-{}", self.below(12)))
+        }
+
+        fn entry(&mut self, armed: u64, now: Duration) -> Entry<()> {
+            let firings = FiringConfig::builder()
+                .retry_every(self.millis(20))
+                .ack_wait(self.millis(40))
+                .attempts(match self.below(3) {
+                    0 => Capacity::Unbounded,
+                    1 => Capacity::ONE,
+                    _ => Capacity::from_const(3),
+                })
+                .build();
+            Entry {
+                due: (self.below(8) > 0).then(|| now + self.millis(60)),
+                period: (self.below(2) > 0).then(|| self.millis(30)),
+                pacing: Pacing::FixedRate,
+                firings,
+                request: Request::Typed(()),
+                again: None,
+                armed,
+                flight: None,
+                attempts: 0,
+            }
+        }
+    }
+
+    fn check(reminders: &mut Timed, step: usize, done: &str) {
+        let scanned = reminders.table.entries.values();
+        let scanned = scanned.filter_map(Entry::wake).min();
+        assert_eq!(
+            reminders.table.earliest(),
+            scanned,
+            "the kept deadline is not the earliest after step {step}, {done}"
+        );
+    }
+
+    #[test]
+    fn the_kept_deadline_is_the_earliest_of_the_table() {
+        let mut dice = Dice {
+            hasher: SipHasher24::new(),
+            thrown: 0,
+        };
+        let mut reminders = Timed::default();
+        let mut sent: alloc::vec::Vec<Firing> = alloc::vec![];
+        let mut given_up = 0;
+        let mut now = Duration::ZERO;
+        for step in 0..20_000 {
+            now += Duration::from_millis(dice.below(8));
+            let done = match dice.below(10) {
+                0..=2 => {
+                    let armed = reminders.number(now);
+                    let entry = dice.entry(armed, now);
+                    reminders.table.insert(dice.name(), entry);
+                    "a start"
+                }
+                3 => {
+                    let name = dice.name();
+                    let entry = dice.entry(reminders.numbered, now);
+                    let before = reminders.table.insert(name, entry);
+                    check(&mut reminders, step, "a start still to be refused");
+                    reminders.restore(name, before);
+                    "a refused start"
+                }
+                4 => {
+                    reminders.table.remove(dice.name());
+                    "a stop"
+                }
+                5 | 6 => {
+                    let fire = reminders.fire(now);
+                    given_up += fire.given_up.len();
+                    check(&mut reminders, step, "a firing");
+                    for sending in fire.firings {
+                        if dice.below(3) == 0 {
+                            reminders.unsent(sending.firing, now);
+                        } else {
+                            sent.push(sending.firing);
+                        }
+                    }
+                    "firings that could not leave"
+                }
+                7 | 8 if !sent.is_empty() => {
+                    let firing =
+                        sent.swap_remove(usize::try_from(dice.below(8)).unwrap() % sent.len());
+                    let delivered = dice.below(2) > 0;
+                    reminders.fired(Fired { firing, delivered }, now);
+                    "an outcome"
+                }
+                _ => {
+                    reminders = reminders.clone();
+                    "a copy"
+                }
+            };
+            check(&mut reminders, step, done);
+        }
+        assert!(given_up > 0, "no one-shot was given up");
+    }
+}
