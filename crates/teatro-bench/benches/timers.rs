@@ -119,24 +119,36 @@ fn names(count: usize) -> Vec<&'static str> {
         .collect()
 }
 
-fn timer(name: &'static str) -> GrainId<TimerApi<TickApi>> {
-    GrainId::new((GrainId::new(1), name))
+fn timer(target: u32, name: &'static str) -> GrainId<TimerApi<TickApi>> {
+    GrainId::new((GrainId::new(target), name))
 }
 
-async fn start_all(client: Client<Node>, names: &[&'static str], due: Duration) {
-    let mut asking = Vec::with_capacity(names.len());
-    for &name in names {
+/// The timers `names` of one target.
+fn of_one_target(names: &[&'static str]) -> Vec<GrainId<TimerApi<TickApi>>> {
+    names.iter().map(|&name| timer(1, name)).collect()
+}
+
+/// One timer of each of `count` targets.
+fn of_many_targets(count: usize) -> Vec<GrainId<TimerApi<TickApi>>> {
+    (0..u32::try_from(count).unwrap())
+        .map(|target| timer(target, "timer"))
+        .collect()
+}
+
+async fn start_all(client: Client<Node>, timers: &[GrainId<TimerApi<TickApi>>], due: Duration) {
+    let mut asking = Vec::with_capacity(timers.len());
+    for timer in timers {
         let start = Start::new(due, None, Tick.into());
-        asking.push(client.request(&timer(name), start).await.unwrap());
+        asking.push(client.request(timer, start).await.unwrap());
     }
     for asked in asking {
         assert_eq!(asked.reply().await, Ok(()));
     }
 }
 
-async fn stop_all(client: Client<Node>, names: &[&'static str]) {
-    for &name in names {
-        let asked = client.request(&timer(name), Stop).await.unwrap();
+async fn stop_all(client: Client<Node>, timers: &[GrainId<TimerApi<TickApi>>]) {
+    for timer in timers {
+        let asked = client.request(timer, Stop).await.unwrap();
         assert_eq!(asked.reply().await, Ok(()));
     }
 }
@@ -171,34 +183,39 @@ fn timers(criterion: &mut Criterion, config: &BenchConfig) {
     let far = config.timer_far;
     let mut group = criterion.benchmark_group(format!("timers/{BINDING}"));
     for &count in &config.timers {
-        let names = names(count);
+        let one_target = of_one_target(&names(count));
         group.throughput(Throughput::Elements(u64::try_from(count).unwrap()));
-        group.bench_function(format!("set/{count}_timers"), |bencher| {
-            bencher.iter_custom(|iters| {
-                let names = names.clone();
-                runtime
-                    .block_on(runtime.spawn(async move {
-                        let mut elapsed = Duration::ZERO;
-                        for _ in 0..iters {
-                            let started = Instant::now();
-                            start_all(client, &names, far).await;
-                            elapsed += started.elapsed();
-                            stop_all(client, &names).await;
-                        }
-                        elapsed
-                    }))
-                    .unwrap()
+        for (case, timers) in [
+            ("set", one_target.clone()),
+            ("set_on_as_many_targets", of_many_targets(count)),
+        ] {
+            group.bench_function(format!("{case}/{count}_timers"), |bencher| {
+                bencher.iter_custom(|iters| {
+                    let timers = timers.clone();
+                    runtime
+                        .block_on(runtime.spawn(async move {
+                            let mut elapsed = Duration::ZERO;
+                            for _ in 0..iters {
+                                let started = Instant::now();
+                                start_all(client, &timers, far).await;
+                                elapsed += started.elapsed();
+                                stop_all(client, &timers).await;
+                            }
+                            elapsed
+                        }))
+                        .unwrap()
+                });
             });
-        });
+        }
         group.bench_function(format!("set_and_fire/{count}_timers"), |bencher| {
             bencher.iter_custom(|iters| {
-                let names = names.clone();
+                let timers = one_target.clone();
                 let mut taken = inbox.take().unwrap();
                 let (elapsed, taken) = runtime
                     .block_on(runtime.spawn(async move {
                         let started = Instant::now();
                         for _ in 0..iters {
-                            start_all(client, &names, due).await;
+                            start_all(client, &timers, due).await;
                             ticked(&mut taken, count).await;
                         }
                         (started.elapsed(), taken)

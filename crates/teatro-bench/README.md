@@ -175,8 +175,10 @@ channels.
 
 ### `benches/timers.rs`
 
-- `timers/tokio_multi_thread/set/<n>_timers`: `n` timers started one hour
-  ahead (then stopped, outside the measured span).
+- `timers/tokio_multi_thread/set/<n>_timers`: `n` timers of one grain
+  started one hour ahead (then stopped, outside the measured span).
+- `timers/tokio_multi_thread/set_on_as_many_targets/<n>_timers`: the same, each
+  timer for a grain of its own.
 - `timers/tokio_multi_thread/set_and_fire/<n>_timers`: `n` one-shot timers due
   20 ms later, and the wait until all fired. The 20 ms is a floor of the result.
 
