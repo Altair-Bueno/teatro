@@ -9,8 +9,6 @@
     )
 )]
 
-use core::time::Duration;
-
 use rstest::rstest;
 use teatro::runtime::Postcard;
 use teatro_etcd::Credentials;
@@ -28,8 +26,6 @@ fn config(endpoint: &str, credentials: Option<Credentials>) -> EtcdConfig {
     EtcdConfig::builder()
         .endpoints(vec![endpoint.to_owned()])
         .maybe_credentials(credentials)
-        .request_timeout(Duration::from_millis(500))
-        .connect_timeout(Duration::from_millis(500))
         .build()
 }
 
@@ -50,6 +46,17 @@ async fn connect(me: u8, settings: &EtcdConfig) -> Result<Etcd, teatro_etcd::Err
     .await
 }
 
+/// What etcd or the TLS handshake said when connecting failed. A connect that
+/// succeeded, or one that only took too long, fails the test.
+async fn refusal(me: u8, settings: &EtcdConfig) -> String {
+    let answer = connect(me, settings).await.map(drop);
+    assert!(
+        matches!(answer, Err(teatro_etcd::Error::Etcd(_))),
+        "{answer:?}"
+    );
+    format!("{answer:?}")
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directories_authenticate_with_credentials(#[future(awt)] etcd: Option<EtcdServer>) {
@@ -63,16 +70,14 @@ async fn directories_authenticate_with_credentials(#[future(awt)] etcd: Option<E
     admin.user_grant_role("root", "root").await.unwrap();
     admin.auth_enable().await.unwrap();
     let anonymous = config(server.endpoint(), None);
-    assert!(connect(1, &anonymous).await.is_err());
+    let said = refusal(1, &anonymous).await;
+    assert!(said.contains("user name is empty"), "{said}");
     let wrong = Credentials::builder()
         .user("root")
         .password("guess")
         .build();
-    assert!(
-        connect(1, &config(server.endpoint(), Some(wrong)))
-            .await
-            .is_err()
-    );
+    let said = refusal(1, &config(server.endpoint(), Some(wrong))).await;
+    assert!(said.contains("invalid user ID or password"), "{said}");
     let root = Credentials::builder()
         .user("root")
         .password("secret")
@@ -85,7 +90,6 @@ async fn directories_authenticate_with_credentials(#[future(awt)] etcd: Option<E
 
 #[cfg(feature = "tls")]
 mod tls {
-    use core::time::Duration;
     use std::path::PathBuf;
 
     use rcgen::BasicConstraints;
@@ -100,13 +104,12 @@ mod tls {
     use teatro_fixtures::EtcdSetup;
 
     use super::connect;
+    use super::refusal;
 
     fn config(endpoint: &str, tls: Option<EtcdTls>) -> EtcdConfig {
         EtcdConfig::builder()
             .endpoints(vec![endpoint.to_owned()])
             .maybe_tls(tls)
-            .request_timeout(Duration::from_millis(500))
-            .connect_timeout(Duration::from_millis(500))
             .build()
     }
 
@@ -144,6 +147,21 @@ mod tls {
             client: leaf(&["silo"]),
             stranger: (stranger.pem(), stranger_key.serialize_pem()),
         }
+    }
+
+    /// Asserts that etcd refuses the client certificate of `settings` with
+    /// `alert`. Under TLS 1.3 the client may write before it has read the
+    /// alert, and then hears only that the connection broke, so this asks
+    /// again, up to 50 times in all. Every try must fail.
+    async fn assert_alerted(me: u8, settings: &EtcdConfig, alert: &str) {
+        let mut said = refusal(me, settings).await;
+        for _ in 1..50 {
+            if said.contains(alert) {
+                break;
+            }
+            said = refusal(me, settings).await;
+        }
+        assert!(said.contains(alert), "{said}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -187,11 +205,8 @@ mod tls {
             .unwrap();
         directory.revoke().await.unwrap();
         let anonymous = EtcdTls::builder().ca(pki.ca.clone()).build();
-        assert!(
-            connect(2, &config(server.endpoint(), Some(anonymous)))
-                .await
-                .is_err()
-        );
+        let settings = config(server.endpoint(), Some(anonymous));
+        assert_alerted(2, &settings, "CertificateRequired").await;
         let stranger = EtcdTls::builder()
             .ca(pki.ca.clone())
             .identity(
@@ -201,11 +216,9 @@ mod tls {
                     .build(),
             )
             .build();
-        assert!(
-            connect(3, &config(server.endpoint(), Some(stranger)))
-                .await
-                .is_err()
-        );
-        assert!(connect(4, &config(server.endpoint(), None)).await.is_err());
+        let settings = config(server.endpoint(), Some(stranger));
+        assert_alerted(3, &settings, "UnknownCA").await;
+        let said = refusal(4, &config(server.endpoint(), None)).await;
+        assert!(said.contains("UnknownIssuer"), "{said}");
     }
 }
