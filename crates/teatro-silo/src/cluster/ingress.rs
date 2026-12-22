@@ -598,7 +598,7 @@ macro_rules! flavor {
                     BufferOf::<S>::from(Vec::new()),
                     holder.clone(),
                 );
-                let _spawner_full = spawn_detached(silo, send_frame(silo, origin.clone(), notice, Sink::ignore()));
+                let _spawner_full = spawn_detached(silo, send_frame(silo, origin.clone(), notice, Sink::nobody()));
                 frame.header.hops += 1;
                 frame.peer = Some(origin.clone());
                 match transmit_to::<I, S>(silo, (holder, at), frame).await {
@@ -1297,18 +1297,23 @@ macro_rules! flavor {
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
                 boot.on_drain(move |_| steer::<S>(withdraw.clone()));
-                boot.on_drained(move |silo, until: Option<Duration>| {
-                    if let Some(until) = until {
-                        let _membership_gone = ChannelsOf::<S>::try_send(&window, until);
-                    }
+                boot.on_replied(move |silo, until: Option<Duration>| {
                     let (told, lost) = ChannelsOf::<S>::channel(Capacity::ONE);
                     let _ingress_gone = ChannelsOf::<S>::try_send(&begin, told);
                     let replied = replied(silo, retire.clone(), lost, until);
-                    let left = steer::<S>(leave.clone());
                     async move {
                         let cut_short = !replied.await;
-                        left.await;
                         Drained { cut_short, ..Drained::default() }
+                    }
+                });
+                boot.on_left(move |_, until: Option<Duration>| {
+                    if let Some(until) = until {
+                        let _membership_gone = ChannelsOf::<S>::try_send(&window, until);
+                    }
+                    let left = steer::<S>(leave.clone());
+                    async move {
+                        left.await;
+                        Drained::default()
                     }
                 });
                 Network {
@@ -1955,6 +1960,7 @@ flavor!(
 ,
     [
         crate::host::Inbox<crate::cluster::CallsApi<S>, S>: Send,
+        crate::host::Asks<S>: Send,
         crate::host::Inbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Host<crate::cluster::CallsApi<S>, S>: Sync,

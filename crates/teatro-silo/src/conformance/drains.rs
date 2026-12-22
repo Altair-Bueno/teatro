@@ -1,0 +1,476 @@
+//! Scenarios for what a drain waits for that pinned, pooled and stateless
+//! grains took: on a silo of their own, whose turns begin by telling the
+//! test and end when it says so.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::fmt;
+use core::num::NonZeroUsize;
+use core::pin::pin;
+use core::time::Duration;
+
+use derive_where::derive_where;
+use futures_util::future::Either;
+use futures_util::future::select;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::LocalHandle;
+use teatro::LocalMessenger;
+use teatro::LocalQuery;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::Stateless;
+use teatro::Worker;
+use teatro::system::SpawnApi;
+
+use super::BUS;
+use super::BusApi;
+use super::Count;
+use super::CounterApi;
+use super::Harness;
+use super::Listen;
+use super::POOL;
+use super::PoolApi;
+use super::RESPONSE_TIMEOUT;
+use super::RETIRING;
+use super::Role;
+use super::Sense;
+use super::Total;
+use super::WorkerApi;
+use super::adding;
+use super::advertised;
+use super::ask;
+use super::count;
+use super::drain_fully;
+use super::draining_cluster;
+use super::eventually;
+use super::tick;
+use super::time;
+use crate::Binding;
+use crate::Boot;
+use crate::Channels;
+use crate::Client;
+use crate::ClusterConfig;
+use crate::Cx;
+use crate::DrainConfig;
+use crate::Drained;
+use crate::Host;
+use crate::HostConfig;
+use crate::LocalTask;
+use crate::PoolConfig;
+use crate::Running;
+use crate::Silo;
+use crate::SiloConfig;
+use crate::SpawnLocal;
+use crate::Standalone;
+use crate::binding::Capacity;
+use crate::local;
+
+/// Suite message `kit.quay.moor`: tell the test that turn `ship` began,
+/// wait until it lets it end, then send `onward` one way to the pinned
+/// grain of its key.
+#[derive(Debug, Message)]
+#[message(name = "kit.quay.moor", reply = u32)]
+pub struct Moor {
+    ship: u32,
+    gate: Berth,
+    onward: Option<Box<(u32, Self)>>,
+}
+
+/// The channels a [`Moor`] carries, type-erased so that the message does not
+/// name the binding: where its turn tells the test, and where the test lets
+/// it end.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
+struct Berth(Box<dyn Any>);
+
+type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
+type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
+
+/// Grains pinned per key.
+#[teatro::interface(name = "kit.quay.dock", version = 1, key = u32, placement = Anywhere)]
+pub trait DockApi {
+    #[accepts]
+    fn moor(_: Moor);
+}
+
+/// Pools of one member.
+#[teatro::interface(name = "kit.quay.crane", version = 1, key = u32, placement = Anywhere)]
+pub trait CraneApi {
+    #[accepts]
+    fn moor(_: Moor);
+}
+
+/// Stateless grains.
+#[teatro::interface(name = "kit.quay.temp", version = 1, key = u32, placement = Worker)]
+pub trait TempApi {
+    #[accepts]
+    #[query]
+    fn moor(_: Moor);
+}
+
+/// A pinned grain.
+#[derive(Debug, teatro::LocalDispatch)]
+pub struct Dock;
+
+impl Grain for Dock {
+    type Interface = DockApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Dock {}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Moor, Cx<Quay<B>, DockApi>> for Dock {
+    async fn handle(&mut self, moor: Moor, cx: &mut Cx<Quay<B>, DockApi>) -> Result<u32, NoReply> {
+        let Moor { ship, gate, onward } = moor;
+        berth::<B>(ship, gate).await?;
+        if let Some(onward) = onward {
+            let (to, moor) = *onward;
+            LocalMessenger::send(cx, &GrainId::<DockApi>::new(to), moor)
+                .await
+                .map_err(|_undelivered| NoReply)?;
+        }
+        Ok(ship)
+    }
+}
+
+/// The member of a pool.
+#[derive(Debug, Default, teatro::LocalDispatch)]
+pub struct Crane;
+
+impl Grain for Crane {
+    type Interface = CraneApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Crane {}
+
+impl<B: Binding> LocalHandle<Moor, Cx<Quay<B>, CraneApi>> for Crane {
+    async fn handle(
+        &mut self,
+        Moor { ship, gate, .. }: Moor,
+        _: &mut Cx<Quay<B>, CraneApi>,
+    ) -> Result<u32, NoReply> {
+        berth::<B>(ship, gate).await
+    }
+}
+
+/// A stateless grain.
+#[derive(Debug, Default, teatro::LocalDispatch)]
+pub struct Temp;
+
+impl Grain for Temp {
+    type Interface = TempApi;
+    type Error = NoReply;
+}
+
+impl Stateless for Temp {}
+
+impl<B: Binding> LocalQuery<Moor, Cx<Quay<B>, TempApi>> for Temp {
+    async fn query(
+        &self,
+        Moor { ship, gate, .. }: Moor,
+        _: &mut Cx<Quay<B>, TempApi>,
+    ) -> Result<u32, NoReply> {
+        berth::<B>(ship, gate).await
+    }
+}
+
+/// Tell the test that turn `ship` began, and wait until it lets it end.
+async fn berth<B: Binding>(ship: u32, gate: Berth) -> Result<u32, NoReply> {
+    let gate = gate.0.downcast::<(Sender<B, u32>, Receiver<B, ()>)>();
+    let (begun, mut release) = *gate.map_err(|_other_binding| NoReply)?;
+    let _test_gone = B::Channels::try_send(&begun, ship);
+    let _released_or_gone: Option<()> = B::Channels::recv(&mut release).await;
+    Ok(ship)
+}
+
+/// A silo without a network that hosts them.
+pub struct Quay<B: Binding> {
+    binding: B,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
+    docks: Host<DockApi, Self>,
+    cranes: Host<CraneApi, Self>,
+    temps: Host<TempApi, Self>,
+}
+
+impl<B: Binding> fmt::Debug for Quay<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Quay")
+    }
+}
+
+impl<B: Binding> Silo for Quay<B> {
+    type Binding = B;
+    type Cluster = Standalone;
+
+    fn binding(&self) -> &B {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+}
+
+crate::routes!(impl<B: Binding> Quay<B> {
+    SpawnApi<LocalTask> => spawner,
+    DockApi => docks,
+    CraneApi => cranes,
+    TempApi => temps,
+});
+
+/// The key the scenarios moor at, and that of another pinned grain.
+const HERE: u32 = 1;
+const THERE: u32 = 2;
+
+/// Which grain of a [`Quay`] a scenario sends to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Pinned,
+    Pooled,
+    Stateless,
+}
+
+/// The test's side of a [`Quay`].
+struct Port<B: Binding> {
+    client: Client<Quay<B>>,
+    running: Running<Quay<B>>,
+    telling: Sender<B, u32>,
+    begun: Receiver<B, u32>,
+}
+
+/// Lets a turn end.
+type Release<B> = Sender<B, ()>;
+
+impl<B: Binding + SpawnLocal> Port<B> {
+    fn open(binding: B) -> Self {
+        let mut boot = Boot::new();
+        let config = HostConfig::default;
+        let pool = PoolConfig::builder().members(NonZeroUsize::MIN).build();
+        let silo: &'static Quay<B> = Box::leak(Box::new(Quay {
+            binding,
+            config: SiloConfig::builder()
+                .response_timeout(RESPONSE_TIMEOUT)
+                .build(),
+            spawner: local::spawner(&mut boot, config()),
+            docks: local::pin(&mut boot, config(), [(HERE, Dock), (THERE, Dock)]),
+            cranes: local::pool::<Crane, _>(&mut boot, pool, [HERE]),
+            temps: local::host_stateless::<Temp, _>(&mut boot, config()),
+        }));
+        let started = boot.start(silo);
+        assert!(started.is_ok(), "the binding refused a grain");
+        let Ok(running) = started else {
+            unreachable!("asserted above");
+        };
+        let (telling, begun) = B::Channels::channel(Capacity::Unbounded);
+        Self {
+            client: Client::new(silo),
+            running,
+            telling,
+            begun,
+        }
+    }
+
+    /// The message of turn `ship`, and what lets that turn end.
+    fn ship(&self, ship: u32, onward: Option<(u32, Moor)>) -> (Moor, Release<B>) {
+        let (release, released) = B::Channels::channel::<()>(Capacity::ONE);
+        let moor = Moor {
+            ship,
+            gate: Berth(Box::new((self.telling.clone(), released))),
+            onward: onward.map(Box::new),
+        };
+        (moor, release)
+    }
+
+    /// Send `moor` one way to the grain of `kind`.
+    async fn post(&self, kind: Kind, moor: Moor) {
+        let client = self.client;
+        let sent = match kind {
+            Kind::Pinned => {
+                client
+                    .post_local(&GrainId::<DockApi>::new(HERE), moor)
+                    .await
+            }
+            Kind::Pooled => {
+                client
+                    .post_local(&GrainId::<CraneApi>::new(HERE), moor)
+                    .await
+            }
+            Kind::Stateless => {
+                client
+                    .post_local(&GrainId::<TempApi>::new(HERE), moor)
+                    .await
+            }
+        };
+        assert!(sent.is_ok(), "{kind:?} took no message");
+    }
+
+    /// Send turn `ship` one way to the grain of `kind`, and hand back what
+    /// lets it end.
+    async fn send(&self, kind: Kind, ship: u32) -> Release<B> {
+        let (moor, release) = self.ship(ship, None);
+        self.post(kind, moor).await;
+        release
+    }
+
+    /// The number of the next turn to begin.
+    async fn next(&mut self) -> Option<u32> {
+        B::Channels::recv(&mut self.begun).await
+    }
+}
+
+fn let_go<B: Binding>(release: &Release<B>) {
+    let _turn_gone = B::Channels::try_send(release, ());
+}
+
+/// A drain waits for the turn that a pinned grain, a pool or a stateless
+/// grain runs for a one-way message: it ends cleanly once that turn did, and
+/// while the turn goes on, it reports the message.
+pub async fn drains_wait_for_turns_nobody_awaits<H: Harness>(binding: H::Binding) {
+    for kind in [Kind::Pinned, Kind::Pooled, Kind::Stateless] {
+        let mut port = Port::open(binding.clone());
+        let release = port.send(kind, 1).await;
+        assert_eq!(port.next().await, Some(1));
+        let drained = port.running.drain(DrainConfig::default()).await;
+        assert!(drained.cut_short, "{kind:?}: {drained:?}");
+        assert!(!drained.is_clean(), "{kind:?}: {drained:?}");
+        let_go::<H::Binding>(&release);
+        drain_fully(&port.running).await;
+    }
+}
+
+/// A drain waits for the messages queued behind a running turn: each runs
+/// before it returns.
+pub async fn drains_wait_for_what_pinned_grains_queue<H: Harness>(binding: H::Binding) {
+    for kind in [Kind::Pinned, Kind::Pooled] {
+        let mut port = Port::open(binding.clone());
+        let mut releases = Vec::new();
+        for ship in 1..=3 {
+            releases.push(port.send(kind, ship).await);
+        }
+        assert_eq!(port.next().await, Some(1));
+        let mut drain = pin!(port.running.drain(DrainConfig::default()));
+        for (release, ship) in releases.iter().zip(2..=3) {
+            let_go::<H::Binding>(release);
+            let begun = pin!(<H::Binding as Binding>::Channels::recv(&mut port.begun));
+            match select(drain.as_mut(), begun).await {
+                Either::Left((drained, _)) => {
+                    unreachable!("{kind:?}: {drained:?} before message {ship} ran")
+                }
+                Either::Right((begun, _)) => assert_eq!(begun, Some(ship)),
+            }
+        }
+        let_go::<H::Binding>(&releases[2]);
+        let drained = drain.await;
+        assert_eq!(drained, Drained::default(), "{kind:?}");
+    }
+}
+
+/// A drain whose window passes reports every one-way message a pinned grain
+/// or a pool still runs or queues, and takes none away: each runs later, and
+/// a second drain waits for them.
+pub async fn drains_past_their_window_report_what_pinned_grains_queue<H: Harness>(
+    binding: H::Binding,
+) {
+    for kind in [Kind::Pinned, Kind::Pooled] {
+        let mut port = Port::open(binding.clone());
+        let mut releases = Vec::new();
+        for ship in 1..=3 {
+            releases.push(port.send(kind, ship).await);
+        }
+        assert_eq!(port.next().await, Some(1));
+        let window = DrainConfig::builder().window(Some(RETIRING)).build();
+        let drained = port.running.drain(window).await;
+        let left = Drained {
+            cut_short: true,
+            unsaved: 0,
+            unfinished: 3,
+        };
+        assert_eq!(drained, left, "{kind:?}");
+        for release in &releases {
+            let_go::<H::Binding>(release);
+        }
+        drain_fully(&port.running).await;
+        assert_eq!((port.next().await, port.next().await), (Some(2), Some(3)));
+    }
+}
+
+/// How often a message is sent on, more often than turns run while a drain
+/// goes on.
+const LEGS: u32 = 500;
+
+/// A pinned grain that keeps sending to itself, or two that send to each
+/// other, hold no drain up, but it reports the message they had as it
+/// returned.
+pub async fn drains_report_what_pinned_grains_send_after_they_counted<H: Harness>(
+    binding: H::Binding,
+) {
+    for there in [HERE, THERE] {
+        let mut port = Port::open(binding.clone());
+        let mut releases = Vec::new();
+        let mut onward = None;
+        for leg in (1..=LEGS).rev() {
+            let (moor, release) = port.ship(leg, onward.take());
+            releases.push(release);
+            onward = Some((if leg % 2 == 0 { there } else { HERE }, moor));
+        }
+        let Some((_, first)) = onward else {
+            unreachable!("there are legs");
+        };
+        port.post(Kind::Pinned, first).await;
+        assert_eq!(port.next().await, Some(1));
+        let sailing = async {
+            while let Some(release) = releases.pop() {
+                let_go::<H::Binding>(&release);
+                let begun = <H::Binding as Binding>::Channels::recv(&mut port.begun).await;
+                assert!(begun.is_some(), "no leg follows");
+            }
+        };
+        let drain = pin!(port.running.drain(DrainConfig::default()));
+        let Either::Left((drained, _)) = select(drain, pin!(sailing)).await else {
+            unreachable!("the drain waited for every leg");
+        };
+        assert!(!drained.cut_short, "sent to {there}: {drained:?}");
+        assert!(drained.unfinished > 0, "sent to {there}: {drained:?}");
+        assert!(!drained.is_clean(), "sent to {there}: {drained:?}");
+    }
+}
+
+/// How many timers the idle silo keeps firing.
+const TIMERS: u32 = 20;
+
+/// A silo that hosts everything the suite does, and was used but is asked
+/// nothing as it drains, drains cleanly, although its lease is renewed and
+/// its timers fire all the while.
+pub async fn idle_silos_drain_cleanly<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .renew_every(Duration::from_millis(5))
+        .build();
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let first = 700;
+    for key in first..first + TIMERS {
+        let beat = Duration::from_millis(1);
+        time(right, key, "beat", adding(beat, Some(beat), 1)).await;
+    }
+    let (stream, key) = (61, 720);
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, key, Listen { stream }).await,
+        Ok(true)
+    );
+    tick(right, stream, 3).await;
+    let heard = || async { ask::<_, WorkerApi, _>(right, key, Total).await == Ok(3) };
+    assert!(eventually(&binding, heard).await, "the item did not arrive");
+    assert_eq!(ask::<_, PoolApi, _>(right, POOL, Count).await, Ok(1));
+    assert_eq!(ask::<_, BusApi, _>(right, BUS, Sense).await, Ok(BUS * 10));
+    let fired = || async { count(right, first).await.is_ok_and(|n| n > 0) };
+    assert!(eventually(&binding, fired).await, "no timer fired");
+    drain_fully(&running).await;
+}

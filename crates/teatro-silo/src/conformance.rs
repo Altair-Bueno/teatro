@@ -227,6 +227,7 @@ pub const BUS: u32 = 1;
 
 pub mod delivery;
 pub mod directory;
+pub mod drains;
 pub mod executor;
 pub mod timers;
 pub mod topics;
@@ -2518,7 +2519,8 @@ pub async fn drains_report_failed_final_saves<H: Harness>(binding: H::Binding) {
         drained,
         Drained {
             cut_short: false,
-            unsaved: 1
+            unsaved: 1,
+            unfinished: 0,
         },
         "the lost turns went unreported"
     );
@@ -5902,7 +5904,8 @@ pub async fn drains_give_up_replies_their_link_never_answers_for<H: Harness>(bin
         drained,
         Drained {
             cut_short: true,
-            unsaved: 0
+            unsaved: 0,
+            unfinished: 0,
         }
     );
     assert!(
@@ -5924,7 +5927,8 @@ pub async fn drains_past_their_window_leave_unanswered_replies<H: Harness>(bindi
         drained,
         Drained {
             cut_short: true,
-            unsaved: 0
+            unsaved: 0,
+            unfinished: 0,
         }
     );
     assert!(took >= window, "the drain ended after {took:?}");
@@ -5943,7 +5947,8 @@ pub async fn drains_report_replies_their_link_refused<H: Harness>(binding: H::Bi
         drained,
         Drained {
             cut_short: true,
-            unsaved: 0
+            unsaved: 0,
+            unfinished: 0,
         }
     );
     assert!(
@@ -6465,7 +6470,8 @@ pub async fn writes_behind_a_failed_save_are_answered_before_the_drain_returns<H
             drained,
             Drained {
                 cut_short: false,
-                unsaved: 1
+                unsaved: 1,
+                unfinished: 0,
             }
         );
         assert_eq!(added, Err(CallError::NoReply));
@@ -7769,7 +7775,8 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
         report,
         Drained {
             cut_short: true,
-            unsaved: 0
+            unsaved: 0,
+            unfinished: 0,
         }
     );
     assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
@@ -13026,6 +13033,13 @@ macro_rules! conformance_tests {
             delisted_types_are_heard_again_once_one_subscribes,
             silos_delist_types_they_do_not_reach,
         );
+        $crate::conformance_tests!(@drains $harness;
+            drains_wait_for_turns_nobody_awaits,
+            drains_wait_for_what_pinned_grains_queue,
+            drains_past_their_window_report_what_pinned_grains_queue,
+            drains_report_what_pinned_grains_send_after_they_counted,
+            idle_silos_drain_cleanly,
+        );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
@@ -13090,6 +13104,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::conformance::Harness>::run(
                     $crate::conformance::topics::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@drains $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::conformance::Harness>::run(
+                    $crate::conformance::drains::$scenario::<$harness>,
                 );
             }
         )*

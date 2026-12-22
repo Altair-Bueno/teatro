@@ -24,6 +24,7 @@ use teatro::system::Continuation;
 
 use crate::activator::ActivatorApi;
 use crate::binding::Binding;
+use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::Silo;
@@ -175,6 +176,14 @@ pub(crate) struct Sink<S: Silo> {
 }
 
 impl<S: Silo> Sink<S> {
+    /// A request the engine sends for its own sake, which nobody misses.
+    pub(crate) const fn nobody() -> Self {
+        Self {
+            outcome: None,
+            wire: None,
+        }
+    }
+
     /// A one-way message: nobody waits.
     pub(crate) const fn ignore() -> Self {
         Self {
@@ -265,6 +274,12 @@ impl<S: Silo> Sink<S> {
     /// Whether nobody waits for the outcome, as for a one-way message.
     pub(crate) const fn ignored(&self) -> bool {
         matches!(self.outcome, Some(Outcome::Ignore))
+    }
+
+    /// Whether nobody learns that the request never ran by waiting for it:
+    /// a one-way message, or one whose outcome becomes another.
+    pub(crate) fn unwatched(&self) -> bool {
+        self.ignored() || (self.continues() && self.caller().is_none())
     }
 
     /// Whether a caller awaits the reply.
@@ -390,16 +405,17 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
         }
     }
 
-    /// [`new`](Self::new), for a request nobody awaits that never expires.
+    /// [`new`](Self::new), for a request the engine sends for its own sake,
+    /// which nobody misses, and which never expires.
     pub(crate) const fn internal(key: I::Key, request: R) -> Self {
-        Self::new(key, request, Sink::ignore(), None)
+        Self::new(key, request, Sink::nobody(), None)
     }
 
     /// A request already built that nobody awaits, whose turn descends from
     /// the span that is current now, like [`message`](Self::message). `name`
     /// is its message, if known.
     pub(crate) fn request(key: I::Key, request: R, name: Option<&'static str>) -> Self {
-        Self::internal(key, request).caused(name)
+        Self::new(key, request, Sink::ignore(), None).caused(name)
     }
 
     /// This envelope with its request in the mailbox of the grain that
@@ -521,6 +537,35 @@ pub type Stopper<S> = <ChannelsOf<S> as Channels>::Sender<Done<S>>;
 /// Receiving end of a [`Stopper`]'s channel, read by the activation.
 pub type Stop<S> = <ChannelsOf<S> as Channels>::Receiver<Done<S>>;
 
+/// What a drain asks of a pinned grain or a pool.
+pub enum Ask<S: Silo> {
+    /// Tell this end of every request that finishes among those the grain
+    /// runs and its mailbox holds, and drop it once they all did.
+    Wait(Done<S>),
+    /// The drain is about to return: tell this end how many one-way messages
+    /// the grain runs and its mailbox holds.
+    Look(Teller<S>),
+}
+
+impl<S: Silo> fmt::Debug for Ask<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Wait(_) => "Wait",
+            Self::Look(_) => "Look",
+        })
+    }
+}
+
+/// Where a pinned grain tells a drain how many one-way messages it has not
+/// finished.
+pub type Teller<S> = <ChannelsOf<S> as Channels>::Sender<usize>;
+
+/// Where a drain asks a pinned grain or a pool.
+pub type Asker<S> = <ChannelsOf<S> as Channels>::Sender<Ask<S>>;
+
+/// Where a pinned grain or a pool hears the silo's drains.
+pub type Asks<S> = <ChannelsOf<S> as Channels>::Receiver<Ask<S>>;
+
 /// Where an activation stands among the activations of its grain: the one
 /// it must wait for, the signal it gives when it ends, its number, where it
 /// is asked to retire, and where it learns, before every turn, that its
@@ -591,7 +636,7 @@ pub struct Boot<S: Silo> {
     starts: Vec<Start<S>>,
     drains: Vec<DrainHook<S>>,
     retiring: Vec<RetireHook<S>>,
-    drained: Vec<DrainedHook<S>>,
+    waits: Waits<S>,
     hooks: Hooks<S>,
     join: Option<Join<S>>,
 }
@@ -638,9 +683,35 @@ type DrainHook<S> = Box<dyn Fn(&'static S) -> Pin<Box<dyn Future<Output = ()>>>>
 type RetireHook<S> =
     Box<dyn Fn(&'static S, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>>;
 
-/// Runs once a drain that may take until the instant given retired every
-/// activation, and tells how that went.
-type DrainedHook<S> = RetireHook<S>;
+/// What a drain that may take until the instant given waits for once it
+/// retired every activation, one after the other, as each may still hand
+/// something to those after it. Each tells how that went.
+struct Waits<S: Silo> {
+    /// The requests the silo's ingress had.
+    replied: Vec<RetireHook<S>>,
+    /// The turns of stateless grains.
+    stateless: Vec<RetireHook<S>>,
+    /// What pinned grains have queued.
+    pinned: Vec<RetireHook<S>>,
+    /// The end of the silo's lease, as it then holds nothing the cluster
+    /// must know about.
+    left: Vec<RetireHook<S>>,
+    /// Nothing more, but what stateless and pinned grains took since then.
+    looks: Vec<RetireHook<S>>,
+}
+
+/// Run every one of `hooks`, and tell how all of them went.
+fn call<S: Silo>(
+    hooks: &[RetireHook<S>],
+    silo: &'static S,
+    until: Option<Duration>,
+) -> impl Future<Output = Drained> + use<S> {
+    let calls: Vec<_> = hooks.iter().map(|hook| hook(silo, until)).collect();
+    async move {
+        let reports = join_all(calls).await;
+        reports.into_iter().fold(Drained::default(), Drained::and)
+    }
+}
 
 impl<S: Silo> fmt::Debug for Boot<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -648,7 +719,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("pending", &self.starts.len())
             .field("drains", &self.drains.len())
             .field("retiring", &self.retiring.len())
-            .field("drained", &self.drained.len())
+            .field("drained", &self.waits.left.len())
             .field("reached", &self.hooks.reached.len())
             .field("fences", &self.hooks.fences.len())
             .field("undelivered", &self.hooks.undelivered.len())
@@ -672,7 +743,13 @@ impl<S: Silo> Boot<S> {
             starts: Vec::new(),
             drains: Vec::new(),
             retiring: Vec::new(),
-            drained: Vec::new(),
+            waits: Waits {
+                replied: Vec::new(),
+                stateless: Vec::new(),
+                pinned: Vec::new(),
+                left: Vec::new(),
+                looks: Vec::new(),
+            },
             hooks: Hooks {
                 reached: Vec::new(),
                 fences: Vec::new(),
@@ -756,18 +833,62 @@ impl<S: Silo> Boot<S> {
             .push(Box::new(move |silo, until| Box::pin(retire(silo, until))));
     }
 
-    /// Call `drained` as a drain begins, that may take until the instant
+    /// Call `replied` as a drain begins, that may take until the instant
     /// given, if any, and run its future once the drain retired every
-    /// activation, as the silo then holds nothing the cluster must know
-    /// about.
-    pub(crate) fn on_drained<F>(
+    /// activation, to wait for the requests the silo's ingress had by then.
+    pub(crate) fn on_replied<F>(
         &mut self,
-        drained: impl Fn(&'static S, Option<Duration>) -> F + 'static,
+        replied: impl Fn(&'static S, Option<Duration>) -> F + 'static,
     ) where
         F: Future<Output = Drained> + 'static,
     {
-        self.drained
-            .push(Box::new(move |silo, until| Box::pin(drained(silo, until))));
+        self.waits
+            .replied
+            .push(Box::new(move |silo, until| Box::pin(replied(silo, until))));
+    }
+
+    /// [`on_replied`](Self::on_replied), once those requests left, to wait
+    /// for the turns of the stateless grains of one interface with `ended`,
+    /// and tell with `look` whether any runs as the drain returns.
+    pub(crate) fn on_stateless<F, L>(
+        &mut self,
+        ended: impl Fn(&'static S, Option<Duration>) -> F + 'static,
+        look: impl Fn(&'static S) -> L + 'static,
+    ) where
+        F: Future<Output = Drained> + 'static,
+        L: Future<Output = Drained> + 'static,
+    {
+        self.waits
+            .stateless
+            .push(Box::new(move |silo, until| Box::pin(ended(silo, until))));
+        self.waits
+            .looks
+            .push(Box::new(move |silo, _| Box::pin(look(silo))));
+    }
+
+    /// Where a pinned grain or a pool hears the drains, which wait for what
+    /// it has queued once the turns of stateless grains ended.
+    pub(crate) fn asks(&mut self) -> Asks<S> {
+        let (asker, asks) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+        let looker = asker.clone();
+        self.waits.pinned.push(Box::new(move |silo, until| {
+            Box::pin(crate::backlog::settle(silo, asker.clone(), until))
+        }));
+        self.waits.looks.push(Box::new(move |silo, _| {
+            Box::pin(crate::backlog::look(silo, looker.clone()))
+        }));
+        asks
+    }
+
+    /// [`on_replied`](Self::on_replied), once the drain waits for nothing
+    /// more, as the silo then holds nothing the cluster must know about.
+    pub(crate) fn on_left<F>(&mut self, left: impl Fn(&'static S, Option<Duration>) -> F + 'static)
+    where
+        F: Future<Output = Drained> + 'static,
+    {
+        self.waits
+            .left
+            .push(Box::new(move |silo, until| Box::pin(left(silo, until))));
     }
 
     /// Start every grain registered while building `silo`, and hand back
@@ -795,7 +916,7 @@ impl<S: Silo> Boot<S> {
             silo,
             drains: self.drains,
             retiring: self.retiring,
-            drained: self.drained,
+            waits: self.waits,
             fences,
         })
     }
@@ -806,7 +927,7 @@ pub struct Running<S: Silo> {
     silo: &'static S,
     drains: Vec<DrainHook<S>>,
     retiring: Vec<RetireHook<S>>,
-    drained: Vec<DrainedHook<S>>,
+    waits: Waits<S>,
     fences: Vec<Fence<S>>,
 }
 
@@ -824,7 +945,10 @@ pub struct Drained {
     /// ended some of those requests, from other silos or the silo's own that
     /// wait to be sent again, had not left, or when a reply to another
     /// silo, of any grain, was lost since the drain began: a link refused
-    /// it, or the silo's spawner or ingress had no room for it.
+    /// it, or the silo's spawner or ingress had no room for it. Also set
+    /// when pinned grains, pools or stateless grains had not
+    /// [finished](Self::unfinished) what the drain waits for by the window,
+    /// or, without one, when none of it finished for a response timeout.
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
@@ -832,13 +956,31 @@ pub struct Drained {
     /// answered it only after a fence's claims lapsed: those turns are
     /// lost, or may be, although their callers saw them succeed.
     pub unsaved: usize,
+    /// How many one-way messages, calls whose outcome becomes a message
+    /// included, pinned grains, pools and stateless grains had accepted and
+    /// not finished as the drain returned: they came after the drain counted
+    /// what it waits for, or it was cut short. Of stateless grains, each
+    /// interface counts once, however many of its turns run.
+    ///
+    /// They still run while the process goes on, and are lost if it stops
+    /// first; the silo's [undelivered](Boot::on_undelivered) hooks do not hear
+    /// of them. To have them run, keep the process up, or drain again, which
+    /// waits for them anew. A message accepted after the drain looked is not
+    /// counted.
+    ///
+    /// A pinned grain that always has a message on its way to itself never
+    /// lets a drain end cleanly, nor do grains that keep sending to each
+    /// other. The messages of a grain this silo [shares](Host::share) count,
+    /// whichever silo they came from.
+    pub unfinished: usize,
 }
 
 impl Drained {
-    /// Whether the drain did all it had to, and lost no deferred turn.
+    /// Whether the drain did all it had to, lost no deferred turn, and left
+    /// no one-way message it saw [unfinished](Self::unfinished).
     #[must_use]
     pub const fn is_clean(&self) -> bool {
-        !self.cut_short && self.unsaved == 0
+        !self.cut_short && self.unsaved == 0 && self.unfinished == 0
     }
 
     /// What two parts of one drain tell together.
@@ -846,6 +988,7 @@ impl Drained {
         Self {
             cut_short: self.cut_short || other.cut_short,
             unsaved: self.unsaved.saturating_add(other.unsaved),
+            unfinished: self.unfinished.saturating_add(other.unfinished),
         }
     }
 }
@@ -855,7 +998,7 @@ impl<S: Silo> fmt::Debug for Running<S> {
         f.debug_struct("Running")
             .field("drains", &self.drains.len())
             .field("retiring", &self.retiring.len())
-            .field("drained", &self.drained.len())
+            .field("drained", &self.waits.left.len())
             .field("fences", &self.fences.len())
             .finish_non_exhaustive()
     }
@@ -905,20 +1048,37 @@ impl<S: Silo> Running<S> {
     /// was lost since the drain began. A request that a link took is not
     /// waited for until its peer answers, nor are the outcomes of calls the
     /// silo's own grains made.
+    ///
+    /// The drain then waits for the turns that stateless grains run for
+    /// one-way messages, and after them for what pinned grains and pools run
+    /// or hold in their mailboxes, the silo's system grains included. It
+    /// counts that as it gets there, and does not wait for what comes later,
+    /// such as a message one of those turns sends to another pinned grain,
+    /// but reports what is [unfinished](Drained::unfinished) as it returns.
+    /// Without a window, it waits as long as something it counted finishes
+    /// within each response timeout, and is cut short otherwise: so ends a
+    /// drain that a turn of a pinned or stateless grain itself awaits. When
+    /// the requests before took the whole response timeout, it does not wait
+    /// for any of this.
+    ///
     /// Pinned and stateless grains keep running, so that the last saves
     /// reach their stores. A silo in a cluster withdraws its advertisements
     /// as the drain starts, keeps renewing its lease while activations
-    /// retire and replies leave, and ends the lease after that, so other silos
+    /// retire, replies leave and pinned grains catch up, and ends the lease
+    /// after that, so other silos
     /// may take its grains at once. Draining again waits for the same
-    /// activations. The report counts the activations that ended without
+    /// activations, and anew for pinned and stateless grains, but not for
+    /// turns of stateless grains that a drain dropped before it returned was
+    /// waiting for. The report counts the activations that ended without
     /// saving the turns they deferred, as [`unsaved`](Drained::unsaved).
     ///
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,
     /// it gives up what still waits for a retiring grain, stops waiting
     /// for the futures of [`Boot::on_drain`], for the requests waiting to be
-    /// sent again and for the replies to other silos, leaving them to the
-    /// executor, ends the lease, and returns
+    /// sent again, for the replies to other silos and for pinned and
+    /// stateless grains, leaving them to the executor, ends the lease, and
+    /// returns
     /// [cut short](Drained::cut_short). It waits for the directory's answer
     /// to its first request to end the lease, but no longer past the
     /// window while the directory does not answer: the silo keeps asking,
@@ -947,11 +1107,11 @@ impl<S: Silo> Running<S> {
             .map(|retire| retire(silo, until))
             .collect();
         let draining: Vec<_> = self.drains.iter().map(|drain| drain(silo)).collect();
-        let drained: Vec<_> = self
-            .drained
-            .iter()
-            .map(|drained| drained(silo, until))
-            .collect();
+        let replied = call(&self.waits.replied, silo, until);
+        let stateless = call(&self.waits.stateless, silo, until);
+        let pinned = call(&self.waits.pinned, silo, until);
+        let left = call(&self.waits.left, silo, until);
+        let looks = call(&self.waits.looks, silo, until);
         async move {
             #[cfg(feature = "tracing")]
             tracing::info!(target: crate::trace::CLUSTER, "silo draining");
@@ -970,8 +1130,13 @@ impl<S: Silo> Running<S> {
             };
             let (retired, hooked) = join(join_all(retiring), hooks).await;
             let report = retired.into_iter().fold(hooked, Drained::and);
-            let left = join_all(drained).await;
-            let report = left.into_iter().fold(report, Drained::and);
+            let retired = silo.binding().now();
+            let mut report = report.and(replied.await);
+            let waited = silo.binding().now().saturating_sub(retired);
+            if until.is_some() || waited < silo.config().response_timeout {
+                report = report.and(stateless.await).and(pinned.await);
+            }
+            let report = report.and(left.await).and(looks.await);
             #[cfg(feature = "tracing")]
             if report.is_clean() {
                 tracing::info!(target: crate::trace::CLUSTER, "silo drained");
