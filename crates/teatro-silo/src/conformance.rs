@@ -7160,6 +7160,49 @@ pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H:
     assert_eq!(located, Ok(None));
 }
 
+/// A draining silo whose advertisements the directory did not withdraw as
+/// the drain started, because it did not answer, withdraws them once the
+/// directory answers again, while its grains still retire: the directory
+/// stops naming it for grains well before the drain ends.
+pub async fn draining_silos_withdraw_their_advertisements_once_the_directory_answers<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .lease(OUTAGE_LEASE)
+        .renew_every(OUTAGE_LEASE / 10)
+        .build();
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let key = 59;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+    let busy = Busy {
+        duration: OUTAGE_LEASE,
+    };
+    let grain = GrainId::<CounterApi>::new(key);
+    assert!(right.post_local(&grain, busy).await.is_ok());
+    assert_eq!(directory(left, Outage(true)).await, Ok(()));
+    let interface = Fingerprint::interface::<CounterApi>();
+    let elsewhere = counter_key(key + 1);
+    let (withdrawn, ()) = join(
+        async {
+            binding.sleep(RETIRING).await;
+            assert_eq!(directory(left, Outage(false)).await, Ok(()));
+            eventually(&binding, || async {
+                directory(left, Locate::new(interface, 1, elsewhere.clone())).await == Ok(None)
+            })
+            .await
+        },
+        drain_fully(&running),
+    )
+    .await;
+    assert!(
+        withdrawn,
+        "the draining silo was named for grains until its drain ended"
+    );
+}
+
 /// How long the lease of the silos of
 /// [`drains_cut_short_during_a_directory_outage_leave_once_it_answers`]
 /// holds.
@@ -10006,6 +10049,8 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
+            draining_silos_withdraw_their_advertisements_once_the_directory_answers =>
+                "open: a draining silo tries once to withdraw its advertisements, and stays advertised until it leaves when the directory did not answer then (drain lane D3)",
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
                 "open: an outcome for a grain retiring from a draining silo waits for the activation to end and is then sent on by the task that received it, which the drain does not wait for; on embassy the links are cut first and the outcome arrives only once the calling silo sends it again, past the response timeout (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
