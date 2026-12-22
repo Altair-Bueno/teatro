@@ -9540,37 +9540,42 @@ pub async fn silos_whose_renewals_hang_fence_in_time<H: Harness>(binding: H::Bin
     );
 }
 
-/// The suite's two hosts, joined with `lease` and `renew_every`, as
-/// [`RIGHT`] runs a write turn of counter [`HELD`] that its store holds: the
-/// cluster, the turn, and what lets it be saved.
-async fn held_turn<H: Harness>(
+/// The suite's two hosts, advertised, joined with `lease` and
+/// `renew_every`, their counters' store holding at a [`SaveGate`].
+async fn leased_cluster<H: Harness>(
     binding: &H::Binding,
     lease: Duration,
     renew_every: Duration,
-) -> (
-    Pair<H::Binding>,
-    Option<crate::Awaiting<Kit<H::Binding>, u32>>,
-    Gated<H::Binding>,
-) {
+) -> (Pair<H::Binding>, Gated<H::Binding>) {
     let config = ClusterConfig::builder()
         .lease(lease)
         .renew_every(renew_every)
         .fence_margin(FENCE_MARGIN)
         .fenced_retry(FENCE_MARGIN)
         .build();
-    let ((left, right, running), (mut entering, release)) =
-        gated_cluster_with::<H>(binding.clone(), config);
+    let ((left, right, running), gated) = gated_cluster_with::<H>(binding.clone(), config);
     advertised(binding, Client::new(left)).await;
-    let held = Client::new(right)
+    ((left, right, running), gated)
+}
+
+/// Have counter [`HELD`] of `client` run a write turn, and wait until the
+/// store, which tells `entering`, holds its save. It never does when the
+/// silo is fenced.
+async fn held_turn<B: Binding>(
+    binding: &B,
+    client: Client<Kit<B>>,
+    entering: &mut <B::Channels as Channels>::Receiver<u32>,
+) -> Option<crate::Awaiting<Kit<B>, u32>> {
+    let held = client
         .request_local(&GrainId::<CounterApi>::new(HELD), Add(1))
         .await
         .ok();
-    assert_eq!(
-        <H::Binding as Binding>::Channels::recv(&mut entering).await,
-        Some(HELD),
-        "the store never held a save"
-    );
-    ((left, right, running), held, (entering, release))
+    let entered = pin!(B::Channels::recv(entering));
+    let patience = pin!(binding.sleep(RESPONSE_TIMEOUT));
+    let Either::Left((Some(HELD), _)) = select(entered, patience).await else {
+        unreachable!("the store never held a save");
+    };
+    held
 }
 
 /// Run a drain that `during` does not see end.
@@ -9586,13 +9591,20 @@ async fn while_draining<S: Silo>(running: &Running<S>, during: impl Future<Outpu
 /// the drain unanswered: a write turn still running as another silo claims
 /// its grain gets no reply.
 pub async fn draining_silos_whose_directory_hangs_fence_in_time<H: Harness>(binding: H::Binding) {
-    let lease = RESPONSE_TIMEOUT / 10;
-    let ((left, _right, running), held, (_entering, release)) =
-        held_turn::<H>(&binding, lease, lease).await;
-    let left = Client::new(left);
+    let renew_every = RESPONSE_TIMEOUT / 10;
+    let ((left, right, running), (mut entering, release)) =
+        leased_cluster::<H>(&binding, renew_every * 4, renew_every).await;
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(count(right, NEAR).await, Ok(0));
+    let held = held_turn(&binding, right, &mut entering).await;
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::Draining)).await,
         Ok(())
+    );
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, NEAR, Activations).await,
+        Ok(1),
+        "the silo was fenced before its drain began"
     );
     while_draining(&running, async {
         let_go(&binding, left, HELD).await;
@@ -9608,9 +9620,10 @@ pub async fn draining_silos_whose_directory_hangs_fence_in_time<H: Harness>(bind
 pub async fn drains_past_their_window_stop_asking_a_directory_that_hangs<H: Harness>(
     binding: H::Binding,
 ) {
-    let ((left, _right, running), _held, _gated) =
-        held_turn::<H>(&binding, Duration::from_secs(60), Duration::from_secs(20)).await;
+    let ((left, right, running), (mut entering, _release)) =
+        leased_cluster::<H>(&binding, Duration::from_secs(60), Duration::from_secs(20)).await;
     let left = Client::new(left);
+    let _held = held_turn(&binding, Client::new(right), &mut entering).await;
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::Draining)).await,
         Ok(())
@@ -9635,9 +9648,10 @@ pub async fn draining_silos_renew_their_lease_while_withdrawals_hang<H: Harness>
     binding: H::Binding,
 ) {
     let renew_every = RESPONSE_TIMEOUT / 50;
-    let ((left, _right, running), held, (_entering, release)) =
-        held_turn::<H>(&binding, renew_every * 10, renew_every).await;
+    let ((left, right, running), (mut entering, release)) =
+        leased_cluster::<H>(&binding, renew_every * 10, renew_every).await;
     let left = Client::new(left);
+    let held = held_turn(&binding, Client::new(right), &mut entering).await;
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::Withdrawal)).await,
         Ok(())
@@ -9658,6 +9672,29 @@ pub async fn draining_silos_renew_their_lease_while_withdrawals_hang<H: Harness>
         assert_eq!(reply(held).await, Ok(1));
     })
     .await;
+}
+
+/// A silo that renews its lease only as it ends is fenced each time, and
+/// serves again each time the directory confirms the renewal.
+pub async fn silos_renewing_as_their_lease_ends_serve_again<H: Harness>(binding: H::Binding) {
+    let lease = RESPONSE_TIMEOUT / 10;
+    let config = ClusterConfig::builder()
+        .lease(lease)
+        .renew_every(lease)
+        .fence_margin(FENCE_MARGIN)
+        .fenced_retry(FENCE_MARGIN)
+        .build();
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let renewed = eventually(&binding, || async {
+        matches!(directory(left, Renewals(RIGHT)).await, Ok(renewals) if renewals >= 3)
+    })
+    .await;
+    assert!(renewed, "the silo stopped renewing its lease");
+    let served = eventually(&binding, || async { count(right, 12).await == Ok(0) }).await;
+    assert!(served, "the renewed silo stayed fenced");
 }
 
 /// A silo told that its lease lapsed fences its grains on that renewal,
@@ -12844,6 +12881,7 @@ macro_rules! conformance_tests {
             draining_silos_whose_directory_hangs_fence_in_time,
             drains_past_their_window_stop_asking_a_directory_that_hangs,
             draining_silos_renew_their_lease_while_withdrawals_hang,
+            silos_renewing_as_their_lease_ends_serve_again,
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
             fenced_activations_hand_their_queued_requests_on,

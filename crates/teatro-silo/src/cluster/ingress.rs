@@ -1490,45 +1490,52 @@ macro_rules! flavor {
                 }
             }
 
-            /// Tell every activator what the answer to a round of renewals,
-            /// asked at `asked`, means for the silo's lease. The silo was
-            /// last fenced at `alarmed`, or later, as `alarms` tell; hands
-            /// back when, unless the answer lifted that fence.
+            /// Whether the silo was fenced since `alarms` were last heard.
+            fn heard<S: Silo>(alarms: &mut crate::host::Finished<S>) -> bool {
+                let mut fenced = false;
+                while ChannelsOf::<S>::try_recv(alarms).is_some() {
+                    fenced = true;
+                }
+                fenced
+            }
+
+            /// Tell every activator what the answer to a round of renewals
+            /// means for the silo's lease, and hand back whether the silo is
+            /// still fenced. `fenced` tells whether it was as the round was
+            /// asked, and `alarms` of fences since, which the round cannot
+            /// lift. Going by the order they came in, not by the clock,
+            /// keeps a fence and a renewal within one tick apart.
             fn judge<S: Silo>(
                 silo: &'static S,
                 fences: &[crate::host::Fence<S>],
                 renewal: Renewal,
-                asked: Duration,
-                alarmed: Option<Duration>,
-                alarms: &mut crate::host::DeadlineReceiver<S>,
-            ) -> Option<Duration> {
-                let mut alarmed = alarmed;
-                while let Some(at) = ChannelsOf::<S>::try_recv(alarms) {
-                    alarmed = alarmed.max(Some(at));
-                }
+                fenced: bool,
+                alarms: &mut crate::host::Finished<S>,
+            ) -> bool {
+                let since = heard::<S>(alarms);
                 match renewal {
                     Renewal::Lapsed => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease lapsed");
                         fence(silo, fences, Standing::Fenced(silo.binding().now()));
                         fence(silo, fences, Standing::Renewed);
-                        while ChannelsOf::<S>::try_recv(alarms).is_some() {}
-                        None
+                        let _lifted = heard::<S>(alarms);
+                        false
                     }
-                    Renewal::Confirmed if alarmed.is_some_and(|at| at < asked) => {
+                    Renewal::Confirmed if fenced && !since => {
                         #[cfg(feature = "tracing")]
                         tracing::info!(target: crate::trace::CLUSTER, "silo fence lifted: its lease was renewed");
                         fence(silo, fences, Standing::Renewed);
-                        None
+                        false
                     }
-                    Renewal::Confirmed => alarmed,
+                    Renewal::Confirmed => since,
                     Renewal::Unconfirmed => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(
                             target: crate::trace::CLUSTER,
                             "lease not confirmed by the directory"
                         );
-                        alarmed
+                        fenced || since
                     }
                 }
             }
@@ -1537,7 +1544,7 @@ macro_rules! flavor {
             /// wherever the fence came.
             fn alarmed<S: Silo>(silo: &'static S, standing: Standing) {
                 if let (Standing::Fenced(_), Some(network)) = (standing, silo.network()) {
-                    let _membership_gone = ChannelsOf::<S>::try_send(&network.alarm, silo.binding().now());
+                    let _membership_gone = ChannelsOf::<S>::try_send(&network.alarm, ());
                 }
             }
 
@@ -1589,7 +1596,7 @@ macro_rules! flavor {
                     self,
                     silo: &'static S,
                     fences: Vec<crate::host::Fence<S>>,
-                    mut alarms: crate::host::DeadlineReceiver<S>,
+                    mut alarms: crate::host::Finished<S>,
                     mut withdrawn: crate::host::Stop<S>,
                     (mut left, mut windows): (crate::host::Stop<S>, crate::host::DeadlineReceiver<S>),
                 ) where
@@ -1613,7 +1620,8 @@ macro_rules! flavor {
                 /// activations as the round ends, and claims afresh under
                 /// the lease the directory granted it. Renewing again lifts
                 /// a fence, wherever it came from, once a renewal asked
-                /// after it was confirmed.
+                /// after it was confirmed: a renewal due as the lease ends
+                /// is asked after that fence, and lifts it.
                 ///
                 /// As `withdrawn` tells that the silo drains, the round
                 /// under way ends first, since an advertisement dropped
@@ -1632,7 +1640,7 @@ macro_rules! flavor {
                     &self,
                     silo: &'static S,
                     fences: &[crate::host::Fence<S>],
-                    alarms: &mut crate::host::DeadlineReceiver<S>,
+                    alarms: &mut crate::host::Finished<S>,
                     withdrawn: &mut crate::host::Stop<S>,
                     left: &mut crate::host::Stop<S>,
                 ) -> crate::host::Done<S>
@@ -1643,7 +1651,7 @@ macro_rules! flavor {
                     let mut withdrawing: &[_] = &[];
                     let mut confirmed = silo.binding().now();
                     let mut asked = confirmed;
-                    let mut alarmed = None::<Duration>;
+                    let mut fenced = false;
                     let mut draining = None::<crate::host::Done<S>>;
                     let mut round = pin!(renew(silo, adverts, self.lease).fuse());
                     let mut withdrawal = pin!(Fuse::terminated());
@@ -1667,15 +1675,15 @@ macro_rules! flavor {
                             {
                                 return Poll::Ready(News::Moved(Phase::Draining(done)));
                             }
-                            if due.as_mut().poll(cx).is_ready() {
-                                return Poll::Ready(News::Due);
+                            if deadline.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(News::Expired);
                             }
-                            deadline.as_mut().poll(cx).map(|()| News::Expired)
+                            due.as_mut().poll(cx).map(|()| News::Due)
                         })
                         .await;
                         match news {
                             News::Renewed(renewal) => {
-                                alarmed = judge(silo, fences, renewal, asked, alarmed, alarms);
+                                fenced = judge(silo, fences, renewal, fenced, alarms);
                                 if renewal == Renewal::Confirmed
                                     && withdrawal.is_terminated()
                                     && !withdrawing.is_empty()
@@ -1708,6 +1716,7 @@ macro_rules! flavor {
                                 draining = None;
                             }
                             News::Due => {
+                                fenced |= heard::<S>(alarms);
                                 asked = silo.binding().now();
                                 round.set(renew(silo, adverts, self.lease).fuse());
                             }
@@ -1724,6 +1733,7 @@ macro_rules! flavor {
                                 adverts = &self.draining;
                                 withdrawing = &self.adverts;
                                 due.set(Fuse::terminated());
+                                fenced |= heard::<S>(alarms);
                                 asked = silo.binding().now();
                                 round.set(renew(silo, adverts, self.lease).fuse());
                             }

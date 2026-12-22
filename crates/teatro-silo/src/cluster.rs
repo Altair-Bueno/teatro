@@ -583,7 +583,7 @@ pub struct Network<S: Silo> {
     pub(crate) fenced_retry: core::time::Duration,
     /// Where the silo's membership hears when the silo was fenced, so that
     /// it lifts the fence once it renewed the lease after that.
-    pub(crate) alarm: crate::host::DeadlineSender<S>,
+    pub(crate) alarm: crate::host::Done<S>,
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,
