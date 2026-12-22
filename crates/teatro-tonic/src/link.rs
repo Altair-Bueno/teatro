@@ -137,12 +137,14 @@ struct Reach {
 /// The outcome of a [`call_into`](teatro::LocalCallInto) comes the same way,
 /// and goes to the grain that the frame named, whatever the border says. The
 /// request of such a message has no limit even when the message has a time to
-/// live, which bounds its wait inside the border, while the outcome comes
-/// once the grain made it: a border that never answers holds its place. A
-/// connection that breaks, or a status that is not the router's, ends without
-/// an outcome: the grain hears nothing, and the
+/// live, as the outcome comes once the grain made it: a border that never
+/// answers holds its place. A connection that breaks, or a status that is not
+/// the router's, ends without an outcome: the grain hears nothing, and the
 /// [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
-/// message. An outcome that arrives while this silo is fenced or draining is
+/// message. When this silo itself drains and stops, nobody hears: its
+/// [drain](teatro_silo::Running::drain) does not wait for a request that is
+/// still open, may report that it was clean, and the outcome is lost. An
+/// outcome that arrives while this silo is fenced or draining is
 /// sent to the grain again, as one from a member is.
 ///
 /// A reply from a border is input from outside the cluster. So decoding the
@@ -327,8 +329,8 @@ impl Departure {
             from: Some(me.into()),
             to: to.incarnation,
         });
-        // The outcome comes with the answer, whenever the grain made it: the
-        // time to live bounds the wait for the turn, which is the peer's.
+        // The outcome comes with the answer, whenever the grain made it, which
+        // may be after the time to live that the frame carries.
         let limit = if header.kind == Kind::Send && kept.continuation.is_some() {
             None
         } else {

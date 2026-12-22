@@ -101,10 +101,13 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// - Connections are not bounded here. Limit them, for each source too, in
 ///   front of the border.
 ///
-/// The time a peer gives its message ends its wait only: inside the domain a
-/// message has its own time to live, counted from the border. A peer that
-/// disconnects or stops waiting gets no answer. What the session
-/// admitted still runs, and gives its place back when it ends.
+/// The border does not apply the time to live that a frame carries, which may
+/// be shorter than its message's own, as when the peer's turn had a deadline.
+/// Inside the domain a message has the time to live of its type
+/// ([`Message::TTL`](teatro::Message::TTL)), counted anew from the border, so
+/// it may run after its peer stopped waiting. A peer that disconnects or stops
+/// waiting gets no answer. What the session admitted still runs, and gives its
+/// place back when it ends.
 ///
 /// # What the peer's silo hears
 ///
@@ -126,8 +129,10 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// way. A connection that breaks, or a status that is not the router's, ends
 /// without an outcome: the grain hears nothing, and the peer silo's
 /// [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
-/// message. A border that never answers holds such a message's place among
-/// those on their way to it.
+/// message. When the peer's silo itself drains and stops while the request is
+/// open, nobody hears: its drain does not wait for the request, may report
+/// that it was clean, and the outcome is lost. A border that never answers
+/// holds such a message's place among those on their way to it.
 ///
 /// # Stopping
 ///
