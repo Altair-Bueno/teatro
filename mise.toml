@@ -51,17 +51,17 @@ env = { HVAC_TRACE = "http://127.0.0.1:4317" }
 daemons = ["etcd", "otel-desktop-viewer"]
 
 [tasks.test]
-description = "Run the workspace's tests with nextest, then its doctests"
+description = "Run the workspace's tests with nextest, then its doctests, with every feature"
 run = '''
 status=0
-cargo nextest run --workspace || status=1
-cargo test --workspace --doc || status=1
+cargo nextest run --workspace --all-features || status=1
+cargo test --workspace --all-features --doc || status=1
 exit $status
 '''
 
 [tasks.test-failover]
 description = "Run the tests that stop or kill NATS servers and wait for them to recover"
-run = "cargo nextest run --workspace --profile failover"
+run = "cargo nextest run --workspace --all-features --profile failover"
 
 [tasks.lint]
 description = "Lint every target of the workspace with clippy, with default features and with every feature"

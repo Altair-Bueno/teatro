@@ -37,6 +37,8 @@ Capacities, timeouts, attempt counts, buffer sizes, table names and limits are a
 
 A change is ready when `lint`, `check-fmt`, `typos`, `check-docs`, `check-embedded`, `deny`, `test` with `CI=true` (a missing snapshot then fails instead of being written) and `test-failover` pass. The hooks run only some of these. `check-fmt` and `typos` read the whole working tree, untracked files included.
 
+`test` and `test-failover` build with every feature, as no member turns some on, such as `tls`, and the tests behind those would otherwise be compiled by clippy and never run. A test that needs a feature to be off would not run.
+
 `pitchfork` runs the etcd, NATS and trace viewer daemons that `mise.toml` declares. Benchmarks: [teatro-bench](crates/teatro-bench/README.md).
 
 ## Tests
