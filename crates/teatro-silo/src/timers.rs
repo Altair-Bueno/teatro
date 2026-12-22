@@ -257,6 +257,20 @@ enum Told {
 /// that needs every stop to win hands the reminder grains a store that all
 /// silos share, such as the `NatsStore` of `teatro-nats`.
 ///
+/// When its silo drains, the silo's clock tells it once that it is due, and
+/// that `Due` reaches it on the silo where it lives next, which it then
+/// tells its deadline: with a store all silos share, its timers keep
+/// firing there on schedule, a firing that fell due during the move late
+/// by at most the move, and with a store of each silo's own they are lost
+/// with the table. Deadlines are kept on the binding's monotonic clock, so
+/// the schedule holds across silos that share that clock's origin, such as
+/// silos of one process; on another process they fall due early or late
+/// by the difference of the origins. A silo that is fenced keeps its clock: its
+/// `Due`s wait out the fence, up to the silo's response timeout, and reach the
+/// grain where it lives next; one given up is not sent again. Nothing wakes a
+/// reminder grain whose silo crashed, or stays cut off from the directory,
+/// until something touches it.
+///
 /// A copy of the grain, such as a store keeps, forgets what the activation
 /// told the clock.
 ///

@@ -78,9 +78,17 @@ where
     S: Route<SpawnApi<F>>,
     F: Future<Output = ()> + 'static,
 {
-    Route::<SpawnApi<F>>::host(silo)
-        .try_deliver(silo, (), task, |key, task| {
-            Envelope::internal(key, Run(task).into())
-        })
-        .is_ok()
+    try_spawn_detached(silo, task).is_ok()
+}
+
+/// [`spawn_detached`], handing `task` back when the spawner did not take
+/// it.
+pub(crate) fn try_spawn_detached<S, F>(silo: &'static S, task: F) -> Result<(), F>
+where
+    S: Route<SpawnApi<F>>,
+    F: Future<Output = ()> + 'static,
+{
+    Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| {
+        Envelope::internal(key, Run(task).into())
+    })
 }

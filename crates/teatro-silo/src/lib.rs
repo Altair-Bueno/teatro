@@ -167,6 +167,8 @@ pub use clock::ClockApi;
 pub use clock::ClockConfig;
 pub use clock::ClockFlavor;
 pub use clock::ClockFull;
+pub use clock::Flush;
+pub use clock::Flushed;
 pub use clock::Local;
 pub use clock::Shared;
 pub use clock::Sleeping;
