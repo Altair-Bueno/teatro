@@ -84,7 +84,10 @@ use crate::timer::Timer;
 #[derive(Debug)]
 pub enum Error {
     /// etcd refused the request, or connecting to it failed, or a step of
-    /// it took longer than [`connect_timeout`](EtcdConfig::connect_timeout).
+    /// it took longer than [`connect_timeout`](EtcdConfig::connect_timeout),
+    /// or its connection broke or was given up, as
+    /// [`keep_alive_interval`](EtcdConfig::keep_alive_interval) says. It may
+    /// still have done what it was asked.
     Etcd(etcd_client::Error),
     /// etcd did not answer within
     /// [`request_timeout`](EtcdConfig::request_timeout). It may still have
@@ -203,8 +206,12 @@ fn split_record(record: &[u8]) -> Option<(i64, &[u8])> {
     Some((i64::from_be_bytes(*id), peer))
 }
 
+/// Idle connections are not pinged: etcd allows them one PING in two hours.
 fn connect_options(config: &EtcdConfig) -> ConnectOptions {
-    let mut options = ConnectOptions::new().with_connect_timeout(config.connect_timeout);
+    let mut options = ConnectOptions::new()
+        .with_connect_timeout(config.connect_timeout)
+        .with_keep_alive(config.keep_alive_interval, config.keep_alive_timeout)
+        .with_keep_alive_while_idle(false);
     if let Some(credentials) = &config.credentials {
         options = options.with_user(credentials.user(), credentials.password());
     }

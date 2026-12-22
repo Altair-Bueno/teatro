@@ -52,6 +52,47 @@ pub struct EtcdConfig {
     /// reply. A request that has to connect first does so within this time.
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
+    /// How long a connection to etcd on which requests or watches are open
+    /// may be quiet before the directory sends an HTTP/2 PING over it. When
+    /// no answer comes within
+    /// [`keep_alive_timeout`](Self::keep_alive_timeout), it gives the
+    /// connection up: what was open on it fails, and the next request
+    /// connects anew. A watch may be quiet for as long as it likes while
+    /// etcd answers the PINGs.
+    ///
+    /// This must be no shorter than the `--grpc-keepalive-min-time` etcd
+    /// runs with, whose default is 5 seconds too: etcd closes connections
+    /// that ping it more often than that a few times in a row.
+    ///
+    /// A connection that hangs under an open watch, such as that of
+    /// [`LeaseWatch`](crate::LeaseWatch), is given up after this interval
+    /// and `keep_alive_timeout`, 7 seconds by default. Without a watch, only
+    /// a request finds out, at the latest one of the silo's next renewal.
+    ///
+    /// For a silo that met such a connection to renew before its lease ends,
+    /// its [`lease`](teatro_silo::ClusterConfig::lease) must be longer than
+    /// twice [`renew_every`](teatro_silo::ClusterConfig::renew_every), this
+    /// interval and `keep_alive_timeout` together, 27 seconds by default,
+    /// with room to connect. Count `renew_every` three times if no watch is
+    /// open and a renewal may end before the PING is due: it asks etcd for
+    /// the lease, then once for each advertisement, and each request gives
+    /// up after [`request_timeout`](Self::request_timeout). A silo with a
+    /// much shorter lease needs an etcd with a shorter
+    /// `--grpc-keepalive-min-time`, and a shorter interval here.
+    ///
+    /// This holds for one endpoint. With several, the directory keeps a
+    /// connection to each, and each request goes out on any of them. When
+    /// they all hang at once, as when a firewall forgets them, each renewal
+    /// may meet another one, and the lease may end although etcd answers new
+    /// connections.
+    #[builder(default = Duration::from_secs(5))]
+    pub keep_alive_interval: Duration,
+    /// How long etcd may take to answer a PING before the directory gives
+    /// the connection up; see
+    /// [`keep_alive_interval`](Self::keep_alive_interval). It has to cover
+    /// the slowest round trip to an etcd that still counts as alive.
+    #[builder(default = Duration::from_secs(2))]
+    pub keep_alive_timeout: Duration,
     /// How much longer than the silo's lease and renewal period the etcd
     /// lease lasts. The silo fences once its lease went unconfirmed for
     /// that lease, even while a renewal hangs, and etcd counts the lease

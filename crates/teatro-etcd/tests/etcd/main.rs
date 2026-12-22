@@ -8,6 +8,7 @@
 mod cluster;
 mod directory;
 mod gate;
+mod hang;
 mod security;
 mod tonic;
 mod topics;
