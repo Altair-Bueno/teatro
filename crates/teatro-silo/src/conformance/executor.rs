@@ -72,12 +72,10 @@ use crate::Channels;
 use crate::Client;
 use crate::ClusterConfig;
 use crate::DrainConfig;
-use crate::FanoutApi;
 use crate::HostConfig;
 use crate::LocalDriver;
 use crate::LocalTask;
 use crate::SpawnLocal;
-use crate::Spread;
 
 /// How many tasks a [`Narrow`] binding queues.
 const ROOM: usize = 4;
@@ -667,8 +665,17 @@ pub async fn hosted_subscribers_the_fanout_does_not_know_hear_items<H: Harness>(
 }
 
 /// An item given up because the silo of the grain that missed it stays
-/// fenced is reported once, as fenced.
+/// fenced is reported once, as fenced: here the task handing it out starts
+/// only once the silo was fenced.
 pub async fn items_a_fence_holds_back_are_reported_fenced<H: Harness>(binding: H::Binding) {
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release: released,
+    };
     let tuning = Tuning {
         delivery_attempts: Capacity::ONE,
         ..Tuning::LOOSE
@@ -679,20 +686,24 @@ pub async fn items_a_fence_holds_back_are_reported_fenced<H: Harness>(binding: H
         None,
         ClusterConfig::default(),
         tuning,
-        (None, (None, None), None, None, None),
+        (None, (None, None), None, None, Some(spawns)),
     );
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
+    let enlisted = right
+        .request_local(
+            &GrainId::<StreamApi<Ticks>>::new(21),
+            Enlist(SubscriberType::of::<Ticks, CounterApi, Heard>()),
+        )
+        .await;
+    assert_eq!(super::reply(enlisted.ok()).await, Ok(()));
+    let _held = <H::Binding as Binding>::Channels::try_send(&holds, ());
+    tick(right, 21, 3).await;
+    let handing = <H::Binding as Binding>::Channels::recv(&mut held).await;
+    assert_eq!(handing, Some(()), "the spawner never held the task");
     assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
     running.fencer().fence();
-    let spread = Spread::<Ticks> {
-        item: 3,
-        types: alloc::vec![SubscriberType::of::<Ticks, CounterApi, Heard>()],
-    };
-    let spread = right
-        .request_local(&GrainId::<FanoutApi<Ticks>>::new(21), spread)
-        .await;
-    assert_eq!(super::reply(spread.ok()).await, Ok(()));
+    let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
     let tallied = || async { ask::<_, TallyApi, _>(right, FENCED, Tallied).await };
     // The one attempt waits this long for the fence to lift.
     binding.sleep(RESPONSE_TIMEOUT).await;
