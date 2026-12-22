@@ -7208,6 +7208,33 @@ pub async fn draining_silos_withdraw_their_advertisements_once_the_directory_ans
 /// holds.
 const OUTAGE_LEASE: Duration = Duration::from_millis(1000);
 
+/// A drain whose window passed before it began still waits for the
+/// directory to answer that the silo left, when it answers: once the drain
+/// returned, the directory holds no lease of the silo, so stopping the
+/// executor then leaves nothing behind.
+pub async fn drains_past_their_window_still_leave_the_directory<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(ask::<_, CounterApi, _>(right, 60, Add(1)).await, Ok(1));
+    assert_eq!(directory(left, Leases).await, Ok(2));
+    let drained = running
+        .drain(DrainConfig::builder().window(Some(Duration::ZERO)).build())
+        .await;
+    assert!(drained.cut_short, "the drain ended {drained:?}");
+    assert_eq!(
+        directory(left, Leases).await,
+        Ok(1),
+        "the drain returned before its silo left the directory"
+    );
+}
+
 /// A drain cut short by its window while the directory does not answer
 /// returns at its window, not once the drained silo gave up ending its
 /// lease; and once the directory answers again, the drained silo leaves
@@ -10116,6 +10143,8 @@ macro_rules! conformance_tests {
                 "open: a reply to another silo leaves from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
+            drains_past_their_window_still_leave_the_directory =>
+                "open: a drain whose window passed returns without waiting for its silo's first request to leave the directory (drain lane D3)",
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
                 "open: an outcome for a grain retiring from a draining silo waits for the activation to end and is then sent on by the task that received it, which the drain does not wait for; on embassy the links are cut first and the outcome arrives only once the calling silo sends it again, past the response timeout (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
