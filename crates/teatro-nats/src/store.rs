@@ -2,6 +2,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use async_nats::jetstream::Context as JetStream;
 use async_nats::jetstream::context::CreateKeyValueError;
@@ -39,6 +40,11 @@ use crate::wire::encode;
 /// The header telling a deleted entry's marker from a value.
 const OPERATION: &str = "KV-Operation";
 
+/// The header of the marker a server leaves where a message expired. Some
+/// releases of nats-server 2.11 also leave one where the marker of a cleared
+/// grain expired.
+const EXPIRED: &str = "Nats-Marker-Reason";
+
 /// Why the bucket of a [`NatsStore`] could not be opened.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -48,6 +54,10 @@ pub enum BucketError {
     /// A bucket of that name exists whose entries expire, so it would lose
     /// grains.
     Expiring,
+    /// A bucket of that name exists that does not allow message TTLs, so
+    /// the marker of a cleared grain could not expire. [`NatsStore::open`]
+    /// says how to change that.
+    LastingMarkers,
 }
 
 impl fmt::Display for BucketError {
@@ -55,6 +65,7 @@ impl fmt::Display for BucketError {
         f.write_str(match self {
             Self::Create(_) => "opening the bucket failed",
             Self::Expiring => "the entries of the bucket expire",
+            Self::LastingMarkers => "the bucket does not allow message TTLs",
         })
     }
 }
@@ -63,7 +74,7 @@ impl core::error::Error for BucketError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Create(error) => Some(error),
-            Self::Expiring => None,
+            Self::Expiring | Self::LastingMarkers => None,
         }
     }
 }
@@ -104,6 +115,7 @@ impl core::error::Error for StoreError {
 
 struct Shared<D> {
     bucket: kv::Store,
+    marker_ttl: Duration,
     codec: D,
     max_key_len: usize,
     max_encoded_len: usize,
@@ -125,8 +137,10 @@ struct Shared<D> {
 /// earlier version of the grain is the codec's job.
 ///
 /// The [`ETag`] of a grain is the revision of its entry. Revisions grow
-/// across the whole bucket, so a tag never matches a grain cleared and saved
-/// again. A cleared grain leaves a marker in the bucket.
+/// across the whole bucket and are never used twice, so a tag never matches
+/// a grain cleared and saved again. A cleared grain leaves a marker in the
+/// bucket, which the server removes after
+/// [`StoreConfig::marker_ttl`]; nothing is left of the grain then.
 ///
 /// Grains are read from the bucket's leader. Reads of NATS buckets usually
 /// go to any replica and may miss the latest write, which a grain moving to
@@ -156,16 +170,28 @@ impl<D> NatsStore<D> {
     /// Keep grains in the bucket `settings` name, creating it if missing,
     /// and encode them and their keys with `codec`.
     ///
+    /// A bucket created by hand, or by a version of this crate that let
+    /// markers stand for good, may not allow message TTLs, and is refused.
+    /// Allow them on its stream, named `KV_` and the bucket, and it opens
+    /// with the grains it holds: `nats stream edit KV_teatro-grains
+    /// --allow-msg-ttl`, or
+    /// [`update_stream`](async_nats::jetstream::Context::update_stream) with
+    /// `allow_message_ttl` set. They cannot be disallowed again. Markers
+    /// already in the bucket stay until their grain is saved again, or
+    /// `nats kv compact` removes them.
+    ///
     /// # Errors
     ///
     /// When `JetStream` cannot be reached or refuses to create the bucket,
-    /// or the bucket exists and its entries expire. A cluster electing the
-    /// bucket's leader may fail for a moment: try again.
+    /// as a server older than 2.11 does, or when the bucket exists and its
+    /// entries expire or it does not allow message TTLs. A cluster electing
+    /// the bucket's leader may fail for a moment: try again.
     pub async fn open(
         jetstream: &JetStream,
         codec: D,
         settings: &StoreConfig,
     ) -> Result<Self, BucketError> {
+        let marker_ttl = whole_seconds(settings.marker_ttl);
         let bucket = match jetstream.get_key_value(settings.bucket.as_ref()).await {
             Ok(bucket) => bucket,
             Err(_missing) => jetstream
@@ -173,17 +199,23 @@ impl<D> NatsStore<D> {
                     bucket: settings.bucket.clone().into_owned(),
                     history: 1,
                     num_replicas: settings.replicas,
+                    limit_markers: Some(marker_ttl),
                     ..Default::default()
                 })
                 .await
                 .map_err(BucketError::Create)?,
         };
-        if !bucket.stream.cached_info().config.max_age.is_zero() {
+        let found = &bucket.stream.cached_info().config;
+        if !found.max_age.is_zero() {
             return Err(BucketError::Expiring);
+        }
+        if !found.allow_message_ttl {
+            return Err(BucketError::LastingMarkers);
         }
         Ok(Self {
             shared: Arc::new(Shared {
                 bucket,
+                marker_ttl,
                 codec,
                 max_key_len: settings.max_key_len,
                 max_encoded_len: settings.max_encoded_len,
@@ -237,6 +269,14 @@ impl<G: Virtual, D: 'static> Pinned for StoreGrain<G, D> {}
 
 type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 
+/// `ttl` as servers take it: in whole seconds, rounded up, and at least one.
+fn whole_seconds(ttl: Duration) -> Duration {
+    let whole = ttl
+        .as_secs()
+        .saturating_add(u64::from(ttl.subsec_nanos() > 0));
+    Duration::from_secs(whole.max(1))
+}
+
 fn failed(error: impl Into<async_nats::Error>) -> StoreError {
     let error = error.into();
     trace::grain("reading or writing grain state", &error);
@@ -245,7 +285,7 @@ fn failed(error: impl Into<async_nats::Error>) -> StoreError {
 
 /// What a bucket holds under an entry.
 enum Held {
-    /// It was never written.
+    /// It was never written, or cleared and its marker expired.
     Nothing,
     /// The marker of a cleared grain, and its revision.
     Cleared(ETag),
@@ -273,7 +313,10 @@ impl<D> Shared<D> {
             .get_last_raw_message_by_subject(&subject)
             .await
         {
-            Ok(found) if found.headers.get(OPERATION).is_some() => {
+            Ok(found)
+                if found.headers.get(OPERATION).is_some()
+                    || found.headers.get(EXPIRED).is_some() =>
+            {
                 Ok(Held::Cleared(ETag(found.sequence)))
             }
             Ok(found) => Ok(Held::Value(found.payload, ETag(found.sequence))),
@@ -287,7 +330,7 @@ impl<D> Shared<D> {
     }
 
     /// Write `value` if the last revision of `entry` is still `expected`,
-    /// which is zero for an entry never written.
+    /// which is zero for an entry holding nothing.
     async fn write(
         &self,
         entry: &str,
@@ -314,16 +357,39 @@ impl<D> Shared<D> {
         if created.is_ok() {
             return Ok(created);
         }
-        match self.read(entry).await? {
-            Held::Cleared(marker) => self.write(entry, value, marker).await,
-            Held::Nothing | Held::Value(..) => Ok(Err(Conflict)),
-        }
+        let held = self.read(entry).await?;
+        self.start_over(entry, value, held).await
     }
 
+    /// Save a new grain to an entry that was not empty, and then `held` this.
+    /// A marker may expire before it is read and before it is written over,
+    /// which is no conflict: the entry is empty then.
+    async fn start_over(
+        &self,
+        entry: &str,
+        value: Bytes,
+        held: Held,
+    ) -> Result<Result<ETag, Conflict>, StoreError> {
+        match held {
+            Held::Value(..) => return Ok(Err(Conflict)),
+            Held::Cleared(marker) => {
+                let replaced = self.write(entry, value.clone(), marker).await?;
+                if replaced.is_ok() {
+                    return Ok(replaced);
+                }
+            }
+            Held::Nothing => {}
+        }
+        self.write(entry, value, ETag(0)).await
+    }
+
+    /// Replace the grain with a marker that expires. It must be a purge:
+    /// where a marker of another kind expires, servers leave one of their
+    /// own.
     async fn clear(&self, entry: &str, expected: ETag) -> Result<Result<(), Conflict>, StoreError> {
         match self
             .bucket
-            .delete_expect_revision(entry, Some(expected.0))
+            .purge_expect_revision_with_ttl(entry, expected.0, self.marker_ttl)
             .await
         {
             Ok(()) => Ok(Ok(())),
@@ -407,3 +473,74 @@ where
         self.method
     }
 }}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+    use core::time::Duration;
+
+    use async_nats::jetstream;
+    use rstest::rstest;
+    use teatro::runtime::Postcard;
+    use teatro::system::Conflict;
+    use teatro::system::ETag;
+    use teatro_fixtures::Nats;
+    use teatro_fixtures::nats;
+
+    use super::Held;
+    use super::NatsStore;
+    use super::Shared;
+    use super::whole_seconds;
+    use crate::StoreConfig;
+
+    #[test]
+    fn markers_last_whole_seconds_of_at_least_one() {
+        let millis = Duration::from_millis;
+        for (asked, given) in [(0, 1_000), (1, 1_000), (1_001, 2_000), (3_000, 3_000)] {
+            assert_eq!(whole_seconds(millis(asked)), millis(given), "{asked} ms");
+        }
+    }
+
+    async fn shared(server: &Nats) -> Arc<Shared<Postcard>> {
+        let jetstream = jetstream::new(server.connect().await);
+        let store = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
+        store.unwrap().shared
+    }
+
+    /// The entry is empty by the time a save, refused over a marker, reads
+    /// it or writes over the marker it read.
+    #[rstest]
+    #[case::before_it_is_read(Held::Nothing)]
+    #[case::before_it_is_written_over(Held::Cleared(ETag(1)))]
+    #[tokio::test]
+    async fn markers_expiring_under_a_save_are_no_conflict(
+        #[future(awt)] nats: Option<Nats>,
+        #[case] held: Held,
+    ) {
+        let Some(server) = nats else { return };
+        let shared = shared(&server).await;
+        let saved = shared.start_over("grain", "new".into(), held).await;
+        let tag = saved.unwrap().unwrap();
+        let found = shared.read("grain").await.unwrap();
+        assert!(matches!(found, Held::Value(value, at) if value == "new" && at == tag));
+    }
+
+    /// Another silo saved the grain meanwhile.
+    #[rstest]
+    #[case::after_nothing(Held::Nothing)]
+    #[case::after_a_marker(Held::Cleared(ETag(7)))]
+    #[tokio::test]
+    async fn starting_over_spares_what_another_silo_saved(
+        #[future(awt)] nats: Option<Nats>,
+        #[case] held: Held,
+    ) {
+        let Some(server) = nats else { return };
+        let shared = shared(&server).await;
+        let theirs = shared.save("grain", "theirs".into(), None).await;
+        let theirs = theirs.unwrap().unwrap();
+        let ours = shared.start_over("grain", "ours".into(), held).await;
+        assert_eq!(ours.unwrap(), Err(Conflict));
+        let found = shared.read("grain").await.unwrap();
+        assert!(matches!(found, Held::Value(value, at) if value == "theirs" && at == theirs));
+    }
+}

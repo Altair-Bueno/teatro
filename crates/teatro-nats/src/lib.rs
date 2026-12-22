@@ -19,7 +19,8 @@
 //!
 //! A [`NatsStore`] keeps grains in a `JetStream` key-value bucket that all
 //! silos share. It hands out one store grain per stored type, which the silo
-//! pins for all keys.
+//! pins for all keys. It needs nats-server 2.11 or later, which can expire
+//! what a cleared grain leaves.
 //!
 //! # Directory
 //!

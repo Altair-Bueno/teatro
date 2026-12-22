@@ -111,6 +111,12 @@ pub struct StoreConfig {
     /// How many NATS servers keep a copy of the bucket, when it is created.
     #[builder(default = 1)]
     pub replicas: usize,
+    /// How long a cleared grain leaves a marker in the bucket, at least a
+    /// second and in whole seconds, rounded up. After that nothing is left
+    /// of it. Tags never repeat, marker or not, so the length is no matter
+    /// of safety.
+    #[builder(default = Duration::from_secs(60))]
+    pub marker_ttl: Duration,
     /// Longest encoded key of a stored grain. Keys are part of NATS
     /// subjects, at two characters a byte, and servers bound those.
     #[builder(default = 256)]

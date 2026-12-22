@@ -25,6 +25,7 @@ use teatro::testing::Shared;
 use teatro::testing::Slot;
 use teatro::testing::Stage;
 use teatro::testing::StageCx;
+use teatro_fixtures::Patience;
 use teatro_nats::BucketError;
 use teatro_nats::NatsStore;
 use teatro_nats::StoreConfig;
@@ -295,6 +296,118 @@ async fn buckets_that_forget_are_refused(#[future(awt)] nats: Option<Server>) {
         .unwrap();
     let opened = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
     assert!(matches!(opened, Err(BucketError::Expiring)), "{opened:?}");
+}
+
+/// Clearing a grain needs message TTLs, which a bucket made without them
+/// allows once its stream says so, keeping its grains.
+#[rstest]
+#[tokio::test]
+async fn buckets_that_keep_markers_are_refused_until_they_allow_message_ttls(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let jetstream = jetstream::new(server.connect().await);
+    let bucket = jetstream
+        .create_key_value(kv::Config {
+            bucket: "teatro-grains".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let opened = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
+    assert!(
+        matches!(opened, Err(BucketError::LastingMarkers)),
+        "{opened:?}"
+    );
+
+    let mut config = bucket.stream.cached_info().config.clone();
+    config.allow_message_ttl = true;
+    jetstream.update_stream(config).await.unwrap();
+    let store = counters(&server).await;
+    let tag = save(&store, 1, 1, None).await.unwrap();
+    assert_eq!(clear(&store, 1, tag).await, Ok(()));
+}
+
+/// How long the server may take to expire what lasts a second.
+const PATIENCE: Patience = Patience {
+    within: Duration::from_secs(30),
+    every: Duration::from_millis(50),
+};
+
+/// The bucket of the store, as an operator reaches it.
+async fn bucket(server: &Server) -> kv::Store {
+    jetstream::new(server.connect().await)
+        .get_key_value("teatro-grains")
+        .await
+        .unwrap()
+}
+
+/// Whether tags from before grain 1 was cleared are refused while the store
+/// holds `held`, and leave it as it is.
+async fn refuses(store: &NatsStore<Postcard>, stale: [ETag; 2], held: Option<(Counter, ETag)>) {
+    for stale in stale {
+        assert_eq!(save(store, 1, 9, Some(stale)).await, Err(Conflict));
+        assert_eq!(clear(store, 1, stale).await, Err(Conflict));
+    }
+    assert_eq!(load(store, 1).await, held);
+}
+
+#[rstest]
+#[tokio::test]
+async fn cleared_grains_leave_nothing_an_old_tag_matches(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let settings = StoreConfig::builder()
+        .marker_ttl(Duration::from_millis(500))
+        .build();
+    let store = open(&server, &settings).await;
+    let first = save(&store, 1, 1, None).await.unwrap();
+    let second = save(&store, 1, 2, Some(first)).await.unwrap();
+    assert_eq!(clear(&store, 1, second).await, Ok(()));
+    let bucket = bucket(&server).await;
+    let empty = || async { bucket.stream.get_info().await.unwrap().state.messages == 0 };
+    assert!(PATIENCE.eventually(empty).await, "the marker never expired");
+
+    let stale = [first, second];
+    refuses(&store, stale, None).await;
+    let tag = save(&store, 1, 3, None).await.unwrap();
+    refuses(&store, stale, Some((Counter(3), tag))).await;
+    let tag = save(&store, 1, 4, Some(tag)).await.unwrap();
+    refuses(&store, stale, Some((Counter(4), tag))).await;
+}
+
+/// Servers leave markers of their own where a message expired, which older
+/// ones also do where the marker of a cleared grain did.
+#[rstest]
+#[tokio::test]
+async fn markers_the_server_leaves_are_no_grains(#[future(awt)] nats: Option<Server>) {
+    use futures_util::StreamExt as _;
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    let first = save(&store, 1, 1, None).await.unwrap();
+    let bucket = bucket(&server).await;
+    let entry = bucket.keys().await.unwrap().next().await.unwrap().unwrap();
+    let subject = format!("{}{entry}", bucket.prefix);
+    let mut expiring = async_nats::HeaderMap::new();
+    expiring.insert("Nats-TTL", "1");
+    let jetstream = jetstream::new(server.connect().await);
+    let written = jetstream
+        .publish_with_headers(subject.clone(), expiring, vec![5].into())
+        .await
+        .unwrap();
+    let written = ETag(written.await.unwrap().sequence);
+    let marked = || async {
+        let last = bucket.stream.get_last_raw_message_by_subject(&subject);
+        last.await
+            .is_ok_and(|last| last.headers.get("Nats-Marker-Reason").is_some())
+    };
+    assert!(
+        PATIENCE.eventually(marked).await,
+        "the server left no marker"
+    );
+
+    refuses(&store, [first, written], None).await;
+    let tag = save(&store, 1, 2, None).await.unwrap();
+    refuses(&store, [first, written], Some((Counter(2), tag))).await;
 }
 
 /// Whether the bucket holds tally `key`.
