@@ -12,6 +12,7 @@ use core::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Continuation;
@@ -123,9 +124,11 @@ fn frames_keep_their_encoding() {
         Kind::Send,
         Kind::Call(1),
         Kind::Reply(1),
-        Kind::NoReply(1),
+        Kind::NoReply(1, CallError::Refused),
+        Kind::NoReply(1, CallError::NoReply),
         Kind::Outcome,
-        Kind::NoOutcome,
+        Kind::NoOutcome(CallError::Refused),
+        Kind::NoOutcome(CallError::NoReply),
         Kind::Moved,
     ]
     .into_iter()

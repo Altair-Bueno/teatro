@@ -17,6 +17,8 @@
 //! [`NoReply`](teatro_core::NoReply).
 #![no_std]
 
+#[cfg(feature = "serde")]
+mod call_error;
 mod directory;
 #[cfg(feature = "serde")]
 mod fingerprint;

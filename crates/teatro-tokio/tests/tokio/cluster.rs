@@ -425,7 +425,7 @@ async fn calls_with_local_messages_from_other_silos_get_no_reply() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(frame.header.kind, Kind::NoReply(9));
+    assert_eq!(frame.header.kind, Kind::NoReply(9, CallError::Refused));
 }
 
 fn is_bump(span: &SpanData) -> bool {

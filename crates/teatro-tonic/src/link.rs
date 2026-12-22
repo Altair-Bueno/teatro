@@ -138,14 +138,20 @@ struct Reach {
 /// and goes to the grain that the frame named, whatever the border says. The
 /// request of such a message has no limit even when the message has a time to
 /// live, as the outcome comes once the grain made it: a border that never
-/// answers holds its place. A connection that breaks, or a status that is not
-/// the router's, ends without an outcome: the grain hears nothing, and the
+/// answers holds its place. When a connection breaks, or a status is not
+/// the router's, the grain hears that there is
+/// [no reply](teatro::CallError::NoReply), and the
 /// [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
 /// message. When this silo itself drains and stops, nobody hears: its
 /// [drain](teatro_silo::Running::drain) does not wait for a request that is
 /// still open, may report that it was clean, and the outcome is lost. An
 /// outcome that arrives while this silo is fenced or draining is
 /// sent to the grain again, as one from a member is.
+///
+/// Whether a call without a reply [was refused](teatro::CallError::Refused),
+/// and so never ran, is for whoever hosts its grain to say, and nothing here
+/// can check it: a border that says so of a call that ran has its caller make
+/// it again.
 ///
 /// A reply from a border is input from outside the cluster. So decoding the
 /// reply types of the messages sent through one must not panic, whatever the
@@ -474,7 +480,7 @@ where
                     return;
                 };
                 let header = reply.header;
-                if matches!(header.kind, Kind::Outcome | Kind::NoOutcome) {
+                if matches!(header.kind, Kind::Outcome | Kind::NoOutcome(_)) {
                     // For a grain of this silo, which is sent it again as a
                     // peer would: no time passed since it got here.
                     if let Err(declined) = silo.receive_method(to.clone(), reply.clone()).await {

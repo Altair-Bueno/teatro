@@ -44,6 +44,9 @@ message Frame {
   Continuation continuation = 10;
   Peer peer = 11;
   TraceContext trace = 12;
+  // Of KIND_NO_REPLY and KIND_NO_OUTCOME: the call certainly never ran, and
+  // never will. Without it, nobody can tell.
+  bool refused = 13;
 }
 
 message TraceContext {

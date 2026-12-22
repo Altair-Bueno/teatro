@@ -14,6 +14,7 @@ use core::task::Poll;
 use core::time::Duration;
 
 use hashbrown::HashMap;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Pinned;
@@ -105,7 +106,7 @@ pub(crate) fn took<S: Silo>(receipt: Sink<S>) {
 /// silo routed that it was lost.
 fn gave_up<S: Silo>(receipt: Sink<S>) {
     if receipt.owes() {
-        receipt.fail(teatro::CallError::NoReply);
+        receipt.fail(CallError::NoReply);
     } else {
         took(receipt);
     }
@@ -142,16 +143,16 @@ pub(crate) fn lose<S: Silo>(
 }
 
 /// The frame carrying the outcome of a call to the grain its
-/// `continuation` names: the encoded `reply`, or no outcome. `trace` is where
-/// it is traced to have been sent from.
+/// `continuation` names: the encoded `reply`, or why there is none. `trace` is
+/// where it is traced to have been sent from.
 pub(crate) fn outcome_frame<S: Silo>(
     continuation: Continuation<BufferOf<S>>,
-    reply: Option<BufferOf<S>>,
+    reply: Result<BufferOf<S>, CallError>,
     trace: Option<TraceContext>,
 ) -> Frame<BufferOf<S>, PeerOf<S>> {
     let (kind, payload) = match reply {
-        Some(reply) => (Kind::Outcome, reply),
-        None => (Kind::NoOutcome, BufferOf::<S>::from(Vec::new())),
+        Ok(reply) => (Kind::Outcome, reply),
+        Err(error) => (Kind::NoOutcome(error), BufferOf::<S>::from(Vec::new())),
     };
     Frame {
         header: Header {
@@ -557,7 +558,7 @@ macro_rules! flavor {
             };
             use teatro::GrainInterface;
 
-            use teatro::{Anywhere, NextTo, Worker};
+            use teatro::{CallError, Anywhere, NextTo, Worker};
 
             use super::{
                 Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, decline, gave_up, held, lose, outcome_frame, route_for,
@@ -609,11 +610,11 @@ macro_rules! flavor {
             fn answer_frame<S: Silo>(
                 header: Header,
                 id: u64,
-                reply: Option<BufferOf<S>>,
+                reply: Result<BufferOf<S>, CallError>,
             ) -> Frame<BufferOf<S>, PeerOf<S>> {
                 let (kind, payload) = match reply {
-                    Some(reply) => (Kind::Reply(id), reply),
-                    None => (Kind::NoReply(id), BufferOf::<S>::from(Vec::new())),
+                    Ok(reply) => (Kind::Reply(id), reply),
+                    Err(error) => (Kind::NoReply(id, error), BufferOf::<S>::from(Vec::new())),
                 };
                 Frame {
                     header: Header { kind, ttl: None, hops: 0, ..header },
@@ -789,11 +790,11 @@ macro_rules! flavor {
             {
                 lose(silo, hooks, header, &origin, loss);
                 if let Some(continuation) = continuation {
-                    let none = outcome_frame::<S>(continuation, None, header.trace);
+                    let none = outcome_frame::<S>(continuation, Err(CallError::NoReply), header.trace);
                     delivery::reroute(silo, none, Sink::owing(Owed::to(held.clone()))).await;
                 }
                 if let Kind::Call(id) = header.kind {
-                    let none = answer_frame::<S>(header, id, None);
+                    let none = answer_frame::<S>(header, id, Err(CallError::NoReply));
                     send_frame(silo, origin, none, Sink::owing(Owed::to(held))).await;
                 }
             }
@@ -884,6 +885,13 @@ macro_rules! flavor {
                 }
             }
 
+            /// The reply in `outcome` as its turn encoded it for the wire. One
+            /// that could not be encoded is no reply: its turn ran.
+            fn encoded<S: Silo>(outcome: Result<crate::host::Reply, CallError>) -> Result<BufferOf<S>, CallError> {
+                let encoded = outcome?.0.downcast::<Encoded<BufferOf<S>>>();
+                encoded.map(|encoded| encoded.0).map_err(|_unencoded| CallError::NoReply)
+            }
+
             /// Where the outcome of a request carrying `continuation` goes:
             /// as an outcome frame, encoded or empty, to the grain the
             /// continuation names.
@@ -891,11 +899,8 @@ macro_rules! flavor {
                 continuation: Continuation<BufferOf<S>>,
                 trace: Option<teatro::system::TraceContext>,
             ) -> Continue<S> {
-                Box::new(move |silo: &'static S, outcome: Result<crate::host::Reply, teatro::CallError>, owed: Owed<S>| {
-                    let reply = outcome
-                        .ok()
-                        .and_then(|reply| reply.0.downcast::<Encoded<BufferOf<S>>>().ok())
-                        .map(|encoded| encoded.0);
+                Box::new(move |silo: &'static S, outcome: Result<crate::host::Reply, CallError>, owed: Owed<S>| {
+                    let reply = encoded::<S>(outcome);
                     let frame = outcome_frame::<S>(continuation, reply, trace);
                     let _ingress_full = route_for(silo, frame, Sink::owing(owed));
                 })
@@ -927,13 +932,10 @@ macro_rules! flavor {
                 fn proceed(
                     self: Box<Self>,
                     silo: &'static S,
-                    outcome: Result<crate::host::Reply, teatro::CallError>,
+                    outcome: Result<crate::host::Reply, CallError>,
                     owed: Owed<S>,
                 ) {
-                    let reply = outcome
-                        .ok()
-                        .and_then(|reply| reply.0.downcast::<Encoded<BufferOf<S>>>().ok())
-                        .map(|encoded| encoded.0);
+                    let reply = encoded::<S>(outcome);
                     let Self { peer, id, header } = *self;
                     let frame = answer_frame::<S>(header, id, reply);
                     let _spawner_full = spawn_detached(silo, send_frame(silo, peer, frame, Sink::owing(owed)));
@@ -1105,9 +1107,9 @@ macro_rules! flavor {
                     (
                         Kind::Send
                         | Kind::Reply(_)
-                        | Kind::NoReply(_)
+                        | Kind::NoReply(..)
                         | Kind::Outcome
-                        | Kind::NoOutcome
+                        | Kind::NoOutcome(_)
                         | Kind::Moved,
                         _,
                     ) => Sink::ignore(),
@@ -1139,15 +1141,15 @@ macro_rules! flavor {
                         I::decode_outcome(codec, header.message, to.context.as_ref(), Ok(payload))
                             .map(crate::host::Mail::<I, S>::from)
                     }
-                    (Kind::NoOutcome, Some(to)) => {
-                        I::decode_outcome(codec, header.message, to.context.as_ref(), Err(teatro::CallError::NoReply))
+                    (Kind::NoOutcome(error), Some(to)) => {
+                        I::decode_outcome(codec, header.message, to.context.as_ref(), Err(error))
                             .map(crate::host::Mail::<I, S>::from)
                     }
                     (
                         Kind::Outcome
-                        | Kind::NoOutcome
+                        | Kind::NoOutcome(_)
                         | Kind::Reply(_)
-                        | Kind::NoReply(_)
+                        | Kind::NoReply(..)
                         | Kind::Moved,
                         _,
                     ) => return None,
@@ -2003,8 +2005,8 @@ macro_rules! flavor {
                 ) {
                     let answer = match frame.header.kind {
                         Kind::Reply(id) => Answer { id, reply: Ok(frame.payload) },
-                        Kind::NoReply(id) => Answer { id, reply: Err(teatro::CallError::NoReply) },
-                        Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome => {
+                        Kind::NoReply(id, error) => Answer { id, reply: Err(error) },
+                        Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome(_) => {
                             let header = frame.header;
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                             let continuation = frame.continuation.clone();
@@ -2014,7 +2016,7 @@ macro_rules! flavor {
                             let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt, attempt, held.clone())), None),
-                                    (None, Kind::Send | Kind::Outcome | Kind::NoOutcome) => {
+                                    (None, Kind::Send | Kind::Outcome | Kind::NoOutcome(_)) => {
                                         let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, (attempt, draining), held.clone()));
                                         (Some(start(silo, relaying)), None)
                                     }
@@ -2026,7 +2028,7 @@ macro_rules! flavor {
                                         None,
                                         Kind::Call(_)
                                         | Kind::Reply(_)
-                                        | Kind::NoReply(_)
+                                        | Kind::NoReply(..)
                                         | Kind::Moved,
                                     ) => (None, Some(receipt)),
                                 };
@@ -2042,25 +2044,25 @@ macro_rules! flavor {
                             }
                             match (header.kind, continuation) {
                                 (Kind::Call(id), _) if silo.network().is_some_and(|network| network.me == origin) => {
-                                    file(silo, Answer { id, reply: Err(teatro::CallError::NoReply) }).await;
+                                    file(silo, Answer { id, reply: Err(CallError::NoReply) }).await;
                                 }
                                 (Kind::Call(id), _) => {
-                                    let refusal = answer_frame::<S>(header, id, None);
+                                    let refusal = answer_frame::<S>(header, id, Err(CallError::NoReply));
                                     let answering = send_frame(silo, origin, refusal, Sink::owing(Owed::to(held)));
                                     if let Err(answering) = try_spawn_detached(silo, answering) {
                                         answering.await;
                                     }
                                 }
                                 (Kind::Send, Some(continuation)) => {
-                                    let none = outcome_frame::<S>(continuation, None, header.trace);
+                                    let none = outcome_frame::<S>(continuation, Err(CallError::NoReply), header.trace);
                                     let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held)));
                                 }
                                 (
                                     Kind::Send
                                     | Kind::Reply(_)
-                                    | Kind::NoReply(_)
+                                    | Kind::NoReply(..)
                                     | Kind::Outcome
-                                    | Kind::NoOutcome
+                                    | Kind::NoOutcome(_)
                                     | Kind::Moved,
                                     _,
                                 ) => {}

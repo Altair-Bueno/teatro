@@ -10,6 +10,7 @@ use criterion::Criterion;
 use criterion::Throughput;
 use serde::Deserialize;
 use serde::Serialize;
+use teatro::CallError;
 use teatro::Message;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
@@ -144,7 +145,7 @@ fn codec(criterion: &mut Criterion, config: &BenchConfig) {
     group.throughput(Throughput::Elements(1));
     let frame = frame_of(&[7], 32);
     group.bench_function("frame/no_reply", |bencher| {
-        bencher.iter(|| Wire::no_reply(black_box(frame.header), 9, Vec::new()));
+        bencher.iter(|| Wire::no_reply(black_box(frame.header), 9, CallError::NoReply, Vec::new()));
     });
     group.bench_function("frame/moved", |bencher| {
         bencher.iter(|| Wire::moved(black_box(frame.header), vec![7], Vec::new(), 2));

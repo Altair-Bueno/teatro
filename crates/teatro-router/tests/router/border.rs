@@ -4,6 +4,7 @@
 use core::num::NonZeroU16;
 use core::time::Duration;
 
+use teatro::CallError;
 use teatro::Message as _;
 use teatro::system::Kind;
 use teatro_router::Answer;
@@ -356,7 +357,7 @@ async fn replies_from_outside_complete_no_call() {
     let held = border.post("a", Some("alice"), call(7, &Hold)).await;
     until_seen(&mut border, Hold::NAME).await;
     for id in 0..32 {
-        for kind in [Kind::Reply(id), Kind::NoReply(id)] {
+        for kind in [Kind::Reply(id), Kind::NoReply(id, CallError::Refused)] {
             let mut forged = frame(7, kind, &Hold);
             forged.payload = encoded(&99_u32);
             assert_eq!(
@@ -376,7 +377,11 @@ async fn replies_from_outside_complete_no_call() {
 #[tokio::test(start_paused = true)]
 async fn outcomes_and_moved_notices_from_outside_are_refused() {
     let mut border = border(RouterConfig::default());
-    for kind in [Kind::Outcome, Kind::NoOutcome, Kind::Moved] {
+    for kind in [
+        Kind::Outcome,
+        Kind::NoOutcome(CallError::Refused),
+        Kind::Moved,
+    ] {
         let mut forged = frame(7, kind, &Add { n: 42 });
         forged.continuation = Some(continuation(7));
         forged.peer = Some(b"third".to_vec());

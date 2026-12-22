@@ -9,6 +9,7 @@ use core::future::Future;
 use bytes::Bytes;
 use sha2::Digest as _;
 use sha2::Sha256;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::system::Continuation;
 use teatro::system::Frame;
@@ -124,9 +125,12 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// | a reply, or that there is none | the same |
 /// | a one-way message was taken | nothing more |
 /// | [`Refusal::Draining`] | it looks the grain up again and sends the message there, until its time runs out: another border may take it |
-/// | any other [`Refusal`], or a call [undelivered](Answer::Undelivered) | the call [was refused](teatro::CallError::Refused), or the one-way message is reported [refused](teatro::system::Loss::Refused): it never ran, and is not sent again |
-/// | anything but a reply, and [`Refusal::Draining`], for a `call_into` | the grain that waits for the outcome gets a failed one |
-/// | a one-way message undelivered | it is reported [lost](teatro::system::Loss::Lost), since it may still arrive |
+/// | any other [`Refusal`], or [`Answer::Undelivered`] | the call, or the outcome of a `call_into`, [was refused](teatro::CallError::Refused), and a one-way message is reported [refused](teatro::system::Loss::Refused): it never ran, and is not sent again |
+/// | [`Answer::NoReply`] | the call, or the outcome of a `call_into`, has [no reply](teatro::CallError::NoReply), and a one-way message is reported [lost](teatro::system::Loss::Lost): it may have run |
+///
+/// The peer's silo believes the border in this, as it does whoever hosts a
+/// grain: a border that says that a call was refused although it ran has its
+/// caller make it again.
 ///
 /// The caller cannot tell one refusal from another. Its silo's link logs which
 /// it was, in one word, except for a `call_into`, whose refusal the border
@@ -134,9 +138,9 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 ///
 /// The request of a `call_into` has no limit of its own at the peer's silo,
 /// so that an outcome made after the message's time to live still finds its
-/// way. A connection that breaks, or a status that is not the router's, ends
-/// without an outcome: the grain hears nothing, and the peer silo's
-/// [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
+/// way. When a connection breaks, or a status is not the router's, the grain
+/// hears that there is [no reply](teatro::CallError::NoReply), and the peer
+/// silo's [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
 /// message. When the peer's silo itself drains and stops while the request is
 /// open, nobody hears: its drain does not wait for the request, may report
 /// that it was clean, and the outcome is lost. A border that never answers
@@ -287,9 +291,9 @@ impl Waits {
             Kind::Send if frame.continuation.is_some() => Self::Outcome,
             Kind::Send
             | Kind::Reply(_)
-            | Kind::NoReply(_)
+            | Kind::NoReply(..)
             | Kind::Outcome
-            | Kind::NoOutcome
+            | Kind::NoOutcome(_)
             | Kind::Moved => Self::Taken,
         }
     }
@@ -346,15 +350,21 @@ fn verdict(
     match (waits, answer) {
         (_, Some(Answer::Refused(Refusal::Draining))) => Err(NotTaken::Draining),
         (Waits::Outcome, Some(Answer::Replied(reply))) => answered(Kind::Outcome, reply),
-        // A grain waits for the outcome, and nobody else would tell it that
-        // there is none.
-        (Waits::Outcome, _) => answered(Kind::NoOutcome, Vec::new()),
+        // A grain waits for the outcome: it hears here why there is none.
+        (Waits::Outcome, Some(Answer::Refused(_) | Answer::Undelivered)) => {
+            answered(Kind::NoOutcome(CallError::Refused), Vec::new())
+        }
+        (Waits::Outcome, Some(Answer::Taken | Answer::NoReply) | None) => {
+            answered(Kind::NoOutcome(CallError::NoReply), Vec::new())
+        }
         (_, Some(Answer::Refused(refusal))) => Err(NotTaken::Refused(word(refusal))),
+        (_, Some(Answer::Undelivered)) => Err(NotTaken::Refused("undelivered")),
         (Waits::Reply(id), Some(Answer::Replied(reply))) => answered(Kind::Reply(id), reply),
-        (Waits::Reply(id), Some(Answer::NoReply) | None) => answered(Kind::NoReply(id), Vec::new()),
-        (Waits::Reply(_), Some(Answer::Undelivered)) => Err(NotTaken::Refused("undelivered")),
+        (Waits::Reply(id), Some(Answer::NoReply) | None) => {
+            answered(Kind::NoReply(id, CallError::NoReply), Vec::new())
+        }
         (_, Some(Answer::Taken)) => Ok(None),
-        (Waits::Taken, _) => Err(NotTaken::Unknown),
+        (Waits::Taken, Some(Answer::Replied(_) | Answer::NoReply) | None) => Err(NotTaken::Unknown),
     }
 }
 

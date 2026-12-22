@@ -20,13 +20,17 @@ pub enum Kind {
     Call(u64),
     /// The reply to the call with this correlation id.
     Reply(u64),
-    /// The call with this correlation id produced no reply.
-    NoReply(u64),
+    /// The call with this correlation id produced no reply, and why:
+    /// whether it may have run.
+    NoReply(
+        u64,
+        #[cfg_attr(feature = "serde", serde(with = "crate::call_error"))] CallError,
+    ),
     /// The reply to a call, delivered to the frame's [`Continuation`].
     Outcome,
     /// A call whose outcome goes to the frame's [`Continuation`] produced no
-    /// reply.
-    NoOutcome,
+    /// reply, and why: whether it may have run.
+    NoOutcome(#[cfg_attr(feature = "serde", serde(with = "crate::call_error"))] CallError),
     /// The grain the frame names lives on the silo in [`Frame::peer`]:
     /// the receiver's view of it was stale.
     Moved,
@@ -158,15 +162,15 @@ impl<B, P> Frame<B, P> {
     }
 
     /// The answer to the call `id` made with `header` that no reply will
-    /// come. `empty` is an empty buffer.
+    /// come, for `error`. `empty` is an empty buffer.
     #[must_use]
-    pub fn no_reply(header: Header, id: u64, empty: B) -> Self
+    pub fn no_reply(header: Header, id: u64, error: CallError, empty: B) -> Self
     where
         B: Clone,
     {
         Self {
             header: Header {
-                kind: Kind::NoReply(id),
+                kind: Kind::NoReply(id, error),
                 ttl: None,
                 hops: 0,
                 ..header
@@ -285,7 +289,7 @@ impl Fate {
         let header = frame.header;
         let for_grain = matches!(
             header.kind,
-            Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome
+            Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome(_)
         );
         if self == Self::Gone || (self == Self::Unknown && for_grain) {
             aftermath.forget = Some((
@@ -313,7 +317,10 @@ impl Fate {
                 }
                 None => {
                     if let Kind::Call(id) = header.kind {
-                        aftermath.unanswered = Some((origin, Frame::no_reply(header, id, empty)));
+                        aftermath.unanswered = Some((
+                            origin,
+                            Frame::no_reply(header, id, CallError::NoReply, empty),
+                        ));
                     } else {
                         aftermath.lost = Some(Undeliverable {
                             header,
@@ -329,7 +336,10 @@ impl Fate {
             if self == Self::Declined && own {
                 aftermath.refused = Some(id);
             } else {
-                aftermath.unanswered = Some((origin, Frame::no_reply(header, id, empty)));
+                aftermath.unanswered = Some((
+                    origin,
+                    Frame::no_reply(header, id, CallError::NoReply, empty),
+                ));
             }
             return aftermath;
         }
@@ -700,7 +710,7 @@ mod tests {
     #[test]
     fn calls_sent_on_that_a_peer_declined_have_no_reply() {
         let sent = frame(Kind::Call(7), None, Some(ORIGIN));
-        let no_reply = Frame::no_reply(header(Kind::Call(7), None), 7, EMPTY);
+        let no_reply = Frame::no_reply(header(Kind::Call(7), None), 7, CallError::NoReply, EMPTY);
         let expected = Aftermath {
             unanswered: Some((ORIGIN, no_reply)),
             ..Aftermath::default()
@@ -717,7 +727,8 @@ mod tests {
                 unanswered,
                 ..
             } = aftermath(Fate::Unknown, sent);
-            let no_reply = Frame::no_reply(header(Kind::Call(7), None), 7, EMPTY);
+            let no_reply =
+                Frame::no_reply(header(Kind::Call(7), None), 7, CallError::NoReply, EMPTY);
             assert_eq!((refused, unanswered), (None, Some((origin, no_reply))));
         }
     }
@@ -755,6 +766,7 @@ mod tests {
         let expected = Frame::no_reply(
             header(Kind::Call(7), Some(Duration::from_secs(1))),
             7,
+            CallError::NoReply,
             EMPTY,
         );
         assert_eq!((unanswered, retry), (Some((ORIGIN, expected)), None));
@@ -803,6 +815,7 @@ mod tests {
         let expected = Frame::no_reply(
             header(Kind::Call(7), Some(Duration::from_secs(1))),
             7,
+            CallError::NoReply,
             EMPTY,
         );
         assert_eq!((unanswered, retry), (Some((ME, expected)), None));

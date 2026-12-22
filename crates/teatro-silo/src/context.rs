@@ -386,7 +386,8 @@ where
 
 /// The frame carrying the outcome of a call to grain `reply_to` of `K`, which
 /// lives on another silo, for this silo's ingress to send on: the reply
-/// encoded with `reply`, or no outcome when it failed or cannot be encoded.
+/// encoded with `reply`, or why there is none; one that cannot be encoded is
+/// no reply.
 fn outcome_elsewhere<S, M, K, R>(
     silo: &'static S,
     reply_to: &K::Key,
@@ -402,10 +403,14 @@ where
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
     let continuation = continuation_of::<S, M, K, R>(silo, reply_to, context)?;
-    let reply = silo.network().and_then(|network| {
-        let replied = outcome.as_ref().ok()?;
-        reply(&network.codec, replied, network.frame(silo))
-    });
+    let reply = outcome
+        .as_ref()
+        .map_err(|error| *error)
+        .and_then(|replied| {
+            silo.network()
+                .and_then(|network| reply(&network.codec, replied, network.frame(silo)))
+                .ok_or(CallError::NoReply)
+        });
     let trace = crate::cluster::sender(silo);
     Some(crate::cluster::outcome_frame::<S>(
         continuation,

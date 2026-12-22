@@ -999,7 +999,7 @@ async fn an_edge_refuses_what_it_does_not_export_and_a_grain_hears_it() {
         assert_eq!(lost.loss, Loss::Refused);
         assert_eq!(cloud.call::<DepotApi, _>(7, Scrub).await, Ok(()));
         let heard = next(&mut cloud.told).await;
-        assert_eq!(heard, Told::Scrubbed(7, Err(CallError::NoReply)));
+        assert_eq!(heard, Told::Scrubbed(7, Err(CallError::Refused)));
         assert_eq!(already(&mut edge.told), []);
     })
     .await;
@@ -1147,7 +1147,7 @@ async fn a_message_does_not_go_round_between_two_domains_that_route_it_to_each_o
             let to = GrainId::<DeviceApi>::new(7);
             let sent = Client::new(cloud.silo).post_local(&to, Set { target: 2 });
             assert!(sent.await.is_ok());
-            assert_eq!(next(&mut cloud.losses).await.loss, Loss::Lost);
+            assert_eq!(next(&mut cloud.losses).await.loss, Loss::Refused);
             assert!(cloud.losses.try_recv().is_err());
             assert!(edge.losses.try_recv().is_err());
         }))
@@ -1250,7 +1250,7 @@ async fn malformed_certificates_and_frames_do_an_edge_no_harm() {
                 Refusal::NotAccepted,
             ),
             (
-                |frame| frame.header.kind = Kind::NoReply(1),
+                |frame| frame.header.kind = Kind::NoReply(1, CallError::NoReply),
                 Refusal::NotAccepted,
             ),
             (
@@ -1258,7 +1258,7 @@ async fn malformed_certificates_and_frames_do_an_edge_no_harm() {
                 Refusal::NotAccepted,
             ),
             (
-                |frame| frame.header.kind = Kind::NoOutcome,
+                |frame| frame.header.kind = Kind::NoOutcome(CallError::NoReply),
                 Refusal::NotAccepted,
             ),
             (

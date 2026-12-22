@@ -652,7 +652,7 @@ async fn calls_of_a_silo_outside_take_their_replies_from_the_answers() {
     let asked_at = Instant::now();
     let unanswered = asking(silo, 4);
     let asked = border.next().await;
-    let none = asked.carrying(Kind::NoReply(asked.call()), 0);
+    let none = asked.carrying(Kind::NoReply(asked.call(), CallError::NoReply), 0);
     asked.answer(Ok(Some(none)));
     assert_eq!(unanswered.await.unwrap(), Err(CallError::NoReply));
     assert!(
@@ -674,10 +674,10 @@ async fn an_answer_that_is_no_reply_to_its_call_completes_no_call() {
     let mut tricked = Vec::new();
     for kind in [
         Kind::Reply(awaited),
-        Kind::NoReply(awaited),
+        Kind::NoReply(awaited, CallError::Refused),
         Kind::Moved,
         Kind::Outcome,
-        Kind::NoOutcome,
+        Kind::NoOutcome(CallError::Refused),
         Kind::Send,
         Kind::Call(awaited),
     ] {
@@ -739,7 +739,7 @@ async fn the_reply_to_a_call_sent_on_for_another_silo_is_not_filed_here() {
     let told = border.next().await;
     assert_eq!(
         told.outside.frame.header.kind,
-        Kind::NoReply(own_asked.call()),
+        Kind::NoReply(own_asked.call(), CallError::NoReply),
         "the silo that made the call hears nothing"
     );
     told.answer(Ok(None));
@@ -840,7 +840,7 @@ async fn outcomes_reach_the_grain_that_waits_for_them_and_no_other() {
 
     for (kind, learnt) in [
         (Kind::Outcome, Some(Ok((5, 1)))),
-        (Kind::NoOutcome, Some(Err(()))),
+        (Kind::NoOutcome(CallError::NoReply), Some(Err(()))),
     ] {
         assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
         let asked = border.next().await;

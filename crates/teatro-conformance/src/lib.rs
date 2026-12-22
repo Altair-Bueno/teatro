@@ -6989,7 +6989,7 @@ const FLOOD: usize = 200;
 /// the silo tells its hooks of a frame it dropped. The silo ignores them.
 fn flood<B: Binding>(silo: &'static Kit<B>, _: &Undeliverable<KitPeer>) {
     for _ in 0..FLOOD {
-        let frame = add_one(0, Kind::NoReply(u64::MAX));
+        let frame = add_one(0, Kind::NoReply(u64::MAX, CallError::NoReply));
         let mut filling = pin!(Client::new(silo).receive_local(LEFT, frame));
         let _queued = filling
             .as_mut()
@@ -12474,7 +12474,7 @@ pub async fn undecodable_calls_answer_no_reply<H: Harness>(binding: H::Binding) 
     })
     .await;
     assert!(answered, "the call was never answered");
-    assert_eq!(answers, [(LEFT, Kind::NoReply(7))]);
+    assert_eq!(answers, [(LEFT, Kind::NoReply(7, CallError::Refused))]);
     assert!(
         eventually(&binding, || async {
             count(client, UNDECODABLE).await == Ok(1)
@@ -12504,8 +12504,8 @@ pub async fn hosted_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
     .await;
     assert!(answered, "{answers:?}");
     answers.sort_by_key(|&(_, kind, _)| match kind {
-        Kind::Reply(id) | Kind::NoReply(id) | Kind::Call(id) => id,
-        Kind::Send | Kind::Outcome | Kind::NoOutcome | Kind::Moved => 0,
+        Kind::Reply(id) | Kind::NoReply(id, _) | Kind::Call(id) => id,
+        Kind::Send | Kind::Outcome | Kind::NoOutcome(_) | Kind::Moved => 0,
     });
     assert_eq!(
         answers,
@@ -13784,7 +13784,8 @@ pub async fn calls_sent_on_and_then_refused_answer_their_first_sender<H: Harness
     let Some((Kind::Call(id), told)) = met else {
         unreachable!("a frame never came: {met:?}, {asked:?}");
     };
-    assert_eq!(told, Kind::NoReply(id), "what the first sender was told");
+    let refused = Kind::NoReply(id, CallError::Refused);
+    assert_eq!(told, refused, "what the first sender was told");
     assert_eq!(asked, Ok(7), "the call under the same id");
 }
 
@@ -14131,7 +14132,7 @@ pub async fn calls_refused_while_the_spawner_is_full_are_answered<H: Harness>(bi
     .await;
     drop(unhold);
     assert!(answered, "the call was never answered");
-    assert_eq!(answers, [(LEFT, Kind::NoReply(9))]);
+    assert_eq!(answers, [(LEFT, Kind::NoReply(9, CallError::Refused))]);
 }
 
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].

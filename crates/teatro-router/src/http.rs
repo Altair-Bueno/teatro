@@ -140,8 +140,8 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// | `401 Unauthorized` | no bearer token, a token refused, or a session that closed when its token expired |
 /// | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
 /// | `425 Too Early` | the request came in TLS early data, as its `Early-Data` header says |
-/// | `502 Bad Gateway` | the call produced no reply and may have run: its turn failed, the response timeout passed, or nobody knows whether it reached the grain |
-/// | `503 Service Unavailable` | the border silo drains, a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: a call never ran, so sending it again is safe; a one-way message may still arrive if the link to another silo never confirmed taking it |
+/// | `502 Bad Gateway` | the message may have run: the turn of a call failed, the response timeout passed, or nobody knows whether the message, a one-way one included, reached the grain |
+/// | `503 Service Unavailable` | the border silo drains, a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: the message never ran, so sending it again is safe |
 pub fn front<S: Front>(
     silo: &'static S,
     router: RouterConfig,

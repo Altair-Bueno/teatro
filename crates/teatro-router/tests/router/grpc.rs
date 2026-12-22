@@ -140,9 +140,9 @@ async fn a_grain_outside_hears_the_outcome_of_what_it_asked() {
     let mut gate = Gate::open(RouterConfig::default());
     let mut seven = gate.outsider(SEVEN);
     assert_eq!(seven.call_into(7, 2).await, Ok(2));
-    assert_eq!(seven.call_into(8, 2).await, Err(CallError::NoReply));
+    assert_eq!(seven.call_into(8, 2).await, Err(CallError::Refused));
     let mut stranger = gate.outsider(STRANGER);
-    assert_eq!(stranger.call_into(7, 2).await, Err(CallError::NoReply));
+    assert_eq!(stranger.call_into(7, 2).await, Err(CallError::Refused));
     assert_eq!(gate.border.seen(), [(7, Add::NAME)]);
     assert!(seven.losses.try_recv().is_err());
 }
@@ -211,7 +211,10 @@ async fn a_border_connects_to_no_address_a_peer_names() {
     });
     // Its failed outcome is for a counter, and the border refuses that too.
     seven.transmit(&gate.me, sent).await;
-    assert_eq!(seven.lost().await.header.kind, Kind::NoOutcome);
+    assert_eq!(
+        seven.lost().await.header.kind,
+        Kind::NoOutcome(CallError::Refused)
+    );
     let nobody = trap.accept().map(|(_, from)| from);
     let nobody = nobody.map_err(|error| error.kind());
     assert_eq!(nobody, Err(std::io::ErrorKind::WouldBlock));
@@ -327,9 +330,9 @@ async fn malformed_and_extreme_frames_do_no_harm() {
     let kinds = [
         Kind::Reply(0),
         Kind::Reply(u64::MAX),
-        Kind::NoReply(0),
+        Kind::NoReply(0, CallError::NoReply),
         Kind::Outcome,
-        Kind::NoOutcome,
+        Kind::NoOutcome(CallError::Refused),
         Kind::Moved,
     ];
     let mut refused: Vec<_> = kinds

@@ -42,9 +42,9 @@ impl Action {
             Kind::Call(_)
             | Kind::Send
             | Kind::Reply(_)
-            | Kind::NoReply(_)
+            | Kind::NoReply(..)
             | Kind::Outcome
-            | Kind::NoOutcome
+            | Kind::NoOutcome(_)
             | Kind::Moved => None,
         }
     }

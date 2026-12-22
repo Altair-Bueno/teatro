@@ -3,6 +3,7 @@ use core::num::NonZeroU128;
 use core::time::Duration;
 
 use bytes::Bytes;
+use teatro::CallError;
 use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
 use teatro::system::Frame;
@@ -84,22 +85,35 @@ fn kind(kind: Kind) -> (proto::Kind, u64) {
         Kind::Send => (proto::Kind::Send, 0),
         Kind::Call(id) => (proto::Kind::Call, id),
         Kind::Reply(id) => (proto::Kind::Reply, id),
-        Kind::NoReply(id) => (proto::Kind::NoReply, id),
+        Kind::NoReply(id, _) => (proto::Kind::NoReply, id),
         Kind::Outcome => (proto::Kind::Outcome, 0),
-        Kind::NoOutcome => (proto::Kind::NoOutcome, 0),
+        Kind::NoOutcome(_) => (proto::Kind::NoOutcome, 0),
         Kind::Moved => (proto::Kind::Moved, 0),
     }
 }
 
-fn unkind(kind: i32, id: u64) -> Result<Kind, Status> {
+/// Whether the call that `kind` answers was refused.
+const fn refused(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::NoReply(_, CallError::Refused) | Kind::NoOutcome(CallError::Refused)
+    )
+}
+
+fn unkind(kind: i32, id: u64, refused: bool) -> Result<Kind, Status> {
+    let error = if refused {
+        CallError::Refused
+    } else {
+        CallError::NoReply
+    };
     let kind = proto::Kind::try_from(kind).map_err(|_| Status::invalid_argument("unknown kind"))?;
     Ok(match kind {
         proto::Kind::Send => Kind::Send,
         proto::Kind::Call => Kind::Call(id),
         proto::Kind::Reply => Kind::Reply(id),
-        proto::Kind::NoReply => Kind::NoReply(id),
+        proto::Kind::NoReply => Kind::NoReply(id, error),
         proto::Kind::Outcome => Kind::Outcome,
-        proto::Kind::NoOutcome => Kind::NoOutcome,
+        proto::Kind::NoOutcome => Kind::NoOutcome(error),
         proto::Kind::Moved => Kind::Moved,
     })
 }
@@ -139,6 +153,7 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
         }),
         peer: peer.map(proto::Peer::from),
         trace: header.trace.map(proto::TraceContext::from),
+        refused: refused(header.kind),
     }
 }
 
@@ -182,7 +197,7 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
             interface: Fingerprint::from(frame.interface),
             version: version(frame.version)?,
             message: Fingerprint::from(frame.message),
-            kind: unkind(frame.kind, frame.correlation)?,
+            kind: unkind(frame.kind, frame.correlation, frame.refused)?,
             ttl: frame.ttl_nanos.map(Duration::from_nanos),
             hops: u8::try_from(frame.hops)
                 .map_err(|_| Status::invalid_argument("hops out of range"))?,
@@ -205,13 +220,13 @@ pub(crate) fn answer_to(
     answer: proto::Frame,
     me: &Peer,
 ) -> Option<Frame<Bytes, Peer>> {
-    let answered = unkind(answer.kind, answer.correlation).ok()?;
+    let answered = unkind(answer.kind, answer.correlation, answer.refused).ok()?;
     let header = sent.header;
-    let replied = match (header.kind, &sent.continuation) {
-        (Kind::Call(id), _) if answered == Kind::Reply(id) => true,
-        (Kind::Call(id), _) if answered == Kind::NoReply(id) => false,
-        (Kind::Send, Some(_)) if answered == Kind::Outcome => true,
-        (Kind::Send, Some(_)) if answered == Kind::NoOutcome => false,
+    let replied = match (header.kind, &sent.continuation, answered) {
+        (Kind::Call(id), _, Kind::Reply(of)) if of == id => true,
+        (Kind::Call(id), _, Kind::NoReply(of, _)) if of == id => false,
+        (Kind::Send, Some(_), Kind::Outcome) => true,
+        (Kind::Send, Some(_), Kind::NoOutcome(_)) => false,
         _ => return None,
     };
     let payload = if replied {
@@ -226,7 +241,7 @@ pub(crate) fn answer_to(
         ..header
     };
     Some(match sent.continuation.clone() {
-        Some(to) if header.kind == Kind::Outcome || header.kind == Kind::NoOutcome => Frame {
+        Some(to) if matches!(answered, Kind::Outcome | Kind::NoOutcome(_)) => Frame {
             header: Header {
                 interface: to.interface,
                 version: to.version,
@@ -256,6 +271,7 @@ mod tests {
 
     use bytes::Bytes;
     use prost::Message as _;
+    use teatro::CallError;
     use teatro::runtime::Fingerprint;
     use teatro::system::Continuation;
     use teatro::system::Frame;
@@ -308,14 +324,38 @@ mod tests {
             Kind::Send,
             Kind::Call(u64::MAX),
             Kind::Reply(6),
-            Kind::NoReply(7),
+            Kind::NoReply(7, CallError::Refused),
+            Kind::NoReply(7, CallError::NoReply),
             Kind::Outcome,
-            Kind::NoOutcome,
+            Kind::NoOutcome(CallError::Refused),
+            Kind::NoOutcome(CallError::NoReply),
             Kind::Moved,
         ];
         for kind in kinds {
             let sent = sent(kind, None);
             assert_eq!(across_the_wire(sent.clone()), sent);
+        }
+    }
+
+    /// Whoever leaves out that a call was refused does not say that it never
+    /// ran.
+    #[test]
+    fn answers_that_say_nothing_more_are_no_reply() {
+        for (kind, read) in [
+            (
+                Kind::NoReply(7, CallError::Refused),
+                Kind::NoReply(7, CallError::NoReply),
+            ),
+            (
+                Kind::NoOutcome(CallError::Refused),
+                Kind::NoOutcome(CallError::NoReply),
+            ),
+        ] {
+            let silent = proto::Frame {
+                refused: false,
+                ..frame(sent(kind, None))
+            };
+            assert_eq!(unframe(silent).unwrap().header.kind, read);
         }
     }
 
@@ -334,7 +374,11 @@ mod tests {
 
     #[test]
     fn frames_keep_where_the_outcome_of_their_call_goes() {
-        for kind in [Kind::Send, Kind::Outcome, Kind::NoOutcome] {
+        for kind in [
+            Kind::Send,
+            Kind::Outcome,
+            Kind::NoOutcome(CallError::Refused),
+        ] {
             let sent = Frame {
                 continuation: Some(Continuation {
                     interface: Fingerprint::from(11),
@@ -418,8 +462,12 @@ mod tests {
         assert_eq!(outcome.peer.as_ref(), Some(&me));
         assert_eq!(outcome.header.message, own.message);
         assert_eq!(outcome.payload, Bytes::from_static(b"payload"));
-        let none = answer_to(&into, answer(Kind::NoOutcome), &me).unwrap();
-        assert_eq!((none.continuation, none.payload), (Some(own), Bytes::new()));
+        for error in [CallError::Refused, CallError::NoReply] {
+            let none = answer_to(&into, answer(Kind::NoOutcome(error)), &me).unwrap();
+            assert_eq!(none.header.kind, Kind::NoOutcome(error));
+            assert_eq!(none.continuation, Some(own.clone()));
+            assert_eq!(none.payload, Bytes::new());
+        }
 
         let call = sent(Kind::Call(7), None);
         let reply = answer_to(&call, answer(Kind::Reply(7)), &me).unwrap();
@@ -428,18 +476,20 @@ mod tests {
             Kind::Send,
             Kind::Call(7),
             Kind::Reply(7),
-            Kind::NoReply(7),
+            Kind::NoReply(7, CallError::Refused),
+            Kind::NoReply(7, CallError::NoReply),
             Kind::Outcome,
-            Kind::NoOutcome,
+            Kind::NoOutcome(CallError::Refused),
+            Kind::NoOutcome(CallError::NoReply),
             Kind::Moved,
         ];
         let takes = |sent: &Frame<Bytes, Peer>| {
             let taken = |kind: &Kind| answer_to(sent, answer(*kind), &me).is_some();
             every.into_iter().filter(taken).collect::<Vec<_>>()
         };
-        assert_eq!(takes(&call), [Kind::Reply(7), Kind::NoReply(7)]);
+        assert_eq!(takes(&call), every[2..5]);
         assert_eq!(takes(&sent(Kind::Call(8), None)), []);
         assert_eq!(takes(&sent(Kind::Send, None)), []);
-        assert_eq!(takes(&into), [Kind::Outcome, Kind::NoOutcome]);
+        assert_eq!(takes(&into), every[5..8]);
     }
 }

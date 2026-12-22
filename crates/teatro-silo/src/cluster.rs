@@ -660,7 +660,7 @@ pub(crate) const fn for_grain(kind: teatro::system::Kind) -> bool {
     use teatro::system::Kind;
     matches!(
         kind,
-        Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome
+        Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome(_)
     )
 }
 
