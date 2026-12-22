@@ -56,6 +56,8 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **A stream forgets a type of subscriber only when told to, by `Delist`** (2026-12-22). Whoever retires a type sends it to each stream, and a type whose subscriber subscribes again is heard again. Rejected: forgetting a type after failed deliveries or some time unserved, and fewer attempts for a type nobody serves, since a retired type looks like one whose only silo drains, restarts or is out of reach, and its stored subscribers would lose items in silence; and the subscribers' grain delisting itself when its last subscriber leaves, since a late delist, or one sent before a save that failed, cuts off existing subscribers.
 - **Refused calls get their own error, distinct from `NoReply`** (2026-12-22). A caller must know whether retrying is safe. Whatever is uncertain is `NoReply`; see `CallError`.
 - **Call ids are a counter in the `Calls` grain** (2026-12-22). They need only be unique per caller inside a trusted domain. Rejected: random, seed-derived or snowflake ids, which complicated minting.
+- **The last parameter of the bundles follows the silo's route** (2026-12-22). `Stored<Lamp, Self>` and `TimerHosts<LampApi, Self>` are right however the grain is routed. Rejected: an alias per bundle, a second name for each to learn.
+- **`host_remote` routes are not checked against a grain** (2026-12-22). A silo that only reaches grains should not need their type. What must decode private messages is checked where it is declared (`Known::knowing`, at compile time) or refused to the caller (a timer start). See `routes!`.
 
 ## Silo identity, directories and stores
 
