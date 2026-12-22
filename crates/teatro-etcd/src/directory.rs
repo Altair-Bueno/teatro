@@ -89,6 +89,10 @@ pub enum Error {
     Timeout,
     /// The codec could not encode this silo's address.
     Encode,
+    /// Another silo with this silo's name, or with its address when it has
+    /// no name, holds the silo's presence under a lease of its own, as one
+    /// started from the same seed does.
+    Held,
 }
 
 impl fmt::Display for Error {
@@ -97,6 +101,7 @@ impl fmt::Display for Error {
             Self::Etcd(error) => write!(f, "etcd: {error}"),
             Self::Timeout => f.write_str("etcd did not answer in time"),
             Self::Encode => f.write_str("the silo address could not be encoded"),
+            Self::Held => f.write_str("another silo holds this silo's presence"),
         }
     }
 }
@@ -233,6 +238,17 @@ fn nanos(time: Duration) -> u64 {
     u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// What a try at taking the silo's presence found.
+enum Taken {
+    /// The presence key is under this lease, granted to this connect.
+    Mine(i64),
+    /// The presence key is under a lease of another silo.
+    Held,
+    /// The presence key went away between the write and the read: try
+    /// again.
+    Gone,
+}
+
 /// The silo's etcd lease, which its claims, advertisements and presence
 /// key hang from.
 #[derive(Clone)]
@@ -254,8 +270,57 @@ impl Lease {
         within(&self.timer, self.timeout, request).await
     }
 
-    /// Grant the lease and write the presence key under it. A lease that
-    /// another task granted first is taken as granted.
+    /// One try at taking the silo's presence: grant a lease whose id etcd
+    /// picks, add it to `granted`, and write the presence key under it
+    /// unless the key exists. A key under a lease in `granted` is the
+    /// silo's own, written by an earlier try of the same connect whose
+    /// answer was lost.
+    async fn take(&self, client: &mut Client, granted: &mut Vec<i64>) -> Result<Taken, Error> {
+        let fresh = self.within(client.lease_grant(self.ttl, None)).await?.id();
+        granted.push(fresh);
+        let put = PutOptions::new().with_lease(fresh);
+        let txn = Txn::new()
+            .when([Compare::create_revision(
+                self.presence.clone(),
+                CompareOp::Equal,
+                0,
+            )])
+            .and_then([TxnOp::put(
+                self.presence.clone(),
+                record(fresh, &self.me),
+                Some(put),
+            )])
+            .or_else([TxnOp::get(self.presence.clone(), None)]);
+        let response = self.within(client.txn(txn)).await?;
+        if response.succeeded() {
+            return Ok(Taken::Mine(fresh));
+        }
+        let holder = match response.op_responses().first() {
+            Some(TxnOpResponse::Get(found)) => found
+                .kvs()
+                .first()
+                .and_then(|kv| split_record(kv.value()))
+                .map(|(id, _)| id),
+            _ => None,
+        };
+        Ok(match holder {
+            Some(id) if granted.contains(&id) => Taken::Mine(id),
+            Some(_) => Taken::Held,
+            None => Taken::Gone,
+        })
+    }
+
+    /// Revoke every lease in `granted` but the one the silo keeps, as far
+    /// as etcd answers: a lease left behind holds no key, and expires.
+    async fn release(&self, client: &mut Client, granted: &[i64], kept: Option<i64>) {
+        for id in granted.iter().filter(|id| Some(**id) != kept) {
+            let _revoked_or_gone = self.within(client.lease_revoke(*id)).await;
+        }
+    }
+
+    /// Grant the lease again after it ended, and write the presence key
+    /// under it. A lease that another task granted first is taken as
+    /// granted.
     async fn grant(&self, client: &mut Client) -> Result<(), Error> {
         let options = LeaseGrantOptions::new().with_id(self.id);
         let _granted_or_held = self
@@ -370,23 +435,57 @@ impl<B, P, C> fmt::Debug for EtcdDirectory<B, P, C> {
 }
 
 impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
-    /// Connect to etcd as silo `me`, grant the silo's lease and announce
-    /// its presence. The directory waits on the clock of `binding`, the one
-    /// its silo runs on. The silo's `seed` picks the lease id and spreads
-    /// lookups among the silos advertising a grain. A lease etcd already
-    /// holds is taken as it is, so that connecting again with the same seed
-    /// keeps the silo's own lease; two silos from one seed therefore share
-    /// one lease, and either leaving drops what the other holds.
+    /// Connect to etcd as silo `me`, take a lease whose id etcd picks, and
+    /// announce the silo's presence under it, unless another silo holds
+    /// that presence. The directory waits on the clock of `binding`, the
+    /// one its silo runs on. The silo's `seed` spreads lookups among the
+    /// silos advertising a grain.
     ///
-    /// With a [`name`](teatro_silo::ClusterConfig::name) that an earlier
-    /// incarnation of the silo still holds, that incarnation's lease is
-    /// revoked first, dropping its claims and advertisements.
+    /// The presence key is named after the silo's
+    /// [`name`](teatro_silo::ClusterConfig::name), or its address when it
+    /// has none. With a name that an earlier incarnation of the silo, at
+    /// another address, still holds, that incarnation's lease is revoked
+    /// first, dropping its claims and advertisements. A presence held under
+    /// a lease of another silo with the same address, as one started from
+    /// the same seed has, is never shared: connecting fails with
+    /// [`Error::Held`].
+    ///
+    /// Connecting tries up to
+    /// [`connect_attempts`](EtcdConfig::connect_attempts) times, each with
+    /// a lease of its own, and remembers the leases it was granted: a try
+    /// whose answer was lost after etcd wrote the presence key leaves the
+    /// key under one of them, and the next try keeps that lease as the
+    /// silo's own. Leases it does not keep are revoked as far as etcd
+    /// answers. A caller that calls `connect` again after it failed is
+    /// another connect, which knows none of those leases: until a presence
+    /// key an earlier call wrote expires with its lease, the new call is
+    /// refused with [`Error::Held`].
     ///
     /// # Errors
     ///
-    /// Fails if `me` cannot be encoded within the cluster's frame limit, or
-    /// etcd cannot be reached or refuses the lease.
+    /// Fails if `me` cannot be encoded within the cluster's frame limit, if
+    /// etcd cannot be reached or refuses the lease on every try, or with
+    /// [`Error::Held`] when another silo holds the presence.
     pub async fn connect<T>(
+        me: &P,
+        binding: &T,
+        codec: C,
+        seed: Seed,
+        cluster: &ClusterConfig,
+        config: &EtcdConfig,
+    ) -> Result<Self, Error>
+    where
+        C: Encode<P>,
+        T: Binding + Clone + Send + Sync,
+        T::Sleep: Send + 'static,
+    {
+        Self::connect_with(Vec::new(), me, binding, codec, seed, cluster, config).await
+    }
+
+    /// [`connect`](Self::connect), counting the leases in `granted` as
+    /// granted to earlier tries of the same connect.
+    async fn connect_with<T>(
+        mut granted: Vec<i64>,
         me: &P,
         binding: &T,
         codec: C,
@@ -418,9 +517,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .name
             .as_deref()
             .map_or_else(|| silo.clone(), |name| hex::encode(name.as_bytes()));
-        let lease = Lease {
+        let mut lease = Lease {
             client: client.clone(),
-            id: i64::try_from(seed.mix(Domain::Lease, &[]) >> 1).map_or(1, |id| id.max(1)),
+            id: 0,
             ttl: ttl_seconds(cluster.lease + cluster.renew_every + config.ttl_margin),
             timeout: config.request_timeout,
             presence: format!("{}{known_as}", keys.silos()),
@@ -428,7 +527,24 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             timer,
         };
         Box::pin(lease.supersede(&mut client)).await?;
-        Box::pin(lease.grant(&mut client)).await?;
+        let mut failed = Error::Timeout;
+        let mut taken = None;
+        for _ in 0..config.connect_attempts.max(1) {
+            match Box::pin(lease.take(&mut client, &mut granted)).await {
+                Ok(Taken::Mine(id)) => {
+                    taken = Some(id);
+                    break;
+                }
+                Ok(Taken::Held) => {
+                    failed = Error::Held;
+                    break;
+                }
+                Ok(Taken::Gone) => {}
+                Err(error) => failed = error,
+            }
+        }
+        Box::pin(lease.release(&mut client, &granted, taken)).await;
+        lease.id = taken.ok_or(failed)?;
         Ok(Self {
             lease,
             keys,

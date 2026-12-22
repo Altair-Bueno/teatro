@@ -325,5 +325,9 @@ async fn silos_from_one_seed_are_refused_a_shared_lease(#[future(awt)] etcd: Opt
     let (me, first) = cluster.connect_seeded(&cluster_config, None, seed).await;
     let _first = first.unwrap();
     let again = cluster.connect_as(me, &cluster_config, None, seed).await;
-    assert!(again.is_err(), "etcd granted one lease to two silos");
+    assert!(
+        matches!(again, Err(teatro_etcd::Error::Held)),
+        "a second silo from the same seed connected: {:?}",
+        again.map(|_| ())
+    );
 }

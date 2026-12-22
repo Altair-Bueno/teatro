@@ -63,6 +63,11 @@ pub struct EtcdConfig {
     /// the shortest wait, and twice that.
     #[builder(default = true)]
     pub retry_jitter: bool,
+    /// How many times connecting tries to take the silo's lease and
+    /// presence key, each try with a lease of its own, before it gives
+    /// up; at least once.
+    #[builder(default = 3)]
+    pub connect_attempts: u32,
 }
 
 /// A user and password etcd authenticates the directory with.

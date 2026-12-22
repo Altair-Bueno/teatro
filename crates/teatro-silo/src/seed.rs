@@ -8,7 +8,7 @@ use siphasher::sip128::Hasher128 as _;
 use siphasher::sip128::SipHasher24 as SipHasher128;
 
 /// The secret a silo derives its ids from: its incarnation, its directory
-/// session or lease, and the draws that spread its lookups and retries.
+/// session, and the draws that spread its lookups and retries.
 ///
 /// The application draws it once, before it binds a listener or opens a
 /// directory, from a source of randomness it trusts: the operating
@@ -35,8 +35,6 @@ pub enum Domain {
     Incarnation,
     /// The session a silo holds in its directory.
     Session,
-    /// The lease a silo holds in its directory.
-    Lease,
     /// The choice among the silos advertising a grain.
     Locate,
     /// The jitter of waits between attempts.
@@ -48,7 +46,6 @@ impl Domain {
         match self {
             Self::Incarnation => 2,
             Self::Session => 3,
-            Self::Lease => 4,
             Self::Locate => 5,
             Self::Pace => 6,
         }

@@ -7,10 +7,9 @@ use teatro_silo::Seed;
 
 const SEED: Seed = Seed::from_bytes([0xab; 16]);
 
-const DOMAINS: [Domain; 5] = [
+const DOMAINS: [Domain; 4] = [
     Domain::Incarnation,
     Domain::Session,
-    Domain::Lease,
     Domain::Locate,
     Domain::Pace,
 ];
