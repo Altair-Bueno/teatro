@@ -726,7 +726,7 @@ struct Waits<S: Silo> {
     activators: Vec<Asker<S>>,
     /// What the other pinned grains have queued.
     pinned: Vec<Asker<S>>,
-    /// The one-way requests on their way to other silos.
+    /// The one-way requests and outcomes on their way to other silos.
     landed: Vec<RetireHook<S>>,
     /// The end of the silo's lease, as it then holds nothing the cluster
     /// must know about.
@@ -881,8 +881,8 @@ impl<S: Silo> Boot<S> {
     }
 
     /// [`on_replied`](Self::on_replied), once pinned grains finished what
-    /// they had, to wait for the one-way requests on their way to other
-    /// silos.
+    /// they had, to wait for the one-way requests and outcomes on their way to
+    /// other silos.
     pub(crate) fn on_landed<F>(
         &mut self,
         landed: impl Fn(&'static S, Option<Duration>) -> F + 'static,
@@ -979,7 +979,8 @@ pub struct Drained {
     /// when pinned grains, pools or stateless grains had not
     /// [finished](Self::unfinished) what the drain waits for by the window,
     /// or, without one, when none of it finished for a response timeout, and
-    /// when one-way messages were still on their way to other silos.
+    /// when one-way messages, or outcomes of a
+    /// [`CallInto`](teatro::CallInto), were still on their way to other silos.
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
@@ -991,7 +992,9 @@ pub struct Drained {
     /// included, pinned grains, pools and stateless grains had accepted and
     /// not finished as the drain returned: they came after the drain counted
     /// what it waits for, or it was cut short. A stateless grain counts from
-    /// when its activation started, whatever message it waits for.
+    /// when its activation started, whatever message it waits for. An outcome
+    /// of such a call counts too while a task of the silo carries it to its
+    /// grain.
     ///
     /// They still run while the process goes on, and are lost if it stops
     /// first; the silo's [undelivered](Boot::on_undelivered) hooks do not hear
@@ -1078,30 +1081,31 @@ impl<S: Silo> Running<S> {
     /// It waits for them for the response timeout at most once the
     /// activations ended, and reports that it was
     /// [cut short](Drained::cut_short) when one did not leave by then, or
-    /// was lost since the drain began. The outcomes of calls the silo's own
-    /// grains made are not waited for.
+    /// was lost since the drain began.
     ///
     /// The drain then waits for the turns that stateless grains run for
     /// one-way messages, and after them for what pinned grains and pools run
-    /// or hold in their mailboxes, the silo's system grains included. It
-    /// counts each of the two as it gets there, and does not wait for what
-    /// comes later, such as a message one of those turns sends to another
-    /// pinned grain, but reports what is [unfinished](Drained::unfinished) as
-    /// it returns. Without a window, it waits for each of the two as long as
-    /// something it counted there, of any grain, finishes within each
-    /// response timeout, and is cut short otherwise: so ends a drain that a
-    /// turn of a pinned or stateless grain itself awaits. When the requests
-    /// before took the whole response timeout, it does not wait for any of
-    /// this.
+    /// or hold in their mailboxes, the silo's system grains included, and then
+    /// for the tasks that carry the outcomes of a
+    /// [`CallInto`](teatro::CallInto) answered on this silo to their grains,
+    /// those of the last turns it waited for included. It counts each of the
+    /// three as it gets there, and does not wait for what comes later, such as
+    /// a message one of those turns sends to another pinned grain, but reports
+    /// what is [unfinished](Drained::unfinished) as it returns. Without a
+    /// window, it waits for each of the three as long as something it counted
+    /// there, of any grain, finishes within each response timeout, and is cut
+    /// short otherwise: so ends a drain that a turn of a pinned or stateless
+    /// grain itself awaits. When the requests before took the whole response
+    /// timeout, it does not wait for any of this.
     ///
-    /// Last, it waits until the peers took the one-way messages that the
-    /// silo's links carry to them, and until what came back was sent again or
-    /// reported lost. That takes until no message is on its way to any of
-    /// these peers for a moment, within the window, or one response timeout
-    /// without one, and is skipped when the wait before was cut short. Without
-    /// a window it is skipped too, along with the waits for stateless and
-    /// pinned grains, when the requests before took the whole response
-    /// timeout, and the drain is then cut short.
+    /// Last, it waits until the peers took the one-way messages and the
+    /// outcomes that the silo's links carry to them, and until what came back
+    /// was sent again or reported lost. That takes until no message is on its
+    /// way to any of these peers for a moment, within the window, or one
+    /// response timeout without one, and is skipped when the wait before was
+    /// cut short. Without a window it is skipped too, along with the waits for
+    /// stateless and pinned grains, when the requests before took the whole
+    /// response timeout, and the drain is then cut short.
     ///
     /// Pinned and stateless grains keep running, so that the last saves
     /// reach their stores. A silo in a cluster withdraws its advertisements

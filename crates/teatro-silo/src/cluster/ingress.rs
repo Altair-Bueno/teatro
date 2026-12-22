@@ -1542,9 +1542,9 @@ macro_rules! flavor {
                     && ChannelsOf::<S>::try_recv(&mut lost).is_none()
             }
 
-            /// Wait until every one-way request that links carry was taken by
-            /// its peer, and what came back of it, to be sent again or reported
-            /// lost, was handed on by the silo's ingress: by `until`, or,
+            /// Wait until every one-way request or outcome that links carry was
+            /// taken by its peer, and what came back of it, to be sent again or
+            /// reported lost, was handed on by the silo's ingress: by `until`, or,
             /// without it, within the response timeout. Whether all that
             /// happened, which it did not when the calls grain gave no answer. A
             /// request that comes back takes to the air again, so it asks until

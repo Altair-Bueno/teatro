@@ -246,8 +246,8 @@ pub async fn silos_that_decline_a_call_give_no_outcome<H: Harness>(binding: H::B
 }
 
 /// A drain waits for the call made with `call_into` that a link carries, and
-/// once its peer declines it, for the word that it was refused to leave for
-/// the grain that waits, on another silo.
+/// once its peer declines it, until the silo of the grain that waits took the
+/// word that it was refused.
 pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
     binding: H::Binding,
 ) {
@@ -278,8 +278,13 @@ pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
     assert!(waits, "the drain did not wait for the call");
     let declined = Err(Declined::Busy);
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, declined);
+    let word = pin!(<H::Binding as Binding>::Channels::recv(&mut third));
+    let Either::Right((Some((received, taking)), drain)) = select(drain, word).await else {
+        unreachable!("the drain returned before the word left");
+    };
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taking, Ok(()));
     assert_eq!(drain.await, Drained::default());
-    let mut told = Vec::new();
+    let mut told = alloc::vec![received.frame.header.kind];
     while let Some((received, _)) = <H::Binding as Binding>::Channels::try_recv(&mut third) {
         told.push(received.frame.header.kind);
     }

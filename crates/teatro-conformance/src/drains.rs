@@ -61,6 +61,7 @@ use super::BUS;
 use super::BusApi;
 use super::Count;
 use super::CounterApi;
+use super::Get;
 use super::Harness;
 use super::Kit;
 use super::KitInbox;
@@ -71,6 +72,7 @@ use super::PoolApi;
 use super::RESPONSE_TIMEOUT;
 use super::RETIRING;
 use super::RIGHT;
+use super::Reported;
 use super::Role;
 use super::Sense;
 use super::SpawnGate;
@@ -683,8 +685,14 @@ async fn afloat<B: Binding + SpawnLocal>(
 /// Where the sender of the next one-way frame to [`RIGHT`] hears whether it
 /// was taken.
 async fn next_send<B: Binding>(right: &mut KitInbox<B>) -> Option<KitReceipt<B>> {
+    next_of::<B>(right, FrameKind::Send).await
+}
+
+/// Where the sender of the next frame of `kind` to [`RIGHT`] hears whether it
+/// was taken. Those of other kinds before it are.
+async fn next_of<B: Binding>(right: &mut KitInbox<B>, kind: FrameKind) -> Option<KitReceipt<B>> {
     while let Some((Receive { frame, .. }, receipt)) = B::Channels::recv(right).await {
-        if frame.header.kind == FrameKind::Send {
+        if frame.header.kind == kind {
             return Some(receipt);
         }
         let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
@@ -827,6 +835,83 @@ pub async fn drains_are_cut_short_when_their_time_passes_as_a_message_leaves<H: 
     assert!(never.is_some(), "the frame did not leave again");
     binding.sleep(RESPONSE_TIMEOUT * 2).await;
     assert_eq!(drain.await, cut_short(0));
+    drop(never);
+}
+
+/// The counter that answers on the silo that drains, for [`AWAY`].
+const NEAR: u32 = 732;
+
+/// Have counter [`NEAR`] answer a call whose outcome goes to counter
+/// [`AWAY`].
+async fn survey<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
+    let mut client = client;
+    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+        &mut client,
+        &GrainId::new(NEAR),
+        Get,
+        &GrainId::new(AWAY),
+        NEAR,
+    )
+    .await;
+    assert!(called.is_ok(), "the counter took no call");
+}
+
+/// An outcome that a link took holds a drain up until its peer took it. One
+/// that the peer declines as fenced while a drain waits is sent again before
+/// that drain returns, however often that happens.
+pub async fn drains_send_again_the_outcomes_peers_decline<H: Harness>(binding: H::Binding) {
+    let (client, running, mut right, _third) =
+        outbound::<H>(&binding, Capacity::from_const(8)).await;
+    survey(client).await;
+    let mut receipt = next_of::<H::Binding>(&mut right, FrameKind::Outcome).await;
+    assert!(receipt.is_some(), "no outcome left");
+    let window = DrainConfig::builder().window(Some(RETIRING)).build();
+    let drained = running.drain(window).await;
+    assert_eq!(drained, cut_short(0), "a link still carries the outcome");
+    let mut drain = pin!(running.drain(DrainConfig::default()));
+    for time in 1..=2 {
+        let Some(declined) = receipt.take() else {
+            unreachable!("the outcome left {time} times");
+        };
+        let lapse = Err(Declined::Fenced(Duration::from_millis(1)));
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&declined, lapse);
+        let again = pin!(next_of::<H::Binding>(&mut right, FrameKind::Outcome));
+        match select(drain.as_mut(), again).await {
+            Either::Left((drained, _)) => {
+                unreachable!("{drained:?} before the outcome left again, time {time}")
+            }
+            Either::Right((again, _)) => receipt = again,
+        }
+    }
+    if let Some(receipt) = receipt {
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+    }
+    assert_eq!(drain.await, Drained::default());
+}
+
+/// An outcome leaves although as many requests are on their way to its peer
+/// as may be, and another waits for a place: before a drain gives up on the
+/// request that holds the place.
+pub async fn outcomes_wait_behind_no_request_in_flight<H: Harness>(binding: H::Binding) {
+    let (client, running, mut right, _third) = outbound::<H>(&binding, Capacity::ONE).await;
+    assert_eq!(ask::<_, CounterApi, _>(client, NEAR, Add(3)).await, Ok(3));
+    let never = afloat(client, &mut right).await;
+    assert!(never.is_some(), "no frame left");
+    let away = GrainId::<CounterApi>::new(AWAY);
+    let waiting = client.post_local(&away, Add(1));
+    let answered = async {
+        survey(client).await;
+        let drain = pin!(running.drain(DrainConfig::default()));
+        let outcome = pin!(next_of::<H::Binding>(&mut right, FrameKind::Outcome));
+        match select(drain, outcome).await {
+            Either::Left((drained, _)) => {
+                unreachable!("{drained:?} while the outcome waited for a place")
+            }
+            Either::Right((outcome, _)) => outcome.is_some(),
+        }
+    };
+    let (_given_up, left) = join(waiting, answered).await;
+    assert!(left, "no outcome left");
     drop(never);
 }
 

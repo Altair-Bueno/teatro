@@ -177,7 +177,7 @@ macro_rules! delivery {
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
                 Awaits, Board, BufferOf, CodecOf, Decoder, Expect, Forget, Loss, PeerOf, Reach,
-                Sends, boards, calls, encode, encode_mail, links, routed,
+                Sends, boards, calls, encode, encode_mail, is_outcome, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
             use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Resolved, Sink, Target, recv_within};
@@ -1028,9 +1028,10 @@ macro_rules! delivery {
             }
 
             /// Take a place among the requests on their way to `peer`,
-            /// waiting while too many are, until `until`. `None` when no
-            /// place came in time.
-            pub(crate) async fn board<S>(silo: &'static S, peer: PeerOf<S>, until: Duration) -> Option<Place<S>>
+            /// waiting while too many are, until `until`: for an `outcome`,
+            /// only while no more may be out at all. `None` when no place came
+            /// in time.
+            async fn board<S>(silo: &'static S, peer: PeerOf<S>, outcome: bool, until: Duration) -> Option<Place<S>>
             where
                 S: Silo,
                 $($remote)*
@@ -1041,7 +1042,7 @@ macro_rules! delivery {
                     silo,
                     calls::<S>,
                     (),
-                    Board::<S> { peer, grant },
+                    Board::<S> { peer, outcome, grant },
                     Some(until),
                     |key, msg| Envelope::internal(key, msg.into()),
                 )
@@ -1069,12 +1070,12 @@ macro_rules! delivery {
             }
 
             /// Hand `frame` to the link to `peer` and wait until it took or
-            /// refused it, or until `until`: first, for a request, until
-            /// fewer requests than the silo allows are on their way to
-            /// `peer`, then until the link has room for it; then for the
-            /// link's answer, until `ends`, when the caller who awaits the
-            /// frame's outcome stops waiting, or for the response timeout
-            /// without one. The link may still take the frame after that.
+            /// refused it, or until `until`: first, for a one-way request or an
+            /// outcome, until it has a place among those on their way to
+            /// `peer`, then until the link has room for it; then for the link's
+            /// answer, until `ends`, when the caller who awaits the frame's
+            /// outcome stops waiting, or for the response timeout without one.
+            /// The link may still take the frame after that.
             pub(crate) async fn hand<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -1088,7 +1089,7 @@ macro_rules! delivery {
                 $($remote)*
             {
                 let place = if boards(silo, frame.header.kind) {
-                    let Some(place) = board(silo, peer.clone(), until).await else {
+                    let Some(place) = board(silo, peer.clone(), is_outcome(frame.header.kind), until).await else {
                         return Handed::Busy;
                     };
                     Some(place)

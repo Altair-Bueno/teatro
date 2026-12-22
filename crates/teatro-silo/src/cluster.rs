@@ -645,13 +645,19 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
 }
 
 /// Whether a frame of `kind` that `silo` sends takes a place among the
-/// requests on their way to its peer: one-way requests always do, as a drain
-/// waits for their places; calls never, as a peer with no room refuses them
-/// at once; answers never, so that no answer waits behind the requests a
-/// grain awaiting it holds up.
+/// requests on their way to its peer: one-way requests and outcomes always do,
+/// as a drain waits for their places, an [outcome](is_outcome) without waiting
+/// for one; calls never, as a peer with no room refuses them at once; replies
+/// never, as no silo sends one again.
 pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
     use teatro::system::Kind;
-    matches!(kind, Kind::Send) && silo.network().is_some()
+    (matches!(kind, Kind::Send) || is_outcome(kind)) && silo.network().is_some()
+}
+
+/// Whether a frame of `kind` carries the outcome of a request to a grain.
+pub(crate) const fn is_outcome(kind: teatro::system::Kind) -> bool {
+    use teatro::system::Kind;
+    matches!(kind, Kind::Outcome | Kind::NoOutcome(_))
 }
 
 /// Whether a frame of `kind` is for a grain, rather than an answer to the
