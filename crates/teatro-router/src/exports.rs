@@ -176,6 +176,10 @@ pub struct Exported {
 ///
 /// Only messages that may cross silos can be exported: `#[local]` messages
 /// and capabilities never can.
+///
+/// A codec runs in the task that proxies one message, never in the turn of a
+/// session shard. So one that panics on what a peer sent costs that message
+/// alone: its peer gets no reply, and its session goes on.
 pub struct Exports<S: Silo> {
     proxies: HashMap<(Fingerprint, Fingerprint, Action), Proxy<S>>,
     names: HashMap<(&'static str, &'static str), Exported>,

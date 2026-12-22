@@ -23,6 +23,7 @@ use crate::plugs::Steered;
 use crate::plugs::alice;
 use crate::plugs::table;
 use crate::silo::Add;
+use crate::silo::Breaks;
 use crate::silo::Get;
 use crate::silo::Hold;
 use crate::silo::Reset;
@@ -544,16 +545,57 @@ async fn one_session_cannot_take_the_room_of_another() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_message_whose_task_panicked_gives_its_place_back() {
-    let pending = Capacity::from_const(1);
-    let config = RouterConfig::builder().pending_per_session(pending).build();
-    let mut border = start_breaking(config, |boot| {
+/// [`border`], with some exports in a codec that panics on `breaks`.
+fn breaking(router: RouterConfig, breaks: Breaks) -> Started {
+    start_breaking(router, breaks, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), table()),
             shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
         )
-    });
+    })
+}
+
+/// Decode a key or a message with a codec that panics, for a call and for a
+/// one-way message, then go on with the peer's session and with another one
+/// of the same shard. Neither presents credentials again, so neither could
+/// be opened anew.
+#[tokio::test(start_paused = true)]
+async fn a_codec_that_panics_on_decoding_costs_only_its_message() {
+    let get = || call(7, &Get);
+    let config = RouterConfig::builder()
+        .session_shards(NonZeroU16::MIN)
+        .pending_per_session(Capacity::ONE)
+        .build();
+    for breaks in [Breaks::Key, Breaks::Message] {
+        for broken in [call(7, &Reset), frame(7, Kind::Send, &Add { n: 1 })] {
+            let border = breaking(config, breaks);
+            for (session, token) in [("a", "alice"), ("b", "bob")] {
+                assert_eq!(
+                    border.submit(session, Some(token), get()).await,
+                    Some(replied(&0_u32))
+                );
+            }
+            assert_eq!(
+                border.submit("a", None, broken).await,
+                None,
+                "a message that could not be decoded was answered"
+            );
+            for session in ["a", "b"] {
+                assert_eq!(
+                    border.submit(session, None, get()).await,
+                    Some(replied(&0_u32)),
+                    "the session {session} did not go on after {breaks:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_whose_task_panicked_gives_its_place_back() {
+    let pending = Capacity::from_const(1);
+    let config = RouterConfig::builder().pending_per_session(pending).build();
+    let mut border = breaking(config, Breaks::Reply);
     assert_eq!(
         border.submit("a", Some("alice"), call(7, &Reset)).await,
         None,

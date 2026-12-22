@@ -309,43 +309,27 @@ route!(
     SessionsApi<TokioChannels> => sessions,
 );
 
-/// Holds the turn of a shard; dropping it lets the turn go on.
-pub(crate) type Stall = std::sync::mpsc::Sender<Infallible>;
+/// What a [`Breaking`] codec panics on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Breaks {
+    /// Decoding a key.
+    Key,
+    /// Decoding a message.
+    Message,
+    /// Encoding a reply.
+    Reply,
+}
 
-/// A codec that blocks whoever decodes a [`Reset`] until the test, which it
-/// hands a [`Stall`], lets go of that. A shard decodes what it proxies in
-/// its own turn.
+/// A codec that panics.
 #[derive(Debug, Clone)]
-struct Stalling(mpsc::UnboundedSender<Stall>);
+struct Breaking(Breaks);
 
-impl Codec for Stalling {
-    type Error = <Postcard as Codec>::Error;
-}
-
-impl Decode<u32> for Stalling {
-    fn decode(&self, bytes: &[u8]) -> Result<u32, Self::Error> {
-        Postcard.decode(bytes)
+impl Breaking {
+    fn at(&self, step: Breaks) {
+        let step = if self.0 == step { Err(step) } else { Ok(()) };
+        step.unwrap();
     }
 }
-
-impl Decode<Reset> for Stalling {
-    fn decode(&self, bytes: &[u8]) -> Result<Reset, Self::Error> {
-        let (stall, stalled) = std::sync::mpsc::channel();
-        let _test_gone = self.0.send(stall);
-        let _let_go = stalled.recv();
-        Postcard.decode(bytes)
-    }
-}
-
-impl Encode<()> for Stalling {
-    fn encode(&self, value: &(), buf: &mut [u8]) -> Result<usize, Self::Error> {
-        Postcard.encode(value, buf)
-    }
-}
-
-/// A codec that panics when it encodes the reply to a [`Reset`].
-#[derive(Debug, Clone)]
-struct Breaking;
 
 impl Codec for Breaking {
     type Error = <Postcard as Codec>::Error;
@@ -353,20 +337,29 @@ impl Codec for Breaking {
 
 impl Decode<u32> for Breaking {
     fn decode(&self, bytes: &[u8]) -> Result<u32, Self::Error> {
+        self.at(Breaks::Key);
+        Postcard.decode(bytes)
+    }
+}
+
+impl Decode<Add> for Breaking {
+    fn decode(&self, bytes: &[u8]) -> Result<Add, Self::Error> {
+        self.at(Breaks::Message);
         Postcard.decode(bytes)
     }
 }
 
 impl Decode<Reset> for Breaking {
     fn decode(&self, bytes: &[u8]) -> Result<Reset, Self::Error> {
+        self.at(Breaks::Message);
         Postcard.decode(bytes)
     }
 }
 
 impl Encode<()> for Breaking {
-    fn encode(&self, (): &(), _: &mut [u8]) -> Result<usize, Self::Error> {
-        let nothing: Result<usize, _> = Postcard.decode(&[]);
-        Ok(nothing.unwrap())
+    fn encode(&self, value: &(), buf: &mut [u8]) -> Result<usize, Self::Error> {
+        self.at(Breaks::Reply);
+        Postcard.encode(value, buf)
     }
 }
 
@@ -434,6 +427,18 @@ impl Started {
         frame: OutsideFrame,
     ) -> <TokioChannels as Channels>::Receiver<Answer> {
         let (answer, answered) = TokioChannels::channel(Capacity::ONE);
+        self.post_for(session, credentials, frame, answer).await;
+        answered
+    }
+
+    /// [`post_as`](Self::post_as), to be answered on `answer`.
+    pub(crate) async fn post_for(
+        &self,
+        session: &str,
+        credentials: Option<Credentials>,
+        frame: OutsideFrame,
+        answer: <TokioChannels as Channels>::Sender<Answer>,
+    ) {
         let session = SessionKey(session.as_bytes().to_vec());
         let shard = shard_of(&session, self.silo.router.session_shards);
         let inbound = Inbound::<TokioChannels> {
@@ -446,7 +451,6 @@ impl Started {
             .post(&GrainId::<SessionsApi<TokioChannels>>::new(shard), inbound)
             .await;
         assert!(posted.is_ok(), "the shard took no frame");
-        answered
     }
 
     /// Refresh the session `session` with `token`.
@@ -531,10 +535,11 @@ pub(crate) fn start_with(
     start_on(router, hosting, exports(), plugs)
 }
 
-/// [`start`], also exporting `reset` in a codec that panics when it encodes
-/// the reply.
+/// [`start`], but calls of `reset` and one-way `add` are exported in a codec
+/// that panics on what `breaks` says.
 pub(crate) fn start_breaking(
     router: RouterConfig,
+    breaks: Breaks,
     plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
 ) -> Started {
     let hosting = Hosting {
@@ -542,35 +547,26 @@ pub(crate) fn start_breaking(
         shards: HostConfig::default(),
         still: None,
     };
-    let exports = exports().call::<CounterApi, Reset, _>(Breaking);
+    let exports = exports()
+        .call::<CounterApi, Reset, _>(Breaking(breaks))
+        .send::<CounterApi, Add, _>(Breaking(breaks));
     start_on(router, hosting, exports, plugs)
 }
 
-/// What a test steers of a border whose clock stands still.
-pub(crate) struct Steering {
-    /// Every wait of the border.
-    pub(crate) waits: mpsc::UnboundedReceiver<Wait>,
-    /// A [`Stall`] for every `reset` a shard decodes.
-    pub(crate) stalls: mpsc::UnboundedReceiver<Stall>,
-}
-
 /// [`start`], with the shards hosted with `hosted`, on a clock that stands
-/// still, and exporting `reset` in a codec that stalls the shard's turn.
+/// still, and with every wait of the border.
 pub(crate) fn start_still(
     router: RouterConfig,
     hosted: HostConfig,
     plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
-) -> (Started, Steering) {
+) -> (Started, mpsc::UnboundedReceiver<Wait>) {
     let (wait, waits) = mpsc::unbounded_channel();
-    let (stall, stalls) = mpsc::unbounded_channel();
     let hosting = Hosting {
         counters: HostConfig::default(),
         shards: hosted,
         still: Some(wait),
     };
-    let exports = exports().call::<CounterApi, Reset, _>(Stalling(stall));
-    let border = start_on(router, hosting, exports, plugs);
-    (border, Steering { waits, stalls })
+    (start_on(router, hosting, exports(), plugs), waits)
 }
 
 /// How a border hosts its grains, and on which clock.

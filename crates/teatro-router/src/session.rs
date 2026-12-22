@@ -1091,22 +1091,24 @@ where
         if !room(pending, session.pending.len()) {
             return held.answer(Answer::Refused(Refusal::Busy));
         }
-        let Some(proxied) =
-            self.shard
-                .exports
-                .proxy(self.silo, used, &held.frame.key, &held.frame.payload, size)
-        else {
-            return held.answer(Answer::Refused(Refusal::Denied));
-        };
         session.pending.insert(call);
+        let Held { frame, answer } = held;
         let admitted = Admitted {
             place: Some((self.reporter(), key.clone(), call)),
-            answer: held.answer,
+            answer,
         };
-        let _refused_task_settles =
-            self.spawn(Box::pin(
-                async move { admitted.answer(proxied.await).await },
-            ));
+        let (silo, exports) = (self.silo, Arc::clone(&self.shard.exports));
+        let _refused_task_settles = self.spawn(Box::pin(async move {
+            // Not in the shard's turn: a codec that panics there would end
+            // the shard with all its sessions.
+            let proxied = exports.proxy(silo, used, &frame.key, &frame.payload, size);
+            drop((exports, frame));
+            let answered = match proxied {
+                Some(proxied) => proxied.await,
+                None => Answer::Refused(Refusal::Denied),
+            };
+            admitted.answer(answered).await;
+        }));
     }
 
     fn settled(&mut self, key: &SessionKey, call: u64) {

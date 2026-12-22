@@ -2,8 +2,8 @@
 //! holds one message, stays full until their posts gave up.
 //!
 //! The border's clock stands still, so a post gives up exactly when the
-//! test lets its wait lapse, and a shard's turn lasts as long as the test
-//! holds its [`Stall`].
+//! test lets its wait lapse. A shard's turn lasts as long as the test holds
+//! its [`Stall`]: the turn answers a [`Slow`] peer.
 
 use alloc::sync::Arc;
 use alloc::task::Wake;
@@ -43,10 +43,7 @@ use crate::plugs::alice;
 use crate::silo::Add;
 use crate::silo::Get;
 use crate::silo::Hold;
-use crate::silo::Reset;
-use crate::silo::Stall;
 use crate::silo::Started;
-use crate::silo::Steering;
 use crate::silo::Wait;
 use crate::silo::call;
 use crate::silo::recv;
@@ -110,11 +107,42 @@ impl<C: Send> Query<Decide, C> for Permitting {
     }
 }
 
+/// Holds up whoever answered a [`Slow`] peer, until dropped.
+type Stall = std::sync::mpsc::Sender<Infallible>;
+
+/// A peer that holds up whoever hands it something, until the test, which
+/// it hands a [`Stall`], lets go of that.
+struct Slow(mpsc::UnboundedSender<Stall>);
+
+impl Wake for Slow {
+    fn wake(self: Arc<Self>) {
+        let (stall, stalled) = std::sync::mpsc::channel();
+        let _test_gone = self.0.send(stall);
+        let _let_go = stalled.recv();
+    }
+}
+
+/// Make the peer waiting for `answered` a [`Slow`] one, which hands its
+/// [`Stall`] to the channel returned.
+fn slow_down(
+    answered: &mut <TokioChannels as Channels>::Receiver<Answer>,
+) -> mpsc::UnboundedReceiver<Stall> {
+    let (slow, stalls) = mpsc::unbounded_channel();
+    let slow = Waker::from(Arc::new(Slow(slow)));
+    let polled = answered.poll_recv(&mut Context::from_waker(&slow));
+    assert!(
+        polled.is_pending(),
+        "the answer came before the test let it"
+    );
+    stalls
+}
+
 /// A border of one shard, whose mailbox holds one message, and whose
 /// sessions admit one message at a time.
 struct Cramped {
     border: Started,
-    steering: Steering,
+    /// Every wait of the border.
+    waits: mpsc::UnboundedReceiver<Wait>,
     /// Authentications the test answers.
     who: mpsc::UnboundedReceiver<oneshot::Sender<Result<Subject, Refused>>>,
     /// Decisions the test answers.
@@ -144,7 +172,7 @@ impl Stuck {
 
 impl Cramped {
     /// Start the border, with the session `"s"` open and `get` and `hold`
-    /// decided for it, and the session [`stick`](Self::stick) uses.
+    /// decided for it.
     async fn start() -> Self {
         let (asked, who) = mpsc::unbounded_channel();
         let (decide, may) = mpsc::unbounded_channel();
@@ -153,23 +181,19 @@ impl Cramped {
             .pending_per_session(Capacity::ONE)
             .build();
         let hosted = HostConfig::builder().mailbox(Capacity::ONE).build();
-        let (border, steering) = start_still(router, hosted, |boot| {
+        let (border, waits) = start_still(router, hosted, |boot| {
             (
                 shared::pin_all(boot, HostConfig::default(), Known(asked)),
                 shared::pin_all(boot, HostConfig::default(), Permitting(decide)),
             )
         });
-        let mut cramped = Self {
+        let cramped = Self {
             tasks: tasks(),
             border,
-            steering,
+            waits,
             who,
             may,
         };
-        let stall = cramped.border.post("stall", Some("any"), call(7, &Reset));
-        let stall = stall.await;
-        drop(cramped.steering.stalls.recv().await.unwrap());
-        assert_eq!(recv(stall).await, Some(replied(&())));
         assert_eq!(cramped.get().await, Some(replied(&0_u32)));
         cramped.settled().await;
         assert!(cramped.border.gate.send(1).is_ok());
@@ -202,7 +226,7 @@ impl Cramped {
     async fn waiting(&mut self) -> Wait {
         let timeout = self.border.silo.config().response_timeout;
         loop {
-            let mut wait = self.steering.waits.recv().await.unwrap();
+            let mut wait = self.waits.recv().await.unwrap();
             if wait.wanted == timeout && !wait.is_over() {
                 return wait;
             }
@@ -210,9 +234,12 @@ impl Cramped {
     }
 
     /// Hold the shard in a turn, and fill its mailbox.
-    async fn stick(&mut self) -> Stuck {
-        let _reply = self.border.post("stall", None, call(7, &Reset)).await;
-        let stall = self.steering.stalls.recv().await.unwrap();
+    async fn stick(&self) -> Stuck {
+        let (answer, mut answered) = TokioChannels::channel(Capacity::ONE);
+        let mut stalls = slow_down(&mut answered);
+        let get = call(7, &Get);
+        self.border.post_for("nobody", None, get, answer).await;
+        let stall = stalls.recv().await.unwrap();
         let next = self.border.post("nobody", None, call(7, &Get)).await;
         Stuck { stall, next }
     }
@@ -251,29 +278,12 @@ async fn an_answered_message_gives_its_place_back() {
     );
 }
 
-/// A peer that holds up whoever hands it something, until the test, which
-/// it hands a [`Stall`], lets go of that.
-struct Slow(mpsc::UnboundedSender<Stall>);
-
-impl Wake for Slow {
-    fn wake(self: Arc<Self>) {
-        let (stall, stalled) = std::sync::mpsc::channel();
-        let _test_gone = self.0.send(stall);
-        let _let_go = stalled.recv();
-    }
-}
-
 /// The task that answers the peer is held up right after the answer left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_with_its_answer_finds_the_place_free() {
     let cramped = Cramped::start().await;
     let mut held = cramped.border.post("s", None, call(7, &Hold)).await;
-    let (slow, mut stalls) = mpsc::unbounded_channel();
-    let slow = Waker::from(Arc::new(Slow(slow)));
-    assert!(
-        held.poll_recv(&mut Context::from_waker(&slow)).is_pending(),
-        "the message was answered before the test let it"
-    );
+    let mut stalls = slow_down(&mut held);
     assert!(cramped.border.gate.send(5).is_ok());
     let stall = stalls.recv().await.unwrap();
     assert_eq!(held.try_recv(), Ok(replied(&5_u32)));
