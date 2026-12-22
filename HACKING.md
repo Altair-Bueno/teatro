@@ -75,7 +75,7 @@ Work runs without anyone waiting for the owner. Each role hands on only its resu
 3. After two rounds with real faults left, the lead stops and the coordinator decides: another design, a smaller item, or none.
 4. On `LAND`, `mise run land` checks that the reviewed commit is the one landing and runs every check once.
 
-A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, a lint.
+A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, a lint. A question that had to be settled from the vision, and that other work will meet too, is recorded in [docs/decisions.md](docs/decisions.md); if it changes what a review must look for, it also goes into REVIEW.md.
 
 **Limits**, set by the disk, 16 GB of memory and 10 cores:
 
