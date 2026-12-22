@@ -602,7 +602,10 @@ macro_rules! flavor {
             /// from is not sent back there: this silo distrusts that
             /// location and asks again where the grain lives. A call from a
             /// peer whose grain has no room is declined at once, unanswered,
-            /// and its caller's silo answers it with no reply.
+            /// and its caller's silo answers it with no reply. An outcome
+            /// for a grain retiring from this silo as it drains, which
+            /// cannot cross again as a request, waits for the activation to
+            /// end and is sent on as it came.
             fn inbound<I, S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -648,6 +651,7 @@ macro_rules! flavor {
                             value,
                             deadline,
                             fresh,
+                            matches!(header.kind, Kind::Send | Kind::Call(_)),
                             if hasty { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse },
                             move |key, (request, sink)| {
                                 let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, deadline);

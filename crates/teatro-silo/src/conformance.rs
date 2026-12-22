@@ -9769,6 +9769,8 @@ macro_rules! conformance_tests {
             callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline,
             drains_return_once_their_waiting_senders_are_answered,
             last_turns_sending_to_their_own_grain_reach_its_next_activation,
+            local_requests_to_a_grain_retiring_from_a_draining_silo_come_back,
+            outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_activation,
             drains_past_their_window_answer_waiting_senders,
             drains_report_failed_final_saves,
             drains_dropped_early_lose_nothing_unseen,
@@ -9826,6 +9828,7 @@ macro_rules! conformance_tests {
             timers_firing_while_their_silo_drains_keep_firing,
             stops_sent_after_a_drain_win,
             timers_of_many_grains_all_move_at_a_drain,
+            timers_armed_as_their_silo_drains_fire_once,
             timers_of_a_drained_silo_with_its_own_store_are_lost,
             timers_of_a_drain_cut_short_still_fire_once,
             stops_refused_by_a_busy_reminder_grain_elsewhere_answer_no_reply,
@@ -9883,8 +9886,6 @@ macro_rules! conformance_tests {
                 "open: on embassy a Due among a burst that meets full views of the directory is lost and never sent again (reminder lane 4)",
             timers_moved_onto_a_full_clock_still_fire =>
                 "open: a reminder grain whose clock refuses its deadline in a Due turn is never woken again, and nobody hears of it (reminder lane 4)",
-            timers_armed_as_their_silo_drains_fire_once =>
-                "open: a start taken in for a reminder grain still retiring on a draining silo, a typed local Arm, is not handed on to the next silo, and its caller gets NoReply (drain lane D3)",
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
             calls_are_answered_only_to_their_sender =>
@@ -9899,10 +9900,6 @@ macro_rules! conformance_tests {
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
             new_callers_of_a_drained_last_host_fail_only_at_the_deadline =>
                 "open: an activator whose directory names no silo for a grain drops its senders at once (drain lane D3)",
-            local_requests_to_a_grain_retiring_from_a_draining_silo_come_back =>
-                "open: a draining silo takes a request that cannot cross into the mailbox it hands on to another silo, and gives it up there (drain lane D3)",
-            outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_activation =>
-                "open: a draining silo takes an outcome, which cannot cross as a request, into the mailbox it hands on to another silo, and gives it up there (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
                 "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
             replies_of_the_last_turns_leave_before_the_drain_returns =>

@@ -73,7 +73,9 @@
 //! a cluster, messages to virtual grains, including those that the last
 //! queued turns send, go to the silo holding each grain once known; those
 //! for an activation still retiring are taken in and sent on, in order,
-//! once it ended. Senders wait until their deadline when no other silo may
+//! once it ended, when they can cross to another silo; the senders of
+//! others, such as outcomes, wait for it to end and are told where the
+//! grain lives next. Senders wait until their deadline when no other silo may
 //! host the grain. A standalone silo hands them back undelivered. Pinned
 //! and stateless grains keep running, so stores stay reachable for the
 //! last saves. Stop the executor once the drain returns: by then what it

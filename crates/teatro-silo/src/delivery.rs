@@ -245,13 +245,14 @@ macro_rules! delivery {
             }
 
             /// The mailbox of the activation of `key`, as its activator
-            /// answers before `until`.
+            /// answers before `until`, asked as [`Resolve`] says with
+            /// `fresh` and `crosses`.
             async fn resolve<J, S, R>(
                 silo: &'static S,
                 activator: crate::host::Mailbox<crate::ActivatorApi<J, S, R>, S>,
                 key: J::Key,
                 until: Duration,
-                fresh: bool,
+                (fresh, crosses): (bool, bool),
             ) -> Option<Resolved<J, S, R>>
             where
                 J: GrainInterface<Key: Hash>,
@@ -261,7 +262,7 @@ macro_rules! delivery {
             {
                 let (reply, mut resolution) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let asked = offer(silo, activator, until, (key, reply), |(key, reply)| {
-                    Envelope::internal((), Resolve { key, reply, fresh }.into())
+                    Envelope::internal((), Resolve { key, reply, fresh, crosses }.into())
                 });
                 asked.await.ok()?;
                 let wait = until.saturating_sub(silo.binding().now());
@@ -300,7 +301,12 @@ macro_rules! delivery {
             /// holds the grain. While the silo is fenced, it waits as
             /// `patience` says until then, or hands `value` back at once;
             /// a [hasty](Patience::Hasty) delivery waits for no room
-            /// either.
+            /// either. Unless `fresh`, it trusts where the activator
+            /// remembers the grain to live. Only a value that `crosses` to
+            /// another silo once wrapped is taken in for an activation
+            /// retiring from a draining silo, to be handed on to the
+            /// grain's next silo; any other waits for that activation to
+            /// end, and comes back with where the grain lives next.
             #[expect(
                 clippy::too_many_arguments,
                 reason = "every argument is part of the delivery and none belongs with another"
@@ -312,6 +318,7 @@ macro_rules! delivery {
                 value: T,
                 deadline: Option<Duration>,
                 fresh: bool,
+                crosses: bool,
                 patience: Patience,
                 wrap: impl FnOnce(J::Key, T) -> Envelope<J, S, R>,
             ) -> Result<(), Refusal<J, S, T>>
@@ -355,7 +362,7 @@ macro_rules! delivery {
                 let mut fresh = fresh;
                 let mut attempts = silo.config().resolve_attempts.get();
                 loop {
-                    let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, fresh).await;
+                    let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, (fresh, crosses)).await;
                     let mailbox = match resolved {
                         None => return Err(Refusal::Refused(value)),
                         Some(Resolved::Remote(peer)) => return Err(Refusal::Remote(peer, key, value)),
@@ -416,6 +423,7 @@ macro_rules! delivery {
                     value,
                     deadline,
                     false,
+                    false,
                     Patience::Wait,
                     move |key, value| wrap(key, value).into_mailbox(),
                 )
@@ -449,6 +457,7 @@ macro_rules! delivery {
                     key,
                     request,
                     deadline,
+                    false,
                     false,
                     Patience::Wait,
                     |key, request| Envelope::<J, S, Mail<J, S>>::request(key, request, None),
@@ -491,6 +500,7 @@ macro_rules! delivery {
                         key,
                         request,
                         None,
+                        false,
                         false,
                         Patience::Wait,
                         |key, request| Envelope::request(key, S::mail(request), None),
@@ -592,6 +602,7 @@ macro_rules! delivery {
                         key.clone(),
                         envelope,
                         Some(until),
+                        true,
                         true,
                         Patience::Wait,
                         |_, envelope| envelope,
@@ -1109,7 +1120,7 @@ macro_rules! delivery {
                 $($routed)*
                 $($forward)*
             {
-                deliver_to(silo, routed::<J, S>, key, value, deadline, false, Patience::Wait, move |key, value| {
+                deliver_to(silo, routed::<J, S>, key, value, deadline, false, false, Patience::Wait, move |key, value| {
                     wrap(key, value).into_mailbox()
                 })
             }
@@ -1143,6 +1154,7 @@ macro_rules! delivery {
                         value,
                         terms.deadline,
                         false,
+                        true,
                         Patience::Wait,
                         |key, (msg, sink)| {
                             Envelope::message(key, msg, sink, terms.deadline).into_mailbox()
@@ -1355,6 +1367,7 @@ macro_rules! delivery {
                         value,
                         deadline,
                         false,
+                        true,
                         Patience::Wait,
                         |key, (mail, sink)| Envelope::new(key, mail, sink, deadline).caused(Some(M::NAME)),
                     )

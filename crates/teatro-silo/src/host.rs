@@ -767,7 +767,12 @@ impl<S: Silo> Running<S> {
     /// once the activation ended, the drain sends them on, one after the
     /// other in the order they came, to the grain's next activation on
     /// another silo; a message sent once the activation ended may overtake
-    /// them. While no other silo may host the grain,
+    /// them. A message that cannot cross to another silo, such as an
+    /// outcome or a request only the grain's own silo may send, is not
+    /// taken in: its sender waits for the activation to end and is told
+    /// where the grain lives next, as for any grain another silo holds, so
+    /// that a [`Client::deliver_local`](crate::Client::deliver_local) hands
+    /// it back. While no other silo may host the grain,
     /// its senders ask again until their message's deadline, then fail as
     /// for a fenced silo. Callers thus see a pause, not an error. A
     /// standalone silo has nowhere to send them, and hands them back

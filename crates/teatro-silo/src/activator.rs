@@ -117,9 +117,10 @@ pub trait ActivatorApi<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInter
 /// started if there is none or its mailbox closed, or the silo holding it;
 /// or, while the silo is fenced, how long until its claims lapse, as it
 /// claims nothing then. While the silo drains, `reply` gets the mailbox
-/// that takes messages in for an activation still retiring, or waits for
-/// the directory to say where the grain lives, and is told to ask again
-/// while no other silo may host it.
+/// that takes messages in for an activation still retiring, when its
+/// message can cross to another silo, or else waits for that activation to
+/// end; it waits for the directory to say where the grain lives, and is
+/// told to ask again while no other silo may host it.
 /// `reply` is dropped unanswered when the message can go nowhere, as on a
 /// drained standalone silo.
 #[derive(Message)]
@@ -133,6 +134,13 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     /// as for a request another silo forwarded here because its directory
     /// named this silo.
     pub fresh: bool,
+    /// Whether the message may be taken in for an activation retiring from
+    /// a draining silo, to be handed on to the grain's next activation,
+    /// which lives on another silo: only one that can cross to another silo
+    /// may. The sender of any other waits for the activation to end, and is
+    /// told where the grain lives next, so that it decides what becomes of
+    /// its message itself.
+    pub crosses: bool,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
@@ -140,6 +148,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
         f.debug_struct("Resolve")
             .field("key", &self.key)
             .field("fresh", &self.fresh)
+            .field("crosses", &self.crosses)
             .finish_non_exhaustive()
     }
 }
@@ -163,9 +172,10 @@ pub struct Retired<I: GrainInterface> {
 /// Retire every activation and start no more: each activation holds a
 /// clone of `done` until it ends. Every later [`Resolve`] goes to the silo
 /// holding the grain, without claiming the grain; on a standalone silo it
-/// is dropped unanswered. Messages for an activation still retiring are
-/// taken into a mailbox kept for them, and handed to `report` once it
-/// ended, to go to the grain's next activation.
+/// is dropped unanswered. Messages for an activation still retiring that
+/// can cross to another silo are taken into a mailbox kept for them, and
+/// handed to `report` once it ended, to go to the grain's next activation;
+/// the senders of others wait for it to end.
 #[derive(Message)]
 #[message(name = "_teatro.activator.drain", reply = ())]
 pub struct Drain<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
@@ -315,8 +325,10 @@ type Parking<I, S, Q> = (Mailbox<I, S, Q>, Inbox<I, S, Q>);
 /// `parking`, made for the first of them, as many as the grain's mailbox
 /// holds, until the activation ended or the drain's window passed: the
 /// drain then hands them to where the grain lives next, or gives them up.
-/// The list of senders a retiring slot keeps has no time limit of its own
-/// but that window.
+/// Senders whose messages cannot cross to another silo wait in `waiting`
+/// instead, as many as the grain's mailbox holds, until the activation
+/// ended, to be told where the grain lives next. The list of senders a
+/// retiring slot keeps has no time limit of its own but that window.
 struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     mailbox: Mailbox<I, S, Q>,
     finished: Finished<S>,
@@ -326,6 +338,7 @@ struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     fence: Option<DeadlineSender<S>>,
     before: Option<DeadlineSender<S>>,
     parking: Option<Parking<I, S, Q>>,
+    waiting: Vec<Resolver<I, S, Q>>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
@@ -518,10 +531,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     fn plan(
         &mut self,
         silo: &'static S,
-        Resolve { key, reply, fresh }: Resolve<I, S, Q>,
+        Resolve {
+            key,
+            reply,
+            fresh,
+            crosses,
+        }: Resolve<I, S, Q>,
     ) -> Plan<I, S, Q> {
         if self.draining {
-            return self.redirect(silo, key, reply, fresh);
+            return self.redirect(silo, key, reply, (fresh, crosses));
         }
         let now = silo.binding().now();
         let patience = silo.config().response_timeout;
@@ -569,15 +587,17 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// While the silo drains: answer `reply` with the silo known to hold
     /// `key`, with the mailbox kept for the messages of an activation still
-    /// retiring, or park it with a question to the directory; or else ask
-    /// the directory where the grain lives, claiming nothing. A standalone
-    /// silo has nowhere to send it.
+    /// retiring when its message `crosses` to another silo, or park it with
+    /// that activation, or with a question to the directory; or else ask
+    /// the directory where the grain lives, claiming nothing. Unless
+    /// `fresh`, the silo remembered to hold the grain is trusted. A
+    /// standalone silo has nowhere to send it.
     fn redirect(
         &mut self,
         silo: &'static S,
         key: I::Key,
         reply: Resolver<I, S, Q>,
-        fresh: bool,
+        (fresh, crosses): (bool, bool),
     ) -> Plan<I, S, Q> {
         if silo.network().is_none() {
             return Plan::Done;
@@ -593,8 +613,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let overdue = self.overdue;
         match self.slots.get_mut(&key) {
             Some(Slot::Active(_)) if overdue => return Plan::Done,
-            Some(Slot::Active(active)) => {
+            Some(Slot::Active(active)) if crosses => {
                 Self::take_in(active, &reply, most);
+                return Plan::Done;
+            }
+            Some(Slot::Active(active)) => {
+                Self::park(&mut active.waiting, reply, most);
                 return Plan::Done;
             }
             Some(Slot::Pending { parked, since, .. }) if now < since.saturating_add(patience) => {
@@ -746,6 +770,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 .as_ref()
                 .and_then(|previous| previous.fence.clone()),
             parking: None,
+            waiting: Vec::new(),
         };
         let seed = Seed {
             key,
@@ -810,6 +835,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                     fence: previous.fence,
                     before: None,
                     parking: None,
+                    waiting: Vec::new(),
                 }),
             );
             return None;
@@ -1046,7 +1072,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// The window of the drain passed: hand the drain the messages taken
     /// in for the activations still retiring, to give them up, drop every
-    /// sender waiting for the directory, and let the drain go.
+    /// sender waiting for such an activation or for the directory, and let
+    /// the drain go.
     fn overdue(&mut self) {
         self.overdue = true;
         let mut parked = Vec::new();
@@ -1056,6 +1083,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                     if let Some(parking) = active.parking.take() {
                         parked.push((key.clone(), parking));
                     }
+                    active.waiting.clear();
                 }
                 Slot::Pending { parked, .. } => parked.clear(),
                 Slot::Elsewhere { .. } => {}
@@ -1095,18 +1123,18 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         if !ended {
             return Plan::Done;
         }
-        let parking = match self.slots.remove(&key) {
-            Some(Slot::Active(active)) => active.parking,
-            Some(_) | None => None,
+        let (parking, waiting) = match self.slots.remove(&key) {
+            Some(Slot::Active(active)) => (active.parking, active.waiting),
+            Some(_) | None => (None, Vec::new()),
         };
         if !self.claims(silo) {
             Plan::Done
-        } else if parking.is_none() {
+        } else if parking.is_none() && waiting.is_empty() {
             Plan::Release(key)
         } else {
             self.hand_parked(key.clone(), parking);
             let pending = Slot::Pending {
-                parked: Vec::new(),
+                parked: waiting,
                 since: silo.binding().now(),
                 previous: None,
                 fenced: false,
@@ -1143,6 +1171,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.slots.retain(|_, slot| match slot {
             Slot::Active(active) => {
                 active.fence(deadline);
+                for reply in active.waiting.drain(..) {
+                    Self::refuse(silo, &reply, lapse);
+                }
                 true
             }
             Slot::Pending { parked, fenced, .. } => {
