@@ -125,6 +125,9 @@ impl Session {
 /// on. A silo that runs a [`Publisher`] tells the cluster's grains which
 /// silos join and leave.
 ///
+/// Every nats-server that keeps the directory must be 2.14 or later, as
+/// [`open`](Self::open) says.
+///
 /// # Guarantees
 ///
 /// They rest on NATS keeping what it confirmed. By default its servers
@@ -251,10 +254,18 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     /// lookups among the silos advertising a grain: two silos from one seed
     /// draw the same sessions, and the second fails to start.
     ///
+    /// Every nats-server that keeps the stream must be 2.14 or later. Older
+    /// ones may lose what they confirmed: some 2.11 releases erase a claim
+    /// made as the mark of a released one expires, so that two silos hold
+    /// the grain, and replicas may expire marks each on its own and then
+    /// refuse later writes. Only the server the client is connected to is
+    /// checked, as it does not tell the version of the others.
+    ///
     /// # Errors
     ///
-    /// When `me` cannot be encoded, or `JetStream` cannot be reached, has no
-    /// suitable stream or refuses to create it. A cluster that just created
+    /// When `me` cannot be encoded, when the client's server is older than
+    /// 2.14, or when `JetStream` cannot be reached, has no suitable stream or
+    /// refuses to create it. A cluster that just created
     /// the stream, or lost the server leading it, fails for a moment: try
     /// again.
     pub async fn open<B>(

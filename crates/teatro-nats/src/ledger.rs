@@ -22,6 +22,7 @@ use futures_util::future::select;
 use crate::config::DirectoryConfig;
 use crate::server::OPERATION;
 use crate::server::PURGE;
+use crate::server::outdated;
 use crate::timer::Timer;
 
 /// The header of what the server leaves where a record expired.
@@ -38,6 +39,9 @@ pub enum DirectoryError {
     /// that, for as long as it stands, allow message TTLs and direct gets,
     /// and leave markers where messages expired.
     Unsuitable,
+    /// The client is connected to a nats-server older than 2.14, which may
+    /// lose claims it confirmed where the mark of a released one expires.
+    OldServer,
     /// The silo's address cannot be encoded within the cluster's frame
     /// limit.
     Encode,
@@ -50,6 +54,7 @@ impl fmt::Display for DirectoryError {
         f.write_str(match self {
             Self::Stream(_) => "opening the directory's stream failed",
             Self::Unsuitable => "the stream cannot hold a directory",
+            Self::OldServer => "the directory needs nats-server 2.14 or later",
             Self::Encode => "cannot encode the silo's address",
             Self::Session(_) => "starting the silo's session failed",
         })
@@ -61,7 +66,7 @@ impl core::error::Error for DirectoryError {
         match self {
             Self::Stream(error) => Some(error),
             Self::Session(error) => Some(&**error),
-            Self::Unsuitable | Self::Encode => None,
+            Self::Unsuitable | Self::OldServer | Self::Encode => None,
         }
     }
 }
@@ -125,20 +130,30 @@ impl Ledger {
         timer: Timer,
     ) -> Result<Self, DirectoryError> {
         let marker_ttl = settings.marker_ttl;
-        let stream = jetstream
-            .get_or_create_stream(stream::Config {
-                name: settings.stream.clone().into_owned(),
-                subjects: vec![format!("{}.>", settings.prefix)],
-                max_messages_per_subject: 1,
-                num_replicas: settings.replicas,
-                allow_direct: true,
-                allow_message_ttl: true,
-                allow_rollup: true,
-                subject_delete_marker_ttl: Some(marker_ttl),
-                ..Default::default()
-            })
-            .await
-            .map_err(DirectoryError::Stream)?;
+        let found = jetstream.get_stream(settings.stream.as_ref()).await;
+        if outdated(&jetstream) {
+            return Err(DirectoryError::OldServer);
+        }
+        let stream = match found {
+            Ok(stream) => stream,
+            Err(_missing) => jetstream
+                .get_or_create_stream(stream::Config {
+                    name: settings.stream.clone().into_owned(),
+                    subjects: vec![format!("{}.>", settings.prefix)],
+                    max_messages_per_subject: 1,
+                    num_replicas: settings.replicas,
+                    allow_direct: true,
+                    allow_message_ttl: true,
+                    allow_rollup: true,
+                    subject_delete_marker_ttl: Some(marker_ttl),
+                    ..Default::default()
+                })
+                .await
+                .map_err(DirectoryError::Stream)?,
+        };
+        if outdated(&jetstream) {
+            return Err(DirectoryError::OldServer);
+        }
         let found = &stream.cached_info().config;
         let keeps = found.retention == RetentionPolicy::Limits
             && found.max_age.is_zero()

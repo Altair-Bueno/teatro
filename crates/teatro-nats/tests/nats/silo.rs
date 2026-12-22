@@ -270,7 +270,14 @@ async fn directory(
         Shares::Nats(replicas) => {
             let (settings, timeout) =
                 settings.unwrap_or_else(|| (nats_directory(replicas), LEASE / 2));
-            let directory = open_directory(nats, me.clone(), cluster, &settings, timeout).await;
+            let directory = Box::pin(open_directory(
+                nats,
+                me.clone(),
+                cluster,
+                &settings,
+                timeout,
+            ))
+            .await;
             let chores = (directory.upkeep(), directory.publisher());
             (shared::pin_all(boot, host, directory), Some(chores))
         }

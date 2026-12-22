@@ -29,7 +29,9 @@
 //! [`Joining::directory`](teatro_silo::Joining) and runs its [`Upkeep`] once
 //! started. A silo that also runs its [`Publisher`] takes its turn at telling
 //! grains which silos join and leave. A silo shutting down drains, which
-//! ends its session once its grains are gone.
+//! ends its session once its grains are gone. It needs nats-server 2.14 or
+//! later, on every server that keeps the directory: older ones may lose
+//! claims.
 //!
 //! # Links
 //!

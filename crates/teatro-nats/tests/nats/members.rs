@@ -39,8 +39,10 @@ use tokio::sync::mpsc;
 
 use crate::server::Server;
 use crate::server::Trio;
+use crate::server::connect;
 use crate::server::nats;
 use crate::server::nats_cluster;
+use crate::server::posing;
 
 const LEFT: Peer = Peer {
     name: Cow::Borrowed("left"),
@@ -542,6 +544,41 @@ async fn streams_that_could_lose_claims_are_refused(#[future(awt)] nats: Option<
             "{opened:?}"
         );
     }
+}
+
+/// Older servers may lose claims made as the mark of a released one expires,
+/// whether the stream is there already or not.
+#[rstest]
+#[case::a_new_stream(false)]
+#[case::a_stream_there(true)]
+#[tokio::test]
+async fn servers_that_lose_claims_are_refused(
+    #[future(awt)] nats: Option<Server>,
+    #[case] created: bool,
+) {
+    let Some(server) = nats else { return };
+    let direct = jetstream::new(server.connect().await);
+    if created {
+        join(server.connect().await, RIGHT, &lasting()).await;
+    }
+    let written = || async {
+        let mut stream = direct.get_stream("teatro-directory").await.ok()?;
+        Some(stream.info().await.unwrap().state.last_sequence)
+    };
+    let before = written().await;
+    assert_eq!(before.is_some(), created);
+    for version in ["2.11.6", "2.13.99"] {
+        let (address, _proxy) = posing(&server, version).await;
+        let opened = open(&connect(address).await, LEFT, &lasting()).await;
+        let error = opened.err();
+        assert!(
+            matches!(error, Some(DirectoryError::OldServer)),
+            "{version}: {error:?}"
+        );
+        assert_eq!(written().await, before, "{version} left something behind");
+    }
+    let (address, _proxy) = posing(&server, "2.14.0").await;
+    join(connect(address).await, LEFT, &lasting()).await;
 }
 
 /// Who holds a grain, as the silos themselves believe.

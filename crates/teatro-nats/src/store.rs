@@ -35,6 +35,7 @@ use teatro::system::StoreApi;
 
 use crate::config::StoreConfig;
 use crate::server::OPERATION;
+use crate::server::outdated;
 use crate::trace;
 use crate::wire::encode;
 
@@ -280,13 +281,6 @@ impl<G: Virtual, D: 'static> Grain for StoreGrain<G, D> {
 impl<G: Virtual, D: 'static> Pinned for StoreGrain<G, D> {}
 
 type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
-
-/// Whether the server the client reached is known to be too old for the
-/// store. A client that has not connected yet knows nothing of it.
-fn outdated(jetstream: &JetStream) -> bool {
-    let client = jetstream.client();
-    client.try_server_info().is_some() && !client.is_server_compatible(2, 14, 0)
-}
 
 /// `ttl` as servers take it: in whole seconds, rounded up, and at least one.
 fn whole_seconds(ttl: Duration) -> Duration {

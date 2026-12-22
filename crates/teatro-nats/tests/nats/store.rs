@@ -32,18 +32,11 @@ use teatro_nats::StoreConfig;
 use teatro_nats::StoreError;
 use teatro_nats::StoreGrain;
 use teatro_silo::HostConfig;
-use tokio::io::AsyncBufReadExt as _;
-use tokio::io::AsyncWriteExt as _;
-use tokio::io::BufReader;
-use tokio::io::copy;
-use tokio::net::TcpListener;
-use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
-use tokio::task::JoinSet;
 
 use crate::server::Server;
 use crate::server::connect;
 use crate::server::nats;
+use crate::server::posing;
 use crate::silo::Plan;
 use crate::silo::Shares;
 use crate::silo::ask;
@@ -382,47 +375,6 @@ async fn cleared_grains_leave_nothing_an_old_tag_matches(#[future(awt)] nats: Op
     refuses(&store, stale, Some((Counter(3), tag))).await;
     let tag = save(&store, 1, 4, Some(tag)).await.unwrap();
     refuses(&store, stale, Some((Counter(4), tag))).await;
-}
-
-/// A way to `server` that has it pass for version `version`, by what it
-/// says of itself to clients, once as they connect and again later.
-async fn posing(server: &Server, version: &'static str) -> (String, JoinHandle<()>) {
-    let target = server.address();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let address = format!("nats://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
-        let mut carried = JoinSet::new();
-        while let Ok((inbound, _)) = listener.accept().await {
-            let outbound = TcpStream::connect(target.trim_start_matches("nats://"));
-            let (from_server, mut to_server) = outbound.await.unwrap().into_split();
-            let (mut from_client, mut to_client) = inbound.into_split();
-            carried.spawn(async move { drop(copy(&mut from_client, &mut to_server).await) });
-            carried.spawn(async move {
-                let mut from_server = BufReader::new(from_server);
-                let mut line = Vec::new();
-                while from_server
-                    .read_until(b'\n', &mut line)
-                    .await
-                    .is_ok_and(|n| n > 0)
-                {
-                    if line.starts_with(b"INFO ") {
-                        line = String::from_utf8(line)
-                            .unwrap()
-                            .replace(
-                                "\"version\":\"",
-                                &format!("\"version\":\"{version}\",\"_\":\""),
-                            )
-                            .into_bytes();
-                    }
-                    if to_client.write_all(&line).await.is_err() {
-                        return;
-                    }
-                    line.clear();
-                }
-            });
-        }
-    });
-    (address, task)
 }
 
 /// Older servers may lose grains saved as a marker expires, whether the
