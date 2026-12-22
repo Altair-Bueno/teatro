@@ -14,7 +14,6 @@ use core::time::Duration;
 use etcd_client::Client;
 use etcd_client::Compare;
 use etcd_client::CompareOp;
-use etcd_client::ConnectOptions;
 use etcd_client::Txn;
 use etcd_client::TxnOp;
 use teatro::Dispatch;
@@ -54,16 +53,14 @@ impl core::fmt::Debug for EtcdRows {
 }
 
 impl EtcdRows {
-    /// Keep rows in the etcd and cluster of `settings`.
+    /// Keep rows in the etcd and cluster of `settings`, connecting as the
+    /// directory does.
     ///
     /// # Errors
     ///
     /// When etcd cannot be reached.
     pub async fn connect(settings: &EtcdConfig) -> Result<Self, etcd_client::Error> {
-        let mut options = ConnectOptions::new().with_connect_timeout(settings.connect_timeout);
-        if let Some(credentials) = &settings.credentials {
-            options = options.with_user(credentials.user(), credentials.password());
-        }
+        let options = settings.connect_options();
         Ok(Self {
             client: Client::connect(&settings.endpoints, Some(options)).await?,
             base: format!("/{}/{}/grains", settings.prefix, settings.cluster),
