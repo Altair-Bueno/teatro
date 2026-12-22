@@ -9,7 +9,9 @@
 //! ```
 //!
 //! The suite runs on the [`local`] flavor, which every binding
-//! supports. Bindings with a timer grain run the scenarios of [`timers`] too.
+//! supports. Bindings with a timer grain run the scenarios of [`timers`] too,
+//! and those whose executor ends only the task that panicked those of
+//! [`panics`].
 #![no_std]
 #![expect(
     clippy::missing_panics_doc,
@@ -225,6 +227,9 @@ pub const CONFLICTING: u32 = 14;
 /// Key of the counter whose stored value cannot be cleared.
 pub const UNCLEARABLE: u32 = 18;
 
+/// The number [`KitCodec`] panics on reading.
+pub const PANICKING: u32 = 0x5041_4e49;
+
 /// Key of the only bus the suite pins.
 pub const BUS: u32 = 1;
 
@@ -232,6 +237,7 @@ pub mod delivery;
 pub mod directory;
 pub mod drains;
 pub mod executor;
+pub mod panics;
 pub mod timeouts;
 pub mod timers;
 pub mod topics;
@@ -2901,7 +2907,9 @@ impl KitWire for u32 {
     }
 
     fn read(bytes: &[u8]) -> Option<Self> {
-        Some(Self::from_le_bytes(bytes.try_into().ok()?))
+        let number = Self::from_le_bytes(bytes.try_into().ok()?);
+        assert_ne!(number, PANICKING, "the codec panics on this number");
+        Some(number)
     }
 }
 
@@ -12472,6 +12480,23 @@ async fn answer_next<B: Binding>(
     Some(peer)
 }
 
+/// A call from `left` to counter `key`, which it knows to live on
+/// [`RIGHT`], and the frame it crossed in.
+async fn calling<B: Binding + SpawnLocal>(
+    binding: &B,
+    left: &'static Kit<B>,
+    (right, third): (&mut KitInbox<B>, &mut KitInbox<B>),
+    key: u32,
+) -> (teatro_silo::Awaiting<Kit<B>, u32>, KitFrame) {
+    let grain = GrainId::<CounterApi>::new(key);
+    let requested = Client::new(left).request_local(&grain, Add(1));
+    let (Ok(awaiting), Some((_, call))) = join(requested, next_call(binding, right, third)).await
+    else {
+        unreachable!("the call never left");
+    };
+    (awaiting, call)
+}
+
 /// The notice from `from` that counter `key` lives on `holder`, handed to
 /// `silo`, and a moment for the silo to act on it.
 async fn moved_notice<B: Binding>(
@@ -14142,6 +14167,7 @@ macro_rules! conformance_tests {
             calls_the_executor_has_no_room_for_are_answered_later,
             drains_return_although_the_executor_is_gone,
             drivers_queue_waiting_tasks_or_hand_them_back,
+            replies_nobody_has_room_to_decode_arrive,
             items_a_full_spawner_has_no_room_for_are_delivered_once,
             items_offered_again_before_a_late_turn_are_heard_once,
             items_for_unknown_types_offered_again_before_a_late_turn_are_heard_once,

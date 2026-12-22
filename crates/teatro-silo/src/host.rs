@@ -647,9 +647,10 @@ pub struct Boot<S: Silo> {
 }
 
 /// Tells the activator of one interface that the peer given first found
-/// that the grain whose encoded key is given lives on the peer given last;
-/// `false` when the key could not be read or the activator not reached.
-pub(crate) type Relocate<S> = fn(&'static S, PeerOf<S>, &[u8], PeerOf<S>) -> bool;
+/// that the grain whose encoded key is given lives on the peer given last,
+/// from a task, which decodes the key; `false` when the silo's spawner had no
+/// room for the task, or there is no activator.
+pub(crate) type Relocate<S> = fn(&'static S, PeerOf<S>, BufferOf<S>, PeerOf<S>) -> bool;
 
 /// What the silo's ingress knows of an interface whose grains the silo
 /// reaches through an activator, whether it hosts them or not.

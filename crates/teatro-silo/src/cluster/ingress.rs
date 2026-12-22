@@ -2042,7 +2042,7 @@ macro_rules! flavor {
                         Kind::Moved => {
                             let reached = self.reached.get(&frame.header.interface);
                             if let (Some(reached), Some(holder)) = (reached, frame.peer) {
-                                let _unread = (reached.relocate)(silo, from, frame.key.as_ref(), holder);
+                                let _spawner_full = (reached.relocate)(silo, from, frame.key, holder);
                             }
                             took(receipt);
                             return;

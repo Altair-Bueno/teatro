@@ -17,18 +17,25 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::SiloOnly;
+use teatro::system::SpawnApi;
 
 use super::BufferOf;
 use super::Decoder;
 use super::PeerOf;
 use crate::binding::Binding as _;
 use crate::binding::Channels;
+use crate::binding::LocalTask;
+use crate::binding::Route;
+use crate::binding::SendTask;
 use crate::binding::Silo;
+use crate::binding::Spawn;
+use crate::binding::SpawnLocal;
 use crate::context::Cx;
 use crate::host::ChannelsOf;
 use crate::host::Reply;
 use crate::host::ReplySender;
 use crate::host::Teller;
+use crate::spawner::try_spawn_detached;
 
 /// The calls a silo awaits from other silos, and the requests on their way
 /// to each peer: callers register each call before its frame leaves, and
@@ -41,7 +48,10 @@ use crate::host::Teller;
 /// that no full mailbox drops one; a [`Landed`] wakes the grain to read it.
 ///
 /// Calls and their replies go through the same mailbox, so a call is always
-/// registered before its reply arrives.
+/// registered before its reply arrives. A peer wrote the reply, so a task of
+/// its own decodes it: a codec that panics there costs one caller its reply,
+/// not the silo this grain. Only when neither the executor nor the silo's
+/// spawner has room for that task does the grain decode it in its turn.
 #[teatro::interface(name = "_teatro.calls", version = 1, key = (), placement = SiloOnly)]
 pub trait CallsApi<S: Silo> {
     #[accepts]
@@ -393,17 +403,33 @@ impl<S: Silo> Calls<S> {
         Some(id)
     }
 
-    fn answer(&mut self, silo: &'static S, Answer { id, reply }: Answer<BufferOf<S>>) {
+    /// Take the call out of those awaited. Its caller hears at once why it
+    /// has no reply; an encoded reply is left for the future returned to
+    /// decode and hand on. When that future panics or never runs, the way to
+    /// the caller is dropped with it, which the caller hears as
+    /// [`CallError::NoReply`].
+    fn answer(
+        &mut self,
+        silo: &'static S,
+        Answer { id, reply }: Answer<BufferOf<S>>,
+    ) -> Option<impl Future<Output = ()> + use<S>> {
         self.expire(silo);
-        let Some(pending) = self.pending.remove(&id) else {
-            return;
-        };
-        let outcome = reply.and_then(|reply| {
-            silo.network()
-                .and_then(|network| (pending.decode)(&network.codec, reply.as_ref()))
-                .ok_or(CallError::NoReply)
-        });
-        let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, outcome);
+        let Pending {
+            reply: to, decode, ..
+        } = self.pending.remove(&id)?;
+        match reply {
+            Ok(encoded) => Some(async move {
+                let outcome = silo
+                    .network()
+                    .and_then(|network| decode(&network.codec, encoded.as_ref()))
+                    .ok_or(CallError::NoReply);
+                let _caller_gone = ChannelsOf::<S>::try_send(&to, outcome);
+            }),
+            Err(error) => {
+                let _caller_gone = ChannelsOf::<S>::try_send(&to, Err(error));
+                None
+            }
+        }
     }
 
     fn forget(&mut self, silo: &'static S, Forget { id }: Forget) {
@@ -413,7 +439,7 @@ impl<S: Silo> Calls<S> {
 }
 
 macro_rules! handlers {
-    ($handle:ident, [$($send:tt)*], [$($bounds:tt)*]) => {
+    ($handle:ident, $spawn:ident :: $method:ident, $task:ty, [$($send:tt)*], [$($bounds:tt)*], [$($decoding:tt)*]) => {
         impl<S: Silo> $handle<Expect<S>, Cx<S, CallsApi<S>>> for Calls<S>
         where
             $($bounds)*
@@ -430,7 +456,10 @@ macro_rules! handlers {
 
         impl<S: Silo> $handle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
         where
+            S: Route<SpawnApi<$task>>,
+            S::Binding: $spawn,
             $($bounds)*
+            $($decoding)*
         {
             fn handle(
                 &mut self,
@@ -438,8 +467,23 @@ macro_rules! handlers {
                 cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 self.absorb();
-                self.answer(cx.silo(), msg);
-                ready(Ok(()))
+                let silo = cx.silo();
+                let unplaced = self.answer(silo, msg).and_then(|decoding| {
+                    let decoding: $task = Box::pin(decoding);
+                    let refused = silo.binding().$method(decoding).err()?;
+                    try_spawn_detached(silo, refused).err()
+                });
+                async move {
+                    // Nobody has room for the task, which happens only on
+                    // executors with a bounded queue, such as embassy's. The
+                    // reply is decoded here rather than lost: there a panic
+                    // ends everything in whichever task it happens. This
+                    // waits for nothing, as decoding never does.
+                    if let Some(decoding) = unplaced {
+                        decoding.await;
+                    }
+                    Ok(())
+                }
             }
         }
 
@@ -504,8 +548,15 @@ macro_rules! handlers {
     };
 }
 
-handlers!(LocalHandle, [], []);
-handlers!(Handle, [+ Send], [Self: Send,]);
+handlers!(LocalHandle, SpawnLocal::spawn_local, LocalTask, [], [], []);
+handlers!(
+    Handle,
+    Spawn::spawn,
+    SendTask,
+    [+ Send],
+    [Self: Send,],
+    [S: Sync, ReplySender<S>: Send,]
+);
 
 #[cfg(test)]
 mod tests {

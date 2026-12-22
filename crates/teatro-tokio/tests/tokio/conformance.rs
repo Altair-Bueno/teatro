@@ -33,3 +33,5 @@ impl teatro_conformance::timers::TimerHarness for Harness {}
 teatro_conformance::conformance_tests!(Harness);
 
 teatro_conformance::timer_tests!(Harness);
+
+teatro_conformance::panic_tests!(Harness);

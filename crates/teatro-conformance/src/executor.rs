@@ -84,15 +84,20 @@ use super::UNSERVED;
 use super::UNWRITABLE;
 use super::advertised;
 use super::ask;
+use super::calling;
 use super::cluster;
 use super::count;
 use super::directory;
 use super::eventually;
+use super::from_right;
 use super::handing_over;
 use super::hold_the_spawner;
+use super::located_on_right;
+use super::reply_to;
 use super::spawned_at_once;
 use super::steered_cluster;
 use super::tick;
+use super::watched_with;
 
 /// How many tasks a [`Narrow`] binding queues.
 const ROOM: usize = 4;
@@ -487,6 +492,139 @@ pub async fn drains_return_although_the_executor_is_gone<H: Harness>(binding: H:
                 .build(),
         )
         .await;
+}
+
+/// `B` with an executor that takes no more tasks once a test says so, by
+/// dropping the other end of `open`, and never has room again.
+pub struct Shutting<B: Binding> {
+    inner: B,
+    open: Sender<B, ()>,
+}
+
+impl<B: Binding + Clone> Clone for Shutting<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            open: self.open.clone(),
+        }
+    }
+}
+
+impl<B: Binding> fmt::Debug for Shutting<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Shutting")
+    }
+}
+
+impl<B: Binding> Shutting<B> {
+    /// `inner`, and what ends its room once dropped.
+    fn new(inner: B) -> (Self, Receiver<B, ()>) {
+        let (open, shut) = B::Channels::channel(Capacity::ONE);
+        (Self { inner, open }, shut)
+    }
+
+    fn is_open(&self) -> bool {
+        B::Channels::room(&self.open).is_some()
+    }
+}
+
+impl<B: Binding> Binding for Shutting<B> {
+    type Channels = B::Channels;
+    type Sleep = B::Sleep;
+
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> B::Sleep {
+        self.inner.sleep(duration)
+    }
+}
+
+impl<B: Binding + SpawnLocal> SpawnLocal for Shutting<B> {
+    fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        if self.is_open() {
+            self.inner.spawn_local(task)
+        } else {
+            Err(task)
+        }
+    }
+
+    async fn offer_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        if self.is_open() {
+            self.inner.offer_local(task).await
+        } else {
+            pending().await
+        }
+    }
+}
+
+/// `H`, running each scenario on a [`Shutting`] binding that stays open.
+#[derive_where(Debug)]
+pub struct Shuttable<H>(PhantomData<fn() -> H>);
+
+impl<H: Harness> Harness for Shuttable<H> {
+    type Binding = Shutting<H::Binding>;
+
+    fn seed() -> teatro_silo::Seed {
+        H::seed()
+    }
+
+    fn run<F, T>(test: F)
+    where
+        F: FnOnce(Self::Binding) -> T,
+        T: Future<Output = ()> + 'static,
+    {
+        H::run(|binding| {
+            let (binding, open) = Shutting::new(binding);
+            let test = test(binding);
+            async move {
+                test.await;
+                drop(open);
+            }
+        });
+    }
+}
+
+/// The reply to a call reaches its caller although neither the executor nor
+/// the silo's spawner has room for a task that reads it.
+pub async fn replies_nobody_has_room_to_decode_arrive<H: Harness>(binding: H::Binding) {
+    let (binding, open) = Shutting::new(binding);
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (_unhold, release) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tuning = Tuning {
+        tight: Tight {
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release,
+    };
+    let (left, mut right, mut third) =
+        watched_with::<Shuttable<H>>(binding.clone(), tuning, (None, None, Some(spawns)));
+    located_on_right(&binding, left, (&mut right, &mut third), 82).await;
+    // The suite's links start a task per frame, so the call leaves first.
+    let (awaiting, call) = calling(&binding, left, (&mut right, &mut third), 82).await;
+    let Some(reply) = reply_to(&call, 0, 9) else {
+        unreachable!("the frame is a call");
+    };
+    hold_the_spawner(left, &holds, &mut held).await;
+    drop(open);
+    assert!(
+        binding.spawn_local(Box::pin(async {})).is_err(),
+        "the executor has room"
+    );
+    assert!(
+        !spawned_at_once(left, Box::pin(async {})),
+        "the spawner has room"
+    );
+    from_right(left, reply).await;
+    assert_eq!(awaiting.reply().await, Ok(9));
 }
 
 /// A task waiting for room in a [`LocalDriver`] is queued once the runner

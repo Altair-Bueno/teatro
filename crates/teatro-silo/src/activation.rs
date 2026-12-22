@@ -1265,43 +1265,41 @@ macro_rules! flavor {
                 Host::activated(mailbox, fencing, allows, handover, config.idle, Deferral::of(config))
             }
 
-            /// Hand `msg` to the activator of `I` from a task of the silo's
-            /// spawner, without waiting.
-            fn tell_activator<I, S, M>(silo: &'static S, msg: M) -> bool
-            where
-                I: GrainInterface<Key: Hash + Send>,
-                S: Route<I> + Route<SpawnApi<$task>>,
-                M: teatro::Message + Send,
-                <crate::ActivatorApi<I, S, Mail<I, S>> as GrainInterface>::Request: From<M>,
-                $($interface)*
-            {
-                let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
-                    return false;
-                };
-                let telling: $task = Box::pin(async move {
-                    let until = delivery::until(silo, None);
-                    let _activator_gone = delivery::offer(silo, activator, until, msg, |msg| {
-                        Envelope::internal((), msg.into())
-                    })
-                    .await;
-                });
-                spawn_detached(silo, telling)
-            }
-
             /// Tell the activator of `I` that `from` found that the grain
-            /// with the encoded key `key` lives on `peer`.
-            fn relocate<I, S>(silo: &'static S, from: crate::PeerOf<S>, key: &[u8], peer: crate::PeerOf<S>) -> bool
+            /// with the encoded key `key` lives on `peer`, from a task of the
+            /// silo's spawner, without waiting. A peer wrote the key, so that
+            /// task decodes it too: a codec that panics there costs the
+            /// notice, not the silo its ingress.
+            fn relocate<I, S>(
+                silo: &'static S,
+                from: crate::PeerOf<S>,
+                key: crate::BufferOf<S>,
+                peer: crate::PeerOf<S>,
+            ) -> bool
             where
                 I: GrainInterface<Key: Hash + Send>,
                 S: Route<I> + Route<SpawnApi<$task>>,
                 CodecOf<S>: Decode<I::Key>,
                 $($interface)*
             {
-                let Some(key) = silo.network().and_then(|network| network.codec.decode(key).ok())
-                else {
+                let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
                     return false;
                 };
-                tell_activator::<I, S, _>(silo, crate::activator::Relocated::<I, S> { key, peer, from })
+                let telling: $task = Box::pin(async move {
+                    let decoded = silo
+                        .network()
+                        .and_then(|network| network.codec.decode(key.as_ref()).ok());
+                    let Some(key) = decoded else {
+                        return;
+                    };
+                    let until = delivery::until(silo, None);
+                    let relocated = crate::activator::Relocated::<I, S> { key, peer, from };
+                    let _activator_gone = delivery::offer(silo, activator, until, relocated, |msg| {
+                        Envelope::internal((), msg.into())
+                    })
+                    .await;
+                });
+                spawn_detached(silo, telling)
             }
 
             /// Tell the activator of `I` how the silo's lease stands: it
