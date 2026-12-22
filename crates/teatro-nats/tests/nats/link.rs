@@ -163,7 +163,7 @@ async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
         .unwrap()
         .reply()
         .await;
-    assert_eq!(claimed, Ok(Ok(())));
+    assert!(matches!(claimed, Ok(Ok(_))), "{claimed:?}");
     let sent = left
         .client
         .post(&GrainId::<TallyApi>::new(4), bump(3))

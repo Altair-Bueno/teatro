@@ -20,6 +20,7 @@ use teatro::runtime::Decodes;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Lapsed;
@@ -130,8 +131,8 @@ impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Everywhere {
         &mut self,
         _: Claim<Bytes, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, NoReply>> {
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<Result<ClaimToken, Claimed<Peer>>, NoReply>> {
+        ready(Ok(Ok(ClaimToken(0))))
     }
 }
 

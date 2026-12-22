@@ -11,6 +11,7 @@ use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use rstest::rstest;
+use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
@@ -19,6 +20,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -43,6 +45,10 @@ use crate::server::connect;
 use crate::server::nats;
 use crate::server::nats_cluster;
 use crate::server::posing;
+use crate::server::withholding;
+use crate::silo::Plan;
+use crate::silo::Shares;
+use crate::silo::start_on;
 
 const LEFT: Peer = Peer {
     name: Cow::Borrowed("left"),
@@ -62,6 +68,8 @@ fn interface() -> Fingerprint {
 /// One silo's directory, asked without a silo around it.
 struct Member {
     directory: Stage<NatsDirectory<Peer, Postcard>>,
+    /// The last claim granted.
+    granted: ClaimToken,
 }
 
 impl Member {
@@ -74,15 +82,17 @@ impl Member {
     }
 
     async fn claim(&mut self, key: &[u8]) -> Result<Result<(), Claimed<Peer>>, NoReply> {
-        self.ask(Claim::new(interface(), Bytes::copy_from_slice(key)))
-            .await
+        let claim = Claim::new(interface(), Bytes::copy_from_slice(key));
+        let claimed = self.ask(claim).await?;
+        Ok(claimed.map(|granted| self.granted = granted))
     }
 
+    /// Release `key`, the last grain claimed.
     async fn release(&mut self, key: &[u8]) -> Result<(), NoReply> {
-        let key = Bytes::copy_from_slice(key);
         self.ask(Release {
             interface: interface(),
-            key,
+            key: Bytes::copy_from_slice(key),
+            claim: self.granted,
         })
         .await
     }
@@ -164,6 +174,7 @@ async fn open(
     .await
     .map(|directory| Member {
         directory: Stage::with(directory, ()),
+        granted: ClaimToken(0),
     })
 }
 
@@ -427,6 +438,41 @@ async fn released_claims_expire_without_the_server_writing(#[future(awt)] nats: 
     assert!(PATIENCE.eventually(empty).await, "the mark never expired");
     let last = ledger.get_info().await.unwrap().state.last_sequence;
     assert_eq!(last, claimed + 1, "something was written after the release");
+}
+
+/// A silo that releases a grain and is asked for it again at once claims it
+/// before the release arrived, which must not free what it now holds.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn releases_overtaken_by_a_claim_leave_it_alone(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let releases = |sent: &str| sent.contains(".claim.") && sent.contains("KV-Operation");
+    let (address, withheld) = withholding(&server, releases).await;
+    let plan = Plan {
+        shares: Shares::Nats(1),
+        cluster: Some(ClusterConfig::default()),
+        directory: Some((lasting(), Duration::from_secs(60))),
+        ..Plan::default()
+    };
+    let silo = Box::pin(start_on(connect(address).await, plan)).await;
+    let directory = GrainId::<DirectoryApi<Bytes, Peer>>::new(());
+    let key = Bytes::from_static(b"k");
+    let claim = || Claim::new(interface(), key.clone());
+    let claimed = silo.client.request(&directory, claim()).await.unwrap();
+    let release = Release {
+        interface: interface(),
+        key: key.clone(),
+        claim: claimed.reply().await.unwrap().unwrap(),
+    };
+    let released = silo.client.request(&directory, release).await.unwrap();
+    withheld.kept.await.unwrap();
+    let claimed = silo.client.request(&directory, claim()).await.unwrap();
+    assert!(matches!(claimed.reply().await, Ok(Ok(_))));
+    withheld.pass.send(()).unwrap();
+    assert_eq!(released.reply().await, Ok(()));
+
+    let mut right = join(server.connect().await, RIGHT, &lasting()).await;
+    assert_eq!(right.claim(b"k").await, Ok(Err(Claimed(silo.me.clone()))));
 }
 
 /// As when NATS lost what it had confirmed.

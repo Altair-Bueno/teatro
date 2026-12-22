@@ -723,14 +723,15 @@ async fn lapsed_leases_drop_their_claims(#[future(awt)] etcd: Option<EtcdServer>
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
-    assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
+    let held = directory(left, claim(other(), b"k")).await;
+    assert!(matches!(held, Ok(Ok(_))), "{held:?}");
     assert_eq!(
         directory(right, claim(other(), b"k")).await,
         Ok(Err(Claimed(LEFT)))
     );
     cut.unwrap().abort();
     let started = Instant::now();
-    while directory(right, claim(other(), b"k")).await != Ok(Ok(())) {
+    while !matches!(directory(right, claim(other(), b"k")).await, Ok(Ok(_))) {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the lease never lapsed"
@@ -1092,13 +1093,14 @@ async fn silos_that_advertise_nothing_keep_their_lease(#[future(awt)] etcd: Opti
         return;
     };
     let left = pair.left.client;
-    assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
+    let held = directory(left, claim(other(), b"k")).await;
+    assert!(matches!(held, Ok(Ok(_))), "{held:?}");
     tokio::time::sleep(config.lease * 2).await;
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 1);
     revoke_all(&pair.endpoint, &pair.cluster).await;
     let revoked = Instant::now();
-    while directory(left, claim(other(), b"j")).await != Ok(Ok(())) {
+    while !matches!(directory(left, claim(other(), b"j")).await, Ok(Ok(_))) {
         assert!(
             revoked.elapsed() < Duration::from_secs(30),
             "the lease never came back"

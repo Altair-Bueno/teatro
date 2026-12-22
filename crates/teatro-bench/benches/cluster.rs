@@ -31,6 +31,7 @@ use teatro::Worker;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Lapsed;
@@ -235,8 +236,8 @@ impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Always {
         &mut self,
         _: Claim<Bytes, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, Infallible>> {
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<Result<ClaimToken, Claimed<Peer>>, Infallible>> {
+        ready(Ok(Ok(ClaimToken(0))))
     }
 }
 

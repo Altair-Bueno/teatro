@@ -23,6 +23,7 @@ use etcd_client::ResponseHeader;
 use etcd_client::Txn;
 use etcd_client::TxnOp;
 use etcd_client::TxnOpResponse;
+use etcd_client::TxnResponse;
 use etcd_client::WatchOptions;
 use etcd_client::WatchStream;
 use teatro::Anywhere;
@@ -39,6 +40,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -785,18 +787,26 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         Ok(Err(Lapsed))
     }
 
-    async fn claim(&self, claim: Claim<B, P>) -> Result<Result<(), Claimed<P>>, NoReply>
+    /// Claim a grain, over the silo's own claim if it holds the grain
+    /// already: that one may be about to be released.
+    async fn claim(&self, claim: Claim<B, P>) -> Result<Result<ClaimToken, Claimed<P>>, NoReply>
     where
         B: AsRef<[u8]>,
         C: Decode<P>,
     {
         self.joined()?;
         let key = self.keys.claim(claim.interface, claim.key.as_ref());
-        let put = PutOptions::new().with_lease(self.lease.id);
+        let me = &self.lease.me;
+        let options = PutOptions::new().with_lease(self.lease.id);
+        let put = TxnOp::put(key.clone(), me.clone(), Some(options));
+        let again = Txn::new()
+            .when([Compare::value(key.clone(), CompareOp::Equal, me.clone())])
+            .and_then([put.clone()])
+            .or_else([TxnOp::get(key.clone(), None)]);
         let txn = Txn::new()
-            .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
-            .and_then([TxnOp::put(key.clone(), self.lease.me.clone(), Some(put))])
-            .or_else([TxnOp::get(key, None)]);
+            .when([Compare::create_revision(key, CompareOp::Equal, 0)])
+            .and_then([put])
+            .or_else([TxnOp::txn(again)]);
         // A repeat would find the claim made before, but one that arrives
         // after the silo released it would claim the grain again, for no
         // activation.
@@ -806,14 +816,18 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .txn(Repeat::Unsent, txn)
             .await
             .map_err(|_unreachable_or_lapsed| NoReply)?;
-        if response.succeeded() {
-            return Ok(Ok(()));
+        let again = match response.op_responses().into_iter().next() {
+            Some(TxnOpResponse::Txn(again)) => Some(again),
+            _ => None,
+        };
+        if response.succeeded() || again.as_ref().is_some_and(TxnResponse::succeeded) {
+            let revision = response.header().map(ResponseHeader::revision);
+            let revision = revision.and_then(|revision| u64::try_from(revision).ok());
+            return revision.map(ClaimToken).map(Ok).ok_or(NoReply);
         }
-        let holder = first_value(response.op_responses().first()).ok_or(NoReply)?;
-        if holder == self.lease.me {
-            return Ok(Ok(()));
-        }
-        self.decode(&holder).map(|holder| Err(Claimed(holder)))
+        let held = again.and_then(|again| first_value(again.op_responses().first()));
+        self.decode(&held.ok_or(NoReply)?)
+            .map(|holder| Err(Claimed(holder)))
     }
 
     async fn release(&self, release: Release<B>) -> Result<(), NoReply>
@@ -821,11 +835,13 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         B: AsRef<[u8]>,
     {
         let key = self.keys.claim(release.interface, release.key.as_ref());
+        let ClaimToken(revision) = release.claim;
+        let revision = i64::try_from(revision).map_err(|_not_of_etcd| NoReply)?;
         let txn = Txn::new()
-            .when([Compare::value(
+            .when([Compare::mod_revision(
                 key.clone(),
                 CompareOp::Equal,
-                self.lease.me.clone(),
+                revision,
             )])
             .and_then([TxnOp::delete(key, None)]);
         // Arriving late, it would release a newer claim of this silo.
@@ -930,7 +946,7 @@ duplicate! {
             let advertised = self.joined().map(|()| self.advertise(msg));
             async move { advertised?.await }
         ];
-        [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
+        [LocalQuery] [] [Claim<B, P>] [Result<ClaimToken, Claimed<P>>] [self.claim(msg)];
         [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
         [LocalQuery] [] [Locate<B, P>] [Option<P>] [self.locate(msg)];
         [Query] [+ Send] [Renew] [Result<(), Lapsed>] [
@@ -942,7 +958,7 @@ duplicate! {
             let advertised = self.joined().map(|()| self.advertise(msg));
             async move { advertised?.await }
         ];
-        [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
+        [Query] [+ Send] [Claim<B, P>] [Result<ClaimToken, Claimed<P>>] [self.claim(msg)];
         [Query] [+ Send] [Release<B>] [()] [self.release(msg)];
         [Query] [+ Send] [Locate<B, P>] [Option<P>] [self.locate(msg)];
     ]

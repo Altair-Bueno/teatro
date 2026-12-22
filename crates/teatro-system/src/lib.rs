@@ -29,6 +29,7 @@ mod topic;
 
 pub use directory::Advertise;
 pub use directory::Claim;
+pub use directory::ClaimToken;
 pub use directory::Claimed;
 pub use directory::DirectoryApi;
 pub use directory::Eligible;

@@ -13,6 +13,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -224,13 +225,23 @@ impl DirectoryMember for Member {
         &mut self,
         interface: Fingerprint,
         key: &[u8],
-    ) -> Result<Result<(), Claimed<u8>>, NoReply> {
+    ) -> Result<Result<ClaimToken, Claimed<u8>>, NoReply> {
         self.ask(Claim::new(interface, key.to_vec())).await
     }
 
-    async fn release(&mut self, interface: Fingerprint, key: &[u8]) -> Result<(), NoReply> {
+    async fn release(
+        &mut self,
+        interface: Fingerprint,
+        key: &[u8],
+        claim: ClaimToken,
+    ) -> Result<(), NoReply> {
         let key = key.to_vec();
-        self.ask(Release { interface, key }).await
+        self.ask(Release {
+            interface,
+            key,
+            claim,
+        })
+        .await
     }
 
     async fn locate(

@@ -148,9 +148,23 @@ pub struct Lapsed;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Claimed<P>(pub P);
 
+/// Names one [`Claim`] a directory granted, for [`Release`] to give back that
+/// claim and no other.
+///
+/// The directory picks the number: a revision, a sequence or a counter. Of
+/// two claims of one grain, the one granted later has the greater token. A
+/// token means nothing to any other directory, and never leaves the silo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClaimToken(pub u64);
+
 /// Record that this silo activates grain `key` of `interface`, unless
 /// another silo already holds the activation. This is what guarantees a
 /// single activation per virtual grain.
+///
+/// The directory answers with a [`ClaimToken`] naming the claim. A silo that
+/// holds the grain already makes a new claim in place of its former one,
+/// under a new token, and is never answered [`Claimed`]: a [`Release`] of the
+/// former claim may still be under way, and must miss the new one.
 ///
 /// Once the silo's lease ended, claims fail with
 /// [`NoReply`](teatro_core::NoReply) until a [`Renew`] answered [`Lapsed`]:
@@ -187,16 +201,24 @@ impl<B, P> Claim<B, P> {
 
 impl<B: 'static, P: 'static> Message for Claim<B, P> {
     const NAME: &'static str = "_teatro.directory.claim";
-    type Reply = Result<(), Claimed<P>>;
+    type Reply = Result<ClaimToken, Claimed<P>>;
 }
 
-/// This silo no longer activates grain `key` of `interface`.
+/// This silo no longer activates grain `key` of `interface` under the claim
+/// that `claim` names.
+///
+/// The directory removes that claim only. A release whose token names no
+/// current claim, as the silo claimed the grain again or lost it meanwhile,
+/// changes nothing and is answered like any other. So it does not matter
+/// when a release arrives, nor whether it is served beside a later claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release<B> {
     /// Interface of the grain.
     pub interface: Fingerprint,
     /// Encoded key of the grain.
     pub key: B,
+    /// The claim given back.
+    pub claim: ClaimToken,
 }
 
 impl<B: 'static> Message for Release<B> {

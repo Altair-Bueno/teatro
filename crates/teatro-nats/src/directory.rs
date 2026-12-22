@@ -18,6 +18,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -470,17 +471,15 @@ impl<P: 'static, C> NatsDirectory<P, C> {
 
     /// Confirm a claim just made: it only counts if the session did not end
     /// before, as another silo may have taken the grain over then.
-    async fn confirm(&self, id: SessionId) -> Result<Result<(), Claimed<P>>, NoReply> {
+    async fn confirm(&self, id: SessionId) -> Result<(), NoReply> {
         let session = self.ledger.session(id);
         let found = self.ledger.read(&session).await.map_err(unconfirmed)?;
-        if found.value.is_some() {
-            Ok(Ok(()))
-        } else {
-            Err(NoReply)
-        }
+        found.value.map(drop).ok_or(NoReply)
     }
 
-    async fn claim(&self, claim: Claim<Bytes, P>) -> Result<Result<(), Claimed<P>>, NoReply>
+    /// Claim a grain, over the silo's own claim if it holds the grain
+    /// already: that one may be about to be released.
+    async fn claim(&self, claim: Claim<Bytes, P>) -> Result<Result<ClaimToken, Claimed<P>>, NoReply>
     where
         C: Decode<P>,
     {
@@ -496,8 +495,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 .write(&subject, expected, mine.clone(), None)
                 .await
                 .map_err(unconfirmed)?;
-            if written.is_ok() {
-                return self.confirm(id).await;
+            if let Ok(sequence) = written {
+                self.confirm(id).await?;
+                return Ok(Ok(ClaimToken(sequence)));
             }
             let held = self.ledger.read(&subject).await.map_err(unconfirmed)?;
             expected = held.sequence;
@@ -506,7 +506,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             };
             let (session, peer) = signature(&value).ok_or(NoReply)?;
             if session == id {
-                return self.confirm(id).await;
+                continue;
             }
             if peer == self.me {
                 self.ledger.end(session).await.map_err(unconfirmed)?;
@@ -521,19 +521,12 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let subject = self
             .ledger
             .under("claim", &self.suffix(release.interface, &release.key)?);
-        let held = self.ledger.read(&subject).await.map_err(unconfirmed)?;
-        let mine = held
-            .value
-            .as_deref()
-            .and_then(signature)
-            .is_some_and(|(session, _)| session == self.session.id());
-        if mine {
-            let _taken_over = self
-                .ledger
-                .erase(&subject, Some(held.sequence))
-                .await
-                .map_err(unconfirmed)?;
-        }
+        let ClaimToken(sequence) = release.claim;
+        let _claimed_again = self
+            .ledger
+            .erase(&subject, Some(sequence))
+            .await
+            .map_err(unconfirmed)?;
         Ok(())
     }
 
@@ -649,7 +642,7 @@ duplicate! {
             &self,
             claim: Claim<Bytes, P>,
             _: &mut X,
-        ) -> Result<Result<(), Claimed<P>>, NoReply> {
+        ) -> Result<Result<ClaimToken, Claimed<P>>, NoReply> {
             self.claim(claim).await
         }
     }

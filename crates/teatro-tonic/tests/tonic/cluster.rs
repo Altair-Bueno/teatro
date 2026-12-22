@@ -41,6 +41,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
@@ -380,7 +381,8 @@ pub(super) trait RegistryApi {
 #[derive(Debug, Default, teatro::Dispatch)]
 pub(super) struct Registry {
     advertised: Vec<(Fingerprint, Eligible<Bytes>, Peer, u16)>,
-    claims: Vec<(Fingerprint, Bytes, Peer)>,
+    claims: Vec<(Fingerprint, Bytes, Peer, ClaimToken)>,
+    granted: u64,
 }
 
 impl Grain for Registry {
@@ -394,8 +396,8 @@ impl Registry {
     fn holder(&self, interface: Fingerprint, key: &[u8]) -> Option<Peer> {
         self.claims
             .iter()
-            .find(|(at, held, _)| *at == interface && held == key)
-            .map(|(_, _, holder)| holder.clone())
+            .find(|(at, held, ..)| *at == interface && held == key)
+            .map(|(_, _, holder, _)| holder.clone())
     }
 
     fn locate(&self, interface: Fingerprint, key: &[u8]) -> Option<Peer> {
@@ -433,7 +435,7 @@ where
 {
     fn handle(&mut self, _: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
         let asking = cx.id().key().clone();
-        self.claims.retain(|(_, _, holder)| *holder != asking);
+        self.claims.retain(|(_, _, holder, _)| *holder != asking);
         self.advertised.retain(|(_, _, peer, _)| *peer != asking);
         ready(Ok(()))
     }
@@ -467,14 +469,18 @@ where
         &mut self,
         claim: Claim<Bytes, Peer>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Result<ClaimToken, Claimed<Peer>>, NoReply>> + Send {
         let asking = cx.id().key().clone();
         let outcome = match self.holder(claim.interface, &claim.key) {
             Some(holder) if holder != asking => Err(Claimed(holder)),
-            Some(_) => Ok(()),
-            None => {
-                self.claims.push((claim.interface, claim.key, asking));
-                Ok(())
+            Some(_) | None => {
+                self.claims
+                    .retain(|(at, key, ..)| !(*at == claim.interface && *key == claim.key));
+                self.granted += 1;
+                let token = ClaimToken(self.granted);
+                self.claims
+                    .push((claim.interface, claim.key, asking, token));
+                Ok(token)
             }
         };
         ready(Ok(outcome))
@@ -488,11 +494,10 @@ where
     fn handle(
         &mut self,
         release: Release<Bytes>,
-        cx: &mut C,
+        _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        let asking = cx.id().key().clone();
-        self.claims.retain(|(at, key, holder)| {
-            !(*at == release.interface && *key == release.key && *holder == asking)
+        self.claims.retain(|(at, key, _, token)| {
+            !(*at == release.interface && *key == release.key && *token == release.claim)
         });
         ready(Ok(()))
     }
@@ -1109,15 +1114,21 @@ async fn items_reach_subscribers_their_stream_does_not_know() {
     );
 }
 
-/// Make the registry forget that `silo` advertises or holds tally `key`.
+/// Make the registry forget that `silo` advertises or holds tally `key`,
+/// which it claims once more to learn what to release.
 async fn forget(client: Client<Node>, silo: &Peer, key: u32) {
     let mut buf = [0; 8];
     let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
     let interface = Fingerprint::interface::<TallyApi>();
     let registry = GrainId::<RegistryApi>::new(silo.clone());
+    let key = Bytes::copy_from_slice(&buf[..written]);
+    let claim = Claim::new(interface, key.clone());
+    let claimed = client.request(&registry, claim).await.unwrap();
+    let claim = claimed.reply().await.unwrap().unwrap();
     let release = Release {
         interface,
-        key: Bytes::copy_from_slice(&buf[..written]),
+        key,
+        claim,
     };
     let released = client.request(&registry, release).await.unwrap();
     assert!(released.reply().await.is_ok());

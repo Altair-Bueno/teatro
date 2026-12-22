@@ -85,6 +85,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::Clear;
 use teatro::system::Conflict;
@@ -3522,7 +3523,9 @@ struct KitLease {
 #[derive(Debug, Default, teatro::LocalDispatch, teatro::Dispatch)]
 pub struct KitClaims {
     advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
-    claims: Vec<(Fingerprint, Vec<u8>, KitPeer)>,
+    claims: Vec<(Fingerprint, Vec<u8>, KitPeer, ClaimToken)>,
+    /// How many claims were granted, which names the last one.
+    granted: u64,
     leases: Vec<KitLease>,
     hung: Vec<KitPeer>,
     /// What else is left unanswered, and to which silo.
@@ -3566,8 +3569,8 @@ impl KitClaims {
     fn holder(&self, interface: Fingerprint, key: &[u8]) -> Option<KitPeer> {
         self.claims
             .iter()
-            .find(|(at, held, _)| *at == interface && held == key)
-            .map(|&(_, _, holder)| holder)
+            .find(|(at, held, ..)| *at == interface && held == key)
+            .map(|&(_, _, holder, _)| holder)
     }
 
     fn locate(&self, interface: Fingerprint, version: u16, key: &[u8]) -> Option<KitPeer> {
@@ -3647,7 +3650,7 @@ impl KitClaims {
     }
 
     fn drop_holdings(&mut self, peer: KitPeer) {
-        self.claims.retain(|&(_, _, holder)| holder != peer);
+        self.claims.retain(|&(_, _, holder, _)| holder != peer);
         self.advertised.retain(|&(_, _, at, _)| at != peer);
     }
 
@@ -3752,15 +3755,18 @@ impl KitClaims {
         &mut self,
         asking: KitPeer,
         claim: Claim<Vec<u8>, KitPeer>,
-    ) -> Result<(), Claimed<KitPeer>> {
-        match self.holder(claim.interface, &claim.key) {
-            Some(holder) if holder != asking => Err(Claimed(holder)),
-            Some(_) => Ok(()),
-            None => {
-                self.claims.push((claim.interface, claim.key, asking));
-                Ok(())
-            }
+    ) -> Result<ClaimToken, Claimed<KitPeer>> {
+        let holder = self.holder(claim.interface, &claim.key);
+        if let Some(holder) = holder.filter(|holder| *holder != asking) {
+            return Err(Claimed(holder));
         }
+        self.claims
+            .retain(|(at, key, ..)| !(*at == claim.interface && *key == claim.key));
+        self.granted += 1;
+        let token = ClaimToken(self.granted);
+        self.claims
+            .push((claim.interface, claim.key, asking, token));
+        Ok(token)
     }
 }
 
@@ -3841,7 +3847,7 @@ duplicate! {
             &mut self,
             claim: Claim<Vec<u8>, KitPeer>,
             cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
+        ) -> impl Future<Output = Result<Result<ClaimToken, Claimed<KitPeer>>, NoReply>> maybe_send {
             let asking = *cx.id().key();
             self.expire(cx.silo().binding().now());
             ready(if self.refuses_leased(asking) {
@@ -3863,9 +3869,8 @@ duplicate! {
             if self.down {
                 return ready(Err(NoReply));
             }
-            let asking = *cx.id().key();
-            self.claims.retain(|(at, key, holder)| {
-                !(*at == release.interface && *key == release.key && *holder == asking)
+            self.claims.retain(|(at, key, _, token)| {
+                !(*at == release.interface && *key == release.key && *token == release.claim)
             });
             ready(Ok(()))
         }
@@ -4217,7 +4222,7 @@ duplicate! {
             &mut self,
             msg: Claim<Vec<u8>, KitPeer>,
             cx: &mut C,
-        ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
+        ) -> impl Future<Output = Result<Result<ClaimToken, Claimed<KitPeer>>, NoReply>> maybe_send {
             let me = self.me;
             async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
         }
@@ -4304,13 +4309,20 @@ duplicate! {
 /// Key of the counter whose claims a [`HeldDirectory`] holds.
 pub const CLAIMED: u32 = 17;
 
+/// Key of the counter whose releases a [`HeldDirectory`] serves late.
+pub const OVERTAKEN: u32 = 18;
+
 /// A [`KitDirectory`] whose claims of counter [`CLAIMED`] wait at its
-/// [`SaveGate`], when it has one, telling the gate the key.
+/// [`SaveGate`], when it has one, telling the gate the key. With a gate it
+/// also answers a release of counter [`OVERTAKEN`] at once, telling the gate
+/// the key, but serves it only after the next claim of that counter, as a
+/// directory that serves both at once may.
 #[derive(teatro::LocalDispatch)]
 #[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct HeldDirectory<B: Binding> {
     directory: KitDirectory,
     gate: Option<SaveGate<B>>,
+    overtaken: Option<Release<Vec<u8>>>,
 }
 
 impl<B: Binding> fmt::Debug for HeldDirectory<B> {
@@ -4318,6 +4330,7 @@ impl<B: Binding> fmt::Debug for HeldDirectory<B> {
         f.debug_struct("HeldDirectory")
             .field("directory", &self.directory)
             .field("gated", &self.gate.is_some())
+            .field("overtaken", &self.overtaken)
             .finish()
     }
 }
@@ -4329,6 +4342,7 @@ impl<B: Binding> HeldDirectory<B> {
         Self {
             directory: KitDirectory::new(me),
             gate,
+            overtaken: None,
         }
     }
 }
@@ -4343,29 +4357,58 @@ impl<B: Binding> Pinned for HeldDirectory<B> {}
 impl<B, C> LocalHandle<Claim<Vec<u8>, KitPeer>, C> for HeldDirectory<B>
 where
     B: Binding,
-    C: LocalOnSilo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>,
+    C: LocalOnSilo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>
+        + LocalOnSilo<KitClaimsApi, Release<Vec<u8>>>,
 {
     async fn handle(
         &mut self,
         claim: Claim<Vec<u8>, KitPeer>,
         cx: &mut C,
-    ) -> Result<Result<(), Claimed<KitPeer>>, NoReply> {
-        if claim.interface == Fingerprint::interface::<CounterApi>()
-            && <u32 as KitWire>::read(&claim.key) == Some(CLAIMED)
+    ) -> Result<Result<ClaimToken, Claimed<KitPeer>>, NoReply> {
+        if is_counter(claim.interface, &claim.key, CLAIMED)
             && let Some(gate) = &mut self.gate
         {
             let _test_gone = B::Channels::try_send(&gate.entered, CLAIMED);
             let _released_or_gone = B::Channels::recv(&mut gate.release).await;
         }
-        LocalHandle::handle(&mut self.directory, claim, cx).await
+        let overtaken = self
+            .overtaken
+            .take_if(|_| is_counter(claim.interface, &claim.key, OVERTAKEN));
+        let claimed = LocalHandle::handle(&mut self.directory, claim, cx).await;
+        if let Some(release) = overtaken {
+            LocalHandle::handle(&mut self.directory, release, cx).await?;
+        }
+        claimed
     }
+}
+
+impl<B, C> LocalHandle<Release<Vec<u8>>, C> for HeldDirectory<B>
+where
+    B: Binding,
+    C: LocalOnSilo<KitClaimsApi, Release<Vec<u8>>>,
+{
+    async fn handle(&mut self, release: Release<Vec<u8>>, cx: &mut C) -> Result<(), NoReply> {
+        if let Some(gate) = &self.gate
+            && is_counter(release.interface, &release.key, OVERTAKEN)
+        {
+            self.overtaken = Some(release);
+            let _test_gone = B::Channels::try_send(&gate.entered, OVERTAKEN);
+            return Ok(());
+        }
+        LocalHandle::handle(&mut self.directory, release, cx).await
+    }
+}
+
+/// Whether the encoded `key` of `interface` is counter `counter`.
+fn is_counter(interface: Fingerprint, key: &[u8], counter: u32) -> bool {
+    interface == Fingerprint::interface::<CounterApi>()
+        && <u32 as KitWire>::read(key) == Some(counter)
 }
 
 duplicate! {
     [
         message;
         [Leave];
-        [Release<Vec<u8>>];
         [Locate<Vec<u8>, KitPeer>];
     ]
     impl<B, C> LocalHandle<message, C> for HeldDirectory<B>
@@ -7722,7 +7765,7 @@ async fn declined_by_a_host_that_left<H: Harness>(
         .request_local(&GrainId::<KitClaimsApi>::new(RIGHT), claim)
         .await
         .ok();
-    assert_eq!(reply(claimed).await, Ok(Ok(())));
+    assert!(matches!(reply(claimed).await, Ok(Ok(_))));
     let declining = async {
         let Some((_, receipt)) = <H::Binding as Binding>::Channels::recv(&mut to_right).await
         else {
@@ -8336,7 +8379,7 @@ pub async fn stale_locations_are_forwarded<H: Harness>(binding: H::Binding) {
     binding.sleep(idle * 10).await;
     let interface = Fingerprint::interface::<CounterApi>();
     let claimed = directory(left, Claim::new(interface, counter_key(11))).await;
-    assert_eq!(claimed, Ok(Ok(())));
+    assert!(matches!(claimed, Ok(Ok(_))), "{claimed:?}");
     assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(6));
     assert_eq!(count(right, 11).await, Ok(6));
 }
@@ -8410,7 +8453,7 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
     binding.sleep(idle * 10).await;
     let interface = Fingerprint::interface::<CounterApi>();
     let claimed = directory(left, Claim::new(interface, counter_key(11))).await;
-    assert_eq!(claimed, Ok(Ok(())));
+    assert!(matches!(claimed, Ok(Ok(_))), "{claimed:?}");
     assert_eq!(
         ask::<_, CounterApi, _>(left, 11, Add(1)).await,
         Err(CallError::NoReply)
@@ -8418,17 +8461,30 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
     assert!(eventually(&binding, || async { count(right, LOST).await == Ok(1) }).await);
 }
 
-/// Claim grain `key` of `interface` in the suite's directory as `holder`.
-async fn claim_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32) {
+/// What the suite's directory answers a claim of counter `key` made as
+/// `holder`.
+async fn claims_as<B: Binding>(
+    client: Client<Kit<B>>,
+    holder: KitPeer,
+    key: u32,
+) -> Result<Result<ClaimToken, Claimed<KitPeer>>, CallError> {
     let claim = Claim::new(Fingerprint::interface::<CounterApi>(), counter_key(key));
-    let claimed = match client
+    match client
         .request_local(&GrainId::<KitClaimsApi>::new(holder), claim)
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
         Err(_) => Err(CallError::Refused),
+    }
+}
+
+/// Claim counter `key` in the suite's directory as `holder`.
+async fn claim_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32) -> ClaimToken {
+    let claimed = claims_as(client, holder, key).await;
+    let Ok(Ok(claim)) = claimed else {
+        unreachable!("the counter could not be claimed: {claimed:?}");
     };
-    assert_eq!(claimed, Ok(Ok(())));
+    claim
 }
 
 /// The outcome of a call made with `call_into` to a grain on another silo
@@ -10658,6 +10714,123 @@ pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H
     assert_eq!(added, Ok(1));
 }
 
+/// The suite's two hosts, with a lease that outlasts the scenario, renewed
+/// every `renew_every`, and counters retiring after `idle`; [`RIGHT`] with a
+/// [`HeldDirectory`] that holds claims at the gate returned.
+fn claiming_cluster<H: Harness>(
+    binding: H::Binding,
+    renew_every: Duration,
+    idle: Option<Duration>,
+) -> (Pair<H::Binding>, Gated<H::Binding>) {
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(renew_every)
+        .fence_margin(FENCE_MARGIN)
+        .fenced_retry(FENCE_MARGIN)
+        .build();
+    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let claims = SaveGate {
+        entered,
+        release: released,
+    };
+    let gates = (None, (None, None), None, Some(claims), None);
+    let roles = (Role::Host, Role::Host);
+    let pair = steered_cluster::<H>(binding, roles, idle, config, Tuning::LOOSE, gates);
+    (pair, (entering, release))
+}
+
+/// A silo that retires a grain and is asked for it again at once claims it
+/// anew, and holds it even when the directory serves the release of its
+/// former claim after the new one.
+pub async fn grains_claimed_again_outlive_a_late_release<H: Harness>(binding: H::Binding) {
+    let renew_every = Duration::from_millis(10);
+    let ((left, silo, _running), (mut entering, _release)) =
+        claiming_cluster::<H>(binding.clone(), renew_every, Some(IDLE));
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, OVERTAKEN, Add(1)).await,
+        Ok(1)
+    );
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(OVERTAKEN),
+        "the idle grain was never released"
+    );
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, OVERTAKEN, Add(1)).await,
+        Ok(2)
+    );
+    assert_eq!(
+        claims_as(left, LEFT, OVERTAKEN).await,
+        Ok(Err(Claimed(RIGHT))),
+        "the late release freed a grain its silo had claimed again"
+    );
+}
+
+/// A silo that claims a grain once more, as the directory left the first
+/// claim unanswered for long, gives back the later claim once the grain
+/// retired, though its activation started under the earlier one.
+pub async fn grains_claimed_twice_are_given_back<H: Harness>(binding: H::Binding) {
+    let renew_every = Duration::from_millis(10);
+    let ((left, silo, _running), (_entering, release)) =
+        claiming_cluster::<H>(binding.clone(), renew_every, Some(IDLE));
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    let unanswered = ask::<_, CounterApi, _>(right, CLAIMED, Add(1)).await;
+    assert!(unanswered.is_err(), "{unanswered:?} without a claim");
+    binding.sleep(RESPONSE_TIMEOUT / 10).await;
+    let (added, ()) = join(ask::<_, CounterApi, _>(right, CLAIMED, Add(1)), async {
+        binding.sleep(RESPONSE_TIMEOUT / 10).await;
+        drop(release);
+    })
+    .await;
+    assert!(added.is_ok(), "{added:?}");
+    let freed = eventually(&binding, || async move {
+        matches!(claims_as(left, LEFT, CLAIMED).await, Ok(Ok(_)))
+    });
+    assert!(freed.await, "a claim of the retired grain still stands");
+}
+
+/// A claim granted once the silo was fenced is given back itself, not the
+/// former claim of the activation that is still ending: another silo may
+/// claim the grain then, rather than once the lease ran out.
+pub async fn claims_granted_while_fenced_are_given_back<H: Harness>(binding: H::Binding) {
+    let ((left, silo, running), (mut entering, release)) =
+        claiming_cluster::<H>(binding.clone(), RESPONSE_TIMEOUT / 4, None);
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    let fencer = running.fencer();
+    let counter = GrainId::<CounterApi>::new(CLAIMED);
+    let busy = Busy {
+        duration: RESPONSE_TIMEOUT,
+    };
+    let _first_claim_answered = <H::Binding as Binding>::Channels::try_send(&release, ());
+    let _still_ending = right.request_local(&counter, busy).await.ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(CLAIMED),
+        "the grain was never claimed"
+    );
+    fencer.fence();
+    let claimed_again = matches!(
+        select(
+            pin!(ask::<_, CounterApi, _>(right, CLAIMED, Add(1))),
+            pin!(<H::Binding as Binding>::Channels::recv(&mut entering)),
+        )
+        .await,
+        Either::Right((Some(CLAIMED), _))
+    );
+    assert!(claimed_again, "the grain was never claimed again");
+    fencer.fence();
+    drop(release);
+    let freed = eventually(&binding, || async move {
+        matches!(claims_as(left, LEFT, CLAIMED).await, Ok(Ok(_)))
+    });
+    assert!(freed.await, "the claim granted while fenced still stands");
+}
+
 /// A grain whose activation a fence retired is claimed again by its next
 /// caller and served by a fresh activation, which starts from what the
 /// fenced one saved last.
@@ -10865,9 +11038,8 @@ const NEAR: u32 = 902;
 /// running no turn: by then the fence reached every activation of the
 /// silo's counters.
 async fn let_go<B: Binding>(binding: &B, left: Client<Kit<B>>, key: u32) {
-    let interface = Fingerprint::interface::<CounterApi>();
     let free = eventually(binding, || async move {
-        directory(left, Claim::new(interface, counter_key(key))).await == Ok(Ok(()))
+        matches!(claims_as(left, LEFT, key).await, Ok(Ok(_)))
     })
     .await;
     assert!(free, "the fenced silo never let go of a counter");
@@ -12076,12 +12248,13 @@ pub async fn moved_notices_do_not_make_a_location_trusted_longer<H: Harness>(bin
     assert_eq!(join(asked, answered).await, (Ok(8), Some(RIGHT)));
 }
 
-/// Release grain `key` of the suite's counters in the suite's directory as
-/// `holder`.
+/// Release counter `key` in the suite's directory as `holder`, which holds
+/// it.
 async fn release_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32) {
     let release = Release {
         interface: Fingerprint::interface::<CounterApi>(),
         key: counter_key(key),
+        claim: claim_as(client, holder, key).await,
     };
     let released = match client
         .request_local(&GrainId::<KitClaimsApi>::new(holder), release)
@@ -13476,6 +13649,9 @@ macro_rules! conformance_tests {
             fenced_activations_finish_reads_and_save_deferred_turns,
             fenced_activations_finish_the_reads_they_run,
             claims_answered_after_a_fence_are_made_again,
+            grains_claimed_again_outlive_a_late_release,
+            grains_claimed_twice_are_given_back,
+            claims_granted_while_fenced_are_given_back,
             fenced_grains_are_served_again_once_claimed,
             activations_fenced_while_starting_serve_nothing,
             fences_pass_full_mailboxes,
