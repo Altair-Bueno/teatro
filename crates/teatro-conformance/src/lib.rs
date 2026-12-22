@@ -244,6 +244,7 @@ pub const RELAPSING: u32 = 905;
 /// Key of the only bus the suite pins.
 pub const BUS: u32 = 1;
 
+pub mod answers;
 pub mod delivery;
 pub mod directory;
 pub mod drains;
@@ -1956,20 +1957,20 @@ pub async fn pool_members_outlast_failed_turns<B: Binding + SpawnLocal>(binding:
     assert_eq!(ask::<B, PoolApi, _>(client, POOL, Count).await, Ok(3));
 }
 
-/// A member that fails to start answers the request that started it with
-/// no reply and leaves its place free, so the next request starts another.
+/// A member that fails to start refuses the request that started it, of
+/// which no turn ran, and leaves its place free, so the next request starts
+/// another.
 pub async fn pools_start_members_again_after_failed_starts<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
     let ping = || ask::<B, FlakyPoolApi, _>(client, POOL, Ping);
     for _ in 0..=MEMBERS.get() {
-        assert_eq!(ping().await, Err(CallError::NoReply));
+        assert_eq!(ping().await, Err(CallError::Refused));
     }
     assert_eq!(ask::<B, CounterApi, _>(client, SWITCH, Add(1)).await, Ok(1));
     assert_eq!(ping().await, Ok(()));
 }
 
-/// A request that expires while queued is answered with no reply and never
-/// handled.
+/// A request that expires while queued is refused, and never handled.
 pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
@@ -1986,7 +1987,7 @@ pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding
     };
     let (busy, expiring) = join(busy, expiring).await;
     assert_eq!(busy, Ok(()));
-    assert_eq!(expiring, Err(CallError::NoReply));
+    assert_eq!(expiring, Err(CallError::Refused));
     assert_eq!(count(client, 1).await, Ok(0));
 }
 
@@ -2041,7 +2042,7 @@ pub async fn outcomes_arrive_as_messages<B: Binding + SpawnLocal>(binding: B) {
     silo.binding().sleep(Duration::from_millis(50)).await;
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, LastReport).await,
-        Ok(Some(Err(CallError::NoReply)))
+        Ok(Some(Err(CallError::Refused)))
     );
 }
 
@@ -2157,7 +2158,7 @@ pub async fn stateless_workers_only_read<B: Binding + SpawnLocal>(binding: B) {
     assert_eq!(ask::<B, WorkerApi, _>(client, 3, Total).await, Ok(9));
     assert_eq!(
         ask::<B, WorkerApi, _>(client, 3, Mutate).await,
-        Err(CallError::NoReply)
+        Err(CallError::Refused)
     );
 }
 
@@ -6193,7 +6194,10 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
-    assert_eq!(added, Err(CallError::NoReply));
+    assert!(
+        matches!(added, Err(CallError::Refused | CallError::NoReply)),
+        "{added:?}"
+    );
     assert!(
         waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
         "the sender gave up after {waited:?}"
@@ -7019,7 +7023,7 @@ pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H
         assert_eq!(right.receive_local(LEFT, unreadable).await, Ok(()));
         let heard = eventually(&binding, || async {
             ask::<_, CounterApi, _>(left, asker, LastReport).await
-                == Ok(Some(Err(CallError::NoReply)))
+                == Ok(Some(Err(CallError::Refused)))
         });
         assert!(heard.await, "the grain never heard that its request failed");
     };
@@ -7488,7 +7492,10 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
-    assert_eq!(added, Err(CallError::NoReply));
+    assert!(
+        matches!(added, Err(CallError::Refused | CallError::NoReply)),
+        "{added:?}"
+    );
     assert!(
         waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
         "the caller gave up after {waited:?}"
@@ -7950,14 +7957,14 @@ enum Left {
 /// How long a call waits that [`LEFT`] sends in role `role` to [`RIGHT`],
 /// the only host of its grain, which declines its frame as `why` as it
 /// leaves the directory, that telling `then` of the grain. In the role of a
-/// host, the grain is one [`LEFT`] serves but may not host itself. The call
-/// gets no reply.
+/// host, the grain is one [`LEFT`] serves but may not host itself. Also why
+/// the call failed.
 async fn declined_by_a_host_that_left<H: Harness>(
     binding: H::Binding,
     role: Role,
     why: Declined,
     then: Left,
-) -> Duration {
+) -> (CallError, Duration) {
     let config = ClusterConfig::builder()
         .fenced_retry(Duration::from_millis(20))
         .build();
@@ -8019,29 +8026,33 @@ async fn declined_by_a_host_that_left<H: Harness>(
         }
     };
     let ((asked, waited), ()) = join(timed(&binding, asking), declining).await;
-    assert_eq!(asked, Err(CallError::NoReply));
-    waited
+    let Err(error) = asked else {
+        unreachable!("the call was answered: {asked:?}");
+    };
+    (error, waited)
 }
 
 /// Check that a call [`declined_by_a_host_that_left`] waited until its
-/// deadline.
+/// deadline: whether it is refused by then or its caller stops waiting
+/// first, nobody says.
 async fn declined_calls_wait<H: Harness>(
     binding: H::Binding,
     role: Role,
     why: Declined,
     then: Left,
 ) {
-    let waited = declined_by_a_host_that_left::<H>(binding, role, why, then).await;
+    let (_, waited) = declined_by_a_host_that_left::<H>(binding, role, why, then).await;
     assert!(
         waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
         "the caller gave up after {waited:?}"
     );
 }
 
-/// Check that a call [`declined_by_a_host_that_left`], a fenced one, failed
-/// well before its deadline.
+/// Check that a call [`declined_by_a_host_that_left`], a fenced one, was
+/// refused well before its deadline.
 async fn declined_calls_fail<H: Harness>(binding: H::Binding, role: Role, then: Left) {
-    let waited = declined_by_a_host_that_left::<H>(binding, role, FENCED_PEER, then).await;
+    let (error, waited) = declined_by_a_host_that_left::<H>(binding, role, FENCED_PEER, then).await;
+    assert_eq!(error, CallError::Refused);
     assert!(
         waited < RESPONSE_TIMEOUT / 2,
         "the caller waited {waited:?}"
@@ -8463,7 +8474,7 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
     );
     assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
     assert!(posted, "the one-way message was refused at once");
-    assert_eq!(asked, Err(CallError::NoReply));
+    assert_eq!(asked, Err(CallError::Refused));
     assert!(
         answered < WINDOW * 2,
         "the caller waited {answered:?} for its answer"
@@ -8691,7 +8702,7 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
     assert_eq!(directory(left, claim).await, Ok(Ok(())));
     assert_eq!(
         ask::<_, CounterApi, _>(left, 11, Add(1)).await,
-        Err(CallError::NoReply)
+        Err(CallError::Refused)
     );
     assert!(eventually(&binding, || async { count(right, LOST).await == Ok(1) }).await);
 }
@@ -8739,9 +8750,11 @@ pub async fn outcomes_cross_silos<H: Harness>(binding: H::Binding) {
     assert_eq!(ask::<_, CounterApi, _>(right, 22, Activations).await, Ok(1));
 }
 
-/// A call made with `call_into` whose turn fails on another silo comes
-/// back to the caller as no outcome.
-pub async fn failed_turns_on_other_silos_answer_no_outcome<H: Harness>(binding: H::Binding) {
+/// A call made with `call_into` to a grain that cannot be loaded, on another
+/// silo, comes back to the caller as refused: no turn of it ran.
+pub async fn calls_into_grains_that_cannot_start_elsewhere_are_refused<H: Harness>(
+    binding: H::Binding,
+) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(left, 23, Add(1)).await, Ok(1));
@@ -8752,7 +8765,7 @@ pub async fn failed_turns_on_other_silos_answer_no_outcome<H: Harness>(binding: 
     );
     assert!(
         eventually(&binding, || async {
-            ask::<_, CounterApi, _>(left, 23, LastReport).await == Ok(Some(Err(CallError::NoReply)))
+            ask::<_, CounterApi, _>(left, 23, LastReport).await == Ok(Some(Err(CallError::Refused)))
         })
         .await
     );
@@ -11430,13 +11443,20 @@ pub async fn activations_fenced_while_starting_serve_nothing<H: Harness>(binding
         "the activation never loaded its grain"
     );
     running.fencer().fence();
-    assert_eq!(count(right, STARTING).await, Err(CallError::NoReply));
+    let counted = count(right, STARTING).await;
+    assert!(
+        matches!(counted, Err(CallError::Refused | CallError::NoReply)),
+        "{counted:?}"
+    );
     drop(release);
     let added = match adding {
         Some(awaiting) => awaiting.reply().await,
         None => Ok(0),
     };
-    assert_eq!(added, Err(CallError::NoReply));
+    assert!(
+        matches!(added, Err(CallError::Refused | CallError::NoReply)),
+        "{added:?}"
+    );
     assert!(
         eventually(
             &binding,
@@ -11875,8 +11895,8 @@ pub async fn leftovers_reach_the_next_activation_on_another_silo<H: Harness>(bin
 
 /// A fenced silo that stays cut off from the directory gives up on what its
 /// activations still queued once each message's own deadline passed: a
-/// request's caller gets no reply, and the silo's undelivered hooks hear of
-/// a one-way message.
+/// request is refused, unless its caller stopped waiting before, and the silo's
+/// undelivered hooks hear of a one-way message.
 pub async fn leftovers_given_up_while_cut_off_are_reported<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
     let (left, right) = (Client::new(left), Client::new(silo));
@@ -11897,7 +11917,11 @@ pub async fn leftovers_given_up_while_cut_off_are_reported<H: Harness>(binding: 
     running.fencer().fence();
     drop(release);
     assert_eq!(reply(plodding).await, Err(CallError::NoReply));
-    assert_eq!(reply(asked).await, Err(CallError::NoReply));
+    let asked = reply(asked).await;
+    assert!(
+        matches!(asked, Err(CallError::Refused | CallError::NoReply)),
+        "{asked:?}"
+    );
     let reported = eventually(&binding, || async move {
         ask::<_, TallyApi, _>(right, FENCED, Tallied).await == Ok(1)
     })
@@ -12334,8 +12358,8 @@ pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Bindin
         .post_local(&GrainId::<CounterApi>::new(3), Add(1))
         .await;
     assert_eq!(
-        sent.map_err(|undelivered| *undelivered.message()),
-        Err(Add(1))
+        sent.map_err(|undelivered| (undelivered.error(), undelivered.into_message())),
+        Err((CallError::Refused, Add(1)))
     );
 }
 
@@ -12456,9 +12480,9 @@ async fn from_right<B: Binding>(silo: &'static Kit<B>, frame: Frame<Vec<u8>, Kit
     assert!(received.is_ok(), "the ingress refused the frame");
 }
 
-/// A call whose message a silo cannot decode is answered with no reply,
-/// and reported undecodable.
-pub async fn undecodable_calls_answer_no_reply<H: Harness>(binding: H::Binding) {
+/// A call whose message a silo cannot decode is refused, and reported
+/// undecodable.
+pub async fn undecodable_calls_are_refused<H: Harness>(binding: H::Binding) {
     let (left, mut to_right) = lone::<H>(binding.clone());
     let client = Client::new(left);
     let add = Fingerprint::message::<Add>();
@@ -13221,7 +13245,8 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
                 Err(_handed_back) => true,
             }
         } else {
-            client.post_local(&id, Add(1)).await.is_ok()
+            let posted = client.post_local(&id, Add(1)).await;
+            posted.map_err(|undelivered| undelivered.error()) != Err(CallError::NoReply)
         }
     };
     let waited = async {
@@ -13751,7 +13776,7 @@ pub async fn calls_refused_once_sent_again_are_refused<H: Harness>(binding: H::B
 }
 
 /// A call [`LEFT`] sent on for a third silo to the silo holding the grain,
-/// which had no room for it, is answered to that third silo with no reply,
+/// which had no room for it, is answered to that third silo as refused,
 /// long before it stops waiting; a call [`LEFT`] awaits itself under the
 /// same correlation id is left alone, and gets its own reply.
 pub async fn calls_sent_on_and_then_refused_answer_their_first_sender<H: Harness>(
@@ -14097,7 +14122,7 @@ pub async fn replies_to_other_silos_while_the_spawner_is_full_are_answered<H: Ha
 }
 
 /// A call from another silo to an interface this silo does not serve is
-/// answered with no reply at once, even while the silo's spawner has no
+/// refused at once, even while the silo's spawner has no
 /// room.
 pub async fn calls_refused_while_the_spawner_is_full_are_answered<H: Harness>(binding: H::Binding) {
     let tuning = Tuning {
@@ -14323,7 +14348,7 @@ macro_rules! conformance_tests {
             capabilities_are_never_advertised,
             frames_forwarded_too_often_are_reported,
             outcomes_cross_silos,
-            failed_turns_on_other_silos_answer_no_outcome,
+            calls_into_grains_that_cannot_start_elsewhere_are_refused,
             outcomes_reach_grains_on_other_silos,
             timers_reach_grains_on_other_silos,
             timers_follow_their_grain_to_another_silo,
@@ -14362,7 +14387,7 @@ macro_rules! conformance_tests {
             items_for_unknown_subscribers_are_handed_over_again_when_refused,
             items_for_remote_subscribers_are_handed_over_again_when_lost,
             items_for_unknown_subscribers_are_given_up_after_every_attempt,
-            undecodable_calls_answer_no_reply,
+            undecodable_calls_are_refused,
             hosted_grains_answer_other_silos,
             undecodable_one_way_frames_are_dropped,
             one_way_frames_the_holder_never_received_are_lost,
@@ -14413,6 +14438,8 @@ macro_rules! conformance_tests {
             items_the_executor_has_no_room_for_are_delivered_later,
             outcomes_the_executor_has_no_room_for_arrive_later,
             outcomes_reach_pinned_grains_without_a_task,
+            calls_handed_back_have_no_outcome,
+            calls_without_room_for_their_task_are_refused,
             calls_the_executor_has_no_room_for_are_answered_later,
             drains_return_although_the_executor_is_gone,
             drivers_queue_waiting_tasks_or_hand_them_back,
@@ -14430,6 +14457,14 @@ macro_rules! conformance_tests {
             items_that_cannot_be_encoded_are_reported,
             hosted_subscribers_the_fanout_does_not_know_hear_items,
             items_a_fence_holds_back_are_reported_fenced,
+        );
+        $crate::conformance_tests!(@answers $harness;
+            calls_given_up_tell_their_first_sender_whether_they_ran,
+            outcomes_of_calls_given_up_come_once,
+            grains_hear_what_became_of_calls_their_peer_did_not_take,
+            silos_that_decline_a_call_give_no_outcome,
+            leftovers_their_link_never_confirmed_are_lost,
+            expired_calls_are_refused_by_every_kind_of_grain,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,
@@ -14519,6 +14554,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::executor::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@answers $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::answers::$scenario::<$harness>,
                 );
             }
         )*

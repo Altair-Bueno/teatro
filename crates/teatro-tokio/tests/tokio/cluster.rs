@@ -394,10 +394,10 @@ async fn send_grains_have_one_activation_across_silos() {
 }
 
 /// A `#[local]` message cannot be sent to a grain on another silo, so a
-/// frame naming one is a peer's mistake: the silo answers the call with no
-/// reply rather than serving it.
+/// frame naming one is a peer's mistake: the silo refuses the call
+/// rather than serving it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn calls_with_local_messages_from_other_silos_get_no_reply() {
+async fn calls_with_local_messages_from_other_silos_are_refused() {
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_left, mut left_frames) = TokioChannels::channel(Capacity::Unbounded);
     let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)]);

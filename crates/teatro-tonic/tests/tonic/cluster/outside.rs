@@ -795,7 +795,10 @@ async fn a_draining_border_is_asked_again_at_a_pace_until_the_deadline() {
             }
         }
     };
-    assert_eq!(learnt, Err(CallError::NoReply));
+    assert!(
+        matches!(learnt, Err(CallError::Refused | CallError::NoReply)),
+        "{learnt:?}"
+    );
     let most = RESPONSE_TIMEOUT.as_millis() / pace.as_millis() + 1;
     assert!(attempts > 1, "it was not asked again");
     assert!(u128::from(attempts) <= most, "asked {attempts} times");

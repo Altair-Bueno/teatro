@@ -31,6 +31,7 @@ use teatro::Outcome;
 use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Enlist;
+use teatro::system::Kind;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
@@ -82,6 +83,7 @@ use super::Tuning;
 use super::UNDECODABLE;
 use super::UNSERVED;
 use super::UNWRITABLE;
+use super::add_one;
 use super::advertised;
 use super::ask;
 use super::calling;
@@ -404,12 +406,11 @@ teatro_silo::routes!(impl<B: Binding> Spawnless<B> {
     NamesakeApi => namesakes,
 });
 
-/// The outcome of a call reaches a pinned grain of the same silo although no
-/// task can carry it there, on a silo without a network too.
-pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H::Binding) {
+/// A [`Spawnless`] silo with two namesakes, `1` and `2`, started.
+fn spawnless<B: Binding + SpawnLocal>(binding: B) -> &'static Spawnless<B> {
     let mut boot = Boot::new();
-    let silo: &'static Spawnless<H::Binding> = Box::leak(Box::new(Spawnless {
-        binding: binding.clone(),
+    let silo: &'static Spawnless<B> = Box::leak(Box::new(Spawnless {
+        binding,
         config: SiloConfig::default(),
         spawner: Host::nothing(),
         namesakes: local::pin(
@@ -419,6 +420,13 @@ pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H:
         ),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    silo
+}
+
+/// The outcome of a call reaches a pinned grain of the same silo although no
+/// task can carry it there, on a silo without a network too.
+pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H::Binding) {
+    let silo = spawnless(binding.clone());
     let (named, asker) = (GrainId::new(1), GrainId::new(2));
     let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
         &mut Client::new(silo),
@@ -437,6 +445,65 @@ pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H:
     })
     .await;
     assert!(arrived, "the outcome never reached the grain");
+}
+
+/// A call that comes back to its sender has no outcome besides.
+pub async fn calls_handed_back_have_no_outcome<H: Harness>(binding: H::Binding) {
+    let client = Client::new(spawnless(binding));
+    let (nobody, asker) = (GrainId::new(3), GrainId::new(2));
+    let mut from = client;
+    let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
+        &mut from,
+        &nobody,
+        Name,
+        &asker,
+        (),
+    )
+    .await;
+    let error = called.map_err(|undelivered| undelivered.error());
+    assert_eq!(error, Err(CallError::Refused));
+    let heard = match client.request_local(&asker, LastNamed).await {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(undelivered) => Err(undelivered.error()),
+    };
+    assert_eq!(heard, Ok(None), "the call came back and failed too");
+}
+
+/// A call from another silo that finds no room for the task that would
+/// deliver it is answered as refused.
+pub async fn calls_without_room_for_their_task_are_refused<H: Harness>(binding: H::Binding) {
+    let (gone, mut going) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::ONE);
+    let narrow = Narrow::until(binding, async move {
+        <H::Binding as Binding>::Channels::recv(&mut going).await;
+    });
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (_unhold, release) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release,
+    };
+    let tuning = Tuning {
+        tight: Tight {
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let gates = (None, None, Some(spawns));
+    let (left, mut to_right, _) = watched_with::<Narrowed<H>>(narrow.clone(), tuning, gates);
+    hold_the_spawner(left, &holds, &mut held).await;
+    drop(gone);
+    let refuses = || async { narrow.spawn_local(Box::pin(ready(()))).is_err() };
+    assert!(eventually(&narrow, refuses).await, "the executor runs on");
+    let call = add_one(101, Kind::Call(9));
+    assert_eq!(Client::new(left).receive_local(RIGHT, call).await, Ok(()));
+    let answered = <H::Binding as Binding>::Channels::recv(&mut to_right).await;
+    assert_eq!(
+        answered.map(|(answer, _)| answer.frame.header.kind),
+        Some(Kind::NoReply(9, CallError::Refused))
+    );
 }
 
 /// More calls from another silo than the executor has room for at once are

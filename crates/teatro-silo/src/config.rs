@@ -173,7 +173,8 @@ pub struct FiringConfig {
     /// firing waits in the mailbox of the timer's grain, and its turn runs,
     /// so `ack_wait` should outlast both, or the grain is delivered a
     /// firing it still holds a second time. A firing whose outcome is lost,
-    /// as with a silo that crashed, counts as lost only then. This wait
+    /// as with a silo that crashed, counts as lost only then, and one whose
+    /// link cannot tell whether it arrived at once. This wait
     /// never grows.
     #[builder(default = Duration::from_secs(90))]
     pub ack_wait: Duration,
@@ -316,7 +317,7 @@ pub struct ClusterConfig {
     #[builder(default = Duration::from_secs(1))]
     pub fenced_retry: Duration,
     /// How many silos may forward a request whose grain moved on before it
-    /// is answered with no reply.
+    /// is refused.
     #[builder(default = 2)]
     pub max_forwards: u8,
     /// The largest encoded key, message or reply the silo sends.
@@ -444,7 +445,7 @@ pub struct DrainConfig {
     ///
     /// Once it passed, the drain gives up what still waits for a retiring
     /// grain: the messages taken in for it, and the senders waiting for
-    /// the directory to say where it lives. Their callers get no reply, the
+    /// the directory to say where it lives. Their calls are refused, the
     /// silo's [undelivered](crate::Boot::on_undelivered) hooks hear of the
     /// one-way messages, and later senders to a grain still retiring are
     /// handed back undelivered. The drain then returns, reporting that it

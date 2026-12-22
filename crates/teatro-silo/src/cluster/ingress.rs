@@ -26,7 +26,6 @@ use teatro::system::Eligible;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::IngressApi;
-use teatro::system::Kind;
 use teatro::system::Receive;
 use teatro::system::TraceContext;
 
@@ -113,7 +112,8 @@ fn gave_up<S: Silo>(receipt: Sink<S>) {
 }
 
 /// Tell the sender of a frame waiting on `receipt` why the silo did not
-/// take it: the frame certainly reached no grain, and never will.
+/// take it: the frame certainly reached no grain, and never will. The sender
+/// then tells whoever waits for an outcome, and this silo nobody.
 pub(crate) fn decline<S: Silo>(receipt: Sink<S>, why: crate::Declined) {
     receipt.complete(Ok(Reply(Box::new(why))));
 }
@@ -142,6 +142,23 @@ pub(crate) fn lose<S: Silo>(
     }
 }
 
+/// Give up as `loss` on the frame described by `header`, sent first by
+/// `origin`: the hooks hear of it, whoever waits on `sink` for its outcome
+/// learns whether it may have run, and its sender, on `receipt`, that the
+/// silo is done with it.
+fn give_up<S: Silo>(
+    silo: &'static S,
+    hooks: &[OnUndelivered<S>],
+    (header, origin): (Header, &PeerOf<S>),
+    loss: Loss,
+    sink: Sink<S>,
+    receipt: Sink<S>,
+) {
+    lose(silo, hooks, header, origin, loss);
+    gave_up(receipt);
+    sink.fail(loss.into());
+}
+
 /// The frame carrying the outcome of a call to the grain its
 /// `continuation` names: the encoded `reply`, or why there is none. `trace` is
 /// where it is traced to have been sent from.
@@ -150,25 +167,7 @@ pub(crate) fn outcome_frame<S: Silo>(
     reply: Result<BufferOf<S>, CallError>,
     trace: Option<TraceContext>,
 ) -> Frame<BufferOf<S>, PeerOf<S>> {
-    let (kind, payload) = match reply {
-        Ok(reply) => (Kind::Outcome, reply),
-        Err(error) => (Kind::NoOutcome(error), BufferOf::<S>::from(Vec::new())),
-    };
-    Frame {
-        header: Header {
-            interface: continuation.interface,
-            version: continuation.version,
-            message: continuation.message,
-            kind,
-            ttl: None,
-            hops: 0,
-            trace,
-        },
-        key: continuation.key.clone(),
-        payload,
-        continuation: Some(continuation),
-        peer: None,
-    }
+    Frame::outcome(continuation, reply, trace, BufferOf::<S>::from(Vec::new()))
 }
 
 /// What frames sent from the current span tell whoever traces them.
@@ -281,8 +280,8 @@ where
 /// The grain behind the silo's [`IngressApi`]: links hand it every frame
 /// they read. It files replies with the silo's calls grain, and hands each
 /// request to a task of type `F` that delivers it to its grain, so a busy
-/// grain never holds up the frames behind it. A call it cannot deliver is
-/// answered with no reply.
+/// grain never holds up the frames behind it. Whoever made a call it cannot
+/// deliver hears whether the call may have run.
 pub struct Ingress<S: Silo, F> {
     pub(crate) inbound: HashMap<Fingerprint, Inbound<S>>,
     pub(crate) reached: HashMap<Fingerprint, Reached<S>>,
@@ -561,7 +560,7 @@ macro_rules! flavor {
             use teatro::{CallError, Anywhere, NextTo, Worker};
 
             use super::{
-                Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, decline, gave_up, held, lose, outcome_frame, route_for,
+                Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, decline, gave_up, give_up, held, lose, outcome_frame, route_for,
                 took,
             };
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
@@ -664,15 +663,15 @@ macro_rules! flavor {
 
             /// Send on to `holder` a request whose grain moved there, unless
             /// it was forwarded too often already, and tell the silo that
-            /// sent it first where the grain lives. Returns whether `holder`,
-            /// known to hold the grain `at`, took it.
+            /// sent it first where the grain lives. Fails with why it did
+            /// not go when `holder`, known to hold the grain `at`, did not
+            /// take it.
             async fn forward<I, S>(
                 silo: &'static S,
                 origin: PeerOf<S>,
                 (holder, at): (PeerOf<S>, I::Key),
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
-                hooks: &'static [OnUndelivered<S>],
-            ) -> bool
+            ) -> Result<(), Loss>
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I> + Route<SpawnApi<$task>>,
@@ -682,8 +681,7 @@ macro_rules! flavor {
                 let header = frame.header;
                 let limit = silo.network().map_or(0, |network| network.max_forwards);
                 if header.hops >= limit {
-                    lose(silo, hooks, header, &origin, Loss::Forwarded);
-                    return false;
+                    return Err(Loss::Forwarded);
                 }
                 #[cfg(feature = "tracing")]
                 tracing::trace!(
@@ -700,17 +698,11 @@ macro_rules! flavor {
                 );
                 let _spawner_full = spawn_detached(silo, send_frame(silo, origin.clone(), notice, Sink::nobody()));
                 frame.header.hops += 1;
-                frame.peer = Some(origin.clone());
+                frame.peer = Some(origin);
                 match transmit_to::<I, S>(silo, (holder, at), frame).await {
-                    Handed::Taken => true,
-                    Handed::Unconfirmed => {
-                        lose(silo, hooks, header, &origin, Loss::Lost);
-                        false
-                    }
-                    Handed::Busy | Handed::Refused => {
-                        lose(silo, hooks, header, &origin, Loss::Unreachable);
-                        false
-                    }
+                    Handed::Taken => Ok(()),
+                    Handed::Unconfirmed => Err(Loss::Lost),
+                    Handed::Busy | Handed::Refused => Err(Loss::Unreachable),
                 }
             }
 
@@ -747,8 +739,8 @@ macro_rules! flavor {
             }
 
             /// [`relay`], whatever becomes of the frame: once given up, the
-            /// silo's hooks hear of it, and its outcome comes as none, which
-            /// drains wait for through `held`. Returns whether it was sent
+            /// silo's hooks hear of it, and whoever waits for its outcome,
+            /// which drains wait for through `held`. Returns whether it was sent
             /// on.
             async fn relay_on<S>(
                 silo: &'static S,
@@ -773,9 +765,10 @@ macro_rules! flavor {
             }
 
             /// Give up as `loss` on the frame described by `header`, sent
-            /// first by `origin`: the silo's hooks hear of it, a call gets no
-            /// reply, and the grain `continuation` names no outcome, which
-            /// drains wait for through `held`.
+            /// first by `origin`: the silo's hooks hear of it, and whoever
+            /// made a call, or the grain `continuation` names, that no reply
+            /// comes and whether the call may have run, which drains wait
+            /// for through `held`.
             async fn abandon<S>(
                 silo: &'static S,
                 hooks: &'static [OnUndelivered<S>],
@@ -789,12 +782,13 @@ macro_rules! flavor {
                 $($bounds)*
             {
                 lose(silo, hooks, header, &origin, loss);
+                let error = CallError::from(loss);
                 if let Some(continuation) = continuation {
-                    let none = outcome_frame::<S>(continuation, Err(CallError::NoReply), header.trace);
+                    let none = outcome_frame::<S>(continuation, Err(error), header.trace);
                     delivery::reroute(silo, none, Sink::owing(Owed::to(held.clone()))).await;
                 }
                 if let Kind::Call(id) = header.kind {
-                    let none = answer_frame::<S>(header, id, Err(CallError::NoReply));
+                    let none = answer_frame::<S>(header, id, Err(error));
                     send_frame(silo, origin, none, Sink::owing(Owed::to(held))).await;
                 }
             }
@@ -960,8 +954,9 @@ macro_rules! flavor {
             /// A frame whose grain this silo remembers on the silo it came
             /// from is not sent back there: this silo distrusts that
             /// location and asks again where the grain lives. A call from a
-            /// peer whose grain has no room is declined at once, unanswered,
-            /// and that peer tells its caller it was refused. An outcome
+            /// peer whose grain has no room is declined at once, and any
+            /// other frame once its deadline passed, unanswered: that peer
+            /// tells whoever waits for the outcome that it was refused. An outcome
             /// for a grain retiring from this silo as it drains, which
             /// cannot cross again as a request, waits for the activation to
             /// end and is sent on as it came. The silo's drains wait for
@@ -988,8 +983,7 @@ macro_rules! flavor {
                     let deadline = header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
                     let sink = sink_of::<S>(silo, &frame, &origin, held.clone());
                     let Some((mut key, request)) = decoded::<I, S>(silo, &frame) else {
-                        lose(silo, hooks, header, &origin, Loss::Undecodable);
-                        return gave_up(receipt);
+                        return give_up(silo, hooks, (header, &origin), Loss::Undecodable, sink, receipt);
                     };
                     #[cfg(feature = "tracing")]
                     let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
@@ -1032,51 +1026,44 @@ macro_rules! flavor {
                                         return took(receipt);
                                     }
                                     Handed::Unconfirmed => {
-                                        lose(silo, hooks, header, &origin, Loss::Lost);
-                                        return gave_up(receipt);
+                                        return give_up(silo, hooks, (header, &origin), Loss::Lost, sink, receipt);
                                     }
                                     Handed::Busy | Handed::Refused => {}
                                 }
                                 if !crate::delivery::wait_out(silo, Duration::ZERO, until).await {
-                                    lose(silo, hooks, header, &origin, Loss::Unreachable);
-                                    return gave_up(receipt);
+                                    return give_up(silo, hooks, (header, &origin), Loss::Unreachable, sink, receipt);
                                 }
                                 (at, (request, sink))
                             }
                             delivery::Refusal::Remote(holder, at, value) if !fresh && holder == origin => (at, value),
-                            delivery::Refusal::Remote(holder, _, _)
+                            delivery::Refusal::Remote(holder, _, (_, sink))
                                 if header.kind == Kind::Send && header.hops > 0 && holder == peer =>
                             {
-                                lose(silo, hooks, header, &origin, Loss::Lost);
-                                return gave_up(receipt);
+                                return give_up(silo, hooks, (header, &origin), Loss::Lost, sink, receipt);
                             }
                             delivery::Refusal::Remote(holder, at, (_, sink)) => {
-                                if forward::<I, S>(silo, origin, (holder, at), frame, hooks).await {
-                                    sink.release();
-                                    return took(receipt);
+                                if let Err(loss) = forward::<I, S>(silo, origin.clone(), (holder, at), frame).await {
+                                    return give_up(silo, hooks, (header, &origin), loss, sink, receipt);
                                 }
-                                return gave_up(receipt);
+                                sink.release();
+                                return took(receipt);
                             }
                             delivery::Refusal::Fenced(lapse_in, _, (_, sink)) if !waits => {
                                 sink.release();
                                 return decline(receipt, crate::Declined::Fenced(lapse_in));
                             }
-                            delivery::Refusal::Fenced(lapse_in, at, value) => {
+                            delivery::Refusal::Fenced(lapse_in, at, (request, sink)) => {
                                 if !crate::delivery::wait_out(silo, lapse_in, until).await {
-                                    lose(silo, hooks, header, &origin, Loss::Fenced);
-                                    return gave_up(receipt);
+                                    return give_up(silo, hooks, (header, &origin), Loss::Fenced, sink, receipt);
                                 }
-                                (at, value)
+                                (at, (request, sink))
                             }
                             delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Ended((_, sink)) if receipt.awaited().is_some() && (hasty || !call) => {
-                                if hasty {
-                                    sink.release();
-                                }
+                                sink.release();
                                 return decline(receipt, crate::Declined::Busy);
                             }
-                            delivery::Refusal::Refused(_) | delivery::Refusal::Ended(_) => {
-                                lose(silo, hooks, header, &origin, Loss::Refused);
-                                return gave_up(receipt);
+                            delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
+                                return give_up(silo, hooks, (header, &origin), Loss::Refused, sink, receipt);
                             }
                         };
                         fresh = true;
@@ -1993,7 +1980,8 @@ macro_rules! flavor {
                 /// the silo took it. The answer to a call it cannot take leaves
                 /// from a task of the silo's spawner, or, while the spawner has
                 /// no room, from the ingress itself, waiting for room at the
-                /// link; one to a call of this silo is filed at once. The silo's drains wait for the frame through `held`.
+                /// link; one to a call of this silo is filed at once. Of any other
+                /// frame it cannot take, its sender tells. The silo's drains wait for the frame through `held`.
                 async fn receive(
                     &self,
                     silo: &'static S,
@@ -2036,25 +2024,27 @@ macro_rules! flavor {
                             if started == Some(true) {
                                 return;
                             }
-                            if !(loss == Loss::Refused && declines) {
+                            let declined = loss == Loss::Refused && declines;
+                            if !declined {
                                 lose(silo, hooks, header, &origin, loss);
                             }
+                            let error = CallError::from(loss);
                             if let Some(receipt) = receipt {
                                 took(receipt);
                             }
                             match (header.kind, continuation) {
                                 (Kind::Call(id), _) if silo.network().is_some_and(|network| network.me == origin) => {
-                                    file(silo, Answer { id, reply: Err(CallError::NoReply) }).await;
+                                    file(silo, Answer { id, reply: Err(error) }).await;
                                 }
                                 (Kind::Call(id), _) => {
-                                    let refusal = answer_frame::<S>(header, id, Err(CallError::NoReply));
+                                    let refusal = answer_frame::<S>(header, id, Err(error));
                                     let answering = send_frame(silo, origin, refusal, Sink::owing(Owed::to(held)));
                                     if let Err(answering) = try_spawn_detached(silo, answering) {
                                         answering.await;
                                     }
                                 }
-                                (Kind::Send, Some(continuation)) => {
-                                    let none = outcome_frame::<S>(continuation, Err(CallError::NoReply), header.trace);
+                                (Kind::Send, Some(continuation)) if !declined => {
+                                    let none = outcome_frame::<S>(continuation, Err(error), header.trace);
                                     let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held)));
                                 }
                                 (

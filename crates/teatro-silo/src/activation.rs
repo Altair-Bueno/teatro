@@ -624,7 +624,7 @@ macro_rules! flavor {
                         Batch::Arrived(Some((ticket, envelope))) => {
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
-                                envelope.sink.fail(CallError::NoReply);
+                                envelope.sink.fail(CallError::Refused);
                                 source.finish(ticket);
                             } else if G::access(&envelope.request) == Access::Write {
                                 running.finish(source).await;
@@ -1190,7 +1190,7 @@ macro_rules! flavor {
                     };
                     served |= !starting;
                     if envelope.expired(silo) {
-                        envelope.sink.fail(CallError::NoReply);
+                        envelope.sink.fail(CallError::Refused);
                         continue;
                     }
                     if G::access(&envelope.request) == Access::Read {
@@ -1509,7 +1509,7 @@ macro_rules! flavor {
                 let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(ending);
                 let envelope: Turn<G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
-                    envelope.sink.fail(CallError::NoReply);
+                    envelope.sink.fail(CallError::Refused);
                     return;
                 }
                 let grain = G::default();
@@ -1587,7 +1587,7 @@ macro_rules! flavor {
                         },
                     };
                     if envelope.expired(silo) {
-                        envelope.sink.fail(CallError::NoReply);
+                        envelope.sink.fail(CallError::Refused);
                         backlog.finish(ticket);
                         continue;
                     }
@@ -1838,7 +1838,7 @@ macro_rules! flavor {
                         Either::Right(Some((ticket, envelope))) => {
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
-                                envelope.sink.fail(CallError::NoReply);
+                                envelope.sink.fail(CallError::Refused);
                                 backlog.finish(ticket);
                                 continue;
                             }
@@ -1853,8 +1853,8 @@ macro_rules! flavor {
 
             /// One turn of a pool member on `envelope`, after starting it as
             /// the grain of its key when it is new. Hands the member back,
-            /// unless it failed to start, which answers the request with no
-            /// reply.
+            /// unless it failed to start, which refuses the request: no turn
+            /// of it ran.
             async fn serve<G, S>(
                 silo: &'static S,
                 (mut grain, new): (G, Option<Key<G>>),
@@ -1869,7 +1869,7 @@ macro_rules! flavor {
                 {
                     let first = Envelope::request(key, request, Some(ACTIVATED));
                     if !turn!(silo, first, unstored_turn(silo, &mut grain, first)).await {
-                        envelope.sink.fail(CallError::NoReply);
+                        envelope.sink.fail(CallError::Refused);
                         return None;
                     }
                 }

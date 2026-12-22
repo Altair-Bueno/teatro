@@ -22,7 +22,7 @@
 //! - A virtual grain is loaded from its store when first addressed. It is
 //!   activated from [`Default`] only when the store answers that it was never
 //!   stored; when the load produces no reply, everything queued for it is
-//!   answered with [`CallError::NoReply`](teatro::CallError::NoReply).
+//!   answered with [`CallError::Refused`](teatro::CallError::Refused).
 //! - Read requests run alongside each other; a write request runs alone, and
 //!   the grain is saved after it, whatever its outcome. Its reply leaves only
 //!   once the save succeeded. A turn that succeeds may choose another
@@ -35,13 +35,14 @@
 //! - A long run of overlapping read turns delays a due save of deferred turns
 //!   until it ends.
 //! - Expired requests are answered with
-//!   [`CallError::NoReply`](teatro::CallError::NoReply) without running, and
-//!   awaited replies resolve to it once the silo's response timeout passed
-//!   since the call was made.
-//! - A call no mailbox took is refused: it comes back as
+//!   [`CallError::Refused`](teatro::CallError::Refused) without running.
+//!   Awaited replies resolve to
+//!   [`CallError::NoReply`](teatro::CallError::NoReply) once the silo's
+//!   response timeout passed since the call was made.
+//! - A call given up before any turn of it started is refused: it comes back as
 //!   [`Undelivered`](teatro::Undelivered), or resolves to
-//!   [`CallError::Refused`](teatro::CallError::Refused) when another silo
-//!   refused it. Once a mailbox took it, or may have, it got no reply.
+//!   [`CallError::Refused`](teatro::CallError::Refused). Once a turn of it
+//!   started, or may have, it got no reply.
 //!
 //! # Delivery
 //!

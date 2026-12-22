@@ -26,11 +26,11 @@
 //!   decremented on the silo's monotonic clock while a request waits. A link
 //!   bounds a frame's transit by it, but the receiving silo restarts the
 //!   countdown from what was left when the frame left. Expired requests are
-//!   answered with [`CallError::NoReply`](crate::CallError::NoReply) or a
-//!   failed outcome, never handled.
+//!   answered with [`CallError::Refused`](crate::CallError::Refused), and never
+//!   handled.
 //! - **Versions.** A silo serves every message its interfaces know, whatever
 //!   the version in the frame, and answers the rest with
-//!   [`CallError::NoReply`](crate::CallError::NoReply). Given a choice of
+//!   [`CallError::Refused`](crate::CallError::Refused). Given a choice of
 //!   silos, the directory prefers one advertising a version at or above the
 //!   caller's.
 

@@ -290,7 +290,11 @@ async fn calls_to_an_earlier_incarnation_wait_until_their_time_ran_out() {
             };
             let (_, client, _losses) = start(&binding, Some(earlier));
             let asked = Instant::now();
-            assert_eq!(double(client, 21).await, Err(CallError::NoReply));
+            let failed = double(client, 21).await;
+            assert!(
+                matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+                "{failed:?}"
+            );
             assert!(
                 asked.elapsed() >= RESPONSE_TIMEOUT / 2,
                 "{:?}",
@@ -307,7 +311,11 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
         .run_until(async {
             let (_, client, _losses) = start(&binding, Some(nobody()));
             let asked = Instant::now();
-            assert_eq!(double(client, 21).await, Err(CallError::NoReply));
+            let failed = double(client, 21).await;
+            assert!(
+                matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+                "{failed:?}"
+            );
             assert!(
                 asked.elapsed() >= RESPONSE_TIMEOUT / 2,
                 "{:?}",

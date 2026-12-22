@@ -220,7 +220,7 @@ pub async fn requests_behind_a_refused_flush_run_once<H: Harness>(binding: H::Bi
 
 /// The one-way messages queued for counter `key`, which can never start,
 /// are each reported refused to the silo's undelivered hooks, and the
-/// caller queued with them gets no reply.
+/// caller queued with them is refused.
 async fn queued_for_a_grain_that_cannot_start<H: Harness>(binding: H::Binding, key: u32) {
     let ((left, right, _running), hold) = held_store::<H>(&binding).await;
     let (left, right) = (Client::new(left), Client::new(right));
@@ -231,7 +231,7 @@ async fn queued_for_a_grain_that_cannot_start<H: Harness>(binding: H::Binding, k
     }
     let asked = right.request_local(&grain, Add(1)).await.ok();
     drop(release);
-    assert_eq!(reply(asked).await, Err(CallError::NoReply));
+    assert_eq!(reply(asked).await, Err(CallError::Refused));
     let reported = eventually(
         &binding,
         || async move { count(right, REFUSED).await == Ok(2) },
@@ -468,7 +468,7 @@ pub async fn repeated_drains_wait_for_what_a_refused_save_left_behind<H: Harness
 }
 
 /// A standalone silo that drains has no next activation for what waits
-/// behind a refused save: its callers get no reply, and the drain returns.
+/// behind a refused save: its callers are refused, and the drain returns.
 pub async fn drains_of_a_lone_silo_give_up_what_a_refused_save_left<H: Harness>(
     binding: H::Binding,
 ) {
@@ -489,7 +489,7 @@ pub async fn drains_of_a_lone_silo_give_up_what_a_refused_save_left<H: Harness>(
     };
     let ended = join(answers, drain_fully(&running));
     let ((answers, waited), ()) = in_time(silo.binding(), "the drain of a lone silo", ended).await;
-    assert_eq!(answers, (Err(CallError::NoReply), Err(CallError::NoReply)));
+    assert_eq!(answers, (Err(CallError::NoReply), Err(CallError::Refused)));
     assert!(
         waited < RESPONSE_TIMEOUT / 2,
         "what was left behind was given up only after {waited:?}"
@@ -630,7 +630,7 @@ pub async fn requests_behind_a_refused_save_outlast_activations_that_never_start
     drop(release);
     assert_eq!(
         reply(first).await,
-        Err(CallError::NoReply),
+        Err(CallError::Refused),
         "the activation that could not load the grain gives up its queue"
     );
     assert_eq!(reply(second).await, Ok(100));

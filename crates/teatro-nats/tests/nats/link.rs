@@ -217,7 +217,7 @@ async fn calls_to_remembered_silos_that_went_away_fail_early(#[future(awt)] nats
     assert_eq!(ask(left.client, 5, bump(1)).await, Ok(1));
     right.vanish().await;
     let asked = Instant::now();
-    assert_eq!(ask(left.client, 5, bump(1)).await, Err(CallError::NoReply));
+    assert_eq!(ask(left.client, 5, bump(1)).await, Err(CallError::Refused));
     assert!(
         asked.elapsed() < RESPONSE_TIMEOUT / 2,
         "{:?}",

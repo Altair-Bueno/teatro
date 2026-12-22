@@ -1021,7 +1021,11 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
     );
-    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(CallError::NoReply));
+    let failed = ask(left, 3, Bump { by: 1 }).await;
+    assert!(
+        matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+        "{failed:?}"
+    );
     assert_eq!(ask(right, 3, Read).await, Ok((0, 1)));
 }
 
@@ -1228,7 +1232,11 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
         "no silo advertised tallies"
     );
     let asked = Instant::now();
-    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(CallError::NoReply));
+    let failed = ask(left, 3, Bump { by: 1 }).await;
+    assert!(
+        matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+        "{failed:?}"
+    );
     assert!(
         asked.elapsed() >= RESPONSE_TIMEOUT / 2,
         "{:?}",

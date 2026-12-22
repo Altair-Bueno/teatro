@@ -600,8 +600,9 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     ///
     /// # Errors
     ///
-    /// [`CallError::Refused`] when the silo holding the grain had no room
-    /// for the call, which never ran. [`CallError::NoReply`] when the turn
+    /// [`CallError::Refused`] when the call was given up and never ran, as
+    /// when the silo holding the grain had no room for it, or it expired
+    /// before its turn. [`CallError::NoReply`] when the turn
     /// failed, the reply was lost, the response timeout passed first, or
     /// nobody knows whether the call ran.
     pub async fn reply(self) -> Result<T, CallError> {
@@ -975,7 +976,8 @@ impl<S: Silo> Client<S> {
     /// Hands `msg` back when the silo cannot take it: no grain serves `to`
     /// here, or its mailbox closed or stayed full until the response
     /// timeout; and when the link to another silo never confirmed taking
-    /// it, although `msg` may then still arrive.
+    /// it, although `msg` may then still arrive, which
+    /// [`Undelivered::error`] tells.
     pub fn post_local<J, M>(
         &self,
         to: &GrainId<J>,
@@ -1422,9 +1424,10 @@ macro_rules! links_side {
             /// [`Declined::Busy`] when the silo has no network, or the
             /// ingress or the grain was full, for a call, or stayed full
             /// until the frame's deadline or the response timeout: the peer
-            /// then reports the frame refused, and a caller that its call
-            /// never ran, so a link that lost this answer must not say so
-            /// itself.
+            /// then reports the frame refused, and tells whoever waits for
+            /// the reply or the outcome of a call that it never ran, which
+            /// this silo does not, so a link that lost this answer must not
+            /// say so itself.
             /// [`Declined::Fenced`] when the silo is fenced and
             /// claims the grain no more: the peer then sends the frame
             /// again once the silo's claims lapsed. With a duration of zero,
@@ -1511,12 +1514,9 @@ macro_rules! links_side {
                         .is_some_and(|aftermath| aftermath.retry.is_some() || aftermath.lost.is_some());
                     let _given_back_last =
                         boarded.map(|peer| crate::delivery::Place::settling(silo, peer, returned));
-                    let Some(teatro::system::Aftermath { forget, refused, unanswered, lost, retry }) = aftermath else {
+                    let Some(teatro::system::Aftermath { forget, unanswered, lost, retry }) = aftermath else {
                         return;
                     };
-                    if let Some(id) = refused {
-                        $flavor::refuse(silo, id).await;
-                    }
                     if let Some((from, frame, wait, loss)) = retry {
                         $flavor::retry(silo, from, frame, wait, loss).await;
                     }

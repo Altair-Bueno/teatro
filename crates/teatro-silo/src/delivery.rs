@@ -176,7 +176,7 @@ macro_rules! delivery {
             use crate::activator::{Evict, Resolve};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
-                Answer, Awaits, Board, BufferOf, CodecOf, Decoder, Expect, Forget, Loss, PeerOf, Reach,
+                Awaits, Board, BufferOf, CodecOf, Decoder, Expect, Forget, Loss, PeerOf, Reach,
                 Sends, boards, calls, encode, encode_mail, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
@@ -859,7 +859,7 @@ macro_rules! delivery {
                 let interface = Fingerprint::interface::<J>();
                 let to = (interface, J::VERSION, message.unwrap_or(interface));
                 let unheard = envelope.sink.ignored();
-                envelope.sink.fail();
+                envelope.sink.fail(loss.into());
                 let Some(lost) = unheard.then(|| undeliverable(silo, to, loss)).flatten() else {
                     return;
                 };
@@ -960,10 +960,10 @@ macro_rules! delivery {
                 }
             }
 
-            /// Give up on `envelope`, sent a message `message` when known:
-            /// its caller gets no reply, its outcome comes as none, and the
-            /// silo's undelivered hooks hear of a one-way message, as a
-            /// frame from this silo lost for `loss`.
+            /// Give up on `envelope`, sent a message `message` when known,
+            /// for `loss`, which tells its caller, or the grain its outcome
+            /// goes to, whether it may have run; the silo's undelivered
+            /// hooks hear of a one-way message, as a frame from this silo.
             pub(crate) fn give_up<J, S>(silo: &'static S, envelope: Envelope<J, S, Mail<J, S>>, message: Option<Fingerprint>, loss: Loss)
             where
                 J: GrainInterface,
@@ -987,7 +987,7 @@ macro_rules! delivery {
                     #[cfg(not(feature = "tracing"))]
                     let _no_room = reported;
                 }
-                envelope.sink.fail(CallError::NoReply);
+                envelope.sink.fail(loss.into());
             }
 
             /// Queue `value`, wrapped into an envelope, for the pinned grain
@@ -1565,7 +1565,7 @@ macro_rules! delivery {
             }
 
             /// Send `msg` to the grain `key`, its outcome becoming a message
-            /// built by `then`.
+            /// built by `then`, unless `msg` comes back.
             #[cfg_attr(feature = "tracing", tracing::instrument(
                 target = "teatro::message",
                 level = "debug",
@@ -1594,7 +1594,10 @@ macro_rules! delivery {
             {
                 post(silo, key, msg, Sink::then(silo, then), Terms { deadline, ends: None, decode: None })
                     .await
-                    .map_err(|(msg, _, loss)| Undelivered::new(msg, loss.into()))
+                    .map_err(|(msg, sink, loss)| {
+                        sink.release();
+                        Undelivered::new(msg, loss.into())
+                    })
             }
 
             /// Send message `M`, encoded as `payload`, to the grain `key`,
@@ -1891,9 +1894,9 @@ macro_rules! delivery {
                 aside(silo, None, lost, internal).await
             }
 
-            /// Tell `origin`, the silo that made a call, that it has no
-            /// reply, as `frame` says: through this silo's ingress when it
-            /// is this one, and through the link to it otherwise.
+            /// Hand `frame`, which says that a call has no reply or no
+            /// outcome, to `origin`: to this silo's ingress when it is this
+            /// one, and to the link to it otherwise.
             pub(crate) async fn unanswered<S>(silo: &'static S, origin: PeerOf<S>, frame: Frame<BufferOf<S>, PeerOf<S>>)
             where
                 S: Silo,
@@ -1908,20 +1911,6 @@ macro_rules! delivery {
                     })
                     .await;
                 }
-            }
-
-            /// Tell the caller of the call `id` this silo made that it was
-            /// refused: no attempt at it ran, and none ever will.
-            pub(crate) async fn refuse<S>(silo: &'static S, id: u64)
-            where
-                S: Silo,
-                $($remote)*
-            {
-                let refused = Answer { id, reply: Err(CallError::Refused) };
-                let _calls_gone = to_pinned(silo, calls::<S>, (), refused, None, |key, msg| {
-                    Envelope::internal(key, msg.into())
-                })
-                .await;
             }
 
             /// A message to the silo's ingress nobody awaits the outcome of.

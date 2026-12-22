@@ -89,22 +89,31 @@ impl From<NoReply> for CallError {
 /// Why a call has no reply: whether it may have run decides whether its
 /// caller can make it again without running it twice.
 ///
-/// Both cases mean the same wherever the grain lives. A call its own silo
-/// cannot take comes back as [`Undelivered`], with its message: at once, or,
-/// when the grain has no room, once it waited for some until its deadline or
-/// the silo's response timeout. One that already left, encoded, for a grain
-/// on another silo is reported refused here, without it.
+/// Both cases mean the same wherever the grain lives, whichever silos the
+/// call passed through. A call its own silo cannot take comes back as
+/// [`Undelivered`], with its message: at once, or, when the grain has no
+/// room, once it waited for some until its deadline or the silo's response
+/// timeout. One that was taken and given up later, or that already left for
+/// a grain on another silo, is reported here, without it.
+///
+/// The runtime makes a call again only if the attempt before it certainly
+/// never ran, so whoever gives one up knows which of the two it is. A caller
+/// that stops waiting at the response timeout knows nothing, and hears
+/// [`NoReply`](CallError::NoReply) even if the call is refused after that.
+///
+/// Whoever hosts the grain is believed: a silo outside the cluster may claim
+/// that it refused a call which ran, and have its caller make it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallError {
-    /// The call never reached its grain's mailbox and never will: its turn
-    /// did not start, so making the call again cannot run it twice. The
-    /// grain had no room for it, for example.
+    /// No turn of the call ever started, and none will, so making the call
+    /// again cannot run it twice. The grain had no room for it, no silo
+    /// could be found to host it, or the call expired before its turn, for
+    /// example.
     Refused,
     /// The call got no reply, and may have run: its turn failed, its reply
-    /// was lost or late, or nobody knows whether it reached its grain. It
-    /// is also what a call gets that expired in its grain's mailbox, or
-    /// whose silo cannot tell for certain that it was refused. Only a
-    /// message that may be handled twice is safe to send again.
+    /// was lost or late, or nobody can tell whether it reached its grain.
+    /// In doubt it is always this one. Only a message that may be handled
+    /// twice is safe to send again.
     NoReply,
 }
 
@@ -207,6 +216,12 @@ pub trait Outcome<M: Message>:
 /// the same context: a call that could not be taken at all comes back as
 /// [`Undelivered`] instead, and one taken and given up later arrives as
 /// [`CallError::Refused`] when it certainly never ran.
+///
+/// Once the silo cannot tell whether the call reached its grain, as when a
+/// connection broke, `R` arrives as [`CallError::NoReply`]. If the call ran
+/// after all, its real outcome may still follow as a second `R`, with the
+/// same context. Nothing arrives when a silo that holds the call or its
+/// outcome crashes.
 pub trait LocalCallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
