@@ -1043,7 +1043,7 @@ macro_rules! flavor {
                             grain = kept;
                             tag = new_tag;
                         }
-                        None => break (Vec::new(), false),
+                        None => break (Vec::new(), unsaved.any()),
                     }
                 };
                 #[cfg(feature = "tracing")]

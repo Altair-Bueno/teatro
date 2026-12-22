@@ -2506,6 +2506,128 @@ pub async fn drains_report_failed_final_saves<H: Harness>(binding: H::Binding) {
     assert_eq!(stored(client, 1).await, Some(2));
 }
 
+/// Drain a silo whose counter `key` deferred `notes` turns and is running
+/// the turn that `last` sends it, whose save, clear or flush of deferred
+/// turns the store refuses only once the drain began: that turn is answered
+/// `answered`, and the drain reports as many activations that lost deferred
+/// turns as `unsaved` says.
+async fn refused_during_a_drain<H: Harness>(
+    binding: H::Binding,
+    (key, notes): (u32, u32),
+    last: impl AsyncFnOnce(
+        Client<Kit<H::Binding>>,
+        GrainId<CounterApi>,
+    ) -> Option<crate::Awaiting<Kit<H::Binding>, u32>>,
+    answered: Result<u32, CallError>,
+    unsaved: usize,
+) {
+    let tuning = Tuning {
+        defer_turns: Capacity::from_const(2),
+        ..Tuning::LOOSE
+    };
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gate = SaveGate {
+        entered,
+        release: released,
+    };
+    let (left, right, running) = tuned_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        Some(gate),
+        None,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(count(right, key).await, Ok(0));
+    for n in 1..=notes {
+        assert_eq!(
+            ask::<_, CounterApi, _>(right, key, Note { n: 1 }).await,
+            Ok(n)
+        );
+    }
+    let holding = left
+        .request_local(&GrainId::<CounterApi>::new(HELD), Add(1))
+        .await
+        .ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the store never held a save"
+    );
+    let asked = last(right, GrainId::new(key)).await;
+    let (drained, ()) = join(running.drain(DrainConfig::default()), async {
+        named_as_draining_beside(&binding, left).await;
+        drop(release);
+    })
+    .await;
+    assert_eq!(reply(holding).await, Ok(1));
+    assert_eq!(reply(asked).await, answered);
+    assert_eq!(
+        drained,
+        Drained {
+            unsaved,
+            ..Drained::default()
+        },
+        "the drain miscounted the activations that lost deferred turns"
+    );
+}
+
+/// Wait until the directory names [`RIGHT`] as draining, while [`LEFT`]
+/// still hosts counters. Its activators were told of the drain before.
+async fn named_as_draining_beside<B: Binding>(binding: &B, client: Client<Kit<B>>) {
+    let named = eventually(binding, || async move {
+        draining_silo(client).await == Ok(Some(RIGHT))
+    })
+    .await;
+    assert!(named, "the directory never named the silo as draining");
+}
+
+/// A drain during which a queued turn's save is refused reports the turns
+/// its activation had deferred before, which are lost with it although
+/// their callers saw them succeed.
+pub async fn drains_report_turns_lost_to_a_refused_save<H: Harness>(binding: H::Binding) {
+    let last = async |right: Client<Kit<H::Binding>>, grain| {
+        right.request_local(&grain, Add(1)).await.ok()
+    };
+    let answered = Err(CallError::NoReply);
+    refused_during_a_drain::<H>(binding, (CONFLICTING, 1), last, answered, 1).await;
+}
+
+/// A drain during which a queued turn's clear is refused reports the turns
+/// its activation had deferred before.
+pub async fn drains_report_turns_lost_to_a_refused_clear<H: Harness>(binding: H::Binding) {
+    let last =
+        async |right: Client<Kit<H::Binding>>, grain| right.request_local(&grain, Erase).await.ok();
+    let answered = Err(CallError::NoReply);
+    refused_during_a_drain::<H>(binding, (UNCLEARABLE, 1), last, answered, 1).await;
+}
+
+/// A drain during which the save that enough deferred turns trigger is
+/// refused reports them.
+pub async fn drains_report_turns_lost_to_a_refused_flush<H: Harness>(binding: H::Binding) {
+    let last = async |right: Client<Kit<H::Binding>>, grain| {
+        right.request_local(&grain, Note { n: 1 }).await.ok()
+    };
+    let answered = Ok(2);
+    refused_during_a_drain::<H>(binding, (CONFLICTING, 1), last, answered, 1).await;
+}
+
+/// A drain during which a turn's save is refused reports nothing lost when
+/// its activation had deferred no turn: the turn's caller got no reply.
+pub async fn drains_do_not_report_refused_turns_without_deferred_ones<H: Harness>(
+    binding: H::Binding,
+) {
+    let last = async |right: Client<Kit<H::Binding>>, grain| {
+        right.request_local(&grain, Add(1)).await.ok()
+    };
+    let answered = Err(CallError::NoReply);
+    refused_during_a_drain::<H>(binding, (CONFLICTING, 0), last, answered, 0).await;
+}
+
 /// Draining saves deferred turns, without an idle timeout or a bound
 /// reached.
 pub async fn draining_saves_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
@@ -12171,6 +12293,10 @@ macro_rules! conformance_tests {
             outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_activation,
             drains_past_their_window_answer_waiting_senders,
             drains_report_failed_final_saves,
+            drains_report_turns_lost_to_a_refused_save,
+            drains_report_turns_lost_to_a_refused_clear,
+            drains_report_turns_lost_to_a_refused_flush,
+            drains_do_not_report_refused_turns_without_deferred_ones,
             drains_dropped_early_lose_nothing_unseen,
             messages_beyond_a_retiring_grains_mailbox_arrive_once,
             drains_past_their_window_give_up_what_they_still_hand_on,
