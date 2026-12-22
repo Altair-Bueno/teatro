@@ -16,6 +16,13 @@
 //! and the set being `!Send` keeps the binding out of
 //! [`shared`](teatro_silo::shared) silos at compile time.
 //!
+//! One silo can also run on both kinds of executor: with a binding that wraps
+//! [`Tokio`] and implements [`SpawnLocal`] with [`tokio::task::spawn_local`],
+//! started inside a [`LocalSet`] on a thread of its own, grains pinned or
+//! pooled with [`local`](teatro_silo::local) and placed
+//! [`SiloOnly`](teatro::SiloOnly) run on that thread, and the others on the
+//! runtime. The test `two_executors` of this crate shows how, and the limits.
+//!
 //! Neither binding owns a runtime: build one with `#[tokio::main]` or
 //! [`tokio::runtime::Builder`], with its timer enabled, and hand its
 //! [`Handle`] to the binding.
