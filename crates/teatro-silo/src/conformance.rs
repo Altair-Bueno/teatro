@@ -3248,6 +3248,9 @@ pub trait KitClaimsApi {
     fn hang_from(_: HangFrom);
     #[accepts]
     #[local]
+    fn lapse_then_hang(_: LapseThenHang);
+    #[accepts]
+    #[local]
     fn hung(_: Hung);
     #[accepts]
     #[local]
@@ -3337,6 +3340,16 @@ pub struct HangFrom(pub KitPeer, pub Asked);
 
 impl Message for HangFrom {
     const NAME: &'static str = "kit.claims.hang_from";
+    type Reply = ();
+}
+
+/// End the lease of the silo `0` as [`Lapse`] does, and leave what it asks
+/// as [`Asked::Advert`] unanswered once a renewal told it so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LapseThenHang(pub KitPeer);
+
+impl Message for LapseThenHang {
+    const NAME: &'static str = "kit.claims.lapse_then_hang";
     type Reply = ();
 }
 
@@ -3471,6 +3484,8 @@ pub struct KitClaims {
     hung: Vec<KitPeer>,
     /// What else is left unanswered, and to which silo.
     hanging: Vec<(KitPeer, Asked)>,
+    /// The silos whose advertisements hang once told of a lapse.
+    hanging_once_told: Vec<KitPeer>,
     /// How many advertisements of each silo were left unanswered.
     unanswered: HashMap<KitPeer, usize>,
     /// The counters looked up among the silos that drain.
@@ -3640,6 +3655,9 @@ impl KitClaims {
         held.renewals += 1;
         if held.state == KitLeaseState::Lapsed {
             self.enter(at, KitLeaseState::Held);
+            if self.hanging_once_told.contains(&asking) {
+                self.hanging.push((asking, Asked::Advert));
+            }
             Err(Lapsed)
         } else {
             Ok(())
@@ -3868,6 +3886,18 @@ duplicate! {
             _: &mut C,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             self.hanging.push((asking, asked));
+            ready(Ok(()))
+        }
+    }
+
+    impl<C> handle_trait<LapseThenHang, C> for KitClaims {
+        fn handle(
+            &mut self,
+            LapseThenHang(asking): LapseThenHang,
+            _: &mut C,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            self.lapse(asking);
+            self.hanging_once_told.push(asking);
             ready(Ok(()))
         }
     }
@@ -10089,6 +10119,25 @@ pub async fn silos_whose_lease_lapsed_fence_at_once<H: Harness>(binding: H::Bind
     assert_eq!(count(right, 12).await, Ok(1));
 }
 
+/// A silo told that its lease lapsed is fenced before it advertises again,
+/// even when the directory then leaves the advertisements unanswered: a turn
+/// still running once another silo took its grain gets no reply.
+pub async fn silos_whose_lease_lapsed_fence_before_they_advertise<H: Harness>(binding: H::Binding) {
+    let ((left, right, _running), (mut entering, release)) =
+        leased_cluster::<H>(&binding, Duration::from_secs(60), RESPONSE_TIMEOUT / 25).await;
+    let left = Client::new(left);
+    let held = held_turn(&binding, Client::new(right), &mut entering).await;
+    assert_eq!(directory(left, LapseThenHang(RIGHT)).await, Ok(()));
+    let advertising = eventually(&binding, || async {
+        matches!(directory(left, Unanswered(RIGHT)).await, Ok(hanging) if hanging > 0)
+    })
+    .await;
+    assert!(advertising, "the silo never advertised again");
+    let_go(&binding, left, HELD).await;
+    drop(release);
+    assert_eq!(reply(held).await, Err(CallError::NoReply));
+}
+
 /// A fenced silo serves nothing more from the activations it retired: not
 /// a request reaching one still finishing its turn, nor one coming while
 /// it winds down, which would otherwise start an activation following it
@@ -13194,6 +13243,7 @@ macro_rules! conformance_tests {
             drains_past_their_window_still_leave_the_directory,
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
+            silos_whose_lease_lapsed_fence_before_they_advertise,
             silos_whose_renewals_hang_fence_in_time,
             draining_silos_whose_directory_hangs_fence_in_time,
             drains_past_their_window_stop_asking_a_directory_that_hangs,

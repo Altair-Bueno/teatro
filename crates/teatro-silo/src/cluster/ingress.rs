@@ -1355,20 +1355,14 @@ macro_rules! flavor {
                 crate::context::Awaiting::<S, M::Reply>::new(silo, receiver).reply().await.ok()
             }
 
-            /// Renew the silo's lease, then every served interface in
-            /// `adverts`, for `lease`, and report how the directory
-            /// answered.
-            async fn renew<S>(
-                silo: &'static S,
-                adverts: &[(Fingerprint, u16, crate::cluster::Eligibility<S>)],
-                lease: Duration,
-            ) -> Renewal
+            /// Renew the silo's lease for `lease`, and report how the
+            /// directory answered.
+            async fn renew<S>(silo: &'static S, lease: Duration) -> Renewal
             where
                 S: Silo,
                 $($bounds)*
             {
-                let renewal = Renewal::from(ask_directory(silo, Renew { lease }).await);
-                renewal.and(advertise(silo, adverts, lease).await)
+                Renewal::from(ask_directory(silo, Renew { lease }).await)
             }
 
             /// Advertise every served interface for `lease`, and report
@@ -1390,7 +1384,11 @@ macro_rules! flavor {
                         .unwrap_or_default();
                     for eligible in eligible {
                         let msg = Advertise { interface, version, eligible, lease };
-                        renewal = renewal.and(Renewal::from(ask_directory(silo, msg).await));
+                        let answer = match ask_directory(silo, msg).await {
+                            Some(Ok(())) => Renewal::Confirmed,
+                            Some(Err(Lapsed)) | None => Renewal::Unconfirmed,
+                        };
+                        renewal = renewal.and(answer);
                     }
                 }
                 renewal
@@ -1466,8 +1464,12 @@ macro_rules! flavor {
 
             /// What a [`Membership`] hears while it runs.
             enum News<S: Silo> {
-                /// The directory answered a round of renewals, or did not.
+                /// The directory answered the renewal of the lease, or did
+                /// not.
                 Renewed(Renewal),
+                /// The directory answered the advertisements that follow a
+                /// renewal, or did not.
+                Advertised(Renewal),
                 /// The directory answered the withdrawals, or did not.
                 Withdrawn(Renewal),
                 /// The next round of renewals is due.
@@ -1591,6 +1593,14 @@ macro_rules! flavor {
                     confirmed.saturating_add(self.lease).saturating_add(self.renew_every)
                 }
 
+                /// How long the silo may still serve when its lease was last
+                /// confirmed at `confirmed`.
+                fn unconfirmed(&self, silo: &S, confirmed: Duration) -> Duration {
+                    confirmed
+                        .saturating_add(self.lease)
+                        .saturating_sub(silo.binding().now())
+                }
+
                 /// Keep the lease and the advertisements until the silo
                 /// drained, as [`attend`](Self::attend) does, then drop what
                 /// the directory did not answer yet and end the lease.
@@ -1622,8 +1632,8 @@ macro_rules! flavor {
                 /// claims lapse, so it fences its activations, which stop
                 /// serving before then. When the directory reports the lease
                 /// lapsed, the claims are gone already: the silo fences its
-                /// activations as the round ends, and claims afresh under
-                /// the lease the directory granted it. Renewing again lifts
+                /// activations at once, before it advertises again, and
+                /// claims afresh under the lease the directory granted it. Renewing again lifts
                 /// a fence, wherever it came from, once a renewal asked
                 /// after it was confirmed: a renewal due as the lease ends
                 /// is asked after that fence, and lifts it.
@@ -1658,7 +1668,9 @@ macro_rules! flavor {
                     let mut asked = confirmed;
                     let mut fenced = false;
                     let mut draining = None::<crate::host::Done<S>>;
-                    let mut round = pin!(renew(silo, adverts, self.lease).fuse());
+                    let mut renewed = Renewal::Unconfirmed;
+                    let mut renewing = pin!(renew(silo, self.lease).fuse());
+                    let mut advertising = pin!(Fuse::terminated());
                     let mut withdrawal = pin!(Fuse::terminated());
                     let mut due = pin!(Fuse::terminated());
                     let mut deadline = pin!(silo.binding().sleep(self.lease).fuse());
@@ -1668,13 +1680,17 @@ macro_rules! flavor {
                             if let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(left, cx) {
                                 return Poll::Ready(News::<S>::Moved(Phase::Drained(done)));
                             }
-                            if let Poll::Ready(renewal) = round.as_mut().poll(cx) {
+                            if let Poll::Ready(renewal) = renewing.as_mut().poll(cx) {
                                 return Poll::Ready(News::Renewed(renewal));
+                            }
+                            if let Poll::Ready(answer) = advertising.as_mut().poll(cx) {
+                                return Poll::Ready(News::Advertised(answer));
                             }
                             if let Poll::Ready(answer) = withdrawal.as_mut().poll(cx) {
                                 return Poll::Ready(News::Withdrawn(answer));
                             }
-                            if round.is_terminated()
+                            if renewing.is_terminated()
+                                && advertising.is_terminated()
                                 && retreated
                                 && let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(withdrawn, cx)
                             {
@@ -1688,29 +1704,33 @@ macro_rules! flavor {
                         .await;
                         match news {
                             News::Renewed(renewal) => {
-                                fenced = judge(silo, fences, renewal, fenced, alarms);
-                                if renewal == Renewal::Confirmed
-                                    && withdrawal.is_terminated()
-                                    && !withdrawing.is_empty()
-                                {
-                                    withdrawal.set(advertise(silo, withdrawing, Duration::ZERO).fuse());
+                                renewed = renewal;
+                                if renewal == Renewal::Lapsed {
+                                    fenced = judge(silo, fences, renewal, fenced, alarms);
+                                    confirmed = asked;
+                                    deadline.set(silo.binding().sleep(self.unconfirmed(silo, confirmed)).fuse());
+                                }
+                                advertising.set(advertise(silo, adverts, self.lease).fuse());
+                            }
+                            News::Advertised(answer) => {
+                                let round = if renewed == Renewal::Lapsed { answer } else { renewed.and(answer) };
+                                if renewed != Renewal::Lapsed {
+                                    fenced = judge(silo, fences, round, fenced, alarms);
+                                }
+                                if round == Renewal::Confirmed {
+                                    confirmed = asked;
+                                    deadline.set(silo.binding().sleep(self.unconfirmed(silo, confirmed)).fuse());
+                                    if withdrawal.is_terminated() && !withdrawing.is_empty() {
+                                        withdrawal.set(advertise(silo, withdrawing, Duration::ZERO).fuse());
+                                    }
                                 }
                                 if withdrawal.is_terminated() {
                                     draining = None;
                                 }
-                                if renewal != Renewal::Unconfirmed {
-                                    confirmed = asked;
-                                }
-                                let unconfirmed = confirmed
-                                    .saturating_add(self.lease)
-                                    .saturating_sub(silo.binding().now());
-                                if renewal != Renewal::Unconfirmed {
-                                    deadline.set(silo.binding().sleep(unconfirmed).fuse());
-                                }
                                 let pause = if deadline.is_terminated() {
                                     self.renew_every
                                 } else {
-                                    self.renew_every.min(unconfirmed)
+                                    self.renew_every.min(self.unconfirmed(silo, confirmed))
                                 };
                                 due.set(silo.binding().sleep(pause).fuse());
                             }
@@ -1723,7 +1743,7 @@ macro_rules! flavor {
                             News::Due => {
                                 fenced |= heard::<S>(alarms);
                                 asked = silo.binding().now();
-                                round.set(renew(silo, adverts, self.lease).fuse());
+                                renewing.set(renew(silo, self.lease).fuse());
                             }
                             News::Expired => {
                                 #[cfg(feature = "tracing")]
@@ -1740,7 +1760,7 @@ macro_rules! flavor {
                                 due.set(Fuse::terminated());
                                 fenced |= heard::<S>(alarms);
                                 asked = silo.binding().now();
-                                round.set(renew(silo, adverts, self.lease).fuse());
+                                renewing.set(renew(silo, self.lease).fuse());
                             }
                             News::Moved(Phase::Drained(done)) => return done,
                         }
