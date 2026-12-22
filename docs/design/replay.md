@@ -8,9 +8,9 @@ The case it is for: large amounts of data that need no answer, in a homogeneous 
 
 1. The user routes an interface through a **persistent channel**: a pinned system grain, as stores and links are, which implements `LogApi`. A crate brings it, teatro-turso first. Its log belongs to one silo and outlives it.
 2. A `send` to that interface encodes the message with the cluster's codec, as for another silo, and hands it to the channel, even for a grain at home. Once stored, it is an **entry** with a position, and the sender hears `Ok`.
-3. The channel hands the entries of each grain to the engine in the order of their positions, as **attempts**. An attempt carries the oldest entry of one grain and those behind it that are waiting already, up to a limit, wherever the grain lives. A grain has one attempt of a channel at a time.
-4. The grain runs them one after the other, saves, and its silo answers **up to which position they are settled**. The channel forgets those, and starts the grain's next attempt. If the attempt did not get to its end, or no answer came in time, what is left is tried again after a growing pause.
-5. When the silo starts, its channel goes on with the entries it still holds.
+3. The channel hands the entries of each grain to the engine in the order of their positions, as **attempts**. An attempt carries the oldest entry of one grain and those behind it that are waiting already, up to a number and a size that the user sets, wherever the grain lives. A grain has one attempt of a channel at a time.
+4. The grain runs them one after the other, saves, and its silo answers **up to which position they are settled**. The channel forgets those, and starts the grain's next attempt. If the attempt did not get to its end, or no answer came in time, what is left is tried again after a growing pause, **one entry at a time until one settles**. So an entry that fails does not make those before it run again and again, and a frame too large for a link becomes smaller.
+5. When the silo starts, its channel goes on with the entries it still holds, for each grain with one entry first, as after a failed attempt.
 
 A refused save thus needs no restart: that grain's entries wait until the store takes saves again.
 
@@ -20,7 +20,7 @@ A refused save thus needs no restart: that grain's entries wait until the store 
 
 An entry is settled when the grain's state was saved with the entry's position in it, and not before.
 
-- **One save can settle many entries**, as a Kafka consumer commits one offset for many records. A turn that asks for `Persistence::Defer` or `Skip`, or that only reads, is saved with the rest of its attempt, and at its end at the latest. What was not saved runs again from the saved state, so nothing deferred is lost. A turn that asks for a save or a clear, or fails, is saved at once, as today.
+- **One save can settle many entries**, as a Kafka consumer commits one offset for many records. A turn that asks for `Persistence::Defer` or `Skip`, or that only reads, is saved with the rest of its attempt, and at its end at the latest. This holds whatever `Deferral` the host sets, whose bounds are for turns nobody would run again. What was not saved runs again from the saved state, so nothing deferred is lost. A turn that asks for a save or a clear, or fails, is saved at once, as today.
 - The position goes into a `Settled` that the grain keeps in its own state: for each channel, the highest position it settled. Whatever store the silo has saves both together, so they cannot disagree. As entries come in order, every position up to that one is done, and an entry that comes again is recognised and does not run.
 - The engine reaches `Settled` through a method of `Virtual` whose default is `None`. It takes it out before **every** write turn and puts it back after it, so a grain that resets itself keeps it, whatever message it handled.
 - `Persistence::Clear` would delete it too. A grain that has one is saved as its `Default` with the `Settled` instead, so its row stays in the store.
@@ -28,15 +28,15 @@ An entry is settled when the grain's state was saved with the entry's position i
 - An attempt ends early, with a save and an answer, when a fence or a drain ends the activation, or when it has run for longer than a setting allows, which should be well below the response timeout. One still queued by then is not handed on to the grain's next silo, but answered as it is: its channel tries again.
 - A late answer still settles what it names. It must reach the channel directly, as the calls grain drops late replies.
 
-**An entry whose time to live ran out does not run.** Time in the channel counts, the time its silo was down included, so a channel needs a wall clock, or refuses messages with a time to live. The undelivered hooks hear `Loss::Refused` if the entry certainly never ran, and `Loss::Lost` if an attempt with it got no clear answer or was under way as the silo died.
+**An entry whose time to live ran out does not run.** The channel hands out none, and the answer to an attempt names those that ran out on the way, so that none is forgotten unseen. Time in the channel counts, the time its silo was down included, so a channel needs a wall clock, or refuses messages with a time to live. The undelivered hooks hear `Loss::Refused` if the entry certainly never ran, and `Loss::Lost` if an attempt with it got no clear answer or was under way as the silo died.
 
 ## Entries that cannot run
 
-Some entries fail however often they are tried: the grain's silo cannot decode them, their grain has no `Settled`, or it turns out to be pinned or stateless, so that nothing is saved. Such an entry does not run, and the answer says why. It is **held**, with those behind it for the same grain: tried again at the longest pause, since the grain's silo may be upgraded meanwhile. The hooks hear of it once in the life of the silo with the channel, as a new `Loss::Held`. The operator deploys a version that can run it, or deletes it, for which the crate offers a call.
+Some entries fail however often they are tried: the grain's silo cannot decode them, one alone is too large for a frame to that silo, their grain has no `Settled`, or it turns out to be pinned or stateless, so that nothing is saved. Such an entry does not run, and the answer says why. It is **held**, with those behind it for the same grain: tried again at the longest pause, since the grain's silo may be upgraded meanwhile. The hooks hear of it once in the life of the silo with the channel, as a new `Loss::Held`. The operator deploys a version that can run it, or deletes it, for which the crate offers a call.
 
 A silo that routes an interface through a channel and hosts a grain without `Settled` for it does not start.
 
-An attempt that fails is not a loss, as the entries are still there, so the hooks hear nothing of it.
+An attempt that fails is not a loss, as the entries are still there, so the hooks hear nothing of it. A save that is refused does not tell whether the store is down or this entry is at fault, so its entry is not held but tried again, and an error names it in the trace each time.
 
 ## Room
 
@@ -63,7 +63,7 @@ A silo that never starts again keeps its entries. Where that matters, the channe
 
 What the rustdoc must say:
 
-- A turn that was not saved runs again, and sends its messages again. With `Defer` that can be a whole attempt.
+- A turn that was not saved runs again, and sends its messages again. With `Defer` that can be a whole attempt, once: the next ones carry a single entry until one settles.
 - **Restoring the grains' database from a backup loses what was settled since**, as the channel forgot it. Keeping settled entries for a while would mend that, and is not part of this plan.
 - A log restored from a backup, or created anew, must get a new identity. Under the old one its positions would count as settled, and its entries would be dropped. So the identity is drawn when the log is created and kept in it, not derived from the silo's name.
 - `Settled` grows by one position for each channel that ever sent to the grain.
@@ -91,9 +91,10 @@ Each holds as a conformance scenario on tokio and embassy, unless another place 
 - deferred entries share a save, and after a crash before it all of them run again from the saved state;
 - an entry that was saved, but whose answer was lost, does not run again, on its own silo and across a link, also when another message reset or cleared the grain in between, and when the turn was a read or skipped its save;
 - an attempt slower than the response timeout runs each entry once;
+- an entry whose save is always refused does not keep those before it from settling, and a batch too large for a link arrives in parts;
 - a handler that fails runs once, and the grain's next entry follows;
 - a call is served while entries of its grain are held, and is not replayed;
-- an entry whose time ran out does not run, and the hooks hear the right loss;
+- an entry whose time ran out does not run, also when it ran out in the middle of an attempt, and the hooks hear the right loss;
 - an entry that cannot be decoded holds up only its own grain, the hooks hear of it once, and the grain goes on once its silo can decode it, or the entry was deleted;
 - entries fenced or drained out of a mailbox run once elsewhere;
 - a drained silo's entries run on another silo before it leaves, and what is left is counted and runs at its next start;
