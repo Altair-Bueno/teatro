@@ -83,7 +83,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 ## Tests
 
 - **One integration test binary per crate with several test files** (2026-12-22). Each file is a module of `tests/<crate>/main.rs`, `kit` for teatro-test, since every binary links its dependencies again, in most of these crates the engine and the conformance suite; teatro-test follows for uniformity only. Exceptions: teatro-silo, whose files need different features, stated per binary by `required-features`; teatro-router, where only `router` declares `required-features` (`token` and `http`), not `cluster`; teatro-macros and teatro-fixtures, with two files each and no use of the conformance suite, so little is gained.
-- **No test asserts derived `Debug` output** (2026-12-22). It would test the `derive-where` crate, nothing in teatro reads that output, and the compiler checks that the types have `Debug`.
+- **No test asserts the `Debug` output of `derive-where`** (2026-12-22). It would test that crate, no code or test depends on the text for those types, and the compiler checks that public types have `Debug`.
 
 ## Dropped
 
