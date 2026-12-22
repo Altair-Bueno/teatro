@@ -869,7 +869,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.slots.insert(key, Slot::Elsewhere { peer, since });
     }
 
-    /// Act on the directory's answer about `key`.
+    /// Act on the directory's answer about `key`. While it names no silo
+    /// that may host the grain, or did not answer, the senders waiting for
+    /// it are told to ask again, so that they wait for a host until their
+    /// message's deadline.
     fn settle(
         &mut self,
         silo: &'static S,
@@ -934,6 +937,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 Plan::Done
             }
             Settlement::Placed | Settlement::Failed => {
+                for reply in &parked {
+                    Self::ask_again(reply);
+                }
                 self.keep(&key, previous);
                 Plan::Done
             }

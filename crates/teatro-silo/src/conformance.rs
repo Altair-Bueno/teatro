@@ -9813,6 +9813,7 @@ macro_rules! conformance_tests {
             draining_the_last_host_fails_only_at_the_deadline,
             one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it,
             callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline,
+            new_callers_of_a_drained_last_host_fail_only_at_the_deadline,
             drains_return_once_their_waiting_senders_are_answered,
             last_turns_sending_to_their_own_grain_reach_its_next_activation,
             local_requests_to_a_grain_retiring_from_a_draining_silo_come_back,
@@ -9944,8 +9945,6 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
-            new_callers_of_a_drained_last_host_fail_only_at_the_deadline =>
-                "open: an activator whose directory names no silo for a grain drops its senders at once (drain lane D3)",
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
                 "open: an outcome for a grain retiring from a draining silo waits for the activation to end and is then sent on by the task that received it, which the drain does not wait for; on embassy the links are cut first and the outcome arrives only once the calling silo sends it again, past the response timeout (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
