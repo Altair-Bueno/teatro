@@ -1,0 +1,239 @@
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::future::Future;
+use core::future::ready;
+
+use teatro::Accepts;
+use teatro::Dispatch;
+use teatro::Grain;
+use teatro::GrainInterface;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
+use teatro::Message;
+use teatro::Pinned;
+use teatro::Query;
+use teatro::runtime::Fingerprint;
+
+use crate::identity::Attributes;
+use crate::identity::Scheme;
+use crate::identity::Subject;
+
+/// What a peer asks to do with a grain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Action {
+    /// Call a message and await its reply.
+    Call,
+    /// Send a message one way.
+    Send,
+}
+
+/// The grain message a decision is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Resource {
+    /// Interface of the grain.
+    pub interface: Fingerprint,
+    /// Version of the interface the peer named.
+    pub version: u16,
+    /// The message.
+    pub message: Fingerprint,
+    /// The encoded key of the grain, or `None` when the decision covers
+    /// every key and the core checks the key itself with the decision's
+    /// [`KeyRule`].
+    pub key: Option<Vec<u8>>,
+}
+
+/// What the core knows about the session a decision is asked for, besides
+/// its subject. It carries no wall-clock time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Context {
+    /// How the peer proved who it is.
+    pub scheme: Scheme,
+    /// Whether the transport verified the peer's credentials.
+    pub transport_verified: bool,
+    /// How many times the session's subject was replaced by a refresh.
+    pub epoch: u64,
+}
+
+/// Which keys a permit covers, evaluated by the core on every message
+/// against the encoded key the message names, so that a decision cached
+/// for a session still checks each key.
+///
+/// Keys are compared as their encoding in the codec of the border's
+/// exports, so a value meant to match one, such as an attribute, must be
+/// encoded in that codec too.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeyRule {
+    /// Every key.
+    Any,
+    /// Exactly these encoded keys.
+    OneOf(Vec<Vec<u8>>),
+    /// Encoded keys starting with these bytes.
+    Prefix(Vec<u8>),
+    /// The encoded key equal to a value of the subject's attribute with
+    /// this name.
+    EqualsAttribute(Vec<u8>),
+    /// Keys any of these rules covers, as when several grants name the same
+    /// message.
+    AnyOf(Vec<Self>),
+}
+
+impl KeyRule {
+    /// Whether the rule covers the encoded `key` for a subject with
+    /// `attributes`.
+    #[must_use]
+    pub fn admits(&self, key: &[u8], attributes: &Attributes) -> bool {
+        match self {
+            Self::Any => true,
+            Self::OneOf(keys) => keys.iter().any(|one| one.as_slice() == key),
+            Self::Prefix(prefix) => key.starts_with(prefix),
+            Self::EqualsAttribute(name) => attributes.values(name).any(|value| value == key),
+            Self::AnyOf(rules) => rules.iter().any(|rule| rule.admits(key, attributes)),
+        }
+    }
+}
+
+/// How long the core may keep a [`Decision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cache {
+    /// For as long as the session keeps its subject: a refresh drops it.
+    Session,
+    /// Not at all: the plug is asked about every message, with its key.
+    /// The core accepts this only when
+    /// [`RouterConfig::per_message_decisions`](crate::RouterConfig::per_message_decisions)
+    /// allows it, and denies otherwise.
+    Ask,
+}
+
+/// What the authorisation plug decided.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Decision {
+    /// Refuse.
+    Deny,
+    /// Allow the action on the keys `keys` covers.
+    Permit {
+        /// The keys allowed.
+        keys: KeyRule,
+        /// How long the core may keep the decision.
+        cache: Cache,
+    },
+}
+
+/// What a credential allows: one action on one message of an interface,
+/// for the keys a rule covers. Built in Rust with typed fingerprints, so a
+/// grant names a message that exists.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Grant {
+    /// Interface of the grain.
+    pub interface: Fingerprint,
+    /// The message.
+    pub message: Fingerprint,
+    /// What may be done with it.
+    pub action: Action,
+    /// For which keys.
+    pub keys: KeyRule,
+}
+
+impl Grant {
+    /// Allow calling message `M` of grains of `J` whose keys `keys` covers.
+    #[must_use]
+    pub fn call<J: Accepts<M>, M: Message>(keys: KeyRule) -> Self {
+        Self::of::<J, M>(Action::Call, keys)
+    }
+
+    /// Allow sending message `M` one way to grains of `J` whose keys `keys`
+    /// covers.
+    #[must_use]
+    pub fn send<J: Accepts<M>, M: Message>(keys: KeyRule) -> Self {
+        Self::of::<J, M>(Action::Send, keys)
+    }
+
+    fn of<J: GrainInterface, M: Message>(action: Action, keys: KeyRule) -> Self {
+        Self {
+            interface: Fingerprint::interface::<J>(),
+            message: Fingerprint::message::<M>(),
+            action,
+            keys,
+        }
+    }
+
+    fn covers(&self, resource: &Resource, action: Action) -> bool {
+        self.interface == resource.interface
+            && self.message == resource.message
+            && self.action == action
+    }
+}
+
+/// Decides whether a session's subject may act on a resource.
+///
+/// The core asks lazily, the first time a session uses a message for an
+/// action, with no key, and keeps the answer for the session as its
+/// [`Cache`] allows; the [`KeyRule`] of a permit is then checked by the core
+/// on every message. A plug that does not answer within
+/// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout) has
+/// denied.
+#[teatro::interface(
+    name = "teatro.router.authorize",
+    version = 1,
+    key = (),
+    placement = teatro::SiloOnly,
+    derive(Debug, Clone, PartialEq, Eq),
+)]
+pub trait AuthorizeApi {
+    /// Decide whether `subject` may do `action` on `resource`.
+    #[query]
+    fn decide(subject: Subject, resource: Resource, action: Action, context: Context) -> Decision;
+}
+
+/// The authorisation plug for credentials that carry their own
+/// authorisation, such as the scopes of a token: it permits exactly what
+/// the subject's [`grants`](Subject::grants) list, for the session, and
+/// denies everything to a subject without grants.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, LocalDispatch, Dispatch)]
+pub struct GrantsFromSubject;
+
+impl Grain for GrantsFromSubject {
+    type Interface = AuthorizeApi;
+    type Error = Infallible;
+}
+
+impl Pinned for GrantsFromSubject {}
+
+impl GrantsFromSubject {
+    /// The decision for `subject` doing `action` on `resource`.
+    #[must_use]
+    pub fn decision(subject: &Subject, resource: &Resource, action: Action) -> Decision {
+        let mut rules: Vec<KeyRule> = subject
+            .grants
+            .iter()
+            .flatten()
+            .filter(|grant| grant.covers(resource, action))
+            .map(|grant| grant.keys.clone())
+            .collect();
+        let keys = match rules.len() {
+            0 => return Decision::Deny,
+            1 => rules.swap_remove(0),
+            _ => KeyRule::AnyOf(rules),
+        };
+        Decision::Permit {
+            keys,
+            cache: Cache::Session,
+        }
+    }
+}
+
+impl<C> LocalQuery<Decide, C> for GrantsFromSubject {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
+        ready(Ok(Self::decision(&msg.subject, &msg.resource, msg.action)))
+    }
+}
+
+impl<C> Query<Decide, C> for GrantsFromSubject {
+    fn query(
+        &self,
+        msg: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        ready(Ok(Self::decision(&msg.subject, &msg.resource, msg.action)))
+    }
+}

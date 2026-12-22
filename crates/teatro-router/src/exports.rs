@@ -1,0 +1,323 @@
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+use core::future::Future;
+use core::hash::Hash;
+use core::pin::Pin;
+
+use hashbrown::HashMap;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Receives;
+use teatro::Remote;
+use teatro::Undelivered;
+use teatro::runtime::Crosses;
+use teatro::runtime::Decode;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::system::LinkApi;
+use teatro_silo::ActivatorApi;
+use teatro_silo::Awaits;
+use teatro_silo::Binding;
+use teatro_silo::BufferOf;
+use teatro_silo::CallsApi;
+use teatro_silo::Client;
+use teatro_silo::Envelope;
+use teatro_silo::FrameSize;
+use teatro_silo::Mail;
+use teatro_silo::Mailbox;
+use teatro_silo::PeerOf;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
+use teatro_silo::Resolution;
+use teatro_silo::Resolver;
+use teatro_silo::Route;
+use teatro_silo::SendChannels;
+use teatro_silo::Sends;
+use teatro_silo::Silo;
+use teatro_silo::encode_growing;
+
+use crate::authorize::Action;
+
+/// The channels of silo `S`'s binding.
+pub type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
+
+/// Why a call made through [`Reach`] has no reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unanswered {
+    /// The silo could not take the call: no grain serves it here, or the
+    /// mailbox of the grain on this silo closed or stayed full until the
+    /// response timeout.
+    Undelivered,
+    /// The call was taken and produced no reply: the turn failed, the
+    /// response timeout passed, or a grain on another silo had no room and
+    /// refused it, which the silo does not tell apart.
+    NoReply,
+}
+
+/// Silo `S` can call message `M` of grains of `J` from any thread, as a
+/// [`Client`] does. Every silo on a work-stealing binding that routes `J`
+/// has it; it gathers the bounds of [`Client::request`] in one place.
+pub trait Reach<J: GrainInterface, M: Message>: Silo + Sync {
+    /// Call `to` with `msg` and await its reply.
+    fn ask(
+        &'static self,
+        to: GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, Unanswered>> + Send;
+
+    /// Send `msg` one way to `to`.
+    fn tell(
+        &'static self,
+        to: GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
+}
+
+impl<S, J, M> Reach<J, M> for S
+where
+    J: Receives<M>,
+    M: Message<Reply: Send> + Send,
+    ReplyReceiver<S>: Send,
+    S: Route<J> + Sync,
+    J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
+    ChannelsOf<S>: SendChannels,
+    Envelope<J, S, Mail<J, S>>: Send,
+    Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+    Mailbox<J, S, Mail<J, S>>: Send,
+    Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+    Resolution<J, S, Mail<J, S>>: Send,
+    Resolver<J, S, Mail<J, S>>: Send,
+    <S::Binding as Binding>::Sleep: Send,
+    ReplySender<S>: Send,
+    Mailbox<CallsApi<S>, S>: Send,
+    Envelope<CallsApi<S>, S>: Send,
+    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+{
+    fn ask(
+        &'static self,
+        to: GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, Unanswered>> + Send {
+        let called = Client::new(self).request(&to, msg);
+        async move {
+            let awaiting = called
+                .await
+                .map_err(|_undelivered| Unanswered::Undelivered)?;
+            awaiting
+                .reply()
+                .await
+                .map_err(|NoReply| Unanswered::NoReply)
+        }
+    }
+
+    fn tell(
+        &'static self,
+        to: GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send {
+        Client::new(self).post(&to, msg)
+    }
+}
+
+/// What became of a message a peer outside the domain sent through the
+/// router.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Answer {
+    /// The call was answered with this encoded reply.
+    Replied(Vec<u8>),
+    /// The one-way message was taken by the silo.
+    Taken,
+    /// The call produced no reply: the grain's turn failed, its mailbox was
+    /// full, or the response timeout passed. The silo does not tell these
+    /// apart.
+    NoReply,
+    /// The silo could not take the call or the one-way message: no grain
+    /// could be reached for it, or its mailbox on this silo stayed full.
+    Undelivered,
+    /// The router refused the message: it never reached a grain.
+    Refused(Refusal),
+}
+
+/// Why the router refused a message from outside the domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// The session's credentials were refused, or no authentication plug
+    /// answered.
+    Unauthenticated,
+    /// The session's subject may not do this, the message is not exported,
+    /// or no authorisation plug answered.
+    Denied,
+    /// The session closed, as when its credentials expired without a
+    /// refresh.
+    Closed,
+    /// A capacity of the router was reached.
+    Busy,
+    /// The router takes no such frame from outside: a reply, an outcome, a
+    /// notice that a grain moved, or a message whose outcome goes to a
+    /// continuation.
+    NotAccepted,
+    /// The key or the message did not decode.
+    Malformed,
+}
+
+/// The future of one proxied message.
+type Proxied = Pin<Box<dyn Future<Output = Answer> + Send>>;
+
+/// Proxies one exported message: decodes the key and the payload, calls or
+/// sends it from the silo as a client, and encodes the reply within the
+/// size given.
+type Proxy<S> = Box<dyn Fn(&'static S, &[u8], &[u8], FrameSize) -> Proxied + Send + Sync>;
+
+/// How a peer outside the domain names an exported message: its interface,
+/// the version it was built against, and the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Exported {
+    /// The interface.
+    pub interface: Fingerprint,
+    /// Its version on this silo.
+    pub version: u16,
+    /// The message.
+    pub message: Fingerprint,
+}
+
+/// The messages a border lets peers outside the domain call or send, each
+/// with the codec its keys, payloads and replies travel in. Nothing else
+/// crosses, whatever a decision permits.
+///
+/// Only messages that may cross silos can be exported: `#[local]` messages
+/// and capabilities never can.
+pub struct Exports<S: Silo> {
+    proxies: HashMap<(Fingerprint, Fingerprint, Action), Proxy<S>>,
+    names: HashMap<(&'static str, &'static str), Exported>,
+}
+
+impl<S: Silo> fmt::Debug for Exports<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Exports")
+            .field("names", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Silo> Default for Exports<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: Silo> Exports<S> {
+    /// Export nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            proxies: HashMap::new(),
+            names: HashMap::new(),
+        }
+    }
+
+    /// Also let peers call message `M` of grains of `J`, with keys,
+    /// payloads and replies in `codec`.
+    #[must_use]
+    pub fn call<J, M, D>(self, codec: D) -> Self
+    where
+        S: Reach<J, M>,
+        J: Receives<M> + GrainInterface<Key: Send, Placement: Remote>,
+        M: Crosses<J> + Send,
+        D: Decode<J::Key> + Decode<M> + Encode<M::Reply> + Clone + Send + Sync + 'static,
+        M::Reply: Send,
+    {
+        let proxy: Proxy<S> = Box::new(move |silo, key, payload, size: FrameSize| {
+            let codec = codec.clone();
+            let decoded = Decode::<J::Key>::decode(&codec, key)
+                .ok()
+                .zip(Decode::<M>::decode(&codec, payload).ok());
+            Box::pin(async move {
+                let Some((key, msg)) = decoded else {
+                    return Answer::Refused(Refusal::Malformed);
+                };
+                let reply = match silo.ask(GrainId::new(key), msg).await {
+                    Ok(reply) => reply,
+                    Err(Unanswered::Undelivered) => return Answer::Undelivered,
+                    Err(Unanswered::NoReply) => return Answer::NoReply,
+                };
+                encode_growing(size.first, size.limit, |buffer| {
+                    codec.encode(&reply, buffer)
+                })
+                .map_or(Answer::NoReply, Answer::Replied)
+            })
+        });
+        self.add::<J, M>(Action::Call, proxy)
+    }
+
+    /// Also let peers send message `M` one way to grains of `J`, with keys
+    /// and payloads in `codec`.
+    #[must_use]
+    pub fn send<J, M, D>(self, codec: D) -> Self
+    where
+        S: Reach<J, M>,
+        J: Receives<M> + GrainInterface<Key: Send, Placement: Remote>,
+        M: Crosses<J> + Send,
+        D: Decode<J::Key> + Decode<M> + Send + Sync + 'static,
+    {
+        let proxy: Proxy<S> = Box::new(move |silo, key, payload, _| {
+            let decoded = Decode::<J::Key>::decode(&codec, key)
+                .ok()
+                .zip(Decode::<M>::decode(&codec, payload).ok());
+            Box::pin(async move {
+                let Some((key, msg)) = decoded else {
+                    return Answer::Refused(Refusal::Malformed);
+                };
+                match silo.tell(GrainId::new(key), msg).await {
+                    Ok(()) => Answer::Taken,
+                    Err(_undelivered) => Answer::Undelivered,
+                }
+            })
+        });
+        self.add::<J, M>(Action::Send, proxy)
+    }
+
+    fn add<J: GrainInterface, M: Message>(mut self, action: Action, proxy: Proxy<S>) -> Self {
+        let exported = Exported {
+            interface: Fingerprint::interface::<J>(),
+            version: J::VERSION,
+            message: Fingerprint::message::<M>(),
+        };
+        self.proxies
+            .insert((exported.interface, exported.message, action), proxy);
+        self.names.insert((J::NAME, M::NAME), exported);
+        self
+    }
+
+    /// The exported message called `message` on the wire, such as
+    /// `"hvac.device.switch"`, of the interface called `interface`, such as
+    /// `"hvac.device"`.
+    #[must_use]
+    pub fn named(&self, interface: &str, message: &str) -> Option<Exported> {
+        self.names.get(&(interface, message)).copied()
+    }
+
+    /// Whether message `message` of `interface` is exported for `action`.
+    #[must_use]
+    pub fn exports(&self, interface: Fingerprint, message: Fingerprint, action: Action) -> bool {
+        self.proxies.contains_key(&(interface, message, action))
+    }
+
+    /// Proxy the message `message` of `interface` for `action`, with key
+    /// and payload as the peer encoded them; `None` when it is not
+    /// exported.
+    pub(crate) fn proxy(
+        &self,
+        silo: &'static S,
+        (interface, message, action): (Fingerprint, Fingerprint, Action),
+        key: &[u8],
+        payload: &[u8],
+        size: FrameSize,
+    ) -> Option<Proxied> {
+        let proxy = self.proxies.get(&(interface, message, action))?;
+        Some(proxy(silo, key, payload, size))
+    }
+}

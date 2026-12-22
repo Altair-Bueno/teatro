@@ -1,0 +1,14 @@
+//! Scenarios of the border router: peers outside the domain reach counters
+//! inside it only as their credentials allow.
+
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
+)]
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+
+extern crate alloc;
+
+mod border;
+mod plugs;
+mod silo;

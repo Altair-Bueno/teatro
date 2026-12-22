@@ -1,0 +1,121 @@
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use crate::authorize::Grant;
+
+/// How a peer proved who it is, as its border binding saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Scheme {
+    /// A bearer token, such as a JWT in an HTTP `Authorization` header.
+    Bearer,
+    /// A certificate chain the transport checked, such as a TLS client
+    /// certificate.
+    Certificate,
+}
+
+/// What a border binding hands over about a peer: what it presented, and
+/// what the transport already guarantees about it. The authentication plug
+/// adds only what the transport did not do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credentials {
+    /// How the peer proved who it is.
+    pub scheme: Scheme,
+    /// What it presented, as the binding read it: the token, or the DER
+    /// chain of its certificate.
+    pub presented: Vec<u8>,
+    /// Whether the transport already verified `presented`, as TLS verifies
+    /// a client certificate. A bearer token read from a request is not.
+    pub transport_verified: bool,
+    /// Whether the transport stops a third party from replaying the peer's
+    /// frames, as TLS does within one connection.
+    pub replay_protected: bool,
+}
+
+impl Credentials {
+    /// A bearer token read from a request that came over TLS: not verified
+    /// by the transport, which keeps third parties from replaying it within
+    /// one connection.
+    #[must_use]
+    pub const fn bearer(token: Vec<u8>) -> Self {
+        Self {
+            scheme: Scheme::Bearer,
+            presented: token,
+            transport_verified: false,
+            replay_protected: true,
+        }
+    }
+}
+
+/// Who a peer is, as opaque bytes: a SPIFFE ID, a certificate fingerprint,
+/// the `sub` claim of a token. The core only compares, hashes and clones
+/// it, and bounds its length with
+/// [`RouterConfig::max_identity_len`](crate::RouterConfig::max_identity_len).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Identity(pub Vec<u8>);
+
+/// What is known about a peer besides its identity, as `(name, value)`
+/// pairs of bytes. The core never reads them itself: it hands them to the
+/// authorisation plug, and a [`KeyRule::EqualsAttribute`] compares a key
+/// with them.
+///
+/// [`KeyRule::EqualsAttribute`]: crate::KeyRule::EqualsAttribute
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Attributes(pub Vec<(Vec<u8>, Vec<u8>)>);
+
+impl Attributes {
+    /// The values of every attribute called `name`, in order.
+    pub fn values<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.0
+            .iter()
+            .filter(move |(attribute, _)| attribute.as_slice() == name)
+            .map(|(_, value)| value.as_slice())
+    }
+}
+
+/// A peer the authentication plug accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    /// Who it is.
+    pub identity: Identity,
+    /// What else is known about it.
+    pub attributes: Attributes,
+    /// What the credential itself allows, such as the scopes of a token
+    /// mapped through a `GrantTable` (feature `token`); `None` when it
+    /// carries no authorisation and a policy decides.
+    pub grants: Option<Vec<Grant>>,
+    /// Tells this subject from a later one of the same identity.
+    pub revision: u64,
+    /// How long the credential stays good from the moment the plug
+    /// answered, such as the time left before a token's `exp`; `None` for
+    /// one that does not expire. The session closes this long after it
+    /// opened, plus [`RouterConfig::refresh_grace`], unless the peer
+    /// refreshes it first.
+    ///
+    /// [`RouterConfig::refresh_grace`]: crate::RouterConfig::refresh_grace
+    pub renew_after: Option<Duration>,
+}
+
+/// The authentication plug did not accept a peer's credentials. The core
+/// does not tell why: the peer learns only that it was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Refused;
+
+/// Establishes who a peer is from the [`Credentials`] its border binding
+/// hands over, once per session and once per refresh, never per message.
+///
+/// The router asks the grain this interface routes to on the border silo:
+/// a `TokenAuthenticator` (feature `token`), or any grain of the
+/// application's own, such as one asking an external identity provider.
+#[teatro::interface(
+    name = "teatro.router.authenticate",
+    version = 1,
+    key = (),
+    placement = teatro::SiloOnly,
+    derive(Debug, Clone, PartialEq, Eq),
+)]
+pub trait AuthenticateApi {
+    /// Accept `credentials` as a subject, or refuse them.
+    #[query]
+    fn authenticate(credentials: Credentials) -> Result<Subject, Refused>;
+}

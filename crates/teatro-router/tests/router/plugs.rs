@@ -1,0 +1,167 @@
+//! Plugs the scenarios steer: an authenticator answering from a table of
+//! tokens, and an authoriser answering per message.
+
+use core::convert::Infallible;
+use core::future::Future;
+use core::time::Duration;
+use std::collections::HashMap;
+
+use teatro::Dispatch;
+use teatro::Grain;
+use teatro::Pinned;
+use teatro::Query;
+use teatro_router::Attributes;
+use teatro_router::Authenticate;
+use teatro_router::AuthenticateApi;
+use teatro_router::AuthorizeApi;
+use teatro_router::Cache;
+use teatro_router::Decide;
+use teatro_router::Decision;
+use teatro_router::Grant;
+use teatro_router::Identity;
+use teatro_router::KeyRule;
+use teatro_router::Refused;
+use teatro_router::Subject;
+
+use crate::silo::Add;
+use crate::silo::CounterApi;
+use crate::silo::Get;
+use crate::silo::Hold;
+use crate::silo::Reset;
+use crate::silo::encoded;
+
+/// An authenticator answering from a table of tokens; a token it does not
+/// know is refused, and the token `"silent"` is never answered.
+#[derive(Dispatch)]
+pub(crate) struct Table(pub HashMap<Vec<u8>, Subject>);
+
+impl Grain for Table {
+    type Interface = AuthenticateApi;
+    type Error = Infallible;
+}
+
+impl Pinned for Table {}
+
+impl<C: Send> Query<Authenticate, C> for Table {
+    fn query(
+        &self,
+        msg: Authenticate,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+        let silent = msg.credentials.presented == b"silent";
+        let subject = self
+            .0
+            .get(&msg.credentials.presented)
+            .cloned()
+            .ok_or(Refused);
+        async move {
+            if silent {
+                core::future::pending::<()>().await;
+            }
+            Ok(subject)
+        }
+    }
+}
+
+/// A subject of `identity` for counter `device`, with `grants`, good for
+/// `renew_after`.
+pub(crate) fn subject(
+    identity: &str,
+    device: u32,
+    grants: Vec<Grant>,
+    renew_after: Option<Duration>,
+) -> Subject {
+    Subject {
+        identity: Identity(identity.as_bytes().to_vec()),
+        attributes: Attributes(vec![(b"device".to_vec(), encoded(&device))]),
+        grants: Some(grants),
+        revision: 0,
+        renew_after,
+    }
+}
+
+/// Everything a device may do with its own counter, and `reset`, which the
+/// border does not export.
+pub(crate) fn device_grants() -> Vec<Grant> {
+    let own = || KeyRule::EqualsAttribute(b"device".to_vec());
+    vec![
+        Grant::call::<CounterApi, Add>(own()),
+        Grant::send::<CounterApi, Add>(own()),
+        Grant::call::<CounterApi, Get>(KeyRule::Any),
+        Grant::call::<CounterApi, Hold>(own()),
+        Grant::call::<CounterApi, Reset>(KeyRule::Any),
+    ]
+}
+
+/// The tokens the scenarios use:
+/// - `alice`: device 7, every device grant, for a minute;
+/// - `narrow`: alice again, who may only read counters;
+/// - `short`: alice, for ten seconds;
+/// - `bob`: device 8, who may only read counters.
+pub(crate) fn table() -> Table {
+    let minute = Some(Duration::from_mins(1));
+    let reads = || vec![Grant::call::<CounterApi, Get>(KeyRule::Any)];
+    Table(HashMap::from([
+        (
+            b"alice".to_vec(),
+            subject("alice", 7, device_grants(), minute),
+        ),
+        (b"narrow".to_vec(), subject("alice", 7, reads(), minute)),
+        (
+            b"short".to_vec(),
+            subject("alice", 7, device_grants(), Some(Duration::from_secs(10))),
+        ),
+        (b"bob".to_vec(), subject("bob", 8, reads(), minute)),
+    ]))
+}
+
+/// An authoriser that permits calls of counter 7 only, and asks to be asked
+/// about every message.
+#[derive(Debug, Dispatch)]
+pub(crate) struct PerMessage;
+
+impl Grain for PerMessage {
+    type Interface = AuthorizeApi;
+    type Error = Infallible;
+}
+
+impl Pinned for PerMessage {}
+
+impl<C: Send> Query<Decide, C> for PerMessage {
+    fn query(
+        &self,
+        msg: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        let seven = encoded(&7_u32);
+        let decision = match msg.resource.key {
+            Some(key) if key != seven => Decision::Deny,
+            Some(_) | None => Decision::Permit {
+                keys: KeyRule::OneOf(vec![seven]),
+                cache: Cache::Ask,
+            },
+        };
+        core::future::ready(Ok(decision))
+    }
+}
+
+/// An authoriser that never answers.
+#[derive(Debug, Dispatch)]
+pub(crate) struct Mute;
+
+impl Grain for Mute {
+    type Interface = AuthorizeApi;
+    type Error = Infallible;
+}
+
+impl Pinned for Mute {}
+
+impl<C: Send> Query<Decide, C> for Mute {
+    fn query(
+        &self,
+        _: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        core::future::pending()
+    }
+}

@@ -24,6 +24,7 @@ teatro-tonic = { path = "crates/teatro-tonic", default-features = false }
 teatro-turso = { path = "crates/teatro-turso", default-features = false }
 async-channel = { version = "2.5.0", default-features = false }
 async-nats = { version = "0.53.0", default-features = false }
+axum = { version = "0.8.9", default-features = false }
 backon = { version = "1.7.1", default-features = false }
 bon = { version = "3.10.3", default-features = false }
 bytes = { version = "1.12.2", default-features = false }
@@ -47,6 +48,7 @@ hdrhistogram = { version = "7.6.0", default-features = false }
 hex = { version = "0.4.3", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
 insta = { version = "1.49.0", default-features = false }
+jsonwebtoken = { version = "12.0.0", default-features = false }
 loole = { version = "0.6.0", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
@@ -65,6 +67,8 @@ rustls-pki-types = { version = "1.16.0", default-features = false }
 rustls-webpki = { version = "0.103.17", default-features = false }
 rustyline = { version = "19.0.0", default-features = false }
 serde = { version = "1.0.230", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 siphasher = { version = "1.0.5", default-features = false }
 syn = { version = "3.0.10", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }

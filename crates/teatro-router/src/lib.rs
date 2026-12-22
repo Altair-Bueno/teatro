@@ -1,0 +1,108 @@
+//! The border router of a teatro domain.
+//!
+//! # Trust
+//!
+//! A domain is a cluster whose silos trust each other: inside it, frames
+//! travel as they always do and the router costs nothing. Peers outside it,
+//! such as an HTTP client, a tenant's gateway or another operator's
+//! cluster, are not trusted, and reach the domain only through the router,
+//! which runs as ordinary grains on the silos at its border. They get no
+//! access to the directory, and see the domain only as the messages the
+//! border exports.
+//!
+//! The router keeps a session for each peer. A border binding, such as the
+//! HTTP front-end of the `http` feature, hands each frame it reads to the
+//! session with the [`Credentials`] the peer presented, and saying what its
+//! transport already verified. Then:
+//!
+//! - **Authentication** turns the credentials into a [`Subject`]: an opaque
+//!   [`Identity`], [`Attributes`], and the [`Grant`]s the credential carries,
+//!   if any. The [`AuthenticateApi`] plug does it once per session and once per
+//!   refresh, never per message.
+//! - **Authorisation** decides what the subject may do. The [`AuthorizeApi`]
+//!   plug is asked the first time a session uses a message, and its
+//!   [`Decision`] is kept for the session; the [`KeyRule`] of a permit is
+//!   checked by the router on every message. Credentials that carry their own
+//!   authorisation, such as the scopes of a token, decide through
+//!   [`GrantsFromSubject`].
+//! - **Default deny.** A message is proxied only if the border [`Exports`] it,
+//!   and a plug permits it for its key. No answer from a plug within
+//!   [`RouterConfig::plug_timeout`] is a refusal. This cannot be configured
+//!   away.
+//! - **Proxying.** The router takes only calls and one-way messages from
+//!   outside. It calls or sends each from the border silo, as a client of its
+//!   own, so the domain sees a call id this silo minted and answers this silo,
+//!   and the reply goes back only on the session's channel for that frame.
+//!   Replies, outcomes, continuations, notices that a grain moved and the peer
+//!   a frame names are never taken from outside.
+//! - **Expiry.** A subject's credentials are good for [`Subject::renew_after`].
+//!   When that passes without a refresh, plus [`RouterConfig::refresh_grace`],
+//!   the session closes: what it admitted is still answered, nothing new is
+//!   admitted. A refresh replaces the subject and drops the session's
+//!   decisions, so narrower grants take effect at once.
+//!
+//! Some transports already authenticate or authorise their peers, as TLS
+//! does with client certificates. The router takes what they provide, and
+//! adds its own checks only where they do not.
+//!
+//! # Plugs
+//!
+//! Each plug is an ordinary grain interface placed
+//! [`SiloOnly`](teatro::SiloOnly), as stores and links are: the border silo
+//! routes it to the grain it picks, such as `TokenAuthenticator` and
+//! [`GrantsFromSubject`], or a grain of the application's own.
+//!
+//! # Features
+//!
+//! - `token`: `TokenAuthenticator`, which verifies JSON Web Tokens with the
+//!   `jsonwebtoken` crate and maps their claims to attributes and grants.
+//! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.
+#![no_std]
+
+extern crate alloc;
+
+mod authorize;
+mod config;
+mod exports;
+mod identity;
+mod session;
+
+pub use authorize::Action;
+pub use authorize::AuthorizeApi;
+pub use authorize::Cache;
+pub use authorize::Context;
+pub use authorize::Decide;
+pub use authorize::Decision;
+pub use authorize::Grant;
+pub use authorize::GrantsFromSubject;
+pub use authorize::KeyRule;
+pub use authorize::Resource;
+pub use config::RouterConfig;
+pub use exports::Answer;
+pub use exports::ChannelsOf;
+pub use exports::Exported;
+pub use exports::Exports;
+pub use exports::Reach;
+pub use exports::Refusal;
+pub use exports::Unanswered;
+pub use identity::Attributes;
+pub use identity::Authenticate;
+pub use identity::AuthenticateApi;
+pub use identity::Credentials;
+pub use identity::Identity;
+pub use identity::Refused;
+pub use identity::Scheme;
+pub use identity::Subject;
+pub use session::Authenticated;
+pub use session::Border;
+pub use session::Close;
+pub use session::Decided;
+pub use session::Inbound;
+pub use session::OutsideFrame;
+pub use session::Refresh;
+pub use session::SessionKey;
+pub use session::Sessions;
+pub use session::SessionsApi;
+pub use session::Settled;
+pub use session::sessions;
+pub use session::shard_of;
