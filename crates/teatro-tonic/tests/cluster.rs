@@ -1414,7 +1414,7 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let to = GrainId::<TallyApi>::new(1);
     for _ in 0..2 {
-        assert!(left.post(&to, Bump { by: 1 }).await.is_ok());
+        assert!(right.post(&to, Bump { by: 1 }).await.is_ok());
     }
     let asked = Instant::now();
     assert_eq!(ask(left, 1, Bump { by: 10 }).await, Err(CallError::Refused));
