@@ -2976,6 +2976,8 @@ impl Message for Hung {
 /// directory does: it is known under `name` if it has one, and supersedes
 /// the earlier silo known under the same name, whose claims and
 /// advertisements are dropped and whose requests are refused from then on.
+/// A silo asking with the address of one that joined and holds its lease
+/// gets no reply, and no lease: two silos never share one.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 #[message(name = "kit.claims.join", reply = ())]
 pub struct Join {
@@ -3037,6 +3039,9 @@ struct KitLease {
     until: Option<Duration>,
     grace: Duration,
     state: KitLeaseState,
+    /// Whether a silo joined under this lease, rather than being seen
+    /// asking first.
+    joined: bool,
 }
 
 /// The grains each silo advertises, the activations each holds and the lease
@@ -3126,6 +3131,7 @@ impl KitClaims {
             until: None,
             grace: self.grace,
             state,
+            joined: false,
         });
         if state == KitLeaseState::Held {
             self.announce(asking, true);
@@ -3176,7 +3182,16 @@ impl KitClaims {
         }
     }
 
-    fn join(&mut self, asking: KitPeer, join: Join, now: Duration) {
+    /// Start the lease of `asking` as `join` says, unless a silo with the
+    /// same address joined already and holds its lease: that is another
+    /// silo, which must not share it.
+    fn join(&mut self, asking: KitPeer, join: Join, now: Duration) -> Result<(), NoReply> {
+        let present = self.leases.iter().any(|lease| {
+            lease.peer == asking && lease.joined && lease.state == KitLeaseState::Held
+        });
+        if present {
+            return Err(NoReply);
+        }
         if let Some(name) = &join.name {
             for at in 0..self.leases.len() {
                 let lease = &self.leases[at];
@@ -3195,7 +3210,9 @@ impl KitClaims {
         lease.name = join.name;
         lease.grace = join.renew_every;
         lease.until = Some(now + join.lease + lease.grace);
+        lease.joined = true;
         self.enter(at, KitLeaseState::Held);
+        Ok(())
     }
 
     fn renew(&mut self, asking: KitPeer, lease: Duration, now: Duration) -> Result<(), Lapsed> {
@@ -3411,8 +3428,7 @@ duplicate! {
             let asking = *cx.id().key();
             let now = cx.silo().binding().now();
             self.expire(now);
-            self.join(asking, join, now);
-            ready(Ok(()))
+            ready(self.join(asking, join, now))
         }
     }
 
