@@ -423,8 +423,8 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
         }
     }
 
-    /// Tell of every silo whose announcements are behind, and whether the
-    /// topic took them all.
+    /// Tell of every silo whose announcements are behind, and whether nothing
+    /// is left to try again.
     async fn announce<F: Future<Output = bool>>(
         &self,
         tell: &impl Fn(Presence<P>) -> F,
@@ -453,8 +453,10 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
         Ok(true)
     }
 
-    /// Tell what is due of one silo. A record changed meanwhile is left to
-    /// the next look, which the change causes.
+    /// Tell what is due of one silo, and whether nothing is left to try again.
+    /// A record changed meanwhile is left to the next look, which the change
+    /// causes, unless another publisher may have made it: that one may be gone
+    /// before it announced the silo, and nothing would wake this one.
     async fn settle<F: Future<Output = bool>>(
         &self,
         subject: &str,
@@ -473,7 +475,7 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
                 .write(subject, revision, member.encode(), None)
                 .await?
             else {
-                return Ok(true);
+                return Ok(false);
             };
             revision = written;
         }
