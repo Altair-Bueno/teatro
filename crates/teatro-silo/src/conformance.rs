@@ -7017,6 +7017,60 @@ pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
     );
 }
 
+/// Arm on [`LEFT`] a one-shot timer of counter `key` delivering [`Fail`],
+/// whose turn always fails, with two attempts, and check that the reminder
+/// grain gives it up and reports it, so that each attempt was a turn that
+/// failed rather than a message taken into the counter's mailbox.
+async fn failing_firing_is_given_up<H: Harness>(
+    binding: H::Binding,
+    roles: (Role, Role),
+    key: u32,
+) {
+    let tuning = Tuning {
+        firing_attempts: Capacity::from_const(2),
+        ..Tuning::LOOSE
+    };
+    let (left, _right, _running) = tuned_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        ClusterConfig::default(),
+        tuning,
+        None,
+        None,
+    );
+    let left = Client::new(left);
+    if roles.0 == Role::Remote {
+        advertised(&binding, left).await;
+    }
+    let refused = count(left, REFUSED).await.unwrap_or(0);
+    let failing = Start::new(TIMER_PERIOD, None, Counter::mail(Fail));
+    time(left, key, "once", failing).await;
+    assert!(
+        eventually(&binding, || async {
+            count(left, REFUSED).await == Ok(refused + 1)
+        })
+        .await,
+        "the firing whose turn failed was not delivered again and given up: {:?}",
+        count(left, REFUSED).await
+    );
+    reminders_gone(&binding, left, key).await;
+}
+
+/// A firing whose grain on the same silo takes it but fails its turn is
+/// delivered again: a firing is acknowledged by the turn that handles it.
+pub async fn firings_whose_turn_fails_are_delivered_again<H: Harness>(binding: H::Binding) {
+    failing_firing_is_given_up::<H>(binding, (Role::Host, Role::Remote), 244).await;
+}
+
+/// A firing whose grain on another silo takes it but fails its turn is
+/// delivered again, as on the grain's own silo.
+pub async fn firings_whose_turn_fails_elsewhere_are_delivered_again<H: Harness>(
+    binding: H::Binding,
+) {
+    failing_firing_is_given_up::<H>(binding, (Role::Remote, Role::Host), 245).await;
+}
+
 /// A reminder grain whose silo drains is woken on a silo whose clock wakes
 /// as many grains as it may: its timer fires still, once, as the drained
 /// silo's clock, which the reminder grain does not answer while no clock
@@ -10472,6 +10526,8 @@ macro_rules! conformance_tests {
             stops_from_another_silo_win_while_the_timer_s_grain_is_busy,
             stops_win_while_the_timer_s_grain_is_busy_elsewhere,
             one_shots_given_up_are_reported,
+            firings_whose_turn_fails_are_delivered_again,
+            firings_whose_turn_fails_elsewhere_are_delivered_again,
             timers_moved_onto_a_full_clock_still_fire,
             timers_due_while_their_silo_is_fenced_fire_once,
             timers_due_while_their_silo_stays_fenced_past_the_response_timeout_fire_once,
