@@ -419,8 +419,7 @@ async fn senders_to_a_pinned_grain_hear_of_all_a_drain_costs() {
 }
 
 /// Whether message 2, which a pinned grain queued for a caller `from`
-/// there, ran or was reported by the time its silo stopped, right after a
-/// clean drain.
+/// there, ran before a drain of its silo ended, or the drain was not clean.
 async fn outlives_a_drain(from: From) -> bool {
     let kept = Hosting::Kept;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -458,11 +457,11 @@ async fn outlives_a_drain(from: From) -> bool {
     tokio::task::spawn_blocking(move || drop(runtime))
         .await
         .unwrap();
-    ran || !drained.is_clean() || !pair.losses().is_empty()
+    ran || !drained.is_clean()
 }
 
 /// A one-way message a pinned grain queued runs before a drain of its silo
-/// ends cleanly, or somebody hears of it, since the silo may stop then.
+/// ends cleanly, since the silo may stop then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a drain does not wait for the one-way messages pinned grains queue"]
 async fn drains_leave_no_message_to_a_pinned_grain_behind() {

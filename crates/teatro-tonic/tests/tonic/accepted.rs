@@ -61,6 +61,9 @@ use super::local::Always;
 /// The key of the grain each receiving silo pins.
 const KEY: u32 = 1;
 
+/// A key no silo pins.
+const NOBODYS: u32 = 9;
+
 /// How long a receiving silo lets a frame wait for room.
 const ROOM: Duration = Duration::from_secs(1);
 
@@ -269,10 +272,14 @@ async fn one_way_frames_a_full_local_grain_has_no_room_for_are_reported_refused(
 /// A one-way message whose time runs out before the full grain has room is
 /// not acknowledged either: its sender hears of it once. The peer counts
 /// its time from its arrival, so the sender gives up first and calls it
-/// lost, unless the peer's refusal overtakes that.
+/// lost, unless the peer's refusal overtakes that. A message for a grain
+/// nobody pins goes first: once it is refused, none before it is on its way,
+/// so that the message leaves at once.
 async fn time_runs_out(mut host: Receiver) {
     let mut sender = sender_to(&host.me).await;
     let running = fill(&sender, &mut host.turns).await;
+    assert!(sender.caller.post(InKept, NOBODYS, 0).await);
+    assert_eq!(sender.losses.next().await.loss, Loss::Refused);
     let to = GrainId::<KeptApi>::new(KEY);
     assert!(sender.caller.0.post(&to, Fleeting(3)).await.is_ok());
     let lost = sender.losses.next().await;
@@ -298,9 +305,23 @@ async fn one_way_frames_whose_time_ran_out_at_a_full_local_grain_are_reported() 
 /// How many messages race the end of a server.
 const RACING: u32 = 16;
 
+/// Let turns pass until `count` messages began one or are `unsent`, as those
+/// reported to `losses` are.
+async fn account(turns: &mut Turns, losses: &mut Losses, unsent: &mut usize, count: usize) {
+    while turns.began.len() + *unsent < count {
+        tokio::select! {
+            turn = turns.next() => {
+                turn.pass();
+            }
+            _reported = losses.next() => *unsent += 1,
+        }
+    }
+}
+
 /// Messages that wait at the server as it is told to stop, or are still on
-/// their way, either run, once each, or are reported: none is acknowledged
-/// and dropped.
+/// their way, run or are reported, and none runs twice. A message reported
+/// lost may have run as well, and then hides one that vanished from the sum:
+/// it proves that none did only when no loss is [`Loss::Lost`].
 async fn servers_stop(mut host: Receiver) {
     let mut sender = sender(&host.me, ClusterConfig::default()).await;
     assert!(sender.caller.post(InKept, KEY, 0).await);
@@ -308,20 +329,17 @@ async fn servers_stop(mut host: Receiver) {
     let posts = (1..=RACING).map(|id| sender.caller.post(InKept, KEY, id));
     let sent = futures_util::future::join_all(posts).await;
     running.pass();
-    let expected = usize::try_from(RACING).unwrap() + 1;
-    host.turns.pass(expected / 2).await;
     let mut unsent = sent.iter().filter(|sent| !**sent).count();
-    let settled = async {
-        while host.turns.began.len() + unsent < expected {
-            tokio::select! {
-                turn = host.turns.next() => {
-                    turn.pass();
-                }
-                _reported = sender.losses.next() => unsent += 1,
-            }
-        }
-    };
-    tokio::join!(host.server.stop(), settled);
+    let expected = usize::try_from(RACING).unwrap() + 1;
+    account(
+        &mut host.turns,
+        &mut sender.losses,
+        &mut unsent,
+        expected / 2,
+    )
+    .await;
+    let rest = account(&mut host.turns, &mut sender.losses, &mut unsent, expected);
+    tokio::join!(host.server.stop(), rest);
     let ran = host.turns.numbers();
     assert!(
         ran.is_sorted_by(|one, next| one < next),
@@ -374,14 +392,16 @@ async fn one_way_frames_wait_unacknowledged_for_a_full_ingress() {
         ..tight()
     }
     .start();
-    let caller = host.0.caller;
-    let mut host = Receiver::from(host);
-    let mut one = sender_to(&host.me).await;
-    let mut other = sender_to(&host.me).await;
+    let (mut site, turns) = host;
+    let caller = site.caller;
+    let mut one = sender_to(&site.me).await;
+    let mut other = sender_to(&site.me).await;
     for _filling_the_hook_then_blocking_it in 0..2 {
-        let told = caller.0.undelivered(loss(&host.me)).await;
+        let told = caller.0.undelivered(loss(&site.me)).await;
         assert_eq!(told, Ok(()));
     }
+    assert_eq!(timeout(PATIENCE, site.blocked.recv()).await, Ok(Some(())));
+    let mut host = Receiver::from((site, turns));
     let firsts = [
         one.caller.post(InKept, KEY, 1).await,
         other.caller.post(InKept, KEY, 2).await,

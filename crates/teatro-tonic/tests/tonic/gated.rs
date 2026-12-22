@@ -210,6 +210,7 @@ pub(super) struct Node {
     registry: Host<RegistryApi, Self>,
     turns: mpsc::UnboundedSender<Turn>,
     lost: mpsc::Sender<Undeliverable<Peer>>,
+    blocking: mpsc::UnboundedSender<()>,
     network: Network<Self>,
 }
 
@@ -245,9 +246,11 @@ teatro_silo::routes!(Node {
 });
 
 /// Tell the test of a frame the silo reports undelivered. While the test
-/// leaves no room for it, the silo's ingress stands still.
+/// leaves no room for it, the silo's ingress stands still, which the test
+/// hears first.
 fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
     if let Err(TrySendError::Full(undeliverable)) = silo.lost.try_send(undeliverable.clone()) {
+        let _test_gone = silo.blocking.send(());
         let _test_listens =
             tokio::task::block_in_place(|| silo.lost.blocking_send(undeliverable).is_ok());
     }
@@ -403,6 +406,9 @@ pub(super) struct Site {
     node: &'static Node,
     pub(super) running: Running<Node>,
     pub(super) losses: Losses,
+    /// Hears that the silo's ingress stands still, for want of room for a
+    /// loss.
+    pub(super) blocked: mpsc::UnboundedReceiver<()>,
     pub(super) server: Server,
 }
 
@@ -474,6 +480,7 @@ impl Plan {
             directory: shared::pin_all(&mut boot, config(), View { me: me.clone() }),
         };
         let (lost, losses) = mpsc::channel(self.losses);
+        let (blocking, blocked) = mpsc::unbounded_channel();
         let silo: &'static Node = Box::leak(Box::new(Node {
             binding: Tokio::new(self.grains.unwrap_or_else(Runtime::current)),
             config: SiloConfig::builder()
@@ -486,6 +493,7 @@ impl Plan {
             registry,
             turns,
             lost,
+            blocking,
             network: shared::network(&mut boot, joining),
         }));
         let running = boot.start(silo).unwrap();
@@ -502,6 +510,7 @@ impl Plan {
             node: silo,
             running,
             losses: Losses(losses),
+            blocked,
             server: Server::start(serve, |server| runtime.spawn(server)),
         }
     }
