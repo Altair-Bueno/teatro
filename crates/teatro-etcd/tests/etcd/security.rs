@@ -20,7 +20,7 @@ use teatro_silo::ClusterConfig;
 use teatro_tokio::Tokio;
 use tokio::runtime::Handle;
 
-type Etcd = EtcdDirectory<Vec<u8>, u8, Postcard>;
+pub(crate) type Etcd = EtcdDirectory<Vec<u8>, u8, Postcard>;
 
 fn config(endpoint: &str, credentials: Option<Credentials>) -> EtcdConfig {
     EtcdConfig::builder()
@@ -29,7 +29,7 @@ fn config(endpoint: &str, credentials: Option<Credentials>) -> EtcdConfig {
         .build()
 }
 
-async fn connect(me: u8, settings: &EtcdConfig) -> Result<Etcd, teatro_etcd::Error> {
+pub(crate) async fn connect(me: u8, settings: &EtcdConfig) -> Result<Etcd, teatro_etcd::Error> {
     let seed = teatro_tokio::seed();
     assert!(seed.is_ok(), "no random seed: {seed:?}");
     let Ok(seed) = seed else {
@@ -89,8 +89,7 @@ async fn directories_authenticate_with_credentials(#[future(awt)] etcd: Option<E
 }
 
 #[cfg(feature = "tls")]
-mod tls {
-    use core::net::SocketAddr;
+pub(crate) mod tls {
     use core::time::Duration;
     use std::path::PathBuf;
 
@@ -106,17 +105,14 @@ mod tls {
     use teatro_etcd::EtcdTls;
     use teatro_fixtures::Etcd;
     use teatro_fixtures::EtcdSetup;
-    use tokio::io::copy;
-    use tokio::io::copy_bidirectional;
-    use tokio::io::sink;
-    use tokio::net::TcpListener;
-    use tokio::net::TcpStream;
     use tokio::sync::mpsc;
-    use tokio::task::JoinSet;
     use tokio::time::timeout;
 
     use super::connect;
     use super::refusal;
+    use crate::gate::Gate;
+    use crate::gate::Held;
+    use crate::gate::gate;
 
     fn config(endpoint: &str, tls: Option<EtcdTls>) -> EtcdConfig {
         EtcdConfig::builder()
@@ -125,14 +121,14 @@ mod tls {
             .build()
     }
 
-    struct Pki {
+    pub(crate) struct Pki {
         ca: String,
         server: (String, String),
         client: (String, String),
         stranger: (String, String),
     }
 
-    fn pki() -> Pki {
+    pub(crate) fn pki() -> Pki {
         let mut authority = CertificateParams::new(Vec::<String>::new()).unwrap();
         authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca = CertifiedIssuer::self_signed(authority, KeyPair::generate().unwrap()).unwrap();
@@ -178,7 +174,7 @@ mod tls {
 
     /// A private etcd that asks clients for a certificate, and what a silo
     /// it trusts connects with; `None` when no etcd binary is found.
-    async fn guarded(pki: &Pki) -> Option<(Etcd, EtcdTls)> {
+    pub(crate) async fn guarded(pki: &Pki) -> Option<(Etcd, EtcdTls)> {
         let setup = EtcdSetup::builder()
             .tls(true)
             .files(vec![
@@ -236,68 +232,6 @@ mod tls {
         assert_alerted(3, &settings, "UnknownCA").await;
         let said = refusal(4, &config(server.endpoint(), None)).await;
         assert!(said.contains("UnknownIssuer"), "{said}");
-    }
-
-    /// What a [`gate`] does with the connections it takes from now on.
-    enum Gate {
-        /// It passes them on to etcd.
-        Open,
-        /// It cuts those it passes on, and holds new ones open without ever
-        /// answering.
-        Silent,
-    }
-
-    /// What became of a connection a silent [`gate`] took.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Held {
-        Taken,
-        /// The client closed it. The gate never does.
-        Dropped,
-    }
-
-    /// Stands before the etcd at `etcd`, open at first, and does as `told`
-    /// until nobody can tell it any more. Returns where it listens.
-    async fn gate(
-        etcd: SocketAddr,
-        mut told: mpsc::UnboundedReceiver<Gate>,
-        held: mpsc::UnboundedSender<Held>,
-    ) -> SocketAddr {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut passed = JoinSet::new();
-            let mut holding = JoinSet::new();
-            let mut now = Gate::Open;
-            loop {
-                tokio::select! {
-                    biased;
-                    next = told.recv() => {
-                        let Some(next) = next else { break };
-                        now = next;
-                        if matches!(now, Gate::Silent) {
-                            passed.shutdown().await;
-                        }
-                    }
-                    taken = listener.accept() => {
-                        let (mut client, _) = taken.unwrap();
-                        if matches!(now, Gate::Open) {
-                            passed.spawn(async move {
-                                let mut etcd = TcpStream::connect(etcd).await.unwrap();
-                                let _cut = copy_bidirectional(&mut client, &mut etcd).await;
-                            });
-                            continue;
-                        }
-                        let held = held.clone();
-                        holding.spawn(async move {
-                            let _test_gone = held.send(Held::Taken);
-                            let _reset = copy(&mut client, &mut sink()).await;
-                            let _test_gone = held.send(Held::Dropped);
-                        });
-                    }
-                }
-            }
-        });
-        address
     }
 
     /// A TLS handshake etcd never finishes holds requests up for no longer
