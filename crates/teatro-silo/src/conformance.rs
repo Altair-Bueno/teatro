@@ -5279,6 +5279,52 @@ pub async fn outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_a
     );
 }
 
+/// The outcome of a call that reaches a grain while its activation still
+/// retires from a draining silo leaves that silo before the drain returns,
+/// so that stopping the executor once it returned does not lose it: here
+/// the links of the draining silo refuse every frame from the moment the
+/// drain returned.
+pub async fn outcomes_for_a_retiring_grain_leave_before_the_drain_returns<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, right, running), sever, deciding) = severable_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(right));
+    let scenario = pin!(async {
+        advertised(&binding, left).await;
+        let (key, other) = (57, 58);
+        assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
+        assert_eq!(ask::<_, CounterApi, _>(left, other, Add(3)).await, Ok(3));
+        let grain = GrainId::<CounterApi>::new(key);
+        let first = right
+            .request_local(&grain, Busy { duration: RETIRING })
+            .await
+            .ok();
+        let survey = right.request_local(&grain, Survey { other }).await.ok();
+        let last = right
+            .request_local(&grain, Busy { duration: RETIRING })
+            .await
+            .ok();
+        binding.sleep(RETIRING / 8).await;
+        drain_fully(&running).await;
+        let _decider_gone = <H::Binding as Binding>::Channels::try_send(&sever, ());
+        assert_eq!(reply(first).await, Ok(()));
+        assert_eq!(reply(survey).await, Ok(()));
+        assert_eq!(reply(last).await, Ok(()));
+        let reported = eventually(&binding, || async {
+            ask::<_, CounterApi, _>(left, key, LastReport).await == Ok(Some(Ok(3)))
+        })
+        .await;
+        assert!(
+            reported,
+            "the outcome had not left when the drain returned: {:?}",
+            ask::<_, CounterApi, _>(left, key, LastReport).await
+        );
+    });
+    let Either::Left(((), _)) = select(scenario, pin!(deciding)).await else {
+        unreachable!("the links of the draining silo outlive the scenario");
+    };
+}
+
 /// A call from another silo to a grain whose only host drains waits for a
 /// host until its message's deadline, and fails only then, with no reply,
 /// rather than at its first retry.
@@ -9900,6 +9946,8 @@ macro_rules! conformance_tests {
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
             new_callers_of_a_drained_last_host_fail_only_at_the_deadline =>
                 "open: an activator whose directory names no silo for a grain drops its senders at once (drain lane D3)",
+            outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
+                "open: an outcome for a grain retiring from a draining silo waits for the activation to end and is then sent on by the task that received it, which the drain does not wait for; on embassy the links are cut first and the outcome arrives only once the calling silo sends it again, past the response timeout (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
                 "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
             replies_of_the_last_turns_leave_before_the_drain_returns =>
