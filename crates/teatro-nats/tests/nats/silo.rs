@@ -14,7 +14,7 @@ use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
-use teatro::system::Claim;
+use teatro::system::ClaimNumber;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::LinkApi;
@@ -581,17 +581,14 @@ async fn advertised<I: GrainInterface<Key = u32>>(client: Client<Node>, me: &Pee
 }
 
 /// Make the registry forget that `silo` advertises or holds tally `key`, as
-/// when its lease ends. It claims the tally once more as `silo` to learn what
-/// to release.
+/// when its lease ends.
 pub(crate) async fn forget(client: Client<Node>, silo: Peer, key: u32) {
     let interface = Fingerprint::interface::<TallyApi>();
     let registry = GrainId::<RegistryApi>::new(silo);
-    let claim = Claim::new(interface, encoded(key));
-    let claimed = client.request(&registry, claim).await.unwrap();
     let release = Release {
         interface,
         key: encoded(key),
-        claim: claimed.reply().await.unwrap().unwrap(),
+        number: ClaimNumber(u64::MAX),
     };
     let released = client.request(&registry, release).await.unwrap();
     released.reply().await.unwrap();

@@ -35,6 +35,7 @@ use teatro::runtime::Decodes;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Claim;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Locate;
@@ -696,7 +697,7 @@ fn locate(interface: Fingerprint, version: u16, key: &[u8]) -> Locate<Vec<u8>, K
 }
 
 fn claim(interface: Fingerprint, key: &[u8]) -> Claim<Vec<u8>, KitPeer> {
-    Claim::new(interface, key.to_vec())
+    Claim::new(interface, key.to_vec(), ClaimNumber(1))
 }
 
 async fn advertised(client: Client<Pool>) -> bool {
@@ -723,15 +724,14 @@ async fn lapsed_leases_drop_their_claims(#[future(awt)] etcd: Option<EtcdServer>
         return;
     };
     let (left, right) = (pair.left.client, pair.right.client);
-    let held = directory(left, claim(other(), b"k")).await;
-    assert!(matches!(held, Ok(Ok(_))), "{held:?}");
+    assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
     assert_eq!(
         directory(right, claim(other(), b"k")).await,
         Ok(Err(Claimed(LEFT)))
     );
     cut.unwrap().abort();
     let started = Instant::now();
-    while !matches!(directory(right, claim(other(), b"k")).await, Ok(Ok(_))) {
+    while directory(right, claim(other(), b"k")).await != Ok(Ok(())) {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the lease never lapsed"
@@ -1093,14 +1093,13 @@ async fn silos_that_advertise_nothing_keep_their_lease(#[future(awt)] etcd: Opti
         return;
     };
     let left = pair.left.client;
-    let held = directory(left, claim(other(), b"k")).await;
-    assert!(matches!(held, Ok(Ok(_))), "{held:?}");
+    assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
     tokio::time::sleep(config.lease * 2).await;
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 1);
     revoke_all(&pair.endpoint, &pair.cluster).await;
     let revoked = Instant::now();
-    while !matches!(directory(left, claim(other(), b"j")).await, Ok(Ok(_))) {
+    while directory(left, claim(other(), b"j")).await != Ok(Ok(())) {
         assert!(
             revoked.elapsed() < Duration::from_secs(30),
             "the lease never came back"

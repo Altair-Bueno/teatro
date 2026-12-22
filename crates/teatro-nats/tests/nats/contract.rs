@@ -13,7 +13,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
-use teatro::system::ClaimToken;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -264,22 +264,23 @@ impl DirectoryMember for Member {
         &mut self,
         interface: Fingerprint,
         key: &[u8],
-    ) -> Result<Result<ClaimToken, Claimed<Peer>>, NoReply> {
-        self.ask(Claim::new(interface, Bytes::copy_from_slice(key)))
-            .await
+        number: ClaimNumber,
+    ) -> Result<Result<(), Claimed<Peer>>, NoReply> {
+        let key = Bytes::copy_from_slice(key);
+        self.ask(Claim::new(interface, key, number)).await
     }
 
     async fn release(
         &mut self,
         interface: Fingerprint,
         key: &[u8],
-        claim: ClaimToken,
+        number: ClaimNumber,
     ) -> Result<(), NoReply> {
         let key = Bytes::copy_from_slice(key);
         self.ask(Release {
             interface,
             key,
-            claim,
+            number,
         })
         .await
     }
@@ -342,7 +343,7 @@ async fn left_silos_write_no_claims(#[future(awt)] nats: Option<Server>) {
     let mut cluster = Cluster::new(server);
     let mut left = cluster.open(1).await;
     assert_eq!(left.leave().await, Ok(()));
-    let claimed = left.claim(Fingerprint::from(7), b"k").await;
+    let claimed = left.claim(Fingerprint::from(7), b"k", ClaimNumber(1)).await;
     assert_eq!(claimed, Err(NoReply));
     let ledger = jetstream::new(cluster.server.connect().await)
         .get_stream("teatro-directory")

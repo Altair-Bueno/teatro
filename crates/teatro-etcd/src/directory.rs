@@ -23,7 +23,6 @@ use etcd_client::ResponseHeader;
 use etcd_client::Txn;
 use etcd_client::TxnOp;
 use etcd_client::TxnOpResponse;
-use etcd_client::TxnResponse;
 use etcd_client::WatchOptions;
 use etcd_client::WatchStream;
 use teatro::Anywhere;
@@ -40,7 +39,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
-use teatro::system::ClaimToken;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -190,6 +189,29 @@ fn record(id: i64, me: &[u8]) -> Vec<u8> {
 fn split_record(record: &[u8]) -> Option<(i64, &[u8])> {
     let (id, peer) = record.split_first_chunk::<8>()?;
     Some((i64::from_be_bytes(*id), peer))
+}
+
+/// The value of a claim: the [`record`] of its silo's run, then its number.
+/// Of one run, a higher claim has the greater value.
+fn claimed(mut run: Vec<u8>, ClaimNumber(number): ClaimNumber) -> Vec<u8> {
+    run.extend_from_slice(&number.to_be_bytes());
+    run
+}
+
+/// The lease id and the encoded address of the run that made a [`claimed`]
+/// value.
+fn claimant(value: &[u8]) -> Option<(i64, &[u8])> {
+    let (run, _number) = value.split_last_chunk::<8>()?;
+    split_record(run)
+}
+
+/// Whether `run` claimed `key` with a value below `value`, which starts with
+/// `run` too.
+fn claimed_below(key: &str, run: Vec<u8>, value: Vec<u8>) -> [Compare; 2] {
+    [
+        Compare::value(key, CompareOp::Greater, run),
+        Compare::value(key, CompareOp::Less, value),
+    ]
 }
 
 /// Idle connections are not pinged: etcd allows them one PING in two hours.
@@ -787,20 +809,19 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         Ok(Err(Lapsed))
     }
 
-    /// Claim a grain, over the silo's own claim if it holds the grain
-    /// already: that one may be about to be released.
-    async fn claim(&self, claim: Claim<B, P>) -> Result<Result<ClaimToken, Claimed<P>>, NoReply>
+    async fn claim(&self, claim: Claim<B, P>) -> Result<Result<(), Claimed<P>>, NoReply>
     where
         B: AsRef<[u8]>,
         C: Decode<P>,
     {
         self.joined()?;
         let key = self.keys.claim(claim.interface, claim.key.as_ref());
-        let me = &self.lease.me;
+        let run = record(self.lease.id, &self.lease.me);
+        let mine = claimed(run.clone(), claim.number);
         let options = PutOptions::new().with_lease(self.lease.id);
-        let put = TxnOp::put(key.clone(), me.clone(), Some(options));
+        let put = TxnOp::put(key.clone(), mine.clone(), Some(options));
         let again = Txn::new()
-            .when([Compare::value(key.clone(), CompareOp::Equal, me.clone())])
+            .when(claimed_below(&key, run, mine))
             .and_then([put.clone()])
             .or_else([TxnOp::get(key.clone(), None)]);
         let txn = Txn::new()
@@ -816,18 +837,21 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .txn(Repeat::Unsent, txn)
             .await
             .map_err(|_unreachable_or_lapsed| NoReply)?;
-        let again = match response.op_responses().into_iter().next() {
-            Some(TxnOpResponse::Txn(again)) => Some(again),
-            _ => None,
-        };
-        if response.succeeded() || again.as_ref().is_some_and(TxnResponse::succeeded) {
-            let revision = response.header().map(ResponseHeader::revision);
-            let revision = revision.and_then(|revision| u64::try_from(revision).ok());
-            return revision.map(ClaimToken).map(Ok).ok_or(NoReply);
+        if response.succeeded() {
+            return Ok(Ok(()));
         }
-        let held = again.and_then(|again| first_value(again.op_responses().first()));
-        self.decode(&held.ok_or(NoReply)?)
-            .map(|holder| Err(Claimed(holder)))
+        let Some(TxnOpResponse::Txn(again)) = response.op_responses().into_iter().next() else {
+            return Err(NoReply);
+        };
+        if again.succeeded() {
+            return Ok(Ok(()));
+        }
+        let held = first_value(again.op_responses().first()).ok_or(NoReply)?;
+        let (lease, holder) = claimant(&held).ok_or(NoReply)?;
+        if lease == self.lease.id {
+            return Ok(Ok(()));
+        }
+        self.decode(holder).map(|holder| Err(Claimed(holder)))
     }
 
     async fn release(&self, release: Release<B>) -> Result<(), NoReply>
@@ -835,16 +859,14 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         B: AsRef<[u8]>,
     {
         let key = self.keys.claim(release.interface, release.key.as_ref());
-        let ClaimToken(revision) = release.claim;
-        let revision = i64::try_from(revision).map_err(|_not_of_etcd| NoReply)?;
+        let run = record(self.lease.id, &self.lease.me);
+        let mut above = claimed(run.clone(), release.number);
+        above.push(0);
         let txn = Txn::new()
-            .when([Compare::mod_revision(
-                key.clone(),
-                CompareOp::Equal,
-                revision,
-            )])
+            .when(claimed_below(&key, run, above))
             .and_then([TxnOp::delete(key, None)]);
-        // Arriving late, it would release a newer claim of this silo.
+        // Arriving late, it leaves a newer claim of this silo alone, by its
+        // number, so it could be repeated as well. It is not yet.
         self.lease
             .members
             .txn(Repeat::Unsent, txn)
@@ -871,8 +893,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .await
             .map_err(|_unreachable| NoReply)?;
         let responses = response.op_responses();
-        if let Some(holder) = first_value(responses.first()) {
-            return self.decode(&holder).map(Some);
+        if let Some(held) = first_value(responses.first()) {
+            let (_, holder) = claimant(&held).ok_or(NoReply)?;
+            return self.decode(holder).map(Some);
         }
         let only = format!("key-{}", hex::encode(key));
         let eligible: Vec<(u16, &[u8])> = match responses.get(1) {
@@ -946,7 +969,7 @@ duplicate! {
             let advertised = self.joined().map(|()| self.advertise(msg));
             async move { advertised?.await }
         ];
-        [LocalQuery] [] [Claim<B, P>] [Result<ClaimToken, Claimed<P>>] [self.claim(msg)];
+        [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
         [LocalQuery] [] [Locate<B, P>] [Option<P>] [self.locate(msg)];
         [Query] [+ Send] [Renew] [Result<(), Lapsed>] [
@@ -958,7 +981,7 @@ duplicate! {
             let advertised = self.joined().map(|()| self.advertise(msg));
             async move { advertised?.await }
         ];
-        [Query] [+ Send] [Claim<B, P>] [Result<ClaimToken, Claimed<P>>] [self.claim(msg)];
+        [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [Query] [+ Send] [Release<B>] [()] [self.release(msg)];
         [Query] [+ Send] [Locate<B, P>] [Option<P>] [self.locate(msg)];
     ]

@@ -20,7 +20,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
-use teatro::system::ClaimToken;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -68,8 +68,8 @@ fn interface() -> Fingerprint {
 /// One silo's directory, asked without a silo around it.
 struct Member {
     directory: Stage<NatsDirectory<Peer, Postcard>>,
-    /// The last claim granted.
-    granted: ClaimToken,
+    /// The number of the last claim asked for.
+    asked: u64,
 }
 
 impl Member {
@@ -82,17 +82,17 @@ impl Member {
     }
 
     async fn claim(&mut self, key: &[u8]) -> Result<Result<(), Claimed<Peer>>, NoReply> {
-        let claim = Claim::new(interface(), Bytes::copy_from_slice(key));
-        let claimed = self.ask(claim).await?;
-        Ok(claimed.map(|granted| self.granted = granted))
+        self.asked += 1;
+        let key = Bytes::copy_from_slice(key);
+        self.ask(Claim::new(interface(), key, ClaimNumber(self.asked)))
+            .await
     }
 
-    /// Release `key`, the last grain claimed.
     async fn release(&mut self, key: &[u8]) -> Result<(), NoReply> {
         self.ask(Release {
             interface: interface(),
             key: Bytes::copy_from_slice(key),
-            claim: self.granted,
+            number: ClaimNumber(self.asked),
         })
         .await
     }
@@ -174,7 +174,7 @@ async fn open(
     .await
     .map(|directory| Member {
         directory: Stage::with(directory, ()),
-        granted: ClaimToken(0),
+        asked: 0,
     })
 }
 
@@ -442,6 +442,10 @@ async fn released_claims_expire_without_the_server_writing(#[future(awt)] nats: 
 
 /// A silo that releases a grain and is asked for it again at once claims it
 /// before the release arrived, which must not free what it now holds.
+///
+/// A renewal waits for the release kept back, and holds up the claim, so the
+/// silo renews once before: the first record of the stream is the session it
+/// opened, and a later one its renewal.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn releases_overtaken_by_a_claim_leave_it_alone(#[future(awt)] nats: Option<Server>) {
@@ -450,24 +454,43 @@ async fn releases_overtaken_by_a_claim_leave_it_alone(#[future(awt)] nats: Optio
     let (address, withheld) = withholding(&server, releases).await;
     let plan = Plan {
         shares: Shares::Nats(1),
-        cluster: Some(ClusterConfig::default()),
-        directory: Some((lasting(), Duration::from_secs(60))),
+        cluster: Some(
+            ClusterConfig::builder()
+                .lease(Duration::from_secs(240))
+                .renew_every(Duration::from_secs(120))
+                .build(),
+        ),
+        directory: Some((
+            DirectoryConfig {
+                coalesce: Duration::ZERO,
+                ..lasting()
+            },
+            Duration::from_secs(60),
+        )),
         ..Plan::default()
     };
     let silo = Box::pin(start_on(connect(address).await, plan)).await;
+    let ledger = ledger(&server).await;
+    let renewed = || async {
+        let sessions = "teatro.directory.session.>";
+        let last = ledger.get_last_raw_message_by_subject(sessions).await;
+        last.unwrap().sequence > 1
+    };
+    assert!(PATIENCE.eventually(renewed).await, "the silo never renewed");
     let directory = GrainId::<DirectoryApi<Bytes, Peer>>::new(());
     let key = Bytes::from_static(b"k");
-    let claim = || Claim::new(interface(), key.clone());
-    let claimed = silo.client.request(&directory, claim()).await.unwrap();
+    let claim = |number| Claim::new(interface(), key.clone(), ClaimNumber(number));
+    let claimed = silo.client.request(&directory, claim(1)).await.unwrap();
+    assert_eq!(claimed.reply().await, Ok(Ok(())));
     let release = Release {
         interface: interface(),
         key: key.clone(),
-        claim: claimed.reply().await.unwrap().unwrap(),
+        number: ClaimNumber(1),
     };
     let released = silo.client.request(&directory, release).await.unwrap();
     withheld.kept.await.unwrap();
-    let claimed = silo.client.request(&directory, claim()).await.unwrap();
-    assert!(matches!(claimed.reply().await, Ok(Ok(_))));
+    let claimed = silo.client.request(&directory, claim(2)).await.unwrap();
+    assert_eq!(claimed.reply().await, Ok(Ok(())));
     withheld.pass.send(()).unwrap();
     assert_eq!(released.reply().await, Ok(()));
 

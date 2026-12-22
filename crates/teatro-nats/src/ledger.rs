@@ -18,6 +18,7 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use futures_util::future::Either;
 use futures_util::future::select;
+use teatro::system::ClaimNumber;
 
 use crate::config::DirectoryConfig;
 use crate::server::OPERATION;
@@ -88,7 +89,7 @@ pub(crate) struct Record {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SessionId(pub(crate) u64);
 
-/// What a claim or advertisement says: the session that made it and the
+/// What an advertisement or a name says: the session that made it and the
 /// address of its silo, after a version for advertisements.
 pub(crate) fn signed(session: SessionId, peer: &[u8]) -> Bytes {
     let mut value = session.0.to_be_bytes().to_vec();
@@ -100,6 +101,22 @@ pub(crate) fn signed(session: SessionId, peer: &[u8]) -> Bytes {
 pub(crate) fn signature(value: &[u8]) -> Option<(SessionId, &[u8])> {
     let (session, peer) = value.split_first_chunk::<8>()?;
     Some((SessionId(u64::from_be_bytes(*session)), peer))
+}
+
+/// What a claim says: the session that made it, its number and the address
+/// of its silo.
+pub(crate) fn claimed(session: SessionId, ClaimNumber(number): ClaimNumber, peer: &[u8]) -> Bytes {
+    let mut value = session.0.to_be_bytes().to_vec();
+    value.extend_from_slice(&number.to_be_bytes());
+    value.extend_from_slice(peer);
+    value.into()
+}
+
+/// The session, number and address a [`claimed`] value carries.
+pub(crate) fn claim_of(value: &[u8]) -> Option<(SessionId, ClaimNumber, &[u8])> {
+    let (session, rest) = signature(value)?;
+    let (number, peer) = rest.split_first_chunk::<8>()?;
+    Some((session, ClaimNumber(u64::from_be_bytes(*number)), peer))
 }
 
 /// The directory's stream, one record per subject, each written only if it
@@ -428,7 +445,11 @@ pub(crate) fn record(sequence: u64, headers: &HeaderMap, payload: Bytes) -> Reco
 mod tests {
     use core::time::Duration;
 
+    use teatro::system::ClaimNumber;
+
     use super::SessionId;
+    use super::claim_of;
+    use super::claimed;
     use super::seconds;
     use super::signature;
     use super::signed;
@@ -442,8 +463,17 @@ mod tests {
     }
 
     #[test]
+    fn claims_read_back_what_was_claimed() {
+        let (session, number) = (SessionId(u64::MAX - 1), ClaimNumber(7));
+        let value = claimed(session, number, b"\0silo");
+        assert_eq!(claim_of(&value), Some((session, number, &b"\0silo"[..])));
+        assert_eq!(signature(&value).map(|(session, _)| session), Some(session));
+    }
+
+    #[test]
     fn values_too_short_carry_no_signature() {
         assert_eq!(signature(b"1234567"), None);
+        assert_eq!(claim_of(b"123456781234567"), None);
     }
 
     #[test]

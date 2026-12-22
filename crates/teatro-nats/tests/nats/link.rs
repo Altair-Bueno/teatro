@@ -9,6 +9,7 @@ use teatro::GrainInterface as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Claim;
+use teatro::system::ClaimNumber;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
@@ -155,7 +156,11 @@ async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
     assert_eq!(ask(right.client, 4, bump(1)).await, Ok(1));
     let gone = right.me.clone();
     right.vanish().await;
-    let claim = Claim::<Bytes, Peer>::new(Fingerprint::interface::<TallyApi>(), encoded(4));
+    let claim = Claim::<Bytes, Peer>::new(
+        Fingerprint::interface::<TallyApi>(),
+        encoded(4),
+        ClaimNumber(1),
+    );
     let claimed = left
         .client
         .request(&GrainId::<RegistryApi>::new(gone), claim)
@@ -163,7 +168,7 @@ async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
         .unwrap()
         .reply()
         .await;
-    assert!(matches!(claimed, Ok(Ok(_))), "{claimed:?}");
+    assert_eq!(claimed, Ok(Ok(())));
     let sent = left
         .client
         .post(&GrainId::<TallyApi>::new(4), bump(3))

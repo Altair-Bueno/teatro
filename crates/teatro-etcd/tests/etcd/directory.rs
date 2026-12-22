@@ -13,7 +13,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
-use teatro::system::ClaimToken;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -225,21 +225,22 @@ impl DirectoryMember for Member {
         &mut self,
         interface: Fingerprint,
         key: &[u8],
-    ) -> Result<Result<ClaimToken, Claimed<u8>>, NoReply> {
-        self.ask(Claim::new(interface, key.to_vec())).await
+        number: ClaimNumber,
+    ) -> Result<Result<(), Claimed<u8>>, NoReply> {
+        self.ask(Claim::new(interface, key.to_vec(), number)).await
     }
 
     async fn release(
         &mut self,
         interface: Fingerprint,
         key: &[u8],
-        claim: ClaimToken,
+        number: ClaimNumber,
     ) -> Result<(), NoReply> {
         let key = key.to_vec();
         self.ask(Release {
             interface,
             key,
-            claim,
+            number,
         })
         .await
     }
@@ -323,6 +324,32 @@ async fn silos_hold_one_lease_etcd_picked(#[future(awt)] etcd: Option<Etcd>) {
     let held: Vec<i64> = leases.leases().iter().map(LeaseStatus::id).collect();
     assert_eq!(held.len(), 1, "{held:?}");
     assert!(held.iter().all(|id| *id > 0), "{held:?}");
+}
+
+/// A silo that starts again at the address of its former run counts its
+/// claims from the beginning: a release of the former run, which that sent
+/// late, leaves them alone.
+#[rstest]
+#[tokio::test]
+async fn releases_of_a_former_run_at_the_same_address_change_nothing(
+    #[future(awt)] etcd: Option<Etcd>,
+) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster::new(server);
+    let interface = Fingerprint::from(7);
+    let (first, high) = (ClaimNumber(1), ClaimNumber(9));
+    let mut former = cluster.open(1).await;
+    assert_eq!(former.claim(interface, b"k", high).await, Ok(Ok(())));
+    assert_eq!(former.leave().await, Ok(()));
+    let mut later = cluster.reopen(1).await.unwrap();
+    assert_eq!(later.peer(), former.peer());
+    assert_eq!(later.claim(interface, b"k", first).await, Ok(Ok(())));
+    assert_eq!(former.release(interface, b"k", high).await, Ok(()));
+    let mut other = cluster.open(2).await;
+    assert_eq!(
+        other.claim(interface, b"k", first).await,
+        Ok(Err(Claimed(later.peer())))
+    );
 }
 
 /// A second silo started from the seed of a running one has its address,

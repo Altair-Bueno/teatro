@@ -25,7 +25,7 @@ use teatro::SiloOnly;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Claim;
-use teatro::system::ClaimToken;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::Locate;
 use teatro::system::Release;
@@ -249,8 +249,8 @@ pub type DrainReports<I, S, Q = <I as GrainInterface>::Request> =
 /// What the directory answered about a grain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Settlement<P> {
-    /// This silo now holds the grain, under the claim the token names.
-    Claimed(ClaimToken),
+    /// This silo now holds the grain.
+    Claimed,
     /// The directory chose this silo for the grain, which it must claim.
     Placed,
     /// The silo `P` holds the grain, or the directory chose it.
@@ -273,6 +273,8 @@ pub struct Settled<I: GrainInterface, S: Silo> {
     pub key: I::Key,
     /// The answer.
     pub settlement: Settlement<PeerOf<S>>,
+    /// The claim it answers, or none for a lookup.
+    pub claim: Option<ClaimNumber>,
 }
 
 /// The link to `peer` refused a message to `key`, or never confirmed taking
@@ -344,8 +346,9 @@ type Parking<I, S, Q> = (Mailbox<I, S, Q>, Inbox<I, S, Q>);
 /// instead, as many as the grain's mailbox holds, until the activation
 /// ended, to be told where the grain lives next. The list of senders a
 /// retiring slot keeps has no time limit of its own but that window.
-/// `claim` names the silo's latest claim of the grain, to be released once
-/// the activation ended: none for a grain that is never claimed.
+/// `claim` is the highest number the activator asked to claim the grain
+/// under, to be released once the activation ended: none for a grain that is
+/// never claimed.
 struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     mailbox: Mailbox<I, S, Q>,
     /// Ends with it; taken out of the activation of a stateless grain, which
@@ -359,7 +362,7 @@ struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     before: Option<DeadlineSender<S>>,
     parking: Option<Parking<I, S, Q>>,
     waiting: Vec<Resolver<I, S, Q>>,
-    claim: Option<ClaimToken>,
+    claim: Option<ClaimNumber>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
@@ -400,6 +403,11 @@ struct Predecessor<S: Silo> {
     fence: Option<DeadlineSender<S>>,
 }
 
+/// What an activator still has of a grain while it asks the directory about
+/// it: the fenced activation that may still be ending, and the highest number
+/// it asked to claim the grain under and did not release.
+type Held<I, S, Q> = (Option<Active<I, S, Q>>, Option<ClaimNumber>);
+
 /// What the activator knows about a key.
 enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
     /// An activation runs here.
@@ -408,12 +416,16 @@ enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
     /// wait for its answer. An activation the directory gives the grain to
     /// follows `previous`, the fenced activation that may still be ending,
     /// which keeps its slot again if none starts. A claim answered after
-    /// a fence, `fenced`, may predate it and is made again.
+    /// a fence, `fenced`, may predate it and is made again. `claim` is the
+    /// highest number the activator asked to claim the grain under and did
+    /// not release yet, for `previous` or since. Whatever became of those
+    /// claims, it is released once nothing runs or starts for the key.
     Pending {
         parked: Vec<Resolver<I, S, Q>>,
         since: Duration,
         previous: Option<Active<I, S, Q>>,
         fenced: bool,
+        claim: Option<ClaimNumber>,
     },
     /// The silo `peer` holds the grain, as learnt from the directory at
     /// `since`, or from the silo then remembered to hold it.
@@ -442,6 +454,8 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     locating: Locating,
     remembered: usize,
     generations: u64,
+    /// The number of the last claim asked for.
+    claims: u64,
     draining: bool,
     /// Whether the window of the drain passed: senders to grains still
     /// retiring are dropped.
@@ -487,10 +501,10 @@ impl<I: GrainInterface, S: Silo, F: 'static, Q: 'static> Pinned for Activator<I,
 enum Plan<I: GrainInterface, S: Silo, Q: 'static> {
     Done,
     Start(Seed<I, S, Q>, Active<I, S, Q>, Vec<Resolver<I, S, Q>>),
-    Claim(I::Key),
+    Claim(I::Key, ClaimNumber),
     Locate(I::Key),
-    Release(I::Key, ClaimToken),
-    Hand(I::Key, ClaimToken),
+    Release(I::Key, ClaimNumber),
+    Hand(I::Key, ClaimNumber),
 }
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
@@ -511,6 +525,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             locating,
             remembered: 0,
             generations: 0,
+            claims: 0,
             draining: false,
             overdue: false,
             drained: None,
@@ -603,7 +618,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
         match self.slots.remove(&key) {
             Some(Slot::Active(active)) if active.fenced => {
-                self.place(silo, key, reply, now, Some(active))
+                let claim = active.claim;
+                self.place(silo, key, reply, (Some(active), claim))
             }
             Some(Slot::Active(active)) => {
                 let claim = active.claim;
@@ -611,10 +627,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             Some(Slot::Elsewhere { .. }) => {
                 self.remembered = self.remembered.saturating_sub(1);
-                self.place(silo, key, reply, now, None)
+                self.place(silo, key, reply, (None, None))
             }
-            Some(Slot::Pending { previous, .. }) => self.place(silo, key, reply, now, previous),
-            None => self.place(silo, key, reply, now, None),
+            Some(Slot::Pending {
+                previous, claim, ..
+            }) => self.place(silo, key, reply, (previous, claim)),
+            None => self.place(silo, key, reply, (None, None)),
         }
     }
 
@@ -667,18 +685,22 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             Some(_) | None => {}
         }
-        let (mut parked, previous) = match self.slots.remove(&key) {
+        let (mut parked, held) = match self.slots.remove(&key) {
             Some(Slot::Pending {
-                parked, previous, ..
-            }) => (parked, previous),
+                parked,
+                previous,
+                claim,
+                ..
+            }) => (parked, (previous, claim)),
             Some(Slot::Elsewhere { .. }) => {
                 self.remembered = self.remembered.saturating_sub(1);
-                (Vec::new(), None)
+                (Vec::new(), (None, None))
             }
-            Some(Slot::Active(_)) | None => (Vec::new(), None),
+            Some(Slot::Active(_)) | None => (Vec::new(), (None, None)),
         };
         Self::park(&mut parked, reply, most);
-        self.locate(key, parked, previous, now)
+        self.ask(silo, &key, parked, held);
+        Plan::Locate(key)
     }
 
     /// Answer `reply` with the mailbox kept for the messages of `active`,
@@ -718,55 +740,48 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Draining);
     }
 
-    /// Ask the directory where `key` lives, for the senders `parked`, an
-    /// activation it gives the grain to following `previous`.
-    fn locate(
+    /// Note that the directory is asked about `key` for the senders `parked`,
+    /// after the fenced activation `previous`, if one is still ending, and
+    /// the claims up to `claim`.
+    fn ask(
         &mut self,
-        key: I::Key,
+        silo: &'static S,
+        key: &I::Key,
         parked: Vec<Resolver<I, S, Q>>,
-        previous: Option<Active<I, S, Q>>,
-        since: Duration,
-    ) -> Plan<I, S, Q> {
+        (previous, claim): Held<I, S, Q>,
+    ) {
         let pending = Slot::Pending {
             parked,
-            since,
+            since: silo.binding().now(),
             previous,
             fenced: false,
+            claim,
         };
         self.slots.insert(key.clone(), pending);
-        Plan::Locate(key)
     }
 
     /// Decide where the grain `key`, known nowhere, goes. An activation
-    /// started for it follows `previous`.
+    /// started for it follows `previous`; the claims up to `claim` were asked
+    /// for before.
     fn place(
         &mut self,
         silo: &'static S,
         key: I::Key,
         reply: Resolver<I, S, Q>,
-        now: Duration,
-        previous: Option<Active<I, S, Q>>,
+        (previous, claim): Held<I, S, Q>,
     ) -> Plan<I, S, Q> {
         let local = self.local(silo, &key);
         if silo.network().is_none() || (local && self.mode == Mode::PerRequest) {
             return if local {
-                self.prepare(silo, key, None, previous.map(Active::lineage), vec![reply])
+                self.prepare(silo, key, claim, previous.map(Active::lineage), vec![reply])
             } else {
                 Plan::Done
             };
         }
-        self.slots.insert(
-            key.clone(),
-            Slot::Pending {
-                parked: vec![reply],
-                since: now,
-                previous,
-                fenced: false,
-            },
-        );
         if local && self.locating.prefer_local {
-            Plan::Claim(key)
+            self.claim(silo, key, vec![reply], previous)
         } else {
+            self.ask(silo, &key, vec![reply], (previous, claim));
             Plan::Locate(key)
         }
     }
@@ -777,7 +792,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: I::Key,
-        claim: Option<ClaimToken>,
+        claim: Option<ClaimNumber>,
         previous: Option<(Option<Finished<S>>, Predecessor<S>)>,
         replies: Vec<Resolver<I, S, Q>>,
     ) -> Plan<I, S, Q> {
@@ -866,8 +881,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         seed: Seed<I, S, Q>,
-        claim: Option<ClaimToken>,
-    ) -> Option<(I::Key, ClaimToken)> {
+        claim: Option<ClaimNumber>,
+    ) -> Option<(I::Key, ClaimNumber)> {
         let Seed {
             key,
             lineage,
@@ -930,142 +945,126 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     fn settle(
         &mut self,
         silo: &'static S,
-        Settled { key, settlement }: Settled<I, S>,
+        Settled {
+            key,
+            settlement,
+            claim: answered,
+        }: Settled<I, S>,
     ) -> Plan<I, S, Q> {
-        let (parked, previous, fenced) = match self.slots.get(&key) {
+        let (parked, previous, fenced, claim) = match self.slots.get(&key) {
             Some(Slot::Pending { .. }) => match self.slots.remove(&key) {
                 Some(Slot::Pending {
                     parked,
                     previous,
                     fenced,
+                    claim,
                     ..
-                }) => (parked, previous, fenced),
-                Some(_) | None => (Vec::new(), None, false),
+                }) => (parked, previous, fenced, claim),
+                Some(_) | None => (Vec::new(), None, false, None),
             },
-            Some(Slot::Active(_)) => {
-                if let Settlement::Claimed(claim) = settlement {
-                    self.reclaimed(&key, claim);
-                }
-                return Plan::Done;
-            }
+            Some(Slot::Active(_)) => return Plan::Done,
             Some(Slot::Elsewhere { .. }) | None => {
-                return if let Settlement::Claimed(claim) = settlement {
-                    Plan::Release(key, claim)
-                } else {
-                    Plan::Done
+                return match (settlement, answered) {
+                    (Settlement::Held(_), _) | (_, None) => Plan::Done,
+                    (_, Some(claim)) => Plan::Release(key, claim),
                 };
             }
         };
-        if self.draining {
-            return self.settle_draining(silo, key, settlement, parked, previous);
+        let elsewhere = matches!(settlement, Settlement::Held(_));
+        let granted = settlement == Settlement::Claimed;
+        if self.draining && !elsewhere {
+            return self.settle_draining(silo, key, parked, (previous, claim), granted);
         }
         if let Some(lapse) = self.lapse
-            && !matches!(settlement, Settlement::Held(_))
+            && !elsewhere
         {
             for reply in &parked {
                 Self::refuse(silo, reply, lapse);
             }
-            self.keep(&key, previous);
-            return if let Settlement::Claimed(claim) = settlement {
-                Plan::Release(key, claim)
-            } else {
-                Plan::Done
-            };
+            return self.leave(key, (previous, claim), granted);
         }
         match settlement {
-            Settlement::Claimed(claim) if !fenced => {
-                self.prepare(silo, key, Some(claim), previous.map(Active::lineage), parked)
+            Settlement::Claimed if !fenced => {
+                self.prepare(silo, key, claim, previous.map(Active::lineage), parked)
             }
-            Settlement::Claimed(_) => self.claim(silo, key, parked, previous),
+            Settlement::Claimed => self.claim(silo, key, parked, previous),
             Settlement::Placed | Settlement::Nowhere | Settlement::Draining
                 if self.local(silo, &key) =>
             {
                 match self.mode {
                     Mode::PerKey => self.claim(silo, key, parked, previous),
                     Mode::PerRequest | Mode::Remote => {
-                        self.prepare(silo, key, None, previous.map(Active::lineage), parked)
+                        self.prepare(silo, key, claim, previous.map(Active::lineage), parked)
                     }
                 }
-            }
-            Settlement::Held(peer) => {
-                for reply in &parked {
-                    let _caller_gone =
-                        ChannelsOf::<S>::try_send(reply, Resolved::Remote(peer.clone()));
-                }
-                if previous.is_some() {
-                    self.keep(&key, previous);
-                } else {
-                    self.remember(key, peer, silo.binding().now());
-                }
-                Plan::Done
             }
             Settlement::Draining => {
                 for reply in &parked {
                     Self::ask_again(reply);
                 }
-                self.keep(&key, previous);
-                Plan::Done
+                self.leave(key, (previous, claim), false)
             }
             Settlement::Placed | Settlement::Nowhere | Settlement::Failed => {
-                self.keep(&key, previous);
-                Plan::Done
+                self.leave(key, (previous, claim), false)
             }
-        }
-    }
-
-    /// Act on the directory's answer about `key` while the silo drains:
-    /// send the senders `parked` to the silo holding it, let go of a claim
-    /// and ask again where it lives, or tell them to ask again while no
-    /// other silo may host it.
-    fn settle_draining(
-        &mut self,
-        silo: &'static S,
-        key: I::Key,
-        settlement: Settlement<PeerOf<S>>,
-        parked: Vec<Resolver<I, S, Q>>,
-        previous: Option<Active<I, S, Q>>,
-    ) -> Plan<I, S, Q> {
-        match settlement {
             Settlement::Held(peer) => {
                 for reply in &parked {
                     let _caller_gone =
                         ChannelsOf::<S>::try_send(reply, Resolved::Remote(peer.clone()));
                 }
-                if previous.is_some() {
-                    self.keep(&key, previous);
-                } else {
-                    self.remember(key, peer, silo.binding().now());
-                }
-                Plan::Done
-            }
-            Settlement::Claimed(claim) if parked.is_empty() => {
-                self.keep(&key, previous);
-                Plan::Release(key, claim)
-            }
-            Settlement::Claimed(claim) => {
-                let pending = Slot::Pending {
-                    parked,
-                    since: silo.binding().now(),
-                    previous,
-                    fenced: false,
-                };
-                self.slots.insert(key.clone(), pending);
-                Plan::Hand(key, claim)
-            }
-            Settlement::Placed
-            | Settlement::Nowhere
-            | Settlement::Draining
-            | Settlement::Failed => {
-                for reply in &parked {
-                    match self.lapse {
-                        Some(lapse) => Self::refuse(silo, reply, lapse),
-                        None => Self::ask_again(reply),
-                    }
-                }
-                self.keep(&key, previous);
-                Plan::Done
+                self.held(silo, key, peer, (previous, claim), answered == claim)
             }
         }
+    }
+
+    /// The silo `peer` holds `key`: remember it, unless `previous` is still
+    /// ending here. When that answers the `latest` claim, no claim of this
+    /// silo stands; otherwise the claims up to `claim` are released.
+    fn held(
+        &mut self,
+        silo: &'static S,
+        key: I::Key,
+        peer: PeerOf<S>,
+        (previous, claim): Held<I, S, Q>,
+        latest: bool,
+    ) -> Plan<I, S, Q> {
+        if previous.is_some() {
+            return self.leave(key, (previous, claim), false);
+        }
+        self.remember(key.clone(), peer, silo.binding().now());
+        match claim {
+            Some(claim) if !latest => Plan::Release(key, claim),
+            Some(_) | None => Plan::Done,
+        }
+    }
+
+    /// Act on the directory's answer about `key`, other than that another silo
+    /// holds it, while this silo drains: let go of what this silo was `granted`
+    /// or may have claimed and ask again where the grain lives, or tell the
+    /// senders `parked` to ask again while no other silo may host it.
+    fn settle_draining(
+        &mut self,
+        silo: &'static S,
+        key: I::Key,
+        parked: Vec<Resolver<I, S, Q>>,
+        (previous, claim): Held<I, S, Q>,
+        granted: bool,
+    ) -> Plan<I, S, Q> {
+        if let Some(released) = claim
+            && (granted || previous.is_none())
+            && !parked.is_empty()
+        {
+            let claim = claim.filter(|_| previous.is_some());
+            self.ask(silo, &key, parked, (previous, claim));
+            return Plan::Hand(key, released);
+        }
+        for reply in &parked {
+            match self.lapse {
+                Some(lapse) => Self::refuse(silo, reply, lapse),
+                None => Self::ask_again(reply),
+            }
+        }
+        self.leave(key, (previous, claim), granted)
     }
 
     /// Claim `key` for the senders `parked`, its activation following
@@ -1077,30 +1076,31 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         parked: Vec<Resolver<I, S, Q>>,
         previous: Option<Active<I, S, Q>>,
     ) -> Plan<I, S, Q> {
-        let pending = Slot::Pending {
-            parked,
-            since: silo.binding().now(),
-            previous,
-            fenced: false,
-        };
-        self.slots.insert(key.clone(), pending);
-        Plan::Claim(key)
+        self.claims += 1;
+        let claim = ClaimNumber(self.claims);
+        self.ask(silo, &key, parked, (previous, Some(claim)));
+        Plan::Claim(key, claim)
     }
 
-    /// Give the fenced activation `previous` of `key`, still ending, its
-    /// slot back, so its end is awaited and reported as before.
-    fn keep(&mut self, key: &I::Key, previous: Option<Active<I, S, Q>>) {
+    /// Start nothing for `key`. The fenced activation `previous`, still
+    /// ending, gets its slot back, so its end is awaited and reported as
+    /// before, and releases the claims up to `claim` then. Without one they
+    /// are released now, whatever the directory answered to them: a claim
+    /// may stand although its answer was lost. So is one just `granted`.
+    fn leave(
+        &mut self,
+        key: I::Key,
+        (previous, claim): Held<I, S, Q>,
+        granted: bool,
+    ) -> Plan<I, S, Q> {
+        let ending = previous.is_some();
         if let Some(previous) = previous {
-            self.slots.insert(key.clone(), Slot::Active(previous));
+            self.slots
+                .insert(key.clone(), Slot::Active(Active { claim, ..previous }));
         }
-    }
-
-    /// The directory granted `claim` of `key`, asked for before an activation
-    /// of it got its slot: that one now holds the later of the two claims,
-    /// which took the place of the other in the directory.
-    fn reclaimed(&mut self, key: &I::Key, claim: ClaimToken) {
-        if let Some(Slot::Active(active)) = self.slots.get_mut(key) {
-            active.claim = active.claim.max(Some(claim));
+        match claim {
+            Some(claim) if granted || !ending => Plan::Release(key, claim),
+            Some(_) | None => Plan::Done,
         }
     }
 
@@ -1219,13 +1219,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Plan::Release(key, claim)
         } else {
             self.hand_parked(key.clone(), parking);
-            let pending = Slot::Pending {
-                parked: waiting,
-                since: silo.binding().now(),
-                previous: None,
-                fenced: false,
-            };
-            self.slots.insert(key.clone(), pending);
+            self.ask(silo, &key, waiting, (None, None));
             Plan::Hand(key, claim)
         }
     }
@@ -1363,11 +1357,11 @@ fn is_me<S: Silo>(silo: &'static S, peer: &PeerOf<S>) -> bool {
     silo.network().is_some_and(|network| network.me == *peer)
 }
 
-/// What the directory's reply to a claim of this silo's means. No directory
-/// names the silo that asks as another holder; one that did gave no claim.
+/// What the directory's reply to a claim of this silo's means. A directory
+/// that names this silo as the holder means a former run of it.
 fn claimed<S: Silo>(silo: &'static S, outcome: Result<Reply, NoReply>) -> Settlement<PeerOf<S>> {
-    match outcome.and_then(downcast::<Result<ClaimToken, Claimed<PeerOf<S>>>>) {
-        Ok(Ok(claim)) => Settlement::Claimed(claim),
+    match outcome.and_then(downcast::<Result<(), Claimed<PeerOf<S>>>>) {
+        Ok(Ok(())) => Settlement::Claimed,
         Ok(Err(Claimed(peer))) if is_me(silo, &peer) => Settlement::Failed,
         Ok(Err(Claimed(peer))) => Settlement::Held(peer),
         Err(NoReply) => Settlement::Failed,
@@ -1489,14 +1483,14 @@ macro_rules! dispatch {
 
         /// Wait for the directory's reply on `answer`, and tell the
         /// activator of `I` what it means for `key`, as `settle` reads it,
-        /// in a [`Settled`] message. When it names no silo, the directory is
+        /// in a [`Settled`] message, naming the `claim` it answers. When it names no silo, the directory is
         /// asked `drains` first, if given, to learn whether one drains.
         async fn settle_answer<I, S, Q>(
             silo: &'static S,
             key: I::Key,
             mut answer: crate::host::ReplyReceiver<S>,
             settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
-            drains: Option<Locate<BufferOf<S>, PeerOf<S>>>,
+            (claim, drains): (Option<ClaimNumber>, Option<Locate<BufferOf<S>, PeerOf<S>>>),
         ) where
             I: GrainInterface<Key: Hash>,
             Q: 'static,
@@ -1511,7 +1505,7 @@ macro_rules! dispatch {
                 let mut answer = to_directory::<I, S, _>(silo, drains).await;
                 settlement = draining::<S>(answered(ChannelsOf::<S>::recv(&mut answer).await));
             }
-            let settled = Settled::<I, S> { key, settlement };
+            let settled = Settled::<I, S> { key, settlement, claim };
             let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
                 return;
             };
@@ -1542,7 +1536,7 @@ macro_rules! dispatch {
             key: I::Key,
             msg: M,
             settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
-            drains: Option<Locate<BufferOf<S>, PeerOf<S>>>,
+            (claim, drains): (Option<ClaimNumber>, Option<Locate<BufferOf<S>, PeerOf<S>>>),
         ) where
             I: GrainInterface<Key: Hash>,
             Q: 'static,
@@ -1556,11 +1550,12 @@ macro_rules! dispatch {
                 return;
             }
             let answer = to_directory::<I, S, M>(silo, msg).await;
-            let settling = settle_answer::<I, S, Q>(silo, key, answer, settle, drains);
+            let settling = settle_answer::<I, S, Q>(silo, key, answer, settle, (claim, drains));
             spawn_waiting::<I, S>(silo, boxed(Box::pin(settling))).await;
         }
 
-        /// Tell the directory this silo no longer holds `key` under `claim`.
+        /// Tell the directory this silo no longer holds `key` under any claim
+        /// up to `claim`.
         #[cfg_attr(feature = "tracing", tracing::instrument(
             target = "teatro::cluster",
             level = "debug",
@@ -1568,7 +1563,7 @@ macro_rules! dispatch {
             skip_all,
             fields(grain = I::NAME, key = ?key, request = <Release<BufferOf<S>> as Message>::NAME),
         ))]
-        async fn release<I, S>(silo: &'static S, key: I::Key, claim: ClaimToken)
+        async fn release<I, S>(silo: &'static S, key: I::Key, claim: ClaimNumber)
         where
             I: GrainInterface<Key: Hash>,
             S: Route<SpawnApi<$task>>,
@@ -1578,7 +1573,7 @@ macro_rules! dispatch {
             let Some(key) = encoded_key::<I, S>(silo, &key) else {
                 return;
             };
-            let msg = Release { interface: Fingerprint::interface::<I>(), key, claim };
+            let msg = Release { interface: Fingerprint::interface::<I>(), key, number: claim };
             let _directory_gone = crate::delivery::$delivery::to_pinned(
                 silo,
                 crate::cluster::directory::<S>,
@@ -1606,7 +1601,7 @@ macro_rules! dispatch {
             silo: &'static S,
             key: I::Key,
             encoded: BufferOf<S>,
-            claim: ClaimToken,
+            claim: ClaimNumber,
         ) where
             I: GrainInterface<Key: Hash>,
             Q: 'static,
@@ -1616,12 +1611,12 @@ macro_rules! dispatch {
         {
             let interface = Fingerprint::interface::<I>();
             let locate = lookup::<I, S>(encoded.clone());
-            let msg = Release { interface, key: encoded, claim };
+            let msg = Release { interface, key: encoded, number: claim };
             let mut released = to_directory::<I, S, _>(silo, msg).await;
             let handing = async move {
                 let _answered = ChannelsOf::<S>::recv(&mut released).await;
                 let answer = to_directory::<I, S, _>(silo, locate).await;
-                settle_answer::<I, S, Q>(silo, key, answer, located::<S>, None).await;
+                settle_answer::<I, S, Q>(silo, key, answer, located::<S>, (None, None)).await;
             };
             spawn_waiting::<I, S>(silo, boxed(Box::pin(handing))).await;
         }
@@ -1708,16 +1703,17 @@ macro_rules! dispatch {
                     );
                     Step::Start(spawning, key, active, replies)
                 }
-                Plan::Claim(key) => match encoded_key::<I, S>(silo, &key) {
+                Plan::Claim(key, claim) => match encoded_key::<I, S>(silo, &key) {
                     Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, Q, _>(
                         silo,
                         key,
                         Claim::<BufferOf<S>, PeerOf<S>>::new(
                             Fingerprint::interface::<I>(),
                             encoded,
+                            claim,
                         ),
                         claimed::<S>,
-                        None,
+                        (Some(claim), None),
                     )))),
                     None => {
                         this.slots.remove(&key);
@@ -1730,7 +1726,7 @@ macro_rules! dispatch {
                         key,
                         lookup::<I, S>(encoded.clone()),
                         located::<S>,
-                        (!this.draining).then(|| lookup_draining::<I, S>(encoded)),
+                        (None, (!this.draining).then(|| lookup_draining::<I, S>(encoded))),
                     )))),
                     None => {
                         this.slots.remove(&key);
@@ -1823,7 +1819,7 @@ mod local_flavor {
     use super::BufferOf;
     use super::ChannelsOf;
     use super::Claim;
-    use super::ClaimToken;
+    use super::ClaimNumber;
     use super::CodecOf;
     use super::Cx;
     use super::Decide;
@@ -1873,7 +1869,7 @@ mod shared_flavor {
     use super::BufferOf;
     use super::ChannelsOf;
     use super::Claim;
-    use super::ClaimToken;
+    use super::ClaimNumber;
     use super::CodecOf;
     use super::Cx;
     use super::Decide;

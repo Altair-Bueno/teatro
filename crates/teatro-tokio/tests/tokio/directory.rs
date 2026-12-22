@@ -20,7 +20,7 @@ use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
-use teatro::system::ClaimToken;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -379,21 +379,22 @@ impl DirectoryMember for Member {
         &mut self,
         interface: Fingerprint,
         key: &[u8],
-    ) -> Result<Result<ClaimToken, Claimed<KitPeer>>, NoReply> {
-        self.ask(Claim::new(interface, key.to_vec())).await
+        number: ClaimNumber,
+    ) -> Result<Result<(), Claimed<KitPeer>>, NoReply> {
+        self.ask(Claim::new(interface, key.to_vec(), number)).await
     }
 
     async fn release(
         &mut self,
         interface: Fingerprint,
         key: &[u8],
-        claim: ClaimToken,
+        number: ClaimNumber,
     ) -> Result<(), NoReply> {
         let key = key.to_vec();
         self.ask(Release {
             interface,
             key,
-            claim,
+            number,
         })
         .await
     }
@@ -477,11 +478,20 @@ async fn leases_lapse_with_time() {
     let interface = Fingerprint::interface::<KitClaimsApi>();
     let lease = Duration::from_millis(50);
     assert_eq!(left.renew(lease).await, Ok(Ok(())));
-    assert!(matches!(left.claim(interface, b"k").await, Ok(Ok(_))));
+    assert_eq!(
+        left.claim(interface, b"k", ClaimNumber(1)).await,
+        Ok(Ok(()))
+    );
     tokio::time::sleep(lease * 3).await;
     assert_eq!(cluster.leases().await, Some(1));
-    assert!(matches!(right.claim(interface, b"k").await, Ok(Ok(_))));
-    assert_eq!(left.claim(interface, b"j").await, Err(NoReply));
+    assert_eq!(
+        right.claim(interface, b"k", ClaimNumber(1)).await,
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        left.claim(interface, b"j", ClaimNumber(1)).await,
+        Err(NoReply)
+    );
     assert_eq!(left.renew(lease).await, Ok(Err(Lapsed)));
     assert_eq!(cluster.leases().await, Some(2));
 }

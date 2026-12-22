@@ -148,23 +148,24 @@ pub struct Lapsed;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Claimed<P>(pub P);
 
-/// Names one [`Claim`] a directory granted, for [`Release`] to give back that
-/// claim and no other.
+/// Which [`Claim`] of a grain this is, by the count of the silo that asks:
+/// each claim it asks for has a higher number than those before.
 ///
-/// The directory picks the number: a revision, a sequence or a counter. Of
-/// two claims of one grain, the one granted later has the greater token. A
-/// token means nothing to any other directory, and never leaves the silo.
+/// Numbers compare only within one run of a silo, as a silo that starts
+/// again counts from the beginning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ClaimToken(pub u64);
+pub struct ClaimNumber(pub u64);
 
 /// Record that this silo activates grain `key` of `interface`, unless
 /// another silo already holds the activation. This is what guarantees a
 /// single activation per virtual grain.
 ///
-/// The directory answers with a [`ClaimToken`] naming the claim. A silo that
-/// holds the grain already makes a new claim in place of its former one,
-/// under a new token, and is never answered [`Claimed`]: a [`Release`] of the
-/// former claim may still be under way, and must miss the new one.
+/// The directory keeps the claim's number beside its holder. When the silo
+/// holds the grain already, the claim is granted: a higher number replaces
+/// the one kept, and a lower one, as of a claim that arrives late, leaves it.
+/// The silo knows what to [`Release`] that way even when the answer is lost.
+/// A former run of the silo, though it had the same address, is another
+/// holder.
 ///
 /// Once the silo's lease ended, claims fail with
 /// [`NoReply`](teatro_core::NoReply) until a [`Renew`] answered [`Lapsed`]:
@@ -176,6 +177,8 @@ pub struct Claim<B, P> {
     pub interface: Fingerprint,
     /// Encoded key of the grain.
     pub key: B,
+    /// Which claim of the silo's this is.
+    pub number: ClaimNumber,
     peer: PhantomData<fn() -> P>,
 }
 
@@ -184,16 +187,18 @@ impl<B: fmt::Debug, P> fmt::Debug for Claim<B, P> {
         f.debug_struct("Claim")
             .field("interface", &self.interface)
             .field("key", &self.key)
+            .field("number", &self.number)
             .finish()
     }
 }
 
 impl<B, P> Claim<B, P> {
-    /// Claim grain `key` of `interface`.
-    pub const fn new(interface: Fingerprint, key: B) -> Self {
+    /// Claim grain `key` of `interface` as the silo's claim `number`.
+    pub const fn new(interface: Fingerprint, key: B, number: ClaimNumber) -> Self {
         Self {
             interface,
             key,
+            number,
             peer: PhantomData,
         }
     }
@@ -201,24 +206,31 @@ impl<B, P> Claim<B, P> {
 
 impl<B: 'static, P: 'static> Message for Claim<B, P> {
     const NAME: &'static str = "_teatro.directory.claim";
-    type Reply = Result<ClaimToken, Claimed<P>>;
+    type Reply = Result<(), Claimed<P>>;
 }
 
-/// This silo no longer activates grain `key` of `interface` under the claim
-/// that `claim` names.
+/// This silo no longer activates grain `key` of `interface` under any claim
+/// up to `number`.
 ///
-/// The directory removes that claim only. A release whose token names no
-/// current claim, as the silo claimed the grain again or lost it meanwhile,
-/// changes nothing and is answered like any other. So it does not matter
-/// when a release arrives, nor whether it is served beside a later claim.
+/// The directory removes the claim of this run of the silo if its number is
+/// at most `number`. Otherwise, as when the silo claimed the grain again
+/// since, another silo holds it, or a later run of this one does, a release
+/// changes nothing and is answered all the same. So a release may be served
+/// beside a later claim of the grain, or long after it.
+///
+/// A claim that arrives only after the release that names its number is
+/// granted, and stands though nothing runs. The silo releases it once more
+/// on hearing the answer. If the answer is lost too, the claim stands until
+/// the silo was asked for the grain again and released it, or its lease
+/// ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release<B> {
     /// Interface of the grain.
     pub interface: Fingerprint,
     /// Encoded key of the grain.
     pub key: B,
-    /// The claim given back.
-    pub claim: ClaimToken,
+    /// The highest claim given back.
+    pub number: ClaimNumber,
 }
 
 impl<B: 'static> Message for Release<B> {

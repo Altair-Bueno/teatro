@@ -18,7 +18,6 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
-use teatro::system::ClaimToken;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -40,6 +39,8 @@ use crate::ledger::DirectoryError;
 use crate::ledger::Ledger;
 use crate::ledger::Outdated;
 use crate::ledger::SessionId;
+use crate::ledger::claim_of;
+use crate::ledger::claimed;
 use crate::ledger::signature;
 use crate::ledger::signed;
 use crate::presence::Publisher;
@@ -471,15 +472,13 @@ impl<P: 'static, C> NatsDirectory<P, C> {
 
     /// Confirm a claim just made: it only counts if the session did not end
     /// before, as another silo may have taken the grain over then.
-    async fn confirm(&self, id: SessionId) -> Result<(), NoReply> {
+    async fn confirm(&self, id: SessionId) -> Result<Result<(), Claimed<P>>, NoReply> {
         let session = self.ledger.session(id);
         let found = self.ledger.read(&session).await.map_err(unconfirmed)?;
-        found.value.map(drop).ok_or(NoReply)
+        found.value.map(|_stands| Ok(())).ok_or(NoReply)
     }
 
-    /// Claim a grain, over the silo's own claim if it holds the grain
-    /// already: that one may be about to be released.
-    async fn claim(&self, claim: Claim<Bytes, P>) -> Result<Result<ClaimToken, Claimed<P>>, NoReply>
+    async fn claim(&self, claim: Claim<Bytes, P>) -> Result<Result<(), Claimed<P>>, NoReply>
     where
         C: Decode<P>,
     {
@@ -487,7 +486,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let subject = self
             .ledger
             .under("claim", &self.suffix(claim.interface, &claim.key)?);
-        let mine = signed(id, &self.me);
+        let mine = claimed(id, claim.number, &self.me);
         let mut expected = 0;
         for _ in 0..self.attempts {
             let written = self
@@ -495,17 +494,19 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 .write(&subject, expected, mine.clone(), None)
                 .await
                 .map_err(unconfirmed)?;
-            if let Ok(sequence) = written {
-                self.confirm(id).await?;
-                return Ok(Ok(ClaimToken(sequence)));
+            if written.is_ok() {
+                return self.confirm(id).await;
             }
             let held = self.ledger.read(&subject).await.map_err(unconfirmed)?;
             expected = held.sequence;
             let Some(value) = held.value else {
                 continue;
             };
-            let (session, peer) = signature(&value).ok_or(NoReply)?;
+            let (session, number, peer) = claim_of(&value).ok_or(NoReply)?;
             if session == id {
+                if number >= claim.number {
+                    return self.confirm(id).await;
+                }
                 continue;
             }
             if peer == self.me {
@@ -517,17 +518,31 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         Err(NoReply)
     }
 
+    /// Remove the claim of this session, unless its number is higher than the
+    /// one released. The record may change while it is read, as a lower claim
+    /// of this session may still land.
     async fn release(&self, release: Release<Bytes>) -> Result<(), NoReply> {
         let subject = self
             .ledger
             .under("claim", &self.suffix(release.interface, &release.key)?);
-        let ClaimToken(sequence) = release.claim;
-        let _claimed_again = self
-            .ledger
-            .erase(&subject, Some(sequence))
-            .await
-            .map_err(unconfirmed)?;
-        Ok(())
+        for _ in 0..self.attempts {
+            let held = self.ledger.read(&subject).await.map_err(unconfirmed)?;
+            let covered =
+                held.value
+                    .as_deref()
+                    .and_then(claim_of)
+                    .is_some_and(|(session, number, _)| {
+                        session == self.session.id() && number <= release.number
+                    });
+            if !covered {
+                return Ok(());
+            }
+            let erased = self.ledger.erase(&subject, Some(held.sequence)).await;
+            if erased.map_err(unconfirmed)?.is_ok() {
+                return Ok(());
+            }
+        }
+        Err(unconfirmed("the claim keeps changing".into()))
     }
 
     async fn locate(&self, locate: Locate<Bytes, P>) -> Result<Option<P>, NoReply>
@@ -545,7 +560,10 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .map_err(unconfirmed)?;
         let (held, offers): (Vec<_>, Vec<_>) =
             found.iter().partition(|(subject, _)| *subject == claim);
-        let holder = held.first().and_then(|(_, value)| signature(value));
+        let holder = held
+            .first()
+            .and_then(|(_, value)| claim_of(value))
+            .map(|(session, _, peer)| (session, peer));
         let offers: Vec<(u16, SessionId, &[u8])> = offers
             .iter()
             .filter_map(|(_, value)| {
@@ -642,7 +660,7 @@ duplicate! {
             &self,
             claim: Claim<Bytes, P>,
             _: &mut X,
-        ) -> Result<Result<ClaimToken, Claimed<P>>, NoReply> {
+        ) -> Result<Result<(), Claimed<P>>, NoReply> {
             self.claim(claim).await
         }
     }

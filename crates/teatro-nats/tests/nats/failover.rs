@@ -259,7 +259,9 @@ async fn hold(server: &Server, shares: &Shares, key: u32, dead: &Peer) -> Option
             let claim = format!("/teatro/default/claims/{interface:016x}/{key}");
             let found = etcd.get(claim, None).await.unwrap();
             let claim = found.kvs().first()?;
-            (claim.value() == dead).then(|| Hold::Lease(etcd, claim.lease()))
+            let (_lease, rest) = claim.value().split_first_chunk::<8>()?;
+            let (peer, _number) = rest.split_last_chunk::<8>()?;
+            (peer == dead).then(|| Hold::Lease(etcd, claim.lease()))
         }
         Shares::Nats(_) => {
             let claim = format!("teatro.directory.claim.{interface:016x}.k{key}");
@@ -269,6 +271,7 @@ async fn hold(server: &Server, shares: &Shares, key: u32, dead: &Peer) -> Option
                 "teatro.directory.session.{:016x}",
                 u64::from_be_bytes(*session)
             );
+            let (_number, peer) = peer.split_first_chunk::<8>()?;
             let held = peer == dead && standing(server, &session).await;
             held.then_some(Hold::Session(session))
         }
