@@ -1,6 +1,13 @@
 //! The integration tests of teatro-tonic, in one binary.
 
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "rustc's unreachable_pub asks for pub(super) on what the files share"
+)]
+
+mod alike;
 mod cluster;
 mod crash;
+mod gated;
 mod incarnation;
 mod local;

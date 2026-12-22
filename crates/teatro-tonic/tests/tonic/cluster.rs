@@ -332,7 +332,7 @@ impl<C: Send> Handle<Nap, C> for Tally {
 
 /// The directory both silos share, keyed by the silo asking.
 #[teatro::interface(name = "grpc.registry", version = 1, key = Peer, placement = SiloOnly)]
-trait RegistryApi {
+pub(super) trait RegistryApi {
     #[accepts]
     #[local]
     fn renew(_: Renew);
@@ -355,7 +355,7 @@ trait RegistryApi {
 
 /// The grains each silo advertises and the activations each holds.
 #[derive(Debug, Default, teatro::Dispatch)]
-struct Registry {
+pub(super) struct Registry {
     advertised: Vec<(Fingerprint, Eligible<Bytes>, Peer, u16)>,
     claims: Vec<(Fingerprint, Bytes, Peer)>,
 }
@@ -491,8 +491,8 @@ where
 /// A silo's view of the shared registry: it asks as the silo `me`.
 #[derive(Debug, teatro::Dispatch)]
 #[dispatch(writes)]
-struct View {
-    me: Peer,
+pub(super) struct View {
+    pub(super) me: Peer,
 }
 
 impl Grain for View {
@@ -859,7 +859,7 @@ async fn advertised(client: Client<Node>, asking: &Peer) -> bool {
     false
 }
 
-fn anyone() -> Peer {
+pub(super) fn anyone() -> Peer {
     Peer {
         endpoint: "test".to_owned(),
         incarnation: 0,
