@@ -10,8 +10,6 @@
 //!
 //! - an answer that is never reported: a claim served after its own release
 //!   stands then;
-//! - what a fenced activation still ending meets once its claim is released
-//!   beside it: only activations never fenced are held to run under a claim;
 //! - the end of a drain's window ([`Overdue`](super::Overdue)), and a fence
 //!   that lands while the spawner is asked;
 //! - what other silos tell of the grain ([`Evict`](super::Evict),
@@ -207,6 +205,8 @@ struct Activation {
     inbox: Option<Inbox<ModelApi, Node, u32>>,
     fence: Option<DeadlineReceiver<Node>>,
     fenced: bool,
+    /// Whether the claims of the silo lapsed since it started.
+    lapsed: bool,
     _held: (Done<Node>, Stop<Node>, Option<Finished<Node>>),
 }
 
@@ -308,6 +308,7 @@ impl World {
                     inbox: Some(inbox),
                     fence: lineage.fence,
                     fenced: false,
+                    lapsed: false,
                     _held: (lineage.done, lineage.stop, lineage.after),
                 });
                 self.activator
@@ -444,6 +445,9 @@ impl World {
             }
             Event::Lapse => {
                 self.lapsed = true;
+                for activation in &mut self.running {
+                    activation.lapsed = true;
+                }
                 self.holder = self.holder.filter(|(silo, _)| *silo != THIS);
             }
             Event::Drain => {
@@ -571,12 +575,13 @@ impl World {
 
     /// What is wrong now.
     fn wrong(&self) -> Option<&'static str> {
-        let mut serving = self.running.iter().filter(|it| !it.fenced);
         let claim = self.claim();
-        if claim.is_none() && serving.clone().next().is_some() {
+        let lost = |it: &Activation| it.fenced && it.lapsed;
+        if claim.is_none() && !self.running.iter().all(lost) {
             return Some("an activation runs without a claim");
         }
-        let begun = serving.by_ref().filter(|it| it.after.is_none()).count();
+        let serving = self.running.iter().filter(|it| !it.fenced);
+        let begun = serving.filter(|it| it.after.is_none()).count();
         if begun > 1 {
             return Some("two activations run");
         }
@@ -712,7 +717,8 @@ impl World {
                 .iter()
                 .map(|it| {
                     let after = it.after.map(age);
-                    (age(it.generation), after, it.inbox.is_some(), it.fenced)
+                    let flags = [it.inbox.is_some(), it.fenced, it.lapsed];
+                    (age(it.generation), after, flags)
                 })
                 .collect(),
             ended: self.ended.iter().copied().map(age).collect(),
@@ -758,7 +764,7 @@ struct State {
     held: Option<usize>,
     requests: Vec<(u8, usize, Option<Asked>)>,
     answers: Vec<(Asked, u8)>,
-    running: Vec<(usize, Option<usize>, bool, bool)>,
+    running: Vec<(usize, Option<usize>, [bool; 3])>,
     ended: Vec<usize>,
     holder: Option<(u8, usize)>,
     flags: [bool; 5],

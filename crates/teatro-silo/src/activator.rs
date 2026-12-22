@@ -1016,9 +1016,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         else {
             return Plan::Done;
         };
-        let granted = settlement == Settlement::Claimed;
         if self.draining && !elsewhere {
-            return self.settle_draining(silo, key, parked, (previous, claim), granted);
+            return self.settle_draining(silo, key, parked, (previous, claim));
         }
         if let Some(lapse) = self.lapse
             && !elsewhere
@@ -1026,7 +1025,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             for reply in &parked {
                 Self::refuse(silo, reply, lapse);
             }
-            return self.leave(key, (previous, claim), granted);
+            return self.leave(key, (previous, claim));
         }
         match settlement {
             Settlement::Claimed if !fenced => {
@@ -1047,10 +1046,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 for reply in &parked {
                     Self::ask_again(reply);
                 }
-                self.leave(key, (previous, claim), false)
+                self.leave(key, (previous, claim))
             }
             Settlement::Placed | Settlement::Nowhere | Settlement::Failed => {
-                self.leave(key, (previous, claim), false)
+                self.leave(key, (previous, claim))
             }
             Settlement::Held(peer) => {
                 for reply in &parked {
@@ -1076,28 +1075,28 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         if previous.is_none() {
             self.remember(key.clone(), peer, silo.binding().now());
         }
-        self.leave(key, (previous, claim), false)
+        self.leave(key, (previous, claim))
     }
 
     /// Act on the directory's answer about `key`, other than that another silo
-    /// holds it, while this silo drains: let go of what this silo was `granted`
-    /// or may have claimed and ask again where the grain lives, or tell the
-    /// senders `parked` to ask again while no other silo may host it.
+    /// holds it, while this silo drains: let go of what this silo may have
+    /// claimed and ask again where the grain lives, or tell the senders
+    /// `parked` to ask again while no other silo may host it. They are told so
+    /// too while `previous` is still ending, which keeps the claim until then:
+    /// they wait for that when they ask again.
     fn settle_draining(
         &mut self,
         silo: &'static S,
         key: I::Key,
         parked: Vec<Resolver<I, S, Q>>,
         (previous, claim): Held<I, S, Q>,
-        granted: bool,
     ) -> Plan<I, S, Q> {
-        if let Some(released) = claim
-            && (granted || previous.is_none())
+        if let Some(claim) = claim
+            && previous.is_none()
             && !parked.is_empty()
         {
-            let claim = claim.filter(|_| previous.is_some());
-            let question = self.look_up(silo, &key, parked, (previous, claim));
-            return Plan::Hand(key, released, question);
+            let question = self.look_up(silo, &key, parked, (None, None));
+            return Plan::Hand(key, claim, question);
         }
         for reply in &parked {
             match self.lapse {
@@ -1105,7 +1104,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 None => Self::ask_again(reply),
             }
         }
-        self.leave(key, (previous, claim), granted)
+        self.leave(key, (previous, claim))
     }
 
     /// Claim `key` for the senders `parked`, its activation following
@@ -1125,24 +1124,17 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Start nothing for `key`. The fenced activation `previous`, still
     /// ending, gets its slot back, so its end is awaited and reported as
-    /// before, and releases the claims up to `claim` then. Without one they
-    /// are released now, whatever the directory answered to them: a claim
-    /// may stand although its answer was lost. So is one just `granted`.
-    fn leave(
-        &mut self,
-        key: I::Key,
-        (previous, claim): Held<I, S, Q>,
-        granted: bool,
-    ) -> Plan<I, S, Q> {
-        let ending = previous.is_some();
+    /// before, and the claims up to `claim` are released only then, one just
+    /// granted included: they keep other silos from running the grain beside
+    /// it. Without one they are released now, whatever the directory answered
+    /// to them: a claim may stand although its answer was lost.
+    fn leave(&mut self, key: I::Key, (previous, claim): Held<I, S, Q>) -> Plan<I, S, Q> {
         if let Some(previous) = previous {
             self.slots
-                .insert(key.clone(), Slot::Active(Active { claim, ..previous }));
+                .insert(key, Slot::Active(Active { claim, ..previous }));
+            return Plan::Done;
         }
-        match claim {
-            Some(claim) if granted || !ending => Plan::Release(key, claim),
-            Some(_) | None => Plan::Done,
-        }
+        claim.map_or(Plan::Done, |claim| Plan::Release(key, claim))
     }
 
     /// Hand every activation a clone of `done` to hold until it ends, tell
