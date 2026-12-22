@@ -20,7 +20,6 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use derive_where::derive_where;
-use futures_util::FutureExt as _;
 use hashbrown::HashMap;
 use teatro::Anywhere;
 use teatro::CallError;
@@ -268,9 +267,13 @@ enum Told {
 /// silos of one process; on another process they fall due early or late
 /// by the difference of the origins. A silo that is fenced keeps its clock: its
 /// `Due`s wait out the fence, up to the silo's response timeout, and reach the
-/// grain where it lives next; one given up is not sent again. Nothing wakes a
-/// reminder grain whose silo crashed, or stays cut off from the directory,
-/// until something touches it.
+/// grain where it lives next. A `Due` is a call, and one the grain did not
+/// answer, given up on its way or answered too late, is sent again after the
+/// clock's [`retry`](crate::ClockConfig::retry), unless the grain told its
+/// deadline meanwhile; the grain may so take a `Due` more than once, and a
+/// `Due` with nothing due delivers nothing. Nothing wakes a reminder grain
+/// whose silo crashed, or stays cut off from the directory, until something
+/// touches it.
 ///
 /// A copy of the grain, such as a store keeps, forgets what the activation
 /// told the clock.
@@ -561,13 +564,31 @@ macro_rules! flavor {
     ) => {
         impl<S, J> crate::clock::Wake<$kind> for Waking<S, J>
         where
-            S: Route<J>,
-            J: teatro::Receives<Due> + GrainInterface<Key: Hash, Placement: crate::cluster::Sends<S, J, Due>>,
+            S: Route<J> + Route<ClockApi<$kind>>,
+            J: teatro::Receives<Due>
+                + GrainInterface<
+                    Key: Hash,
+                    Placement: crate::cluster::Sends<S, J, Due> + crate::cluster::Awaits<S, J, Due>,
+                >,
             $($wake)*
         {
             fn due(&self) -> $task {
-                let told = crate::context::Client::new(self.silo).$post::<J, Due>(&GrainId::<J>::new(self.key.clone()), Due);
-                Box::pin(told.map(drop))
+                let silo = self.silo;
+                let key = self.key.clone();
+                Box::pin(async move {
+                    let grain = GrainId::<J>::new(key.clone());
+                    let told = match crate::context::Client::new(silo).$request::<J, Due>(&grain, Due).await {
+                        Ok(awaiting) => awaiting.reply().await,
+                        Err(_) => Err(CallError::Refused),
+                    };
+                    if told.is_ok() {
+                        return;
+                    }
+                    let wake: Box<<$kind as crate::clock::ClockFlavor>::Wake> = Box::new(Self { silo, key });
+                    let clock = GrainId::<ClockApi<$kind>>::new(());
+                    let missed = crate::clock::Missed::<$kind> { wake };
+                    let _clock_gone = crate::context::Client::new(silo).$post::<ClockApi<$kind>, _>(&clock, missed).await;
+                })
             }
 
             fn hash_into(&self, mut state: &mut dyn Hasher) {
@@ -771,8 +792,7 @@ macro_rules! flavor {
                         change = change.max(self.fired(name, silo.binding().now()));
                     }
                     self.told = super::Told::Unknown;
-                    let _kept_for_its_deadline = self.$flavor(silo, &key).await;
-                    cx.persist(self.persistence(change));
+                    let _kept_for_its_deadline = self.$flavor(silo, &key).await;                    cx.persist(self.persistence(change));
                     Ok(())
                 }
             }
@@ -963,6 +983,14 @@ flavor!(
         crate::host::Envelope<crate::CallsApi<S>, S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
+        crate::host::Envelope<ClockApi<crate::clock::Shared>, S>: Send,
+        crate::host::Envelope<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
+        crate::host::Envelope<crate::ActivatorApi<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>, S>: Send,
+        crate::host::Mailbox<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>, S>: Send,
+        crate::host::Resolution<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
+        crate::host::Resolver<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
+        crate::host::Mailbox<ClockApi<crate::clock::Shared>, S>: Send,
     ],
     [
         S: Sync,

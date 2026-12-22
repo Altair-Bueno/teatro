@@ -176,6 +176,7 @@ pub use clock::ClockFull;
 pub use clock::Flush;
 pub use clock::Flushed;
 pub use clock::Local;
+pub use clock::Missed;
 pub use clock::Shared;
 pub use clock::Sleeping;
 pub use clock::Slots;

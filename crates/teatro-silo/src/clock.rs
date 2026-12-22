@@ -51,7 +51,11 @@ use crate::spawner::spawn_detached;
 /// `K` is the clock's flavor: [`Local`] on silos running local grains,
 /// [`Shared`] on silos running `Send` grains.
 pub trait Wake<K: ClockFlavor>: Any {
-    /// The task telling the grain it is due.
+    /// The task telling the grain it is due, and waiting until the grain
+    /// answered. When the grain did not answer, because the message was
+    /// given up or refused, or no answer came within the response timeout,
+    /// the task sends the clock [`Missed`] with a [`Wake`] of the same
+    /// grain, so that the clock tells it again.
     fn due(&self) -> K::Task;
 
     /// Feed what tells the grain apart into `state`.
@@ -122,6 +126,9 @@ pub trait ClockApi<T: ClockFlavor> {
     #[accepts]
     #[local]
     fn flush(_: Flush<T>);
+    #[accepts]
+    #[local]
+    fn missed(_: Missed<T>);
 }
 
 /// Wake the grain of `wake` at `at`, on the silo's clock, replacing the
@@ -150,6 +157,28 @@ impl<T: ClockFlavor> Message for WakeAt<T> {
 /// [`ClockConfig::entries`] allows, and took no new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClockFull;
+
+/// The grain of `wake` did not answer that it was told it is due: the
+/// message was given up, by a link, a full mailbox, a fence or a drain, or
+/// no answer came within the response timeout. What the task telling it
+/// sends the clock, which tells the grain again after its
+/// [`ClockConfig::retry`], unless the grain asked for a deadline or forgot
+/// its entry meanwhile.
+pub struct Missed<T: ClockFlavor> {
+    /// The grain, and how to tell it.
+    pub wake: Box<T::Wake>,
+}
+
+impl<T: ClockFlavor> fmt::Debug for Missed<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Missed").finish_non_exhaustive()
+    }
+}
+
+impl<T: ClockFlavor> Message for Missed<T> {
+    const NAME: &'static str = "_teatro.clock.missed";
+    type Reply = ();
+}
 
 /// What the clock's sleeper sends when it wakes up: the clock hands it, over
 /// their channel, the tasks telling the grains whose deadline passed, and
@@ -236,6 +265,14 @@ pub struct ClockConfig {
     /// it is being told it is due; one more is refused with [`ClockFull`].
     #[builder(default = Capacity::Unbounded)]
     pub entries: Capacity,
+    /// How long after a grain did not answer that it was told it is due the
+    /// clock tells it again, for as long as the grain neither asks for a
+    /// deadline nor forgets its entry. A grain is told again only when it
+    /// did not answer, so it is told once more than it needed only when it
+    /// took the message but its answer was lost or came after the response
+    /// timeout: at most once per `retry` while that lasts.
+    #[builder(default = Duration::from_secs(1))]
+    pub retry: Duration,
     /// Settings of the clock's host.
     #[builder(default = HostConfig::builder().build())]
     pub host: HostConfig,
@@ -267,7 +304,14 @@ struct Entry<T: ClockFlavor> {
 ///
 /// A grain told it is due keeps its entry, without a deadline, until it
 /// asks again or forgets it, so that a bounded clock never refuses a grain
-/// it already wakes.
+/// it already wakes. The task telling it waits for its answer: a grain that
+/// did not answer, because the message was given up on its way or no answer
+/// came within the response timeout, is told again after the clock's
+/// [`retry`](ClockConfig::retry), as [`Missed`] asks, unless it asked for a
+/// deadline meanwhile. So a wake-up is lost only with the silo of its
+/// clock, and a grain may be told it is due more often than needed: once
+/// per `retry` for as long as it takes the message but its answer does not
+/// come back.
 ///
 /// When its silo drains, the clock is sent [`Flush`]: it hands back a task
 /// telling every grain it holds an entry for that it is due, keeps none,
@@ -275,13 +319,16 @@ struct Entry<T: ClockFlavor> {
 /// lives next, through the draining silo's activators, and asks the clock
 /// of that silo for its deadline. From then on the clock tells any grain
 /// asking it for a deadline at once, without keeping it, so that a grain
-/// still retiring on the drained silo is woken on the next one too.
+/// still retiring on the drained silo is woken on the next one too; one
+/// that did not answer is told again after `retry`, by a task of the
+/// drained silo, for as long as that silo runs.
 ///
 /// Hosted with [`local::clock`](crate::local::clock) or
 /// [`shared::clock`](crate::shared::clock).
 #[derive(LocalDispatch, Dispatch)]
 pub struct Clock<T: ClockFlavor, C: Channels> {
     entries: Capacity,
+    retry: Duration,
     slots: Vec<Option<Entry<T>>>,
     free: Vec<usize>,
     index: HashTable<usize>,
@@ -318,6 +365,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
     pub fn new(config: &ClockConfig) -> Self {
         Self {
             entries: config.entries,
+            retry: config.retry,
             slots: Vec::new(),
             free: Vec::new(),
             index: HashTable::new(),
@@ -416,12 +464,34 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
             (None, Some(at)) => self.insert(hash, at, wake)?,
             (None, None) => {}
         }
+        Ok(self.earlier())
+    }
+
+    /// Whether the earliest deadline is earlier than the one the sleeper
+    /// was told, which it is told from now on.
+    fn earlier(&mut self) -> bool {
         let earliest = self.timeline.first().map(|&(at, _)| at);
         let earlier = earliest.is_some_and(|at| self.told.is_none_or(|told| at < told));
         if earlier {
             self.told = earliest;
         }
-        Ok(earlier)
+        earlier
+    }
+
+    /// Take [`Missed`] at `now`: tell the grain of `wake` again after the
+    /// retry, unless it asked for a deadline since it was told, or forgot
+    /// its entry; `true` when the sleeper must wake up to learn of an
+    /// earlier deadline.
+    fn missed(&mut self, now: Duration, wake: &T::Wake) -> bool {
+        let hash = Self::hash(&self.hasher, wake);
+        let Some(slot) = self.find(hash, wake) else {
+            return false;
+        };
+        if self.entry(slot).is_none_or(|entry| entry.at.is_some()) {
+            return false;
+        }
+        self.retime(slot, Some(now.saturating_add(self.retry)));
+        self.earlier()
     }
 
     /// Take [`Tick`] at `now`: hand the sleeper the tasks telling the
@@ -690,13 +760,15 @@ duplicate::duplicate! {
         /// over to the silo where that grain lives next: it tells each one
         /// it is due, through the silo's activators, which send it on to
         /// that silo, and the grain asks that silo's clock for its
-        /// deadline. The drain returns once each grain was told, or its
-        /// message given up at its deadline, and the clock's sleeper
+        /// deadline. The drain returns once each grain answered, or its
+        /// message was given up at its deadline, and the clock's sleeper
         /// ended; the clock then holds no entry. The grains are told by a
         /// task of their own, which a drain cut short by its window leaves
-        /// running; a message the drain gives up at the window, waiting
-        /// for a grain still retiring or for the directory, is not sent
-        /// again. A grain whose state stays
+        /// running; a grain that did not answer, such as one whose message
+        /// the drain gave up at the window, waiting for a grain still
+        /// retiring or for the directory, is told again after the clock's
+        /// retry, by a task of the drained silo, for as long as that silo
+        /// runs. A grain whose state stays
         /// in the drained silo's own store, such as a reminder grain on
         /// [`MemoryStores`](crate::MemoryStores), forgets its deadlines on
         /// the next silo.
@@ -767,6 +839,37 @@ duplicate::duplicate! {
         }
     }
 
+    impl<S> handle_trait<Missed<kind>, Cx<S, ClockApi<kind>>> for Clock<kind, crate::host::ChannelsOf<S>>
+    where
+        S: Route<ClockApi<kind>> + Route<SpawnApi<task>>,
+        shared_bounds
+    {
+        fn handle(
+            &mut self,
+            Missed { wake }: Missed<kind>,
+            cx: &mut Cx<S, ClockApi<kind>>,
+        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+            let silo = cx.silo();
+            if self.flushed {
+                let retry = self.retry;
+                let due = wake.due();
+                let again: task = Box::pin(async move {
+                    silo.binding().sleep(retry).await;
+                    due.await;
+                });
+                let _given_up_with_the_spawner = spawn_detached(silo, again);
+                return ready(Ok(()));
+            }
+            if self.missed(silo.binding().now(), &*wake) {
+                self.poke(|steered, alive| {
+                    let sleeper: task = Box::pin(flavor::sleeper::<S>(silo, steered, alive));
+                    spawn_detached(silo, sleeper)
+                });
+            }
+            ready(Ok(()))
+        }
+    }
+
     impl<S> handle_trait<WakeAt<kind>, Cx<S, ClockApi<kind>>> for Clock<kind, crate::host::ChannelsOf<S>>
     where
         S: Route<ClockApi<kind>> + Route<SpawnApi<task>>,
@@ -780,8 +883,7 @@ duplicate::duplicate! {
             let silo = cx.silo();
             if self.flushed {
                 if wake.at.is_some() {
-                    let _given_up_with_the_spawner = spawn_detached(silo, wake.wake.due());
-                }
+                    let _given_up_with_the_spawner = spawn_detached(silo, wake.wake.due());                }
                 return ready(Ok(Ok(())));
             }
             let woken = self.wake_at(wake);

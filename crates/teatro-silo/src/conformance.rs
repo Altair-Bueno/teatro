@@ -4115,9 +4115,13 @@ impl Tuning {
         reminders: Capacity::Unbounded,
     };
 
-    /// The settings of each silo's clock.
+    /// The settings of each silo's clock, which tells a grain again five
+    /// timer periods after a message telling it was given up.
     fn clock_config(&self) -> ClockConfig {
-        ClockConfig::builder().entries(self.clock).build()
+        ClockConfig::builder()
+            .entries(self.clock)
+            .retry(TIMER_PERIOD * 5)
+            .build()
     }
 
     /// The settings of the host of a silo's view of the directory.
@@ -10310,8 +10314,10 @@ macro_rules! conformance_tests {
             timers_armed_as_their_silo_drains_fire_once,
             timers_of_a_drained_silo_with_its_own_store_are_lost,
             timers_of_a_drain_cut_short_still_fire_once,
+            timers_of_many_grains_move_through_a_narrow_directory,
             stops_refused_by_a_busy_reminder_grain_elsewhere_answer_no_reply,
             timers_due_while_their_silo_is_fenced_fire_once,
+            timers_due_while_their_silo_stays_fenced_past_the_response_timeout_fire_once,
             periodic_timers_keep_firing_across_a_fence,
             subscribers_hear_items_from_other_silos,
             items_for_unknown_subscribers_are_handed_over_again_when_lost,
@@ -10363,12 +10369,8 @@ macro_rules! conformance_tests {
         $crate::conformance_tests!(@open $harness;
             timers_whose_hand_over_waits_past_the_window_still_fire =>
                 "open: the Due a drain gives up at its window is never sent again, so the timer never fires (reminder lane 4)",
-            timers_of_many_grains_move_through_a_narrow_directory =>
-                "open: on embassy a Due among a burst that meets full views of the directory is lost and never sent again (reminder lane 4)",
             timers_moved_onto_a_full_clock_still_fire =>
                 "open: a reminder grain whose clock refuses its deadline in a Due turn is never woken again, and nobody hears of it (reminder lane 4)",
-            timers_due_while_their_silo_stays_fenced_past_the_response_timeout_fire_once =>
-                "open: a Due given up after waiting out a fence is not sent again (reminder lane 4)",
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
             calls_are_answered_only_to_their_sender =>
