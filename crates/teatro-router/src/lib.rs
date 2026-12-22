@@ -58,6 +58,24 @@
 //! does with client certificates. The router takes what they provide, and
 //! adds its own checks only where they do not.
 //!
+//! # Edges
+//!
+//! An untrusted edge is a domain of its own, however small, and no member of
+//! its cloud's cluster. Each side reaches the other as a peer outside does, at
+//! addresses its own operator configured:
+//!
+//! - **The edge calls the cloud** through the cloud's border and its sessions.
+//!   In a [`Beyond`], its silo names that border for the cloud's grains. It
+//!   publishes on a topic of the cloud where [`Exports::publish`] lets it.
+//! - **The cloud calls the edge** through a border of the edge. In a [`Beyond`]
+//!   of their own, the cloud's silos name it for the keys of the edge's
+//!   devices. An edge that keeps its grains on one thread has a `LocalBorder`
+//!   for that (feature `certificate`), which trusts whom it lets in.
+//!
+//! Neither writes into the other's directory, so an edge can claim, fence or
+//! forge nothing in the cloud. In return, the cloud has to be able to dial the
+//! edge at an address it knows, and is not told whether an edge is there.
+//!
 //! # Plugs
 //!
 //! Each plug is an ordinary grain interface placed
@@ -77,8 +95,9 @@
 //!
 //! All are on by default.
 //!
-//! - `certificate`: `CertificateAuthenticator`, which reads the identity of a
-//!   verified client certificate with the `x509-parser` crate.
+//! - `certificate`: `CertificateAuthenticator` and `LocalBorder`, which read
+//!   the identity of a verified client certificate with the `x509-parser`
+//!   crate.
 //! - `token`: `TokenAuthenticator`, which verifies JSON Web Tokens with the
 //!   `jsonwebtoken` crate and maps their claims to attributes and grants.
 //! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.

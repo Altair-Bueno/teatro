@@ -224,9 +224,8 @@ impl<K: Channels> Message for Arrived<K> {
 /// it refuses every new frame as [`Refusal::Draining`], and never goes back,
 /// even when the drain's future is dropped. The drain waits for the frames
 /// taken before, as for what any pinned grain runs. A virtual grain that
-/// retires meanwhile takes no more messages: a frame on its way to one is
-/// answered as undelivered at its timeout when no other silo of this domain
-/// may host it.
+/// retires meanwhile takes no more messages, so a message on its way to one
+/// fails at its timeout when no other silo of this domain may host the grain.
 #[derive(teatro::LocalDispatch)]
 pub struct LocalBorder<S: Silo> {
     config: LocalBorderConfig,

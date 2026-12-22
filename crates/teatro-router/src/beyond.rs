@@ -187,6 +187,8 @@ impl<P> Routes<P> {
 /// - What the peer answers is as good as the peer. Its address is this silo's
 ///   configuration, and TLS has to prove that whoever answers there is the one
 ///   meant: give each peer a server certificate for its own host alone.
+/// - The types of the replies are decoded from what the peer wrote. Decoding
+///   them must not panic, whatever the bytes.
 /// - The silo remembers a peer for
 ///   [`HostConfig::location_ttl`](teatro_silo::HostConfig::location_ttl), or
 ///   until it refuses a message, as it does any silo. A peer that is down costs

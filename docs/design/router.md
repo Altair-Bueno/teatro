@@ -1,26 +1,26 @@
 # The router for untrusted peers
 
-How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator`, `GrantsFromSubject`, `RulePolicy`, the HTTP front-end and the gRPC border binding, all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
+How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator`, `GrantsFromSubject`, `RulePolicy`, the HTTP front-end, the gRPC border binding, and what an edge needs to be a domain of its own (`Beyond`, `Alone`, `LocalBorder`), all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
 
 ## Trust and threat model
 
-Trust lives at domain borders. A domain is a cluster whose silos trust each other; untrusted edges attach through the router and have no directory access.
+Trust lives at domain borders. A domain is a cluster whose silos trust each other; an untrusted edge is a domain of its own, and each side reaches the other through a border, with no access to its directory.
 
 Untrusted peers are a compromised edge gateway, a tenant's silo or another operator's cluster, an on-path attacker, and relays (a hub, the NATS server, a persistent channel). A _member_ of a domain can do the following. Behind the router, a peer must be able to do none of it except drop or delay frames.
 
-| A member can                                       | Behind the router                                                     |
-| -------------------------------------------------- | --------------------------------------------------------------------- |
-| call every hosted interface                        | closed: `Exports` and default deny                                    |
-| aim replies through `Frame::peer`                  | closed: the router proxies as a client of its own                     |
-| forge outcomes                                     | closed: not taken from outside                                        |
-| answer a call id it has seen                       | closed: ids are minted by the border silo                             |
-| claim or fence other edges' grains, forge presence | a peer has no directory access; attached peers are not built          |
-| name any sender on a link                          | narrowed by the link bindings; the tonic binding covers the host only |
-| replay frames                                      | closed: the router refuses transports that do not prevent it          |
+| A member can                                       | Behind the router                                                      |
+| -------------------------------------------------- | ---------------------------------------------------------------------- |
+| call every hosted interface                        | closed: `Exports` and default deny                                     |
+| aim replies through `Frame::peer`                  | closed: the router proxies as a client of its own                      |
+| forge outcomes                                     | closed: not taken from outside                                         |
+| answer a call id it has seen                       | closed: ids are minted by the border silo                              |
+| claim or fence other edges' grains, forge presence | closed: no directory access; each side routes by its own configuration |
+| name any sender on a link                          | narrowed by the link bindings; the tonic binding covers the host only  |
+| replay frames                                      | closed: the router refuses transports that do not prevent it           |
 
 ## Constraints and reasons
 
-- **Among members the holes above stay open, by design.** The ignored scenarios naming "router lane 2" pin them there, and so does the ignored `replayed_frames_run_once` of the conformance suite; the router closes them at the border. Checking every member frame would tax the trusted path. Unguessable ids and continuation nonces are possible later hardening. Peers that are members today stay members until they are attached through a border.
+- **Among members the holes above stay open, by design.** The ignored scenarios naming "router lane 2" pin them there, and so does the ignored `replayed_frames_run_once` of the conformance suite; the router closes them at the border. Checking every member frame would tax the trusted path. Unguessable ids and continuation nonces are possible later hardening. Peers that are members today stay members until they become a domain of their own.
 - **Remote grains cannot fully "feel local" across a trust boundary.** An untrusted host can lie in replies, run two activations, ignore a fence or drop messages. Names, failure shapes and who answered can be made local; correct behaviour stays the host's promise, raised only by attestation.
 - **Replies cannot be restricted to the silo called inside a domain.** Forwarding and hand-overs make honest replies arrive from silos the caller never called. Only the router, which sees every outside call, can enforce this.
 - **Proxying rather than signed replies or capabilities in frames.** Routing answers back through forwarders breaks once a forwarder has drained, capabilities in `Frame` change the trusted wire, and signing each reply is costly.
@@ -31,12 +31,11 @@ Untrusted peers are a compromised edge gateway, a tenant's silo or another opera
 - **Attestation and registry lookups are never per message**, and authentication is per session and refresh.
 - **The router never carries grain state, and no ledger belongs in it.** History belongs in a journal grain.
 
-## Left to build, in order
+## Left to build
 
 Test first, with hostile scenarios failing before each fix. Names not in the code are proposed.
 
-1. **Lane 5: attached peers**: they talk only to their router through a static directory, and name at connect the keys they host. The router asks `Action::Host` for each and advertises only those granted, under its own silo's lease; presence comes from authenticated open and close, which this step has to define, as a session does not end with a connection. Done when claiming another edge's device, fencing it or forging `Joined` fails, and edges are out of the cluster directory.
-2. **Lane 6: revocation and attribute changes**: `SubjectChanged` and `Revoked` on a router topic, and `reauthorize_every` as the guarantee, since the topic is best effort. Done when a revoked identity is cut off mid-session (pending calls answer `NoReply`, advertisements withdrawn) and a lowered attribute takes effect within the bound.
+1. **Lane 6: revocation and attribute changes**: `SubjectChanged` and `Revoked` on a router topic, and `reauthorize_every` as the guarantee, since the topic is best effort. Done when a revoked identity is cut off mid-session (pending calls answer `NoReply`) and a lowered attribute takes effect within the bound.
 
 ## Steps that wait
 
