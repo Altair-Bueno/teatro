@@ -256,7 +256,7 @@ macro_rules! flavor {
             use core::task::{Context, Poll};
             use core::time::Duration;
 
-            use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, select};
+            use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _};
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
             use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
@@ -388,7 +388,6 @@ macro_rules! flavor {
                             handing.push(hand_parked::<I, S>(silo, key, inbox, until));
                         }
                         Some(Some(Some(DrainReport::Unsaved(_)))) => drained.unsaved += 1,
-                        Some(Some(Some(DrainReport::Running(_)))) => {}
                         Some(Some(None)) => reading = false,
                         Some(None) => break,
                         None => return drained,
@@ -402,89 +401,11 @@ macro_rules! flavor {
                     match report {
                         DrainReport::Parked(_, inbox) => give_up_parked::<I, S>(silo, inbox),
                         DrainReport::Unsaved(_) => drained.unsaved += 1,
-                        DrainReport::Running(_) => {}
                     }
                 }
                 while let Some(()) = handing.next().await {}
                 drained.cut_short = true;
                 drained
-            }
-
-            /// The turns of one-way messages that the stateless grains of `I`
-            /// began, or wait to, by now; `None` when their activator is gone,
-            /// or did not answer in `wait`.
-            async fn turns<I, S>(silo: &'static S, wait: Duration) -> Option<Finished<S>>
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I>,
-                $($reach)*
-            {
-                let asking = pin!(async {
-                    let (done, _unheard) = ChannelsOf::<S>::channel(Capacity::ONE);
-                    let (report, mut reports) = ChannelsOf::<S>::channel(Capacity::ONE);
-                    if !tell::<I, S, _>(silo, Drain::<I, S, Mail<I, S>> { done, report }).await {
-                        return None;
-                    }
-                    match ChannelsOf::<S>::recv(&mut reports).await {
-                        Some(DrainReport::Running(turns)) => Some(turns),
-                        Some(DrainReport::Parked(..) | DrainReport::Unsaved(_)) | None => None,
-                    }
-                });
-                match select(asking, pin!(silo.binding().sleep(wait))).await {
-                    Either::Left((turns, _)) => turns,
-                    Either::Right(_) => None,
-                }
-            }
-
-            /// Wait until those [`turns`] ended, and tell whether they did: by
-            /// `until`, or, without it, before none ended for the response
-            /// timeout.
-            async fn ended<I, S>(silo: &'static S, until: Option<Duration>) -> Drained
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I>,
-                $($reach)*
-            {
-                let wait = delivery::until(silo, until).saturating_sub(silo.binding().now());
-                let ended = match turns::<I, S>(silo, wait).await {
-                    Some(mut turns) => crate::backlog::outlast::<S, _>(silo, &mut turns, until, drop).await,
-                    None => gone::<I, S>(silo),
-                };
-                Drained { cut_short: !ended, ..Drained::default() }
-            }
-
-            /// Whether any of those [`turns`] runs as a drain returns.
-            async fn look<I, S>(silo: &'static S) -> Drained
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I>,
-                $($reach)*
-            {
-                let Some(mut turns) = turns::<I, S>(silo, silo.config().response_timeout).await else {
-                    return Drained { cut_short: !gone::<I, S>(silo), ..Drained::default() };
-                };
-                let ended = poll_fn(|cx| {
-                    loop {
-                        match ChannelsOf::<S>::poll_recv(&mut turns, cx) {
-                            Poll::Ready(Some(())) => {}
-                            Poll::Ready(None) => return Poll::Ready(true),
-                            Poll::Pending => return Poll::Ready(false),
-                        }
-                    }
-                })
-                .await;
-                Drained { unfinished: usize::from(!ended), ..Drained::default() }
-            }
-
-            /// Whether the activator of `I` is gone.
-            fn gone<I, S>(silo: &'static S) -> bool
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I>,
-            {
-                Route::<I>::host(silo)
-                    .activator()
-                    .is_none_or(|activator| ChannelsOf::<S>::room(activator).is_none())
             }
 
             /// Hand the messages queued in `inbox` for the grain `key`,
@@ -1310,16 +1231,16 @@ macro_rules! flavor {
                 $($interface)*
             {
                 let (fencing, fences) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+                let (started, asks) = boot.activator_asks();
                 let activator = Activator::new(
                     activate,
                     allows,
                     mode,
                     config.mailbox,
                     Locating::of(config),
-                    fences,
+                    (fences, started),
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
-                let asks = boot.asks();
                 spawn_at_boot(boot, move |silo| {
                     Box::pin(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
                         silo, None, activator, inbox, asks,
@@ -1538,18 +1459,14 @@ macro_rules! flavor {
                 let Some(envelope) = ChannelsOf::<S>::recv(&mut inbox).await else {
                     return;
                 };
+                let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(done);
                 let envelope: Turn<G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
                     envelope.sink.fail();
                     return;
                 }
                 let grain = G::default();
-                let done = envelope.sink.unwatched().then_some(done);
                 turn!(silo, envelope, query_turn(silo, &grain, envelope)).await;
-                let Some(done) = done else {
-                    return;
-                };
-                let _told_already_or_no_drain = ChannelsOf::<S>::try_send(&done, ());
             }
 
             fn activate_stateless<G, S>(
@@ -1591,14 +1508,12 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
             {
-                let host = activated::<G, S>(
+                activated::<G, S>(
                     boot,
                     activate_stateless::<G, S>,
                     Mode::PerRequest,
                     &config,
-                );
-                boot.on_stateless(ended::<Of<G>, S>, look::<Of<G>, S>);
-                host
+                )
             }
 
             async fn run_pinned<G, S>(
@@ -1989,6 +1904,7 @@ flavor!(
         crate::host::ReplyReceiver<S>: Send,
         Asks<S>: Send,
         Done<S>: Send,
+        Finished<S>: Send,
         Inbox<Of<G>, S>: Send,
         Key<G>: Send + Sync,
         <Of<G> as GrainInterface>::Request: Send,
@@ -2030,6 +1946,7 @@ flavor!(
         S: Sync,
         Asks<S>: Send,
         Done<S>: Send,
+        Finished<S>: Send,
         Inbox<SpawnApi<crate::binding::SendTask>, S>: Send,
         crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S>: Send,
         crate::host::ReplySender<S>: Send,

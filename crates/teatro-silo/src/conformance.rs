@@ -13035,6 +13035,8 @@ macro_rules! conformance_tests {
         );
         $crate::conformance_tests!(@drains $harness;
             drains_wait_for_turns_nobody_awaits,
+            drains_outlast_slow_turns_while_others_finish,
+            drains_end_at_their_window_while_an_activator_waits,
             drains_wait_for_what_pinned_grains_queue,
             drains_past_their_window_report_what_pinned_grains_queue,
             drains_report_what_pinned_grains_send_after_they_counted,

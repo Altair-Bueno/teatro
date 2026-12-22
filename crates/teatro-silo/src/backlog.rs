@@ -23,6 +23,7 @@ use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Drained;
 use crate::host::Envelope;
+use crate::host::Finished;
 use crate::host::Inbox;
 
 /// A drain waiting for the requests a grain had when it heard of it.
@@ -64,6 +65,11 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     /// How many drains were heard of.
     heard: usize,
     waiting: Vec<Waiting<S>>,
+    /// The stateless activations an activator started, each with how many
+    /// drains it had heard of by then, until they are found to have ended.
+    started: Vec<(usize, Finished<S>)>,
+    /// How many of those there may be before the ended ones are looked for.
+    most: usize,
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
@@ -76,6 +82,8 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             unwatched: 0,
             heard: 0,
             waiting: Vec::new(),
+            started: Vec::new(),
+            most: 1,
         }
     }
 
@@ -117,19 +125,50 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
     pub(crate) fn hear(&mut self, cx: &mut Context<'_>) {
         while let Some(asks) = &mut self.asks {
             match ChannelsOf::<S>::poll_recv(asks, cx) {
-                Poll::Ready(Some(Ask::Wait(told))) => self.count(told),
+                Poll::Ready(Some(Ask::Wait(told))) => {
+                    self.sweep(cx);
+                    self.count(told);
+                }
                 Poll::Ready(Some(Ask::Look(told))) => {
+                    self.sweep(cx);
                     self.queue();
-                    let _drain_gone =
-                        ChannelsOf::<S>::try_send(&told, self.unwatched + self.unwatched_queued());
+                    let left = self.unwatched + self.unwatched_queued() + self.started.len();
+                    let _drain_gone = ChannelsOf::<S>::try_send(&told, left);
+                }
+                Poll::Ready(Some(Ask::Started(ending))) => {
+                    self.started.push((self.heard, ending));
+                    if self.started.len() > self.most {
+                        self.sweep(cx);
+                        self.most = self.started.len().saturating_mul(2).max(1);
+                    }
                 }
                 Poll::Ready(None) => self.asks = None,
                 Poll::Pending => break,
             }
         }
+        if !self.waiting.is_empty() {
+            self.sweep(cx);
+        }
     }
 
-    /// Take in what the mailbox holds.
+    /// Let go of the stateless activations that ended, and be woken as
+    /// another does.
+    fn sweep(&mut self, cx: &mut Context<'_>) {
+        let Self {
+            started, waiting, ..
+        } = self;
+        started.retain_mut(|(heard, ending)| {
+            let ended = matches!(ChannelsOf::<S>::poll_recv(ending, cx), Poll::Ready(None));
+            if ended {
+                tell(waiting, *heard);
+            }
+            !ended
+        });
+    }
+
+    /// Take in what the mailbox holds. The channels cannot tell a receiver how
+    /// much that is, so what senders on other threads add meanwhile is taken
+    /// in too, for as long as they are faster.
     fn queue(&mut self) {
         while let Some(envelope) = ChannelsOf::<S>::try_recv(&mut self.inbox) {
             self.queued.push_back((self.ticket(&envelope), envelope));
@@ -143,7 +182,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
 
     fn count(&mut self, told: Done<S>) {
         self.queue();
-        let left = self.running + self.queued.len();
+        let left = self.running + self.queued.len() + self.started.len();
         if left > 0 {
             let before = self.heard;
             self.waiting.push(Waiting { before, left, told });
@@ -151,37 +190,46 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
         self.heard += 1;
     }
 
-    /// The request of `ticket` finished: tell the drains that wait for it,
-    /// and let those go that wait for nothing more.
+    /// The request of `ticket` finished.
     pub(crate) fn finish(&mut self, ticket: Ticket) {
         self.running -= 1;
         if ticket.unwatched {
             self.unwatched -= 1;
         }
-        self.waiting.retain_mut(|waiting| {
-            if ticket.heard <= waiting.before {
-                waiting.left -= 1;
-                let _drain_gone = ChannelsOf::<S>::try_send(&waiting.told, ());
-            }
-            waiting.left > 0
-        });
+        tell(&mut self.waiting, ticket.heard);
     }
 }
 
-/// Wait until the pinned grain or pool that `ask` reaches served what it had
-/// when it heard of this, and tell whether it did: by `until`, the end of the
-/// drain's window, or, without one, before nothing finished for the response
-/// timeout. The rest stays with the grain, which goes on.
+/// Something that a grain took when it had heard of `heard` drains finished:
+/// tell those in `waiting` that wait for it, and let those go that wait for
+/// nothing more.
+fn tell<S: Silo>(waiting: &mut Vec<Waiting<S>>, heard: usize) {
+    waiting.retain_mut(|waiting| {
+        if heard <= waiting.before {
+            waiting.left -= 1;
+            let _drain_gone = ChannelsOf::<S>::try_send(&waiting.told, ());
+        }
+        waiting.left > 0
+    });
+}
+
+/// Wait until the pinned grains and pools that `asked` reach served what they
+/// had when they heard of this, and tell whether they did: by `until`, the end
+/// of the drain's window, or, without one, before nothing of any of them
+/// finished for the response timeout. The rest stays with the grains, which go
+/// on.
 pub(crate) async fn settle<S: Silo>(
     silo: &'static S,
-    ask: Asker<S>,
+    asked: &[Asker<S>],
     until: Option<Duration>,
 ) -> Drained {
     let (told, mut finished) = ChannelsOf::<S>::channel(Capacity::Unbounded);
-    let cut_short = ChannelsOf::<S>::try_send(&ask, Ask::Wait(told)).is_ok()
-        && !outlast::<S, _>(silo, &mut finished, until, drop).await;
+    for asked in asked {
+        let _grain_gone = ChannelsOf::<S>::try_send(asked, Ask::Wait(told.clone()));
+    }
+    drop(told);
     Drained {
-        cut_short,
+        cut_short: !outlast::<S, _>(silo, &mut finished, until, drop).await,
         ..Drained::default()
     }
 }
@@ -203,7 +251,7 @@ pub(crate) async fn look<S: Silo>(silo: &'static S, ask: Asker<S>) -> Drained {
 
 /// Read what comes on `heard` until it ends, telling `each`; whether it did
 /// by `until`, or, without it, before nothing came for the response timeout.
-pub(crate) async fn outlast<S: Silo, T: 'static>(
+async fn outlast<S: Silo, T: 'static>(
     silo: &'static S,
     heard: &mut <ChannelsOf<S> as crate::binding::Channels>::Receiver<T>,
     until: Option<Duration>,

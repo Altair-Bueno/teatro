@@ -48,6 +48,8 @@ use crate::context::Cx;
 use crate::context::downcast;
 use crate::host::Activate;
 use crate::host::Allows;
+use crate::host::Ask;
+use crate::host::Asker;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineSender;
 use crate::host::Done;
@@ -224,9 +226,6 @@ pub enum DrainReport<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterfa
     /// An activation of the grain `I::Key` ended without saving the turns
     /// it deferred: they are lost.
     Unsaved(I::Key),
-    /// The turns of stateless grains that the activator started since the
-    /// drain before this one: each holds the other end until it ended.
-    Running(Finished<S>),
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for DrainReport<I, S, Q> {
@@ -234,7 +233,6 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for DrainReport<I, S, Q>
         match self {
             Self::Parked(key, _) => f.debug_tuple("Parked").field(key).finish_non_exhaustive(),
             Self::Unsaved(key) => f.debug_tuple("Unsaved").field(key).finish(),
-            Self::Running(_) => f.write_str("Running"),
         }
     }
 }
@@ -454,9 +452,9 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     fences: StandingReceiver<S>,
     /// While the silo is fenced, the instant its claims lapse.
     lapse: Option<Duration>,
-    /// Held by every stateless activation started since the last drain, and
-    /// the end that tells a drain once they all ended.
-    turns: (Done<S>, Finished<S>),
+    /// Where it tells its own loop of the stateless activations it starts,
+    /// which the silo's drains wait for.
+    starting: Asker<S>,
 }
 
 impl<I: GrainInterface, S: Silo, F, Q: 'static> fmt::Debug for Activator<I, S, F, Q> {
@@ -494,7 +492,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         mode: Mode,
         mailbox: Capacity,
         locating: Locating,
-        fences: StandingReceiver<S>,
+        (fences, starting): (StandingReceiver<S>, Asker<S>),
     ) -> Self {
         Self {
             slots: HashMap::new(),
@@ -512,7 +510,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             abandoned: Vec::new(),
             fences,
             lapse: None,
-            turns: ChannelsOf::<S>::channel(Capacity::ONE),
+            starting,
         }
     }
 
@@ -786,11 +784,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.generations += 1;
         let lineage = Lineage {
             after,
-            done: if self.mode == Mode::PerRequest {
-                self.turns.0.clone()
-            } else {
-                done
-            },
+            done,
             generation: self.generations,
             stop,
             fence: fenced,
@@ -830,6 +824,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         replies: &[Resolver<I, S, Q>],
         fenced: Option<Duration>,
     ) {
+        if self.mode == Mode::PerRequest {
+            let (_, ended) = ChannelsOf::<S>::channel(Capacity::ONE);
+            let ending = core::mem::replace(&mut active.finished, ended);
+            let _read_before_the_next_turn =
+                ChannelsOf::<S>::try_send(&self.starting, Ask::Started(ending));
+        }
         match fenced {
             Some(lapse) => {
                 active.fence(Self::deadline(silo, lapse));
@@ -1079,15 +1079,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     /// Hand every activation a clone of `done` to hold until it ends, tell
-    /// `report` what the drain must still do, and start no more. Stateless
-    /// grains go on: the drain is told of the turns started by now.
+    /// `report` what the drain must still do, and start no more.
     fn drain(&mut self, Drain { done, report }: Drain<I, S, Q>) {
-        if self.mode == Mode::PerRequest {
-            let next = ChannelsOf::<S>::channel(Capacity::ONE);
-            let (_, turns) = core::mem::replace(&mut self.turns, next);
-            let _drain_gone = ChannelsOf::<S>::try_send(&report, DrainReport::Running(turns));
-            return;
-        }
         self.draining = true;
         self.overdue = false;
         for slot in self.slots.values() {

@@ -12,6 +12,7 @@ use core::time::Duration;
 
 use derive_where::derive_where;
 use futures_util::future::Either;
+use futures_util::future::join;
 use futures_util::future::select;
 use teatro::Anywhere;
 use teatro::Grain;
@@ -24,6 +25,7 @@ use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Stateless;
 use teatro::Worker;
+use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 
 use super::BUS;
@@ -188,6 +190,44 @@ async fn berth<B: Binding>(ship: u32, gate: Berth) -> Result<u32, NoReply> {
     Ok(ship)
 }
 
+/// Where a [`Winch`] tells that it holds a task, and where it is let go.
+type Hoist<B> = (Sender<B, ()>, Receiver<B, ()>);
+
+/// The spawner of the silo, which holds the first task it is handed, and
+/// takes no other meanwhile, when it has a [`Hoist`].
+#[derive(teatro::LocalDispatch)]
+pub struct Winch<B: Binding>(Option<Hoist<B>>);
+
+impl<B: Binding> fmt::Debug for Winch<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Winch")
+    }
+}
+
+impl<B: Binding> Grain for Winch<B> {
+    type Interface = SpawnApi<LocalTask>;
+    type Error = NoReply;
+}
+
+impl<B: Binding> Pinned for Winch<B> {}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Spawn<LocalTask>, Cx<Quay<B>, SpawnApi<LocalTask>>>
+    for Winch<B>
+{
+    async fn handle(
+        &mut self,
+        Spawn(task): Spawn<LocalTask>,
+        cx: &mut Cx<Quay<B>, SpawnApi<LocalTask>>,
+    ) -> Result<(), NoReply> {
+        if let Some((held, mut release)) = self.0.take() {
+            let _test_gone = B::Channels::try_send(&held, ());
+            let _released_or_gone: Option<()> = B::Channels::recv(&mut release).await;
+        }
+        let offered = cx.silo().binding().offer_local(task).await;
+        offered.map_err(|_task| NoReply)
+    }
+}
+
 /// A silo without a network that hosts them.
 pub struct Quay<B: Binding> {
     binding: B,
@@ -249,6 +289,12 @@ type Release<B> = Sender<B, ()>;
 
 impl<B: Binding + SpawnLocal> Port<B> {
     fn open(binding: B) -> Self {
+        Self::hoisting(binding, HostConfig::default(), None)
+    }
+
+    /// [`open`](Self::open), with a spawner hosted as `config` says that holds
+    /// a task at `hoist`, when given.
+    fn hoisting(binding: B, spawner: HostConfig, hoist: Option<Hoist<B>>) -> Self {
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let pool = PoolConfig::builder().members(NonZeroUsize::MIN).build();
@@ -257,7 +303,7 @@ impl<B: Binding + SpawnLocal> Port<B> {
             config: SiloConfig::builder()
                 .response_timeout(RESPONSE_TIMEOUT)
                 .build(),
-            spawner: local::spawner(&mut boot, config()),
+            spawner: local::pin_all(&mut boot, spawner, Winch(hoist)),
             docks: local::pin(&mut boot, config(), [(HERE, Dock), (THERE, Dock)]),
             cranes: local::pool::<Crane, _>(&mut boot, pool, [HERE]),
             temps: local::host_stateless::<Temp, _>(&mut boot, config()),
@@ -328,20 +374,88 @@ fn let_go<B: Binding>(release: &Release<B>) {
     let _turn_gone = B::Channels::try_send(release, ());
 }
 
+/// What a drain reports that was cut short and left `unfinished` messages.
+fn cut_short(unfinished: usize) -> Drained {
+    Drained {
+        cut_short: true,
+        unfinished,
+        ..Drained::default()
+    }
+}
+
 /// A drain waits for the turn that a pinned grain, a pool or a stateless
-/// grain runs for a one-way message: it ends cleanly once that turn did, and
-/// while the turn goes on, it reports the message.
+/// grain runs for a one-way message, and reports the message if the turn goes
+/// on. So does every drain after it, and one that runs beside another, until
+/// the turn ended.
 pub async fn drains_wait_for_turns_nobody_awaits<H: Harness>(binding: H::Binding) {
     for kind in [Kind::Pinned, Kind::Pooled, Kind::Stateless] {
         let mut port = Port::open(binding.clone());
         let release = port.send(kind, 1).await;
         assert_eq!(port.next().await, Some(1));
-        let drained = port.running.drain(DrainConfig::default()).await;
-        assert!(drained.cut_short, "{kind:?}: {drained:?}");
-        assert!(!drained.is_clean(), "{kind:?}: {drained:?}");
+        let drain = || port.running.drain(DrainConfig::default());
+        assert_eq!(drain().await, cut_short(1), "{kind:?}");
+        let both = join(drain(), drain()).await;
+        assert_eq!(both, (cut_short(1), cut_short(1)), "{kind:?}");
         let_go::<H::Binding>(&release);
         drain_fully(&port.running).await;
     }
+}
+
+/// A drain without a window goes on as long as any grain finishes something
+/// it counted, although a turn of another outlasts the response timeout.
+pub async fn drains_outlast_slow_turns_while_others_finish<H: Harness>(binding: H::Binding) {
+    let mut port = Port::open(binding.clone());
+    let slow = port.send(Kind::Pooled, 1).await;
+    assert_eq!(port.next().await, Some(1));
+    let mut releases = Vec::new();
+    for ship in 2..=6 {
+        releases.push(port.send(Kind::Pinned, ship).await);
+    }
+    let (drained, ()) = join(port.running.drain(DrainConfig::default()), async {
+        for release in &releases {
+            binding.sleep(RESPONSE_TIMEOUT / 3).await;
+            let_go::<H::Binding>(release);
+        }
+        let_go::<H::Binding>(&slow);
+    })
+    .await;
+    assert_eq!(drained, Drained::default());
+}
+
+/// A drain returns at its window, and reports the messages stateless grains
+/// accepted, although their activator waits for room at the spawner. That
+/// takes in what its mailbox holds as it hears the drain, which makes room
+/// for one message more.
+pub async fn drains_end_at_their_window_while_an_activator_waits<H: Harness>(binding: H::Binding) {
+    let (held, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let one = HostConfig::builder().mailbox(Capacity::ONE).build();
+    let port = Port::hoisting(binding.clone(), one, Some((held, released)));
+    let _first = port.send(Kind::Stateless, 1).await;
+    assert!(
+        <H::Binding as Binding>::Channels::recv(&mut holding)
+            .await
+            .is_some(),
+        "the spawner held no task"
+    );
+    let _second = port.send(Kind::Stateless, 2).await;
+    let ((third, _third), (fourth, _fourth)) = (port.ship(3, None), port.ship(4, None));
+    let waiting = join(
+        port.post(Kind::Stateless, third),
+        port.post(Kind::Stateless, fourth),
+    );
+    let window = DrainConfig::builder().window(Some(RETIRING)).build();
+    let started = binding.now();
+    let (_, drained) = join(waiting, async {
+        let drained = port.running.drain(window).await;
+        let took = binding.now().saturating_sub(started);
+        assert!(took < RESPONSE_TIMEOUT, "the drain took {took:?}");
+        let_go::<H::Binding>(&release);
+        drained
+    })
+    .await;
+    assert!(drained.cut_short, "{drained:?}");
+    assert!(drained.unfinished >= 2, "{drained:?}");
 }
 
 /// A drain waits for the messages queued behind a running turn: each runs
@@ -371,13 +485,13 @@ pub async fn drains_wait_for_what_pinned_grains_queue<H: Harness>(binding: H::Bi
     }
 }
 
-/// A drain whose window passes reports every one-way message a pinned grain
-/// or a pool still runs or queues, and takes none away: each runs later, and
-/// a second drain waits for them.
+/// A drain whose window passes reports every one-way message a pinned grain,
+/// a pool or stateless grains still run or queue, and takes none away: each
+/// runs later, and a second drain waits for them.
 pub async fn drains_past_their_window_report_what_pinned_grains_queue<H: Harness>(
     binding: H::Binding,
 ) {
-    for kind in [Kind::Pinned, Kind::Pooled] {
+    for kind in [Kind::Pinned, Kind::Pooled, Kind::Stateless] {
         let mut port = Port::open(binding.clone());
         let mut releases = Vec::new();
         for ship in 1..=3 {
@@ -386,12 +500,7 @@ pub async fn drains_past_their_window_report_what_pinned_grains_queue<H: Harness
         assert_eq!(port.next().await, Some(1));
         let window = DrainConfig::builder().window(Some(RETIRING)).build();
         let drained = port.running.drain(window).await;
-        let left = Drained {
-            cut_short: true,
-            unsaved: 0,
-            unfinished: 3,
-        };
-        assert_eq!(drained, left, "{kind:?}");
+        assert_eq!(drained, cut_short(3), "{kind:?}");
         for release in &releases {
             let_go::<H::Binding>(release);
         }

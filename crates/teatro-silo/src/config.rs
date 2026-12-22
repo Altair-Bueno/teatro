@@ -389,7 +389,8 @@ pub struct DrainConfig {
     /// fence; `None` waits until every activation retired, then for the
     /// response timeout at most until the replies to other silos left, and
     /// then as long as pinned and stateless grains finish something of what
-    /// they had taken within each response timeout.
+    /// they had taken within each response timeout. The wait for those grains
+    /// is skipped when the replies used up the whole response timeout.
     ///
     /// Once it passed, the drain gives up what still waits for a retiring
     /// grain: the messages taken in for it, and the senders waiting for
