@@ -468,7 +468,7 @@ pub struct Tower<B: Binding> {
     bells: Host<BellApi, Self, BellMail>,
     store: Host<StoreApi<Bell>, Self>,
     clock: Host<ClockApi<Local>, Self>,
-    timers: TimerHosts<BellApi, Self, BellMail>,
+    timers: TimerHosts<BellApi, Self>,
 }
 
 /// The reminder grains keeping the timers of bells.

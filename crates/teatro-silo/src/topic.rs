@@ -417,7 +417,7 @@ pub struct TopicHosts<T: Topic, S: Silo> {
     /// The host of [`TopicApi`].
     pub publisher: Host<TopicApi<T>, S>,
     /// The hosts of [`StreamApi`] and its store.
-    pub streams: Stored<Stream<T>, S>,
+    pub streams: Stored<Stream<T>, S, <StreamApi<T> as GrainInterface>::Request>,
     /// The host of [`FanoutApi`].
     pub fanout: Host<FanoutApi<T>, S>,
 }
@@ -451,7 +451,7 @@ pub struct TopicBuilder<'b, T: Topic, S: Silo, F, P, H = ()> {
     stores: P,
     fanout: Fanout<T, S, F>,
     publisher: Host<TopicApi<T>, S>,
-    streams: Stored<Stream<T>, S>,
+    streams: Stored<Stream<T>, S, <StreamApi<T> as GrainInterface>::Request>,
     config: HostConfig,
     subscribers: H,
 }

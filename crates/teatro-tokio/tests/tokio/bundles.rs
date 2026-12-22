@@ -101,8 +101,6 @@ trait LampTimers {
     fn dim();
 }
 
-type LampMail = <Lamp as Interfaces>::Mailbox;
-
 #[derive(Debug, Default, Clone, Dispatch, LocalDispatch, Interfaces)]
 #[interfaces(LampTimers)]
 struct Lamp {
@@ -171,7 +169,6 @@ macro_rules! suite {
             use super::Heard;
             use super::Lamp;
             use super::LampApi;
-            use super::LampMail;
             use super::Light;
             use super::Listen;
             use super::Listener;
@@ -279,8 +276,8 @@ macro_rules! suite {
                 listening: Stored<Subscribers<Chatter, ListenerApi, Heard>, Self>,
                 echoing: Stored<Subscribers<Chatter, ListenerApi, Echoed>, Self>,
                 quiet: TopicHosts<Quiet, Self>,
-                lamps: Stored<Lamp, Self, LampMail>,
-                lamp_timers: TimerHosts<LampApi, Self, LampMail>,
+                lamps: Stored<Lamp, Self>,
+                lamp_timers: TimerHosts<LampApi, Self>,
                 clock: Host<teatro_silo::ClockApi<$kind>, Self>,
             }
 

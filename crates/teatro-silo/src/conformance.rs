@@ -1292,7 +1292,7 @@ pub struct Kit<B: Binding> {
     spawner: Host<SpawnApi<LocalTask>, Self>,
     counters: Host<CounterApi, Self, CounterMail>,
     counter_store: Host<StoreApi<Counter>, Self>,
-    counter_timers: TimerHosts<CounterApi, Self, CounterMail>,
+    counter_timers: TimerHosts<CounterApi, Self>,
     clock: Host<ClockApi<Local>, Self>,
     workers: Host<WorkerApi, Self>,
     buses: Host<BusApi, Self>,
@@ -4598,7 +4598,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         boot: &mut Boot<Self>,
         tuning: Tuning,
         shared: Option<&'static Self>,
-    ) -> TimerHosts<CounterApi, Self, CounterMail> {
+    ) -> TimerHosts<CounterApi, Self> {
         let config = kit_timers(tuning.reminders, tuning.firing_attempts);
         if tuning.per_silo_stores {
             return local::host_timers(boot, config, MemoryStores);

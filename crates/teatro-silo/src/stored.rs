@@ -2,13 +2,13 @@
 
 use derive_where::derive_where;
 use teatro::Grain;
-use teatro::GrainInterface;
 use teatro::Virtual;
 use teatro::system::StoreApi;
 
 use crate::binding::Silo;
 use crate::config::HostConfig;
 use crate::host::Host;
+use crate::host::Mail;
 
 /// Settings of a virtual grain hosted together with its store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
@@ -33,16 +33,13 @@ pub struct StoredConfig {
 /// });
 /// ```
 ///
-/// `R` is what the silo's route of the grain's interface carries: leave it
-/// for a grain routed `stored LampApi = Lamp`, and spell the grain's
-/// mailbox, `<Lamp as Interfaces>::Mailbox`, for one deriving
-/// [`Interfaces`](teatro::Interfaces), routed `stored LampApi as Lamp`.
+/// `R` is what the silo's route of the grain's interface carries, and by
+/// default is exactly that, [`Mail`]: `Stored<Lamp, Self>` is right whether
+/// the grain is routed `stored LampApi = Lamp` or, deriving
+/// [`Interfaces`](teatro::Interfaces), `stored LampApi as Lamp`. Only code
+/// generic over a silo without that route has to name it.
 #[derive_where(Debug)]
-pub struct Stored<
-    G: Virtual,
-    S: Silo,
-    R: 'static = <<G as Grain>::Interface as GrainInterface>::Request,
-> {
+pub struct Stored<G: Virtual, S: Silo, R: 'static = Mail<<G as Grain>::Interface, S>> {
     /// The host of the grain's interface.
     pub grains: Host<<G as Grain>::Interface, S, R>,
     /// The host of the grain's [`StoreApi`].

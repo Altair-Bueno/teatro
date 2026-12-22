@@ -188,7 +188,11 @@ macro_rules! silo {
     ) => {
         $crate::silo!(
             @fields $head
-            [$($hosts)* $field: $crate::reexports::teatro_silo::TimerHosts<$target, Self>,]
+            [$($hosts)* $field: $crate::reexports::teatro_silo::TimerHosts<
+                $target,
+                Self,
+                <$target as $crate::reexports::teatro::GrainInterface>::Request,
+            >,]
             [$($routes)* TimerApi<$target> => $field,]
             $($($rest)*)?
         );
@@ -236,11 +240,7 @@ macro_rules! silo {
     ) => {
         $crate::silo!(
             @fields $head
-            [$($hosts)* $field: $crate::reexports::teatro_silo::Stored<
-                $grain,
-                Self,
-                <$grain as $crate::reexports::teatro::Interfaces>::Mailbox,
-            >,]
+            [$($hosts)* $field: $crate::reexports::teatro_silo::Stored<$grain, Self>,]
             [$($routes)* stored $interface as $grain => $field,]
             $($($rest)*)?
         );

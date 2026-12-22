@@ -317,8 +317,12 @@ pub trait Route<I: GrainInterface>: Silo {
 /// `TimerApi`, `RemindersApi` and the reminder grains' `StoreApi`, next to the
 /// silo's `ClockApi` routed on its own line. `TimerApi<Api>` and `TimerApi<Api,
 /// Mail>` route timers that deliver the requests of `Api`, or `Mail`, the
-/// same way. The macro matches `TimerApi` by that name, and a timer route
-/// under any other routes each through paths such as `device_timers.front`.
+/// same way. A [`TimerHosts<Api, Self>`](crate::TimerHosts) field holds what
+/// `TimerApi<Api, _>` routes; one routed `TimerApi<Api>` for a grain routed
+/// `as Grain` names the requests, `TimerHosts<Api, Self, <Api as
+/// GrainInterface>::Request>`. The macro matches `TimerApi` by that name, and a
+/// timer route under any other routes each through paths such as
+/// `device_timers.front`.
 ///
 /// ```ignore
 /// routes!(Node {
@@ -346,11 +350,26 @@ pub trait Route<I: GrainInterface>: Silo {
 /// A silo hosts a grain through a route whose mail is the grain's mailbox,
 /// so a grain deriving `Interfaces`, such as one that implements a private
 /// interface, is routed `as Grain`: the silo then decodes every message
-/// the grain may have stored for itself, such as a reminder's.
+/// the grain may have stored for itself, such as a reminder's. A field
+/// holding such a host names its mail: `Host<LampApi, Self, Mail<LampApi,
+/// Self>>`.
+///
+/// A silo that only reaches such grains, through `host_remote`, can route the
+/// interface alone, `LampApi => lamps`, and need not know the grain's type.
+/// It needs `as Grain` where it has to decode messages of their private
+/// interfaces itself:
+///
+/// - to send one stored encoded, as
+///   [`Client::request_encoded`](crate::Client::request_encoded) does for a
+///   reminder. The send is otherwise refused, and naming the message with
+///   `Known::knowing` of a reminder store does not compile.
+/// - to keep such a message of a timer, as the silo does that holds the
+///   reminder grain of its grain, wherever the timer was started. Otherwise the
+///   start gets no reply. Its timers are then routed `TimerApi<LampApi, _>`.
 ///
 /// ```
 /// use teatro::system::{SpawnApi, StoreApi};
-/// use teatro_silo::{Boot, Host, HostConfig, LocalTask, Silo, SiloConfig, Standalone, local};
+/// use teatro_silo::{Boot, Host, HostConfig, LocalTask, Mail, Silo, SiloConfig, Standalone, local};
 /// use teatro_tokio::TokioLocal;
 ///
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
@@ -383,7 +402,7 @@ pub trait Route<I: GrainInterface>: Silo {
 ///     binding: TokioLocal,
 ///     config: SiloConfig,
 ///     spawner: Host<SpawnApi<LocalTask>, Self>,
-///     lamps: Host<LampApi, Self, <Lamp as teatro::Interfaces>::Mailbox>,
+///     lamps: Host<LampApi, Self, Mail<LampApi, Self>>,
 ///     lamp_store: Host<StoreApi<Lamp>, Self>,
 /// }
 ///
@@ -476,8 +495,9 @@ pub trait Route<I: GrainInterface>: Silo {
 /// }
 /// ```
 ///
-/// Such a grain hosted with its store is routed `stored LampApi as Lamp`, in
-/// a field whose [`Stored`](crate::Stored) carries the grain's mailbox:
+/// Such a grain hosted with its store is routed `stored LampApi as Lamp`. Its
+/// [`Stored`](crate::Stored) field follows the route, so it is written as for
+/// any other grain:
 ///
 /// ```
 /// use teatro::system::SpawnApi;
@@ -515,7 +535,7 @@ pub trait Route<I: GrainInterface>: Silo {
 ///     binding: TokioLocal,
 ///     config: SiloConfig,
 ///     spawner: Host<SpawnApi<LocalTask>, Self>,
-///     lamps: Stored<Lamp, Self, <Lamp as teatro::Interfaces>::Mailbox>,
+///     lamps: Stored<Lamp, Self>,
 /// }
 ///
 /// impl Silo for Node {
@@ -536,7 +556,7 @@ pub trait Route<I: GrainInterface>: Silo {
 ///     stored LampApi as Lamp => lamps,
 /// });
 ///
-/// fn lamps(boot: &mut Boot<Node>) -> Stored<Lamp, Node, <Lamp as teatro::Interfaces>::Mailbox> {
+/// fn lamps(boot: &mut Boot<Node>) -> Stored<Lamp, Node> {
 ///     local::host_stored(boot, StoredConfig::default(), MemoryStores)
 /// }
 /// ```

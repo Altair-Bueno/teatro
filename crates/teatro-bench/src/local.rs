@@ -384,7 +384,7 @@ pub struct Node {
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     counters: Stored<Counter, Self>,
-    tallies: Stored<Tally, Self, <Tally as Interfaces>::Mailbox>,
+    tallies: Stored<Tally, Self>,
     fixed: Host<PinnedApi, Self>,
     readers: Host<WorkerApi, Self>,
     drivers: Host<DriverApi, Self>,

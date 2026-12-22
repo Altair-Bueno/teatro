@@ -98,10 +98,6 @@ pub trait DeviceReminders {
     fn verify_power();
 }
 
-/// What a device takes: the requests of [`DeviceApi`], [`Activated`] and
-/// those of [`DeviceReminders`].
-pub type DeviceMail = <Device as Interfaces>::Mailbox;
-
 /// Power last applied to the unit. This is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
 #[interfaces(LifecycleApi, DeviceReminders)]

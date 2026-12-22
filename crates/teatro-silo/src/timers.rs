@@ -936,9 +936,14 @@ impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
 /// [`local::host_timers`](crate::local::host_timers) and
 /// [`shared::host_timers`](crate::shared::host_timers).
 ///
-/// A silo holds one as a field and routes its hosts in one line, `Q` being
-/// what the silo's route of `I` carries, next to the route of the silo's
-/// clock:
+/// A silo holds one as a field and routes its hosts in one line, next to the
+/// route of the silo's clock. By default `Q` is what the silo's route of `I`
+/// carries, [`Mail`](crate::Mail), as `TimerApi<I, _>` routes them: `TimerHosts<LampApi,
+/// Self>` is right however the lamps are routed. A silo routing a grain `as
+/// Grain` but its timers `TimerApi<LampApi>`, delivering the requests of
+/// `LampApi` alone, names those: `TimerHosts<LampApi, Self, <LampApi as
+/// GrainInterface>::Request>`. So does code generic over a silo without a
+/// route of `I`.
 ///
 /// ```ignore
 /// teatro_silo::routes!(Node {
@@ -946,11 +951,11 @@ impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
 ///     TimerApi<LampApi, _> => lamp_timers,
 /// });
 /// ```
-pub struct TimerHosts<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
+pub struct TimerHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::Mail<I, S>> {
     /// The host of [`TimerApi`].
     pub front: Host<TimerApi<I, Q>, S>,
     /// The hosts of [`RemindersApi`] and of its store.
-    pub reminders: Stored<Reminders<I, Q>, S>,
+    pub reminders: Stored<Reminders<I, Q>, S, <RemindersApi<I, Q> as GrainInterface>::Request>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> TimerHosts<I, S, Q> {
