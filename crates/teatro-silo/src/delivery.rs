@@ -1460,7 +1460,8 @@ macro_rules! delivery {
             /// by its fingerprint and version in `to`: to the silo the
             /// directory names for that grain, returning its outcome to
             /// await. `None` when no other silo holds the grain, or the
-            /// message went nowhere.
+            /// message went nowhere. It expires once the response timeout
+            /// passed, when nobody awaits its outcome any more.
             pub(crate) async fn call_unrouted<S, M>(
                 silo: &'static S,
                 (interface, version): (Fingerprint, u16),
@@ -1473,6 +1474,7 @@ macro_rules! delivery {
                 $($remote)*
                 $($directory)*
             {
+                let deadline = deadline_of::<S, M>(silo, Some(until(silo, None)));
                 let me = silo.network()?.me.clone();
                 let locate = teatro::system::Locate::new(interface, version, key.clone());
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -1485,7 +1487,6 @@ macro_rules! delivery {
                 if holder == me {
                     return None;
                 }
-                let deadline = deadline_of::<S, M>(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let terms = Terms { deadline, decode: Some(answered::<S>) };
                 let to = (interface, version, Fingerprint::message::<M>());

@@ -4196,6 +4196,9 @@ struct Tuning {
     ticks: TickLayout,
     /// How many times a topic item is offered.
     delivery_attempts: Capacity,
+    /// How many subscribers a task delivers a topic item to, and how long
+    /// the topic grains wait for the spawner to take one.
+    deliveries: (Capacity, Duration),
     /// Whether each silo keeps the counters' saved state, and the tables of
     /// their reminder grains, in stores of its own, rather than all silos
     /// sharing them.
@@ -4221,6 +4224,7 @@ impl Tuning {
         defer_for: None,
         ticks: TickLayout::Everywhere,
         delivery_attempts: Capacity::from_const(10),
+        deliveries: (Capacity::from_const(16), Duration::from_secs(30)),
         per_silo_stores: false,
         directory: Capacity::Unbounded,
         clock: Capacity::Unbounded,
@@ -4262,6 +4266,8 @@ impl Tuning {
         SiloConfig::builder()
             .response_timeout(RESPONSE_TIMEOUT)
             .delivery_attempts(self.delivery_attempts)
+            .deliveries_per_task(self.deliveries.0)
+            .spawn_timeout(Some(self.deliveries.1))
             .delivery_retry_every(Duration::from_millis(10))
             .delivery_retry_max(Duration::from_millis(40))
             .delivery_retry_jitter(false)
@@ -12047,6 +12053,9 @@ macro_rules! conformance_tests {
             calls_the_executor_has_no_room_for_are_answered_later,
             drains_return_although_the_executor_is_gone,
             drivers_queue_waiting_tasks_or_hand_them_back,
+            items_a_full_spawner_has_no_room_for_are_delivered_once,
+            items_offered_again_before_a_late_turn_are_heard_once,
+            items_for_unknown_types_offered_again_before_a_late_turn_are_heard_once,
         );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>

@@ -172,6 +172,12 @@ impl<S: Silo, I: GrainInterface> Cx<S, I> {
         self.persistence
     }
 
+    /// The instant the message this turn handles stops being worth
+    /// handling, if it has one.
+    pub(crate) const fn deadline(&self) -> Option<Duration> {
+        self.deadline
+    }
+
     /// The silo running the turn.
     #[must_use]
     pub const fn silo(&self) -> &'static S {

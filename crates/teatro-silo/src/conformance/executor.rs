@@ -18,26 +18,42 @@ use futures_util::future::select;
 use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt as _;
 use teatro::CallError;
+use teatro::GrainId;
+use teatro::runtime::Fingerprint;
+use teatro::system::Enlist;
+use teatro::system::StreamApi;
+use teatro::system::Subscribe;
+use teatro::system::SubscriberType;
 
 use super::Add;
 use super::CounterApi;
 use super::Harness;
+use super::Heard;
 use super::Kit;
 use super::LastReport;
 use super::Listen;
 use super::RESPONSE_TIMEOUT;
 use super::Role;
+use super::SpawnGate;
+use super::Steer;
 use super::Survey;
+use super::TickCounters;
+use super::TickLayout;
+use super::Ticks;
+use super::Tight;
+use super::Tuning;
 use super::advertised;
 use super::ask;
 use super::cluster;
 use super::count;
 use super::eventually;
+use super::steered_cluster;
 use super::tick;
 use crate::Binding;
 use crate::Capacity;
 use crate::Channels;
 use crate::Client;
+use crate::ClusterConfig;
 use crate::DrainConfig;
 use crate::HostConfig;
 use crate::LocalDriver;
@@ -52,6 +68,8 @@ const ROOM: usize = 4;
 const BURST: u32 = 40;
 
 type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
+
+type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 
 /// `B` with an executor that takes only a few tasks at a time.
 ///
@@ -338,4 +356,197 @@ pub async fn drivers_queue_waiting_tasks_or_hand_them_back<H: Harness>(_binding:
     let leaving = async move { drop(running) };
     let (offered, ()) = join(driver.offer(task(5)), leaving).await;
     assert!(offered.is_err(), "a runner that is gone took a task");
+}
+
+/// Where the test of a [`crowded`] cluster steers the spawner of `RIGHT`:
+/// each value on the first has it hold its next task, and each on the
+/// second lets a held one go.
+type Holding<B> = (Sender<B, ()>, Sender<B, ()>);
+
+/// The suite's cluster, its counters and tick grains on `RIGHT`, whose
+/// spawner has room for one task, delivers an item to one subscriber per
+/// task and waits `patience` for that room; counters `keys` listen to
+/// stream 21.
+async fn crowded<H: Harness>(
+    binding: H::Binding,
+    keys: core::ops::Range<u32>,
+    patience: Duration,
+) -> (
+    &'static Kit<H::Binding>,
+    Holding<H::Binding>,
+    Receiver<H::Binding, ()>,
+) {
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tuning = Tuning {
+        tight: Tight {
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        deliveries: (Capacity::ONE, patience),
+        ..Tuning::LOOSE
+    };
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release: released,
+    };
+    let (_left, right, _running) = steered_cluster::<H>(
+        binding,
+        (Role::Remote, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        (None, (None, None), None, None, Some(spawns)),
+    );
+    let client = Client::new(right);
+    for key in keys {
+        assert_eq!(
+            ask::<_, CounterApi, _>(client, key, Listen { stream: 21 }).await,
+            Ok(true)
+        );
+    }
+    (right, (holds, release), held)
+}
+
+/// An item for more subscribers than the spawner has room to start tasks
+/// for reaches each of them once: those whose task it does not take do not
+/// wait for it, nor have the item offered again to the others.
+pub async fn items_a_full_spawner_has_no_room_for_are_delivered_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let patience = Duration::from_millis(10);
+    let (right, (holds, release), _held) = crowded::<H>(binding.clone(), 100..106, patience).await;
+    let client = Client::new(right);
+    // The spawner starts the fanout's task and the one its subscribers'
+    // grain hands out, and holds the next.
+    for _task in 0..3 {
+        let _held = <H::Binding as Binding>::Channels::try_send(&holds, ());
+    }
+    for _task in 0..2 {
+        let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
+    }
+    tick(client, 21, 3).await;
+    let heard = || async {
+        let counts = join_all((100..106).map(|key| count(client, key))).await;
+        counts.into_iter().filter(|count| *count != Ok(0)).count()
+    };
+    assert!(
+        eventually(&binding, || async { heard().await == 4 }).await,
+        "{} heard while the spawner held one task and queued another",
+        heard().await
+    );
+    let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
+    assert!(
+        eventually(&binding, || async { heard().await == 6 }).await,
+        "{} of 6 heard",
+        heard().await
+    );
+    for key in 100..106 {
+        assert_eq!(count(client, key).await, Ok(3), "counter {key}");
+    }
+}
+
+/// An item offered again because the turn of the grain keeping the
+/// subscribers started only once the first offer's caller had given up,
+/// its activation waiting for the spawner, with the tick grains laid out as
+/// `ticks` says: the first offer expired, so each subscriber hears the item
+/// once.
+async fn offered_again_before_the_turn<H: Harness>(binding: H::Binding, ticks: TickLayout) {
+    let (_plan, plans) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (seen, mut offers) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let steer = Steer {
+        interface: Fingerprint::interface::<TickCounters>(),
+        plans,
+        seen,
+    };
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release: released,
+    };
+    let (left, right, _running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        ClusterConfig::default(),
+        Tuning {
+            ticks,
+            ..Tuning::LOOSE
+        },
+        (None, (None, None), Some(steer), None, Some(spawns)),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let listeners = 100..104;
+    for key in listeners.clone() {
+        assert_eq!(count(right, key).await, Ok(0));
+    }
+    let enlisted = left
+        .request_local(
+            &GrainId::<StreamApi<Ticks>>::new(21),
+            Enlist(SubscriberType::of::<Ticks, CounterApi, Heard>()),
+        )
+        .await;
+    assert_eq!(super::reply(enlisted.ok()).await, Ok(()));
+    // The spawner starts the task claiming the grain, and holds the
+    // activation.
+    for _task in 0..2 {
+        let _held = <H::Binding as Binding>::Channels::try_send(&holds, ());
+    }
+    let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
+    for key in listeners.clone() {
+        let subscribe = Subscribe {
+            subscriber: key,
+            context: key,
+        };
+        let subscribers = GrainId::<TickCounters>::new(21);
+        assert!(right.post_local(&subscribers, subscribe).await.is_ok());
+    }
+    for _task in 0..2 {
+        let held = <H::Binding as Binding>::Channels::recv(&mut held).await;
+        assert_eq!(held, Some(()), "the spawner never held the activation");
+    }
+    tick(left, 21, 3).await;
+    for _offer in 0..2 {
+        let offered = <H::Binding as Binding>::Channels::recv(&mut offers).await;
+        assert!(offered.is_some(), "the reader stopped");
+    }
+    let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
+    let all = |heard: u32| {
+        let listeners = listeners.clone();
+        async move {
+            let counts = join_all(listeners.map(|key| count(right, key))).await;
+            counts
+                .into_iter()
+                .all(|count| count.is_ok_and(|count| count >= heard))
+        }
+    };
+    assert!(eventually(&binding, || all(3)).await, "the item was lost");
+    // Whatever the first offer handed out was handed out before this item.
+    tick(left, 21, 100).await;
+    assert!(eventually(&binding, || all(103)).await, "an item was lost");
+    for key in listeners {
+        assert_eq!(count(right, key).await, Ok(103), "counter {key}");
+    }
+}
+
+/// An offer that expired before the turn it waited for hands nothing out,
+/// for a type the publishing silo knows.
+pub async fn items_offered_again_before_a_late_turn_are_heard_once<H: Harness>(
+    binding: H::Binding,
+) {
+    offered_again_before_the_turn::<H>(binding, TickLayout::SubscribersRight).await;
+}
+
+/// [`items_offered_again_before_a_late_turn_are_heard_once`], for a type the
+/// publishing silo does not know.
+pub async fn items_for_unknown_types_offered_again_before_a_late_turn_are_heard_once<H: Harness>(
+    binding: H::Binding,
+) {
+    offered_again_before_the_turn::<H>(binding, TickLayout::SubscribersUnknownLeft).await;
 }

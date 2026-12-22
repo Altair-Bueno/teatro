@@ -22,10 +22,16 @@ pub struct SiloConfig {
     /// the link answers, and settles the frame if it took it.
     #[builder(default = Duration::from_secs(30))]
     pub response_timeout: Duration,
-    /// How long a topic's fanout waits for room in the spawner's mailbox to
-    /// hand it a task that delivers an item to subscribers. When it lapses
-    /// the item is given up for those subscribers and a warning is logged;
-    /// `None` waits without limit.
+    /// How long the topic backend waits for room in the spawner's mailbox to
+    /// hand it a task that delivers an item; `None` waits without limit.
+    ///
+    /// When it lapses, a topic's fanout gives the item up for the
+    /// subscribers of that type and logs a warning. The grain keeping those
+    /// subscribers, which waits no longer than the fanout waits for its
+    /// reply, refuses the item instead, and is offered it again as
+    /// [`delivery_attempts`](Self::delivery_attempts) allows; once it handed
+    /// the item to one task, that task delivers what the spawner has no room
+    /// for itself.
     #[builder(required, default = Some(Duration::from_secs(30)))]
     pub spawn_timeout: Option<Duration>,
     /// How many activations of a virtual grain a request may be offered
@@ -61,8 +67,9 @@ pub struct SiloConfig {
     pub delivery_retry_jitter: bool,
     /// How many subscribers of one type the topic backend hands one item to
     /// from one task. An item for more subscribers is handed out by as many
-    /// tasks as it takes, which run in parallel where the binding allows;
-    /// every subscriber gets it at once either way. [`Capacity::Unbounded`]
+    /// tasks as it takes, which run in parallel where the binding allows and
+    /// the spawner has room for them; every subscriber gets it at once
+    /// either way. [`Capacity::Unbounded`]
     /// hands it to all of them from a single task.
     #[builder(default = Capacity::from_const(16))]
     pub deliveries_per_task: Capacity,

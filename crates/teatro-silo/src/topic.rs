@@ -19,6 +19,13 @@
 //! not: an attempt succeeds once its reply arrives. The attempts live in the
 //! memory of the silo making them.
 //!
+//! A [`Subscribers`] grain takes an item by handing it, for all its
+//! subscribers, to one task, which shares it out among more. It refuses an
+//! item only when no task took it, and an offer expires once the fanout
+//! that made it waits for the reply no more. So an item offered again
+//! repeats only when a task took it but the reply telling so got lost or
+//! came too late.
+//!
 //! Streams and subscribers are saved through the silo's stores like any other
 //! virtual grain, with or without a network, so subscriptions last as long as
 //! those stores keep them.
@@ -37,6 +44,8 @@ use core::time::Duration;
 
 use derive_where::derive_where;
 use futures_util::StreamExt as _;
+use futures_util::future::join;
+use futures_util::future::join_all;
 use futures_util::stream;
 use hashbrown::HashMap;
 use teatro::Activation as _;
@@ -449,7 +458,8 @@ macro_rules! flavor {
         [$($deliver:tt)*],
         [$($subscriber:tt)*],
         [$($spawn:tt)*],
-        [$($spawning:tt)*]
+        [$($spawning:tt)*],
+        [$($sharing:tt)*]
     ) => {
         impl<T: Topic, S: Silo> Fanout<T, S, $task> {
             /// Also know the subscribers of interface `J` that receive items
@@ -479,8 +489,13 @@ macro_rules! flavor {
                         let spreading = async move {
                             let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream);
                             insist(silo, || {
-                                let asked =
-                                    Client::new(silo).$request(&subscribers, Publish(item.clone()));
+                                let deadline = crate::delivery::$flavor::until(silo, None);
+                                let asked = crate::delivery::$flavor::call::<S, SubscribersApi<T, J, R>, _>(
+                                    silo,
+                                    Some(deadline),
+                                    subscribers.key().clone(),
+                                    Publish(item.clone()),
+                                );
                                 async move {
                                     match asked.await {
                                         Ok(awaiting) => awaiting.reply().await.is_ok(),
@@ -613,7 +628,7 @@ macro_rules! flavor {
                     match self.types.get(&subscribers.interface) {
                         Some(forward) => {
                             let forwarding = forward(silo, stream.clone(), item.clone());
-                            let _spawner_gone = $flavor::spawn(silo, forwarding).await.inspect_err(|_| {
+                            let _spawner_gone = $flavor::spawn(silo, silo.config().spawn_timeout, forwarding).await.inspect_err(|_| {
                                 #[cfg(feature = "tracing")]
                                 tracing::warn!(
                                     target: crate::trace::TOPIC,
@@ -643,7 +658,7 @@ macro_rules! flavor {
                         crate::trace::detached_to(silo, subscribers.interface, &stream, <Publish<T> as Message>::NAME),
                     );
                     let handing: $task = Box::pin(handing);
-                    let _spawner_gone = $flavor::spawn(silo, handing).await.inspect_err(|_| {
+                    let _spawner_gone = $flavor::spawn(silo, silo.config().spawn_timeout, handing).await.inspect_err(|_| {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(
                             target: crate::trace::TOPIC,
@@ -762,12 +777,28 @@ macro_rules! flavor {
                     );
                     Box::pin(deliveries)
                 };
+                let mut chunks = self
+                    .subscribers
+                    .chunks(per_task)
+                    .map(|subscribers| deliver(subscribers.to_vec(), item.clone()));
+                let first = chunks.next();
+                let others: Vec<$task> = chunks.collect();
+                let deadline = crate::delivery::$flavor::until(silo, cx.deadline());
                 async move {
-                    for subscribers in self.subscribers.chunks(per_task) {
-                        let task = deliver(subscribers.to_vec(), item.clone());
-                        $flavor::spawn(silo, task).await.map_err(|_spawner_gone| NoReply)?;
+                    let Some(first) = first else {
+                        return Ok(());
+                    };
+                    let task = if others.is_empty() {
+                        first
+                    } else {
+                        $flavor::share_out(silo, first, others)
+                    };
+                    let left = deadline.saturating_sub(silo.binding().now());
+                    if left.is_zero() {
+                        return Err(NoReply);
                     }
-                    Ok(())
+                    let patience = silo.config().spawn_timeout.map_or(left, |wait| wait.min(left));
+                    $flavor::spawn(silo, Some(patience), task).await.map_err(|_spawner_full| NoReply)
                 }
             }
         }
@@ -853,8 +884,31 @@ macro_rules! flavor {
             use crate::tuple::{Append, Prepend};
             use super::*;
 
+            /// The task that runs `first` and hands `others` to the silo's
+            /// spawner, running itself those the spawner does not take in
+            /// time, all at once: none of them waits for another.
+            pub(crate) fn share_out<S>(silo: &'static S, first: $task, others: Vec<$task>) -> $task
+            where
+                S: Route<SpawnApi<$task>>,
+                $($sharing)*
+            {
+                let sharing = join_all(others.into_iter().map(|task| async move {
+                    let timeout = silo.config().spawn_timeout;
+                    if let Err(task) = spawn(silo, timeout, task).await {
+                        task.await;
+                    }
+                }));
+                Box::pin(async move {
+                    join(first, sharing).await;
+                })
+            }
+
+            /// Hand `task` to the silo's spawner, waiting `timeout` for
+            /// room in its mailbox, or without limit when `None`. Hands
+            /// `task` back when there is none.
             pub(crate) fn spawn<S, F>(
                 silo: &'static S,
+                timeout: Option<Duration>,
                 task: F,
             ) -> impl Future<Output = Result<(), F>> $($send)*
             where
@@ -870,7 +924,6 @@ macro_rules! flavor {
                     let Some(spawner) = spawner else {
                         return Err(task);
                     };
-                    let timeout = silo.config().spawn_timeout;
                     crate::delivery::$flavor::offer_for(silo, spawner, timeout, task, |task| {
                         Envelope::internal((), Run(task).into()).into_mailbox()
                     })
@@ -1016,6 +1069,7 @@ flavor!(
     [],
     [],
     [],
+    [],
     []
 );
 
@@ -1105,6 +1159,13 @@ flavor!(
         crate::host::ChannelsOf<S>: crate::binding::SendChannels,
         Envelope<SpawnApi<F>, S, Mail<SpawnApi<F>, S>>: Send,
         crate::host::Mailbox<SpawnApi<F>, S, Mail<SpawnApi<F>, S>>: Send,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+    ],
+    [
+        S: Sync,
+        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
+        Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
+        crate::host::Mailbox<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
     ]
 );

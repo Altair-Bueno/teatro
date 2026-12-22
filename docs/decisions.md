@@ -46,6 +46,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **A one-way message nobody confirmed is handed back or reported lost, never sent again** (2026-12-22). It holds behind a proxy as well, where only a failed connect proves that a frame never arrived; see `fate_of` in teatro-tonic.
 - **No one-shot reply channel** (2026-12-22). It saves allocations but slows one-way sends to stored grains and breaks every binding. Its branch is `oneshot-followup`.
 - **Calls take no place and are refused at once by a full grain; one-way messages keep places** (2026-12-22). A refused call reaches its caller, but a refused one-way message would simply be lost.
+- **A topic item is handed out through one task** (2026-12-22). The grain keeping the subscribers either hands the whole item to one task, which shares it out, or refuses it, so offering it again repeats nothing. Rejected: a reply telling how far it got, since the subscribers may change between attempts.
 - **Refused calls get their own error, distinct from `NoReply`** (2026-12-22). A caller must know whether retrying is safe. Whatever is uncertain is `NoReply`; see `CallError`.
 - **Call ids are a counter in the `Calls` grain** (2026-12-22). They need only be unique per caller inside a trusted domain. Rejected: random, seed-derived or snowflake ids, which complicated minting.
 
