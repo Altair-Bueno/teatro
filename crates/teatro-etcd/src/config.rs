@@ -3,6 +3,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
+use etcd_client::ConnectOptions;
+
 /// Where the directory finds etcd and how it keeps the silo's lease there.
 ///
 /// The etcd lease outlives the silo's own lease from
@@ -124,6 +126,26 @@ pub struct EtcdConfig {
     /// up; at least once.
     #[builder(default = 3)]
     pub connect_attempts: u32,
+}
+
+impl EtcdConfig {
+    /// The options the directory connects to etcd with, for a client an
+    /// application opens itself on [`endpoints`](Self::endpoints), such as
+    /// that of a store in the same etcd.
+    ///
+    /// They cover [`connect_timeout`](Self::connect_timeout),
+    /// [`keep_alive_interval`](Self::keep_alive_interval),
+    /// [`keep_alive_timeout`](Self::keep_alive_timeout),
+    /// [`credentials`](Self::credentials) and, with the `tls` feature,
+    /// `tls`. As with the directory, a connection with no request or watch
+    /// open is not pinged.
+    ///
+    /// [`request_timeout`](Self::request_timeout) is not among them: the
+    /// application limits its own requests.
+    #[must_use]
+    pub fn connect_options(&self) -> ConnectOptions {
+        crate::directory::connect_options(self)
+    }
 }
 
 /// A user and password etcd authenticates the directory with.

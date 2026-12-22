@@ -234,6 +234,19 @@ pub(crate) mod tls {
         assert!(said.contains("UnknownIssuer"), "{said}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_applications_own_client_reaches_etcd_over_mutual_tls() {
+        let Some((server, trusted)) = Box::pin(guarded(&pki())).await else {
+            return;
+        };
+        let settings = config(server.endpoint(), Some(trusted));
+        let options = settings.connect_options();
+        let mut client = etcd_client::Client::connect(&settings.endpoints, Some(options))
+            .await
+            .unwrap();
+        client.put("own", "client", None).await.unwrap();
+    }
+
     /// A TLS handshake etcd never finishes holds requests up for no longer
     /// than connecting may take, even when it outlives the request that
     /// began it: the connection is then dropped, and the next request opens

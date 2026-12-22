@@ -207,7 +207,7 @@ fn split_record(record: &[u8]) -> Option<(i64, &[u8])> {
 }
 
 /// Idle connections are not pinged: etcd allows them one PING in two hours.
-fn connect_options(config: &EtcdConfig) -> ConnectOptions {
+pub(crate) fn connect_options(config: &EtcdConfig) -> ConnectOptions {
     let mut options = ConnectOptions::new()
         .with_connect_timeout(config.connect_timeout)
         .with_keep_alive(config.keep_alive_interval, config.keep_alive_timeout)
