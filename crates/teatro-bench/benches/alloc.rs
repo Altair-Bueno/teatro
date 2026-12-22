@@ -1,8 +1,8 @@
 //! Allocations per message of the main paths, counted by `dhat`: local
 //! request-reply and one-way delivery to virtual stored, pinned and stateless
-//! grains, a request-reply across the in-memory links of two silos, one
-//! topic publish to many subscribers, and starting, stopping and firing a
-//! timer.
+//! grains, a request-reply and one-way messages across the in-memory links
+//! of two silos, one topic publish to many subscribers, and starting,
+//! stopping and firing a timer.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 #![expect(clippy::print_stdout, reason = "the harness prints its table")]
@@ -18,8 +18,11 @@ use teatro::system::Start;
 use teatro::system::Stop;
 use teatro::system::TimerApi;
 use teatro_bench::BenchConfig;
+use teatro_bench::links::Bump;
 use teatro_bench::links::Links;
+use teatro_bench::links::TallyApi;
 use teatro_bench::links::bump;
+use teatro_bench::links::counted as settled;
 use teatro_bench::links::read as read_remote;
 use teatro_bench::local::PinnedApi;
 use teatro_bench::local::Poke;
@@ -274,6 +277,20 @@ fn remote(config: &BenchConfig, rows: &mut Vec<Row>) {
         "requests were lost"
     );
     rows.push(window.row("cluster_channels/remote/request_reply"));
+    let window = links.inside(async move {
+        counted(warmup, messages, |count| async move {
+            let first = read_remote(client, 1).await.0;
+            for _ in 0..count {
+                let sent = client.post(&GrainId::<TallyApi>::new(1), Bump(1)).await;
+                assert!(sent.is_ok(), "a one-way message came back");
+            }
+            let expected = first + u32::try_from(count).unwrap();
+            let every = Duration::from_millis(1);
+            settled(client, 1, expected, every, Duration::from_secs(10)).await;
+        })
+        .await
+    });
+    rows.push(window.row("cluster_channels/remote/one_way"));
 }
 
 async fn publish_all(
