@@ -4,7 +4,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## Delivery, drains and fences
 
-- **47. Waiting for a host belongs to drains only.** Step 1 of [design/drain.md](design/drain.md).
+- **47. Callers of a drained last host fail once it left the directory.** Step 1 of [design/drain.md](design/drain.md). **Needs a decision.**
 - **48. A drain must wait for its last turns' replies.** Step 2 of [design/drain.md](design/drain.md).
 - **61. Some refused calls are still reported as `NoReply`.** A call one silo sent on and the next declined, and the outcome of `call_into` once the call was taken, cannot say "refused": no `Kind` of frame carries it. Recommended: add one when the wire format next changes for another reason. **Waits:** another reason to change the wire format.
 - **49. A full ingress mailbox still holds calls.** A call is refused at once when the grain's mailbox is full, but waits until its deadline when the peer's `Ingress` mailbox is (`cluster/ingress.rs`). No scenario covers it.
