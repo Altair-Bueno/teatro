@@ -715,8 +715,9 @@ pub struct Running<S: Silo> {
 pub struct Drained {
     /// Whether the drain's [window](DrainConfig::window) passed first: it
     /// gave up what still waited for a retiring grain, and left the
-    /// activations still running, and the futures of
-    /// [`Boot::on_drain`] still pending, to the executor.
+    /// activations still running, the futures of [`Boot::on_drain`] still
+    /// pending, and the end of the silo's lease not yet confirmed by the
+    /// directory, to the executor.
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
@@ -792,9 +793,16 @@ impl<S: Silo> Running<S> {
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,
     /// it gives up what still waits for a retiring grain, stops waiting
-    /// for the futures of [`Boot::on_drain`], ends the lease, and returns
-    /// [cut short](Drained::cut_short). Dropping the future instead leaves
-    /// the activations retiring, and the lease not ended: the messages
+    /// for the futures of [`Boot::on_drain`], asks the directory to end
+    /// the lease, and returns [cut short](Drained::cut_short) without
+    /// waiting for the directory to answer: the silo keeps asking, while
+    /// the executor runs, for at most a lease
+    /// ([`ClusterConfig::lease`](crate::ClusterConfig::lease)). A lease the
+    /// directory never heard end, as while it does not answer, lapses on
+    /// its own, with the claims and advertisements it holds, a lease and a
+    /// renewal period ([`ClusterConfig::renew_every`](crate::ClusterConfig::renew_every))
+    /// after the directory last confirmed it. Dropping the future instead
+    /// leaves the activations retiring, and the lease not ended: the messages
     /// taken in for an activation that ends afterwards are given up, as at
     /// the window, but those the drain was already handing on are dropped
     /// with it, their callers getting no reply and one-way messages lost
@@ -832,7 +840,24 @@ impl<S: Silo> Running<S> {
             };
             let (retired, hooked) = join(join_all(retiring), hooks).await;
             let report = retired.into_iter().fold(hooked, Drained::and);
-            join_all(drained).await;
+            let leaving = pin!(join_all(drained));
+            let report = match until {
+                None => {
+                    leaving.await;
+                    report
+                }
+                Some(until) => {
+                    let left = until.saturating_sub(silo.binding().now());
+                    let lapsed = pin!(silo.binding().sleep(left));
+                    match select(leaving, lapsed).await {
+                        Either::Left(_) => report,
+                        Either::Right(_) => Drained {
+                            cut_short: true,
+                            ..report
+                        },
+                    }
+                }
+            };
             #[cfg(feature = "tracing")]
             if report.is_clean() {
                 tracing::info!(target: crate::trace::CLUSTER, "silo drained");

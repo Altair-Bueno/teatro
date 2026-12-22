@@ -9886,6 +9886,7 @@ macro_rules! conformance_tests {
             drains_of_the_last_host_give_parked_messages_up_together,
             stale_locations_are_forwarded,
             drained_silos_withdraw_their_advertisements,
+            drains_cut_short_during_a_directory_outage_leave_once_it_answers,
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
             silos_whose_renewals_hang_fence_in_time,
@@ -9988,7 +9989,7 @@ macro_rules! conformance_tests {
             calls_refused_while_the_spawner_is_full_are_answered =>
                 "open: a refused call's answer goes through the spawner, which drops it when full",
             timers_whose_hand_over_waits_past_the_window_still_fire =>
-                "open: a drain cut short while the directory is out leaves the other silo unable to reach the grain at all (inferred: the drained silo could neither withdraw its advertisements nor leave), so whether the Due given up at the window is ever sent again cannot be seen (drain lane D3, reminder lane 4)",
+                "open: the Due a drain gives up at its window is never sent again, so the timer never fires (reminder lane 4)",
             timers_of_many_grains_move_through_a_narrow_directory =>
                 "open: on embassy a Due among a burst that meets full views of the directory is lost and never sent again (reminder lane 4)",
             timers_moved_onto_a_full_clock_still_fire =>
@@ -10005,8 +10006,6 @@ macro_rules! conformance_tests {
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
             replayed_frames_run_once =>
                 "open: a frame sent twice runs twice (router lane 4: a replay window at the border)",
-            drains_cut_short_during_a_directory_outage_leave_once_it_answers =>
-                "open: a drain waits for its silo to leave the directory past its window, up to a whole lease, and never retries withdrawing its advertisements (drain lane D3)",
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns =>
                 "open: an outcome for a grain retiring from a draining silo waits for the activation to end and is then sent on by the task that received it, which the drain does not wait for; on embassy the links are cut first and the outcome arrives only once the calling silo sends it again, past the response timeout (drain lane D3)",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
