@@ -2,12 +2,12 @@ use core::future::Future;
 use core::time::Duration;
 
 use teatro_core::Activation;
+use teatro_core::CallError;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
 use teatro_core::InterfaceId;
 use teatro_core::Interfaces;
 use teatro_core::Message;
-use teatro_core::NoReply;
 use teatro_core::SiloOnly;
 use teatro_core::Undelivered;
 use teatro_core::runtime::Decodes;
@@ -137,7 +137,7 @@ pub trait LocalSetReminder<G: Interfaces>: Activation<Interface = G::Interface> 
         name: ReminderName,
         schedule: Schedule,
         msg: M,
-    ) -> impl Future<Output = Result<(), NoReply>>
+    ) -> impl Future<Output = Result<(), CallError>>
     where
         M: Message,
         G::Implements: Pick<M, N, Interface: Decodes<M>>,
@@ -153,7 +153,7 @@ pub trait SetReminder<G: Interfaces>: Activation<Interface = G::Interface> {
         name: ReminderName,
         schedule: Schedule,
         msg: M,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send
+    ) -> impl Future<Output = Result<(), CallError>> + Send
     where
         M: Message,
         G::Implements: Pick<M, N, Interface: Decodes<M>>,

@@ -5,9 +5,9 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Accepts;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::runtime::Decodes;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
@@ -484,7 +484,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     }
 }
 
-pub(crate) async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+pub(crate) async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -492,7 +492,7 @@ where
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 

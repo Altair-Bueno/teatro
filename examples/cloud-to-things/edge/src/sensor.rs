@@ -19,7 +19,6 @@ use teatro::LocalHandle;
 use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
 use teatro::LocalQuery;
-use teatro::NoReply;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Virtual;
@@ -68,7 +67,7 @@ where
     let start = Start::new(Duration::ZERO, Some(every), Sample.into());
     cx.call_local(&timer, start)
         .await
-        .map_err(|NoReply| DeviceError::Unavailable)
+        .map_err(|_unanswered| DeviceError::Unavailable)
 }
 
 impl<C> LocalHandle<StartSampling, C> for Sensor
@@ -94,7 +93,7 @@ where
         let timer = (cx.id().clone(), SAMPLE_TIMER);
         cx.call_local(&timer, Stop)
             .await
-            .map_err(|NoReply| DeviceError::Unavailable)?;
+            .map_err(|_unanswered| DeviceError::Unavailable)?;
         self.every = None;
         Ok(())
     }

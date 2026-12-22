@@ -40,10 +40,10 @@ use core::net::Ipv4Addr;
 use core::net::SocketAddr;
 
 use teatro::Accepts;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
-use teatro::NoReply;
 use teatro_etcd::EtcdConfig;
 use teatro_silo::Awaits;
 use teatro_silo::Client;
@@ -159,7 +159,7 @@ impl From<teatro_silo::Refused> for StartError {
 /// # Errors
 ///
 /// When no silo took the message, or no reply came.
-pub async fn ask<I, M, S>(client: Client<S>, key: I::Key, msg: M) -> Result<M::Reply, NoReply>
+pub async fn ask<I, M, S>(client: Client<S>, key: I::Key, msg: M) -> Result<M::Reply, CallError>
 where
     S: Route<I>,
     I: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, I, M> + Awaits<S, I, M>>,
@@ -168,7 +168,7 @@ where
     client
         .request_local(&GrainId::<I>::new(key), msg)
         .await
-        .map_err(|_undelivered| NoReply)?
+        .map_err(|_undelivered| CallError::Refused)?
         .reply()
         .await
 }

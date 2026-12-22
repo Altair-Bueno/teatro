@@ -27,6 +27,7 @@ use core::time::Duration;
 use teatro::Accepts;
 use teatro::Activated;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Interfaces;
@@ -34,7 +35,6 @@ use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
@@ -109,7 +109,7 @@ pub trait BellApi {
     fn listen() -> Struck;
     /// Suite message `kit.bell.ring`: the bell strikes itself with `n`
     /// after `due`, then every `period`, on the timer called `ring`.
-    fn ring(due: Duration, period: Option<Duration>, n: u32) -> Result<(), NoReply>;
+    fn ring(due: Duration, period: Option<Duration>, n: u32) -> Result<(), CallError>;
     /// Suite message `kit.bell.struck_at`: when, on the binding's clock,
     /// the bell took its last strike.
     fn struck_at() -> Option<Duration>;
@@ -237,7 +237,7 @@ impl<C: LocalSetTimer<Self>> LocalHandle<Ring, C> for Bell {
         &mut self,
         Ring { due, period, n }: Ring,
         cx: &mut C,
-    ) -> Result<Result<(), NoReply>, Infallible> {
+    ) -> Result<Result<(), CallError>, Infallible> {
         let strike = Strike { n };
         Ok(match period {
             Some(period) => cx.every("ring", due, period, strike).await,
@@ -492,7 +492,7 @@ impl<B: Binding> Tower<B> {
         bell: u32,
         name: &'static str,
         msg: M,
-    ) -> Result<(), NoReply>
+    ) -> Result<(), CallError>
     where
         M: Message<Reply = ()>,
         TimerApi<BellApi, BellMail>: Accepts<M>,
@@ -500,7 +500,7 @@ impl<B: Binding> Tower<B> {
         let timer = GrainId::<TimerApi<BellApi, BellMail>>::new((GrainId::new(bell), name));
         match Client::new(self).request_local(&timer, msg).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(NoReply),
+            Err(_) => Err(CallError::Refused),
         }
     }
 
@@ -515,7 +515,7 @@ impl<B: Binding> Tower<B> {
         let table = GrainId::<StoreApi<BellReminders>>::new(GrainId::new(bell));
         let loaded = match Client::new(self).request_local(&table, Load::new()).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(NoReply),
+            Err(_) => Err(CallError::Refused),
         };
         assert!(loaded.is_ok(), "the reminder grains' store did not answer");
         loaded.ok().flatten().map(|(_, tag)| tag)
@@ -533,7 +533,7 @@ impl<B: Binding> Tower<B> {
         let clock = GrainId::<ClockApi<Local>>::new(());
         let slots = match Client::new(self).request_local(&clock, Slots).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(NoReply),
+            Err(_) => Err(CallError::Refused),
         };
         assert!(slots.is_ok(), "the clock did not answer");
         slots.unwrap_or_default()
@@ -577,7 +577,7 @@ impl<B: Binding> Tower<B> {
         self.timer(bell, name, Start::new(due, None, mail)).await;
     }
 
-    async fn ask<M>(&'static self, bell: u32, msg: M) -> Result<M::Reply, NoReply>
+    async fn ask<M>(&'static self, bell: u32, msg: M) -> Result<M::Reply, CallError>
     where
         M: Message<Reply: Send>,
         BellApi: Accepts<M> + Decodes<M>,
@@ -587,7 +587,7 @@ impl<B: Binding> Tower<B> {
             .await
         {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(NoReply),
+            Err(_) => Err(CallError::Refused),
         }
     }
 
@@ -851,7 +851,7 @@ pub async fn full_clocks_refuse_timers_and_keep_nothing<H: TimerHarness>(binding
     let near = |n| Start::new(PERIOD, None, Bell::mail(Strike { n }));
     assert_eq!(
         silo.try_timer(3, "near", near(1)).await,
-        Err(NoReply),
+        Err(CallError::NoReply),
         "a full clock took a grain more"
     );
     assert!(!silo.stored(3).await, "the refused timer was stored");

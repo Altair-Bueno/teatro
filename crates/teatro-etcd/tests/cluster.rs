@@ -19,6 +19,7 @@ use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Activated;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
@@ -654,7 +655,7 @@ async fn pair_on(
     )
 }
 
-async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -662,11 +663,11 @@ where
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 
-async fn directory<M>(client: Client<Pool>, msg: M) -> Result<M::Reply, NoReply>
+async fn directory<M>(client: Client<Pool>, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send> + Send,
     Dir: Accepts<M>,
@@ -674,7 +675,7 @@ where
     let awaiting = client
         .request(&GrainId::<Dir>::new(()), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 
@@ -983,7 +984,7 @@ async fn claims_through(etcd: &mut etcd_client::Client, cluster: &str) -> usize 
         .len()
 }
 
-async fn takes_over(right: Client<Pool>) -> Result<u32, NoReply> {
+async fn takes_over(right: Client<Pool>) -> Result<u32, CallError> {
     let started = Instant::now();
     loop {
         let bumped = ask(right, 9, Bump { by: 1 }).await;

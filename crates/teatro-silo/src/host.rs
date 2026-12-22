@@ -14,6 +14,7 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
 use hashbrown::HashMap;
+use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
@@ -44,10 +45,10 @@ pub struct Reply(pub(crate) Box<dyn Any + Send>);
 
 pub(crate) type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
 /// Sending end of the channel carrying a reply back to its caller.
-pub type ReplySender<S> = <ChannelsOf<S> as Channels>::Sender<Result<Reply, NoReply>>;
+pub type ReplySender<S> = <ChannelsOf<S> as Channels>::Sender<Result<Reply, CallError>>;
 
 /// Receiving end of the channel carrying a reply back to its caller.
-pub type ReplyReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Result<Reply, NoReply>>;
+pub type ReplyReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Result<Reply, CallError>>;
 
 /// Sending end of a grain's mailbox, carrying requests `R`.
 pub type Mailbox<I, S, R = <I as GrainInterface>::Request> =
@@ -102,16 +103,17 @@ enum Outcome<S: Silo> {
 
 impl<S: Silo> Outcome<S> {
     fn deliver(self, outcome: Result<Reply, NoReply>) {
+        let awaited = |NoReply| CallError::NoReply;
         match self {
             Self::Ignore => {}
             Self::Await(sender, _) => {
-                let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
+                let _gone = ChannelsOf::<S>::try_send(&sender, outcome.map_err(awaited));
             }
             Self::Board(sender, silo, peer) => {
                 if !crate::delivery::took(&outcome) {
                     crate::delivery::give_back(silo, peer);
                 }
-                let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
+                let _gone = ChannelsOf::<S>::try_send(&sender, outcome.map_err(awaited));
             }
             Self::Continue(silo, next) => next.proceed(silo, outcome),
         }

@@ -9,13 +9,15 @@ use crate::binding::Capacity;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct SiloConfig {
     /// How long an awaited reply may take before it resolves to
-    /// [`NoReply`](teatro::NoReply), and how long a sender waits for room
-    /// in a full mailbox before the message is handed back undelivered.
+    /// [`CallError::NoReply`](teatro::CallError::NoReply), and how long a
+    /// sender waits for room in a full mailbox before the message is handed
+    /// back undelivered.
     ///
     /// It also bounds how long a sender waits for the link to another silo
     /// to answer whether it took a frame. A message whose link has not
-    /// answered by then is handed back and never sent again, but the link
-    /// may still deliver it: handed back then means "not confirmed". Its
+    /// answered by then is never sent again, but the link may still deliver
+    /// it: a call gets no reply, and a one-way message is handed back, which
+    /// then means "not confirmed". Its
     /// place among the requests on their way to that silo comes back once
     /// the link answers, and settles the frame if it took it.
     #[builder(default = Duration::from_secs(30))]

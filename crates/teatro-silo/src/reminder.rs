@@ -6,11 +6,11 @@
 use core::future::Future;
 
 use teatro::Activation as _;
+use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Interfaces;
 use teatro::LocalOnSilo;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::OnSilo;
 use teatro::Undelivered;
 use teatro::runtime::Decodes;
@@ -68,7 +68,7 @@ macro_rules! flavor {
                 name: ReminderName,
                 schedule: Schedule,
                 msg: M,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)*
+            ) -> impl Future<Output = Result<(), CallError>> $($send)*
             where
                 M: Message,
                 G::Implements: Pick<M, N, Interface: Decodes<M>>,
@@ -77,7 +77,7 @@ macro_rules! flavor {
                 let register = register_mail::<S, G>(self.silo(), schedule, &G::mail(msg));
                 let reminder = (self.id().clone(), name);
                 async move {
-                    let register = register.ok_or(NoReply)?;
+                    let register = register.ok_or(CallError::Refused)?;
                     $on_silo::<ReminderApi<I, BufferOf<S>>, _>::call_local(self, &reminder, register).await
                 }
             }

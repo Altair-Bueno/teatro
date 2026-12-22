@@ -7,13 +7,13 @@ use core::future::ready;
 use core::time::Duration;
 
 use hashbrown::HashMap;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::Pinned;
 use teatro::SiloOnly;
 
@@ -89,15 +89,15 @@ impl<S: Silo> fmt::Debug for Expect<S> {
     }
 }
 
-/// The reply to call `id` arrived: its encoding, or `None` when the call
-/// produced none.
+/// What became of call `id`: the encoding of its reply, or why it has
+/// none.
 #[derive(Debug, Message)]
 #[message(name = "_teatro.calls.answer", reply = (), bounds(B: 'static))]
 pub struct Answer<B> {
     /// Correlation id of the call.
     pub id: u64,
-    /// The encoded reply.
-    pub reply: Option<B>,
+    /// The encoded reply, or why there is none.
+    pub reply: Result<B, CallError>,
 }
 
 /// Call `id` never left: stop waiting for it.
@@ -334,11 +334,11 @@ impl<S: Silo> Calls<S> {
         let Some(pending) = self.pending.remove(&id) else {
             return;
         };
-        let outcome = silo
-            .network()
-            .zip(reply)
-            .and_then(|(network, reply)| (pending.decode)(&network.codec, reply.as_ref()))
-            .ok_or(NoReply);
+        let outcome = reply.and_then(|reply| {
+            silo.network()
+                .and_then(|network| (pending.decode)(&network.codec, reply.as_ref()))
+                .ok_or(CallError::NoReply)
+        });
         let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, outcome);
     }
 

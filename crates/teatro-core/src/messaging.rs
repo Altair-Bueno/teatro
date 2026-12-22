@@ -42,8 +42,12 @@ impl<M> fmt::Display for Undelivered<M> {
 
 impl<M: fmt::Debug> Error for Undelivered<M> {}
 
-/// A call that produced no reply: the target turn failed, or the reply could
-/// not travel back.
+/// A call that got no reply: the target turn failed, the reply could not
+/// travel back, or nobody knows whether the turn ran.
+///
+/// It is also what a turn fails with when a call it depended on did, for
+/// whatever reason: that turn did start, so whoever called it must not take
+/// it for [refused](CallError::Refused).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NoReply;
 
@@ -54,6 +58,44 @@ impl fmt::Display for NoReply {
 }
 
 impl Error for NoReply {}
+
+impl From<CallError> for NoReply {
+    fn from(_: CallError) -> Self {
+        Self
+    }
+}
+
+/// Why a call has no reply: whether it may have run decides whether its
+/// caller can make it again without running it twice.
+///
+/// Both cases mean the same wherever the grain lives. A call its own silo
+/// cannot take comes back at once as [`Undelivered`], with its message; one
+/// that already left, encoded, for a grain on another silo is reported
+/// refused here, without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallError {
+    /// The call never reached its grain's mailbox and never will: its turn
+    /// did not start, so making the call again cannot run it twice. The
+    /// grain had no room for it, for example.
+    Refused,
+    /// The call got no reply, and may have run: its turn failed, its reply
+    /// was lost or late, or nobody knows whether it reached its grain. It
+    /// is also what a call gets that expired in its grain's mailbox, or
+    /// whose silo cannot tell for certain that it was refused. Only a
+    /// message that may be handled twice is safe to send again.
+    NoReply,
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Refused => "call refused",
+            Self::NoReply => "no reply",
+        })
+    }
+}
+
+impl Error for CallError {}
 
 /// Capability: send message `M` one way to grains of interface `I`.
 ///
@@ -84,14 +126,19 @@ pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Messag
 /// Awaiting the returned [`Pending`](LocalCaller::Pending) waits for the
 /// reply inside the current turn; dropping it ignores the reply. A reply is
 /// only sent once the target turn has been saved, and a reply that does not
-/// arrive within the runtime's response timeout becomes [`NoReply`].
+/// arrive within the runtime's response timeout becomes
+/// [`CallError::NoReply`].
+///
+/// A call handed back as [`Undelivered`] never left and never runs, and
+/// neither does one whose reply resolves to [`CallError::Refused`], as when
+/// a grain on another silo had no room for it: both are safe to make again.
 ///
 /// Awaiting replies belongs in stateless grains and clients. A stateful grain
 /// that awaits a call which cycles back to it waits for the whole timeout;
 /// see the crate documentation on call cycles, and prefer [`LocalCallInto`].
 pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
     /// Future resolving to the reply.
-    type Pending: Future<Output = Result<M::Reply, NoReply>>;
+    type Pending: Future<Output = Result<M::Reply, CallError>>;
 
     /// Hand `msg` to the framework with a reply-to address.
     fn call(
@@ -104,7 +151,7 @@ pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Mess
 /// [`LocalCaller`] for work-stealing executors.
 pub trait Caller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
     /// Future resolving to the reply.
-    type Pending: Future<Output = Result<M::Reply, NoReply>> + Send;
+    type Pending: Future<Output = Result<M::Reply, CallError>> + Send;
 
     /// Hand `msg` to the framework with a reply-to address.
     fn call(
@@ -133,7 +180,9 @@ pub trait Outcome<M: Message>: Message + From<(Self::Context, Result<M::Reply, N
 /// Nothing waits inside the caller's turn, so the call survives the caller
 /// being deactivated or moved, and suits durable queues where a reply may
 /// take hours. Failure arrives too, as `R` built from `Err(NoReply)` with the
-/// same context.
+/// same context: a call that could not be taken at all comes back as
+/// [`Undelivered`] instead, and one taken and then refused is not told apart
+/// from one that ran.
 pub trait LocalCallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,

@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activated;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -269,7 +270,7 @@ pub async fn advertised(client: Client<Pool>, config: &BenchConfig) -> bool {
             .await
         {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(NoReply),
+            Err(_) => Err(CallError::Refused),
         };
         if matches!(found, Ok(Some(_))) {
             return true;

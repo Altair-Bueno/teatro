@@ -41,6 +41,7 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
@@ -416,7 +417,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Arm, Cx<Kit<B>, CounterApi>> for Count
     ) -> Result<(), ()> {
         LocalSetTimer::<Self>::after(cx, "chime", due, Chime { n: 2 })
             .await
-            .map_err(|NoReply| ())
+            .map_err(|_unset| ())
     }
 }
 
@@ -793,7 +794,7 @@ impl<B: Binding + SpawnLocal> LocalQuery<Total, Cx<Kit<B>, WorkerApi>> for Reade
         let pending = LocalCaller::call(cx, &counter, Get)
             .await
             .map_err(|_| NoReply)?;
-        pending.await
+        Ok(pending.await?)
     }
 }
 
@@ -1545,7 +1546,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
     }
 }
 
-async fn ask<B, I, M>(client: Client<Kit<B>>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<B, I, M>(client: Client<Kit<B>>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     B: Binding,
     Kit<B>: Route<I>,
@@ -1555,11 +1556,11 @@ where
 {
     match client.request_local(&GrainId::<I>::new(key), msg).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     }
 }
 
-async fn count<B: Binding>(client: Client<Kit<B>>, key: u32) -> Result<u32, NoReply> {
+async fn count<B: Binding>(client: Client<Kit<B>>, key: u32) -> Result<u32, CallError> {
     ask::<B, CounterApi, _>(client, key, Get).await
 }
 
@@ -1591,7 +1592,10 @@ pub async fn retired_grains_reload_their_saved_state<B: Binding + SpawnLocal>(bi
 pub async fn failed_write_turns_are_saved_without_a_reply<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
     let client = Client::new(silo);
-    assert_eq!(ask::<B, CounterApi, _>(client, 1, Fail).await, Err(NoReply));
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, 1, Fail).await,
+        Err(CallError::NoReply)
+    );
     assert_eq!(count(client, 1).await, Ok(1000));
     silo.binding().sleep(Duration::from_millis(200)).await;
     assert_eq!(count(client, 1).await, Ok(1000));
@@ -1638,11 +1642,9 @@ pub async fn skipped_saves_of_new_grains_stay_new<B: Binding + SpawnLocal>(bindi
 /// A grain whose stored value cannot be read is never activated.
 pub async fn unreadable_grains_are_never_activated<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
-    assert_eq!(
-        ask::<B, CounterApi, _>(client, UNREADABLE, Add(1)).await,
-        Err(NoReply)
-    );
-    assert_eq!(count(client, UNREADABLE).await, Err(NoReply));
+    let added = ask::<B, CounterApi, _>(client, UNREADABLE, Add(1)).await;
+    assert!(added.is_err(), "{added:?}");
+    assert!(count(client, UNREADABLE).await.is_err());
 }
 
 /// A write that cannot be saved is not answered, and the next request
@@ -1651,7 +1653,7 @@ pub async fn conflicting_saves_discard_the_turn<B: Binding + SpawnLocal>(binding
     let client = Client::new(Kit::start(binding, None));
     assert_eq!(
         ask::<B, CounterApi, _>(client, CONFLICTING, Add(1)).await,
-        Err(NoReply)
+        Err(CallError::NoReply)
     );
     assert_eq!(count(client, CONFLICTING).await, Ok(0));
 }
@@ -1791,11 +1793,11 @@ pub async fn pool_members_outlast_failed_turns<B: Binding + SpawnLocal>(binding:
     let client = Client::new(Kit::start(binding, None));
     assert_eq!(
         ask::<B, PoolApi, _>(client, POOL, Refuse).await,
-        Err(NoReply)
+        Err(CallError::NoReply)
     );
     assert_eq!(
         ask::<B, PoolApi, _>(client, POOL, Refuse).await,
-        Err(NoReply)
+        Err(CallError::NoReply)
     );
     assert_eq!(ask::<B, PoolApi, _>(client, POOL, Count).await, Ok(3));
 }
@@ -1806,7 +1808,7 @@ pub async fn pools_start_members_again_after_failed_starts<B: Binding + SpawnLoc
     let client = Client::new(Kit::start(binding, None));
     let ping = || ask::<B, FlakyPoolApi, _>(client, POOL, Ping);
     for _ in 0..=MEMBERS.get() {
-        assert_eq!(ping().await, Err(NoReply));
+        assert_eq!(ping().await, Err(CallError::NoReply));
     }
     assert_eq!(ask::<B, CounterApi, _>(client, SWITCH, Add(1)).await, Ok(1));
     assert_eq!(ping().await, Ok(()));
@@ -1830,7 +1832,7 @@ pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding
     };
     let (busy, expiring) = join(busy, expiring).await;
     assert_eq!(busy, Ok(()));
-    assert_eq!(expiring, Err(NoReply));
+    assert_eq!(expiring, Err(CallError::NoReply));
     assert_eq!(count(client, 1).await, Ok(0));
 }
 
@@ -1847,7 +1849,7 @@ pub async fn replies_time_out<B: Binding + SpawnLocal>(binding: B) {
         },
     )
     .await;
-    assert_eq!(reply, Err(NoReply));
+    assert_eq!(reply, Err(CallError::NoReply));
     assert!(silo.binding().now().saturating_sub(started) < RESPONSE_TIMEOUT * 2);
 }
 
@@ -1896,7 +1898,7 @@ async fn tick<B: Binding>(client: Client<Kit<B>>, stream: u32, item: u32) {
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     };
     assert_eq!(published, Ok(()), "the item was refused");
 }
@@ -2001,7 +2003,7 @@ pub async fn stateless_workers_only_read<B: Binding + SpawnLocal>(binding: B) {
     assert_eq!(ask::<B, WorkerApi, _>(client, 3, Total).await, Ok(9));
     assert_eq!(
         ask::<B, WorkerApi, _>(client, 3, Mutate).await,
-        Err(NoReply)
+        Err(CallError::NoReply)
     );
 }
 
@@ -2071,7 +2073,7 @@ pub async fn full_mailboxes_make_senders_wait<B: Binding + SpawnLocal>(binding: 
     };
     let client = Client::new(Kit::build(binding, None, tight));
     let burst = join_all((0..BURST).map(|_| ask::<B, CounterApi, _>(client, 1, Add(1))));
-    let replies: Vec<Result<u32, NoReply>> = burst.await;
+    let replies: Vec<Result<u32, CallError>> = burst.await;
     assert!(replies.iter().all(Result::is_ok), "{replies:?}");
     let mut counts: Vec<u32> = replies.into_iter().flatten().collect();
     counts.sort_unstable();
@@ -2181,7 +2183,7 @@ pub async fn abandoned_activations_end_under_load<B: Binding + SpawnLocal>(bindi
     let client = Client::new(Kit::build(binding, None, tight));
     let flood = join_all((0..10).map(|_| ask::<B, CounterApi, _>(client, UNREADABLE, Add(1))));
     for reply in flood.await {
-        assert_eq!(reply, Err(NoReply));
+        assert!(reply.is_err(), "{reply:?}");
     }
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
 }
@@ -2408,7 +2410,7 @@ pub async fn failed_clears_are_reported_like_failed_saves<B: Binding + SpawnLoca
     );
     assert_eq!(
         ask::<B, CounterApi, _>(client, UNCLEARABLE, Erase).await,
-        Err(NoReply)
+        Err(CallError::NoReply)
     );
     assert_eq!(stored(client, UNCLEARABLE).await, Some(1));
     assert_eq!(
@@ -2532,11 +2534,11 @@ pub async fn drained_grains_refuse_requests<B: Binding + SpawnLocal>(binding: B)
     drain_fully(&running).await;
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Add(1)).await,
-        Err(NoReply)
+        Err(CallError::Refused)
     );
     assert_eq!(
         ask::<B, CounterApi, _>(client, 2, Add(1)).await,
-        Err(NoReply)
+        Err(CallError::Refused)
     );
     assert_eq!(stored(client, 1).await, Some(1));
     assert_eq!(stored(client, 2).await, None);
@@ -3630,7 +3632,7 @@ duplicate! {
                 if on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me)).await? {
                     pending::<()>().await;
                 }
-                on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await
+                on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from)
             }
         }
     }
@@ -3645,7 +3647,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 
@@ -3659,7 +3661,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 
@@ -3673,7 +3675,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 
@@ -3687,7 +3689,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 
@@ -3701,7 +3703,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 }
@@ -4609,7 +4611,10 @@ pub async fn failed_turns_on_other_silos_answer_no_reply<H: Harness>(binding: H:
     let left = Client::new(left);
     advertised(&binding, left).await;
     let asked = binding.now();
-    assert_eq!(ask::<_, CounterApi, _>(left, 4, Fail).await, Err(NoReply));
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, 4, Fail).await,
+        Err(CallError::NoReply)
+    );
     assert!(binding.now().saturating_sub(asked) < RESPONSE_TIMEOUT);
 }
 
@@ -5022,7 +5027,7 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
-    assert_eq!(added, Err(NoReply));
+    assert_eq!(added, Err(CallError::NoReply));
     assert!(
         waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
         "the sender gave up after {waited:?}"
@@ -5361,7 +5366,7 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
-    assert_eq!(added, Err(NoReply));
+    assert_eq!(added, Err(CallError::NoReply));
     assert!(
         waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
         "the caller gave up after {waited:?}"
@@ -5388,7 +5393,7 @@ pub async fn new_callers_of_a_drained_last_host_fail_only_at_the_deadline<H: Har
     let sent = binding.now();
     let added = ask::<_, CounterApi, _>(left, key, Add(1)).await;
     let waited = binding.now().saturating_sub(sent);
-    assert_eq!(added, Err(NoReply));
+    assert_eq!(added, Err(CallError::Refused));
     assert!(
         waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
         "the caller gave up after {waited:?}"
@@ -5729,7 +5734,7 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
     );
     assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
     assert!(posted, "the one-way message was refused at once");
-    assert_eq!(asked, Err(NoReply));
+    assert_eq!(asked, Err(CallError::NoReply));
     assert!(
         answered < WINDOW * 2,
         "the caller waited {answered:?} for its answer"
@@ -5834,7 +5839,7 @@ pub async fn drains_dropped_early_lose_nothing_unseen<H: Harness>(binding: H::Bi
 }
 
 /// Ask the suite's directory, as [`LEFT`], with `msg`.
-async fn directory<B, M>(client: Client<Kit<B>>, msg: M) -> Result<M::Reply, NoReply>
+async fn directory<B, M>(client: Client<Kit<B>>, msg: M) -> Result<M::Reply, CallError>
 where
     B: Binding,
     M: Message<Reply: Send>,
@@ -5845,7 +5850,7 @@ where
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     }
 }
 
@@ -5887,7 +5892,7 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
     assert_eq!(claimed, Ok(Ok(())));
     assert_eq!(
         ask::<_, CounterApi, _>(left, 11, Add(1)).await,
-        Err(NoReply)
+        Err(CallError::NoReply)
     );
     assert!(eventually(&binding, || async { count(right, LOST).await == Ok(1) }).await);
 }
@@ -5900,7 +5905,7 @@ async fn claim_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32)
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     };
     assert_eq!(claimed, Ok(Ok(())));
 }
@@ -5985,7 +5990,7 @@ where
     let timer = GrainId::<CounterTimers>::new((GrainId::new(key), name));
     let reply = match client.request_local(&timer, msg).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     };
     assert_eq!(reply, Ok(()), "the timer grain did not answer");
 }
@@ -6235,18 +6240,18 @@ async fn reminders_stored<B: Binding>(client: Client<Kit<B>>, key: u32) -> bool 
     let table = GrainId::<StoreApi<Reminders<CounterApi, CounterMail>>>::new(GrainId::new(key));
     let loaded = match client.request_local(&table, Load::new()).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     };
     assert!(loaded.is_ok(), "the reminder grains' store did not answer");
     loaded.is_ok_and(|loaded| loaded.is_some())
 }
 
 /// How many grains the clock of the silo of `client` holds an entry for.
-async fn clock_slots<B: Binding>(client: Client<Kit<B>>) -> Result<usize, NoReply> {
+async fn clock_slots<B: Binding>(client: Client<Kit<B>>) -> Result<usize, CallError> {
     let clock = GrainId::<ClockApi<Local>>::new(());
     match client.request_local(&clock, Slots).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     }
 }
 
@@ -6393,11 +6398,11 @@ pub async fn timers_whose_due_finds_their_silo_drained_still_fire<H: Harness>(bi
 }
 
 /// Whether the sleeper task of the clock of the silo of `client` runs.
-async fn clock_sleeping<B: Binding>(client: Client<Kit<B>>) -> Result<bool, NoReply> {
+async fn clock_sleeping<B: Binding>(client: Client<Kit<B>>) -> Result<bool, CallError> {
     let clock = GrainId::<ClockApi<Local>>::new(());
     match client.request_local(&clock, Sleeping).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     }
 }
 
@@ -6827,14 +6832,14 @@ pub async fn stops_refused_by_a_busy_reminder_grain_elsewhere_answer_no_reply<H:
         let asked = binding.now();
         let stopped = match right.request_local(&timer, Stop).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(NoReply),
+            Err(_) => Err(CallError::Refused),
         };
         (asked, stopped)
     };
     let ((), (asked, stopped)) = join(filling, stopping).await;
     assert_eq!(
         stopped,
-        Err(NoReply),
+        Err(CallError::NoReply),
         "the busy reminder grain took the stop"
     );
     assert!(
@@ -7327,7 +7332,7 @@ pub async fn silos_whose_renewals_hang_fence_in_time<H: Harness>(binding: H::Bin
     assert!(lease * 3 < RESPONSE_TIMEOUT);
     assert_eq!(
         ask::<_, CounterApi, _>(right, 12, Add(1)).await,
-        Err(NoReply)
+        Err(CallError::Refused)
     );
 }
 
@@ -7378,7 +7383,8 @@ pub async fn fenced_silos_serve_nothing_more<H: Harness>(binding: H::Binding) {
         },
     )
     .await;
-    assert_eq!(asked, (Err(NoReply), Err(NoReply)));
+    let refused = Err(CallError::Refused);
+    assert_eq!(asked, (refused, refused));
 }
 
 /// A fenced silo starts no activation following one that closed its
@@ -7430,7 +7436,7 @@ pub async fn fenced_silos_claim_again_before_following_closed_activations<H: Har
         drop(release);
     })
     .await;
-    assert_eq!(asked, Err(NoReply));
+    assert_eq!(asked, Err(CallError::Refused));
 }
 
 /// Where a scenario learns which key reached the counters' [`SaveGate`],
@@ -7474,13 +7480,13 @@ const QUEUED: u32 = 4;
 /// again where a grain lives.
 const FENCE_MARGIN: Duration = Duration::from_millis(5);
 
-/// The reply `asked` awaits, if it was sent: no reply otherwise.
+/// The reply `asked` awaits, if it was sent: refused otherwise.
 async fn reply<B: Binding, T: 'static>(
     asked: Option<crate::Awaiting<Kit<B>, T>>,
-) -> Result<T, NoReply> {
+) -> Result<T, CallError> {
     match asked {
         Some(awaiting) => awaiting.reply().await,
-        None => Err(NoReply),
+        None => Err(CallError::Refused),
     }
 }
 
@@ -7678,13 +7684,13 @@ pub async fn activations_fenced_while_starting_serve_nothing<H: Harness>(binding
         "the activation never loaded its grain"
     );
     running.fencer().fence();
-    assert_eq!(count(right, STARTING).await, Err(NoReply));
+    assert_eq!(count(right, STARTING).await, Err(CallError::NoReply));
     drop(release);
     let added = match adding {
         Some(awaiting) => awaiting.reply().await,
         None => Ok(0),
     };
-    assert_eq!(added, Err(NoReply));
+    assert_eq!(added, Err(CallError::NoReply));
     assert!(
         eventually(
             &binding,
@@ -7734,7 +7740,7 @@ pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
         while <H::Binding as Binding>::Channels::try_send(activator, unknown()).is_ok() {}
     }
     running.fencer().fence();
-    assert_eq!(count(right, 12).await, Err(NoReply));
+    assert_eq!(count(right, 12).await, Err(CallError::Refused));
 }
 
 /// A fenced activation serves the requests and one-way messages queued
@@ -7941,7 +7947,7 @@ pub async fn leftovers_given_up_while_cut_off_are_reported<H: Harness>(binding: 
     running.fencer().fence();
     drop(release);
     assert_eq!(reply(plodding).await, Ok(()));
-    assert_eq!(reply(asked).await, Err(NoReply));
+    assert_eq!(reply(asked).await, Err(CallError::NoReply));
     let reported = eventually(&binding, || async move {
         ask::<_, TallyApi, _>(right, FENCED, Tallied).await == Ok(1)
     })
@@ -8196,7 +8202,10 @@ async fn started_while_fenced<H: Harness>(binding: H::Binding, spawning: bool, l
             Ok(2)
         );
     } else {
-        assert_eq!(added, Err(NoReply), "a fenced silo served the request");
+        assert!(
+            added.is_err(),
+            "a fenced silo served the request: {added:?}"
+        );
         binding.sleep(RESPONSE_TIMEOUT / 10).await;
         assert_eq!(stored(right, HELD).await, Some(1));
     }
@@ -8414,6 +8423,16 @@ fn watched_with<H: Harness>(
     tuning: Tuning,
     gates: MemberGates<H::Binding>,
 ) -> Watched<H::Binding> {
+    watched_in::<H>(binding, ClusterConfig::default(), tuning, gates)
+}
+
+/// [`watched_with`], [`LEFT`] joining its cluster as `config` says.
+fn watched_in<H: Harness>(
+    binding: H::Binding,
+    config: ClusterConfig,
+    tuning: Tuning,
+    gates: MemberGates<H::Binding>,
+) -> Watched<H::Binding> {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -8428,7 +8447,7 @@ fn watched_with<H: Harness>(
     let joint = Joint {
         wires: &wires,
         seed: H::seed(),
-        config: ClusterConfig::default(),
+        config,
         tuning,
         hold: None,
     };
@@ -8820,7 +8839,7 @@ async fn release_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u3
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     };
     assert_eq!(released, Ok(()));
 }
@@ -8851,7 +8870,7 @@ pub async fn calls_the_holder_never_acknowledged_ask_the_directory_again<H: Harn
     located_on_right(&binding, left, (&mut right, &mut third), 65).await;
     let asked = ask::<_, CounterApi, _>(client, 65, Add(1));
     let dropped = unacknowledged(&binding, &mut right);
-    assert_eq!(join(asked, dropped).await, (Err(NoReply), true));
+    assert_eq!(join(asked, dropped).await, (Err(CallError::NoReply), true));
     binding.sleep(Duration::from_millis(20)).await;
     release_as(client, RIGHT, 65).await;
     claim_as(client, THIRD, 65).await;
@@ -9091,7 +9110,7 @@ pub async fn calls_beyond_those_awaited_are_refused_locally<H: Harness>(binding:
     drop(place);
     let replied = match slow {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
+        Err(_) => Err(CallError::Refused),
     };
     assert_eq!(replied, Ok(()), "the first call");
     assert_eq!(count(host, 54).await, Ok(1), "the call refused was handled");
@@ -9218,10 +9237,11 @@ pub async fn calls_dropped_at_their_link_hold_no_place_and_are_not_handled_once_
 /// with at most two requests on their way at once, through links that hold
 /// each request until the test decides; a request to add one to `counter`,
 /// a call when `call`, whose link holds it past the response timeout and
-/// then takes it. Checks that its sender got it back, that while the link
-/// held it one place was free for a one-way message and both for a call,
-/// which takes none, that exactly one frame of it reached the link and was
-/// handled, and that every place was free in the end.
+/// then takes it. Checks that the sender of a one-way request got it back
+/// and that a call got no reply, that while the link held it one place was free
+/// for a one-way message and both for a call, which takes none, that exactly
+/// one frame of it reached the link and was handled, and that every place was
+/// free in the end.
 async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, call: bool) {
     let config = ClusterConfig::builder()
         .in_flight(Capacity::from_const(2))
@@ -9243,7 +9263,10 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
     let soon = || binding.now().saturating_add(Duration::from_millis(50));
     let sent = async {
         if call {
-            client.request_local(&id, Add(1)).await.is_ok()
+            match client.request_local(&id, Add(1)).await {
+                Ok(awaiting) => awaiting.reply().await != Err(CallError::NoReply),
+                Err(_handed_back) => true,
+            }
         } else {
             client.post_local(&id, Add(1)).await.is_ok()
         }
@@ -9258,7 +9281,7 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
     let (sent, (decide, kept_its_own)) = join(sent, waited).await;
     assert!(
         !sent,
-        "a request its link never answered for was not handed back"
+        "the sender of a request its link never answered for was not told so"
     );
     assert!(
         kept_its_own,
@@ -9294,9 +9317,9 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
     assert!(back, "the place of the held request never came back");
 }
 
-/// A call whose link does not answer before the response timeout is handed
-/// back to its caller and never sent again, though the link may still take
-/// it, and holds no place meanwhile.
+/// A call whose link does not answer before the response timeout gets no
+/// reply and is never sent again, though the link may still take it, and
+/// holds no place meanwhile.
 pub async fn calls_held_by_their_link_past_the_timeout_leave_once<H: Harness>(binding: H::Binding) {
     held_past_the_timeout::<H>(binding, 57, true).await;
 }
@@ -9417,7 +9440,7 @@ pub async fn calls_their_link_never_confirmed_ask_the_directory_again<H: Harness
     let asked = ask::<_, CounterApi, _>(left, 66, Add(1));
     let undecided = <H::Binding as Binding>::Channels::recv(&mut decisions);
     let (asked, undecided) = join(asked, undecided).await;
-    assert_eq!(asked, Err(NoReply));
+    assert_eq!(asked, Err(CallError::NoReply));
     assert!(undecided.is_some(), "the call never reached its link");
     release_as(right, RIGHT, 66).await;
     let asked = ask::<_, CounterApi, _>(left, 66, Add(1));
@@ -9538,7 +9561,7 @@ pub async fn senders_beyond_every_place_wait_and_are_served_once<H: Harness>(bin
 
 /// More calls at once than a grain on another silo has room for are each
 /// answered before the response timeout, with their reply or, when the
-/// grain had no room, with no reply, and each answered with its reply was
+/// grain had no room, as refused, and each answered with its reply was
 /// handled once, and no other: a call refused is never handled.
 pub async fn calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_once<H: Harness>(
     binding: H::Binding,
@@ -9555,7 +9578,7 @@ pub async fn calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_on
     assert!(
         calls
             .iter()
-            .all(|call| matches!(call, Ok(_) | Err(NoReply))),
+            .all(|call| matches!(call, Ok(_) | Err(CallError::Refused))),
         "{calls:?}"
     );
     let mut counts: Vec<u32> = calls.into_iter().flatten().collect();
@@ -9577,7 +9600,7 @@ pub async fn calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_on
 async fn called_while_busy<H: Harness>(
     binding: H::Binding,
     key: u32,
-) -> (Result<u32, NoReply>, Duration, Result<u32, NoReply>) {
+) -> (Result<u32, CallError>, Duration, Result<u32, CallError>) {
     let (left, right) = narrow::<H>(binding.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN).await;
     let counter = GrainId::<CounterApi>::new(key);
     let busy = Plod {
@@ -9601,11 +9624,15 @@ async fn called_while_busy<H: Harness>(
     (called, waited, total)
 }
 
-/// A call to a grain on another silo whose mailbox is full is answered
-/// with no reply at once, not at the response timeout.
+/// A call to a grain on another silo whose mailbox is full is reported
+/// refused at once, not at the response timeout.
 pub async fn calls_to_a_full_grain_elsewhere_are_refused_at_once<H: Harness>(binding: H::Binding) {
     let (called, waited, _) = called_while_busy::<H>(binding, 70).await;
-    assert_eq!(called, Err(NoReply), "the call to the full grain");
+    assert_eq!(
+        called,
+        Err(CallError::Refused),
+        "the call to the full grain"
+    );
     assert!(waited < RESPONSE_TIMEOUT / 4, "the refusal took {waited:?}");
 }
 
@@ -9615,8 +9642,189 @@ pub async fn calls_refused_by_a_full_grain_elsewhere_are_never_handled<H: Harnes
     binding: H::Binding,
 ) {
     let (called, _, total) = called_while_busy::<H>(binding, 71).await;
-    assert_eq!(called, Err(NoReply), "the call to the full grain");
+    assert_eq!(
+        called,
+        Err(CallError::Refused),
+        "the call to the full grain"
+    );
     assert_eq!(total, Ok(2), "the refused call was handled");
+}
+
+/// A call to a grain on the caller's silo whose mailbox stays full is
+/// handed back with its message, and never handled later.
+pub async fn calls_to_a_full_grain_here_are_handed_back_and_never_handled<
+    B: Binding + SpawnLocal,
+>(
+    binding: B,
+) {
+    let tight = Tight {
+        mailbox: Capacity::ONE,
+        ..Tight::LOOSE
+    };
+    let silo = Kit::build(binding, None, tight);
+    let client = Client::new(silo);
+    let counter = GrainId::<CounterApi>::new(1);
+    let busy = Busy {
+        duration: RESPONSE_TIMEOUT * 2,
+    };
+    assert!(client.post_local(&counter, busy).await.is_ok());
+    silo.binding().sleep(Duration::from_millis(20)).await;
+    assert!(client.post_local(&counter, Add(1)).await.is_ok());
+    let called = client.request_local(&counter, Add(2)).await;
+    assert_eq!(
+        called.map(drop).map_err(teatro::Undelivered::into_message),
+        Err(Add(2)),
+        "the call to the full grain"
+    );
+    silo.binding().sleep(RESPONSE_TIMEOUT * 2).await;
+    assert_eq!(
+        count(client, 1).await,
+        Ok(1),
+        "the refused call was handled"
+    );
+}
+
+/// A turn that calls a capability its silo does not have learns that the
+/// call was refused.
+pub async fn calls_to_a_capability_the_silo_lacks_are_refused<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, None);
+    let mut cx = Cx::<Kit<B>, CounterApi>::new(silo, GrainId::new(1), None);
+    let lacking = LocalOnSilo::<BusApi, Sense>::call_local(&mut cx, &(BUS + 1), Sense).await;
+    assert_eq!(lacking, Err(CallError::Refused));
+    let reached = LocalOnSilo::<BusApi, Sense>::call_local(&mut cx, &BUS, Sense).await;
+    assert!(reached.is_ok(), "{reached:?}");
+}
+
+/// The next call [`LEFT`] sends down `wire`, within the response timeout,
+/// which its peer answers with `taken`, or never when that is `None`.
+async fn meet_call<B: Binding>(
+    binding: &B,
+    wire: &mut KitInbox<B>,
+    taken: Option<Result<(), Declined>>,
+) -> Option<KitFrame> {
+    let until = binding.now().saturating_add(RESPONSE_TIMEOUT);
+    while binding.now() < until {
+        if let Some((Receive { frame, .. }, receipt)) = B::Channels::try_recv(wire) {
+            if let Some(taken) = taken {
+                let _sender_gone = B::Channels::try_send(&receipt, taken);
+            }
+            return Some(frame);
+        }
+        binding.sleep(Duration::from_millis(5)).await;
+    }
+    None
+}
+
+/// A call whose peer never told whether it took it got no reply, rather
+/// than being refused: the peer may have handled it.
+pub async fn calls_lost_on_their_way_get_no_reply<H: Harness>(binding: H::Binding) {
+    let (left, mut right, _third) = watched::<H>(binding.clone());
+    let client = Client::new(left);
+    claim_as(client, RIGHT, 80).await;
+    let asked = ask::<_, CounterApi, _>(client, 80, Add(1));
+    let met = meet_call(&binding, &mut right, None);
+    let (asked, met) = join(asked, met).await;
+    assert!(met.is_some(), "the call never left");
+    assert_eq!(asked, Err(CallError::NoReply));
+}
+
+/// A call that a fenced peer sent back, and that found no room once it was
+/// sent again, was refused: neither attempt ran.
+pub async fn calls_refused_once_sent_again_are_refused<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(10))
+        .build();
+    let (left, mut right, _third) =
+        watched_in::<H>(binding.clone(), config, Tuning::LOOSE, (None, None, None));
+    let client = Client::new(left);
+    claim_as(client, RIGHT, 81).await;
+    let asked = ask::<_, CounterApi, _>(client, 81, Add(1));
+    let met = async {
+        let fenced = Declined::Fenced(Duration::ZERO);
+        let first = meet_call(&binding, &mut right, Some(Err(fenced))).await;
+        let again = meet_call(&binding, &mut right, Some(Err(Declined::Busy))).await;
+        (first.is_some(), again.is_some())
+    };
+    let (asked, met) = join(asked, met).await;
+    assert_eq!(met, (true, true), "the call was not sent again");
+    assert_eq!(asked, Err(CallError::Refused));
+}
+
+/// A call [`LEFT`] sent on for a third silo to the silo holding the grain,
+/// which had no room for it, is answered to that third silo with no reply,
+/// long before it stops waiting; a call [`LEFT`] awaits itself under the
+/// same correlation id is left alone, and gets its own reply.
+pub async fn calls_sent_on_and_then_refused_answer_their_first_sender<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, mut right, mut third) = watched::<H>(binding.clone());
+    let client = Client::new(left);
+    claim_as(client, RIGHT, 82).await;
+    claim_as(client, RIGHT, 83).await;
+    let asked = ask::<_, CounterApi, _>(client, 82, Add(1));
+    let met = async {
+        let own = meet_call(&binding, &mut right, Some(Ok(()))).await?;
+        let mut payload = alloc::vec![0; 4];
+        Add(1).write(&mut payload)?;
+        let add = Fingerprint::message::<Add>();
+        let sent_on = raw::<CounterApi>(83, add, own.header.kind, payload);
+        client.receive_local(THIRD, sent_on).await.ok()?;
+        meet_call(&binding, &mut right, Some(Err(Declined::Busy))).await?;
+        let mut told = meet_call(&binding, &mut third, Some(Ok(()))).await?;
+        if told.header.kind == Kind::Moved {
+            told = meet_call(&binding, &mut third, Some(Ok(()))).await?;
+        }
+        client
+            .receive_local(RIGHT, reply_to(&own, 0, 7)?)
+            .await
+            .ok()?;
+        Some((own.header.kind, told.header.kind))
+    };
+    let (asked, met) = join(asked, met).await;
+    let Some((Kind::Call(id), told)) = met else {
+        unreachable!("a frame never came: {met:?}, {asked:?}");
+    };
+    assert_eq!(told, Kind::NoReply(id), "what the first sender was told");
+    assert_eq!(asked, Ok(7), "the call under the same id");
+}
+
+/// The outcome of a call whose link never told whether it took it comes as
+/// no reply to the grain it is for, rather than the call being handed back
+/// as if it had never left.
+pub async fn outcomes_of_calls_their_link_never_confirmed_come_as_no_reply<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (left, right, _running) = tuned_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        ClusterConfig::default(),
+        Tuning::LOOSE,
+        None,
+        Some(hold),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    claim_as(right, RIGHT, 84).await;
+    assert_eq!(ask::<_, CounterApi, _>(left, 85, Add(1)).await, Ok(1));
+    let (to, reply_to) = (GrainId::new(84), GrainId::new(85));
+    let mut client = left;
+    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+        &mut client,
+        &to,
+        Get,
+        &reply_to,
+        84,
+    );
+    let undecided = <H::Binding as Binding>::Channels::recv(&mut decisions);
+    let (called, undecided) = join(called, undecided).await;
+    assert!(undecided.is_some(), "the call never reached its link");
+    assert!(called.is_ok(), "the call was handed back");
+    let reported = eventually(&binding, || async {
+        ask::<_, CounterApi, _>(left, 85, LastReport).await == Ok(Some(Err(NoReply)))
+    })
+    .await;
+    assert!(reported, "the outcome never came");
 }
 
 /// The most places a silo hands out among the requests on their way to
@@ -9971,6 +10179,8 @@ macro_rules! conformance_tests {
             pool_members_outlast_failed_turns,
             pools_start_members_again_after_failed_starts,
             expired_requests_are_never_handled,
+            calls_to_a_full_grain_here_are_handed_back_and_never_handled,
+            calls_to_a_capability_the_silo_lacks_are_refused,
             replies_time_out,
             one_way_messages_arrive,
             outcomes_arrive_as_messages,
@@ -10111,6 +10321,10 @@ macro_rules! conformance_tests {
             calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_once,
             calls_to_a_full_grain_elsewhere_are_refused_at_once,
             calls_refused_by_a_full_grain_elsewhere_are_never_handled,
+            calls_lost_on_their_way_get_no_reply,
+            calls_refused_once_sent_again_are_refused,
+            calls_sent_on_and_then_refused_answer_their_first_sender,
+            outcomes_of_calls_their_link_never_confirmed_come_as_no_reply,
             places_to_all_peers_together_are_capped_and_shared,
             replies_cross_full_lanes_back_to_their_caller,
             senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_next_holder,

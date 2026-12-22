@@ -33,6 +33,7 @@ use cloud_to_things_cloud::installation::Gateway;
 use cloud_to_things_cloud::installation::Installation;
 use cloud_to_things_cloud::installation::InstallationError;
 use cloud_to_things_cloud::support::Support;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::NoReply;
 use teatro::Persistence;
@@ -212,7 +213,7 @@ fn a_gateway_reports_an_installation_that_did_not_confirm() {
                 device: DeviceId(3),
                 power: Power::Off,
             },
-            Err(NoReply),
+            Err(CallError::NoReply),
         )
         .fails(cloud_to_things_cloud::installation::NotApplied)
         .run();

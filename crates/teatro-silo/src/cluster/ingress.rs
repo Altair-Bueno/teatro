@@ -61,6 +61,12 @@ pub(crate) fn took<S: Silo>(receipt: Sink<S>) {
     receipt.complete(Ok(Reply(Box::new(()))));
 }
 
+/// Tell the sender of a frame waiting on `receipt` why the silo did not
+/// take it: the frame certainly reached no grain, and never will.
+pub(crate) fn decline<S: Silo>(receipt: Sink<S>, why: crate::Declined) {
+    receipt.complete(Ok(Reply(Box::new(why))));
+}
+
 /// Tell every hook in `hooks` that the frame described by `header`, sent
 /// first by `origin`, was dropped for `loss`.
 pub(crate) fn lose<S: Silo>(
@@ -271,7 +277,7 @@ macro_rules! flavor {
 
             use teatro::{Anywhere, NextTo, Worker};
 
-            use super::{Ingress, PhantomData, Served, Serves, held, lose, outcome_frame, route, took};
+            use super::{Ingress, PhantomData, Served, Serves, decline, held, lose, outcome_frame, route, took};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::{
                 Answer, BufferOf, Calls, CodecOf, Encoded, Joining, Loss, Network, OnUndelivered,
@@ -602,7 +608,7 @@ macro_rules! flavor {
             /// from is not sent back there: this silo distrusts that
             /// location and asks again where the grain lives. A call from a
             /// peer whose grain has no room is declined at once, unanswered,
-            /// and its caller's silo answers it with no reply. An outcome
+            /// and that peer tells its caller it was refused. An outcome
             /// for a grain retiring from this silo as it drains, which
             /// cannot cross again as a request, waits for the activation to
             /// end and is sent on as it came.
@@ -624,9 +630,7 @@ macro_rules! flavor {
                 Box::pin(async move {
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    let deadline = header
-                        .ttl
-                        .map(|ttl| silo.binding().now().saturating_add(ttl));
+                    let deadline = header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
                     let sink = sink_of::<S>(silo, &frame, &origin);
                     let Some((key, request)) = decoded::<I, S>(silo, &frame) else {
                         lose(silo, hooks, header, &origin, Loss::Undecodable);
@@ -700,8 +704,7 @@ macro_rules! flavor {
                             }
                             delivery::Refusal::Fenced(lapse_in, _, (_, sink)) if !waits => {
                                 sink.release();
-                                let declined = crate::Declined::Fenced(lapse_in);
-                                return receipt.complete(Ok(crate::host::Reply(Box::new(declined))));
+                                return decline(receipt, crate::Declined::Fenced(lapse_in));
                             }
                             delivery::Refusal::Fenced(lapse_in, at, value) => {
                                 if !crate::delivery::wait_out(silo, lapse_in, until).await {
@@ -711,7 +714,10 @@ macro_rules! flavor {
                                 (at, value)
                             }
                             delivery::Refusal::Refused((_, sink)) if receipt.awaited().is_some() && (hasty || !call) => {
-                                if hasty { sink.release(); } return receipt.fail();
+                                if hasty {
+                                    sink.release();
+                                }
+                                return decline(receipt, crate::Declined::Busy);
                             }
                             delivery::Refusal::Refused(_) => {
                                 lose(silo, hooks, header, &origin, Loss::Refused);
@@ -1325,8 +1331,8 @@ macro_rules! flavor {
                     retried: bool,
                 ) {
                     let answer = match frame.header.kind {
-                        Kind::Reply(id) => Answer { id, reply: Some(frame.payload) },
-                        Kind::NoReply(id) => Answer { id, reply: None },
+                        Kind::Reply(id) => Answer { id, reply: Ok(frame.payload) },
+                        Kind::NoReply(id) => Answer { id, reply: Err(teatro::CallError::NoReply) },
                         Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome => {
                             let header = frame.header;
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());

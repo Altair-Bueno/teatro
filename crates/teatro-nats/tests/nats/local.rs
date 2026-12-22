@@ -9,6 +9,7 @@ use rstest::rstest;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Accepts;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::LocalHandle;
@@ -327,7 +328,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     }
 }
 
-async fn ask<M>(client: Client<Edge>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Edge>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -335,7 +336,7 @@ where
     let awaiting = client
         .request_local(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 
@@ -418,7 +419,10 @@ async fn silos_on_one_thread_notice_peers_that_went_away(#[future(awt)] nats: Op
             assert_eq!(ask(caller.client, 7, bump(1)).await, Ok(1));
             host.hang_up.send(()).unwrap();
             host.serving.await.unwrap();
-            assert_eq!(ask(caller.client, 7, bump(1)).await, Err(NoReply));
+            assert_eq!(
+                ask(caller.client, 7, bump(1)).await,
+                Err(CallError::NoReply)
+            );
         })
         .await;
 }

@@ -10,6 +10,7 @@ use core::time::Duration;
 use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -306,7 +307,7 @@ fn lone_hosting(
     silo
 }
 
-async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send> + Send,
     ListenerApi: Accepts<M> + Decodes<M>,
@@ -314,7 +315,7 @@ where
     let awaiting = client
         .request(&GrainId::<ListenerApi>::new(key), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 

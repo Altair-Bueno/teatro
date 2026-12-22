@@ -33,9 +33,9 @@ use embedded_hal_async::i2c::ErrorKind;
 use embedded_hal_async::i2c::ErrorType;
 use embedded_hal_async::i2c::I2c;
 use embedded_hal_async::i2c::Operation;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::NoReply;
 use teatro::Persistence;
 use teatro::runtime::activated;
 use teatro::system::Publish;
@@ -110,7 +110,7 @@ fn kitchen<G: teatro::Grain<Interface: GrainInterface<Key = DeviceId>> + Default
 }
 
 /// The power the unit reports, asked as the test.
-fn unit<G: teatro::Grain>(stage: &mut Stage<G>) -> Result<Result<Power, UnitFault>, NoReply> {
+fn unit<G: teatro::Grain>(stage: &mut Stage<G>) -> Result<Result<Power, UnitFault>, CallError> {
     stage.ask::<HvacBusApi, _>(&KITCHEN, ReadPower)
 }
 

@@ -4,6 +4,7 @@ use core::any::Any;
 use core::fmt;
 use core::marker::PhantomData;
 
+use teatro_core::CallError;
 use teatro_core::Capability;
 use teatro_core::GrainInterface;
 use teatro_core::Message;
@@ -96,7 +97,7 @@ impl Hosts {
 
     /// Ask the grain hosted for capability `C` with key `key` to handle
     /// `msg`; `None` if there is none.
-    pub(crate) fn ask<C, M>(&mut self, key: &C::Key, msg: M) -> Option<Result<M::Reply, NoReply>>
+    pub(crate) fn ask<C, M>(&mut self, key: &C::Key, msg: M) -> Option<Result<M::Reply, CallError>>
     where
         C: Capability<Request: From<M>>,
         M: Message,
@@ -106,7 +107,8 @@ impl Hosts {
             entry
                 .host
                 .ask(C::Request::from(msg))
-                .and_then(|reply| reply.downcast().map(|reply| *reply).map_err(|_| NoReply)),
+                .and_then(|reply| reply.downcast().map(|reply| *reply).map_err(|_| NoReply))
+                .map_err(|NoReply| CallError::NoReply),
         )
     }
 }

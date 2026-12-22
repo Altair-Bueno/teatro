@@ -9,7 +9,6 @@ use hashbrown::HashMap;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::Receives;
 use teatro::Remote;
 use teatro::Undelivered;
@@ -110,7 +109,7 @@ where
             awaiting
                 .reply()
                 .await
-                .map_err(|NoReply| Unanswered::NoReply)
+                .map_err(|_unanswered| Unanswered::NoReply)
         }
     }
 

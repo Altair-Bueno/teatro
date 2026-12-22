@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Accepts;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -22,7 +23,6 @@ use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Virtual;
@@ -218,7 +218,9 @@ where
     teatro_silo::Mail<TallyApi<F>, Orchard>: Send,
 {
     let sent = client.request(&GrainId::<TallyApi<F>>::new(key), Add { n });
-    sent.await.map_err(|_| NoReply).expect("delivered")
+    sent.await
+        .map_err(|_| CallError::Refused)
+        .expect("delivered")
 }
 
 async fn tally_concurrently(client: Client<Orchard>) {
@@ -288,7 +290,7 @@ teatro_silo::routes!(Grove {
     DatabaseApi => databases,
 });
 
-async fn ask<M>(client: Client<Grove>, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Grove>, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send>,
     TallyApi<Apples>: Accepts<M> + Decodes<M>,
@@ -296,7 +298,7 @@ where
     let awaiting = client
         .request_local(&GrainId::<TallyApi<Apples>>::new(1), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 

@@ -41,6 +41,7 @@ use futures_util::stream;
 use hashbrown::HashMap;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Caller;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -796,9 +797,9 @@ macro_rules! flavor {
                 async move {
                     let subscribed = match $caller::call(self, &subscribers, subscribe).await {
                         Ok(pending) => pending.await,
-                        Err(_) => Err(NoReply),
+                        Err(_) => Err(CallError::Refused),
                     };
-                    subscribed.map_err(|NoReply| Undelivered::new(context))
+                    subscribed.map_err(|_unanswered| Undelivered::new(context))
                 }
             }
 
@@ -814,9 +815,9 @@ macro_rules! flavor {
                 async move {
                     let unsubscribed = match $caller::call(self, &subscribers, unsubscribe).await {
                         Ok(pending) => pending.await,
-                        Err(_) => Err(NoReply),
+                        Err(_) => Err(CallError::Refused),
                     };
-                    unsubscribed.map_err(|NoReply| Undelivered::new(()))
+                    unsubscribed.map_err(|_unanswered| Undelivered::new(()))
                 }
             }
         }

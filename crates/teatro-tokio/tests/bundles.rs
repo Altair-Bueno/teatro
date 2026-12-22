@@ -244,7 +244,8 @@ macro_rules! suite {
             impl $handle<Light, LampCx> for Lamp {
                 async fn handle(&mut self, _: Light, cx: &mut LampCx) -> Result<(), NoReply> {
                     $set_timer::<Lamp>::after(cx, "dim", core::time::Duration::from_millis(1), Dim)
-                        .await
+                        .await?;
+                    Ok(())
                 }
             }
 

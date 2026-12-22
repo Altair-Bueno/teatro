@@ -3,9 +3,9 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use rstest::rstest;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
-use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Claim;
@@ -195,7 +195,7 @@ async fn calls_to_grains_whose_only_host_went_away_answer_no_reply_at_their_dead
     let (left, right) = pair(&server, false).await;
     right.vanish().await;
     let asked = Instant::now();
-    assert_eq!(ask(left.client, 3, bump(1)).await, Err(NoReply));
+    assert_eq!(ask(left.client, 3, bump(1)).await, Err(CallError::NoReply));
     assert!(
         asked.elapsed() >= RESPONSE_TIMEOUT / 2,
         "{:?}",

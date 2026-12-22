@@ -9,13 +9,13 @@ use core::time::Duration;
 
 use teatro_core::Accepts;
 use teatro_core::Activation as _;
+use teatro_core::CallError;
 use teatro_core::Capability;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
 use teatro_core::Interfaces;
 use teatro_core::Message;
-use teatro_core::NoReply;
 use teatro_core::Outcome;
 use teatro_core::Receives;
 use teatro_core::Remote;
@@ -70,7 +70,8 @@ fn satisfying<M>(predicate: impl Fn(&M) -> bool) -> impl Fn(&M) -> Result<(), St
 impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
     /// Answer every request `filter` accepts that no expectation matches:
     /// sends and subscriptions are taken, calls whose reply is `()` succeed
-    /// and other calls get [`NoReply`]. `|_| true` accepts everything.
+    /// and other calls get [`CallError::NoReply`]. `|_| true` accepts
+    /// everything.
     pub fn accepts(mut self, filter: impl Fn(&Effect) -> bool + Send + 'static) -> Self {
         self.cx().script.accept(filter);
         self
@@ -168,7 +169,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         mut self,
         target: &GrainId<I>,
         msg: N,
-        reply: Result<N::Reply, NoReply>,
+        reply: Result<N::Reply, CallError>,
     ) -> Self
     where
         I: Accepts<N> + GrainInterface<Placement: Remote, Key: Send>,
@@ -284,7 +285,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         mut self,
         key: &C::Key,
         msg: N,
-        reply: Result<N::Reply, NoReply>,
+        reply: Result<N::Reply, CallError>,
     ) -> Self
     where
         C: Capability<Key: Send> + Accepts<N>,
@@ -311,7 +312,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         mut self,
         key: &C::Key,
         predicate: impl Fn(&N) -> bool + Send + 'static,
-        reply: Result<N::Reply, NoReply>,
+        reply: Result<N::Reply, CallError>,
     ) -> Self
     where
         C: Capability<Key: Send> + Accepts<N>,
@@ -335,7 +336,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
 
     /// The grain calls the capability `C` that shares its key with `msg`,
     /// and gets `reply`.
-    pub fn calls_colocated<C, N>(mut self, msg: N, reply: Result<N::Reply, NoReply>) -> Self
+    pub fn calls_colocated<C, N>(mut self, msg: N, reply: Result<N::Reply, CallError>) -> Self
     where
         C: Capability<Key = <G::Interface as GrainInterface>::Key> + Accepts<N>,
         N: Message<Reply: Send> + PartialEq + fmt::Debug + Send,
@@ -417,7 +418,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         let description = format!("{} on {schedule:?}", remind_effect::<G::Interface>(name));
         self.cx()
             .script
-            .expect_with_timers::<Reminded<G::Mailbox>, Result<(), NoReply>>(
+            .expect_with_timers::<Reminded<G::Mailbox>, Result<(), CallError>>(
                 description,
                 move |(got, when, _)| {
                     equal("the reminder", got, &name)?;

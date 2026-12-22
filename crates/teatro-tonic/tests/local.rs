@@ -13,13 +13,13 @@ use std::time::Instant;
 use bytes::Bytes;
 use serde::Deserialize;
 use serde::Serialize;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Stateless;
 use teatro::Worker;
@@ -247,11 +247,11 @@ fn start(
     (me, Client::new(silo), losses)
 }
 
-async fn double(client: Client<Node>, value: u32) -> Result<u32, NoReply> {
+async fn double(client: Client<Node>, value: u32) -> Result<u32, CallError> {
     client
         .request_local(&GrainId::<DoublerApi>::new(1), Double(value))
         .await
-        .map_err(|_undelivered| NoReply)?
+        .map_err(|_undelivered| CallError::Refused)?
         .reply()
         .await
 }
@@ -289,7 +289,7 @@ async fn calls_to_an_earlier_incarnation_wait_until_their_time_ran_out() {
             };
             let (_, client, _losses) = start(&binding, Some(earlier));
             let asked = Instant::now();
-            assert_eq!(double(client, 21).await, Err(NoReply));
+            assert_eq!(double(client, 21).await, Err(CallError::NoReply));
             assert!(
                 asked.elapsed() >= RESPONSE_TIMEOUT / 2,
                 "{:?}",
@@ -306,7 +306,7 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
         .run_until(async {
             let (_, client, _losses) = start(&binding, Some(nobody()));
             let asked = Instant::now();
-            assert_eq!(double(client, 21).await, Err(NoReply));
+            assert_eq!(double(client, 21).await, Err(CallError::NoReply));
             assert!(
                 asked.elapsed() >= RESPONSE_TIMEOUT / 2,
                 "{:?}",

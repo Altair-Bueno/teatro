@@ -13,19 +13,25 @@
 //!   load produced [`NoReply`](crate::NoReply): saving a default over
 //!   unreadable state would erase it.
 //! - **Response timeout.** Every awaited reply resolves to
-//!   [`NoReply`](crate::NoReply) after a configured timeout, including calls to
-//!   capabilities. This also ends call cycles between grains in write turns,
-//!   which can never be let in.
+//!   [`CallError::NoReply`](crate::CallError::NoReply) after a configured
+//!   timeout, including calls to capabilities. This also ends call cycles
+//!   between grains in write turns, which can never be let in.
+//! - **Refusals.** A call resolves to
+//!   [`CallError::Refused`](crate::CallError::Refused), or comes back as
+//!   [`Undelivered`](crate::Undelivered), only when its turn certainly never
+//!   started and never will, whichever silos it passed through. When the
+//!   runtime cannot tell, the call got no reply.
 //! - **Time to live.** The remaining [`Message::TTL`](crate::Message::TTL) is
 //!   decremented on the silo's monotonic clock while a request waits. A link
 //!   bounds a frame's transit by it, but the receiving silo restarts the
 //!   countdown from what was left when the frame left. Expired requests are
-//!   answered with [`NoReply`](crate::NoReply) or a failed outcome, never
-//!   handled.
+//!   answered with [`CallError::NoReply`](crate::CallError::NoReply) or a
+//!   failed outcome, never handled.
 //! - **Versions.** A silo serves every message its interfaces know, whatever
 //!   the version in the frame, and answers the rest with
-//!   [`NoReply`](crate::NoReply). Given a choice of silos, the directory
-//!   prefers one advertising a version at or above the caller's.
+//!   [`CallError::NoReply`](crate::CallError::NoReply). Given a choice of
+//!   silos, the directory prefers one advertising a version at or above the
+//!   caller's.
 
 use core::error::Error;
 use core::fmt;

@@ -4,13 +4,13 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use teatro_core::Activation;
+use teatro_core::CallError;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
 use teatro_core::InterfaceId;
 use teatro_core::Interfaces;
 use teatro_core::LocalOnSilo;
 use teatro_core::Message;
-use teatro_core::NoReply;
 use teatro_core::OnSilo;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Decodes;
@@ -133,7 +133,7 @@ pub trait LocalSetTimer<G: Interfaces>:
         name: &'static str,
         due: Duration,
         msg: M,
-    ) -> impl Future<Output = Result<(), NoReply>>
+    ) -> impl Future<Output = Result<(), CallError>>
     where
         M: Message,
         G::Implements: Pick<M, N, Interface: Decodes<M>>,
@@ -150,7 +150,7 @@ pub trait LocalSetTimer<G: Interfaces>:
         due: Duration,
         period: Duration,
         msg: M,
-    ) -> impl Future<Output = Result<(), NoReply>>
+    ) -> impl Future<Output = Result<(), CallError>>
     where
         M: Message,
         G::Implements: Pick<M, N, Interface: Decodes<M>>,
@@ -169,7 +169,7 @@ async fn start_local<G: Interfaces, C: LocalSetTimer<G> + ?Sized>(
     cx: &mut C,
     name: &'static str,
     start: StartOf<G>,
-) -> Result<(), NoReply> {
+) -> Result<(), CallError> {
     let timer = (cx.id().clone(), name);
     LocalOnSilo::<TimersOf<G>, _>::call_local(cx, &timer, start).await
 }
@@ -192,7 +192,7 @@ pub trait SetTimer<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: S
         name: &'static str,
         due: Duration,
         msg: M,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send
+    ) -> impl Future<Output = Result<(), CallError>> + Send
     where
         M: Message,
         G::Implements: Pick<M, N, Interface: Decodes<M>>,
@@ -209,7 +209,7 @@ pub trait SetTimer<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: S
         due: Duration,
         period: Duration,
         msg: M,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send
+    ) -> impl Future<Output = Result<(), CallError>> + Send
     where
         M: Message,
         G::Implements: Pick<M, N, Interface: Decodes<M>>,
@@ -228,7 +228,7 @@ async fn start_shared<G, C>(
     cx: &mut C,
     name: &'static str,
     start: StartOf<G>,
-) -> Result<(), NoReply>
+) -> Result<(), CallError>
 where
     G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: Send>>,
     C: SetTimer<G> + ?Sized,

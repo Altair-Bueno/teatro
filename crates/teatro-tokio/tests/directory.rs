@@ -9,6 +9,7 @@ use core::time::Duration;
 
 use duplicate::duplicate;
 use teatro::Accepts;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
@@ -174,7 +175,7 @@ teatro_silo::routes!(Lone {
     SpawnApi<SendTask> => spawner,
 });
 
-async fn ask<M>(client: Client<Lone>, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Lone>, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send> + Send,
     Dir: Accepts<M>,
@@ -182,7 +183,7 @@ where
     let awaiting = client
         .request(&GrainId::<Dir>::new(()), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 
@@ -235,7 +236,7 @@ impl Member {
         M: Message<Reply: Send> + Send,
         Dir: Accepts<M>,
     {
-        ask(self.client, msg).await
+        Ok(ask(self.client, msg).await?)
     }
 }
 
@@ -337,7 +338,8 @@ impl Cluster {
             .request(&GrainId::<KitClaimsApi>::new(me), join)
             .await
             .unwrap();
-        (Member { me, client }, running, joined.reply().await)
+        let joined = joined.reply().await.map_err(NoReply::from);
+        (Member { me, client }, running, joined)
     }
 }
 

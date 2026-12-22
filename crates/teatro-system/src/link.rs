@@ -205,9 +205,12 @@ pub enum Fate {
     /// the peer answers for it from now on.
     Arrived,
     /// The peer is there, and holds the grain, but had no room for it until
-    /// its deadline.
+    /// its deadline. A link says so only when the peer did: the caller
+    /// learns that its call was
+    /// [refused](teatro_core::CallError::Refused), and may make it again.
     Declined,
-    /// The peer cannot be reached right now.
+    /// The peer cannot be reached right now: the frame certainly never
+    /// arrived, and is sent again.
     Unreachable,
     /// The peer does not hold what the frame names, or nobody listens for
     /// it any more.
@@ -220,17 +223,21 @@ pub enum Fate {
     Fenced(Duration),
 }
 
-/// What a silo must hear of a frame that did not arrive: frames to receive,
-/// each with its sender, then the loss to report.
+/// What a silo must hear of a frame that did not arrive: a notice to
+/// receive, with its sender, what becomes of a call, then the loss to
+/// report.
 #[derive_where(Default)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aftermath<B, P> {
     /// The notice that the grain moved on, from this silo.
     pub forget: Option<(P, Frame<B, P>)>,
-    /// A frame to receive again: the no reply of a call, or a one-way
-    /// message that never reached the peer, to deliver wherever its grain
-    /// lives now. Either comes from the peer the frame did not reach.
-    pub redeliver: Option<(P, Frame<B, P>)>,
+    /// The correlation id of a call this silo made itself and the peer
+    /// declined: no attempt at it ran, so its caller learns that it was
+    /// [refused](teatro_core::CallError::Refused).
+    pub refused: Option<u64>,
+    /// The no reply of any other call, and the silo that made it: this one,
+    /// or one whose call this silo sent on.
+    pub unanswered: Option<(P, Frame<B, P>)>,
     /// What to report when nothing else can be done.
     pub lost: Option<Undeliverable<P>>,
     /// A request that certainly never reached its peer, or that a fenced
@@ -251,12 +258,16 @@ impl Fate {
     /// else is [lost to the fence](Loss::Fenced), or
     /// [unreachable](Loss::Unreachable). A peer that no longer holds the
     /// grain is forgotten, and so is one that may never have received a
-    /// request, so that the next one asks the directory. Otherwise a call
-    /// learns it has no reply, a one-way message `to` declined is [refused](Loss::Refused), as `to`
-    /// holds its grain and it has nowhere else to go, and one that may
-    /// have arrived is [lost](Loss::Lost). `empty` is an empty buffer.
+    /// request, so that the next one asks the directory. A call `me` made
+    /// and `to` declined was [refused](Aftermath::refused): a call is sent
+    /// again only after an attempt that certainly did not run. Any other
+    /// call learns it has no reply, one declined that `me` sent on for
+    /// another silo included, as no frame tells that silo more. A one-way
+    /// message `to` declined is [refused](Loss::Refused), as `to` holds its
+    /// grain and it has nowhere else to go, and one that may have arrived
+    /// is [lost](Loss::Lost). `empty` is an empty buffer.
     #[must_use]
-    pub fn aftermath<B: Clone, P: Clone>(
+    pub fn aftermath<B: Clone, P: Clone + PartialEq>(
         self,
         me: P,
         to: P,
@@ -279,6 +290,7 @@ impl Fate {
                 Frame::moved(header, frame.key.clone(), empty.clone(), me.clone()),
             ));
         }
+        let own = frame.peer.as_ref().is_none_or(|origin| *origin == me);
         let origin = frame.peer.clone().unwrap_or(me);
         let retried = match self {
             Self::Fenced(lapse_in) => Some((lapse_in, Loss::Fenced)),
@@ -298,7 +310,7 @@ impl Fate {
                 }
                 None => {
                     if let Kind::Call(id) = header.kind {
-                        aftermath.redeliver = Some((to, Frame::no_reply(header, id, empty)));
+                        aftermath.unanswered = Some((origin, Frame::no_reply(header, id, empty)));
                     } else {
                         aftermath.lost = Some(Undeliverable {
                             header,
@@ -311,7 +323,11 @@ impl Fate {
             return aftermath;
         }
         if let Kind::Call(id) = header.kind {
-            aftermath.redeliver = Some((to, Frame::no_reply(header, id, empty)));
+            if self == Self::Declined && own {
+                aftermath.refused = Some(id);
+            } else {
+                aftermath.unanswered = Some((origin, Frame::no_reply(header, id, empty)));
+            }
             return aftermath;
         }
         if matches!(self, Self::Declined | Self::Fenced(_)) {
@@ -352,8 +368,9 @@ impl Fate {
 /// response timeout. Only a [`Refused`] tells it the frame did not leave,
 /// and only then does the silo try again, possibly elsewhere. A link that
 /// has not answered by then may still take the frame and deliver it, so
-/// the silo never sends it again: the sender gets its message back, which
-/// then means "not confirmed" rather than "not delivered". The place the
+/// the silo never sends it again: the sender of a one-way message gets it
+/// back, which then means "not confirmed" rather than "not delivered", and
+/// a call gets [no reply](teatro_core::CallError::NoReply). The place the
 /// request holds among those on their way to the peer stays taken until the
 /// link answers, and, if it took the frame, settles it.
 ///
@@ -555,7 +572,8 @@ mod tests {
                 let sent = frame(kind, None, None);
                 let Aftermath {
                     forget,
-                    redeliver,
+                    refused,
+                    unanswered,
                     lost,
                     retry,
                 } = aftermath(fate, sent.clone());
@@ -563,7 +581,11 @@ mod tests {
                 expected.peer = Some(ME);
                 let retried = Some((PEER, expected, Duration::ZERO, Loss::Unreachable));
                 assert_eq!(retry, retried, "{fate:?} {kind:?}");
-                assert_eq!((redeliver, lost), (None, None), "{fate:?} {kind:?}");
+                assert_eq!(
+                    (refused, unanswered, lost),
+                    (None, None, None),
+                    "{fate:?} {kind:?}"
+                );
                 assert_eq!(forget.is_some(), fate == Fate::Gone, "{fate:?} {kind:?}");
             }
         }
@@ -590,12 +612,13 @@ mod tests {
         let sent = frame(Kind::Send, Some(Duration::from_secs(1)), Some(ORIGIN));
         let Aftermath {
             forget,
-            redeliver,
+            refused,
+            unanswered,
             lost,
             retry,
         } = aftermath(Fate::Unreachable, sent);
         assert_eq!(forget, None);
-        assert_eq!(redeliver, None);
+        assert_eq!((refused, unanswered), (None, None));
         assert_eq!(retry, None);
         assert_eq!(
             lost,
@@ -612,12 +635,13 @@ mod tests {
         let sent = frame(Kind::Send, None, Some(ORIGIN));
         let Aftermath {
             forget,
-            redeliver,
+            refused,
+            unanswered,
             lost,
             retry,
         } = aftermath(Fate::Declined, sent);
         assert_eq!(forget, None);
-        assert_eq!(redeliver, None);
+        assert_eq!((refused, unanswered), (None, None));
         assert_eq!(retry, None);
         assert_eq!(
             lost,
@@ -630,23 +654,49 @@ mod tests {
     }
 
     #[test]
-    fn calls_a_peer_declined_have_no_reply() {
-        let sent = frame(Kind::Call(7), None, None);
-        let Aftermath {
-            redeliver, lost, ..
-        } = aftermath(Fate::Declined, sent);
-        let expected = Frame::no_reply(header(Kind::Call(7), None), 7, EMPTY);
-        assert_eq!(redeliver, Some((PEER, expected)));
-        assert_eq!(lost, None);
+    fn calls_of_this_silo_a_peer_declined_were_refused() {
+        for origin in [None, Some(ME)] {
+            let sent = frame(Kind::Call(7), None, origin);
+            let expected = Aftermath {
+                refused: Some(7),
+                ..Aftermath::default()
+            };
+            assert_eq!(aftermath(Fate::Declined, sent), expected, "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn calls_sent_on_that_a_peer_declined_have_no_reply() {
+        let sent = frame(Kind::Call(7), None, Some(ORIGIN));
+        let no_reply = Frame::no_reply(header(Kind::Call(7), None), 7, EMPTY);
+        let expected = Aftermath {
+            unanswered: Some((ORIGIN, no_reply)),
+            ..Aftermath::default()
+        };
+        assert_eq!(aftermath(Fate::Declined, sent), expected);
+    }
+
+    #[test]
+    fn calls_that_may_have_arrived_have_no_reply() {
+        for (peer, origin) in [(None, ME), (Some(ORIGIN), ORIGIN)] {
+            let sent = frame(Kind::Call(7), None, peer);
+            let Aftermath {
+                refused,
+                unanswered,
+                ..
+            } = aftermath(Fate::Unknown, sent);
+            let no_reply = Frame::no_reply(header(Kind::Call(7), None), 7, EMPTY);
+            assert_eq!((refused, unanswered), (None, Some((origin, no_reply))));
+        }
     }
 
     #[test]
     fn one_way_frames_that_may_have_arrived_are_lost() {
         let sent = frame(Kind::Send, None, None);
         let Aftermath {
-            redeliver, lost, ..
+            unanswered, lost, ..
         } = aftermath(Fate::Unknown, sent);
-        assert_eq!(redeliver, None);
+        assert_eq!(unanswered, None);
         assert_eq!(
             lost.map(|lost| (lost.origin, lost.loss)),
             Some((ME, Loss::Lost))
@@ -668,14 +718,14 @@ mod tests {
     fn expired_calls_that_never_reached_their_peer_have_no_reply() {
         let sent = frame(Kind::Call(7), Some(Duration::from_secs(1)), Some(ORIGIN));
         let Aftermath {
-            redeliver, retry, ..
+            unanswered, retry, ..
         } = aftermath(Fate::Unreachable, sent);
         let expected = Frame::no_reply(
             header(Kind::Call(7), Some(Duration::from_secs(1))),
             7,
             EMPTY,
         );
-        assert_eq!((redeliver, retry), (Some((PEER, expected)), None));
+        assert_eq!((unanswered, retry), (Some((ORIGIN, expected)), None));
     }
 
     #[test]
@@ -685,7 +735,8 @@ mod tests {
             let sent = frame(kind, Some(Duration::from_secs(3)), None);
             let Aftermath {
                 forget,
-                redeliver,
+                refused,
+                unanswered,
                 lost,
                 retry,
             } = aftermath(Fate::Fenced(lapse_in), sent.clone());
@@ -697,7 +748,8 @@ mod tests {
                 Some((PEER, expected, lapse_in, Loss::Fenced)),
                 "{kind:?}"
             );
-            assert_eq!((forget, redeliver, lost), (None, None, None), "{kind:?}");
+            assert_eq!((forget, unanswered, lost), (None, None, None), "{kind:?}");
+            assert_eq!(refused, None, "{kind:?}");
         }
     }
 
@@ -714,14 +766,14 @@ mod tests {
         let fenced = Fate::Fenced(Duration::from_secs(4));
         let call = frame(Kind::Call(7), Some(Duration::from_secs(1)), None);
         let Aftermath {
-            redeliver, retry, ..
+            unanswered, retry, ..
         } = aftermath(fenced, call);
         let expected = Frame::no_reply(
             header(Kind::Call(7), Some(Duration::from_secs(1))),
             7,
             EMPTY,
         );
-        assert_eq!((redeliver, retry), (Some((PEER, expected)), None));
+        assert_eq!((unanswered, retry), (Some((ME, expected)), None));
         let one_way = frame(Kind::Send, Some(Duration::from_secs(1)), Some(ORIGIN));
         let Aftermath { lost, retry, .. } = aftermath(fenced, one_way);
         assert_eq!(retry, None);

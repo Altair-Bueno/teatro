@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -307,7 +308,7 @@ async fn start_crashable(plan: Plan) -> (Started, Crash) {
     (starting.await.unwrap(), Crash { stop, stopped })
 }
 
-async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -315,7 +316,7 @@ where
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 

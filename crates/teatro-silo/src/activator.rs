@@ -1391,7 +1391,7 @@ macro_rules! dispatch {
             $($bounds)*
             $($mail)*
         {
-            let outcome = ChannelsOf::<S>::recv(&mut answer).await.unwrap_or(Err(NoReply));
+            let outcome = ChannelsOf::<S>::recv(&mut answer).await.map_or(Err(NoReply), |outcome| outcome.map_err(NoReply::from));
             let settled = Settled::<I, S> { key, settlement: settle(silo, outcome) };
             let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
                 return;

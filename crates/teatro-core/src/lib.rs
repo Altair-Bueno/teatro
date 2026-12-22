@@ -32,10 +32,10 @@
 //! Query turns of one activation run alongside each other; a write turn runs
 //! alone and holds the grain across its awaits. A call that cycles back to a
 //! grain in a write turn therefore cannot be let in: it waits until the
-//! runtime's response timeout answers [`NoReply`]. Stateful grains talk to
-//! other grains with [`Messenger`] and [`CallInto`], which never wait inside
-//! the turn; awaiting a reply with [`Caller`] belongs in stateless grains
-//! and clients, which never block a cycle. Capabilities are leaves: they
+//! runtime's response timeout answers [`CallError::NoReply`]. Stateful grains
+//! talk to other grains with [`Messenger`] and [`CallInto`], which never wait
+//! inside the turn; awaiting a reply with [`Caller`] belongs in stateless
+//! grains and clients, which never block a cycle. Capabilities are leaves: they
 //! never await the grains they serve.
 //!
 //! # Capabilities and placement
@@ -66,11 +66,12 @@
 //!
 //! Framework failures never reach business code. Where business logic can
 //! branch it gets the outcome without the reason: [`Undelivered`] hands a
-//! message back, [`NoReply`] says a call produced no reply. A virtual grain
-//! is saved after every write turn, whatever its outcome, and replies leave
-//! only after that save; a turn that succeeds may skip its save, or defer
-//! it and reply first, through [`Persist`]. A deferred turn whose save
-//! later fails is lost, although its caller saw it succeed.
+//! message back, and [`CallError`] says whether a call was refused, so that
+//! it never ran, or got no reply. A virtual grain is saved after every write
+//! turn, whatever its outcome, and replies leave only after that save; a
+//! turn that succeeds may skip its save, or defer it and reply first,
+//! through [`Persist`]. A deferred turn whose save later fails is lost,
+//! although its caller saw it succeed.
 //!
 //! The crate root is the API for application code. Traits that only
 //! runtimes implement or call live in [`runtime`].
@@ -117,6 +118,7 @@ pub use grain::Receives;
 pub use grain::Stateless;
 pub use grain::Virtual;
 pub use identity::InterfaceId;
+pub use messaging::CallError;
 pub use messaging::CallInto;
 pub use messaging::Caller;
 pub use messaging::LocalCallInto;

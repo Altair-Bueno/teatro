@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -512,7 +513,7 @@ fn pool() -> (Client<Pool>, Client<Pool>) {
     (Client::new(left), Client::new(right))
 }
 
-async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     ListenerApi: Accepts<M> + Decodes<M>,
@@ -520,7 +521,7 @@ where
     let awaiting = client
         .request(&GrainId::<ListenerApi>::new(key), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 

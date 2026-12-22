@@ -13,13 +13,13 @@ use core::task::Poll;
 use core::task::Waker;
 
 use teatro_core::Activation as _;
+use teatro_core::CallError;
 use teatro_core::Capability;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
 use teatro_core::Interfaces;
 use teatro_core::Message;
-use teatro_core::NoReply;
 use teatro_core::Persistence;
 use teatro_core::runtime::Access;
 use teatro_core::runtime::Dispatch;
@@ -255,13 +255,13 @@ impl<G: Grain, T, W> Stage<G, T, W> {
     ///
     /// # Errors
     ///
-    /// [`NoReply`] if the hosted grain's turn failed.
+    /// [`CallError::NoReply`] if the hosted grain's turn failed.
     ///
     /// # Panics
     ///
     /// If the stage hosts no grain for `C` with that key.
     #[track_caller]
-    pub fn ask<C, M>(&mut self, key: &C::Key, msg: M) -> Result<M::Reply, NoReply>
+    pub fn ask<C, M>(&mut self, key: &C::Key, msg: M) -> Result<M::Reply, CallError>
     where
         C: Capability<Request: From<M>>,
         M: Message,

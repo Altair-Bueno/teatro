@@ -204,7 +204,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Renew as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -218,7 +218,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -232,7 +232,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Advertise<Bytes> as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -246,7 +246,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Claim<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -260,7 +260,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Release<Bytes> as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -274,6 +274,6 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Locate<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }

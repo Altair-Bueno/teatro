@@ -12,6 +12,7 @@ use serde::Serialize;
 use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -229,7 +230,7 @@ async fn lone(path: &str) -> (&'static Lone, Running<Lone>) {
     (silo, running)
 }
 
-async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send> + Send,
     ListenerApi: Accepts<M> + Decodes<M>,
@@ -237,7 +238,7 @@ where
     let awaiting = client
         .request(&GrainId::<ListenerApi>::new(key), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 

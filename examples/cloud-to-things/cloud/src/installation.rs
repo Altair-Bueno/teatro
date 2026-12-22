@@ -8,6 +8,7 @@ use core::future::ready;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
+use teatro::CallError;
 use teatro::CallInto;
 use teatro::Caller;
 use teatro::Clock;
@@ -47,8 +48,8 @@ pub struct Gateway;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotApplied;
 
-impl From<NoReply> for NotApplied {
-    fn from(NoReply: NoReply) -> Self {
+impl From<CallError> for NotApplied {
+    fn from(_: CallError) -> Self {
         Self
     }
 }

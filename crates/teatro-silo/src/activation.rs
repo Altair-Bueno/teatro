@@ -449,7 +449,7 @@ macro_rules! flavor {
                 )
                 .await;
                 match delivered {
-                    Ok(()) => Awaiting::<S, M::Reply>::new(silo, receiver).reply().await,
+                    Ok(()) => Ok(Awaiting::<S, M::Reply>::new(silo, receiver).reply().await?),
                     Err(_refused) => Err(NoReply),
                 }
             }

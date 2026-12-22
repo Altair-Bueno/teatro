@@ -963,7 +963,7 @@ where
     ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
         let (target, name) = cx.id().key();
         let row = self.row(target.key(), *name);
-        async move { on_silo::<ReminderTableApi, DropReminder>::call_local(cx, &(), DropReminder(row?)).await }
+        async move { Ok(on_silo::<ReminderTableApi, DropReminder>::call_local(cx, &(), DropReminder(row?)).await?) }
     }
 }
 }
@@ -1144,7 +1144,7 @@ where
             + teatro_silo::Awaits<S, ReminderTableApi, M>,
     {
         let asked = Client::new(silo).request(&GrainId::<ReminderTableApi>::new(()), msg);
-        async move { asked.await.map_err(|_| NoReply)?.reply().await }
+        async move { Ok(asked.await.map_err(|_| NoReply)?.reply().await?) }
     }
 
     /// The next firing due, waiting for it.

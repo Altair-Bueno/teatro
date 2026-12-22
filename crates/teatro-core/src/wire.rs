@@ -10,7 +10,8 @@ use crate::identity::Fingerprint;
 use crate::runtime::DecodeError;
 
 /// A wire format. Its failures stay inside the runtime: grains only ever see
-/// [`Undelivered`](crate::Undelivered) or [`NoReply`](crate::NoReply).
+/// [`Undelivered`](crate::Undelivered), [`CallError`](crate::CallError) or
+/// [`NoReply`](crate::NoReply).
 pub trait Codec {
     /// Why encoding or decoding failed.
     type Error;

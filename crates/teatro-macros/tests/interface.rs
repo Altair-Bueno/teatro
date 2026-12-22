@@ -628,7 +628,7 @@ impl<C: Send> Handle<Activated, C> for Pinger {
 impl<C: SetReminder<Self> + Send> Handle<Remind, C> for Pinger {
     async fn handle(&mut self, Remind: Remind, cx: &mut C) -> Result<(), NoReply> {
         let daily = Schedule::Every(Duration::from_hours(24));
-        cx.remind(ReminderName::new("tock"), daily, Tock).await
+        Ok(cx.remind(ReminderName::new("tock"), daily, Tock).await?)
     }
 }
 
@@ -636,7 +636,8 @@ impl<C: SetTimer<Self>> Handle<Arm, C> for Pinger {
     async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), NoReply> {
         cx.after("tick", Duration::from_secs(1), Tick).await?;
         cx.every("tock", Duration::ZERO, Duration::from_secs(2), Tock)
-            .await
+            .await?;
+        Ok(())
     }
 }
 

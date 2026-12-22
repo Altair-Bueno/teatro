@@ -18,6 +18,7 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::CallInto;
 use teatro::Grain;
 use teatro::GrainId;
@@ -511,7 +512,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Renew as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -525,7 +526,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -539,7 +540,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Advertise<Bytes> as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -553,7 +554,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Claim<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -567,7 +568,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Release<Bytes> as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -581,7 +582,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Locate<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
         let me = self.me.clone();
-        async move { OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_local(cx, &me, msg).await?) }
     }
 }
 
@@ -824,7 +825,7 @@ fn pair(left_hosts: bool, right_hosts: bool) -> (Client<Node>, Client<Node>) {
     (Client::new(left), Client::new(right))
 }
 
-async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, NoReply>
+async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -832,7 +833,7 @@ where
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 
@@ -848,7 +849,7 @@ async fn advertised(client: Client<Node>, asking: &Peer) -> bool {
             .await
         {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(NoReply),
+            Err(_) => Err(CallError::Refused),
         };
         if matches!(found, Ok(Some(_))) {
             return true;
@@ -983,7 +984,7 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
     );
-    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(NoReply));
+    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(CallError::NoReply));
     assert_eq!(ask(right, 3, Read).await, Ok((0, 1)));
 }
 
@@ -1189,7 +1190,7 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
         "no silo advertised tallies"
     );
     let asked = Instant::now();
-    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(NoReply));
+    assert_eq!(ask(left, 3, Bump { by: 1 }).await, Err(CallError::NoReply));
     assert!(
         asked.elapsed() >= RESPONSE_TIMEOUT / 2,
         "{:?}",
@@ -1450,6 +1451,7 @@ mod tls {
     use super::Boot;
     use super::Bump;
     use super::Bytes;
+    use super::CallError;
     use super::Client;
     use super::Encode;
     use super::Fingerprint;
@@ -1461,7 +1463,6 @@ mod tls {
     use super::LinkApi;
     use super::Listener;
     use super::Loss;
-    use super::NoReply;
     use super::Node;
     use super::Peer;
     use super::Postcard;
@@ -1778,7 +1779,7 @@ mod tls {
             "no silo advertised tallies"
         );
         let asked = Instant::now();
-        assert_eq!(ask(left, 7, Bump { by: 2 }).await, Err(NoReply));
+        assert_eq!(ask(left, 7, Bump { by: 2 }).await, Err(CallError::NoReply));
         assert!(
             asked.elapsed() < RESPONSE_TIMEOUT / 2,
             "{:?}",

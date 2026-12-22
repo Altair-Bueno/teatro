@@ -236,7 +236,8 @@ impl<C: SetReminder<Self> + Send> Handle<Remember, C> for Crier {
             Schedule::Once(Duration::ZERO),
             Post { letter: OneWay },
         )
-        .await
+        .await?;
+        Ok(())
     }
 }
 

@@ -143,12 +143,12 @@ macro_rules! delivery {
             use futures_util::future::{Either, select};
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
             use teatro::system::{Frame, Header, Kind, Receive, Refused, Retry, Transmit, Undeliverable};
-            use teatro::{GrainInterface, Message, Receives, Undelivered};
+            use teatro::{CallError, GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
-                Awaits, Board, BufferOf, CallsApi, CodecOf, Decoder, Expect, Forget, PeerOf, Reach,
+                Answer, Awaits, Board, BufferOf, CallsApi, CodecOf, Decoder, Expect, Forget, PeerOf, Reach,
                 Sends, boards, calls, encode, encode_mail, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
@@ -1131,6 +1131,10 @@ macro_rules! delivery {
             }
 
 
+            /// Send `msg` to the grain `key`, its outcome going to `sink`.
+            /// Hands both back when it certainly went nowhere. A message
+            /// whose link never confirmed taking it may have: a call then
+            /// gets no reply, and only a one-way message is handed back.
             async fn post<S, J, M>(
                 silo: &'static S,
                 key: J::Key,
@@ -1182,6 +1186,10 @@ macro_rules! delivery {
                         }
                         Offered::Unconfirmed(msg, sink) => {
                             evict::<J, S>(silo, at, peer).await;
+                            if !sink.ignored() {
+                                sink.fail();
+                                return Ok(());
+                            }
                             value = (msg, sink);
                             break;
                         }
@@ -1315,12 +1323,14 @@ macro_rules! delivery {
             /// returning its outcome to await: decoded into what the grain
             /// takes when it is here, so that `M` may belong to any interface
             /// the grain implements, and handed on as it is to the silo that
-            /// holds the grain otherwise. `None` when it went nowhere.
+            /// holds the grain otherwise. Refused when it certainly went
+            /// nowhere, and no reply when its link never confirmed taking
+            /// it.
             pub(crate) async fn call_encoded<S, J, M>(
                 silo: &'static S,
                 key: J::Key,
                 payload: BufferOf<S>,
-            ) -> Option<Awaiting<S, ()>>
+            ) -> Result<Awaiting<S, ()>, CallError>
             where
                 S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
                 J: GrainInterface<Key: Hash>,
@@ -1333,7 +1343,7 @@ macro_rules! delivery {
                 let to = key.clone();
                 let called = reach_encoded::<S, J, M>(silo, key, payload).await;
                 #[cfg(feature = "tracing")]
-                if called.is_none() {
+                if called.is_err() {
                     crate::trace::undelivered::<J>(&to, Some(M::NAME));
                 }
                 called
@@ -1344,7 +1354,7 @@ macro_rules! delivery {
                 silo: &'static S,
                 key: J::Key,
                 payload: BufferOf<S>,
-            ) -> Option<Awaiting<S, ()>>
+            ) -> Result<Awaiting<S, ()>, CallError>
             where
                 S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
                 J: GrainInterface<Key: Hash>,
@@ -1354,10 +1364,10 @@ macro_rules! delivery {
                 $($remote)*
             {
                 let message = Fingerprint::message::<M>();
-                let decoded = silo.network().map(|network| {
-                    <S as Route<J>>::Implements::decode_mail(&network.codec, message, payload.as_ref())
+                let decoded = silo.network().and_then(|network| {
+                    <S as Route<J>>::Implements::decode_mail(&network.codec, message, payload.as_ref()).ok()
                 });
-                let mail = <S as Route<J>>::mail(decoded?.ok()?);
+                let mail = <S as Route<J>>::mail(decoded.ok_or(CallError::Refused)?);
                 let deadline = deadline_of::<S, M>(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let terms = Terms { deadline, decode: Some(answered::<S>) };
@@ -1378,28 +1388,29 @@ macro_rules! delivery {
                     )
                     .await;
                     let (peer, at, (mail, sink)) = match delivered {
-                        Ok(()) => return Some(Awaiting::called(silo, receiver)),
-                        Err(Refusal::Refused(_) | Refusal::Fenced(..)) => return None,
+                        Ok(()) => return Ok(Awaiting::called(silo, receiver)),
+                        Err(Refusal::Refused(_) | Refusal::Fenced(..)) => return Err(CallError::Refused),
                         Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
                     };
                     let encoded = silo
                         .network()
-                        .and_then(|network| encode(&network.codec, &at, network.frame(silo)))?;
+                        .and_then(|network| encode(&network.codec, &at, network.frame(silo)))
+                        .ok_or(CallError::Refused)?;
                     let payload = payload.clone();
                     let to = (Fingerprint::interface::<J>(), J::VERSION, message);
                     match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
-                        Offered::Sent => return Some(Awaiting::called(silo, receiver)),
-                        Offered::Failed((), _) => return None,
+                        Offered::Sent => return Ok(Awaiting::called(silo, receiver)),
+                        Offered::Failed((), _) => return Err(CallError::Refused),
                         Offered::Unconfirmed((), _) => {
                             evict::<J, S>(silo, at, peer).await;
-                            return None;
+                            return Err(CallError::NoReply);
                         }
                         Offered::Retry((), sink) => {
                             evict::<J, S>(silo, at.clone(), peer).await;
                             key = at;
                             value = (mail, sink);
                             if !wait_out(silo, Duration::ZERO, until).await {
-                                return None;
+                                return Err(CallError::Refused);
                             }
                         }
                     }
@@ -1480,15 +1491,48 @@ macro_rules! delivery {
                     }
                     (None, Kind::Call(id)) => {
                         let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
-                        let frame = Frame::no_reply(header, id, empty);
-                        let unanswered = Receive { from, frame };
-                        let _ingress_full = to_pinned(silo, ingress, (), unanswered, None, internal).await;
+                        unanswered(silo, origin, Frame::no_reply(header, id, empty)).await;
                     }
                     (None, _) => {
                         let lost = Undeliverable { header, origin, loss };
                         let _ingress_full = to_pinned(silo, ingress, (), lost, None, internal).await;
                     }
                 }
+            }
+
+            /// Tell `origin`, the silo that made a call, that it has no
+            /// reply, as `frame` says: through this silo's ingress when it
+            /// is this one, and through the link to it otherwise.
+            pub(crate) async fn unanswered<S>(silo: &'static S, origin: PeerOf<S>, frame: Frame<BufferOf<S>, PeerOf<S>>)
+            where
+                S: Silo,
+                $($remote)*
+                $($ingress)*
+            {
+                if silo.network().is_some_and(|network| network.me == origin) {
+                    let received = Receive { from: origin, frame };
+                    let _ingress_full =
+                        to_pinned(silo, crate::cluster::ingress::<S>, (), received, None, internal).await;
+                } else {
+                    let _link_full = to_pinned(silo, links::<S>, origin, frame, None, |key, frame| {
+                        Envelope::internal(key, Transmit(frame).into())
+                    })
+                    .await;
+                }
+            }
+
+            /// Tell the caller of the call `id` this silo made that it was
+            /// refused: no attempt at it ran, and none ever will.
+            pub(crate) async fn refuse<S>(silo: &'static S, id: u64)
+            where
+                S: Silo,
+                $($remote)*
+            {
+                let refused = Answer { id, reply: Err(CallError::Refused) };
+                let _calls_gone = to_pinned(silo, calls::<S>, (), refused, None, |key, msg| {
+                    Envelope::internal(key, msg.into())
+                })
+                .await;
             }
 
             /// A message to the silo's ingress nobody awaits the outcome of.

@@ -23,6 +23,7 @@ use derive_where::derive_where;
 use futures_util::FutureExt as _;
 use hashbrown::HashMap;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -609,14 +610,14 @@ macro_rules! flavor {
                     .await;
                 let told = match asked {
                     Ok(awaiting) => awaiting.reply().await,
-                    Err(_) => Err(NoReply),
+                    Err(_) => Err(CallError::Refused),
                 };
                 match told {
                     Ok(Ok(())) => {
                         self.told = wanted;
                         Ok(())
                     }
-                    Ok(Err(crate::clock::ClockFull)) | Err(NoReply) => Err(NotArmed),
+                    Ok(Err(crate::clock::ClockFull)) | Err(_) => Err(NotArmed),
                 }
             }
         }
@@ -825,7 +826,7 @@ macro_rules! flavor {
                         target.key().clone(),
                         disarm,
                     );
-                    async move { called.await.map_err(|_undelivered| NoReply)?.reply().await }
+                    async move { Ok(called.await.map_err(|_undelivered| NoReply)?.reply().await?) }
                 }
             }
 

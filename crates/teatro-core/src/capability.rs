@@ -5,10 +5,10 @@ use derive_where::derive_where;
 
 use crate::Accepts;
 use crate::Activation;
+use crate::CallError;
 use crate::GrainId;
 use crate::GrainInterface;
 use crate::Message;
-use crate::NoReply;
 
 /// Where grains of an interface may run, declared by the interface so that
 /// any silo can place them knowing only the interface.
@@ -115,7 +115,7 @@ pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message> {
         &mut self,
         key: &C::Key,
         msg: M,
-    ) -> impl Future<Output = Result<M::Reply, NoReply>>;
+    ) -> impl Future<Output = Result<M::Reply, CallError>>;
 }
 
 /// [`LocalOnSilo`] for work-stealing executors.
@@ -125,7 +125,7 @@ pub trait OnSilo<C: Capability + Accepts<M>, M: Message> {
         &mut self,
         key: &C::Key,
         msg: M,
-    ) -> impl Future<Output = Result<M::Reply, NoReply>> + Send;
+    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send;
 }
 
 /// Context capability: call the capability grain `C` that shares this
@@ -135,7 +135,7 @@ pub trait OnSilo<C: Capability + Accepts<M>, M: Message> {
 ///
 /// ```compile_fail,E0271
 /// use teatro_core::{Accepts, Activation, Anywhere, GrainId, GrainInterface};
-/// use teatro_core::{LocalForKey, Message, NoReply, SiloOnly};
+/// use teatro_core::{CallError, LocalForKey, Message, SiloOnly};
 ///
 /// enum Bus {}
 /// impl GrainInterface for Bus {
@@ -170,7 +170,7 @@ pub trait OnSilo<C: Capability + Accepts<M>, M: Message> {
 /// }
 /// // A grain placed `Anywhere` cannot reach a bus keyed like itself.
 /// impl LocalForKey<Bus, Ping> for Cx {
-///     async fn call_colocated(&mut self, _: Ping) -> Result<(), NoReply> {
+///     async fn call_colocated(&mut self, _: Ping) -> Result<(), CallError> {
 ///         Ok(())
 ///     }
 /// }
@@ -181,7 +181,7 @@ where
     M: Message,
 {
     /// Ask the colocated capability grain to handle `msg`.
-    fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, NoReply>>;
+    fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, CallError>>;
 }
 
 /// [`LocalForKey`] for work-stealing executors.
@@ -191,5 +191,8 @@ where
     M: Message,
 {
     /// Ask the colocated capability grain to handle `msg`.
-    fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, NoReply>> + Send;
+    fn call_colocated(
+        &mut self,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send;
 }

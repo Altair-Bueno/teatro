@@ -739,7 +739,7 @@ duplicate! {
                 let row = store.row(cx)?;
                 let stored = on_silo_trait::<DatabaseApi, LoadRow>::call_local(cx, &(), LoadRow(row))
                     .await
-                    .map_err(StoreError::Database)?;
+                    .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
                 store.decode(stored)
             }
         }
@@ -767,7 +767,7 @@ duplicate! {
                 };
                 let outcome = on_silo_trait::<DatabaseApi, SaveRow>::call_local(cx, &(), save)
                     .await
-                    .map_err(StoreError::Database)?;
+                    .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
                 Ok(Saved { grain, outcome })
             }
         }
@@ -790,7 +790,7 @@ duplicate! {
                 let clear = ClearRow { row, expected };
                 on_silo_trait::<DatabaseApi, ClearRow>::call_local(cx, &(), clear)
                     .await
-                    .map_err(StoreError::Database)
+                    .map_err(|unanswered| StoreError::Database(unanswered.into()))
             }
         }
     }

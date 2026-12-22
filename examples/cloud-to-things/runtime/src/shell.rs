@@ -43,9 +43,9 @@ use rustyline::DefaultEditor;
 use rustyline::ExternalPrinter;
 use rustyline::error::ReadlineError;
 use teatro::Accepts;
+use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Message;
-use teatro::NoReply;
 use teatro_silo::Awaits;
 use teatro_silo::Client;
 use teatro_silo::Route;
@@ -226,7 +226,7 @@ fn celsius(reading: Reading) -> String {
 }
 
 /// Ask a grain for something it answers without a value.
-async fn tell<I, M, S>(client: Client<S>, key: I::Key, msg: M) -> Result<String, NoReply>
+async fn tell<I, M, S>(client: Client<S>, key: I::Key, msg: M) -> Result<String, CallError>
 where
     S: Route<I>,
     I: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, I, M> + Awaits<S, I, M>>,
@@ -235,7 +235,11 @@ where
     ask(client, key, msg).await.map(|()| "done".to_owned())
 }
 
-async fn run<S: Operated>(client: Client<S>, me: &Peer, command: Command) -> Result<Next, NoReply> {
+async fn run<S: Operated>(
+    client: Client<S>,
+    me: &Peer,
+    command: Command,
+) -> Result<Next, CallError> {
     Ok(Next::Say(match command {
         Command::Switch {
             device,
@@ -405,7 +409,8 @@ pub async fn shell<S: Operated>(
                     Ok(Line { command }) => match run(client, me, command).await {
                         Ok(Next::Say(answer)) => screen.print(&answer)?,
                         Ok(Next::End(exit)) => return Ok(exit),
-                        Err(NoReply) => screen.print(&"no reply: no silo took it, or it failed")?,
+                        Err(CallError::Refused) => screen.print(&"refused: no silo took it, so it did not run")?,
+                        Err(CallError::NoReply) => screen.print(&"no reply: it failed, or may still run")?,
                     },
                     Err(usage) => screen.print(&usage.to_string().trim_end())?,
                 }

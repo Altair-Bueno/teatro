@@ -17,6 +17,7 @@ use futures_util::future::join_all;
 use teatro::Activated;
 use teatro::Activation;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Caller;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -131,7 +132,7 @@ where
     async fn query(&self, add: Add, cx: &mut C) -> Result<Counted, NoReply> {
         let counter = GrainId::new(*cx.id().key());
         match cx.call(&counter, add).await {
-            Ok(pending) => pending.await,
+            Ok(pending) => Ok(pending.await?),
             Err(_undelivered) => Err(NoReply),
         }
     }
@@ -251,11 +252,11 @@ fn configured(config: SiloConfig, idle: Option<Duration>) -> &'static Counting {
     silo
 }
 
-async fn add(client: Client<Counting>, key: u32, n: u32) -> Result<Counted, NoReply> {
+async fn add(client: Client<Counting>, key: u32, n: u32) -> Result<Counted, CallError> {
     let awaiting = client
         .request(&GrainId::<FrontApi>::new(key), Add { n })
         .await
-        .map_err(|_| NoReply)?;
+        .map_err(|_| CallError::Refused)?;
     awaiting.reply().await
 }
 
@@ -305,7 +306,7 @@ async fn pools_serve_requests_from_many_threads_with_their_members() {
         let awaiting = client
             .request(&GrainId::<PoolApi>::new(1), Take { ms: 1 })
             .await
-            .map_err(|_| NoReply)?;
+            .map_err(|_| CallError::Refused)?;
         awaiting.reply().await
     };
     let turns = join_all((0..REQUESTS).map(|_| take())).await;

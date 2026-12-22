@@ -10,6 +10,7 @@ use derive_where::derive_where;
 use duplicate::duplicate;
 use teatro_core::Accepts;
 use teatro_core::Activation;
+use teatro_core::CallError;
 use teatro_core::CallInto;
 use teatro_core::Caller;
 use teatro_core::Capability;
@@ -27,7 +28,6 @@ use teatro_core::LocalOnSilo;
 use teatro_core::Message;
 use teatro_core::Messenger;
 use teatro_core::NextTo;
-use teatro_core::NoReply;
 use teatro_core::OnSilo;
 use teatro_core::Outcome;
 use teatro_core::Persist;
@@ -163,7 +163,7 @@ pub(crate) type SendAnswer<M> = Result<(), Undelivered<M>>;
 
 /// What a call gets back: the pending reply, or the message undelivered.
 pub(crate) type CallAnswer<M> =
-    Result<Ready<Result<<M as Message>::Reply, NoReply>>, Undelivered<M>>;
+    Result<Ready<Result<<M as Message>::Reply, CallError>>, Undelivered<M>>;
 
 /// What a call into passes: the target, the message, where the outcome goes
 /// and the context it carries.
@@ -192,7 +192,7 @@ pub(crate) type CalledLocal<C, M> = (<C as GrainInterface>::Key, M, PhantomData<
 pub(crate) type CalledColocated<C, M> = (M, PhantomData<fn() -> C>);
 
 /// What a call to a capability gets back.
-pub(crate) type LocalAnswer<M> = Result<<M as Message>::Reply, NoReply>;
+pub(crate) type LocalAnswer<M> = Result<<M as Message>::Reply, CallError>;
 
 pub(crate) fn call_local_effect<C: GrainInterface, M: Message>(key: &C::Key) -> Effect {
     Effect::new(Kind::CallLocal, C::NAME, M::NAME, key)
@@ -244,8 +244,12 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
             }
             unreachable!("the stage hosts the capability");
         }
-        self.script
-            .answer(effect, args, |_| unit().ok_or(NoReply), |_| Err(NoReply))
+        self.script.answer(
+            effect,
+            args,
+            |_| unit().ok_or(CallError::NoReply),
+            |_| Err(CallError::NoReply),
+        )
     }
 
     /// The name of the grain's own timer that message `M` to capability
@@ -332,7 +336,7 @@ duplicate! {
         M: Crosses<I, Reply: 'static maybe_send> maybe_send,
         W: Carries<I::Key> + Carries<M> + Carries<M::Reply>,
     {
-        type Pending = Ready<Result<M::Reply, NoReply>>;
+        type Pending = Ready<Result<M::Reply, CallError>>;
 
         fn call(
             &mut self,
@@ -345,7 +349,7 @@ duplicate! {
             let answer = self.script.answer::<Sent<I, M>, CallAnswer<M>>(
                 &effect,
                 (to.clone(), msg),
-                |_| Ok(ready(unit().ok_or(NoReply))),
+                |_| Ok(ready(unit().ok_or(CallError::NoReply))),
                 |(_, msg)| Err(Undelivered::new(msg)),
             );
             ready(answer.map(|pending| {
@@ -482,7 +486,7 @@ duplicate! {
             name: ReminderName,
             schedule: Schedule,
             msg: M,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send
+        ) -> impl Future<Output = Result<(), CallError>> maybe_send
         where
             M: Message,
             G::Implements: Pick<M, N, Interface: Decodes<M>>,
@@ -497,11 +501,11 @@ duplicate! {
                     self.script.fail(why);
                     mail
                 });
-            ready(self.script.answer::<Reminded<G::Mailbox>, Result<(), NoReply>>(
+            ready(self.script.answer::<Reminded<G::Mailbox>, Result<(), CallError>>(
                 &effect,
                 (name, schedule, mail),
                 |_| Ok(()),
-                |_| Err(NoReply),
+                |_| Err(CallError::NoReply),
             ))
         }
     }

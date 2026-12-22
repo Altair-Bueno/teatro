@@ -23,6 +23,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -434,13 +435,17 @@ impl Started {
         Reminding { _stop: stop }
     }
 
-    async fn ask<M>(&self, msg: M) -> Result<M::Reply, NoReply>
+    async fn ask<M>(&self, msg: M) -> Result<M::Reply, CallError>
     where
         M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
         TallyApi: Accepts<M> + Decodes<M>,
     {
         let to = GrainId::<TallyApi>::new(KEY);
-        let awaiting = self.client.request(&to, msg).await.map_err(|_| NoReply)?;
+        let awaiting = self
+            .client
+            .request(&to, msg)
+            .await
+            .map_err(|_| CallError::Refused)?;
         awaiting.reply().await
     }
 
@@ -986,14 +991,17 @@ async fn silos_on_one_thread_are_reminded_until_they_forget(files: Scratch) {
                 let awaiting = client
                     .request_local(to, Read {})
                     .await
-                    .map_err(|_| NoReply)?;
+                    .map_err(|_| CallError::Refused)?;
                 awaiting.reply().await
             };
             let arm = Arm {
                 schedule: Schedule::Every(millis(100)),
                 bump: Bump { by: 1, failures: 1 },
             };
-            let armed = client.request_local(to, arm).await.map_err(|_| NoReply);
+            let armed = client
+                .request_local(to, arm)
+                .await
+                .map_err(|_| CallError::Refused);
             assert_eq!(armed.unwrap().reply().await, Ok(true));
             let mut reminded = false;
             for _ in 0..250 {
@@ -1007,7 +1015,7 @@ async fn silos_on_one_thread_are_reminded_until_they_forget(files: Scratch) {
             let disarm = client
                 .request_local(to, Disarm {})
                 .await
-                .map_err(|_| NoReply);
+                .map_err(|_| CallError::Refused);
             assert_eq!(disarm.unwrap().reply().await, Ok(true));
             silo.binding().sleep(Duration::from_secs(1)).await;
             let forgotten = read().await.unwrap();

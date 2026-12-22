@@ -29,8 +29,9 @@ pub trait Message: 'static {
     /// subtracted: the receiving silo restarts the countdown with the time
     /// left when the frame left, so a request may be handled up to its transit
     /// time late, at most one extra TTL per hop. An expired request is never
-    /// handled; its caller sees [`NoReply`](crate::NoReply). A call made
-    /// during a turn expires no later than the request that turn is handling.
+    /// handled; its caller sees
+    /// [`CallError::NoReply`](crate::CallError::NoReply). A call made during
+    /// a turn expires no later than the request that turn is handling.
     const TTL: Option<Duration> = None;
     /// Value returned to a caller by a successful turn.
     type Reply: 'static;
@@ -104,7 +105,8 @@ impl<I: GrainInterface> fmt::Debug for GrainId<I> {
 pub trait Grain: 'static {
     /// The interface this grain implements.
     type Interface: GrainInterface;
-    /// Failure of a turn, reported to callers as [`NoReply`](crate::NoReply).
+    /// Failure of a turn, reported to callers as
+    /// [`CallError::NoReply`](crate::CallError::NoReply).
     type Error;
 }
 
@@ -153,10 +155,11 @@ pub trait Virtual: Grain<Interface: GrainInterface<Placement: SingleActivation>>
 /// their own silo without asking the directory. It implements only
 /// [`LocalQuery`] and [`Query`]: changes made by a write turn would be lost,
 /// so the runtime only runs its requests through the dispatch traits' `query`
-/// and answers any write request with [`NoReply`](crate::NoReply). It never
-/// receives [`Activated`]. Because it never blocks a call cycle, it is where
-/// turns that await replies with [`Caller`](crate::Caller) belong, such as an
-/// API entry point.
+/// and answers any write request with
+/// [`CallError::NoReply`](crate::CallError::NoReply). It never receives
+/// [`Activated`]. Because it never blocks a call cycle, it is where turns
+/// that await replies with [`Caller`](crate::Caller) belong, such as an API
+/// entry point.
 pub trait Stateless: Grain<Interface: GrainInterface<Placement = Worker>> + Default {}
 
 /// A grain created by its silo, together with resources such as a bus, a
@@ -214,7 +217,7 @@ pub trait Query<M: Message, C>: Grain + Sync {
 /// Query turns of one activation run alongside each other; a write turn runs
 /// alone. A write turn holds the grain across its awaits, so a call that
 /// cycles back to a grain in a write turn waits until the response timeout
-/// ends the cycle with [`NoReply`](crate::NoReply).
+/// ends the cycle with [`CallError::NoReply`](crate::CallError::NoReply).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Access {
     /// Query turn: leaves the grain's own value unchanged, whatever messages
@@ -231,7 +234,7 @@ pub enum Access {
 /// into the caller's slot, a wire responder encodes it with its codec. Either
 /// way it holds the reply until the turn is saved, or released, when the
 /// turn skipped or deferred its save; if the save fails the caller sees
-/// [`NoReply`](crate::NoReply).
+/// [`CallError::NoReply`](crate::CallError::NoReply).
 pub trait Respond<M: Message> {
     /// Hand over the reply of a successful handler.
     fn respond(&mut self, reply: M::Reply);

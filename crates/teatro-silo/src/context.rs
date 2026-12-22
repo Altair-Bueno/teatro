@@ -9,6 +9,7 @@ use core::time::Duration;
 use derive_where::derive_where;
 use teatro::Accepts;
 use teatro::Activation;
+use teatro::CallError;
 use teatro::CallInto;
 use teatro::Caller;
 use teatro::Capability;
@@ -453,8 +454,8 @@ pub(crate) fn downcast<T: 'static>(reply: Reply) -> Result<T, NoReply> {
         .map_err(|_mismatch| NoReply)
 }
 
-/// A reply being awaited, resolving to [`NoReply`] after the silo's
-/// response timeout.
+/// A reply being awaited, resolving to [`CallError::NoReply`] after the
+/// silo's response timeout.
 pub struct Awaiting<S: Silo, T> {
     silo: &'static S,
     receiver: ReplyReceiver<S>,
@@ -494,43 +495,52 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     ///
     /// # Errors
     ///
-    /// [`NoReply`] when the turn failed, the reply was lost or the response
-    /// timeout elapsed first.
-    pub async fn reply(self) -> Result<T, NoReply> {
-        self.outcome().await.and_then(downcast::<T>)
+    /// [`CallError::Refused`] when the silo holding the grain had no room
+    /// for the call, which never ran. [`CallError::NoReply`] when the turn
+    /// failed, the reply was lost, the response timeout elapsed first, or
+    /// nobody knows whether the call ran.
+    pub async fn reply(self) -> Result<T, CallError> {
+        let reply = self.outcome().await?;
+        downcast::<T>(reply).map_err(|NoReply| CallError::NoReply)
     }
 
     /// Wait until the grain answered, whatever its reply.
-    pub(crate) async fn answered(self) -> Result<(), NoReply> {
+    pub(crate) async fn answered(self) -> Result<(), CallError> {
         self.outcome().await.map(drop)
     }
 
-    async fn outcome(mut self) -> Result<Reply, NoReply> {
+    async fn outcome(mut self) -> Result<Reply, CallError> {
         let wait = self.silo.config().response_timeout;
         let reply = recv_within(self.silo, &mut self.receiver, wait)
             .await
-            .unwrap_or(Err(NoReply));
+            .unwrap_or(Err(CallError::NoReply));
         #[cfg(feature = "tracing")]
-        self.call
-            .record("outcome", if reply.is_ok() { "ok" } else { "no reply" });
+        self.call.record(
+            "outcome",
+            match reply {
+                Ok(_) => "ok",
+                Err(CallError::Refused) => "refused",
+                Err(CallError::NoReply) => "no reply",
+            },
+        );
         reply
     }
 }
 
 async fn ask<S: Silo, T: 'static, M>(
     awaiting: impl Future<Output = Result<Awaiting<S, T>, Undelivered<M>>>,
-) -> Result<T, NoReply> {
+) -> Result<T, CallError> {
     match awaiting.await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_undelivered) => Err(NoReply),
+        Err(_undelivered) => Err(CallError::Refused),
     }
 }
 
 /// Future of a reply awaited through [`LocalCaller`].
-pub type LocalPending<T> = Pin<Box<dyn Future<Output = Result<T, NoReply>>>>;
+pub type LocalPending<T> = Pin<Box<dyn Future<Output = Result<T, CallError>>>>;
 
 /// Future of a reply awaited through [`Caller`].
-pub type SendPending<T> = Pin<Box<dyn Future<Output = Result<T, NoReply>> + Send>>;
+pub type SendPending<T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send>>;
 
 macro_rules! messaging {
     ($ty:ident [$($param:ident),*], $deadline:expr) => {
@@ -735,7 +745,7 @@ where
         &mut self,
         key: &C::Key,
         msg: M,
-    ) -> impl Future<Output = Result<M::Reply, NoReply>> {
+    ) -> impl Future<Output = Result<M::Reply, CallError>> {
         ask(local::call::<S, C, M>(
             self.silo,
             self.deadline,
@@ -771,7 +781,7 @@ where
         &mut self,
         key: &C::Key,
         msg: M,
-    ) -> impl Future<Output = Result<M::Reply, NoReply>> + Send {
+    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send {
         ask(shared::call::<S, C, M>(
             self.silo,
             self.deadline,
@@ -789,7 +799,7 @@ where
     C::Key: Hash,
     M: Message<Reply: Send>,
 {
-    fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, NoReply>> {
+    fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, CallError>> {
         ask(local::call::<S, C, M>(
             self.silo,
             self.deadline,
@@ -822,7 +832,10 @@ where
     Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
-    fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, NoReply>> + Send {
+    fn call_colocated(
+        &mut self,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send {
         ask(shared::call::<S, C, M>(
             self.silo,
             self.deadline,
@@ -840,7 +853,8 @@ impl<S: Silo> Client<S> {
     ///
     /// Hands `msg` back when the silo cannot take it: no grain serves `to`
     /// here, or its mailbox closed or stayed full until the response
-    /// timeout.
+    /// timeout; and when the link to another silo never confirmed taking
+    /// it, although `msg` may then still arrive.
     pub fn post_local<J, M>(
         &self,
         to: &GrainId<J>,
@@ -897,7 +911,8 @@ impl<S: Silo> Client<S> {
     ///
     /// # Errors
     ///
-    /// Hands `msg` back when the silo cannot take it.
+    /// Hands `msg` back when the silo cannot take it: the call never runs.
+    /// One that may have left resolves to [`CallError::NoReply`] instead.
     pub fn request_local<J, M>(
         &self,
         to: &GrainId<J>,
@@ -1042,14 +1057,15 @@ impl<S: Silo> Client<S> {
     ///
     /// # Errors
     ///
-    /// [`NoReply`] when this silo's route of `J` does not decode `M`, it
-    /// reached no grain, the turn failed or the response timeout elapsed
-    /// first.
+    /// [`CallError::Refused`] when this silo's route of `J` does not decode
+    /// `M`, or it reached no grain and never will. [`CallError::NoReply`]
+    /// when the turn failed, the response timeout elapsed first, or nobody
+    /// knows whether it reached the grain.
     pub fn request_encoded_local<J, M>(
         &self,
         to: &GrainId<J>,
         payload: BufferOf<S>,
-    ) -> impl Future<Output = Result<(), NoReply>> + use<S, J, M>
+    ) -> impl Future<Output = Result<(), CallError>> + use<S, J, M>
     where
         S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
         J: GrainInterface<Key: Hash>,
@@ -1057,7 +1073,7 @@ impl<S: Silo> Client<S> {
         CodecOf<S>: Encode<J::Key>,
     {
         let called = local::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
-        async move { called.await.ok_or(NoReply)?.answered().await }
+        async move { called.await?.answered().await }
     }
 
     /// [`request_encoded_local`](Self::request_encoded_local), as a future
@@ -1065,14 +1081,12 @@ impl<S: Silo> Client<S> {
     ///
     /// # Errors
     ///
-    /// [`NoReply`] when this silo's route of `J` does not decode `M`, it
-    /// reached no grain, the turn failed or the response timeout elapsed
-    /// first.
+    /// As [`request_encoded_local`](Self::request_encoded_local).
     pub fn request_encoded<J, M>(
         &self,
         to: &GrainId<J>,
         payload: BufferOf<S>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send + use<S, J, M>
+    ) -> impl Future<Output = Result<(), CallError>> + Send + use<S, J, M>
     where
         S: Route<J, Implements: DecodeMail<CodecOf<S>>> + Sync,
         J: GrainInterface<Key: Hash + Send>,
@@ -1095,7 +1109,7 @@ impl<S: Silo> Client<S> {
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         let called = shared::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
-        async move { called.await.ok_or(NoReply)?.answered().await }
+        async move { called.await?.answered().await }
     }
 }
 
@@ -1123,15 +1137,18 @@ fn deadline_of_frame<S: Silo>(silo: &S, header: &teatro::system::Header) -> Opti
         .map(|ttl| silo.binding().now().saturating_add(ttl))
 }
 
-/// Whether the sender of a frame waiting on `receipt` learnt that the silo
-/// took it.
-async fn taken<S: Silo>(mut receipt: ReplyReceiver<S>) -> Result<(), Declined> {
+/// Whether the sender of a frame waiting on `receipt`, a `call` or not,
+/// learnt that the silo took it. When the task delivering the frame ended
+/// without telling, a one-way frame counts as declined; a call may have
+/// reached its grain, so its caller must not hear that it was refused.
+async fn taken<S: Silo>(mut receipt: ReplyReceiver<S>, call: bool) -> Result<(), Declined> {
     match ChannelsOf::<S>::recv(&mut receipt).await {
         Some(Ok(reply)) => match reply.0.downcast::<Declined>() {
             Ok(declined) => Err(*declined),
             Err(_taken) => Ok(()),
         },
-        Some(Err(NoReply)) | None => Err(Declined::Busy),
+        Some(Err(_)) | None if call => Ok(()),
+        Some(Err(_)) | None => Err(Declined::Busy),
     }
 }
 
@@ -1155,7 +1172,9 @@ macro_rules! links_side {
             /// [`Declined::Busy`] when the silo has no network, or the
             /// ingress or the grain stayed full until the frame's deadline
             /// or the response timeout: the peer then reports the frame
-            /// refused. [`Declined::Fenced`] when the silo is fenced and
+            /// refused, and a caller that its call never ran, so a link
+            /// that lost this answer must not say so itself.
+            /// [`Declined::Fenced`] when the silo is fenced and
             /// claims the grain no more: the peer then sends the frame
             /// again once the silo's claims lapsed.
             pub fn $receive(
@@ -1168,6 +1187,7 @@ macro_rules! links_side {
             {
                 let silo = self.silo;
                 let deadline = deadline_of_frame(silo, &frame.header);
+                let call = matches!(frame.header.kind, teatro::system::Kind::Call(_));
                 let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let received = $flavor::to_pinned(
                     silo,
@@ -1179,7 +1199,7 @@ macro_rules! links_side {
                 );
                 async move {
                     received.await.map_err(|_| Declined::Busy)?;
-                    taken::<S>(receipt).await
+                    taken::<S>(receipt, call).await
                 }
             }
 
@@ -1245,13 +1265,16 @@ macro_rules! links_side {
                     if let Some(peer) = boarded {
                         $flavor::land(silo, peer).await;
                     }
-                    let Some(teatro::system::Aftermath { forget, redeliver, lost, retry }) = aftermath else {
+                    let Some(teatro::system::Aftermath { forget, refused, unanswered, lost, retry }) = aftermath else {
                         return;
                     };
+                    if let Some(id) = refused {
+                        $flavor::refuse(silo, id).await;
+                    }
                     if let Some((from, frame, wait, loss)) = retry {
                         $flavor::retry(silo, from, frame, wait, loss).await;
                     }
-                    for (from, frame) in forget.into_iter().chain(redeliver) {
+                    if let Some((from, frame)) = forget {
                         let _ingress_full = $flavor::to_pinned(
                             silo,
                             crate::cluster::ingress::<S>,
@@ -1261,6 +1284,9 @@ macro_rules! links_side {
                             ignored_into,
                         )
                         .await;
+                    }
+                    if let Some((origin, frame)) = unanswered {
+                        $flavor::unanswered(silo, origin, frame).await;
                     }
                     if let Some(lost) = lost {
                         let _ingress_full = $flavor::to_pinned(

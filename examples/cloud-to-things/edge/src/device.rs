@@ -19,7 +19,6 @@ use teatro::LocalHandle;
 use teatro::LocalOnSilo;
 use teatro::LocalQuery;
 use teatro::Message;
-use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::system::LocalSetReminder;
@@ -135,7 +134,7 @@ where
 {
     cx.call_colocated(msg)
         .await
-        .map_err(|NoReply| DeviceError::Unavailable)?
+        .map_err(|_unanswered| DeviceError::Unavailable)?
         .map_err(DeviceError::Unit)
 }
 
@@ -154,10 +153,10 @@ where
         self.power = Some(power);
         let due = LocalOnSilo::<DeviceSettingsApi, _>::call_local(cx, &(), GetVerifyAfter)
             .await
-            .map_err(|NoReply| DeviceError::Unavailable)?;
+            .map_err(|_unanswered| DeviceError::Unavailable)?;
         cx.remind(VERIFY_REMINDER, Schedule::Once(due), VerifyPower)
             .await
-            .map_err(|NoReply| DeviceError::Unavailable)
+            .map_err(|_unanswered| DeviceError::Unavailable)
     }
 }
 
