@@ -4,10 +4,19 @@
 //! The directory follows the contract of
 //! [`conformance::directory`](crate::conformance::directory). Requests under
 //! way are served in any order, and answers arrive in any order, or as a
-//! failure although the request was served. Left out are a claim served after
-//! its own release whose answer never comes, which stands, and what a fenced
-//! activation still ending meets once its claim is released beside it: only
-//! activations never fenced are held to run under a claim.
+//! failure although the request was served.
+//!
+//! Left out:
+//!
+//! - an answer that is never reported: a claim served after its own release
+//!   stands then;
+//! - what a fenced activation still ending meets once its claim is released
+//!   beside it: only activations never fenced are held to run under a claim;
+//! - the end of a drain's window ([`Overdue`](super::Overdue)), and a fence
+//!   that lands while the spawner is asked;
+//! - what other silos tell of the grain ([`Evict`](super::Evict),
+//!   [`Relocated`](super::Relocated));
+//! - keys that may not run here, stateless grains, and more grains than one.
 
 extern crate std;
 
