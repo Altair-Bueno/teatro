@@ -33,6 +33,7 @@ mod channels;
 
 use alloc::rc::Rc;
 use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 
 pub use channels::MAX_BOUNDED;
@@ -164,6 +165,10 @@ impl Spawn for Tokio {
         let _detached = self.clock.handle.spawn(task);
         Ok(())
     }
+
+    fn offer(&self, task: SendTask) -> impl Future<Output = Result<(), SendTask>> + Send {
+        ready(Spawn::spawn(self, task))
+    }
 }
 
 /// Runs activations on a [`LocalSet`] owned by the binding, on the thread
@@ -249,5 +254,9 @@ impl SpawnLocal for TokioLocal {
     fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
         let _detached = self.set.spawn_local(task);
         Ok(())
+    }
+
+    fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>> {
+        ready(SpawnLocal::spawn_local(self, task))
     }
 }

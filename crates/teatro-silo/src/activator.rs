@@ -1378,11 +1378,11 @@ macro_rules! dispatch {
         }
 
         /// Hand `task` to the silo's spawner grain, waiting for room in its
-        /// mailbox for as long as that takes. The spawner hands each task
-        /// it reads to the executor at once and waits on no grain, so room
-        /// comes once it read the tasks queued before; no activator holds
-        /// it up. `task` is dropped only when the spawner is gone, or the
-        /// executor refuses it.
+        /// mailbox for as long as that takes. The spawner waits on no
+        /// grain, only for the executor to have room, which needs no task
+        /// to end, so room comes once it read the tasks queued before; no
+        /// activator holds it up. `task` is dropped only when the spawner
+        /// or the executor is gone.
         async fn spawn_waiting<I, S>(silo: &'static S, task: $task)
         where
             I: GrainInterface,

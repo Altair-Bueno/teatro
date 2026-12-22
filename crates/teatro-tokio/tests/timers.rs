@@ -446,6 +446,10 @@ impl Spawn for Lagging {
     fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
         Spawn::spawn(&self.inner, task)
     }
+
+    fn offer(&self, task: SendTask) -> impl Future<Output = Result<(), SendTask>> + Send {
+        self.inner.offer(task)
+    }
 }
 
 async fn ticks_by_the_clock(pacing: Pacing) -> u32 {

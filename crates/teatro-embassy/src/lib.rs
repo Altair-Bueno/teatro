@@ -86,10 +86,11 @@
 //! The [`Driver`]'s task queue has a capacity of its own, `T`, the second
 //! parameter of [`Embassy`]. It must hold every task handed to the binding
 //! before the driver runs: one per pinned grain and activator when the
-//! silo starts, and the activations the spawner grain starts in one turn
-//! of the driver. A task the queue cannot take is handed back, making
+//! silo starts. A task the queue cannot take then makes
 //! [`Boot::start`](teatro_silo::Boot::start) fail with
-//! [`Refused`](teatro_silo::Refused), or the activation answer no reply.
+//! [`Refused`](teatro_silo::Refused). Once the silo runs, the spawner grain
+//! waits for room when it starts more tasks in one turn of the driver than
+//! the queue holds, and the driver makes room at its next turn.
 #![no_std]
 
 extern crate alloc;
@@ -97,6 +98,7 @@ extern crate alloc;
 mod channel;
 
 use core::fmt;
+use core::future::Future;
 use core::time::Duration;
 
 pub use channel::EmbassyChannels;
@@ -205,6 +207,10 @@ impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
 impl<const N: usize, const T: usize> SpawnLocal for Embassy<N, T> {
     fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
         self.driver.spawn(task)
+    }
+
+    fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>> {
+        self.driver.offer(task)
     }
 }
 

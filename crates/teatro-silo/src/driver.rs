@@ -17,7 +17,8 @@ use crate::binding::LocalTask;
 /// statically allocated tasks.
 ///
 /// A binding implements [`SpawnLocal`](crate::SpawnLocal) by calling
-/// [`spawn`](Self::spawn), and one executor task drives the runner forever.
+/// [`spawn`](Self::spawn) and [`offer`](Self::offer), and one executor task
+/// drives the runner forever.
 #[derive_where(Clone)]
 pub struct LocalDriver<C: Channels> {
     tasks: C::Sender<LocalTask>,
@@ -56,6 +57,23 @@ impl<C: Channels> LocalDriver<C> {
     /// Hands `task` back when the queue is full or the runner is gone.
     pub fn spawn(&self, task: LocalTask) -> Result<(), LocalTask> {
         C::try_send(&self.tasks, task)
+    }
+
+    /// Queue `task` for the runner, waiting while the queue is full. The
+    /// runner empties the queue each time it runs, whatever its tasks wait
+    /// for, so room comes without any of them having to end.
+    ///
+    /// # Errors
+    ///
+    /// Hands `task` back once the runner is gone.
+    pub async fn offer(&self, task: LocalTask) -> Result<(), LocalTask> {
+        match C::reserve(&self.tasks).await {
+            Some(permit) => {
+                C::send(permit, task);
+                Ok(())
+            }
+            None => Err(task),
+        }
     }
 }
 

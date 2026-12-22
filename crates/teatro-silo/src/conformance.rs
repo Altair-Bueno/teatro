@@ -217,6 +217,7 @@ pub const UNCLEARABLE: u32 = 18;
 pub const BUS: u32 = 1;
 
 pub mod directory;
+pub mod executor;
 pub mod timers;
 
 /// Suite message `kit.counter.add`.
@@ -3963,7 +3964,8 @@ impl<B: Binding + SpawnLocal>
         }
         cx.silo()
             .binding()
-            .spawn_local(task)
+            .offer_local(task)
+            .await
             .map_err(|_task| crate::spawner::Refused)
     }
 }
@@ -4081,9 +4083,9 @@ async fn kit_fate<B: Binding>(mut answer: KitAnswer<B>) -> Fate {
 
 duplicate! {
     [
-        handle_trait spawn_trait spawn_method settle_method maybe_send shared_bounds;
-        [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [] [];
-        [Handle] [crate::Spawn] [spawn] [settle] [+ Send] [
+        handle_trait spawn_trait offer_method settle_method maybe_send shared_bounds;
+        [LocalHandle] [SpawnLocal] [offer_local] [settle_local] [] [];
+        [Handle] [crate::Spawn] [offer] [settle] [+ Send] [
             S: Sync,
             B: Sync,
             B::Channels: SendChannels,
@@ -4136,16 +4138,18 @@ duplicate! {
                 {
                     return Ok(Err(Refused));
                 }
-                let sent = Self::transmit(from, wire.as_ref(), frame).and_then(|(answer, kept)| {
-                    let started = silo.binding().now();
-                    let settled = Box::pin(async move {
-                        let fate = kit_fate::<B>(answer).await;
-                        let elapsed = silo.binding().now().saturating_sub(started);
-                        Client::new(silo).settle_method(to, kept, fate, elapsed).await;
-                    });
-                    silo.binding().spawn_method(settled).map_err(|_| Refused)
+                let (answer, kept) = match Self::transmit(from, wire.as_ref(), frame) {
+                    Ok(sent) => sent,
+                    Err(refused) => return Ok(Err(refused)),
+                };
+                let started = silo.binding().now();
+                let settled = Box::pin(async move {
+                    let fate = kit_fate::<B>(answer).await;
+                    let elapsed = silo.binding().now().saturating_sub(started);
+                    Client::new(silo).settle_method(to, kept, fate, elapsed).await;
                 });
-                Ok(sent)
+                let settling = silo.binding().offer_method(settled).await;
+                Ok(settling.map_err(|_task| Refused))
             }
         }
     }
@@ -4464,7 +4468,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                     let taken = Client::new(silo).receive_local(from, frame).await;
                     let _sender_gone = B::Channels::try_send(&receipt, taken);
                 });
-                let _refused = silo.binding().spawn_local(taking);
+                let _executor_gone = silo.binding().offer_local(taking).await;
             }
         });
         assert!(
@@ -12035,6 +12039,15 @@ macro_rules! conformance_tests {
             claims_answered_while_the_spawner_is_full_are_not_lost,
             calls_refused_while_the_spawner_is_full_are_answered,
         );
+        $crate::conformance_tests!(@executor $harness;
+            tasks_the_executor_has_no_room_for_run_later,
+            grains_the_executor_has_no_room_for_are_activated_later,
+            items_the_executor_has_no_room_for_are_delivered_later,
+            outcomes_the_executor_has_no_room_for_arrive_later,
+            calls_the_executor_has_no_room_for_are_answered_later,
+            drains_return_although_the_executor_is_gone,
+            drivers_queue_waiting_tasks_or_hand_them_back,
+        );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
@@ -12071,6 +12084,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::conformance::Harness>::run(
                     $crate::conformance::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@executor $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::conformance::Harness>::run(
+                    $crate::conformance::executor::$scenario::<$harness>,
                 );
             }
         )*

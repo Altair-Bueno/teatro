@@ -55,9 +55,9 @@ use crate::host::Stop;
 
 /// Starts the task that delivers one incoming frame to its grain, telling
 /// the hooks given when it drops the frame, and the receipt given whether
-/// the silo took it; `false` when the binding refused the task. The task and
-/// the reply it leads to hold up the silo's drains through the [`Hold`]
-/// given.
+/// the silo took it; `false` when neither the binding nor the silo's spawner
+/// had room for the task. The task and the reply it leads to hold up the
+/// silo's drains through the [`Hold`] given.
 pub(crate) type Inbound<S> = fn(
     &'static S,
     PeerOf<S>,
@@ -1002,6 +1002,22 @@ macro_rules! flavor {
                 <I::Placement as Placed<S, I>>::eligible(silo, codec, size)
             }
 
+            /// Start `task` on the binding, or hand it to the silo's
+            /// spawner, which waits for room, while the binding has none.
+            /// The ingress never waits for room itself: it reads the replies
+            /// other tasks wait for. `false` when the spawner had no room
+            /// either.
+            fn start<S>(silo: &'static S, task: $task) -> bool
+            where
+                S: Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+            {
+                match silo.binding().$method(task) {
+                    Ok(()) => true,
+                    Err(task) => spawn_detached(silo, task),
+                }
+            }
+
             /// Start the task delivering a request, outcome or topic item
             /// for a grain of `I` that arrived from `peer`.
             fn received<I, S>(
@@ -1021,7 +1037,7 @@ macro_rules! flavor {
                 $($bounds)*
                 $($inbound)*
             {
-                silo.binding().$method(inbound::<I, S>(silo, peer, frame, hooks, receipt, attempt, held)).is_ok()
+                start(silo, inbound::<I, S>(silo, peer, frame, hooks, receipt, attempt, held))
             }
 
             /// Serve the grains of `I` this silo hosts to other silos, once
@@ -1593,11 +1609,11 @@ macro_rules! flavor {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt, attempt, held.clone())), None),
                                     (None, Kind::Send | Kind::Outcome | Kind::NoOutcome) => {
                                         let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, (attempt, draining), held.clone()));
-                                        (Some(silo.binding().$method(relaying).is_ok()), None)
+                                        (Some(start(silo, relaying)), None)
                                     }
                                     (None, Kind::Call(_)) if attempt != Attempt::First => {
                                         let relaying: $task = Box::pin(relay(silo, from, frame, hooks, receipt, (attempt, draining), held.clone()));
-                                        (Some(silo.binding().$method(relaying).is_ok()), None)
+                                        (Some(start(silo, relaying)), None)
                                     }
                                     (
                                         None,

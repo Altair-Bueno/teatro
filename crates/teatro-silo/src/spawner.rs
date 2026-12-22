@@ -1,5 +1,4 @@
 use core::future::Future;
-use core::future::ready;
 use core::marker::PhantomData;
 
 use derive_where::derive_where;
@@ -28,6 +27,11 @@ pub struct Refused;
 /// The silo's [`SpawnApi`] grain: runs the tasks other grains hand it, such
 /// as the activations an activator starts, on the silo's binding.
 ///
+/// While the executor has no room for a task, the spawner keeps it and takes
+/// no other, so that its mailbox fills and whoever hands it more tasks waits
+/// for room there, or learns that there is none. It drops a task only once
+/// the executor is gone.
+///
 /// `F` is [`LocalTask`] on silos running local grains and [`SendTask`] on
 /// silos running `Send` grains.
 #[derive_where(Debug, Default)]
@@ -46,17 +50,13 @@ impl<S> LocalHandle<Run<LocalTask>, Cx<S, SpawnApi<LocalTask>>> for Spawner<Loca
 where
     S: Silo<Binding: SpawnLocal>,
 {
-    fn handle(
+    async fn handle(
         &mut self,
         Run(task): Run<LocalTask>,
         cx: &mut Cx<S, SpawnApi<LocalTask>>,
-    ) -> impl Future<Output = Result<(), Refused>> {
-        ready(
-            cx.silo()
-                .binding()
-                .spawn_local(task)
-                .map_err(|_task| Refused),
-        )
+    ) -> Result<(), Refused> {
+        let offered = cx.silo().binding().offer_local(task).await;
+        offered.map_err(|_task| Refused)
     }
 }
 
@@ -69,7 +69,8 @@ where
         Run(task): Run<SendTask>,
         cx: &mut Cx<S, SpawnApi<SendTask>>,
     ) -> impl Future<Output = Result<(), Refused>> + Send {
-        ready(cx.silo().binding().spawn(task).map_err(|_task| Refused))
+        let silo = cx.silo();
+        async move { silo.binding().offer(task).await.map_err(|_task| Refused) }
     }
 }
 

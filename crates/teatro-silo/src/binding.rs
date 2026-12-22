@@ -55,6 +55,23 @@ pub trait SpawnLocal: Binding {
     /// Hands `task` back when the executor cannot take it, such as a full
     /// task queue.
     fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask>;
+
+    /// [`spawn_local`](Self::spawn_local), waiting while the executor has no
+    /// room for `task`.
+    ///
+    /// The silo's [`Spawner`](crate::Spawner) starts no other task
+    /// meanwhile, and the tasks running may be waiting for one it holds. So
+    /// room must come without any of them having to end: a binding that
+    /// queues tasks frees its queue as the executor picks them up. One that
+    /// can only run a fixed number of tasks at once runs a
+    /// [`LocalDriver`](crate::LocalDriver) in one of them instead, which has
+    /// no such limit.
+    ///
+    /// # Errors
+    ///
+    /// Hands `task` back when the executor will never take it, such as once
+    /// it is gone. The spawner then drops it.
+    fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>>;
 }
 
 /// Run activations of grains implementing
@@ -66,6 +83,15 @@ pub trait Spawn: Binding {
     ///
     /// Hands `task` back when the executor cannot take it.
     fn spawn(&self, task: SendTask) -> Result<(), SendTask>;
+
+    /// [`spawn`](Self::spawn), waiting while the executor has no room for
+    /// `task`, as [`SpawnLocal::offer_local`] does.
+    ///
+    /// # Errors
+    ///
+    /// Hands `task` back when the executor will never take it, such as once
+    /// it is gone.
+    fn offer(&self, task: SendTask) -> impl Future<Output = Result<(), SendTask>> + Send;
 }
 
 /// How many of something are allowed: values a channel queues before

@@ -50,3 +50,23 @@ fn a_full_task_queue_hands_the_task_back() {
     assert!(binding.spawn_local(Box::pin(async {})).is_ok());
     assert!(binding.spawn_local(Box::pin(async {})).is_err());
 }
+
+/// The spawner grain is one of the tasks the driver runs, so the room it
+/// waits for must come from the driver reading its queue again.
+#[test]
+fn activations_a_full_task_queue_has_no_room_for_start_later() {
+    let (binding, tasks) = Embassy::<64, 16>::new();
+    let client = Client::new(Kit::start(binding, None));
+    let served = async {
+        let asked = (100..160).map(|key| async move {
+            let grain = GrainId::<CounterApi>::new(key);
+            let asked = client.request_local(&grain, Add(1)).await;
+            asked.expect("the request was handed back").reply().await
+        });
+        join_all(asked).await
+    };
+    match block_on(select(pin!(served), pin!(drive(tasks)))) {
+        Either::Left((served, _)) => assert_eq!(served, [Ok(1); 60]),
+        Either::Right((never, _)) => match never {},
+    }
+}

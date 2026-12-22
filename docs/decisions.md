@@ -17,6 +17,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 ## Channels and engine
 
 - **Channels stay pluggable** (2026-12-20). A binding must be able to bring its own `Channels`, for example persistent ones for replay. Rejected: pinning the multi-threaded flavour to tokio's or `async-channel`'s channel type.
+- **The binding waits for room and the spawner holds the task** (2026-12-22). The executor knows when it has room again, so nothing polls and nothing needs a setting; the spawner's mailbox fills meanwhile, which its senders already handle. Rejected: the spawner trying again on a timer. See `SpawnLocal::offer_local`.
 - **Trace hooks may default to OpenTelemetry behind the `opentelemetry` feature** (2026-12-21). `tracing` alone cannot link spans across silos. Elsewhere libraries use plain `tracing`, and wire header fields never depend on a cargo feature.
 
 ## Drain and fences

@@ -1,4 +1,5 @@
 use core::fmt;
+use core::future::Future;
 use core::marker::PhantomData;
 use core::time::Duration;
 
@@ -56,10 +57,18 @@ impl<B: SpawnLocal, C: Channels> SpawnLocal for Rechanneled<B, C> {
     fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
         self.inner.spawn_local(task)
     }
+
+    fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>> {
+        self.inner.offer_local(task)
+    }
 }
 
 impl<B: Spawn, C: Channels> Spawn for Rechanneled<B, C> {
     fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
         self.inner.spawn(task)
+    }
+
+    fn offer(&self, task: SendTask) -> impl Future<Output = Result<(), SendTask>> + Send {
+        self.inner.offer(task)
     }
 }

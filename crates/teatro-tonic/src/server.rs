@@ -237,9 +237,10 @@ impl Listener {
         let gate = self.gate;
         let hand_over = async {
             while let Some(Arrival { from, frame, taken }) = arrived.recv().await {
-                let _refused_is_cancelled = silo.binding().spawn_local(Box::pin(async move {
+                let receiving = Box::pin(async move {
                     let _peer_gone = taken.send(Client::new(silo).receive_local(from, frame).await);
-                }));
+                });
+                let _executor_gone_is_cancelled = silo.binding().offer_local(receiving).await;
             }
         };
         let forwarder = Forwarder { arrivals, gate };
