@@ -370,7 +370,12 @@ impl<K: Channels> Held<K> {
 /// What one message and action of a session is allowed.
 enum Known<K: Channels> {
     /// The plug is being asked; frames wait.
-    Asking { ticket: u64, held: Vec<Held<K>> },
+    Asking {
+        ticket: u64,
+        held: Vec<Held<K>>,
+        /// Ends the task that asks the plug when dropped.
+        _task: K::Sender<Infallible>,
+    },
     /// The plug's answer, kept for the session.
     Decided(Decision),
     /// The plug is asked about every message.
@@ -379,6 +384,24 @@ enum Known<K: Channels> {
 
 /// Which message and action a decision is about.
 type Use = (Fingerprint, Fingerprint, Action);
+
+/// A frame waiting for a decision about it alone.
+struct Alone<K: Channels> {
+    used: Use,
+    held: Held<K>,
+    /// Ends the task that asks the plug when dropped.
+    _task: K::Sender<Infallible>,
+}
+
+/// A refresh being authenticated.
+struct Refreshing<K: Channels> {
+    /// Whether it extends the session.
+    extends: bool,
+    /// Where its answer goes.
+    answer: K::Sender<Answer>,
+    /// Ends the task that authenticates the credentials when dropped.
+    _task: K::Sender<Infallible>,
+}
 
 /// A session being authenticated.
 struct Opening<K: Channels> {
@@ -408,9 +431,8 @@ struct Session<K: Channels> {
     scheme: Scheme,
     transport_verified: bool,
     subject: Subject,
-    /// The refresh being authenticated, by ticket, and whether it extends
-    /// the session.
-    refreshing: HashMap<u64, (bool, K::Sender<Answer>)>,
+    /// The refresh being authenticated, by ticket.
+    refreshing: HashMap<u64, Refreshing<K>>,
     /// Whether credentials that do not extend the session replaced its
     /// own: it is then kept until its deadline even when idle, so that its
     /// own credentials cannot open it again with what they granted.
@@ -427,7 +449,7 @@ struct Session<K: Channels> {
     used: Duration,
     decisions: HashMap<Use, Known<K>>,
     /// Frames waiting for a decision about them alone, by ticket.
-    asking: HashMap<u64, (Use, Held<K>)>,
+    asking: HashMap<u64, Alone<K>>,
     /// Messages admitted and not yet answered.
     pending: HashSet<u64>,
 }
@@ -485,11 +507,11 @@ impl<K: Channels> Session<K> {
                 }
             }
         }
-        for (_, (_, held)) in self.asking.drain() {
-            held.answer(Answer::Refused(refusal));
+        for (_, alone) in self.asking.drain() {
+            alone.held.answer(Answer::Refused(refusal));
         }
-        for (_, (_, answer)) in self.refreshing.drain() {
-            let _peer_gone = K::try_send(&answer, Answer::Refused(refusal));
+        for (_, refresh) in self.refreshing.drain() {
+            let _peer_gone = K::try_send(&refresh.answer, Answer::Refused(refusal));
         }
     }
 
@@ -523,9 +545,12 @@ fn room(capacity: Capacity, used: usize) -> bool {
 ///
 /// Sessions being authenticated are bounded apart from the open ones, by
 /// [`RouterConfig::authenticating_per_shard`], and yield their places to
-/// new ones as it says. One that yields or closes meanwhile also ends the
-/// task that waits for the authentication plug, though not the query the
-/// plug took: see [`AuthenticateApi`].
+/// new ones as it says.
+///
+/// A task that waits for a plug ends with what waits for its answer: a
+/// session that yields or closes, or the decisions a refresh drops. The
+/// query the plug took runs on: see [`AuthenticateApi`] and
+/// [`AuthorizeApi`].
 ///
 /// The tasks a shard spawns report on a channel of its own, which every turn
 /// reads before its message, so that a full mailbox loses no report. So does
@@ -777,6 +802,22 @@ where
         self.silo.binding().spawn(task).is_ok()
     }
 
+    /// Spawn `asking`, which asks a plug and reports the answer, until the
+    /// sender of `left` is dropped: kept with what waits for the answer, it
+    /// ends the task with that. A report is queued without waiting, so the
+    /// end cuts off at most the wake-up after it, and the sender is dropped
+    /// only in a turn, which read the report first. The query the plug took
+    /// runs on. `false` when the binding takes no task.
+    fn spawn_asking(
+        &self,
+        mut left: <ChannelsOf<S> as Channels>::Receiver<Infallible>,
+        asking: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        self.spawn(Box::pin(async move {
+            select(pin!(asking), ChannelsOf::<S>::recv(&mut left)).await;
+        }))
+    }
+
     fn reporter(&self) -> Reporter<S> {
         Reporter {
             silo: self.silo,
@@ -941,11 +982,8 @@ where
         let (scheme, transport_verified) = (credentials.scheme, credentials.transport_verified);
         let ticket = self.shard.mint();
         let asking = self.authenticate(key.clone(), ticket, credentials);
-        let (task, mut left) = ChannelsOf::<S>::channel(Capacity::ONE);
-        let spawned = self.spawn(Box::pin(async move {
-            select(pin!(asking), ChannelsOf::<S>::recv(&mut left)).await;
-        }));
-        if !spawned {
+        let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
+        if !self.spawn_asking(left, asking) {
             return held.answer(Answer::Refused(Refusal::Unauthenticated));
         }
         if let Some(oldest) = yielding.and_then(|oldest| self.shard.opening.remove(&oldest)) {
@@ -1028,7 +1066,10 @@ where
         let Some(session) = self.live(key) else {
             return;
         };
-        let Some((extends, answer)) = session.refreshing.remove(&ticket) else {
+        let Some(Refreshing {
+            extends, answer, ..
+        }) = session.refreshing.remove(&ticket)
+        else {
             return;
         };
         let same = |fresh: &Subject| session.subject.identity == fresh.identity;
@@ -1058,7 +1099,7 @@ where
                 waiting.extend(held);
             }
         }
-        waiting.extend(session.asking.drain().map(|(_, (_, held))| held));
+        waiting.extend(session.asking.drain().map(|(_, alone)| alone.held));
         let _peer_gone = ChannelsOf::<S>::try_send(&answer, Answer::Taken);
         for held in waiting {
             self.admit(key, held);
@@ -1092,9 +1133,15 @@ where
             let _peer_gone = ChannelsOf::<S>::try_send(&answer, Answer::Refused(Refusal::Busy));
             return;
         }
-        session.refreshing.insert(ticket, (extends, answer));
+        let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let refresh = Refreshing {
+            extends,
+            answer,
+            _task: task,
+        };
+        session.refreshing.insert(ticket, refresh);
         let asking = self.authenticate(key.clone(), ticket, credentials);
-        if !self.spawn(Box::pin(asking)) {
+        if !self.spawn_asking(left, asking) {
             self.authenticated(&key, ticket, None);
         }
     }
@@ -1157,53 +1204,57 @@ where
                     return held.answer(Answer::Refused(Refusal::Busy));
                 }
                 let asked = resource(Some(held.frame.key.clone()));
-                session.asking.insert(ticket, (used, held));
-                self.decide(key.clone(), ticket, subject, asked, action, context);
+                let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let alone = Alone {
+                    used,
+                    held,
+                    _task: task,
+                };
+                session.asking.insert(ticket, alone);
+                let question = Decide {
+                    subject,
+                    resource: asked,
+                    action,
+                    context,
+                };
+                self.decide(left, key.clone(), ticket, question);
             }
             Some(Known::PerMessage) => held.answer(Answer::Refused(Refusal::Denied)),
             None => {
+                let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
                 session.decisions.insert(
                     used,
                     Known::Asking {
                         ticket,
                         held: alloc::vec![held],
+                        _task: task,
                     },
                 );
-                self.decide(
-                    key.clone(),
-                    ticket,
+                let question = Decide {
                     subject,
-                    resource(None),
+                    resource: resource(None),
                     action,
                     context,
-                );
+                };
+                self.decide(left, key.clone(), ticket, question);
             }
         }
     }
 
-    /// Ask the authorisation plug about `resource` for `session`.
+    /// Ask the authorisation plug `question` for `session`, until the
+    /// sender of `left` is dropped.
     fn decide(
         &mut self,
+        left: <ChannelsOf<S> as Channels>::Receiver<Infallible>,
         session: SessionKey,
         ticket: u64,
-        subject: Subject,
-        resource: Resource,
-        action: Action,
-        context: Context,
+        question: Decide,
     ) {
         let (silo, reporter) = (self.silo, self.reporter());
         let timeout = self.shard.config.plug_timeout;
         let key = session.clone();
         let task = async move {
-            let asked = silo.ask(
-                GrainId::new(()),
-                Decide {
-                    subject,
-                    resource,
-                    action,
-                    context,
-                },
-            );
+            let asked = silo.ask(GrainId::new(()), question);
             let decision = within(silo, timeout, asked)
                 .await
                 .and_then(Result::ok)
@@ -1216,7 +1267,7 @@ where
             reporter.report(finding);
             reporter.wake().await;
         };
-        if !self.spawn(Box::pin(task)) {
+        if !self.spawn_asking(left, task) {
             self.decided(&key, ticket, Decision::Deny);
         }
     }
@@ -1226,7 +1277,7 @@ where
         let Some(session) = self.live(key) else {
             return;
         };
-        if let Some((used, held)) = session.asking.remove(&ticket) {
+        if let Some(Alone { used, held, .. }) = session.asking.remove(&ticket) {
             return self.apply(key, used, &decision, held);
         }
         let Some(used) = session

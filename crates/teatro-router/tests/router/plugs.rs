@@ -176,6 +176,37 @@ impl<C: Send> Query<Decide, C> for PerMessage {
     }
 }
 
+/// Asks to be asked about every message; what it decides about one is the
+/// test's to answer.
+#[derive(Dispatch)]
+pub(crate) struct PerKey(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
+
+impl Grain for PerKey {
+    type Interface = AuthorizeApi;
+    type Error = Infallible;
+}
+
+impl Pinned for PerKey {}
+
+impl<C: Send> Query<Decide, C> for PerKey {
+    fn query(
+        &self,
+        msg: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        let (answer, answered) = oneshot::channel();
+        if msg.resource.key.is_some() {
+            let _test_gone = self.0.send(answer);
+        } else {
+            let _asker_gone = answer.send(Decision::Permit {
+                keys: KeyRule::Any,
+                cache: Cache::Ask,
+            });
+        }
+        async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
+    }
+}
+
 /// An authoriser that never answers.
 #[derive(Debug, Dispatch)]
 pub(crate) struct Mute;

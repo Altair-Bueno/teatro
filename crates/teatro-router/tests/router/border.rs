@@ -19,8 +19,11 @@ use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
 
 use crate::plugs::Asked;
+use crate::plugs::Known;
 use crate::plugs::Mute;
+use crate::plugs::PerKey;
 use crate::plugs::PerMessage;
+use crate::plugs::Permitting;
 use crate::plugs::Steered;
 use crate::plugs::alice;
 use crate::plugs::table;
@@ -1055,6 +1058,106 @@ async fn a_session_that_leaves_ends_its_authentication() {
         until_tasks(one - 1).await,
         one - 1,
         "a session that closed left its task behind"
+    );
+}
+
+/// How many tasks the runtime runs now.
+fn tasks() -> usize {
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_closes_ends_the_decision_it_asks() {
+    let (asked, mut questions) = mpsc::unbounded_channel();
+    let border = start(crowded(1), |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), table()),
+            shared::pin_all(boot, HostConfig::default(), Permitting(asked)),
+        )
+    });
+    let idle = tasks();
+    let held = border
+        .post("s", Some("alice"), call(7, &Add { n: 1 }))
+        .await;
+    let _unanswered = questions.recv().await.unwrap();
+    border.close("s").await;
+    assert_eq!(recv(held).await, Some(refused(Refusal::Closed)));
+    assert_eq!(
+        until_tasks(idle).await,
+        idle,
+        "a session that closed left its task behind"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_closes_ends_the_decision_about_a_message() {
+    let (asked, mut questions) = mpsc::unbounded_channel();
+    let router = RouterConfig::builder().per_message_decisions(true).build();
+    let border = start(router, |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), table()),
+            shared::pin_all(boot, HostConfig::default(), PerKey(asked)),
+        )
+    });
+    let idle = tasks();
+    let held = border.post("s", Some("alice"), call(7, &Get)).await;
+    let _unanswered = questions.recv().await.unwrap();
+    border.close("s").await;
+    assert_eq!(recv(held).await, Some(refused(Refusal::Closed)));
+    assert_eq!(
+        until_tasks(idle).await,
+        idle,
+        "a session that closed left its task behind"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_closes_ends_its_refresh() {
+    let (asked, mut questions) = mpsc::unbounded_channel();
+    let border = start(crowded(1), |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), Known(asked)),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+        )
+    });
+    let idle = tasks();
+    assert_eq!(
+        border.submit("s", Some("alice"), call(7, &Get)).await,
+        Some(replied(&0_u32))
+    );
+    let refresh = border.post_refresh("s", "ask").await;
+    let _unanswered = questions.recv().await.unwrap();
+    border.close("s").await;
+    assert_eq!(recv(refresh).await, Some(refused(Refusal::Closed)));
+    assert_eq!(
+        until_tasks(idle).await,
+        idle,
+        "a session that closed left its task behind"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_ends_the_decisions_it_asks_again() {
+    let (asked, mut questions) = mpsc::unbounded_channel();
+    let border = start(crowded(1), |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), table()),
+            shared::pin_all(boot, HostConfig::default(), Permitting(asked)),
+        )
+    });
+    let idle = tasks();
+    let _held = border
+        .post("s", Some("alice"), call(7, &Add { n: 1 }))
+        .await;
+    let _dropped = questions.recv().await.unwrap();
+    assert_eq!(border.refresh("s", "alice").await, Some(Answer::Taken));
+    let _asked_again = questions.recv().await.unwrap();
+    assert_eq!(
+        until_tasks(idle + 1).await,
+        idle + 1,
+        "a refresh left the task of a dropped decision behind"
     );
 }
 
