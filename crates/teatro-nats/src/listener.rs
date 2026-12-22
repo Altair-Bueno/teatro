@@ -72,6 +72,11 @@ impl core::error::Error for ListenError {
 /// [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox),
 /// and one-way messages by their senders'
 /// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
+/// `ingress_mailbox` is unbounded by default, and `in_flight` counts for
+/// each sending silo. Neither limit counts the outcomes of `call_into`
+/// waiting for room, which take no `in_flight` place, nor the calls the
+/// ingress took whose grain is still activating. Each such wait ends at the
+/// frame's deadline or the response timeout.
 pub struct NatsListener<D> {
     nats: Nats,
     frames: Subscriber,
