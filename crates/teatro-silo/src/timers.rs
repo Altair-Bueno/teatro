@@ -7,8 +7,9 @@
 //!   target grain, placed wherever the directory says: its state is the table
 //!   of every timer of its grain, whichever silo started it.
 //! - The silo's [`Clock`](crate::Clock) tells a reminder grain with [`Due`]
-//!   when its earliest timer is due, and the reminder grain then delivers what
-//!   is due to its grain as one-way messages.
+//!   when its earliest timer is due, and the reminder grain then fires what is
+//!   due: it sends each firing to its grain as a one-way message whose outcome
+//!   comes back to the reminder grain as a message of its own, [`Fired`].
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -31,6 +32,7 @@ use teatro::InterfaceId;
 use teatro::LocalDispatch;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::DecodeMail;
@@ -45,6 +47,7 @@ use crate::binding::Silo;
 use crate::clock::ClockApi;
 use crate::cluster::CodecOf;
 use crate::cluster::encode_mail;
+use crate::config::FiringConfig;
 use crate::config::Pacing;
 use crate::config::TimersConfig;
 use crate::host::Host;
@@ -74,6 +77,9 @@ pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Re
     fn disarm(_: Disarm);
     #[accepts]
     fn due(_: Due);
+    #[accepts]
+    #[outcome(Delivery)]
+    fn fired(_: Fired);
 }
 
 /// The reminder grain did not keep the timer: the silo's clock wakes as
@@ -96,6 +102,8 @@ pub struct Arm<Q> {
     pub period: Option<Duration>,
     /// How later deliveries are spaced.
     pub pacing: Pacing,
+    /// How each delivery is made, and made again.
+    pub firings: FiringConfig,
     /// Request delivered to the grain.
     pub request: Q,
 }
@@ -107,6 +115,7 @@ impl<Q> fmt::Debug for Arm<Q> {
             .field("due", &self.due)
             .field("period", &self.period)
             .field("pacing", &self.pacing)
+            .field("firings", &self.firings)
             .finish_non_exhaustive()
     }
 }
@@ -131,6 +140,8 @@ pub struct ArmEncoded {
     pub period: Option<Duration>,
     /// How later deliveries are spaced.
     pub pacing: Pacing,
+    /// How each delivery is made, and made again.
+    pub firings: FiringConfig,
     /// Fingerprint of the message delivered, as [`Fingerprint::get`] gives
     /// it.
     pub message: u64,
@@ -169,6 +180,87 @@ impl Message for Due {
     type Reply = ();
 }
 
+/// The message a timer delivers, whichever it is, as the call whose outcome
+/// is [`Fired`]. Nothing sends it: the timer's grain takes the request the
+/// timer was started with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery;
+
+impl Message for Delivery {
+    const NAME: &'static str = "_teatro.reminders.delivery";
+    type Reply = Handled;
+}
+
+/// The turn that took a timer's firing handled it, whatever it replied. A
+/// silo reads it back from the reply to any message, so the cluster's codec
+/// must decode a `Handled` from the encoding of any value, as its serde
+/// implementation does with teatro's `Postcard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handled;
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Handled {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Handled {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            serde::de::IgnoredAny::deserialize(deserializer)?;
+        }
+        Ok(Self)
+    }
+}
+
+/// One firing of a timer: what travels with it, and comes back in its
+/// [`Fired`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Firing {
+    /// The timer.
+    pub name: ReminderName,
+    /// Which start of the timer it belongs to, as the reminder grain
+    /// numbered it.
+    pub armed: u64,
+    /// The firing, numbered by the reminder grain as it sent it.
+    pub number: u64,
+}
+
+/// The outcome of a timer's firing, which comes back to the reminder grain
+/// that sent it: whether a turn of the timer's grain handled it.
+///
+/// A `Fired` of an earlier start of the timer, or of a timer that is gone,
+/// changes nothing, so one that comes late, twice, or after the timer was
+/// stopped or started again is harmless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fired {
+    /// The firing.
+    pub firing: Firing,
+    /// Whether a turn of the timer's grain handled it.
+    pub delivered: bool,
+}
+
+impl Message for Fired {
+    const NAME: &'static str = "_teatro.reminders.fired";
+    type Reply = ();
+}
+
+impl Outcome<Delivery> for Fired {
+    type Context = Firing;
+}
+
+impl From<(Firing, Result<Handled, NoReply>)> for Fired {
+    fn from((firing, handled): (Firing, Result<Handled, NoReply>)) -> Self {
+        Self {
+            firing,
+            delivered: handled.is_ok(),
+        }
+    }
+}
+
 /// What a timer delivers: the request as its silo started it, or the
 /// message it crossed as, decoded again for each delivery.
 #[derive(Clone)]
@@ -196,15 +288,77 @@ impl<Q: Clone> Request<Q> {
     }
 }
 
+/// A firing on its way to the grain: its number, and until when the
+/// reminder grain waits to hear whether it was delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Flight {
+    firing: u64,
+    until: Duration,
+}
+
 /// One timer of a reminder grain's table.
 #[derive(Clone)]
 struct Entry<Q> {
     /// When it is next due; `None` when that is too far away to represent,
-    /// and it never fires.
+    /// and it never fires. A one-shot whose firing was not delivered is due
+    /// again when it is to be delivered again.
     due: Option<Duration>,
     period: Option<Duration>,
     pacing: Pacing,
+    firings: FiringConfig,
     request: Request<Q>,
+    /// When a periodic timer's firing that could not leave is delivered
+    /// again, unless the next one is due first.
+    again: Option<Duration>,
+    /// The number the reminder grain gave the start that set this timer:
+    /// firings of any other start belong to a timer this one replaced.
+    armed: u64,
+    /// The firing on its way. A one-shot's is kept with the table, so that
+    /// a reminder grain that retires while it waits for it neither sends it
+    /// again at once nor forgets its attempts; a periodic timer's only by
+    /// the activation that sent it, so that a copy never holds a periodic
+    /// timer back.
+    flight: Option<Flight>,
+    /// How many times the timer was fired since a firing of it was last
+    /// delivered.
+    attempts: usize,
+}
+
+impl<Q> Entry<Q> {
+    /// When the reminder grain is to look at this timer again: when it is
+    /// due, or when its last firing is to be delivered again, if sooner. A
+    /// one-shot whose firing is on its way waits for that alone.
+    fn wake(&self) -> Option<Duration> {
+        let until = self.flight.map(|flight| flight.until);
+        let due = self
+            .due
+            .filter(|_| until.is_none() || self.period.is_some());
+        [due, self.again, until].into_iter().flatten().min()
+    }
+
+    /// Whether the timer is to fire at `now`: a periodic timer that is due
+    /// moves on to its next deadline.
+    fn ripe(&mut self, now: Duration) -> bool {
+        let again = self.again.take_if(|again| *again <= now).is_some();
+        let Some(due) = self.due.filter(|due| *due <= now) else {
+            return again;
+        };
+        if let Some(period) = self.period {
+            self.due = next_due(self.pacing, due, now, period);
+            self.again = None;
+        }
+        true
+    }
+
+    /// Whether the timer fired as often as it may.
+    fn spent(&self) -> bool {
+        self.period.is_none()
+            && self
+                .firings
+                .attempts
+                .limit()
+                .is_some_and(|limit| self.attempts >= limit)
+    }
 }
 
 /// What this activation of a reminder grain last told the silo's clock.
@@ -223,21 +377,52 @@ enum Told {
 /// `I`, as a table from each timer's name to when it is next due, how it
 /// repeats and the request it delivers. It is an ordinary stored virtual
 /// grain, saved by the store its host was given after each turn that
-/// starts, stops or ends a timer. A periodic firing only moves its timer to
-/// the next deadline and defers its save as the host allows, so that the
-/// table is saved once as the grain retires, drains or is fenced, or within
-/// the host's `defer_for`. With a durable store, a crash before that save
-/// loses it, and after the reload the firings made since the last save
-/// repeat once, collapsed into one late firing: periodic timers are at least
-/// once.
+/// starts, stops or ends a timer. A firing only moves its timer to the next
+/// deadline, or notes the one-shot's firing on its way, and defers its save
+/// as the host allows, so that the table is saved once as the grain
+/// retires, drains or is fenced, or within the host's `defer_for`. With a
+/// durable store, a crash before that save loses it, and after the reload the
+/// firings made since the last save repeat once, collapsed into one late
+/// firing: periodic timers are at least once.
 ///
 /// It tells the silo's [`Clock`](crate::Clock) its earliest deadline, and
 /// only that: the clock wakes it with [`Due`], which activates it again if
-/// it retired meanwhile, and it then delivers each timer that is due to its
-/// grain as a one-way message, where the grain lives, encoded for the silo
-/// that holds it when another does. Periodic deliveries are spaced as each
-/// timer's [`Pacing`] says. Requests are cloned for each delivery, or
-/// decoded again when they came encoded.
+/// it retired meanwhile, and it then fires each timer that is due. Periodic
+/// deliveries are spaced as each timer's [`Pacing`] says. Requests are
+/// cloned for each delivery, or decoded again when they came encoded.
+///
+/// A firing is an event in its grain's mailbox, not a call the reminder
+/// grain makes: the turn that fires sends it one way, into the mailbox of
+/// the grain when it lives on this silo, or encoded through the silo's
+/// ingress to the silo that holds it, with where its outcome goes, as
+/// [`CallInto`](teatro::CallInto) does; once a turn of the grain handled it,
+/// or failed, or the firing was lost on its way, that comes back to the
+/// reminder grain as [`Fired`], a message like any other. The reminder grain
+/// waits neither for its grain nor for room in its mailbox, so it takes a
+/// stop, or a start from the grain's own turn, while a firing is on its
+/// way. Its timers' settings, their [`FiringConfig`], decide the rest:
+///
+/// - A one-shot timer stays in the table until its firing was delivered, that
+///   is until a turn of its grain handled it. One not delivered, whose grain
+///   had no room for it, lost, or whose turn failed, is delivered again after
+///   `retry_every`, without a limit unless `attempts` sets one; past it, the
+///   timer is dropped and the firing reported to the silo's undelivered hooks,
+///   or only traced on a silo outside a cluster, or nowhere when the silo can
+///   no longer decode it. A firing whose outcome did not come within `ack_wait`
+///   is delivered again too, so a firing may arrive more than once: firings are
+///   at least once.
+/// - A periodic timer moves on to its next deadline as it fires, and sends no
+///   firing while one is on its way, so firings for a grain that cannot take
+///   them do not pile up: once it can, it takes one, then the timer's pace. A
+///   periodic firing its grain had no room for is delivered again after
+///   `retry_every`, unless the next period's is due first; one that was lost,
+///   or whose turn failed, is not: the next period's is. A periodic firing
+///   whose outcome never comes holds the timer's later firings back for its
+///   `ack_wait`.
+/// - A stop or a new start of a timer wins over its firing on its way: the
+///   firing may still arrive, but is never delivered again, and its outcome
+///   changes nothing.
+/// - Firings of different timers keep no order.
 ///
 /// Once its table is empty it ends its turn by clearing its stored value
 /// and forgetting its entry in the clock, so a grain without timers leaves
@@ -276,7 +461,7 @@ enum Told {
 /// touches it.
 ///
 /// A copy of the grain, such as a store keeps, forgets what the activation
-/// told the clock.
+/// told the clock, and the firings of periodic timers on their way.
 ///
 /// Hosted with [`local::host_timers`](crate::local::host_timers) or
 /// [`shared::host_timers`](crate::shared::host_timers).
@@ -284,14 +469,28 @@ enum Told {
 #[derive(LocalDispatch, Dispatch)]
 pub struct Reminders<I: GrainInterface, Q = <I as GrainInterface>::Request> {
     table: HashMap<ReminderName, Entry<Q>>,
+    /// The last number given to a start or a firing.
+    numbered: u64,
     told: Told,
     interface: PhantomData<fn() -> I>,
 }
 
 impl<I: GrainInterface, Q: Clone> Clone for Reminders<I, Q> {
     fn clone(&self) -> Self {
+        let table = self
+            .table
+            .iter()
+            .map(|(name, entry)| {
+                let entry = Entry {
+                    flight: entry.flight.filter(|_| entry.period.is_none()),
+                    ..entry.clone()
+                };
+                (*name, entry)
+            })
+            .collect();
         Self {
-            table: self.table.clone(),
+            table,
+            numbered: self.numbered,
             told: Told::Unknown,
             interface: PhantomData,
         }
@@ -302,6 +501,7 @@ impl<I: GrainInterface, Q> fmt::Debug for Reminders<I, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reminders")
             .field("timers", &self.table.len())
+            .field("numbered", &self.numbered)
             .field("told", &self.told)
             .finish()
     }
@@ -327,7 +527,16 @@ fn next_due(pacing: Pacing, due: Duration, now: Duration, period: Duration) -> O
 impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// The deadline the clock should hold for this grain, if any.
     fn earliest(&self) -> Option<Duration> {
-        self.table.values().filter_map(|entry| entry.due).min()
+        self.table.values().filter_map(Entry::wake).min()
+    }
+
+    /// The number for a start at `now`: no earlier start of a timer of this
+    /// grain had it, not even one that the grain, cleared once its table was
+    /// empty, no longer knows of.
+    fn number(&mut self, now: Duration) -> u64 {
+        let started = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        self.numbered = self.numbered.wrapping_add(1).max(started);
+        self.numbered
     }
 
     /// What the clock should hold for this grain, when it does not know it
@@ -354,27 +563,109 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
         }
     }
 
-    /// The timers due at `now`, with what each delivers.
-    fn due(&self, now: Duration) -> Vec<(ReminderName, Request<Q>)> {
-        self.table
-            .iter()
-            .filter(|(_, entry)| entry.due.is_some_and(|due| due <= now))
-            .map(|(name, entry)| (*name, entry.request.clone()))
-            .collect()
+    /// Fire the timers due at `now` that have no firing on their way: the
+    /// firings to send, each with its timer and number; the one-shots given
+    /// up, removed from the table, with what they delivered; and what
+    /// changed. A periodic timer moves on to its next deadline whether it
+    /// fires or still has a firing on its way, so firings never pile up; a
+    /// firing whose outcome did not come within its `ack_wait` is sent
+    /// again.
+    fn fire(&mut self, now: Duration) -> Fire<Q> {
+        let mut fire = Fire {
+            firings: Vec::new(),
+            given_up: Vec::new(),
+            change: Change::Nothing,
+        };
+        let mut numbered = self.numbered;
+        let mut spent = Vec::new();
+        for (name, entry) in &mut self.table {
+            let _overdue = entry.flight.take_if(|flight| flight.until <= now);
+            if !entry.ripe(now) {
+                continue;
+            }
+            if entry.period.is_some() {
+                fire.change = fire.change.max(Change::Deadlines);
+            }
+            if entry.flight.is_some() {
+                continue;
+            }
+            if entry.spent() {
+                spent.push(*name);
+                continue;
+            }
+            numbered = numbered.wrapping_add(1);
+            entry.flight = Some(Flight {
+                firing: numbered,
+                until: now.saturating_add(entry.firings.ack_wait),
+            });
+            fire.change = fire.change.max(Change::Deadlines);
+            fire.firings.push(Sending {
+                firing: Firing {
+                    name: *name,
+                    armed: entry.armed,
+                    number: numbered,
+                },
+                request: entry.request.clone(),
+                until: now.saturating_add(entry.firings.retry_every),
+                fresh: entry.attempts > 0,
+            });
+            entry.attempts = entry.attempts.saturating_add(1);
+        }
+        self.numbered = numbered;
+        for name in spent {
+            if let Some(entry) = self.table.remove(&name) {
+                fire.change = Change::Timers;
+                fire.given_up.push(entry.request);
+            }
+        }
+        fire
     }
 
-    /// Schedule the timer `name` again after it fired at `now`, or remove
-    /// it when it fires once: what changed in the table.
-    fn fired(&mut self, name: ReminderName, now: Duration) -> Change {
-        let Some(entry) = self.table.get_mut(&name) else {
+    /// Take the firing `firing`, which could not leave at `now`: a one-shot's
+    /// is due again after its `retry_every`, and so is a periodic timer's
+    /// unless its next one is due first.
+    fn unsent(&mut self, firing: Firing, now: Duration) {
+        let fired = Fired {
+            firing,
+            delivered: false,
+        };
+        let _deferred_already = self.fired(fired, now);
+        if let Some(entry) = self.table.get_mut(&firing.name)
+            && entry.period.is_some()
+        {
+            entry.again = now.checked_add(entry.firings.retry_every);
+        }
+    }
+
+    /// Take the outcome of the firing `firing` of the timer `name` at
+    /// `now`: a one-shot delivered is removed, one not delivered is due
+    /// again after its `retry_every`, and a periodic timer only waits no
+    /// more. What changed in the table.
+    fn fired(&mut self, Fired { firing, delivered }: Fired, now: Duration) -> Change {
+        let Some(entry) = self
+            .table
+            .get_mut(&firing.name)
+            .filter(|entry| entry.armed == firing.armed)
+        else {
             return Change::Nothing;
         };
-        if let (Some(period), Some(due)) = (entry.period, entry.due) {
-            entry.due = next_due(entry.pacing, due, now, period);
-            Change::Deadlines
-        } else {
-            self.table.remove(&name);
-            Change::Timers
+        let current = entry
+            .flight
+            .take_if(|flight| flight.firing == firing.number)
+            .is_some();
+        if delivered {
+            entry.attempts = 0;
+        }
+        match (delivered, entry.period) {
+            (true, None) => {
+                self.table.remove(&firing.name);
+                Change::Timers
+            }
+            (false, None) if current => {
+                entry.due = now.checked_add(entry.firings.retry_every);
+                Change::Deadlines
+            }
+            (true | false, _) => Change::Nothing,
         }
     }
 
@@ -390,6 +681,26 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
             Change::Nothing => teatro::Persistence::Skip,
         }
     }
+}
+
+/// What firing the timers due did to a reminder grain's table.
+struct Fire<Q> {
+    firings: Vec<Sending<Q>>,
+    /// What each of the one-shots given up after their last attempt was to
+    /// deliver.
+    given_up: Vec<Request<Q>>,
+    change: Change,
+}
+
+/// A firing to send.
+struct Sending<Q> {
+    firing: Firing,
+    request: Request<Q>,
+    /// Until when the turn may wait to learn where the grain lives.
+    until: Duration,
+    /// Whether to ask afresh where the grain lives, as the timer's last
+    /// firing was not delivered.
+    fresh: bool,
 }
 
 /// What a turn changed in a reminder grain's table.
@@ -429,6 +740,7 @@ where
         due,
         period,
         pacing,
+        firings,
         request,
     } = arm;
     let mail = Implemented::<I, S>::from(request);
@@ -438,6 +750,7 @@ where
         due,
         period,
         pacing,
+        firings,
         message: message.get(),
         payload: payload.as_ref().to_vec(),
     })
@@ -484,6 +797,7 @@ impl<I: GrainInterface, Q> Timers<I, Q> {
             due: start.due,
             period: start.period,
             pacing: self.config.pacing,
+            firings: self.config.firings,
             request: start.request,
         }
     }
@@ -557,6 +871,7 @@ macro_rules! flavor {
         $kind:ty,
         $request:ident,
         $post:ident,
+        $outcome:ident,
         [$($send:tt)*],
         [$($wake:tt)*],
         [$($reminders:tt)*],
@@ -649,18 +964,18 @@ macro_rules! flavor {
             use core::time::Duration;
 
             use teatro::{Activation as _, GrainInterface, NoReply, Persist as _};
-            use teatro::system::{ReminderName, Start, Stop, StoreApi, TimerApi};
-            use teatro::runtime::{EncodeMail, DecodeMail, Fingerprint};
+            use teatro::system::{ReminderName, SpawnApi, Start, Stop, StoreApi, TimerApi};
+            use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
 
             use super::{
-                Arm, ArmEncoded, Disarm, Due, Entry, NotArmed, Reminders, RemindersApi, Request,
-                TimerHosts, Timers, Waking, encoded,
+                Arm, ArmEncoded, Delivery, Disarm, Due, Entry, Fired, Firing, Handled, NotArmed,
+                Reminders, RemindersApi, Request, Sending, TimerHosts, Timers, Waking, encoded,
             };
             use crate::activation::$flavor::{HostVirtual, PinAll, host_stored};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::clock::ClockApi;
             use crate::cluster::CodecOf;
-            use crate::config::TimersConfig;
+            use crate::config::{FiringConfig, TimersConfig};
             use crate::context::{Awaiting, Cx};
             use crate::delivery::$flavor::Refusal;
             use crate::host::{Boot, ChannelsOf, Implemented, Sink};
@@ -684,6 +999,8 @@ macro_rules! flavor {
                     Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
                     $($reminders)*
                 {
+                    let armed = reminders.number(cx.silo().binding().now());
+                    let entry = Entry { armed, ..entry };
                     let before = reminders.put(name, entry);
                     let key = cx.id().key().clone();
                     let told = reminders.$flavor(cx.silo(), &key).await;
@@ -696,10 +1013,72 @@ macro_rules! flavor {
 
             fn entry<Q>(
                 now: Duration,
-                (due, period, pacing): (Duration, Option<Duration>, crate::config::Pacing),
+                (due, period, pacing, firings): (Duration, Option<Duration>, crate::config::Pacing, FiringConfig),
                 request: Request<Q>,
             ) -> Entry<Q> {
-                Entry { due: now.checked_add(due), period, pacing, request }
+                Entry {
+                    due: now.checked_add(due),
+                    period,
+                    pacing,
+                    firings,
+                    request,
+                    again: None,
+                    armed: 0,
+                    flight: None,
+                    attempts: 0,
+                }
+            }
+
+            /// Send a firing to the grain `key`, its outcome coming back to
+            /// the grain's reminder grain as [`Fired`]; `false` when it did
+            /// not leave.
+            async fn send<S, I, Q>(
+                silo: &'static S,
+                key: &I::Key,
+                Sending { firing, request, until, fresh }: Sending<Q>,
+            ) -> bool
+            where
+                S: Route<ClockApi<$kind>>
+                    + Route<Api<I, Q>>
+                    + Route<I, Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>>>
+                    + Route<SpawnApi<$task>>,
+                I: GrainInterface<Key: Hash + Send>,
+                Q: Clone + 'static,
+                CodecOf<S>: Encode<I::Key> + Encode<Firing> + Encode<Handled>,
+                Implemented<I, S>: From<Q>,
+                $($reminders)*
+            {
+                let Some(request) = request.of::<S, I>(silo) else {
+                    return false;
+                };
+                let then = crate::context::handled_into::<S, Delivery, Api<I, Q>, Fired, $task>(
+                    key.clone(),
+                    firing,
+                    crate::context::$outcome::<S, Delivery, Api<I, Q>, Fired>,
+                    |_reply| Ok(Handled),
+                );
+                let sink = Sink::then(silo, then);
+                crate::delivery::$flavor::send_into::<I, S>(silo, key.clone(), request, sink, (until, fresh)).await
+            }
+
+            /// Report `request`, which a one-shot timer of the grain `key`
+            /// gave up delivering, to the silo's undelivered hooks.
+            fn give_up<S, I, Q>(silo: &'static S, key: &I::Key, request: &Request<Q>)
+            where
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>>,
+                I: GrainInterface,
+                Q: Clone,
+                Implemented<I, S>: From<Q>,
+            {
+                let message = match request {
+                    Request::Typed(_) => None,
+                    Request::Encoded(message, _) => Some(*message),
+                };
+                if let Some(request) = request.of::<S, I>(silo) {
+                    let mail = <S as Route<I>>::mail(request);
+                    let envelope = crate::host::Envelope::request(key.clone(), mail, None);
+                    crate::delivery::$flavor::give_up::<I, S>(silo, envelope, message, crate::cluster::Loss::Refused);
+                }
             }
 
             impl<S, I, Q> teatro::$handle<Arm<Q>, Cx<S, Api<I, Q>>> for Reminders<I, Q>
@@ -712,11 +1091,11 @@ macro_rules! flavor {
             {
                 async fn handle(
                     &mut self,
-                    Arm { name, due, period, pacing, request }: Arm<Q>,
+                    Arm { name, due, period, pacing, firings, request }: Arm<Q>,
                     cx: &mut Cx<S, Api<I, Q>>,
                 ) -> Result<Result<(), NotArmed>, NoReply> {
                     let now = cx.silo().binding().now();
-                    let entry = entry(now, (due, period, pacing), Request::Typed(request));
+                    let entry = entry(now, (due, period, pacing, firings), Request::Typed(request));
                     Ok(keep(self, cx, name, entry).await)
                 }
             }
@@ -735,14 +1114,14 @@ macro_rules! flavor {
                     armed: ArmEncoded,
                     cx: &mut Cx<S, Api<I, Q>>,
                 ) -> Result<Result<(), NotArmed>, NoReply> {
-                    let ArmEncoded { name, due, period, pacing, message, payload } = armed;
+                    let ArmEncoded { name, due, period, pacing, firings, message, payload } = armed;
                     let request = Request::Encoded(Fingerprint::from(message), payload);
                     if request.of::<S, I>(cx.silo()).is_none() {
                         cx.persist(teatro::Persistence::Skip);
                         return Ok(Err(NotArmed));
                     }
                     let now = cx.silo().binding().now();
-                    let entry = entry(now, (due, period, pacing), request);
+                    let entry = entry(now, (due, period, pacing, firings), request);
                     Ok(keep(self, cx, name, entry).await)
                 }
             }
@@ -772,10 +1151,11 @@ macro_rules! flavor {
             where
                 S: Route<ClockApi<$kind>>
                     + Route<Api<I, Q>>
-                    + Route<I, Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>>>,
-                I: GrainInterface<Key: Hash>,
+                    + Route<I, Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>>>
+                    + Route<SpawnApi<$task>>,
+                I: GrainInterface<Key: Hash + Send>,
                 Q: Clone + 'static,
-                CodecOf<S>: teatro::runtime::Encode<I::Key>,
+                CodecOf<S>: Encode<I::Key> + Encode<Firing> + Encode<Handled>,
                 Implemented<I, S>: From<Q>,
                 Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
                 $($reminders)*
@@ -783,16 +1163,37 @@ macro_rules! flavor {
                 async fn handle(&mut self, Due: Due, cx: &mut Cx<S, Api<I, Q>>) -> Result<(), NoReply> {
                     let silo = cx.silo();
                     let key = cx.id().key().clone();
-                    let due = self.due(silo.binding().now());
-                    let mut change = super::Change::Nothing;
-                    for (name, request) in due {
-                        if let Some(request) = request.of::<S, I>(silo) {
-                            let _gone = crate::delivery::$flavor::deliver_anywhere::<I, S>(silo, key.clone(), request).await;
+                    let now = silo.binding().now();
+                    let super::Fire { firings, given_up, change } = self.fire(now);
+                    for request in &given_up {
+                        give_up::<S, I, Q>(silo, &key, request);
+                    }
+                    for sending in firings {
+                        let firing = sending.firing;
+                        if !send::<S, I, Q>(silo, &key, sending).await {
+                            self.unsent(firing, silo.binding().now());
                         }
-                        change = change.max(self.fired(name, silo.binding().now()));
                     }
                     self.told = super::Told::Unknown;
-                    let _kept_for_its_deadline = self.$flavor(silo, &key).await;                    cx.persist(self.persistence(change));
+                    let _kept_for_its_deadline = self.$flavor(silo, &key).await;
+                    cx.persist(self.persistence(change));
+                    Ok(())
+                }
+            }
+
+            impl<S, I, Q> teatro::$handle<Fired, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+            where
+                S: Route<ClockApi<$kind>> + Route<Api<I, Q>> + Route<I>,
+                I: GrainInterface<Key: Hash>,
+                Q: Clone + 'static,
+                Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
+                $($reminders)*
+            {
+                async fn handle(&mut self, fired: Fired, cx: &mut Cx<S, Api<I, Q>>) -> Result<(), NoReply> {
+                    let change = self.fired(fired, cx.silo().binding().now());
+                    let key = cx.id().key().clone();
+                    let _kept_for_its_deadline = self.$flavor(cx.silo(), &key).await;
+                    cx.persist(self.persistence(change));
                     Ok(())
                 }
             }
@@ -912,11 +1313,15 @@ macro_rules! flavor {
             /// default: the silo decides whether stops and firings follow a
             /// reminder grain to another silo.
             ///
-            /// A periodic firing defers its save as `config.reminders`
-            /// allows, so a reminder grain saves once as it retires rather
-            /// than at every firing. With a durable store, a crash before
-            /// that save makes the firings since the last save repeat once
-            /// after the reload: periodic timers are at least once.
+            /// A firing defers its save as `config.reminders` allows, so a
+            /// reminder grain saves once as it retires rather than at every
+            /// firing. With a durable store, a crash before that save makes
+            /// the firings since the last save repeat once after the reload.
+            /// Firings are one-way messages whose outcome comes back to the
+            /// reminder grain as [`Fired`]: a one-shot's firing is
+            /// delivered again, as `config.firings` says, until a turn of
+            /// its grain handled it, and any firing whose outcome comes
+            /// late may be delivered twice. Timers are at least once.
             ///
             /// The reminder grains are woken by the silo's clock, which the
             /// silo hosts with [`clock`](super::super::$flavor::clock) and
@@ -952,6 +1357,7 @@ flavor!(
     crate::clock::Local,
     request_local,
     post_local,
+    send_local,
     [],
     [],
     [],
@@ -965,6 +1371,7 @@ flavor!(
     crate::clock::Shared,
     request,
     post,
+    send_shared,
     [+ Send],
     [
         S: Sync,
@@ -1019,6 +1426,12 @@ flavor!(
         crate::host::Resolution<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
         crate::host::Resolver<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
         crate::host::Mailbox<ClockApi<crate::clock::Shared>, S>: Send,
+        crate::host::Envelope<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
+        crate::host::Envelope<crate::ActivatorApi<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>, S>: Send,
+        crate::host::Mailbox<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>, S>: Send,
+        crate::host::Resolution<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
+        crate::host::Resolver<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
     ],
     [
         S: Sync,

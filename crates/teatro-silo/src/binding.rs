@@ -71,6 +71,7 @@ pub trait Spawn: Binding {
 /// How many of something are allowed: values a channel queues before
 /// refusing more, frames in flight, attempts at a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Capacity {
     /// At most this many.
     Bounded(NonZeroUsize),

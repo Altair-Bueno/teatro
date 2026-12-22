@@ -470,89 +470,98 @@ macro_rules! delivery {
                 delivered.map_err(Refusal::into_value)
             }
 
-            /// [`deliver_mail`], for a request in what grains of `J` take
-            /// on any silo, such as a timer's: when another silo holds the
-            /// grain, the request goes there encoded, as a one-way frame.
-            /// Hands `request` back when it went nowhere, including when
-            /// it cannot be encoded for the silo that holds the grain. A
-            /// request that can cross is taken in at once for a grain
-            /// retiring from a draining silo, to be handed on.
-            pub(crate) async fn deliver_anywhere<J, S>(
+            /// Send `request`, in what grains of `J` take on any silo, such
+            /// as a timer's, one way to the grain `key`, its outcome going
+            /// to `sink`, without waiting for the grain: into its mailbox
+            /// when it lives here, or, when another silo holds it, encoded
+            /// to this silo's ingress, which sends it on as it does any
+            /// frame, with where the outcome goes. `false`, with `sink` told
+            /// nothing, when it did not leave: the mailbox had no room, the
+            /// silo is fenced, where the grain lives was not known by
+            /// `until`, or it cannot be encoded for the silo that holds the
+            /// grain. Unless `fresh`, it trusts where the activator
+            /// remembers the grain to live. A request that can cross is
+            /// taken in at once for a grain retiring from a draining silo,
+            /// to be handed on.
+            pub(crate) async fn send_into<J, S>(
                 silo: &'static S,
                 key: J::Key,
                 request: Implemented<J, S>,
-            ) -> Result<(), Implemented<J, S>>
+                sink: Sink<S>,
+                (until, fresh): (Duration, bool),
+            ) -> bool
             where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J, Implements: EncodeMail<CodecOf<S>>>,
                 CodecOf<S>: Encode<J::Key>,
                 $($routed)*
-                $($remote)*
             {
                 #[cfg(feature = "tracing")]
                 let to = key.clone();
-                let terms = Terms { deadline: None, decode: None };
-                let until = until(silo, None);
-                let mut key = key;
-                let mut request = request;
                 let crosses = silo.network().is_some_and(|network| {
                     <S as Route<J>>::Implements::encode_mail(&network.codec, &request, &mut []).is_some()
                 });
-                loop {
-                    let delivered = deliver_to::<J, S, _, _>(
-                        silo,
-                        routed::<J, S>,
-                        key,
-                        request,
-                        None,
-                        false,
-                        crosses,
-                        Patience::Wait,
-                        |key, request| Envelope::request(key, S::mail(request), None),
-                    )
-                    .await;
-                    let (peer, at, mail) = match delivered {
-                        Ok(()) => return Ok(()),
-                        Err(Refusal::Refused(mail) | Refusal::Fenced(_, _, mail)) => {
-                            request = mail;
-                            break;
-                        }
-                        Err(Refusal::Remote(peer, at, mail)) => (peer, at, mail),
-                    };
-                    let encoded = silo.network().and_then(|network| {
-                        let at = encode(&network.codec, &at, network.frame(silo))?;
-                        Some((at, encode_mail::<S, S::Implements>(silo, &mail)?))
-                    });
-                    let Some((encoded, (message, payload))) = encoded else {
-                        request = mail;
-                        break;
-                    };
-                    let sink = Sink::ignore();
-                    let to = (Fingerprint::interface::<J>(), J::VERSION, message);
-                    match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
-                        Offered::Sent => return Ok(()),
-                        Offered::Failed((), _) => {
-                            request = mail;
-                            break;
-                        }
-                        Offered::Unconfirmed((), _) => {
-                            evict::<J, S>(silo, at, peer).await;
-                            request = mail;
-                            break;
-                        }
-                        Offered::Retry((), _) => {
-                            evict::<J, S>(silo, at.clone(), peer).await;
-                            key = at;
-                            request = mail;
-                            if !wait_out(silo, Duration::ZERO, until).await {
-                                break;
-                            }
-                        }
+                let delivered = deliver_to::<J, S, _, _>(
+                    silo,
+                    routed::<J, S>,
+                    key,
+                    (request, sink),
+                    Some(until),
+                    fresh,
+                    crosses,
+                    Patience::Hasty,
+                    |key, (request, sink)| Envelope::new(key, S::mail(request), sink, None).caused(None),
+                )
+                .await;
+                let (sent, sink) = match delivered {
+                    Ok(()) => return true,
+                    Err(Refusal::Refused((_, sink)) | Refusal::Fenced(_, _, (_, sink))) => (false, sink),
+                    Err(Refusal::Remote(_, at, (request, sink))) => {
+                        let frame = crossing::<J, S>(silo, &at, &request, &sink);
+                        (frame.is_some_and(|frame| crate::cluster::route(silo, frame)), sink)
                     }
-                }
+                };
+                sink.release();
                 #[cfg(feature = "tracing")]
-                crate::trace::undelivered::<J>(&to, None);
-                Err(request)
+                if !sent {
+                    crate::trace::undelivered::<J>(&to, None);
+                }
+                sent
+            }
+
+            /// The one-way frame carrying `request` to the grain `key`, its
+            /// outcome going where `sink` says; `None` when one of them
+            /// cannot be encoded.
+            fn crossing<J, S>(
+                silo: &'static S,
+                key: &J::Key,
+                request: &Implemented<J, S>,
+                sink: &Sink<S>,
+            ) -> Option<Frame<BufferOf<S>, PeerOf<S>>>
+            where
+                J: GrainInterface,
+                S: Route<J, Implements: EncodeMail<CodecOf<S>>>,
+                CodecOf<S>: Encode<J::Key>,
+            {
+                let network = silo.network()?;
+                let continuation = sink.continuation()?;
+                let key = encode(&network.codec, key, network.frame(silo))?;
+                let (message, payload) = encode_mail::<S, S::Implements>(silo, request)?;
+                Some(Frame {
+                    header: Header {
+                        interface: Fingerprint::interface::<J>(),
+                        version: J::VERSION,
+                        message,
+                        kind: Kind::Send,
+                        ttl: None,
+                        hops: 0,
+                        trace: crate::cluster::sender(silo),
+                    },
+                    key,
+                    payload,
+                    continuation: Some(continuation),
+                    peer: None,
+                })
             }
 
             /// Hand what a fenced activation of the grain `key` still

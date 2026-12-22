@@ -256,11 +256,13 @@ type Deliver<S, M, K, R, F> = fn(
 /// another silo carries it encoded, and the callee's silo sends the outcome
 /// to `reply_to` itself; when the callee is here but `reply_to` lives on
 /// another silo, the task encodes the outcome with `reply` and sends it
-/// there in an outcome frame.
+/// there in an outcome frame. `read` makes the reply the callee's turn gave
+/// the reply to `M`.
 struct IntoReply<S: Silo, M: Message, K: GrainInterface, R: Outcome<M>, F> {
     reply_to: K::Key,
     context: R::Context,
     task: Deliver<S, M, K, R, F>,
+    read: fn(Reply) -> Result<M::Reply, NoReply>,
     reply: EncodeReply<S, M>,
     message: PhantomData<fn() -> M>,
 }
@@ -279,10 +281,11 @@ where
             reply_to,
             context,
             task,
+            read,
             reply,
             ..
         } = *self;
-        let outcome = outcome.and_then(downcast::<M::Reply>);
+        let outcome = outcome.and_then(read);
         let _spawner_full = spawn_detached(silo, task(silo, reply_to, context, outcome, reply));
     }
 
@@ -333,7 +336,35 @@ where
         reply_to,
         context,
         task,
+        read: downcast::<M::Reply>,
         reply,
+        message: PhantomData,
+    })
+}
+
+/// [`reply_into`], for a request of which only whether its turn handled it
+/// matters, whichever message it is and whatever the turn replied: `M`
+/// stands for that message, and `handled` is its reply.
+pub(crate) fn handled_into<S, M, K, R, F>(
+    reply_to: K::Key,
+    context: R::Context,
+    task: Deliver<S, M, K, R, F>,
+    handled: fn(Reply) -> Result<M::Reply, NoReply>,
+) -> Continue<S>
+where
+    S: Route<K> + Route<SpawnApi<F>>,
+    K: Receives<R> + GrainInterface<Key: Hash + Send>,
+    M: Message,
+    R: Outcome<M, Context: Send>,
+    F: Future<Output = ()> + 'static,
+    CodecOf<S>: Encode<K::Key> + Encode<R::Context> + Encode<M::Reply>,
+{
+    Box::new(IntoReply::<S, M, K, R, F> {
+        reply_to,
+        context,
+        task,
+        read: handled,
+        reply: |codec, reply, size| encode(codec, reply, size),
         message: PhantomData,
     })
 }
@@ -370,7 +401,7 @@ fn outcome_elsewhere<S, M, K, R>(
 /// A task delivering the outcome of a call to `to` on this silo, on the
 /// current thread, as message `R` built from `context` and `outcome`; or,
 /// when `to` lives on another silo, sending it there encoded.
-fn send_local<S, M, K, R>(
+pub(crate) fn send_local<S, M, K, R>(
     silo: &'static S,
     to: K::Key,
     context: R::Context,
@@ -409,7 +440,7 @@ fn outcome_of<S: Silo, M: Message, K: Receives<R>, R: Outcome<M>>(
 }
 
 /// [`send_local`], on any thread.
-fn send_shared<S, M, K, R>(
+pub(crate) fn send_shared<S, M, K, R>(
     silo: &'static S,
     to: K::Key,
     context: R::Context,

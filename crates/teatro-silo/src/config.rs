@@ -93,6 +93,56 @@ pub enum Pacing {
     FixedDelay,
 }
 
+/// How a reminder grain delivers the firings of one timer, and when it tries
+/// again. A timer started on a silo takes the settings of that silo's
+/// [`TimersConfig::firings`], and keeps them wherever its reminder grain
+/// lives.
+///
+/// A firing counts as delivered once a turn of the timer's grain handled
+/// it, on whichever silo that grain lives. One that was not, refused, lost,
+/// or whose turn failed, is delivered again; and a firing whose outcome the
+/// reminder grain did not hear of within [`ack_wait`](Self::ack_wait) is
+/// delivered again, so a firing may arrive twice: firings are at least
+/// once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, bon::Builder)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FiringConfig {
+    /// How long after a one-shot timer's firing was not delivered it is
+    /// delivered again. A periodic timer's firing is delivered again only
+    /// when it could not leave the reminder grain, as when the mailbox of
+    /// the timer's grain was full, and only until the next period's is due.
+    /// The reminder grain never waits for room in that mailbox, so this is
+    /// how often it looks for some. It is also the longest a turn of the
+    /// reminder grain waits to learn where the timer's grain lives.
+    #[builder(default = Duration::from_secs(1))]
+    pub retry_every: Duration,
+    /// How long a reminder grain waits to hear whether a firing it sent was
+    /// handled before it delivers it again. That takes as long as the
+    /// firing waits in the mailbox of the timer's grain, and its turn runs,
+    /// so `ack_wait` should outlast both, or the grain is delivered a
+    /// firing it still holds a second time. A firing whose outcome is lost,
+    /// as with a silo that crashed, is delivered again only then.
+    #[builder(default = Duration::from_secs(90))]
+    pub ack_wait: Duration,
+    /// How many times a one-shot timer's firing is delivered before the
+    /// reminder grain gives it up, drops the timer and reports the firing
+    /// to the silo's undelivered hooks as a one-way message lost for
+    /// [`Loss::Refused`](teatro::system::Loss::Refused); a silo outside a
+    /// cluster has no such hooks, and only traces it. Finding the grain's
+    /// mailbox full counts as one. A firing whose outcome did not come in
+    /// time counts as not delivered, and may still arrive, even once given
+    /// up. [`Capacity::Unbounded`] delivers it until it is delivered, or
+    /// the timer is stopped or replaced.
+    #[builder(default = Capacity::Unbounded)]
+    pub attempts: Capacity,
+}
+
+impl Default for FiringConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
 /// Settings of the timer grains: the [`Timers`](crate::Timers) grain each
 /// silo pins, the [`Reminders`](crate::Reminders) grains keeping the
 /// timers of each target grain, and their store.
@@ -101,6 +151,10 @@ pub struct TimersConfig {
     /// How periodic timers started on this silo space their deliveries.
     #[builder(default = Pacing::FixedRate)]
     pub pacing: Pacing,
+    /// How the firings of timers started on this silo are delivered, and
+    /// delivered again.
+    #[builder(default = FiringConfig::builder().build())]
+    pub firings: FiringConfig,
     /// Settings of the host of the [`Timers`](crate::Timers) grain.
     #[builder(default = HostConfig::builder().build())]
     pub front: HostConfig,

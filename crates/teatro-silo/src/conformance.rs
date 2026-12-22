@@ -142,6 +142,9 @@ use crate::Due;
 use crate::Envelope;
 use crate::Fanout;
 use crate::FanoutApi;
+use crate::Firing;
+use crate::FiringConfig;
+use crate::Handled;
 use crate::Host;
 use crate::HostConfig;
 use crate::Joining;
@@ -1288,13 +1291,22 @@ type CounterReminders = crate::RemindersApi<CounterApi, CounterMail>;
 const REMINDER_IDLE: Duration = Duration::from_millis(100);
 
 /// The timers of the suite's cluster: their reminder grains retire after
-/// [`REMINDER_IDLE`], and each one's mailbox holds `mailbox` messages.
-fn kit_timers(mailbox: Capacity) -> TimersConfig {
+/// [`REMINDER_IDLE`], and each one's mailbox holds `mailbox` messages; a
+/// firing not delivered is delivered again five timer periods later, up to
+/// `attempts` times.
+fn kit_timers(mailbox: Capacity, attempts: Capacity) -> TimersConfig {
     let reminders = HostConfig::builder()
         .idle(Some(REMINDER_IDLE))
         .mailbox(mailbox)
         .build();
-    TimersConfig::builder().reminders(reminders).build()
+    let firings = FiringConfig::builder()
+        .retry_every(TIMER_PERIOD * 5)
+        .attempts(attempts)
+        .build();
+    TimersConfig::builder()
+        .reminders(reminders)
+        .firings(firings)
+        .build()
 }
 
 /// Counters listening to [`Ticks`].
@@ -2702,6 +2714,60 @@ impl KitWire for Disarm {
     }
 }
 
+impl KitWire for FiringConfig {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let at = self.retry_every.write(out)?;
+        let at = at + self.ack_wait.write(out.get_mut(at..)?)?;
+        let attempts = self
+            .attempts
+            .limit()
+            .map_or(Some(0), |limit| u32::try_from(limit).ok())?;
+        Some(at + attempts.write(out.get_mut(at..)?)?)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let (retry_every, bytes) = bytes.split_at_checked(4)?;
+        let (ack_wait, attempts) = bytes.split_at_checked(4)?;
+        let attempts = usize::try_from(u32::read(attempts)?).ok()?;
+        Some(Self {
+            retry_every: Duration::read(retry_every)?,
+            ack_wait: Duration::read(ack_wait)?,
+            attempts: Capacity::from_const(attempts),
+        })
+    }
+}
+
+impl KitWire for Firing {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let at = Disarm { name: self.name }.write(out)?;
+        out.get_mut(at..at + 8)?
+            .copy_from_slice(&self.armed.to_le_bytes());
+        out.get_mut(at + 8..at + 16)?
+            .copy_from_slice(&self.number.to_le_bytes());
+        Some(at + 16)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let (name, bytes) = bytes.split_at_checked(8)?;
+        let (armed, number) = bytes.split_at_checked(8)?;
+        Some(Self {
+            name: Disarm::read(name)?.name,
+            armed: u64::from_le_bytes(armed.try_into().ok()?),
+            number: u64::from_le_bytes(number.try_into().ok()?),
+        })
+    }
+}
+
+impl KitWire for Handled {
+    fn write(&self, _: &mut [u8]) -> Option<usize> {
+        Some(0)
+    }
+
+    fn read(_: &[u8]) -> Option<Self> {
+        Some(Self)
+    }
+}
+
 impl KitWire for ArmEncoded {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         let at = Disarm { name: self.name }.write(out)?;
@@ -2711,6 +2777,7 @@ impl KitWire for ArmEncoded {
         let at = at + 1 + period.write(out.get_mut(at + 1..)?)?;
         *out.get_mut(at)? = u8::from(self.pacing == Pacing::FixedDelay);
         let at = at + 1;
+        let at = at + self.firings.write(out.get_mut(at..)?)?;
         out.get_mut(at..at + 8)?
             .copy_from_slice(&self.message.to_le_bytes());
         let at = at + 8;
@@ -2725,6 +2792,7 @@ impl KitWire for ArmEncoded {
         let (periodic, bytes) = bytes.split_first()?;
         let (period, bytes) = bytes.split_at_checked(4)?;
         let (delayed, bytes) = bytes.split_first()?;
+        let (firings, bytes) = bytes.split_at_checked(12)?;
         let (message, payload) = bytes.split_at_checked(8)?;
         Some(Self {
             name: Disarm::read(name)?.name,
@@ -2737,6 +2805,7 @@ impl KitWire for ArmEncoded {
             } else {
                 Pacing::FixedRate
             },
+            firings: FiringConfig::read(firings)?,
             message: u64::from_le_bytes(message.try_into().ok()?),
             payload: payload.to_vec(),
         })
@@ -4097,6 +4166,8 @@ struct Tuning {
     directory: Capacity,
     /// Each reminder grain's mailbox.
     reminders: Capacity,
+    /// How many times a one-shot timer's firing is delivered.
+    firing_attempts: Capacity,
     /// How many grains each silo's clock wakes.
     clock: Capacity,
 }
@@ -4113,6 +4184,7 @@ impl Tuning {
         directory: Capacity::Unbounded,
         clock: Capacity::Unbounded,
         reminders: Capacity::Unbounded,
+        firing_attempts: Capacity::Unbounded,
     };
 
     /// The settings of each silo's clock, which tells a grain again five
@@ -4292,7 +4364,11 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         tuning: Tuning,
         shared: Option<&'static Self>,
     ) -> TimerHosts<CounterApi, Self, CounterMail> {
-        let mut timers = local::host_timers(boot, kit_timers(tuning.reminders), MemoryStores);
+        let mut timers = local::host_timers(
+            boot,
+            kit_timers(tuning.reminders, tuning.firing_attempts),
+            MemoryStores,
+        );
         if !tuning.per_silo_stores
             && let Some(store) =
                 shared.and_then(|other| other.counter_timers.reminders.store.share())
@@ -6780,12 +6856,12 @@ pub async fn timers_of_many_grains_move_through_a_narrow_directory<H: Harness>(
     }
 }
 
-/// A stop from another silo reaches its reminder grain as a call, and a
-/// call to a grain whose mailbox is full elsewhere is refused at once: the
-/// stop is answered with no reply, and the timer keeps firing until a stop
-/// is answered. The clock's `Due` is a one-way message, and waits for room
-/// instead.
-pub async fn stops_refused_by_a_busy_reminder_grain_elsewhere_answer_no_reply<H: Harness>(
+/// A stop from another silo reaches its reminder grain as a call, which
+/// the reminder grain takes at once while the grain of the timer is busy:
+/// no turn of the reminder grain waits for that grain, so a busy grain
+/// fills no reminder grain's mailbox. The timer fires no more once the
+/// firing still on its way arrived.
+pub async fn stops_from_another_silo_win_while_the_timer_s_grain_is_busy<H: Harness>(
     binding: H::Binding,
 ) {
     let tuning = Tuning {
@@ -6830,40 +6906,115 @@ pub async fn stops_refused_by_a_busy_reminder_grain_elsewhere_answer_no_reply<H:
     );
     binding.sleep(TIMER_PERIOD * 6).await;
     let timer = GrainId::<CounterTimers>::new((GrainId::new(241), "beat"));
-    let filling = time(left, 241, "filler", adding(RESPONSE_TIMEOUT * 4, None, 0));
-    let stopping = async {
-        binding.sleep(TIMER_PERIOD).await;
-        let asked = binding.now();
-        let stopped = match right.request_local(&timer, Stop).await {
-            Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
-        };
-        (asked, stopped)
+    let asked = binding.now();
+    let stopped = match right.request_local(&timer, Stop).await {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(CallError::Refused),
     };
-    let ((), (asked, stopped)) = join(filling, stopping).await;
-    assert_eq!(
-        stopped,
-        Err(CallError::NoReply),
-        "the busy reminder grain took the stop"
-    );
+    assert_eq!(stopped, Ok(()), "the reminder grain did not take the stop");
     assert!(
-        binding.now() < asked + plodding,
-        "the stop waited for room rather than being refused at once"
+        binding.now() < asked + plodding / 2,
+        "the stop waited for the busy grain of the timer"
     );
     binding.sleep(plodding).await;
-    let before = count(left, 241).await.unwrap_or(0);
-    assert!(
-        eventually(&binding, || async {
-            count(left, 241).await.is_ok_and(|n| n >= before + 2)
-        })
-        .await,
-        "the timer stopped although its stop was refused"
-    );
-    time(right, 241, "beat", Stop).await;
     binding.sleep(TIMER_PERIOD * 5).await;
     let settled = count(left, 241).await;
     binding.sleep(TIMER_PERIOD * 10).await;
     assert_eq!(count(left, 241).await, settled, "the stopped timer fired");
+}
+
+/// A stop is taken at once while the firings of its reminder grain wait
+/// for the grain of the timers on another silo: one for room in that
+/// grain's mailbox, the other for a place among the requests on their way
+/// to that silo. The stopped timer fires at most once more, and the other
+/// one once.
+pub async fn stops_win_while_the_timer_s_grain_is_busy_elsewhere<H: Harness>(binding: H::Binding) {
+    let tuning = Tuning {
+        tight: Tight {
+            mailbox: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
+    let roles = (Role::Remote, Role::Host);
+    let (left, right, _running) =
+        tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let plodding = RESPONSE_TIMEOUT / 2;
+    let counter = GrainId::<CounterApi>::new(246);
+    for duration in [plodding, Duration::ZERO] {
+        assert!(right.post_local(&counter, Plod { duration }).await.is_ok());
+    }
+    time(left, 246, "kept", adding(TIMER_PERIOD, None, 1)).await;
+    time(left, 246, "stopped", adding(TIMER_PERIOD, None, 1000)).await;
+    binding.sleep(TIMER_PERIOD * 3).await;
+    let asked = binding.now();
+    time(left, 246, "stopped", Stop).await;
+    assert!(
+        binding.now() < asked + plodding / 2,
+        "the stop waited for the busy grain of the timers"
+    );
+    binding.sleep(plodding).await;
+    let counts = || async { count(right, 246).await.unwrap_or(0) };
+    assert!(
+        eventually(&binding, || async { counts().await % 1000 >= 3 }).await,
+        "the firing on its way was lost: {}",
+        counts().await
+    );
+    binding.sleep(TIMER_PERIOD * 20).await;
+    let total = counts().await;
+    assert!([3, 1003].contains(&total), "a timer fired twice: {total}");
+}
+
+/// A one-shot timer whose firing its grain had no room for as often as the
+/// silo's firing attempts allow is given up: the timer is gone, its firing
+/// never arrives, and the silo's undelivered hooks hear of it as a one-way
+/// message its grain refused.
+pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
+    let tuning = Tuning {
+        tight: Tight {
+            mailbox: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        firing_attempts: Capacity::from_const(2),
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Remote);
+    let (left, _right, _running) = tuned_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        ClusterConfig::default(),
+        tuning,
+        None,
+        None,
+    );
+    let left = Client::new(left);
+    let refused = count(left, REFUSED).await.unwrap_or(0);
+    let counter = GrainId::<CounterApi>::new(243);
+    let plodding = RESPONSE_TIMEOUT * 3;
+    for duration in [plodding, Duration::ZERO] {
+        assert!(left.post_local(&counter, Plod { duration }).await.is_ok());
+    }
+    time(left, 243, "once", adding(TIMER_PERIOD, None, 1000)).await;
+    binding.sleep(plodding + TIMER_PERIOD * 5).await;
+    assert!(
+        eventually(&binding, || async {
+            count(left, REFUSED).await == Ok(refused + 1)
+        })
+        .await,
+        "the given-up firing was not reported: {:?}",
+        count(left, REFUSED).await
+    );
+    reminders_gone(&binding, left, 243).await;
+    binding.sleep(TIMER_PERIOD * 10).await;
+    assert_eq!(
+        count(left, 243).await,
+        Ok(2),
+        "the given-up firing arrived, or a plod was lost"
+    );
 }
 
 /// A reminder grain whose silo drains is woken on a silo whose clock wakes
@@ -10315,7 +10466,9 @@ macro_rules! conformance_tests {
             timers_of_a_drained_silo_with_its_own_store_are_lost,
             timers_of_a_drain_cut_short_still_fire_once,
             timers_of_many_grains_move_through_a_narrow_directory,
-            stops_refused_by_a_busy_reminder_grain_elsewhere_answer_no_reply,
+            stops_from_another_silo_win_while_the_timer_s_grain_is_busy,
+            stops_win_while_the_timer_s_grain_is_busy_elsewhere,
+            one_shots_given_up_are_reported,
             timers_due_while_their_silo_is_fenced_fire_once,
             timers_due_while_their_silo_stays_fenced_past_the_response_timeout_fire_once,
             periodic_timers_keep_firing_across_a_fence,
