@@ -100,6 +100,11 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// reaches no session, and its client sends it again once the handshake is
 /// complete.
 ///
+/// To stop a border, [drain](teatro_silo::Running::drain) its silo while the
+/// HTTP server still runs, then shut the server down gracefully: the drain
+/// ends once every request has its answer, which the server still has to
+/// write. See [`pin_sessions`](crate::pin_sessions).
+///
 /// Two endpoints, both `POST`, with the body the message's payload in the
 /// codec of `exports`:
 ///
@@ -134,7 +139,7 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
 /// | `425 Too Early` | the request came in TLS early data, as its `Early-Data` header says |
 /// | `502 Bad Gateway` | the call produced no reply and may have run: its turn failed, the response timeout passed, or nobody knows whether it reached the grain |
-/// | `503 Service Unavailable` | a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: a call never ran, so sending it again is safe; a one-way message may still arrive if the link to another silo never confirmed taking it |
+/// | `503 Service Unavailable` | the border silo drains, a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: a call never ran, so sending it again is safe; a one-way message may still arrive if the link to another silo never confirmed taking it |
 pub fn front<S: Front>(
     silo: &'static S,
     router: RouterConfig,
@@ -203,7 +208,7 @@ fn status(answer: Option<Answer>) -> Response {
             StatusCode::FORBIDDEN.into_response()
         }
         Some(Answer::Refused(Refusal::Malformed)) => StatusCode::BAD_REQUEST.into_response(),
-        Some(Answer::Undelivered | Answer::Refused(Refusal::Busy)) | None => {
+        Some(Answer::Undelivered | Answer::Refused(Refusal::Busy | Refusal::Draining)) | None => {
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }

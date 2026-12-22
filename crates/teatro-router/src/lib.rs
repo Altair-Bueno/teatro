@@ -44,6 +44,8 @@
 //!   the session closes: what it admitted is still answered, nothing new is
 //!   admitted. A refresh replaces the subject and drops the session's
 //!   decisions, so narrower grants take effect at once.
+//! - **Draining.** A drain of the border silo waits until every peer has its
+//!   answer, and new messages are refused meanwhile: see [`pin_sessions`].
 //! - **Crowding.** Sessions still being authenticated have places of their own,
 //!   so peers who never authenticate take none from those who did.
 //!   [`RouterConfig::authenticating_per_shard`] says what that does not
@@ -116,9 +118,8 @@ pub use session::Refresh;
 pub use session::Report;
 pub use session::Reported;
 pub use session::SessionKey;
-pub use session::Sessions;
 pub use session::SessionsApi;
-pub use session::sessions;
+pub use session::pin_sessions;
 pub use session::shard_of;
 #[cfg(feature = "token")]
 pub use token::ClaimAttribute;

@@ -142,6 +142,9 @@ pub enum Refusal {
     Closed,
     /// A capacity of the router was reached.
     Busy,
+    /// The border silo drains and takes nothing new. The message never ran:
+    /// another border of the domain may take it.
+    Draining,
     /// The router takes no such frame from outside: a reply, an outcome, a
     /// notice that a grain moved, or a message whose outcome goes to a
     /// continuation.

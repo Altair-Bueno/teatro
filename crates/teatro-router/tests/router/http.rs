@@ -32,6 +32,7 @@ use teatro_router::http::HttpConfig;
 use teatro_router::http::REFRESHES;
 use teatro_router::http::front;
 use teatro_silo::Capacity;
+use teatro_silo::DrainConfig;
 use teatro_silo::HostConfig;
 use teatro_silo::shared;
 use tower::ServiceExt as _;
@@ -429,6 +430,20 @@ async fn two_tokens_with_different_grants_do_not_share_them() {
     );
     assert_eq!(call(&http, 7, &Get, &reader).await, ok(1));
     assert_eq!(border.seen(), [(7, Add::NAME), (7, Get::NAME)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drained_border_answers_that_it_is_unavailable() {
+    let (mut border, http) = border(RouterConfig::default());
+    let alice = token("alice", "counter:read", 60);
+    assert_eq!(call(&http, 7, &Get, &alice).await, ok(0));
+    let drained = border.running.drain(DrainConfig::default()).await;
+    assert!(drained.is_clean());
+    assert_eq!(
+        call(&http, 7, &Get, &alice).await,
+        status(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(border.seen(), [(7, Get::NAME)]);
 }
 
 /// A proxy that terminates TLS marks what came as early data, which a third

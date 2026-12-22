@@ -53,7 +53,7 @@ use teatro_router::RouterConfig;
 use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
 use teatro_router::Subject;
-use teatro_router::sessions;
+use teatro_router::pin_sessions;
 use teatro_router::shard_of;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -226,7 +226,7 @@ fn node(
         (
             shared::pin_all(&mut boot, config(), Anyone),
             shared::pin_all(&mut boot, config(), GrantsFromSubject),
-            shared::pin(&mut boot, config(), sessions(router, &exports)),
+            pin_sessions(&mut boot, config(), router, &exports),
         )
     } else {
         (Host::nothing(), Host::nothing(), Host::nothing())

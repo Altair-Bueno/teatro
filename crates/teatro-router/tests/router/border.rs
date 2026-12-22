@@ -40,7 +40,7 @@ use crate::silo::start_with;
 
 /// A border authenticating from the token table and letting the subject's
 /// grants decide.
-fn border(router: RouterConfig) -> Started {
+pub(crate) fn border(router: RouterConfig) -> Started {
     start(router, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), table()),
@@ -546,7 +546,7 @@ async fn one_session_cannot_take_the_room_of_another() {
 }
 
 /// [`border`], with some exports in a codec that panics on `breaks`.
-fn breaking(router: RouterConfig, breaks: Breaks) -> Started {
+pub(crate) fn breaking(router: RouterConfig, breaks: Breaks) -> Started {
     start_breaking(router, breaks, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), table()),

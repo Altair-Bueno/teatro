@@ -8,30 +8,23 @@
 use alloc::sync::Arc;
 use alloc::task::Wake;
 use core::convert::Infallible;
-use core::future::Future;
+use core::future::Future as _;
 use core::num::NonZeroU16;
+use core::pin::pin;
 use core::task::Context;
+use core::task::Poll;
 use core::task::Waker;
 use core::time::Duration;
 
-use teatro::Dispatch;
-use teatro::Grain;
-use teatro::Pinned;
-use teatro::Query;
 use teatro_router::Answer;
-use teatro_router::Authenticate;
-use teatro_router::AuthenticateApi;
-use teatro_router::AuthorizeApi;
-use teatro_router::Cache;
-use teatro_router::Decide;
 use teatro_router::Decision;
-use teatro_router::KeyRule;
 use teatro_router::Refusal;
 use teatro_router::Refused;
 use teatro_router::RouterConfig;
 use teatro_router::Subject;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
+use teatro_silo::DrainConfig;
 use teatro_silo::HostConfig;
 use teatro_silo::Silo as _;
 use teatro_silo::shared;
@@ -39,6 +32,8 @@ use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
+use crate::plugs::Known;
+use crate::plugs::Permitting;
 use crate::plugs::alice;
 use crate::silo::Add;
 use crate::silo::Get;
@@ -49,63 +44,6 @@ use crate::silo::call;
 use crate::silo::recv;
 use crate::silo::replied;
 use crate::silo::start_still;
-
-/// Knows every peer as alice; the token `"ask"` is the test's to answer.
-#[derive(Dispatch)]
-struct Known(mpsc::UnboundedSender<oneshot::Sender<Result<Subject, Refused>>>);
-
-impl Grain for Known {
-    type Interface = AuthenticateApi;
-    type Error = Infallible;
-}
-
-impl Pinned for Known {}
-
-impl<C: Send> Query<Authenticate, C> for Known {
-    fn query(
-        &self,
-        msg: Authenticate,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
-        let (answer, answered) = oneshot::channel();
-        if msg.credentials.presented == b"ask" {
-            let _test_gone = self.0.send(answer);
-        } else {
-            let _asker_gone = answer.send(Ok(alice()));
-        }
-        async move { Ok(answered.await.unwrap_or(Err(Refused))) }
-    }
-}
-
-/// Permits everything; whether `add` is permitted is the test's to answer.
-#[derive(Dispatch)]
-struct Permitting(mpsc::UnboundedSender<oneshot::Sender<Decision>>);
-
-impl Grain for Permitting {
-    type Interface = AuthorizeApi;
-    type Error = Infallible;
-}
-
-impl Pinned for Permitting {}
-
-impl<C: Send> Query<Decide, C> for Permitting {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
-        let (answer, answered) = oneshot::channel();
-        if msg.resource.message == call(7, &Add { n: 1 }).header.message {
-            let _test_gone = self.0.send(answer);
-        } else {
-            let _asker_gone = answer.send(Decision::Permit {
-                keys: KeyRule::Any,
-                cache: Cache::Session,
-            });
-        }
-        async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
-    }
-}
 
 /// Holds up whoever answered a [`Slow`] peer, until dropped.
 type Stall = std::sync::mpsc::Sender<Infallible>;
@@ -160,11 +98,11 @@ struct Stuck {
 impl Stuck {
     /// Let the shard go on, until it handled the message that filled its
     /// mailbox.
-    async fn release(self) {
+    async fn release(self, refusal: Refusal) {
         drop(self.stall);
         assert_eq!(
             recv(self.next).await,
-            Some(Answer::Refused(Refusal::Closed)),
+            Some(Answer::Refused(refusal)),
             "the message that filled the mailbox was not handled"
         );
     }
@@ -253,7 +191,7 @@ impl Cramped {
         answer(self);
         awaited.over().await;
         self.waiting().await.lapse().await;
-        stuck.release().await;
+        stuck.release(Refusal::Closed).await;
     }
 }
 
@@ -345,4 +283,15 @@ async fn an_authentication_ends_the_refresh_it_is_for() {
         Some(Answer::Taken),
         "the refresh that ended refuses the next"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_reaches_a_shard_whose_mailbox_is_full() {
+    let cramped = Cramped::start().await;
+    let stuck = cramped.stick().await;
+    let mut drain = pin!(cramped.border.running.drain(DrainConfig::default()));
+    let polled = core::future::poll_fn(|cx| Poll::Ready(drain.as_mut().poll(cx).is_pending()));
+    assert!(polled.await, "the drain ended before the shard heard of it");
+    stuck.release(Refusal::Draining).await;
+    assert!(drain.await.is_clean());
 }

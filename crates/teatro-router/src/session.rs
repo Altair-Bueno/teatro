@@ -10,6 +10,7 @@ use core::pin::pin;
 use core::time::Duration;
 
 use futures_util::future::Either;
+use futures_util::future::join_all;
 use futures_util::future::select;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
@@ -25,12 +26,20 @@ use teatro::runtime::Fingerprint;
 use teatro::system::Frame;
 use teatro::system::Kind;
 use teatro_silo::Binding;
+use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Cx;
+use teatro_silo::Envelope;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Mailbox;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::Spawn;
+use teatro_silo::shared;
 
 use crate::authorize::Action;
 use crate::authorize::AuthorizeApi;
@@ -76,7 +85,7 @@ pub fn shard_of(session: &SessionKey, shards: NonZeroU16) -> u16 {
 pub type OutsideFrame = Frame<Vec<u8>, Vec<u8>>;
 
 /// The sessions of peers outside the domain, spread over pinned shards the
-/// border silo starts with [`sessions`](crate::sessions). A border binding
+/// border silo starts with [`pin_sessions`]. A border binding
 /// sends each frame it reads to the shard [`shard_of`] the session; every
 /// answer comes back on the channel the frame came with.
 ///
@@ -204,18 +213,18 @@ impl Message for Reported {
 }
 
 /// What a task of a shard reports to it, on a channel of the shard's own.
-/// Opaque: it is public only so that code hosting [`Sessions`] on any silo
-/// can name the ends of that channel in its bounds.
-pub struct Report(Finding);
+/// Opaque: it is public only so that code calling [`pin_sessions`] on any
+/// silo can name the ends of that channel in its bounds.
+pub struct Report<K: Channels>(Finding<K>);
 
-impl fmt::Debug for Report {
+impl<K: Channels> fmt::Debug for Report<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Report").finish_non_exhaustive()
     }
 }
 
-/// What a task a shard spawned found out.
-enum Finding {
+/// What a shard learns apart from its messages.
+enum Finding<K: Channels> {
     /// The authentication plug answered request `ticket` of `session`:
     /// `None` when it refused or did not answer.
     Authenticated {
@@ -230,78 +239,93 @@ enum Finding {
         ticket: u64,
         decision: Decision,
     },
-    /// The message `session` admitted as `call` was answered.
+    /// The message `session` admitted as `call` needs its place no more.
     Settled { session: SessionKey, call: u64 },
+    /// The answer to a settled message left.
+    Answered,
+    /// The silo drains, until this sender is dropped.
+    Draining(K::Sender<Infallible>),
 }
 
 /// Takes the report of one task to the shard that spawned it.
 struct Reporter<S: Silo> {
     silo: &'static S,
     shard: GrainId<SessionsApi<ChannelsOf<S>>>,
-    reports: <ChannelsOf<S> as Channels>::Sender<Report>,
+    reports: <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
 }
 
 impl<S: Border> Reporter<S> {
-    /// Queue `finding` for the shard to read in its next turn, and hand
-    /// back what [wakes](Wakeup::wake) it to one.
-    fn report(self, finding: Finding) -> Wakeup<S> {
+    /// Queue `finding` for the shard to read in its next turn.
+    fn report(&self, finding: Finding<ChannelsOf<S>>) {
         let _shard_gone = ChannelsOf::<S>::try_send(&self.reports, Report(finding));
-        Wakeup {
-            silo: self.silo,
-            shard: self.shard,
-        }
     }
-}
 
-/// Wakes a shard after a report to it was queued.
-#[must_use = "the shard reads the report only in a turn"]
-struct Wakeup<S: Silo> {
-    silo: &'static S,
-    shard: GrainId<SessionsApi<ChannelsOf<S>>>,
-}
-
-impl<S: Border> Wakeup<S> {
-    /// Post the wake-up. One that finds the mailbox full may be lost: what
-    /// fills the mailbox was taken from it after the report was queued, so
-    /// its turn reads the report. Only if every message there expired, which
-    /// takes no turn, does the report wait for the next one that comes.
+    /// Wake the shard after a report. A wake-up that finds the mailbox full
+    /// may be lost: what fills the mailbox was taken from it after the report
+    /// was queued, so its turn reads the report. Only if every message there
+    /// expired, which takes no turn, does the report wait for the next one
+    /// that comes.
     async fn wake(self) {
-        let _shard_busy = self.silo.tell(self.shard, Reported).await;
+        let Self {
+            silo,
+            shard,
+            reports,
+        } = self;
+        drop(reports);
+        let _shard_busy = silo.tell(shard, Reported).await;
     }
 }
 
 /// A message a session admitted, on its way to an answer. Its place among
 /// the session's pending ones comes back before the peer learns anything,
 /// so that the peer's next message finds the place free: before the answer
-/// leaves, or, when the task holding this panics or never runs, before
-/// `answer` is dropped, which tells the peer that there is no reply.
-struct Admitted<S: Border> {
-    /// Who reports that the message settled, until that is done.
-    place: Option<(Reporter<S>, SessionKey, u64)>,
+/// leaves, or, when the task holding this panics or never runs, before the
+/// answer's sender is dropped, which tells the peer that there is no reply.
+/// Only then does the shard hear that the peer was answered, as a drain
+/// waits for that.
+struct Admitted<S: Border>(Option<Unanswered<S>>);
+
+struct Unanswered<S: Border> {
+    reporter: Reporter<S>,
+    session: SessionKey,
+    call: u64,
     answer: <ChannelsOf<S> as Channels>::Sender<Answer>,
 }
 
 impl<S: Border> Admitted<S> {
-    fn settle(&mut self) -> Option<Wakeup<S>> {
-        let (reporter, session, call) = self.place.take()?;
-        Some(reporter.report(Finding::Settled { session, call }))
+    /// Answer the peer with `answer`, or tell it that there is none, unless
+    /// that was done, and hand back the reporter to wake the shard with.
+    fn end(&mut self, answer: Option<Answer>) -> Option<Reporter<S>> {
+        let Unanswered {
+            reporter,
+            session,
+            call,
+            answer: peer,
+        } = self.0.take()?;
+        reporter.report(Finding::Settled { session, call });
+        if let Some(answer) = answer {
+            let _peer_gone = ChannelsOf::<S>::try_send(&peer, answer);
+        }
+        drop(peer);
+        reporter.report(Finding::Answered);
+        Some(reporter)
     }
 
     async fn answer(mut self, answer: Answer) {
-        let wakeup = self.settle();
-        let _peer_gone = ChannelsOf::<S>::try_send(&self.answer, answer);
+        let reporter = self.end(Some(answer));
         drop(self);
-        if let Some(wakeup) = wakeup {
-            wakeup.wake().await;
+        if let Some(reporter) = reporter {
+            reporter.wake().await;
         }
     }
 }
 
 impl<S: Border> Drop for Admitted<S> {
     fn drop(&mut self) {
-        // A drop cannot wait to post the wake-up, and need not: a place
-        // matters only to a later message, whose turn reads the report first.
-        let _no_wakeup = self.settle();
+        // A drop cannot wait to post the wake-up. A place matters only to a
+        // later message, whose turn reads the report first, and a drain wakes
+        // the shard again by itself.
+        let _nobody_wakes = self.end(None);
     }
 }
 
@@ -497,25 +521,13 @@ fn room(capacity: Capacity, used: usize) -> bool {
 /// plug took: see [`AuthenticateApi`].
 ///
 /// The tasks a shard spawns report on a channel of its own, which every turn
-/// reads before its message. So the shard's mailbox may be bounded: a full
-/// one loses no answer of a plug and no place of an answered message. They
-/// wait for the shard's next message, though, when all that filled the
-/// mailbox expired before its turn. That takes a border binding that is a
-/// grain itself and passes on the deadline of its own message.
+/// reads before its message, so that a full mailbox loses no report. So does
+/// a drain of the silo.
 ///
 /// The credentials of a session expire on its shard's turns, not by a
 /// timer: no frame enters without a turn, which checks them first.
-///
-/// # Hosting on any silo
-///
-/// Code generic over its silo `S` needs `S: Border`, and has to state these
-/// bounds on the ends of the binding's channels, beside what
-/// [`shared::pin`](teatro_silo::shared::pin) asks for: the senders of
-/// [`Answer`], [`Report`] and [`Infallible`] and the receiver of [`Report`]
-/// are `Send + Sync`, and the receiver of [`Infallible`] is `Send`. On a
-/// silo named in full, the compiler sees that by itself.
 #[derive(Dispatch)]
-pub struct Sessions<S: Silo> {
+struct Sessions<S: Silo> {
     config: RouterConfig,
     exports: Arc<Exports<S>>,
     /// The sessions being authenticated; none of them is in `open`.
@@ -524,10 +536,16 @@ pub struct Sessions<S: Silo> {
     /// The last ticket or call id the shard minted.
     minted: u64,
     /// Cloned into the tasks the shard spawns, to report on.
-    reports: <ChannelsOf<S> as Channels>::Sender<Report>,
+    reports: <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
     /// What those tasks reported since the last turn: no more than ran at
-    /// once, each reporting once.
-    reported: <ChannelsOf<S> as Channels>::Receiver<Report>,
+    /// once, each reporting once or twice, and the drains that began.
+    reported: <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>,
+    /// Messages admitted whose answer did not leave yet, also of sessions
+    /// that closed meanwhile.
+    answering: usize,
+    /// Once the silo drains, the drains that wait until the shard owes no
+    /// answer.
+    draining: Option<Vec<<ChannelsOf<S> as Channels>::Sender<Infallible>>>,
     /// When the shard next drops idle and closed sessions, on the binding's
     /// clock.
     sweep: Duration,
@@ -552,8 +570,7 @@ impl<S: Silo> Pinned for Sessions<S> {}
 
 impl<S: Silo> Sessions<S> {
     /// A shard with `config`, proxying what `exports` lists.
-    #[must_use]
-    pub fn new(config: RouterConfig, exports: Arc<Exports<S>>) -> Self {
+    fn new(config: RouterConfig, exports: Arc<Exports<S>>) -> Self {
         let (reports, reported) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         Self {
             config,
@@ -563,6 +580,8 @@ impl<S: Silo> Sessions<S> {
             minted: 0,
             reports,
             reported,
+            answering: 0,
+            draining: None,
             sweep: Duration::ZERO,
         }
     }
@@ -571,17 +590,108 @@ impl<S: Silo> Sessions<S> {
         self.minted = self.minted.wrapping_add(1);
         self.minted
     }
+
+    /// Whether a peer waits for the answer to something the shard took.
+    fn owes(&self) -> bool {
+        self.answering > 0 || !self.opening.is_empty() || self.open.values().any(Session::waits)
+    }
 }
 
-/// The shards of a border's sessions, keyed `0..config.session_shards`,
-/// as [`teatro_silo::shared::pin`] takes them.
-pub fn sessions<S: Silo>(
+/// Host the sessions of a border silo: pinned shards keyed
+/// `0..config.session_shards`, proxying what `exports` lists, for the silo's
+/// route of [`SessionsApi`].
+///
+/// The mailbox of the shards, as `hosted` sets it, may be bounded: a full
+/// one loses no answer of a plug and no place of an answered message. They
+/// wait for the shard's next message, though, when all that filled the
+/// mailbox expired before its turn. That takes a border binding that is a
+/// grain itself and passes on the deadline of its own message.
+///
+/// # Draining
+///
+/// A [drain](teatro_silo::Running::drain) of the silo waits until the shards
+/// answered everything they took before they heard of it: messages they
+/// admitted, frames that wait for a plug, which are still proxied if it lets
+/// them, and refreshes. A drain with a window may give up sooner, and then
+/// says so. From the moment a shard hears of the drain, it refuses all else as
+/// [`Refusal::Draining`], also of open sessions and also what waited in its
+/// mailbox. It never goes back, even when the drain's future is dropped.
+///
+/// Nothing holds a drain up for ever: each plug has
+/// [`RouterConfig::plug_timeout`] to answer, and a proxied message the
+/// silo's [`response_timeout`](teatro_silo::SiloConfig::response_timeout) to
+/// find room, and as long again for its reply. After a wake-up of a shard
+/// was lost, the drain wakes it again a response timeout later.
+///
+/// The answers still have to be written to the peers. So first drain the
+/// silo, with the border binding still running, and then stop the binding.
+///
+/// # On any silo
+///
+/// Code generic over its silo `S` needs `S: Border`, and has to state these
+/// bounds on the ends of the binding's channels, beside what
+/// [`shared::pin`](teatro_silo::shared::pin) asks for: the senders of
+/// [`Answer`], [`Report`] and [`Infallible`] and the receiver of [`Report`]
+/// are `Send + Sync`, and the receiver of [`Infallible`] is `Send`. On a
+/// silo named in full, the compiler sees that by itself.
+pub fn pin_sessions<S>(
+    boot: &mut Boot<S>,
+    hosted: HostConfig,
     config: RouterConfig,
     exports: &Arc<Exports<S>>,
-) -> impl Iterator<Item = (u16, Sessions<S>)> + use<S> {
-    let exports = Arc::clone(exports);
-    (0..config.session_shards.get())
-        .map(move |shard| (shard, Sessions::new(config, Arc::clone(&exports))))
+) -> Host<SessionsApi<ChannelsOf<S>>, S>
+where
+    S: Border + Sync,
+    ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Host<SessionsApi<ChannelsOf<S>>, S>: Sync,
+    Mailbox<SessionsApi<ChannelsOf<S>>, S>: Send,
+    <ChannelsOf<S> as Channels>::Receiver<Envelope<SessionsApi<ChannelsOf<S>>, S>>: Send,
+    <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Sender<Infallible>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
+{
+    let shards: Vec<_> = (0..config.session_shards.get())
+        .map(|key| (key, Sessions::new(config, Arc::clone(exports))))
+        .collect();
+    let reports: Vec<_> = shards
+        .iter()
+        .map(|(key, shard)| (*key, shard.reports.clone()))
+        .collect();
+    boot.on_drain(move |silo| {
+        let drained: Vec<_> = reports
+            .iter()
+            .map(|(key, reports)| drain(silo, *key, reports))
+            .collect();
+        async move {
+            join_all(drained).await;
+        }
+    });
+    shared::pin(boot, hosted, shards)
+}
+
+/// Tell the shard `key` that the silo drains, through its channel for
+/// `reports`, and wait until it owes no answer, or is gone.
+fn drain<S: Border>(
+    silo: &'static S,
+    key: u16,
+    reports: &<ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
+) -> impl Future<Output = ()> + use<S> {
+    let (owing, mut owed) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let _shard_gone = ChannelsOf::<S>::try_send(reports, Report(Finding::Draining(owing)));
+    async move {
+        // Again and again, as a wake-up is lost when the mailbox holds only
+        // expired messages, and nobody posts one for a task that panicked.
+        let waking = async {
+            loop {
+                let _shard_busy = silo.tell(GrainId::new(key), Reported).await;
+                silo.binding().sleep(silo.config().response_timeout).await;
+            }
+        };
+        select(ChannelsOf::<S>::recv(&mut owed), pin!(waking)).await;
+    }
 }
 
 /// Whether `ask` finished within `timeout` on `silo`'s binding, and what it
@@ -609,7 +719,7 @@ struct Turn<'a, S: Border> {
 impl<S: Border> Turn<'_, S>
 where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send,
-    <ChannelsOf<S> as Channels>::Sender<Report>: Send,
+    <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send,
     <ChannelsOf<S> as Channels>::Sender<Infallible>: Send,
     <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
 {
@@ -640,7 +750,21 @@ where
                     decision,
                 } => self.decided(&session, ticket, decision),
                 Finding::Settled { session, call } => self.settled(&session, call),
+                Finding::Answered => {
+                    self.shard.answering = self.shard.answering.saturating_sub(1);
+                }
+                Finding::Draining(drain) => {
+                    self.shard.draining.get_or_insert_default().push(drain);
+                }
             }
+        }
+    }
+
+    /// Let the drains go that wait for the shard, if it owes no answer.
+    fn release(&mut self) {
+        let waited_for = |drains: &Vec<_>| !drains.is_empty();
+        if self.shard.draining.as_ref().is_some_and(waited_for) && !self.shard.owes() {
+            self.shard.draining = Some(Vec::new());
         }
     }
 
@@ -696,6 +820,11 @@ where
             .is_some_and(|credentials| !credentials.replay_protected)
         {
             let refusal = Answer::Refused(Refusal::Unauthenticated);
+            let _peer_gone = ChannelsOf::<S>::try_send(&msg.answer, refusal);
+            return;
+        }
+        if self.shard.draining.is_some() {
+            let refusal = Answer::Refused(Refusal::Draining);
             let _peer_gone = ChannelsOf::<S>::try_send(&msg.answer, refusal);
             return;
         }
@@ -802,7 +931,8 @@ where
                 ticket,
                 subject,
             };
-            reporter.report(finding).wake().await;
+            reporter.report(finding);
+            reporter.wake().await;
         }
     }
 
@@ -882,6 +1012,11 @@ where
     fn refresh(&mut self, msg: Refresh<ChannelsOf<S>>) {
         if !msg.credentials.replay_protected {
             let refusal = Answer::Refused(Refusal::Unauthenticated);
+            let _peer_gone = ChannelsOf::<S>::try_send(&msg.answer, refusal);
+            return;
+        }
+        if self.shard.draining.is_some() {
+            let refusal = Answer::Refused(Refusal::Draining);
             let _peer_gone = ChannelsOf::<S>::try_send(&msg.answer, refusal);
             return;
         }
@@ -1024,7 +1159,8 @@ where
                 ticket,
                 decision,
             };
-            reporter.report(finding).wake().await;
+            reporter.report(finding);
+            reporter.wake().await;
         };
         if !self.spawn(Box::pin(task)) {
             self.decided(&key, ticket, Decision::Deny);
@@ -1098,11 +1234,14 @@ where
             return held.answer(Answer::Refused(Refusal::Busy));
         }
         session.pending.insert(call);
+        self.shard.answering += 1;
         let Held { frame, answer } = held;
-        let admitted = Admitted {
-            place: Some((self.reporter(), key.clone(), call)),
+        let admitted = Admitted(Some(Unanswered {
+            reporter: self.reporter(),
+            session: key.clone(),
+            call,
             answer,
-        };
+        }));
         let (silo, exports) = (self.silo, Arc::clone(&self.shard.exports));
         let _refused_task_settles = self.spawn(Box::pin(async move {
             // Not in the shard's turn: a codec that panics there would end
@@ -1131,8 +1270,8 @@ macro_rules! handle {
             where
                 S: Border,
                 <ChannelsOf<S> as Channels>::Sender<Answer>: Send,
-                <ChannelsOf<S> as Channels>::Sender<Report>: Send,
-                <ChannelsOf<S> as Channels>::Receiver<Report>: Send,
+                <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send,
+                <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>: Send,
                 <ChannelsOf<S> as Channels>::Sender<Infallible>: Send,
                 <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
             {
@@ -1150,6 +1289,7 @@ macro_rules! handle {
                     };
                     $turn.absorb();
                     $body
+                    $turn.release();
                     ready(Ok(()))
                 }
             }

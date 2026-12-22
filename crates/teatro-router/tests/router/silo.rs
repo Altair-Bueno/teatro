@@ -47,7 +47,7 @@ use teatro_router::Report;
 use teatro_router::RouterConfig;
 use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
-use teatro_router::sessions;
+use teatro_router::pin_sessions;
 use teatro_router::shard_of;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
@@ -61,6 +61,7 @@ use teatro_silo::Mailbox;
 use teatro_silo::ReplyReceiver;
 use teatro_silo::ReplySender;
 use teatro_silo::Route;
+use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -356,6 +357,20 @@ impl Decode<Reset> for Breaking {
     }
 }
 
+impl Decode<Hold> for Breaking {
+    fn decode(&self, bytes: &[u8]) -> Result<Hold, Self::Error> {
+        self.at(Breaks::Message);
+        Postcard.decode(bytes)
+    }
+}
+
+impl Encode<u32> for Breaking {
+    fn encode(&self, value: &u32, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        self.at(Breaks::Reply);
+        Postcard.encode(value, buf)
+    }
+}
+
 impl Encode<()> for Breaking {
     fn encode(&self, value: &(), buf: &mut [u8]) -> Result<usize, Self::Error> {
         self.at(Breaks::Reply);
@@ -377,6 +392,8 @@ pub(crate) fn exports() -> Exports<Edge> {
 pub(crate) struct Started {
     /// The silo.
     pub(crate) silo: &'static Edge,
+    /// Drains the silo.
+    pub(crate) running: Running<Edge>,
     /// What reached a counter, in order.
     pub(crate) seen: mpsc::UnboundedReceiver<Seen>,
     /// Opens the gate of `hold` once per value.
@@ -535,8 +552,8 @@ pub(crate) fn start_with(
     start_on(router, hosting, exports(), plugs)
 }
 
-/// [`start`], but calls of `reset` and one-way `add` are exported in a codec
-/// that panics on what `breaks` says.
+/// [`start`], but calls of `reset` and `hold` and one-way `add` are exported
+/// in a codec that panics on what `breaks` says.
 pub(crate) fn start_breaking(
     router: RouterConfig,
     breaks: Breaks,
@@ -549,6 +566,7 @@ pub(crate) fn start_breaking(
     };
     let exports = exports()
         .call::<CounterApi, Reset, _>(Breaking(breaks))
+        .call::<CounterApi, Hold, _>(Breaking(breaks))
         .send::<CounterApi, Add, _>(Breaking(breaks));
     start_on(router, hosting, exports, plugs)
 }
@@ -593,12 +611,12 @@ where
     Mailbox<SessionsApi<ChannelsOf<S>>, S>: Send,
     <ChannelsOf<S> as Channels>::Receiver<Envelope<SessionsApi<ChannelsOf<S>>, S>>: Send,
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
-    <ChannelsOf<S> as Channels>::Sender<Report>: Send + Sync,
-    <ChannelsOf<S> as Channels>::Receiver<Report>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send + Sync,
+    <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>: Send + Sync,
     <ChannelsOf<S> as Channels>::Sender<Infallible>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
 {
-    shared::pin(boot, hosted, sessions(router, exports))
+    pin_sessions(boot, hosted, router, exports)
 }
 
 fn start_on(
@@ -630,9 +648,10 @@ fn start_on(
         sessions: host_shards(&mut boot, hosting.shards, router, &exports),
         router,
     }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    let running = boot.start(silo);
     Started {
         silo,
+        running: running.unwrap(),
         seen: seen_rx,
         gate,
         exports,

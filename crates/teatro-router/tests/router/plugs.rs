@@ -30,6 +30,7 @@ use crate::silo::CounterApi;
 use crate::silo::Get;
 use crate::silo::Hold;
 use crate::silo::Reset;
+use crate::silo::call;
 use crate::silo::encoded;
 
 /// An authenticator answering from a table of tokens; a token it does not
@@ -193,5 +194,62 @@ impl<C: Send> Query<Decide, C> for Mute {
         _: &mut C,
     ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
         core::future::pending()
+    }
+}
+
+/// Knows every peer as alice; the token `"ask"` is the test's to answer.
+#[derive(Dispatch)]
+pub(crate) struct Known(pub mpsc::UnboundedSender<oneshot::Sender<Result<Subject, Refused>>>);
+
+impl Grain for Known {
+    type Interface = AuthenticateApi;
+    type Error = Infallible;
+}
+
+impl Pinned for Known {}
+
+impl<C: Send> Query<Authenticate, C> for Known {
+    fn query(
+        &self,
+        msg: Authenticate,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+        let (answer, answered) = oneshot::channel();
+        if msg.credentials.presented == b"ask" {
+            let _test_gone = self.0.send(answer);
+        } else {
+            let _asker_gone = answer.send(Ok(alice()));
+        }
+        async move { Ok(answered.await.unwrap_or(Err(Refused))) }
+    }
+}
+
+/// Permits everything; whether `add` is permitted is the test's to answer.
+#[derive(Dispatch)]
+pub(crate) struct Permitting(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
+
+impl Grain for Permitting {
+    type Interface = AuthorizeApi;
+    type Error = Infallible;
+}
+
+impl Pinned for Permitting {}
+
+impl<C: Send> Query<Decide, C> for Permitting {
+    fn query(
+        &self,
+        msg: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        let (answer, answered) = oneshot::channel();
+        if msg.resource.message == call(7, &Add { n: 1 }).header.message {
+            let _test_gone = self.0.send(answer);
+        } else {
+            let _asker_gone = answer.send(Decision::Permit {
+                keys: KeyRule::Any,
+                cache: Cache::Session,
+            });
+        }
+        async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
     }
 }
