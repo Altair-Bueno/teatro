@@ -35,6 +35,10 @@
 //!   and the reply goes back only on the session's channel for that frame.
 //!   Replies, outcomes, continuations, notices that a grain moved and the peer
 //!   a frame names are never taken from outside.
+//! - **Replay.** Keeping third parties from replaying a peer's frames is up to
+//!   the transport or its border binding, the only ones that can authenticate a
+//!   frame. The router refuses credentials that come without that protection:
+//!   see [`Credentials::replay_protected`].
 //! - **Expiry.** A subject's credentials are good for [`Subject::renew_after`].
 //!   When that passes without a refresh, plus [`RouterConfig::refresh_grace`],
 //!   the session closes: what it admitted is still answered, nothing new is

@@ -7,6 +7,7 @@ use core::time::Duration;
 use teatro::Message as _;
 use teatro::system::Kind;
 use teatro_router::Answer;
+use teatro_router::Credentials;
 use teatro_router::GrantsFromSubject;
 use teatro_router::Refusal;
 use teatro_router::RouterConfig;
@@ -409,21 +410,75 @@ async fn continuations_from_outside_are_not_followed() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-#[ignore = "open: a frame a peer sends twice runs twice; bearer tokens replay until they expire, and the HTTP front-end runs over TLS, so no window is kept (router lane 4)"]
-async fn replayed_frames_run_once() {
-    let border = border(RouterConfig::default());
-    let send = frame(7, Kind::Send, &Add { n: 1 });
-    for _ in 0..2 {
-        assert_eq!(
-            border.submit("a", Some("alice"), send.clone()).await,
-            Some(Answer::Taken)
-        );
+/// `token`, over a transport that lets a third party replay it.
+fn replayable(token: &str) -> Credentials {
+    Credentials {
+        replay_protected: false,
+        ..Credentials::bearer(token.as_bytes().to_vec())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replayable_frame_opens_no_session() {
+    let (mut border, mut questions) = steered(crowded(1));
+    let get = || call(7, &Get);
+    let refusal = border.post_as("s", Some(replayable("alice")), get()).await;
+    assert_eq!(recv(refusal).await, Some(refused(Refusal::Unauthenticated)));
+    let opened = border.post("a", Some("alice"), get()).await;
+    let (_, answer) = questions.recv().await.unwrap();
+    assert!(answer.send(Ok(alice())).is_ok());
     assert_eq!(
-        border.submit("a", Some("alice"), call(7, &Get)).await,
-        Some(replied(&1_u32)),
-        "the replayed send ran twice"
+        recv(opened).await,
+        Some(replied(&0_u32)),
+        "the refused session took the only place"
+    );
+    assert!(
+        questions.try_recv().is_err(),
+        "the plug was asked about a frame that may be replayed"
+    );
+    assert_eq!(border.seen(), [(7, Get::NAME)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replayable_frame_neither_enters_nor_disturbs_an_open_session() {
+    let mut border = border(RouterConfig::default());
+    let add = || call(7, &Add { n: 1 });
+    assert_eq!(
+        border.submit("s", Some("alice"), add()).await,
+        Some(replied(&1_u32))
+    );
+    let refusal = border.post_as("s", Some(replayable("alice")), add()).await;
+    assert_eq!(recv(refusal).await, Some(refused(Refusal::Unauthenticated)));
+    assert_eq!(
+        border.submit("s", None, add()).await,
+        Some(replied(&2_u32)),
+        "the refused frame ran, or closed the session"
+    );
+    assert_eq!(border.seen(), [(7, Add::NAME), (7, Add::NAME)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replayable_refresh_leaves_the_session_as_it_was() {
+    let (border, mut questions) = steered(RouterConfig::default());
+    let add = || call(7, &Add { n: 1 });
+    let opened = border.post("s", Some("alice"), add()).await;
+    let (_, answer) = questions.recv().await.unwrap();
+    assert!(answer.send(Ok(alice())).is_ok());
+    assert_eq!(recv(opened).await, Some(replied(&1_u32)));
+    let mut refusal = border.post_refresh_as("s", replayable("alice")).await;
+    assert_eq!(
+        border.submit("s", None, add()).await,
+        Some(replied(&2_u32)),
+        "the refused refresh disturbed the session"
+    );
+    assert_eq!(
+        refusal.try_recv(),
+        Ok(refused(Refusal::Unauthenticated)),
+        "the refresh was not refused at once"
+    );
+    assert!(
+        questions.try_recv().is_err(),
+        "the plug was asked about a refresh that may be replayed"
     );
 }
 

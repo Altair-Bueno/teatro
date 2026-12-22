@@ -422,12 +422,23 @@ impl Started {
         token: Option<&str>,
         frame: OutsideFrame,
     ) -> <TokioChannels as Channels>::Receiver<Answer> {
+        let credentials = token.map(|token| Credentials::bearer(token.as_bytes().to_vec()));
+        self.post_as(session, credentials, frame).await
+    }
+
+    /// [`post`](Self::post), with `credentials` as they are.
+    pub(crate) async fn post_as(
+        &self,
+        session: &str,
+        credentials: Option<Credentials>,
+        frame: OutsideFrame,
+    ) -> <TokioChannels as Channels>::Receiver<Answer> {
         let (answer, answered) = TokioChannels::channel(Capacity::ONE);
         let session = SessionKey(session.as_bytes().to_vec());
         let shard = shard_of(&session, self.silo.router.session_shards);
         let inbound = Inbound::<TokioChannels> {
             session,
-            credentials: token.map(|token| Credentials::bearer(token.as_bytes().to_vec())),
+            credentials,
             frame,
             answer,
         };
@@ -450,12 +461,22 @@ impl Started {
         session: &str,
         token: &str,
     ) -> <TokioChannels as Channels>::Receiver<Answer> {
+        let credentials = Credentials::bearer(token.as_bytes().to_vec());
+        self.post_refresh_as(session, credentials).await
+    }
+
+    /// [`post_refresh`](Self::post_refresh), with `credentials` as they are.
+    pub(crate) async fn post_refresh_as(
+        &self,
+        session: &str,
+        credentials: Credentials,
+    ) -> <TokioChannels as Channels>::Receiver<Answer> {
         let (answer, answered) = TokioChannels::channel(Capacity::ONE);
         let session = SessionKey(session.as_bytes().to_vec());
         let shard = shard_of(&session, self.silo.router.session_shards);
         let refresh = Refresh::<TokioChannels> {
             session,
-            credentials: Credentials::bearer(token.as_bytes().to_vec()),
+            credentials,
             extends: true,
             answer,
         };

@@ -27,8 +27,17 @@ pub struct Credentials {
     /// Whether the transport already verified `presented`, as TLS verifies
     /// a client certificate. A bearer token read from a request is not.
     pub transport_verified: bool,
-    /// Whether the transport stops a third party from replaying the peer's
-    /// frames, as TLS does within one connection.
+    /// Whether no third party can replay the peer's frames: `true` only if
+    /// the binding guarantees that a frame somebody recorded and sends again
+    /// never reaches the router, as TLS does within one connection, though
+    /// not for its early data (0-RTT).
+    ///
+    /// The router refuses frames and refreshes with `false` as
+    /// [unauthenticated](crate::Refusal::Unauthenticated), and leaves an open
+    /// session under the same key as it is. A binding whose transport does
+    /// not protect them has to do it itself, as with a window of counters it
+    /// checks once it authenticated the frame, or cannot be a border. A
+    /// message the peer itself sends twice is two messages all the same.
     pub replay_protected: bool,
 }
 

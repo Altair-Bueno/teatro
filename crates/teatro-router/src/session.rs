@@ -115,7 +115,12 @@ pub trait SessionsApi<K: Channels> {
 pub struct Inbound<K: Channels> {
     /// The session the frame belongs to.
     pub session: SessionKey,
-    /// What the peer presented, to open the session if it is not open.
+    /// What the peer presented, to open the session if it is not open. A
+    /// frame whose credentials are not
+    /// [`replay_protected`](Credentials::replay_protected) is refused, also
+    /// when the session is open. Without credentials nothing tells the
+    /// router so: leave them out only for a frame a third party cannot
+    /// replay.
     pub credentials: Option<Credentials>,
     /// The frame.
     pub frame: OutsideFrame,
@@ -146,7 +151,8 @@ impl<K: Channels> Message for Inbound<K> {
 pub struct Refresh<K: Channels> {
     /// The session.
     pub session: SessionKey,
-    /// The fresh credentials.
+    /// The fresh credentials, refused unless they are
+    /// [`replay_protected`](Credentials::replay_protected).
     pub credentials: Credentials,
     /// Whether the fresh credentials also extend the session: `true` when
     /// the peer goes on under the same session key, as on a connection;
@@ -678,6 +684,15 @@ where
     }
 
     fn inbound(&mut self, msg: Inbound<ChannelsOf<S>>) {
+        if msg
+            .credentials
+            .as_ref()
+            .is_some_and(|credentials| !credentials.replay_protected)
+        {
+            let refusal = Answer::Refused(Refusal::Unauthenticated);
+            let _peer_gone = ChannelsOf::<S>::try_send(&msg.answer, refusal);
+            return;
+        }
         self.sweep(false);
         let now = self.now;
         let Inbound {
@@ -859,6 +874,11 @@ where
     }
 
     fn refresh(&mut self, msg: Refresh<ChannelsOf<S>>) {
+        if !msg.credentials.replay_protected {
+            let refusal = Answer::Refused(Refusal::Unauthenticated);
+            let _peer_gone = ChannelsOf::<S>::try_send(&msg.answer, refusal);
+            return;
+        }
         self.sweep(false);
         let Refresh {
             session: key,

@@ -25,7 +25,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 ## Router and trust
 
 - **3. Untrusted edges as full cluster members.** A compromised edge can claim another edge's devices (claim keys carry no owner), supersede or fence other edges by name and forge join and leave events, and with tonic `Senders::Certified` silos sharing a host can send as each other; the `provision` binary of `examples/cloud-to-things` has only run in its test. Recommended: keep untrusted edges outside the cluster, behind the router of [design/router.md](design/router.md).
-- **4. Message attestation, replay protection and the other frame holes** are covered by the build plan in [design/router.md](design/router.md). Decided: a window per session, only where the transport gives no protection, and no promise that a message runs exactly once.
+- **4. Message attestation and the other frame holes.** Left are attestation, the signed origin of relayed or stored frames, and a border binding over datagrams that keeps a replay window of its own: lanes 9, 10 and 8b of the build plan in [design/router.md](design/router.md).
 - **81. A report can wait beside a mailbox full of expired messages.** An expired message takes no turn (`run_pinned` in teatro-silo `activation.rs`), so what a session shard's tasks reported while its mailbox held nothing else waits for the shard's next message (`Sessions` in `teatro-router/src/session.rs`). Only a border binding that is itself a grain passing on its deadline can cause it. Found by reading, not reproduced. Recommended: let a pinned grain's loop take a turn then, or give every grain a hook for it, only if a real binding meets this. **Waits:** a border binding that is a grain.
 
 ## Clusters and directories

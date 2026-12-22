@@ -130,8 +130,9 @@ pub enum Answer {
 /// Why the router refused a message from outside the domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Refusal {
-    /// The session's credentials were refused, or no authentication plug
-    /// answered.
+    /// The session's credentials were refused, no authentication plug
+    /// answered, or the border binding does not keep third parties from
+    /// [replaying](crate::Credentials::replay_protected) the peer's frames.
     Unauthenticated,
     /// The session's subject may not do this, the message is not exported,
     /// or no authorisation plug answered.
