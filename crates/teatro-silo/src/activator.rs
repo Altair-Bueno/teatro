@@ -62,7 +62,6 @@ use crate::host::Sink;
 use crate::host::Standing;
 use crate::host::StandingReceiver;
 use crate::host::Stopper;
-use crate::spawner::spawn_detached;
 
 /// The activator of interface `I` on silo `S`: the pinned grain that owns
 /// the silo's activations of `I`, starting them on demand and telling
@@ -1321,33 +1320,96 @@ macro_rules! dispatch {
             future
         }
 
-        /// A task telling the activator of `I` the directory's answer.
-        fn settled_task<I, S, Q>(silo: &'static S, settled: Settled<I, S>) -> $task
+        /// Hand `task` to the silo's spawner grain, waiting for room in its
+        /// mailbox for as long as that takes. The spawner hands each task
+        /// it reads to the executor at once and waits on no grain, so room
+        /// comes once it read the tasks queued before; no activator holds
+        /// it up. `task` is dropped only when the spawner is gone, or the
+        /// executor refuses it.
+        async fn spawn_waiting<I, S>(silo: &'static S, task: $task)
         where
+            I: GrainInterface,
+            S: Route<SpawnApi<$task>>,
+            $($bounds)*
+        {
+            let mut task = task;
+            loop {
+                let until = crate::delivery::$delivery::until(silo, None);
+                let spawning = crate::delivery::$delivery::forward::<SpawnApi<$task>, S, _>(
+                    silo,
+                    (),
+                    task,
+                    None,
+                    |key, task| Envelope::internal(key, Run(task).into()),
+                );
+                match spawning.await {
+                    Ok(()) => return,
+                    Err(waited) if crate::binding::Binding::now(silo.binding()) >= until => {
+                        task = waited;
+                    }
+                    Err(_spawner_gone) => return,
+                }
+            }
+        }
+
+        /// Send `msg` to the directory, waiting for room in its mailbox,
+        /// and hand back where its reply comes: [`NoReply`] when it did not
+        /// take `msg`.
+        async fn to_directory<I, S, M>(silo: &'static S, msg: M) -> crate::host::ReplyReceiver<S>
+        where
+            I: GrainInterface,
+            S: Route<SpawnApi<$task>>,
+            M: Message $($send)*,
+            <teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request: From<M>,
+            $($bounds)*
+        {
+            let (sender, answer) = ChannelsOf::<S>::channel(crate::binding::Capacity::ONE);
+            let _answered_on_drop = crate::delivery::$delivery::to_pinned(
+                silo,
+                crate::cluster::directory::<S>,
+                (),
+                (msg, Sink::awaiting(sender)),
+                None,
+                |key, (msg, sink)| Envelope::message(key, msg, sink, None),
+            )
+            .await;
+            answer
+        }
+
+        /// Wait for the directory's reply on `answer`, and tell the
+        /// activator of `I` what it means for `key`, as `settle` reads it,
+        /// in a [`Settled`] message.
+        async fn settle_answer<I, S, Q>(
+            silo: &'static S,
+            key: I::Key,
+            mut answer: crate::host::ReplyReceiver<S>,
+            settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
+        ) where
             I: GrainInterface<Key: Hash>,
             Q: 'static,
             S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             $($bounds)*
             $($mail)*
         {
-            Box::pin(async move {
-                let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
-                    return;
-                };
-                let until = crate::delivery::$delivery::until(silo, None);
-                let _activator_gone = crate::delivery::$delivery::offer(
-                    silo,
-                    activator,
-                    until,
-                    settled,
-                    |settled| Envelope::internal((), settled.into()),
-                )
-                .await;
-            })
+            let outcome = ChannelsOf::<S>::recv(&mut answer).await.unwrap_or(Err(NoReply));
+            let settled = Settled::<I, S> { key, settlement: settle(silo, outcome) };
+            let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
+                return;
+            };
+            let until = crate::delivery::$delivery::until(silo, None);
+            let _activator_gone = crate::delivery::$delivery::offer(
+                silo,
+                activator,
+                until,
+                settled,
+                |settled| Envelope::internal((), settled.into()),
+            )
+            .await;
         }
 
         /// Ask the directory with `msg`, its reply becoming a [`Settled`]
-        /// message to the activator of `I` through `settle`.
+        /// message to the activator of `I` through `settle`, from a task
+        /// handed to the silo's spawner once it has room for it.
         #[cfg_attr(feature = "tracing", tracing::instrument(
             target = "teatro::cluster",
             level = "debug",
@@ -1372,19 +1434,9 @@ macro_rules! dispatch {
             if silo.network().is_none() {
                 return;
             }
-            let next: crate::host::Continue<S> = Box::new(move |silo, outcome| {
-                let settled = Settled::<I, S> { key, settlement: settle(silo, outcome) };
-                let _spawner_full = spawn_detached(silo, settled_task::<I, S, Q>(silo, settled));
-            });
-            let _answered_on_drop = crate::delivery::$delivery::to_pinned(
-                silo,
-                crate::cluster::directory::<S>,
-                (),
-                (msg, Sink::then(silo, next)),
-                None,
-                |key, (msg, sink)| Envelope::message(key, msg, sink, None),
-            )
-            .await;
+            let answer = to_directory::<I, S, M>(silo, msg).await;
+            let settling = settle_answer::<I, S, Q>(silo, key, answer, settle);
+            spawn_waiting::<I, S>(silo, boxed(Box::pin(settling))).await;
         }
 
         /// Tell the directory this silo no longer holds `key`.
@@ -1420,7 +1472,8 @@ macro_rules! dispatch {
         /// Tell the directory this silo no longer holds `key`, encoded as
         /// `encoded`, and once it answered, ask it where the grain lives
         /// now, its reply becoming a [`Settled`] message to the activator
-        /// of `I`.
+        /// of `I`, from a task handed to the silo's spawner once it has
+        /// room for it.
         #[cfg_attr(feature = "tracing", tracing::instrument(
             target = "teatro::cluster",
             level = "debug",
@@ -1438,20 +1491,14 @@ macro_rules! dispatch {
         {
             let interface = Fingerprint::interface::<I>();
             let locate = Locate::<BufferOf<S>, PeerOf<S>>::new(interface, I::VERSION, encoded.clone());
-            let next: crate::host::Continue<S> = Box::new(move |silo, _released| {
-                let asking = ask_directory::<I, S, Q, _>(silo, key, locate, located::<S>);
-                let _spawner_full = spawn_detached(silo, boxed(Box::pin(asking)));
-            });
             let msg = Release { interface, key: encoded };
-            let _answered_on_drop = crate::delivery::$delivery::to_pinned(
-                silo,
-                crate::cluster::directory::<S>,
-                (),
-                (msg, Sink::then(silo, next)),
-                None,
-                |key, (msg, sink)| Envelope::message(key, msg, sink, None),
-            )
-            .await;
+            let mut released = to_directory::<I, S, _>(silo, msg).await;
+            let handing = async move {
+                let _answered = ChannelsOf::<S>::recv(&mut released).await;
+                let answer = to_directory::<I, S, _>(silo, locate).await;
+                settle_answer::<I, S, Q>(silo, key, answer, located::<S>).await;
+            };
+            spawn_waiting::<I, S>(silo, boxed(Box::pin(handing))).await;
         }
 
         /// Await `work`, fencing every activation as soon as a fence
@@ -1684,7 +1731,6 @@ mod local_flavor {
     use super::claimed;
     use super::encoded_key;
     use super::located;
-    use super::spawn_detached;
     use crate::binding::Channels as _;
 
     dispatch!(LocalHandle, LocalTask, local, [], [I::Key: Send,], []);
@@ -1736,7 +1782,6 @@ mod shared_flavor {
     use super::claimed;
     use super::encoded_key;
     use super::located;
-    use super::spawn_detached;
     use crate::binding::Channels as _;
 
     dispatch!(
@@ -1763,6 +1808,7 @@ mod shared_flavor {
             crate::host::Resolution<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
             Resolver<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
             crate::host::ReplySender<S>: Send,
+            crate::host::ReplyReceiver<S>: Send,
             Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
             Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         ],

@@ -10026,10 +10026,9 @@ macro_rules! conformance_tests {
             senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_next_holder,
             senders_waiting_for_a_place_to_a_draining_silo_lose_nothing,
             silos_drawing_the_same_call_ids_answer_each_other,
+            claims_answered_while_the_spawner_is_full_are_not_lost,
         );
         $crate::conformance_tests!(@open $harness;
-            claims_answered_while_the_spawner_is_full_are_not_lost =>
-                "open: the directory's answer to a claim goes through the spawner, which drops it when full",
             calls_refused_while_the_spawner_is_full_are_answered =>
                 "open: a refused call's answer goes through the spawner, which drops it when full",
             timers_whose_hand_over_waits_past_the_window_still_fire =>
