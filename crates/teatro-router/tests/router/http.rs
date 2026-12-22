@@ -30,6 +30,7 @@ use teatro_router::TokenKey;
 use teatro_router::http::HttpConfig;
 use teatro_router::http::REFRESHES;
 use teatro_router::http::front;
+use teatro_silo::Capacity;
 use teatro_silo::HostConfig;
 use teatro_silo::shared;
 use tower::ServiceExt as _;
@@ -41,7 +42,7 @@ use crate::silo::Get;
 use crate::silo::Hold;
 use crate::silo::Started;
 use crate::silo::encoded;
-use crate::silo::start;
+use crate::silo::start_with;
 
 const SECRET: &[u8] = b"a key only the issuer and the border know";
 const ISSUER: &str = "https://issuer.test";
@@ -74,7 +75,12 @@ fn authenticator(leeway: Duration) -> TokenAuthenticator {
 
 /// A border with the HTTP front-end, tokens verified with no leeway.
 fn border(router: RouterConfig) -> (Started, Router) {
-    let started = start(router, |boot| {
+    border_with(router, HostConfig::default())
+}
+
+/// [`border`], with the counters hosted with `hosted`.
+fn border_with(router: RouterConfig, hosted: HostConfig) -> (Started, Router) {
+    let started = start_with(router, hosted, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), authenticator(Duration::ZERO)),
             shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
@@ -198,6 +204,41 @@ async fn requests_without_a_valid_token_are_refused() {
         [],
         "a request without a valid token reached a counter"
     );
+}
+
+/// A client may send a call answered `503` again; one answered `502` may
+/// have run.
+#[tokio::test(start_paused = true)]
+async fn calls_refused_and_calls_without_a_reply_answer_different_statuses() {
+    let hosted = HostConfig::builder().mailbox(Capacity::ONE).build();
+    let (mut border, http) = border_with(RouterConfig::default(), hosted);
+    let alice = token("alice", "counter:hold counter:read", 600);
+    let hold = {
+        let (http, alice) = (http.clone(), alice.clone());
+        tokio::spawn(async move { call(&http, 7, &Hold, &alice).await })
+    };
+    for _ in 0..1000 {
+        if border.seen().contains(&(7, Hold::NAME)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let queued = {
+        let (http, alice) = (http.clone(), alice.clone());
+        tokio::spawn(async move { call(&http, 7, &Get, &alice).await })
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        call(&http, 7, &Get, &alice).await,
+        status(StatusCode::SERVICE_UNAVAILABLE),
+        "a call no mailbox had room for"
+    );
+    assert_eq!(
+        hold.await.unwrap(),
+        status(StatusCode::BAD_GATEWAY),
+        "a call whose grain never answered"
+    );
+    queued.abort();
 }
 
 #[tokio::test(start_paused = true)]

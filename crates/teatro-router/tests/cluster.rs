@@ -61,6 +61,7 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Declined;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -298,24 +299,8 @@ async fn advertised(client: Client<Node>) -> bool {
     false
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn calls_from_outside_reach_other_members_as_calls_of_the_border() {
-    let (to_border, border_frames) = TokioChannels::channel(Capacity::Unbounded);
-    let (to_member, member_frames) = TokioChannels::channel(Capacity::Unbounded);
-    let peers = || vec![(BORDER, to_border.clone()), (MEMBER, to_member.clone())];
-    let (border, border_boot) = node(BORDER, None, peers());
-    let (member, member_boot) = node(MEMBER, Some(border), peers());
-    let _border_running = border_boot.start(border).unwrap();
-    let _member_running = member_boot.start(member).unwrap();
-    let (tap, _ignored) = mpsc::unbounded_channel();
-    read(border, border_frames, tap);
-    let (tap, mut tapped) = mpsc::unbounded_channel();
-    read(member, member_frames, tap);
-    assert!(
-        advertised(Client::new(border)).await,
-        "the member never advertised tallies"
-    );
-
+/// What a peer outside gets for its call to bump tally 7 through `border`.
+async fn bumped_from_outside(border: &'static Node) -> Option<Answer> {
     let frame = Frame {
         header: Header {
             interface: Fingerprint::interface::<TallyApi>(),
@@ -344,9 +329,74 @@ async fn calls_from_outside_reach_other_members_as_calls_of_the_border() {
         .post(&GrainId::<SessionsApi<TokioChannels>>::new(shard), inbound)
         .await;
     assert!(posted.is_ok());
-    let answer = TokioChannels::recv(&mut answered).await;
+    TokioChannels::recv(&mut answered).await
+}
+
+/// How the member meets a call in
+/// [`calls_other_members_refuse_are_told_apart_from_no_reply`].
+#[derive(Debug, Clone, Copy)]
+enum Meets {
+    /// Its grain has no room for it.
+    Refuses,
+    /// It never tells whether it took it.
+    Loses,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_other_members_refuse_are_told_apart_from_no_reply() {
+    for (meets, expected) in [
+        (Meets::Refuses, Answer::Undelivered),
+        (Meets::Loses, Answer::NoReply),
+    ] {
+        let (to_border, border_frames) = TokioChannels::channel(Capacity::Unbounded);
+        let (to_member, mut member_frames): (_, Inbox) =
+            TokioChannels::channel(Capacity::Unbounded);
+        let peers = || vec![(BORDER, to_border.clone()), (MEMBER, to_member.clone())];
+        let (border, border_boot) = node(BORDER, None, peers());
+        let (member, member_boot) = node(MEMBER, Some(border), peers());
+        let _border_running = border_boot.start(border).unwrap();
+        let _member_running = member_boot.start(member).unwrap();
+        let (tap, _ignored) = mpsc::unbounded_channel();
+        read(border, border_frames, tap);
+        tokio::spawn(async move {
+            while let Some((_, receipt)) = TokioChannels::recv(&mut member_frames).await {
+                if matches!(meets, Meets::Refuses) {
+                    let _sender_gone = TokioChannels::try_send(&receipt, Err(Declined::Busy));
+                }
+            }
+        });
+        assert!(
+            advertised(Client::new(border)).await,
+            "the member never advertised tallies"
+        );
+        assert_eq!(
+            bumped_from_outside(border).await,
+            Some(expected),
+            "{meets:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_from_outside_reach_other_members_as_calls_of_the_border() {
+    let (to_border, border_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let (to_member, member_frames) = TokioChannels::channel(Capacity::Unbounded);
+    let peers = || vec![(BORDER, to_border.clone()), (MEMBER, to_member.clone())];
+    let (border, border_boot) = node(BORDER, None, peers());
+    let (member, member_boot) = node(MEMBER, Some(border), peers());
+    let _border_running = border_boot.start(border).unwrap();
+    let _member_running = member_boot.start(member).unwrap();
+    let (tap, _ignored) = mpsc::unbounded_channel();
+    read(border, border_frames, tap);
+    let (tap, mut tapped) = mpsc::unbounded_channel();
+    read(member, member_frames, tap);
+    assert!(
+        advertised(Client::new(border)).await,
+        "the member never advertised tallies"
+    );
+
     assert_eq!(
-        answer,
+        bumped_from_outside(border).await,
         Some(Answer::Replied(postcard::to_allocvec(&2_u32).unwrap()))
     );
     let mut calls = Vec::new();

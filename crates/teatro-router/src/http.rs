@@ -116,8 +116,8 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// | `400 Bad Request` | the key is not hexadecimal, or the key or payload does not decode |
 /// | `401 Unauthorized` | no bearer token, a token refused, or a session that closed when its token expired |
 /// | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
-/// | `502 Bad Gateway` | the call was taken and produced no reply: its turn failed, the response timeout passed, or a grain on another silo of the domain had no room and refused it, which the silo cannot tell apart |
-/// | `503 Service Unavailable` | a capacity of the router was reached, or the border silo could not take the message: no grain could be reached, or a mailbox on the border silo stayed full |
+/// | `502 Bad Gateway` | the call produced no reply and may have run: its turn failed, the response timeout passed, or nobody knows whether it reached the grain |
+/// | `503 Service Unavailable` | a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: a call never ran, so sending it again is safe; a one-way message may still arrive if the link to another silo never confirmed taking it |
 pub fn front<S: Front>(
     silo: &'static S,
     router: RouterConfig,
@@ -266,5 +266,6 @@ where
     if silo.tell(to, inbound).await.is_err() {
         return status(None);
     }
-    status(ChannelsOf::<S>::recv(&mut answered).await)
+    let answer = ChannelsOf::<S>::recv(&mut answered).await;
+    status(answer.or(Some(Answer::NoReply)))
 }

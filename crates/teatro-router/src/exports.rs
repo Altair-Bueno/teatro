@@ -6,6 +6,7 @@ use core::hash::Hash;
 use core::pin::Pin;
 
 use hashbrown::HashMap;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
@@ -43,29 +44,17 @@ use crate::authorize::Action;
 /// The channels of silo `S`'s binding.
 pub type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
 
-/// Why a call made through [`Reach`] has no reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Unanswered {
-    /// The silo could not take the call: no grain serves it here, or the
-    /// mailbox of the grain on this silo closed or stayed full until the
-    /// response timeout.
-    Undelivered,
-    /// The call was taken and produced no reply: the turn failed, the
-    /// response timeout passed, or a grain on another silo had no room and
-    /// refused it, which the silo does not tell apart.
-    NoReply,
-}
-
 /// Silo `S` can call message `M` of grains of `J` from any thread, as a
 /// [`Client`] does. Every silo on a work-stealing binding that routes `J`
 /// has it; it gathers the bounds of [`Client::request`] in one place.
 pub trait Reach<J: GrainInterface, M: Message>: Silo + Sync {
-    /// Call `to` with `msg` and await its reply.
+    /// Call `to` with `msg` and await its reply. A call the silo hands back
+    /// was refused, as one refused by the silo holding the grain.
     fn ask(
         &'static self,
         to: GrainId<J>,
         msg: M,
-    ) -> impl Future<Output = Result<M::Reply, Unanswered>> + Send;
+    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send;
 
     /// Send `msg` one way to `to`.
     fn tell(
@@ -100,16 +89,11 @@ where
         &'static self,
         to: GrainId<J>,
         msg: M,
-    ) -> impl Future<Output = Result<M::Reply, Unanswered>> + Send {
+    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send {
         let called = Client::new(self).request(&to, msg);
         async move {
-            let awaiting = called
-                .await
-                .map_err(|_undelivered| Unanswered::Undelivered)?;
-            awaiting
-                .reply()
-                .await
-                .map_err(|_unanswered| Unanswered::NoReply)
+            let awaiting = called.await.map_err(|_undelivered| CallError::Refused)?;
+            awaiting.reply().await
         }
     }
 
@@ -130,12 +114,14 @@ pub enum Answer {
     Replied(Vec<u8>),
     /// The one-way message was taken by the silo.
     Taken,
-    /// The call produced no reply: the grain's turn failed, its mailbox was
-    /// full, or the response timeout passed. The silo does not tell these
-    /// apart.
+    /// The call produced no reply and may have run: the grain's turn
+    /// failed, the response timeout passed, or nobody knows whether the
+    /// call reached the grain.
     NoReply,
-    /// The silo could not take the call or the one-way message: no grain
-    /// could be reached for it, or its mailbox on this silo stayed full.
+    /// The call was refused and never ran: no grain could be reached for
+    /// it, or the grain had no room, on whichever silo it lives. Or the
+    /// silo handed the one-way message back, which may still arrive only
+    /// if the link to another silo never confirmed taking it.
     Undelivered,
     /// The router refused the message: it never reached a grain.
     Refused(Refusal),
@@ -240,8 +226,8 @@ impl<S: Silo> Exports<S> {
                 };
                 let reply = match silo.ask(GrainId::new(key), msg).await {
                     Ok(reply) => reply,
-                    Err(Unanswered::Undelivered) => return Answer::Undelivered,
-                    Err(Unanswered::NoReply) => return Answer::NoReply,
+                    Err(CallError::Refused) => return Answer::Undelivered,
+                    Err(CallError::NoReply) => return Answer::NoReply,
                 };
                 encode_growing(size.first, size.limit, |buffer| {
                     codec.encode(&reply, buffer)
