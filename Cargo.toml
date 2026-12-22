@@ -12,6 +12,7 @@ authors = ["Altair Bueno"]
 
 [workspace.dependencies]
 teatro = { path = "crates/teatro", default-features = false }
+teatro-conformance = { path = "crates/teatro-conformance", default-features = false }
 teatro-core = { path = "crates/teatro-core", default-features = false }
 teatro-macros = { path = "crates/teatro-macros", default-features = false }
 teatro-etcd = { path = "crates/teatro-etcd", default-features = false }

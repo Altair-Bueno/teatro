@@ -14,7 +14,8 @@ bench = false
 
 [dependencies]
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
-teatro-silo = { workspace = true, features = ["conformance"] }
+teatro-conformance = { workspace = true }
+teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }

@@ -11,12 +11,12 @@
 //!         #[tokio::test]
 //!         async fn $scenario() {
 //!             let Some(cluster) = MyCluster::start().await else { return };
-//!             teatro_silo::conformance::directory::$scenario(cluster).await;
+//!             teatro_conformance::directory::$scenario(cluster).await;
 //!         }
 //!     )*};
 //! }
 //!
-//! teatro_silo::directory_scenarios!(contract);
+//! teatro_conformance::directory_scenarios!(contract);
 //! ```
 //!
 //! The scenarios ask each silo's directory directly, with no silo around
@@ -36,8 +36,7 @@ use teatro::runtime::Fingerprint;
 use teatro::system::Claimed;
 use teatro::system::Eligible;
 use teatro::system::Lapsed;
-
-use crate::Binding;
+use teatro_silo::Binding;
 
 /// What renewals and advertisements of the scenarios last: long enough
 /// that nothing they hold expires during a scenario.
@@ -57,13 +56,13 @@ pub trait DirectoryHarness {
     fn binding(&self) -> &Self::Binding;
 
     /// Open the directory as silo `silo` would, starting it under that
-    /// name, as [`ClusterConfig::name`](crate::ClusterConfig::name) gives
+    /// name, as [`ClusterConfig::name`](teatro_silo::ClusterConfig::name) gives
     /// it: an earlier incarnation of the same name is superseded, and
     /// everything it held goes with it.
     fn open(&mut self, silo: u8) -> impl Future<Output = Self::Member>;
 
     /// Open the directory as [`open`](Self::open) does, for a silo whose
-    /// [`ClusterConfig`](crate::ClusterConfig) sets `lease` and
+    /// [`ClusterConfig`](teatro_silo::ClusterConfig) sets `lease` and
     /// `renew_every`, with any margin the backend keeps claims for past
     /// them as small as it can be configured.
     fn open_renewing(
@@ -502,7 +501,7 @@ pub async fn silos_with_an_identity_already_present_are_refused<H: DirectoryHarn
 }
 
 /// Expands `$tests!` with the scenarios of
-/// [`conformance::directory`](crate::conformance::directory) that every
+/// [`directory`](crate::directory) that every
 /// directory runs, for a backend to wrap each in a test.
 #[macro_export]
 macro_rules! directory_scenarios {

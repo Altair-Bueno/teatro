@@ -33,6 +33,18 @@ use teatro::system::Renew;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::TopicApi;
+use teatro_conformance::Join;
+use teatro_conformance::KitClaims;
+use teatro_conformance::KitClaimsApi;
+use teatro_conformance::KitDirectory;
+use teatro_conformance::KitPeer;
+use teatro_conformance::KitPresence;
+use teatro_conformance::KitPresenceConfig;
+use teatro_conformance::Lapse;
+use teatro_conformance::Leases;
+use teatro_conformance::directory::DirectoryHarness;
+use teatro_conformance::directory::DirectoryMember;
+use teatro_conformance::directory::LEASE;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
@@ -42,18 +54,6 @@ use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
-use teatro_silo::conformance::Join;
-use teatro_silo::conformance::KitClaims;
-use teatro_silo::conformance::KitClaimsApi;
-use teatro_silo::conformance::KitDirectory;
-use teatro_silo::conformance::KitPeer;
-use teatro_silo::conformance::KitPresence;
-use teatro_silo::conformance::KitPresenceConfig;
-use teatro_silo::conformance::Lapse;
-use teatro_silo::conformance::Leases;
-use teatro_silo::conformance::directory::DirectoryHarness;
-use teatro_silo::conformance::directory::DirectoryMember;
-use teatro_silo::conformance::directory::LEASE;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -402,12 +402,12 @@ macro_rules! contract {
     ($($scenario:ident),* $(,)?) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn $scenario() {
-            teatro_silo::conformance::directory::$scenario(Cluster::start()).await;
+            teatro_conformance::directory::$scenario(Cluster::start()).await;
         }
     )*};
 }
 
-teatro_silo::directory_scenarios!(contract);
+teatro_conformance::directory_scenarios!(contract);
 
 /// Silos joining, leaving, lapsing at an operator's hand or with time, and
 /// joining again are each published once on the presence topic, with

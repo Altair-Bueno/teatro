@@ -38,6 +38,11 @@ use teatro::system::Locate;
 use teatro::system::Receive;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro_conformance::KitClaims;
+use teatro_conformance::KitClaimsApi;
+use teatro_conformance::KitDirectory;
+use teatro_conformance::KitLink;
+use teatro_conformance::KitPeer;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -51,11 +56,6 @@ use teatro_silo::Network;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
-use teatro_silo::conformance::KitClaims;
-use teatro_silo::conformance::KitClaimsApi;
-use teatro_silo::conformance::KitDirectory;
-use teatro_silo::conformance::KitLink;
-use teatro_silo::conformance::KitPeer;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -195,7 +195,7 @@ teatro_silo::routes!(Pool {
     KitClaimsApi => claims,
 });
 
-type Receipt = teatro_silo::conformance::KitReceipt<Tokio>;
+type Receipt = teatro_conformance::KitReceipt<Tokio>;
 type Frames = <TokioChannels as Channels>::Sender<(Receive<Vec<u8>, KitPeer>, Receipt)>;
 type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, Receipt)>;
 

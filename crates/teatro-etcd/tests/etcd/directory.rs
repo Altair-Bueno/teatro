@@ -23,6 +23,9 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
+use teatro_conformance::directory::DirectoryHarness;
+use teatro_conformance::directory::DirectoryMember;
+use teatro_conformance::directory::LEASE;
 use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
@@ -31,9 +34,6 @@ use teatro_fixtures::etcd;
 use teatro_silo::Binding;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Seed;
-use teatro_silo::conformance::directory::DirectoryHarness;
-use teatro_silo::conformance::directory::DirectoryMember;
-use teatro_silo::conformance::directory::LEASE;
 use teatro_tokio::Tokio;
 
 type Directory = EtcdDirectory<Vec<u8>, u8, Postcard>;
@@ -251,12 +251,12 @@ macro_rules! contract {
         async fn $scenario(#[future(awt)] etcd: Option<Etcd>) {
             let Some(server) = etcd else { return };
             let cluster = Cluster::new(server);
-            teatro_silo::conformance::directory::$scenario(cluster).await;
+            teatro_conformance::directory::$scenario(cluster).await;
         }
     )*};
 }
 
-teatro_silo::directory_scenarios!(contract);
+teatro_conformance::directory_scenarios!(contract);
 
 /// Which of the silos advertising a grain a lookup picks is the backend's
 /// policy: this one spreads lookups among them at random.

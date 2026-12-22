@@ -33,7 +33,7 @@ x509-parser = { workspace = true, optional = true }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
-teatro-silo = { workspace = true, features = ["conformance"] }
+teatro-conformance = { workspace = true }
 teatro-tokio = { workspace = true }
 teatro-fixtures = { workspace = true }
 bytes = { workspace = true }

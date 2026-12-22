@@ -28,7 +28,7 @@ tracing = { workspace = true, optional = true }
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro = { workspace = true, features = ["macros", "serde", "postcard", "testing"] }
-teatro-silo = { workspace = true, features = ["conformance"] }
+teatro-conformance = { workspace = true }
 teatro-tokio = { workspace = true }
 teatro-tonic = { workspace = true }
 bytes = { workspace = true }

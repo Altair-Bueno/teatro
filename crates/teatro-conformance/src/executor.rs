@@ -36,6 +36,22 @@ use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
 use teatro::system::Unsubscribe;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
+use teatro_silo::DrainConfig;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::LocalDriver;
+use teatro_silo::LocalTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::SpawnLocal;
+use teatro_silo::Standalone;
+use teatro_silo::local;
 
 use super::Add;
 use super::CounterApi;
@@ -77,22 +93,6 @@ use super::hold_the_spawner;
 use super::spawned_at_once;
 use super::steered_cluster;
 use super::tick;
-use crate::Binding;
-use crate::Boot;
-use crate::Capacity;
-use crate::Channels;
-use crate::Client;
-use crate::ClusterConfig;
-use crate::DrainConfig;
-use crate::Host;
-use crate::HostConfig;
-use crate::LocalDriver;
-use crate::LocalTask;
-use crate::Silo;
-use crate::SiloConfig;
-use crate::SpawnLocal;
-use crate::Standalone;
-use crate::local;
 
 /// How many tasks a [`Narrow`] binding queues.
 const ROOM: usize = 4;
@@ -200,7 +200,7 @@ pub struct Narrowed<H>(PhantomData<fn() -> H>);
 impl<H: Harness> Harness for Narrowed<H> {
     type Binding = Narrow<H::Binding>;
 
-    fn seed() -> crate::Seed {
+    fn seed() -> teatro_silo::Seed {
         H::seed()
     }
 
@@ -394,7 +394,7 @@ impl<B: Binding> Silo for Spawnless<B> {
     }
 }
 
-crate::routes!(impl<B: Binding> Spawnless<B> {
+teatro_silo::routes!(impl<B: Binding> Spawnless<B> {
     SpawnApi<LocalTask> => spawner,
     NamesakeApi => namesakes,
 });

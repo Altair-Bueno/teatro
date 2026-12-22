@@ -43,7 +43,7 @@ A change is ready when `lint`, `check-fmt`, `typos`, `check-docs`, `check-embedd
 
 ## Tests
 
-- Behaviour every binding must share is a scenario in [conformance.rs](crates/teatro-silo/src/conformance.rs) or its submodules, run by each `Harness`. Prefer one to a test in a single binding's crate.
+- Behaviour every binding must share is a scenario in [teatro-conformance](crates/teatro-conformance/src/lib.rs) or its submodules, run by each `Harness`. Prefer one to a test in a single binding's crate.
 - A known fault gets a scenario too, even when it is not fixed yet: it goes in the `@open` list with its reason. `cargo nextest run --run-ignored only` runs those. The change that fixes the fault moves the scenario to the normal list.
 - A test that fails only under load is still a fault to explain. Run it alone and repeatedly before calling it flaky.
 - Run some crates with `--workspace -E 'package(a) | package(b)'`, not `-p a -p b`: the crates' dev features are only unified across the workspace.

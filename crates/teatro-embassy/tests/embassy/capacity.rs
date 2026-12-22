@@ -6,15 +6,15 @@ use core::time::Duration;
 
 use futures_util::future::join_all;
 use teatro::GrainId;
+use teatro_conformance::Add;
+use teatro_conformance::CounterApi;
+use teatro_conformance::Get;
+use teatro_conformance::Kit;
 use teatro_embassy::Embassy;
 use teatro_silo::Binding as _;
 use teatro_silo::Client;
 use teatro_silo::Silo as _;
 use teatro_silo::SpawnLocal as _;
-use teatro_silo::conformance::Add;
-use teatro_silo::conformance::CounterApi;
-use teatro_silo::conformance::Get;
-use teatro_silo::conformance::Kit;
 
 use crate::clock;
 

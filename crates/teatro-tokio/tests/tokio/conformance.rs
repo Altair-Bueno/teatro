@@ -9,7 +9,7 @@ use tokio::runtime::Builder;
 
 struct Harness;
 
-impl teatro_silo::conformance::Harness for Harness {
+impl teatro_conformance::Harness for Harness {
     type Binding = TokioLocal;
 
     fn seed() -> teatro_silo::Seed {
@@ -28,8 +28,8 @@ impl teatro_silo::conformance::Harness for Harness {
     }
 }
 
-impl teatro_silo::conformance::timers::TimerHarness for Harness {}
+impl teatro_conformance::timers::TimerHarness for Harness {}
 
-teatro_silo::conformance_tests!(Harness);
+teatro_conformance::conformance_tests!(Harness);
 
-teatro_silo::timer_tests!(Harness);
+teatro_conformance::timer_tests!(Harness);

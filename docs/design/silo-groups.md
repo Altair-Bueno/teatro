@@ -15,7 +15,7 @@ Several silos of different types or flavours in one process (say a persistent on
 
 - **One placement table**: each interface lives on one member; others reach it through a sibling. No lookup or claim crosses.
 - **One ingress, calls grain and set of links** facing the cluster, so peers see one silo. It needs the previous option anyway, and calls hold senders typed by silo.
-- **Link A, the test kit's link hardened** (`KitLink` in `conformance.rs`): feasible with no engine change. It needs a claims backend other silo types can reach (without one, a static directory), backpressure instead of refusal on a full wire, leases that end without `Leave`, no test hooks, and its own crate with a `bon` config.
+- **Link A, the test kit's link hardened** (`KitLink` in `teatro-conformance`): feasible with no engine change. It needs a claims backend other silo types can reach (without one, a static directory), backpressure instead of refusal on a full wire, leases that end without `Leave`, no test hooks, and its own crate with a `bon` config.
 - **Link B, typed doors** (proposed): a channel of `(key, request, ttl, reply closure)` per interface, a `Sibling` variant of `Hosting` and `Target`, a reader task per door that spawns per hand-over so a slow grain cannot stall it, and a new `Outcome` variant for the reply. No codec; `Send` follows the key and request. It saves protocol cost, not thread wakes.
 
 ## Left to build, in order

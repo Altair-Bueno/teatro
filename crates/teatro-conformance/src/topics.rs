@@ -10,6 +10,11 @@ use teatro::system::Publish;
 use teatro::system::StreamApi;
 use teatro::system::SubscriberType;
 use teatro::system::Undeliverable;
+use teatro_silo::Binding;
+use teatro_silo::Capacity;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
+use teatro_silo::SpawnLocal;
 
 use super::Bump;
 use super::CounterApi;
@@ -30,11 +35,6 @@ use super::ask;
 use super::count;
 use super::eventually;
 use super::wired_cluster;
-use crate::Binding;
-use crate::Capacity;
-use crate::Client;
-use crate::ClusterConfig;
-use crate::SpawnLocal;
 
 /// The streams of [`Ticks`]. One asked to publish replies once its fanout
 /// handed the item out.

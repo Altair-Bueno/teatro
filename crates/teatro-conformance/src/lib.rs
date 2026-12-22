@@ -5,15 +5,18 @@
 //! [`conformance_tests!`](crate::conformance_tests) in an integration test:
 //!
 //! ```ignore
-//! teatro_silo::conformance_tests!(my_binding::Harness);
+//! teatro_conformance::conformance_tests!(my_binding::Harness);
 //! ```
 //!
 //! The suite runs on the [`local`] flavor, which every binding
 //! supports. Bindings with a timer grain run the scenarios of [`timers`] too.
+#![no_std]
 #![expect(
     clippy::missing_panics_doc,
     reason = "scenarios are tests: they panic when a binding breaks a rule"
 )]
+
+extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -128,70 +131,69 @@ use teatro::system::TopicApi;
 use teatro::system::TraceContext;
 use teatro::system::Transmit;
 use teatro::system::Unsubscribe;
-
-use crate::ActivatorApi;
-use crate::ArmEncoded;
-use crate::Awaits;
-use crate::Binding;
-use crate::Boot;
-use crate::BufferOf;
-use crate::CallsApi;
-use crate::Capacity;
-use crate::Channels;
-use crate::Client;
-use crate::ClockApi;
-use crate::ClockConfig;
-use crate::Cluster;
-use crate::ClusterConfig;
-use crate::Cx;
-use crate::Declined;
-use crate::Disarm;
-use crate::DrainConfig;
-use crate::Drained;
-use crate::Due;
-use crate::Envelope;
-use crate::Fanout;
-use crate::FanoutApi;
-use crate::Firing;
-use crate::FiringConfig;
-use crate::Handled;
-use crate::Host;
-use crate::HostConfig;
-use crate::Joining;
-use crate::Local;
-use crate::LocalTask;
-use crate::Loss;
-use crate::Mail;
-use crate::Mailbox;
-use crate::MemoryStore;
-use crate::MemoryStores;
-use crate::Network;
-use crate::NotArmed;
-use crate::Pacing;
-use crate::PeerOf;
-use crate::PoolConfig;
-use crate::Publisher;
-use crate::Reminders;
-use crate::ReplyReceiver;
-use crate::ReplySender;
-use crate::Resolution;
-use crate::Resolver;
-use crate::Route;
-use crate::Running;
-use crate::SendChannels;
-use crate::Sends;
-use crate::Silo;
-use crate::SiloConfig;
-use crate::Sleeping;
-use crate::Slots;
-use crate::SpawnLocal;
-use crate::Stores;
-use crate::Stream;
-use crate::Subscribers;
-use crate::TimerHosts;
-use crate::TimersConfig;
-use crate::Undeliverable;
-use crate::local;
+use teatro_silo::ActivatorApi;
+use teatro_silo::ArmEncoded;
+use teatro_silo::Awaits;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::BufferOf;
+use teatro_silo::CallsApi;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
+use teatro_silo::Cluster;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Cx;
+use teatro_silo::Declined;
+use teatro_silo::Disarm;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
+use teatro_silo::Due;
+use teatro_silo::Envelope;
+use teatro_silo::Fanout;
+use teatro_silo::FanoutApi;
+use teatro_silo::Firing;
+use teatro_silo::FiringConfig;
+use teatro_silo::Handled;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::Local;
+use teatro_silo::LocalTask;
+use teatro_silo::Loss;
+use teatro_silo::Mail;
+use teatro_silo::Mailbox;
+use teatro_silo::MemoryStore;
+use teatro_silo::MemoryStores;
+use teatro_silo::Network;
+use teatro_silo::NotArmed;
+use teatro_silo::Pacing;
+use teatro_silo::PeerOf;
+use teatro_silo::PoolConfig;
+use teatro_silo::Publisher;
+use teatro_silo::Reminders;
+use teatro_silo::ReplyReceiver;
+use teatro_silo::ReplySender;
+use teatro_silo::Resolution;
+use teatro_silo::Resolver;
+use teatro_silo::Route;
+use teatro_silo::Running;
+use teatro_silo::SendChannels;
+use teatro_silo::Sends;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::Sleeping;
+use teatro_silo::Slots;
+use teatro_silo::SpawnLocal;
+use teatro_silo::Stores;
+use teatro_silo::Stream;
+use teatro_silo::Subscribers;
+use teatro_silo::TimerHosts;
+use teatro_silo::TimersConfig;
+use teatro_silo::Undeliverable;
+use teatro_silo::local;
 
 /// Runs the suite on a binding.
 pub trait Harness: 'static {
@@ -199,8 +201,8 @@ pub trait Harness: 'static {
     type Binding: Binding + SpawnLocal + Clone;
 
     /// The seed of a cluster of the suite: each of its silos draws ids from
-    /// a [`child`](crate::Seed::child) of it of its own.
-    fn seed() -> crate::Seed;
+    /// a [`child`](teatro_silo::Seed::child) of it of its own.
+    fn seed() -> teatro_silo::Seed;
 
     /// Build a binding and run `test` on it to completion, driving every
     /// task the silo spawns meanwhile.
@@ -1344,7 +1346,7 @@ impl<B: Binding> fmt::Debug for Kit<B> {
 type CounterTimers = TimerApi<CounterApi, CounterMail>;
 
 /// The reminder grains that keep a counter's timers.
-type CounterReminders = crate::RemindersApi<CounterApi, CounterMail>;
+type CounterReminders = teatro_silo::RemindersApi<CounterApi, CounterMail>;
 
 /// How long a reminder grain of the suite's cluster may idle before it
 /// retires.
@@ -1480,7 +1482,7 @@ impl<B: Binding> Silo for Kit<B> {
     }
 }
 
-crate::routes!(impl<B: Binding> Kit<B> {
+teatro_silo::routes!(impl<B: Binding> Kit<B> {
     SpawnApi<LocalTask> => spawner,
     CounterApi => counters as Counter,
     StoreApi<Counter> => counter_store,
@@ -2591,7 +2593,7 @@ async fn refused_during_a_drain<H: Harness>(
     last: impl AsyncFnOnce(
         Client<Kit<H::Binding>>,
         GrainId<CounterApi>,
-    ) -> Option<crate::Awaiting<Kit<H::Binding>, u32>>,
+    ) -> Option<teatro_silo::Awaiting<Kit<H::Binding>, u32>>,
     answered: Result<u32, CallError>,
     unsaved: usize,
 ) {
@@ -4450,7 +4452,7 @@ impl<B: Binding> HeldSpawner<B> {
 
 impl<B: Binding> Grain for HeldSpawner<B> {
     type Interface = SpawnApi<LocalTask>;
-    type Error = crate::Refused;
+    type Error = teatro_silo::Refused;
 }
 
 impl<B: Binding> Pinned for HeldSpawner<B> {}
@@ -4463,7 +4465,7 @@ impl<B: Binding + SpawnLocal>
         &mut self,
         teatro::system::Spawn(task): teatro::system::Spawn<LocalTask>,
         cx: &mut Cx<Kit<B>, SpawnApi<LocalTask>>,
-    ) -> Result<(), crate::Refused> {
+    ) -> Result<(), teatro_silo::Refused> {
         if let Some(gate) = &mut self.gate
             && B::Channels::try_recv(&mut gate.holds).is_some()
         {
@@ -4474,7 +4476,7 @@ impl<B: Binding + SpawnLocal>
             .binding()
             .offer_local(task)
             .await
-            .map_err(|_task| crate::Refused)
+            .map_err(|_task| teatro_silo::Refused)
     }
 }
 
@@ -4593,7 +4595,7 @@ duplicate! {
     [
         handle_trait spawn_trait offer_method settle_method maybe_send shared_bounds;
         [LocalHandle] [SpawnLocal] [offer_local] [settle_local] [] [];
-        [Handle] [crate::Spawn] [offer] [settle] [+ Send] [
+        [Handle] [teatro_silo::Spawn] [offer] [settle] [+ Send] [
             S: Sync,
             B: Sync,
             B::Channels: SendChannels,
@@ -4739,7 +4741,7 @@ struct Wires<B: Binding> {
 /// How the suite's silos join their cluster.
 struct Joint<'a, B: Binding> {
     wires: &'a Wires<B>,
-    seed: crate::Seed,
+    seed: teatro_silo::Seed,
     config: ClusterConfig,
     tuning: Tuning,
     /// How the silo's links hold its frames, when they do.
@@ -10050,7 +10052,7 @@ async fn held_turn<B: Binding>(
     binding: &B,
     client: Client<Kit<B>>,
     entering: &mut <B::Channels as Channels>::Receiver<u32>,
-) -> Option<crate::Awaiting<Kit<B>, u32>> {
+) -> Option<teatro_silo::Awaiting<Kit<B>, u32>> {
     let held = client
         .request_local(&GrainId::<CounterApi>::new(HELD), Add(1))
         .await
@@ -10482,7 +10484,7 @@ const FENCE_MARGIN: Duration = Duration::from_millis(5);
 
 /// The reply `asked` awaits, if it was sent: refused otherwise.
 async fn reply<B: Binding, T: 'static>(
-    asked: Option<crate::Awaiting<Kit<B>, T>>,
+    asked: Option<teatro_silo::Awaiting<Kit<B>, T>>,
 ) -> Result<T, CallError> {
     match asked {
         Some(awaiting) => awaiting.reply().await,
@@ -13666,8 +13668,8 @@ macro_rules! conformance_tests {
             #[test]
             #[ignore = $reason]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::$scenario::<$harness>,
                 );
             }
         )*
@@ -13676,8 +13678,8 @@ macro_rules! conformance_tests {
         $(
             #[test]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::executor::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::executor::$scenario::<$harness>,
                 );
             }
         )*
@@ -13686,8 +13688,8 @@ macro_rules! conformance_tests {
         $(
             #[test]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::delivery::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::delivery::$scenario::<$harness>,
                 );
             }
         )*
@@ -13696,8 +13698,8 @@ macro_rules! conformance_tests {
         $(
             #[test]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::timeouts::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::timeouts::$scenario::<$harness>,
                 );
             }
         )*
@@ -13706,8 +13708,8 @@ macro_rules! conformance_tests {
         $(
             #[test]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::topics::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::topics::$scenario::<$harness>,
                 );
             }
         )*
@@ -13716,8 +13718,8 @@ macro_rules! conformance_tests {
         $(
             #[test]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::drains::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::drains::$scenario::<$harness>,
                 );
             }
         )*
@@ -13726,8 +13728,8 @@ macro_rules! conformance_tests {
         $(
             #[test]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::$scenario::<$harness>,
                 );
             }
         )*
@@ -13736,8 +13738,8 @@ macro_rules! conformance_tests {
         $(
             #[test]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::$scenario,
+                <$harness as $crate::Harness>::run(
+                    $crate::$scenario,
                 );
             }
         )*

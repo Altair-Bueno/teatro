@@ -9,6 +9,13 @@ use core::task::Poll;
 use core::time::Duration;
 
 use teatro::GrainId;
+use teatro_silo::Binding;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::LocalTask;
+use teatro_silo::Silo as _;
+use teatro_silo::SpawnLocal;
 
 use super::Add;
 use super::CounterApi;
@@ -17,13 +24,6 @@ use super::Kit;
 use super::RESPONSE_TIMEOUT;
 use super::count;
 use super::once;
-use crate::Binding;
-use crate::Capacity;
-use crate::Channels;
-use crate::Client;
-use crate::LocalTask;
-use crate::Silo as _;
-use crate::SpawnLocal;
 
 /// How long the counters of the scenarios may idle.
 const IDLE: Duration = Duration::from_millis(1);

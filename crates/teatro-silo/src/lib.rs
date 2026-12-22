@@ -120,8 +120,6 @@ mod binding;
 mod clock;
 mod cluster;
 mod config;
-#[cfg(feature = "conformance")]
-pub mod conformance;
 mod context;
 mod delivery;
 mod driver;

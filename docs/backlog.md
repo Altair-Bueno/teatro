@@ -1,6 +1,6 @@
 # Backlog
 
-Items marked **Waits** name the need that starts them. Numbers are stable, so finished items leave gaps; remove an item in the commit that finishes it. Work pinned by an ignored scenario is listed with its reason in the `@open` lists of [conformance.rs](../crates/teatro-silo/src/conformance.rs) and [conformance/timers.rs](../crates/teatro-silo/src/conformance/timers.rs), and is repeated here only to add to it.
+Items marked **Waits** name the need that starts them. Numbers are stable, so finished items leave gaps; remove an item in the commit that finishes it. Work pinned by an ignored scenario is listed with its reason in the `@open` lists of [teatro-conformance](../crates/teatro-conformance/src/lib.rs) and its [timers.rs](../crates/teatro-conformance/src/timers.rs), and is repeated here only to add to it.
 
 ## Delivery, drains and fences
 
@@ -87,7 +87,6 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **67. NATS stays without a leader now and then in a failover test.** `presence_survives_nats_losing_its_leaders` (failover profile) failed in 1 of 120 runs on a busy machine because nothing was told of a silo that had left. A traced failure, 1 of 143 runs, had NATS answer nothing for the 78 seconds it was watched, after the same server was killed twice within 7 seconds: no announcement was late or lost. The untraced failure may have the same cause, which is not shown. The test now waits for the stream to have a leader before it expects an announcement, and names NATS when it gets none. Open: whether NATS or the fixture keeps the cluster from recovering, which the servers' logs, now kept when a test fails, should tell. Then mend it, and drop the retry in `.config/nextest.toml`.
 - **16. Test helpers copied per file,** such as `ask` and `network`. Recommended: share one when a third identical copy appears. **Waits:** a third identical copy.
 - **23. teatro-test limits.** Hosted grains and exactly compared messages must be `Send`, a hosted turn must finish in one poll, and generic helpers need long bounds. Recommended: document until a test needs one lifted. **Waits:** a test that needs one of them lifted.
-- **72. The conformance suite belongs in a crate of its own.** It is over 40% of teatro-silo's source behind the `conformance` feature, so editing a scenario rebuilds the engine and all that depends on it, and it reaches private parts: `delivery::local::board`, `spawner::spawn_detached`, `host::recv_within`, `activator::Retired`, `cluster::calls` and `Envelope`, among others. Decided: scenarios use only the public API, with real messages on a small `ClusterConfig::in_flight` instead of `board` and an executor that refuses instead of `spawn_detached`; what can only be seen from inside becomes a unit test of the engine; then the crate is split.
 
 ## History and exploration
 

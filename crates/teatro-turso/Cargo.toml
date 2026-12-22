@@ -23,7 +23,8 @@ turso = { workspace = true }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["postcard", "testing"] }
-teatro-silo = { workspace = true, features = ["conformance", "serde"] }
+teatro-conformance = { workspace = true }
+teatro-silo = { workspace = true, features = ["serde"] }
 teatro-tokio = { workspace = true }
 teatro-fixtures = { workspace = true }
 duplicate = { workspace = true }

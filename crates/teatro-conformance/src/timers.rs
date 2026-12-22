@@ -1,5 +1,5 @@
-//! Scenarios for the timers of a binding: the [`Timers`](crate::Timers) and
-//! [`Reminders`] grains and the silo's [`Clock`](crate::Clock), on its channels
+//! Scenarios for the timers of a binding: the [`Timers`](teatro_silo::Timers) and
+//! [`Reminders`] grains and the silo's [`Clock`](teatro_silo::Clock), on its channels
 //! and its clock.
 //!
 //! A binding implements [`TimerHarness`] and expands
@@ -9,7 +9,7 @@
 //! ```ignore
 //! impl TimerHarness for Harness {}
 //!
-//! teatro_silo::timer_tests!(Harness);
+//! teatro_conformance::timer_tests!(Harness);
 //! ```
 //!
 //! Bindings choose whether late deliveries delay the next ones, so no
@@ -53,37 +53,37 @@ use teatro::system::Start;
 use teatro::system::Stop;
 use teatro::system::StoreApi;
 use teatro::system::TimerApi;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
+use teatro_silo::Cx;
+use teatro_silo::Due;
+use teatro_silo::FiringConfig;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Local;
+use teatro_silo::LocalTask;
+use teatro_silo::MemoryStore;
+use teatro_silo::MemoryStores;
+use teatro_silo::Reminders;
+use teatro_silo::RemindersApi;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::Slots;
+use teatro_silo::SpawnLocal;
+use teatro_silo::Standalone;
+use teatro_silo::Stores;
+use teatro_silo::TimerHosts;
+use teatro_silo::TimersConfig;
+use teatro_silo::local;
 
 use super::Harness;
 use super::KitStore;
 use super::LastingStores;
-use crate::Binding;
-use crate::Boot;
-use crate::Capacity;
-use crate::Channels;
-use crate::Client;
-use crate::ClockApi;
-use crate::ClockConfig;
-use crate::Cx;
-use crate::Due;
-use crate::FiringConfig;
-use crate::Host;
-use crate::HostConfig;
-use crate::Local;
-use crate::LocalTask;
-use crate::MemoryStore;
-use crate::MemoryStores;
-use crate::Reminders;
-use crate::RemindersApi;
-use crate::Silo;
-use crate::SiloConfig;
-use crate::Slots;
-use crate::SpawnLocal;
-use crate::Standalone;
-use crate::Stores;
-use crate::TimerHosts;
-use crate::TimersConfig;
-use crate::local;
 
 /// Runs the timer scenarios on a binding.
 pub trait TimerHarness: Harness {
@@ -530,7 +530,7 @@ impl<B: Binding> Silo for Tower<B> {
     }
 }
 
-crate::routes!(impl<B: Binding> Tower<B> {
+teatro_silo::routes!(impl<B: Binding> Tower<B> {
     SpawnApi<LocalTask> => spawner,
     BellApi => bells as Bell,
     StoreApi<Bell> => store,
@@ -1606,8 +1606,8 @@ macro_rules! timer_tests {
             #[test]
             #[ignore = $reason]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::timers::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::timers::$scenario::<$harness>,
                 );
             }
         )*
@@ -1616,8 +1616,8 @@ macro_rules! timer_tests {
         $(
             #[test]
             fn $scenario() {
-                <$harness as $crate::conformance::Harness>::run(
-                    $crate::conformance::timers::$scenario::<$harness>,
+                <$harness as $crate::Harness>::run(
+                    $crate::timers::$scenario::<$harness>,
                 );
             }
         )*

@@ -34,7 +34,8 @@ time = { workspace = true, features = ["formatting", "std"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-teatro-silo = { workspace = true, features = ["conformance", "serde"] }
+teatro-conformance = { workspace = true }
+teatro-silo = { workspace = true, features = ["serde"] }
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro = { workspace = true, features = ["macros", "postcard", "serde", "testing"] }

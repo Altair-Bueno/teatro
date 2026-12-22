@@ -30,6 +30,26 @@ use teatro::system::Kind as FrameKind;
 use teatro::system::Receive;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Cx;
+use teatro_silo::Declined;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::LocalTask;
+use teatro_silo::PoolConfig;
+use teatro_silo::Running;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::SpawnLocal;
+use teatro_silo::Standalone;
+use teatro_silo::local;
 
 use super::Add;
 use super::BUS;
@@ -65,26 +85,6 @@ use super::steered_cluster;
 use super::tick;
 use super::time;
 use super::watched_draining;
-use crate::Binding;
-use crate::Boot;
-use crate::Capacity;
-use crate::Channels;
-use crate::Client;
-use crate::ClusterConfig;
-use crate::Cx;
-use crate::Declined;
-use crate::DrainConfig;
-use crate::Drained;
-use crate::Host;
-use crate::HostConfig;
-use crate::LocalTask;
-use crate::PoolConfig;
-use crate::Running;
-use crate::Silo;
-use crate::SiloConfig;
-use crate::SpawnLocal;
-use crate::Standalone;
-use crate::local;
 
 /// Suite message `kit.quay.moor`: tell the test that turn `ship` began,
 /// wait until it lets it end, then send `onward` one way to the pinned
@@ -272,7 +272,7 @@ impl<B: Binding> Silo for Quay<B> {
     }
 }
 
-crate::routes!(impl<B: Binding> Quay<B> {
+teatro_silo::routes!(impl<B: Binding> Quay<B> {
     SpawnApi<LocalTask> => spawner,
     DockApi => docks,
     CraneApi => cranes,

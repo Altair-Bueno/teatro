@@ -3997,12 +3997,30 @@ dependencies = [
  "postcard",
  "serde",
  "teatro",
+ "teatro-conformance",
  "teatro-fixtures",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
  "tikv-jemallocator",
  "tokio",
+]
+
+[[package]]
+name = "teatro-conformance"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "derive-where",
+ "duplicate",
+ "futures-util",
+ "hashbrown 0.17.2",
+ "teatro",
+ "teatro-silo",
+ "teatro-tokio",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4030,6 +4048,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "send_wrapper",
  "teatro",
+ "teatro-conformance",
  "teatro-fixtures",
  "teatro-silo",
 ]
@@ -4049,6 +4068,7 @@ dependencies = [
  "rstest",
  "serde",
  "teatro",
+ "teatro-conformance",
  "teatro-fixtures",
  "teatro-silo",
  "teatro-tokio",
@@ -4105,6 +4125,7 @@ dependencies = [
  "rstest",
  "serde",
  "teatro",
+ "teatro-conformance",
  "teatro-etcd",
  "teatro-fixtures",
  "teatro-silo",
@@ -4132,6 +4153,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "teatro",
+ "teatro-conformance",
  "teatro-fixtures",
  "teatro-silo",
  "teatro-tokio",
@@ -4204,6 +4226,7 @@ dependencies = [
  "postcard",
  "serde",
  "teatro",
+ "teatro-conformance",
  "teatro-fixtures",
  "teatro-silo",
  "tokio",
@@ -4260,6 +4283,7 @@ dependencies = [
  "rstest",
  "serde",
  "teatro",
+ "teatro-conformance",
  "teatro-fixtures",
  "teatro-silo",
  "teatro-tokio",

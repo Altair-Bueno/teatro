@@ -13,6 +13,11 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::runtime::Fingerprint;
 use teatro::system::Kind;
+use teatro_silo::Binding;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
 
 use super::Add;
 use super::Busy;
@@ -37,11 +42,6 @@ use super::raw;
 use super::steered_cluster;
 use super::tick;
 use super::tuned_cluster;
-use crate::Binding;
-use crate::Capacity;
-use crate::Channels;
-use crate::Client;
-use crate::ClusterConfig;
 
 /// How long a call of the scenarios waits before a grain has it.
 const WAITING: Duration = Duration::from_millis(125);

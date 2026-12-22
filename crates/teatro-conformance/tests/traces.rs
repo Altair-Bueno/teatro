@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::channel;
 
-use teatro_silo::conformance as kit;
-use teatro_silo::conformance::Harness as _;
+use teatro_conformance as kit;
+use teatro_conformance::Harness as _;
 use teatro_tokio::TokioLocal;
 use tokio::runtime::Builder;
 use tracing::Event;

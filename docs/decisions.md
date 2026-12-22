@@ -9,7 +9,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **Peers on other silos should feel local** (2026-12-20). A difference a caller can observe between a local and a remote grain is avoided, also across a trust boundary (2026-12-21).
 - **The user picks what teatro cannot guarantee for every system, such as whether state follows a grain** (2026-12-21). Rejected: dehydrating state at a drain, handing it over, or letting peers read each other's stores.
 - **Every potential message loss gets a conformance scenario** (2026-12-21). One nobody fixes yet is still compiled, and ignored with its reason, in the `@open` list of `conformance_tests!`.
-- **The conformance suite uses only the engine's public API** (2026-12-22). The engine's API stays clean, and nothing is exposed for tests. See [backlog.md](backlog.md).
+- **The conformance suite uses only the engine's public API** (2026-12-22). The engine's API stays clean, and nothing is exposed for tests. The suite is a crate of its own, teatro-conformance, so the compiler enforces it.
 - **`Activated` and the membership renewal task stay** (2026-12-22). Every grain may ask for `Activated`, so it is no special kind, and a silo's lease must not wait for a grain's turn.
 - **All platforms behave the same** (2026-12-21). So no allocator hook that would pay off only on embedded targets; revisit once `allocator_ext` is stable.
 - **All use cases in [use-cases.md](use-cases.md) are supported** (2026-12-21). This is why remote grains must feel local across trust boundaries, and why a border router exists.
