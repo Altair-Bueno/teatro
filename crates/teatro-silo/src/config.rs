@@ -366,6 +366,12 @@ pub struct HostConfig {
     /// How long a remembered location is trusted before the directory is
     /// asked again; `None` trusts it until a link refuses a message there,
     /// or a message there may never have arrived.
+    ///
+    /// It also bounds how long callers go on asking a silo that hangs: once
+    /// this long passed since the directory let its claims go, which is
+    /// later than `ClusterConfig::lease`, new messages are no longer sent
+    /// there. A shorter one costs a directory lookup for each remembered
+    /// grain still in use each time it passes.
     #[builder(required, default = Some(Duration::from_secs(30)))]
     pub location_ttl: Option<Duration>,
     /// Whether a silo that may host a grain claims it for itself when no
