@@ -116,6 +116,9 @@ pub trait BellApi {
     /// Suite message `kit.bell.slowest_arm`: the longest a bell waited to
     /// set a timer in a turn a [`Chain`] started.
     fn slowest_arm() -> Duration;
+    /// Suite message `kit.bell.plod`: the bell takes `duration` over its
+    /// turn, taking nothing else meanwhile.
+    fn plod(duration: Duration);
 }
 
 /// What only a bell's timers deliver to it, which no other grain can send.
@@ -181,6 +184,17 @@ impl<C> LocalHandle<StruckAt, C> for Bell {
         _: &mut C,
     ) -> impl Future<Output = Result<Option<Duration>, Infallible>> {
         ready(Ok(self.struck_at))
+    }
+}
+
+impl<B: Binding> LocalHandle<Plod, Cx<Tower<B>, BellApi>> for Bell {
+    async fn handle(
+        &mut self,
+        Plod { duration }: Plod,
+        cx: &mut Cx<Tower<B>, BellApi>,
+    ) -> Result<(), Infallible> {
+        cx.silo().binding.sleep(duration).await;
+        Ok(())
     }
 }
 
@@ -591,6 +605,16 @@ impl<B: Binding> Tower<B> {
         }
     }
 
+    /// Keep `bell` busy for `duration`, its mailbox, which holds one
+    /// request, full behind that turn.
+    async fn busy(&'static self, bell: u32, duration: Duration) {
+        let bell = GrainId::<BellApi>::new(bell);
+        for duration in [duration, Duration::ZERO] {
+            let sent = Client::new(self).post_local(&bell, Plod { duration }).await;
+            assert!(sent.is_ok(), "the bell took no plod");
+        }
+    }
+
     async fn total(&'static self, bell: u32) -> u32 {
         let struck = self.ask(bell, Listen).await;
         assert!(struck.is_ok(), "bell {bell} did not answer");
@@ -987,6 +1011,82 @@ pub async fn grains_arming_while_firings_fill_their_mailbox_do_not_wait<H: Timer
     silo.reaches(BELL, CHAINED).await;
 }
 
+/// The response timeout of the towers whose bells stay busy past it.
+const BUSY_RESPONSE: Duration = Duration::from_millis(300);
+
+/// Longer than a reminder grain waits, by default, before it delivers again
+/// a firing its grain had no room for.
+const RETRIED: Duration = Duration::from_millis(2_500);
+
+/// A tower whose bells' mailboxes hold one request, and whose senders wait
+/// [`BUSY_RESPONSE`] for room, with the timers `timers`.
+fn busy_tower<B: Binding + SpawnLocal>(binding: B, timers: &TimersConfig) -> &'static Tower<B> {
+    let silo = SiloConfig::builder()
+        .response_timeout(BUSY_RESPONSE)
+        .build();
+    Tower::start_full(binding, Capacity::ONE, timers, ClockConfig::default(), silo)
+}
+
+/// A one-shot timer whose grain has no room for its firing until the
+/// response timeout is not lost: it is delivered again once the grain has
+/// room, and then not again.
+pub async fn firings_a_busy_grain_had_no_room_for_are_retried<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let silo = busy_tower(binding, &TimersConfig::default());
+    let busy = silo.binding.now() + BUSY_RESPONSE * 2;
+    silo.busy(BELL, BUSY_RESPONSE * 2).await;
+    silo.once(BELL, "once", PERIOD, 1).await;
+    silo.sleep_until(busy + PERIOD).await;
+    silo.reaches(BELL, 1).await;
+    assert_eq!(silo.silent(BELL).await, 1, "the firing was delivered twice");
+    silo.slots_reach(0).await;
+}
+
+/// A timer stopped while its firing waits for room in its grain is stopped
+/// at once, without waiting for that firing, and the firing its grain had
+/// no room for is not delivered again.
+pub async fn stops_win_over_firings_on_their_way<H: TimerHarness>(binding: H::Binding) {
+    let silo = busy_tower(binding, &TimersConfig::default());
+    silo.busy(BELL, BUSY_RESPONSE * 2).await;
+    silo.once(BELL, "once", PERIOD, 1).await;
+    silo.binding.sleep(PERIOD * 3).await;
+    let asked = silo.binding.now();
+    silo.timer(BELL, "once", Stop).await;
+    assert!(
+        silo.binding.now().saturating_sub(asked) < BUSY_RESPONSE / 3,
+        "the stop waited for the firing on its way"
+    );
+    silo.binding.sleep(BUSY_RESPONSE * 2 + RETRIED).await;
+    assert_eq!(
+        silo.silent(BELL).await,
+        0,
+        "the stopped timer's firing was delivered again"
+    );
+    silo.slots_reach(0).await;
+}
+
+/// A periodic timer whose grain stays busy for many periods piles no
+/// firings up for it: once the grain is free again, it catches up with one
+/// firing, then keeps its pace.
+pub async fn periodic_timers_of_a_busy_grain_catch_up_once<H: TimerHarness>(binding: H::Binding) {
+    let silo = busy_tower(binding, &TimersConfig::default());
+    silo.every(BELL, "beat", PERIOD, 1).await;
+    silo.reaches(BELL, 2).await;
+    let before = silo.total(BELL).await;
+    let started = silo.binding.now();
+    let plod = BUSY_RESPONSE * 2;
+    silo.busy(BELL, plod).await;
+    silo.sleep_until(started + plod + PERIOD * 3).await;
+    let caught_up = silo.total(BELL).await.saturating_sub(before);
+    assert!(
+        caught_up <= 8,
+        "{caught_up} firings over {} periods: they piled up while the bell was busy",
+        (plod + PERIOD * 3).as_millis() / PERIOD.as_millis()
+    );
+    silo.reaches(BELL, before + caught_up + 3).await;
+}
+
 /// Expands one `#[test]` per timer scenario for a [`TimerHarness`], and
 /// one ignored `#[test]` per open scenario, which fails today, with the
 /// reason it is open.
@@ -1011,10 +1111,15 @@ macro_rules! timer_tests {
             periodic_firings_write_nothing_to_the_store,
             reminder_grains_save_their_table_as_they_idle_out,
             a_lost_deferred_save_repeats_the_last_firing_once,
+            periodic_timers_of_a_busy_grain_catch_up_once,
         );
         $crate::timer_tests!(@open $harness;
             grains_arming_while_firings_fill_their_mailbox_do_not_wait =>
                 "open: a firing waits for room in its grain's mailbox inside the reminder grain's turn (reminder lane 4)",
+            firings_a_busy_grain_had_no_room_for_are_retried =>
+                "open: a firing its grain had no room for until the response timeout is dropped, and a one-shot is gone (reminder lane 4)",
+            stops_win_over_firings_on_their_way =>
+                "open: a stop waits behind the turn of the reminder grain that waits for room for a firing (reminder lane 4)",
         );
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
