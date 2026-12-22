@@ -4063,9 +4063,6 @@ struct Tuning {
     per_silo_stores: bool,
     /// The mailbox of the silos' views of the directory.
     directory: Capacity,
-    /// Whether every silo draws its ids from the suite's seed itself,
-    /// rather than from a child of it of its own.
-    one_seed: bool,
 }
 
 impl Tuning {
@@ -4078,18 +4075,7 @@ impl Tuning {
         delivery_attempts: Capacity::from_const(10),
         per_silo_stores: false,
         directory: Capacity::Unbounded,
-        one_seed: false,
     };
-
-    /// The seed silo `me` draws its ids from, in a cluster of the suite
-    /// started from `seed`.
-    fn seed(&self, seed: crate::Seed, me: KitPeer) -> crate::Seed {
-        if self.one_seed {
-            seed
-        } else {
-            seed.child(u64::from(me))
-        }
-    }
 
     /// The settings of the host of a silo's view of the directory.
     fn views(&self) -> HostConfig {
@@ -4208,7 +4194,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let joining = Joining {
             me,
             codec: KitCodec,
-            seed: tuning.seed(seed, me),
+            seed: seed.child(u64::from(me)),
             config: cluster,
             links,
             directory,
@@ -4586,18 +4572,11 @@ pub async fn failed_turns_on_other_silos_answer_no_reply<H: Harness>(binding: H:
     assert!(binding.now().saturating_sub(asked) < RESPONSE_TIMEOUT);
 }
 
-/// Silos that draw the same correlation ids, as silos started from one
-/// seed do, still answer each other's calls made at once: an id only
+/// Silos that draw the same correlation ids, as every silo does, counting
+/// up from 0, still answer each other's calls made at once: an id only
 /// needs to be unique among the calls its caller awaits.
 pub async fn silos_drawing_the_same_call_ids_answer_each_other<H: Harness>(binding: H::Binding) {
-    let tuning = Tuning {
-        one_seed: true,
-        ..Tuning::LOOSE
-    };
-    let roles = (Role::Host, Role::Host);
-    let config = ClusterConfig::default();
-    let (left, right, _running) =
-        tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 21, Add(1)).await, Ok(1));

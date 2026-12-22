@@ -11,7 +11,7 @@ fn every_seed_drawn_is_another() {
         other.mix(Domain::Incarnation, &[])
     );
     assert_ne!(
-        one.draws(Domain::CallId).draw(),
-        other.draws(Domain::CallId).draw()
+        one.draws(Domain::Session).draw(),
+        other.draws(Domain::Session).draw()
     );
 }

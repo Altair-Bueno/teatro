@@ -181,10 +181,8 @@ impl<C: Channels + ?Sized, T: 'static> Future for Recv<'_, C, T> {
 }
 
 /// [`Channels`] whose ends move between threads, for silos hosting grains
-/// that implement [`Dispatch`](teatro::runtime::Dispatch). The ends of a
-/// channel of correlation ids, which a caller holds while it waits for its
-/// call's, move between threads as well.
-pub trait SendChannels: Channels<Sender<u64>: Send, Receiver<u64>: Send> {
+/// that implement [`Dispatch`](teatro::runtime::Dispatch).
+pub trait SendChannels: Channels {
     /// [`reserve`](Channels::reserve), as a future that moves between
     /// threads.
     fn reserve_send<T: Send + 'static>(

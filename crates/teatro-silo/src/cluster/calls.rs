@@ -25,10 +25,8 @@ use crate::binding::Channels;
 use crate::binding::Silo;
 use crate::context::Cx;
 use crate::host::ChannelsOf;
-use crate::host::IdSender;
 use crate::host::Reply;
 use crate::host::ReplySender;
-use crate::seed::Draws;
 
 /// The calls a silo awaits from other silos, and the requests on their way
 /// to each peer: callers register each call before its frame leaves, and
@@ -62,13 +60,18 @@ pub trait CallsApi<S: Silo> {
 }
 
 /// A call is about to leave: its reply, decoded with `decode`, goes to
-/// `reply`, unless it arrives after `until`. `grant` hears the call's
-/// correlation id, drawn from the silo's seed and awaited by no other call,
-/// once the silo awaits the call; it closes unheard when the silo awaits
-/// too many calls already: that call must not leave. Calls take no place
-/// among the requests on their way to their peer.
+/// `reply`, unless it arrives after `until`. Answered with the call's
+/// correlation id, the next value of the silo's counter that no awaited
+/// call has, once the silo awaits the call; with `None` when the silo
+/// awaits too many calls already: that call must not leave. Calls take no
+/// place among the requests on their way to their peer.
+///
+/// A correlation id is unique among the calls its silo awaits, and only
+/// there: peers echo it back to the incarnation of the silo that sent the
+/// call, and links never hand a frame for an earlier incarnation to a
+/// later one.
 #[derive(Message)]
-#[message(name = "_teatro.calls.expect", reply = ())]
+#[message(name = "_teatro.calls.expect", reply = Option<u64>)]
 pub struct Expect<S: Silo> {
     /// Where the reply goes.
     pub reply: ReplySender<S>,
@@ -76,8 +79,6 @@ pub struct Expect<S: Silo> {
     pub decode: Decoder<S>,
     /// When the caller stops waiting.
     pub until: Duration,
-    /// Where the caller hears the call's correlation id once it is awaited.
-    pub grant: IdSender<S>,
 }
 
 impl<S: Silo> fmt::Debug for Expect<S> {
@@ -159,7 +160,7 @@ struct Pending<S: Silo> {
 #[derive(LocalDispatch, Dispatch)]
 pub struct Calls<S: Silo> {
     pending: HashMap<u64, Pending<S>>,
-    draws: Draws,
+    next: u64,
     capacity: Option<usize>,
     lanes: HashMap<PeerOf<S>, Lane<S>>,
     in_flight: Option<usize>,
@@ -190,16 +191,15 @@ impl<S: Silo> Calls<S> {
     /// Places come back on `landings`, which `landing` sends to: no more
     /// places are out at once, to all peers together, than `landing` has
     /// room for, so that giving one back never finds it full. Correlation
-    /// ids are taken from `draws`.
+    /// ids count up from 0.
     pub(crate) fn new(
         capacity: Option<usize>,
         in_flight: Option<usize>,
         (landing, landings): (&Landing<S>, Landings<S>),
-        draws: Draws,
     ) -> Self {
         Self {
             pending: HashMap::new(),
-            draws,
+            next: 0,
             capacity,
             lanes: HashMap::new(),
             in_flight,
@@ -277,11 +277,13 @@ impl<S: Silo> Calls<S> {
             .retain(|_, lane| lane.flying > 0 || !lane.waiting.is_empty());
     }
 
-    /// A correlation id no awaited call has: the next draw, drawn again
-    /// while it is taken, since distinct draws may still hash alike.
+    /// A correlation id no awaited call has: the next value of the counter,
+    /// which wraps around, skipping any still awaited. Fewer calls than
+    /// there are values are ever awaited, so one is always free.
     fn mint(&mut self) -> u64 {
         loop {
-            let id = self.draws.draw();
+            let id = self.next;
+            self.next = self.next.wrapping_add(1);
             if !self.pending.contains_key(&id) {
                 return id;
             }
@@ -300,9 +302,8 @@ impl<S: Silo> Calls<S> {
             reply,
             decode,
             until,
-            grant,
         }: Expect<S>,
-    ) {
+    ) -> Option<u64> {
         self.expire(silo);
         if self
             .capacity
@@ -314,20 +315,18 @@ impl<S: Silo> Calls<S> {
                 pending = self.pending.len(),
                 "too many calls awaited from other silos: this one does not leave"
             );
-            return;
+            return None;
         }
         let id = self.mint();
-        let awaited = ChannelsOf::<S>::try_send(&grant, id).is_ok();
-        if awaited {
-            self.pending.insert(
-                id,
-                Pending {
-                    reply,
-                    decode,
-                    until,
-                },
-            );
-        }
+        self.pending.insert(
+            id,
+            Pending {
+                reply,
+                decode,
+                until,
+            },
+        );
+        Some(id)
     }
 
     fn answer(&mut self, silo: &'static S, Answer { id, reply }: Answer<BufferOf<S>>) {
@@ -359,10 +358,9 @@ macro_rules! handlers {
                 &mut self,
                 msg: Expect<S>,
                 cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+            ) -> impl Future<Output = Result<Option<u64>, Infallible>> $($send)* {
                 self.absorb();
-                self.expect(cx.silo(), msg);
-                ready(Ok(()))
+                ready(Ok(self.expect(cx.silo(), msg)))
             }
         }
 

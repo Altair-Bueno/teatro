@@ -7,8 +7,7 @@ use teatro_silo::Seed;
 
 const SEED: Seed = Seed::from_bytes([0xab; 16]);
 
-const DOMAINS: [Domain; 6] = [
-    Domain::CallId,
+const DOMAINS: [Domain; 5] = [
     Domain::Incarnation,
     Domain::Session,
     Domain::Lease,
@@ -27,8 +26,8 @@ fn the_same_inputs_mix_to_the_same_value() {
 
 #[test]
 fn the_same_seed_draws_the_same_ids() {
-    let mut one = SEED.draws(Domain::CallId);
-    let mut other = SEED.draws(Domain::CallId);
+    let mut one = SEED.draws(Domain::Session);
+    let mut other = SEED.draws(Domain::Session);
     for _ in 0..16 {
         assert_eq!(one.draw(), other.draw());
     }
@@ -86,8 +85,8 @@ fn other_seeds_mix_to_other_values() {
         other.mix(Domain::Incarnation, &[])
     );
     assert_ne!(
-        SEED.draws(Domain::CallId).draw(),
-        other.draws(Domain::CallId).draw()
+        SEED.draws(Domain::Session).draw(),
+        other.draws(Domain::Session).draw()
     );
 }
 
@@ -110,7 +109,7 @@ fn children_differ_from_each_other_and_their_parent() {
 fn debug_hides_the_key() {
     let shown = [
         format!("{SEED:?}"),
-        format!("{:?}", SEED.draws(Domain::CallId)),
+        format!("{:?}", SEED.draws(Domain::Session)),
     ];
     for shown in shown {
         assert!(!shown.contains("171"), "{shown}");
@@ -120,7 +119,7 @@ fn debug_hides_the_key() {
 
 #[test]
 fn a_hundred_thousand_draws_never_repeat() {
-    let mut draws = SEED.draws(Domain::CallId);
+    let mut draws = SEED.draws(Domain::Session);
     let ids: HashSet<u64> = (0..100_000).map(|_| draws.draw()).collect();
     assert_eq!(ids.len(), 100_000);
 }

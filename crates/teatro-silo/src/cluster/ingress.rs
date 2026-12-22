@@ -927,7 +927,6 @@ macro_rules! flavor {
                         config.pending_calls.limit(),
                         config.in_flight.limit(),
                         (&landing, landings),
-                        seed.draws(crate::seed::Domain::CallId),
                     ),
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox);

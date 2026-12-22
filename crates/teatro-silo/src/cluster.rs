@@ -685,9 +685,9 @@ pub struct Joining<S: Silo> {
     pub me: PeerOf<S>,
     /// The codec of its frames.
     pub codec: CodecOf<S>,
-    /// The secret the silo draws the correlation ids of its calls to other
-    /// silos from, and spreads its retries with: drawn by the application
-    /// for this start of this silo alone, as [`Seed`](crate::Seed) tells.
+    /// The secret the silo spreads its retries with: drawn by the
+    /// application for this start of this silo alone, as
+    /// [`Seed`](crate::Seed) tells.
     pub seed: crate::seed::Seed,
     /// Settings of the silo's part in the cluster.
     pub config: ClusterConfig,

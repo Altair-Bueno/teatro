@@ -7,9 +7,8 @@ use siphasher::sip::SipHasher24;
 use siphasher::sip128::Hasher128 as _;
 use siphasher::sip128::SipHasher24 as SipHasher128;
 
-/// The secret a silo derives its ids from: correlation ids of its calls,
-/// its incarnation, its directory session or lease, and the draws that
-/// spread its lookups and retries.
+/// The secret a silo derives its ids from: its incarnation, its directory
+/// session or lease, and the draws that spread its lookups and retries.
 ///
 /// The application draws it once, before it binds a listener or opens a
 /// directory, from a source of randomness it trusts: the operating
@@ -32,8 +31,6 @@ pub struct Seed([u8; 16]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Domain {
-    /// Correlation ids of calls to other silos.
-    CallId,
     /// The incarnation of a silo's listener.
     Incarnation,
     /// The session a silo holds in its directory.
@@ -49,7 +46,6 @@ pub enum Domain {
 impl Domain {
     const fn label(self) -> u64 {
         match self {
-            Self::CallId => 1,
             Self::Incarnation => 2,
             Self::Session => 3,
             Self::Lease => 4,

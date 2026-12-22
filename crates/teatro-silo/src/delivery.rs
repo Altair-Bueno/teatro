@@ -1000,14 +1000,20 @@ macro_rules! delivery {
                     (Some(_), None) => return Offered::Failed((), sink),
                     (Some(reply), Some(decode)) => {
                         let until = until(silo, terms.deadline);
-                        let (grant, mut granted) = ChannelsOf::<S>::channel(Capacity::ONE);
-                        let expect = Expect::<S> { reply, decode, until, grant };
-                        let expected =
-                            to_pinned(silo, calls::<S>, (), expect, None, expected::<S>).await;
+                        let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
+                        let expect = Expect::<S> { reply, decode, until };
+                        let expected = to_pinned(silo, calls::<S>, (), expect, None, move |key, msg| {
+                            Envelope::new(key, msg.into(), Sink::awaiting(answer), None)
+                        })
+                        .await;
                         if expected.is_err() {
                             return Offered::Failed((), sink);
                         }
-                        let Some(id) = ChannelsOf::<S>::recv(&mut granted).await else {
+                        let id = match ChannelsOf::<S>::recv(&mut answered).await {
+                            Some(Ok(reply)) => reply.0.downcast::<Option<u64>>().ok().and_then(|id| *id),
+                            Some(Err(_)) | None => None,
+                        };
+                        let Some(id) = id else {
                             return Offered::Failed((), sink);
                         };
                         Kind::Call(id)
@@ -1043,10 +1049,6 @@ macro_rules! delivery {
                     Handed::Unconfirmed => Offered::Unconfirmed((), sink),
                     Handed::Taken | Handed::Busy => Offered::Failed((), sink),
                 }
-            }
-
-            fn expected<S: Silo>(key: (), msg: Expect<S>) -> Envelope<CallsApi<S>, S> {
-                Envelope::internal(key, msg.into())
             }
 
             fn forgotten<S: Silo>(key: (), msg: Forget) -> Envelope<CallsApi<S>, S> {
