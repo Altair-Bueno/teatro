@@ -249,9 +249,12 @@ pub struct ClusterConfig {
     /// stops serving, and hands what its activations still queue back to
     /// its silo, which sends each message to the silo that takes the grain
     /// over. It covers the time an activation takes to notice the deadline
-    /// and stop, under load. A turn running at the deadline still finishes:
-    /// the margin should outlast the slowest turn, and the store may refuse
-    /// what such a turn saves once another silo took the grain over.
+    /// and stop, under load. A turn running at the deadline still finishes,
+    /// and is saved: the margin should outlast the slowest turn. A write
+    /// turn whose save or clear the store answers only after the claims
+    /// lapsed gets no reply, even if the store took it, since the silo that
+    /// took the grain over may have loaded it before; a read turn, or one
+    /// that skipped its save, is still answered.
     #[builder(default = Duration::from_secs(2))]
     pub fence_margin: Duration,
     /// How long a message waits, at least, before its silo asks again where
@@ -343,7 +346,8 @@ pub struct HostConfig {
     /// How long the first unsaved deferred turn of a virtual activation may
     /// wait for its save.
     ///
-    /// With neither bound, a deferred turn is saved like any other.
+    /// With neither bound, or once the silo was fenced, a deferred turn is
+    /// saved like any other.
     /// Deferred turns are also saved by the next turn that saves, and
     /// before the activation ends.
     #[builder(required, default = None)]

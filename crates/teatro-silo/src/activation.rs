@@ -69,6 +69,28 @@ impl<S: Silo> Fencing<S> {
         self.until.is_some()
     }
 
+    /// Whether the silo was fenced, taking in the fences that arrived.
+    fn heard(&mut self) -> bool {
+        self.absorb();
+        self.fenced()
+    }
+
+    /// Whether the claims of the silo lapsed, as far as the fences that
+    /// arrived tell, which it takes in: the silo's fence margin after the
+    /// deadline. A deadline of zero, that of a fence whose claims lapse
+    /// within the margin of the clock's start, does not tell when: they
+    /// count as lapsed.
+    fn claims_lapsed(&mut self, silo: &S) -> bool {
+        self.absorb();
+        self.until.is_some_and(|until| {
+            let margin = silo
+                .network()
+                .filter(|_| !until.is_zero())
+                .map_or(Duration::ZERO, |network| network.fence_margin);
+            silo.binding().now() >= until.saturating_add(margin)
+        })
+    }
+
     /// Whether the deadline of a fence passed.
     fn lapsed(&self, silo: &S) -> bool {
         self.until
@@ -597,11 +619,29 @@ macro_rules! flavor {
             struct Unsaved {
                 turns: usize,
                 until: Option<Duration>,
+                /// Whether some were saved only after the silo's claims
+                /// lapsed, so that the grain's next activation may have
+                /// loaded it without them.
+                late: bool,
             }
 
             impl Unsaved {
                 fn any(&self) -> bool {
                     self.turns > 0
+                }
+
+                /// The store saved or cleared the grain, `late` when the
+                /// silo's claims had lapsed by its answer.
+                fn settle(&mut self, late: bool) {
+                    *self = Self {
+                        late: self.late || (late && self.any()),
+                        ..Self::default()
+                    };
+                }
+
+                /// Whether an activation ending now loses any.
+                fn lost(&self) -> bool {
+                    self.late || self.any()
                 }
 
                 fn due<S: Silo>(&self, silo: &'static S) -> bool {
@@ -666,13 +706,15 @@ macro_rules! flavor {
 
             /// Save the deferred turns of an activation. Returns the grain
             /// and its new tag, or `None` when they could not be saved and
-            /// the activation must end.
+            /// the activation must end. Those saved only after the silo's
+            /// claims lapsed, as `fence` tells, count as lost.
             async fn flush<G, S>(
                 silo: &'static S,
                 id: &GrainId<Of<G>>,
                 grain: G,
                 expected: Option<ETag>,
                 unsaved: &mut Unsaved,
+                fence: &mut Fencing<S>,
             ) -> Option<(G, Option<ETag>)>
             where
                 G: Virtual,
@@ -682,7 +724,7 @@ macro_rules! flavor {
                 $($stored)*
             {
                 let (grain, tag) = save::<G, S>(silo, id, grain, expected).await?;
-                *unsaved = Unsaved::default();
+                unsaved.settle(fence.claims_lapsed(silo));
                 Some((grain, Some(tag)))
             }
 
@@ -716,6 +758,11 @@ macro_rules! flavor {
             /// Run a write turn of a virtual grain and persist it as the
             /// turn asked: saved before its reply, skipped, deferred, or
             /// cleared before its reply. A failed turn is always saved.
+            /// Once `fence` tells that the silo's claims lapsed by the time
+            /// the store answered, the turn gets no reply: the grain's next
+            /// activation may have loaded it without the turn. Once the silo
+            /// was fenced, a turn is not deferred but saved, as its later
+            /// save might come after that.
             /// Returns the grain and its tag, `None` once cleared, or
             /// `None` when the grain could not be saved or cleared and the
             /// activation must end.
@@ -725,6 +772,7 @@ macro_rules! flavor {
                 mut grain: G,
                 expected: Option<ETag>,
                 unsaved: &mut Unsaved,
+                fence: &mut Fencing<S>,
                 envelope: Turn<G, S>,
             ) -> Option<(G, Option<ETag>)>
             where
@@ -738,23 +786,19 @@ macro_rules! flavor {
                 let (handled, reply) =
                     handle(silo, &mut grain, id.clone(), request, deadline, &sink).await;
                 let deferral = Route::<Of<G>>::host(silo).deferral();
-                match handled.unwrap_or(Persistence::Save) {
+                let kept = match handled.unwrap_or(Persistence::Save) {
                     Persistence::Skip => {
                         sink.complete(reply);
                         return Some((grain, expected));
                     }
                     Persistence::Clear => {
-                        if let Some(tag) = expected
-                            && !clear::<G, S>(silo, id, tag).await
-                        {
-                            sink.fail();
-                            return None;
-                        }
-                        *unsaved = Unsaved::default();
-                        sink.complete(reply);
-                        return Some((grain, None));
+                        let cleared = match expected {
+                            Some(tag) => clear::<G, S>(silo, id, tag).await,
+                            None => true,
+                        };
+                        cleared.then_some((grain, None))
                     }
-                    Persistence::Defer if deferral.defers() => {
+                    Persistence::Defer if deferral.defers() && !fence.heard() => {
                         sink.complete(reply);
                         unsaved.turns = unsaved.turns.saturating_add(1);
                         if unsaved.until.is_none() {
@@ -763,23 +807,24 @@ macro_rules! flavor {
                                 .map(|within| silo.binding().now().saturating_add(within));
                         }
                         if deferral.turns.limit().is_some_and(|turns| unsaved.turns >= turns) {
-                            return flush::<G, S>(silo, id, grain, expected, unsaved).await;
+                            return flush::<G, S>(silo, id, grain, expected, unsaved, fence).await;
                         }
                         return Some((grain, expected));
                     }
-                    Persistence::Save | Persistence::Defer => {}
+                    Persistence::Save | Persistence::Defer => save::<G, S>(silo, id, grain, expected)
+                        .await
+                        .map(|(grain, tag)| (grain, Some(tag))),
+                };
+                let late = fence.claims_lapsed(silo);
+                if kept.is_some() {
+                    unsaved.settle(late);
                 }
-                match save::<G, S>(silo, id, grain, expected).await {
-                    Some((grain, tag)) => {
-                        *unsaved = Unsaved::default();
-                        sink.complete(reply);
-                        Some((grain, Some(tag)))
-                    }
-                    None => {
-                        sink.fail();
-                        None
-                    }
+                if kept.is_none() || late {
+                    sink.fail();
+                } else {
+                    sink.complete(reply);
                 }
+                kept
             }
 
             /// What an activation does next.
@@ -907,14 +952,14 @@ macro_rules! flavor {
             }
 
             /// Save the turns an ending activation deferred, if any; the
-            /// store may refuse them. Whether they were saved, or there
-            /// were none.
+            /// store may refuse them. Whether it lost any.
             async fn save_deferred<G, S>(
                 silo: &'static S,
                 id: &GrainId<Of<G>>,
                 grain: G,
                 expected: Option<ETag>,
-                unsaved: &Unsaved,
+                mut unsaved: Unsaved,
+                fence: &mut Fencing<S>,
             ) -> bool
             where
                 G: Virtual,
@@ -923,7 +968,10 @@ macro_rules! flavor {
                 GrainId<Of<G>>: Hash,
                 $($stored)*
             {
-                !unsaved.any() || save::<G, S>(silo, id, grain, expected).await.is_some()
+                if unsaved.any() {
+                    let _refused = flush::<G, S>(silo, id, grain, expected, &mut unsaved, fence).await;
+                }
+                unsaved.lost()
             }
 
             /// What a fenced activation still holds once the fence's
@@ -1006,23 +1054,23 @@ macro_rules! flavor {
                     };
                     let envelope = match next {
                         Next::Request(envelope) => envelope,
-                        Next::Flush => match flush::<G, S>(silo, &id, grain, tag, &mut unsaved).await {
+                        Next::Flush => match flush::<G, S>(silo, &id, grain, tag, &mut unsaved, &mut fence).await {
                             Some((saved, new_tag)) => {
                                 grain = saved;
                                 tag = new_tag;
                                 continue;
                             }
-                            None => break (Vec::new(), true),
+                            None => break (Vec::new(), unsaved.lost()),
                         },
                         Next::Ended => {
-                            let saved = save_deferred::<G, S>(silo, &id, grain, tag, &unsaved).await;
-                            break (Vec::new(), !saved);
+                            let lost = save_deferred::<G, S>(silo, &id, grain, tag, unsaved, &mut fence).await;
+                            break (Vec::new(), lost);
                         }
                         Next::Fenced if !fence.lapsed(silo) => continue,
                         Next::Fenced => {
                             let leftovers = leftovers::<Of<G>, S>(&mut inbox, held.take()).await;
-                            let saved = save_deferred::<G, S>(silo, &id, grain, tag, &unsaved).await;
-                            break (leftovers, !saved);
+                            let lost = save_deferred::<G, S>(silo, &id, grain, tag, unsaved, &mut fence).await;
+                            break (leftovers, lost);
                         }
                     };
                     if envelope.expired(silo) {
@@ -1036,14 +1084,14 @@ macro_rules! flavor {
                     let turn = turn!(
                         silo,
                         envelope,
-                        write_turn(silo, &id, grain, tag, &mut unsaved, envelope)
+                        write_turn(silo, &id, grain, tag, &mut unsaved, &mut fence, envelope)
                     );
                     match turn.await {
                         Some((kept, new_tag)) => {
                             grain = kept;
                             tag = new_tag;
                         }
-                        None => break (Vec::new(), unsaved.any()),
+                        None => break (Vec::new(), unsaved.lost()),
                     }
                 };
                 #[cfg(feature = "tracing")]

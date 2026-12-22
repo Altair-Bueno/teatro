@@ -19,8 +19,9 @@ pub enum Persistence {
     /// turns: once the runtime's bound on unsaved turns or on how long they
     /// wait is reached, when a later turn saves, or before the activation
     /// ends. A crash or a failed save loses the deferred turns, although
-    /// their callers saw them succeed. A runtime with no such bounds saves
-    /// the turn as [`Save`](Self::Save) does.
+    /// their callers saw them succeed. A runtime with no such bounds, or one
+    /// that knows it may soon lose the grain to another, saves the turn as
+    /// [`Save`](Self::Save) does.
     Defer,
     /// Delete the stored grain before the reply leaves.
     ///

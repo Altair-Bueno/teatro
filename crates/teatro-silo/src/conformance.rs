@@ -534,9 +534,15 @@ impl<C> LocalHandle<Heard, C> for Counter {
     }
 }
 
-impl<C> LocalHandle<Activated, C> for Counter {
-    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), ()>> {
+impl<C> LocalHandle<Activated, C> for Counter
+where
+    C: Persist + teatro::Activation<Interface = CounterApi>,
+{
+    fn handle(&mut self, _: Activated, cx: &mut C) -> impl Future<Output = Result<(), ()>> {
         self.activations += 1;
+        if *cx.id().key() == QUIET {
+            cx.persist(Persistence::Skip);
+        }
         ready(Ok(()))
     }
 }
@@ -686,10 +692,14 @@ pub const HELD: u32 = 15;
 /// Key of the counter whose loads a [`HeldStore`] holds.
 pub const STARTING: u32 = 16;
 
+/// Key of the counter whose activations store nothing before a message
+/// makes them.
+pub const QUIET: u32 = 901;
+
 /// What holds the saves of counter [`HELD`] once it counts above zero, and
-/// the loads of counter [`STARTING`]: each tells `entered` the key and
-/// waits for a value on `release`, or for every sender of `release` to be
-/// gone.
+/// its clears, and the loads of counter [`STARTING`]: each tells `entered` the
+/// key and waits for a value on `release`, or for every sender of `release` to
+/// be gone.
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct SaveGate<B: Binding> {
@@ -700,7 +710,7 @@ pub struct SaveGate<B: Binding> {
 }
 
 /// The counters' store of the suite's cluster: a [`KitStore`] whose saves
-/// of counter [`HELD`] counting above zero, and loads of counter
+/// of counter [`HELD`] counting above zero, its clears, and loads of counter
 /// [`STARTING`], wait at its [`SaveGate`], when it has one.
 #[derive(teatro::LocalDispatch)]
 pub struct HeldStore<B: Binding> {
@@ -778,12 +788,19 @@ where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<Counter>>,
 {
-    fn handle(
+    async fn handle(
         &mut self,
         clear: Clear<Counter>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Conflict>, ()>> {
-        self.store.handle(clear, cx)
+    ) -> Result<Result<(), Conflict>, ()> {
+        let key = *cx.id().key().key();
+        if key == HELD
+            && let Some(gate) = &mut self.gate
+        {
+            let _test_gone = B::Channels::try_send(&gate.entered, key);
+            let _released_or_gone = B::Channels::recv(&mut gate.release).await;
+        }
+        self.store.handle(clear, cx).await
     }
 }
 
@@ -9472,12 +9489,26 @@ type Gated<B> = (
 /// milliseconds, counters deferring up to a hundred turns, and their store
 /// holding at a [`SaveGate`].
 fn gated_cluster<H: Harness>(binding: H::Binding) -> (Pair<H::Binding>, Gated<H::Binding>) {
-    let config = ClusterConfig::builder()
+    gated_cluster_with::<H>(binding, fenced_config(FENCE_MARGIN))
+}
+
+/// How the silos of the fence scenarios join their cluster: their leases
+/// outlast the scenario, a fenced silo stops serving `margin` before its
+/// claims lapse, and senders ask again within a few milliseconds.
+fn fenced_config(margin: Duration) -> ClusterConfig {
+    ClusterConfig::builder()
         .lease(Duration::from_secs(60))
         .renew_every(Duration::from_millis(10))
-        .fence_margin(FENCE_MARGIN)
+        .fence_margin(margin)
         .fenced_retry(FENCE_MARGIN)
-        .build();
+        .build()
+}
+
+/// [`gated_cluster`], joined as `config` says.
+fn gated_cluster_with<H: Harness>(
+    binding: H::Binding,
+    config: ClusterConfig,
+) -> (Pair<H::Binding>, Gated<H::Binding>) {
     let tuning = Tuning {
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
@@ -9511,13 +9542,15 @@ async fn reply<B: Binding, T: 'static>(
     }
 }
 
-/// A fenced activation finishes the turn it is running and answers it, even
-/// past the fence's deadline, and hands every request queued behind it to
-/// the grain's next activation, which serves each once.
+/// A fenced activation finishes the turn it is running, even past the
+/// fence's deadline, and hands every request queued behind it to the
+/// grain's next activation, which serves each once. The turn is saved, but
+/// as that ended after the silo's claims lapsed, its caller gets no reply.
 pub async fn fenced_activations_hand_their_queued_requests_on<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
     let right = Client::new(silo);
     advertised(&binding, Client::new(left)).await;
+    assert_eq!(count(right, NEAR).await, Ok(0));
     let held = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {
         duration: Duration::ZERO,
@@ -9533,9 +9566,9 @@ pub async fn fenced_activations_hand_their_queued_requests_on<H: Harness>(bindin
         queued.push(right.request_local(&held, Add(1)).await.ok());
     }
     running.fencer().fence();
-    binding.sleep(RESPONSE_TIMEOUT / 10).await;
+    let_go(&binding, Client::new(left), NEAR).await;
     drop(release);
-    assert_eq!(reply(plodding).await, Ok(()));
+    assert_eq!(reply(plodding).await, Err(CallError::NoReply));
     for asked in queued {
         assert!(reply(asked).await.is_ok(), "a queued request had no reply");
     }
@@ -9837,10 +9870,11 @@ pub async fn fenced_activations_finish_their_reads_within_the_window<H: Harness>
 
 /// A fenced activation serves what it queued only until the fence's
 /// deadline, the margin before its claims lapse: the turn it runs then
-/// finishes, and what is still queued goes to the grain's next activation.
+/// finishes, and is answered as it does so before they lapse, and what is still
+/// queued goes to the grain's next activation.
 pub async fn fenced_activations_stop_serving_at_the_deadline<H: Harness>(binding: H::Binding) {
     let plod = Duration::from_millis(80);
-    let margin = Duration::from_millis(100);
+    let margin = plod * 2;
     let config = ClusterConfig::builder()
         .lease(Duration::from_secs(60))
         .renew_every(Duration::from_millis(10))
@@ -9880,6 +9914,217 @@ pub async fn fenced_activations_stop_serving_at_the_deadline<H: Harness>(binding
     assert!(eventually(&binding, || async move { count(right, 12).await == Ok(5) }).await);
 }
 
+/// Key of a counter that a fence scenario activates on the fenced silo
+/// next to the one it is about.
+const NEAR: u32 = 902;
+
+/// Wait until [`RIGHT`], fenced, let go of its counter `key`, which was
+/// running no turn: by then the fence reached every activation of the
+/// silo's counters.
+async fn let_go<B: Binding>(binding: &B, left: Client<Kit<B>>, key: u32) {
+    let interface = Fingerprint::interface::<CounterApi>();
+    let free = eventually(binding, || async move {
+        directory(left, Claim::new(interface, counter_key(key))).await == Ok(Ok(()))
+    })
+    .await;
+    assert!(free, "the fenced silo never let go of a counter");
+}
+
+/// A write turn that a fenced silo saves only after its claims lapsed, and
+/// after another silo took the grain over and loaded it, is not answered as
+/// if it counted: the activation that serves the grain from then on does
+/// not know of it. What it did is stored all the same.
+pub async fn write_turns_saved_after_the_claims_lapsed_get_no_reply<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, mut frames) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gates = (None, (None, Some(hold)), None, None, None);
+    let (left, right, _running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        fenced_config(FENCE_MARGIN),
+        Tuning::LOOSE,
+        gates,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let other = 20;
+    assert_eq!(count(left, other).await, Ok(0));
+    assert_eq!(count(right, NEAR).await, Ok(0));
+    assert_eq!(ask::<_, CounterApi, _>(right, QUIET, Add(4)).await, Ok(4));
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, QUIET, Stash { n: 1 }).await,
+        Ok(5)
+    );
+    let poking = right
+        .request_local(&GrainId::<CounterApi>::new(QUIET), Poke { other })
+        .await
+        .ok();
+    let sending = <H::Binding as Binding>::Channels::recv(&mut frames).await;
+    assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+    let fenced = eventually(&binding, || async move {
+        ask::<_, CounterApi, _>(right, NEAR, Activations).await == Ok(2)
+    })
+    .await;
+    assert!(
+        fenced,
+        "the silo whose lease lapsed never fenced its grains"
+    );
+    assert_eq!(count(left, QUIET).await, Ok(4));
+    let _link_gone =
+        sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
+    assert_eq!(reply(poking).await, Err(CallError::NoReply));
+    assert_eq!(stored(left, QUIET).await, Some(5), "the turn was not saved");
+    assert_eq!(count(left, QUIET).await, Ok(4));
+    assert!(
+        eventually(
+            &binding,
+            || async move { count(left, other).await == Ok(1) }
+        )
+        .await
+    );
+}
+
+/// A write turn whose clear the store answers only after the silo's claims
+/// lapsed gets no reply, as one whose save it answers then.
+pub async fn write_turns_cleared_after_the_claims_lapsed_get_no_reply<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    assert_eq!(count(right, NEAR).await, Ok(0));
+    let _let_through = <H::Binding as Binding>::Channels::try_send(&release, ());
+    assert_eq!(ask::<_, CounterApi, _>(right, HELD, Add(1)).await, Ok(1));
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD)
+    );
+    let erasing = right
+        .request_local(&GrainId::<CounterApi>::new(HELD), Erase)
+        .await
+        .ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the erasing turn never cleared"
+    );
+    running.fencer().fence();
+    let_go(&binding, left, NEAR).await;
+    drop(release);
+    assert_eq!(reply(erasing).await, Err(CallError::NoReply));
+    assert_eq!(stored(left, HELD).await, None);
+}
+
+/// How long before its claims lapse a fenced silo stops serving in the
+/// scenarios that look at the time between: far longer than they take.
+const WIDE_MARGIN: Duration = Duration::from_secs(20);
+
+/// A write turn that ends after the fence's deadline, but before the silo's
+/// claims lapse, is answered: no other silo loaded the grain yet.
+pub async fn write_turns_saved_within_the_fence_margin_are_answered<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, silo, running), (mut entering, release)) =
+        gated_cluster_with::<H>(binding.clone(), fenced_config(WIDE_MARGIN));
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    assert_eq!(count(right, NEAR).await, Ok(0));
+    let plod = Plod {
+        duration: Duration::ZERO,
+    };
+    let plodding = right
+        .request_local(&GrainId::<CounterApi>::new(HELD), plod)
+        .await
+        .ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the plodding turn never saved"
+    );
+    let ahead = Duration::from_millis(1);
+    running.fencer().fence_within(WIDE_MARGIN + ahead);
+    let_go(&binding, left, NEAR).await;
+    binding.sleep(ahead).await;
+    drop(release);
+    assert_eq!(reply(plodding).await, Ok(()));
+}
+
+/// A turn that asks to be saved later is saved before its reply once its
+/// silo is fenced: the save it would wait for might come only after the
+/// silo's claims lapsed, when it may no longer count.
+pub async fn fenced_activations_defer_no_more_turns<H: Harness>(binding: H::Binding) {
+    let ((left, silo, running), (mut entering, release)) =
+        gated_cluster_with::<H>(binding.clone(), fenced_config(WIDE_MARGIN));
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    assert_eq!(count(right, NEAR).await, Ok(0));
+    let held = GrainId::<CounterApi>::new(HELD);
+    let plod = Plod {
+        duration: Duration::ZERO,
+    };
+    let plodding = right.request_local(&held, plod).await.ok();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the plodding turn never saved"
+    );
+    let noted = right.request_local(&held, Note { n: 1 }).await.ok();
+    running.fencer().fence_within(WIDE_MARGIN * 2);
+    let_go(&binding, left, NEAR).await;
+    let _let_through = <H::Binding as Binding>::Channels::try_send(&release, ());
+    assert_eq!(reply(plodding).await, Ok(()));
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the deferring turn was never saved"
+    );
+    let mut noted = pin!(reply(noted));
+    assert_eq!(
+        futures_util::FutureExt::now_or_never(noted.as_mut()),
+        None,
+        "the turn was answered before its save"
+    );
+    drop(release);
+    assert_eq!(noted.await, Ok(2));
+}
+
+/// Deferred turns that a fenced activation saves only after its silo's
+/// claims lapsed count as lost, although the store took them: the grain's
+/// next activation may have loaded it without them.
+pub async fn drains_report_deferred_turns_saved_after_the_claims_lapsed<H: Harness>(
+    binding: H::Binding,
+) {
+    let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
+    let (left, right) = (Client::new(left), Client::new(silo));
+    advertised(&binding, left).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
+        Ok(1)
+    );
+    running.fencer().fence();
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut entering).await,
+        Some(HELD),
+        "the fenced activation never saved its deferred turn"
+    );
+    let (drained, ()) = join(running.drain(DrainConfig::default()), async {
+        named_as_draining_beside(&binding, left).await;
+        drop(release);
+    })
+    .await;
+    assert_eq!(
+        drained,
+        Drained {
+            unsaved: 1,
+            ..Drained::default()
+        },
+        "the turns saved too late went unreported"
+    );
+    assert_eq!(stored(left, HELD).await, Some(1));
+}
+
 /// What a fenced activation still queues when it must stop serving goes to
 /// the grain's next activation, on the silo that took the grain over: each
 /// request and one-way message once, and each request answered from there.
@@ -9916,7 +10161,7 @@ pub async fn leftovers_reach_the_next_activation_on_another_silo<H: Harness>(bin
     assert!(renewed, "the silo whose lease lapsed never renewed it");
     binding.sleep(RESPONSE_TIMEOUT / 10).await;
     drop(release);
-    assert_eq!(reply(plodding).await, Ok(()));
+    assert_eq!(reply(plodding).await, Err(CallError::NoReply));
     for asked in queued {
         assert!(
             reply(asked).await.is_ok(),
@@ -9967,7 +10212,7 @@ pub async fn leftovers_given_up_while_cut_off_are_reported<H: Harness>(binding: 
     assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
     running.fencer().fence();
     drop(release);
-    assert_eq!(reply(plodding).await, Ok(()));
+    assert_eq!(reply(plodding).await, Err(CallError::NoReply));
     assert_eq!(reply(asked).await, Err(CallError::NoReply));
     let reported = eventually(&binding, || async move {
         ask::<_, TallyApi, _>(right, FENCED, Tallied).await == Ok(1)
@@ -10268,7 +10513,8 @@ pub async fn requests_queued_behind_an_ending_activation_are_served_once_fenced<
 /// A fence that lands while the activator of counters waits for room at
 /// the spawner, when `spawning`, or at the directory, reaches the
 /// activations at once: the one running a turn serves nothing queued
-/// behind it, which the grain's next activation serves.
+/// behind it, which the grain's next activation serves, and gets no reply,
+/// as it is saved only after the silo's claims lapsed.
 async fn fenced_while_the_activator_waits<H: Harness>(binding: H::Binding, spawning: bool) {
     let capacities = if spawning {
         (Capacity::ONE, Capacity::Unbounded)
@@ -10340,7 +10586,7 @@ async fn fenced_while_the_activator_waits<H: Harness>(binding: H::Binding, spawn
         succession.release()
     })
     .await;
-    assert_eq!(reply(running).await, Ok(()));
+    assert_eq!(reply(running).await, Err(CallError::NoReply));
     let mut served = Vec::new();
     for asked in surveyed {
         served.push(reply(asked).await);
@@ -12321,6 +12567,11 @@ macro_rules! conformance_tests {
             fenced_activations_serve_their_queue_within_the_window,
             fenced_activations_finish_their_reads_within_the_window,
             fenced_activations_stop_serving_at_the_deadline,
+            write_turns_saved_after_the_claims_lapsed_get_no_reply,
+            write_turns_cleared_after_the_claims_lapsed_get_no_reply,
+            write_turns_saved_within_the_fence_margin_are_answered,
+            fenced_activations_defer_no_more_turns,
+            drains_report_deferred_turns_saved_after_the_claims_lapsed,
             leftovers_reach_the_next_activation_on_another_silo,
             leftovers_given_up_while_cut_off_are_reported,
             senders_wait_out_the_fence_of_the_silo_holding_their_grain,

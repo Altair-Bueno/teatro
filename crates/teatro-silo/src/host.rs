@@ -824,8 +824,9 @@ pub struct Drained {
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
-    /// the save: those turns are lost, although their callers saw them
-    /// succeed.
+    /// the save, or a save or clear that would have covered them, or
+    /// answered it only after a fence's claims lapsed: those turns are
+    /// lost, or may be, although their callers saw them succeed.
     pub unsaved: usize,
 }
 
@@ -1007,8 +1008,8 @@ impl<S: Silo> Fencer<S> {
     /// Fence the silo, whose claims lapsed already, as the silo does when
     /// its lease ended: another silo may claim its grains now. Every
     /// activation of its virtual grains stops serving at once: it finishes
-    /// the write turn it is running, which cannot be interrupted and whose
-    /// save the store may refuse, and the reads it is running, whose
+    /// the write turn it is running, which cannot be interrupted and, if it
+    /// is saved or cleared, gets no reply, and the reads it is running, whose
     /// requests went to the grain already, saves the turns it deferred,
     /// and hands
     /// every request and one-way message still queued for it back to the
