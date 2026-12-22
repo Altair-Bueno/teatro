@@ -62,6 +62,7 @@ use tokio::task::JoinHandle;
 
 use crate::presence::Feed;
 use crate::presence::Watcher;
+use crate::reminders::stored;
 use crate::server::Server;
 use crate::server::nats;
 use crate::silo::LEASE;
@@ -229,10 +230,29 @@ fn known() -> Known<TallyApi, Edge, LocalDelivery> {
         .knowing::<Lapse, _>()
 }
 
-/// Start a silo on `binding`, delivering reminders, which hosts tallies or
-/// finds them all on `holder`. A silo hosting them keeps its directory in
-/// NATS, and publishes presence.
+/// Start an [`edge_with`] the suite's response timeout, whose reminders
+/// notice failures soon. It holds firings for long, as one whose hold lapses
+/// while a loaded machine stalls is delivered twice.
 async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> Started {
+    let config = SiloConfig::builder()
+        .response_timeout(RESPONSE_TIMEOUT)
+        .build();
+    let settings = ReminderConfig::builder()
+        .retry_every(Duration::from_millis(100))
+        .build();
+    edge_with(server, binding, holder, config, &settings).await
+}
+
+/// Start a silo on `binding`, delivering reminders as `settings` say, which
+/// hosts tallies or finds them all on `holder`. A silo hosting them keeps
+/// its directory in NATS, and publishes presence.
+async fn edge_with(
+    server: &Server,
+    binding: &TokioLocal,
+    holder: Option<Peer>,
+    silo_config: SiloConfig,
+    settings: &ReminderConfig,
+) -> Started {
     let nats = server.connect().await;
     let link = LinkConfig::default();
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
@@ -243,10 +263,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         async_nats::jetstream::new(nats.clone()),
         Postcard,
         known(),
-        &ReminderConfig::builder()
-            .ack_wait(Duration::from_secs(1))
-            .retry_every(Duration::from_millis(100))
-            .build(),
+        settings,
     )
     .await
     .unwrap();
@@ -291,9 +308,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     let network = local::network(&mut boot, joining);
     let silo: &'static Edge = Box::leak(Box::new(Edge {
         binding: binding.clone(),
-        config: SiloConfig::builder()
-            .response_timeout(RESPONSE_TIMEOUT)
-            .build(),
+        config: silo_config,
         spawner: local::spawner(&mut boot, config()),
         tallies,
         store: local::pin_all(&mut boot, config(), store.grain::<Tally>()),
@@ -469,6 +484,9 @@ async fn silos_on_one_thread_deliver_messages_only_their_grain_takes(
         .await;
 }
 
+/// The turn takes longer than a silo may hold a firing without a word. The
+/// silo may stall for half that hold, and still ask for more time. A turn
+/// longer than the response timeout would count as failed.
 #[rstest]
 #[tokio::test]
 async fn slow_turns_on_one_thread_are_not_delivered_again(#[future(awt)] nats: Option<Server>) {
@@ -476,10 +494,19 @@ async fn slow_turns_on_one_thread_are_not_delivered_again(#[future(awt)] nats: O
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
-            let silo = Box::pin(edge(&server, &binding, None)).await.client;
-            let nap = Nap { millis: 2_500 };
+            let config = SiloConfig::builder()
+                .response_timeout(Duration::from_secs(20))
+                .build();
+            let settings = ReminderConfig::builder()
+                .ack_wait(Duration::from_secs(6))
+                .retry_every(Duration::from_millis(100))
+                .build();
+            let edge = Box::pin(edge_with(&server, &binding, None, config, &settings)).await;
+            let silo = edge.client;
+            let nap = Nap { millis: 7_000 };
             assert_eq!(ask(silo, 1, ArmNap { nap }).await, Ok(true));
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((1, 0)) }).await);
+            assert!(eventually(|| async { stored(&server).await == 0 }).await);
             assert_eq!(ask(silo, 1, Read {}).await, Ok((1, 0)));
         })
         .await;

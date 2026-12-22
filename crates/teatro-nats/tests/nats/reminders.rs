@@ -87,7 +87,9 @@ async fn stream(server: &Server) -> jetstream::stream::Stream {
         .unwrap()
 }
 
-async fn stored(server: &Server) -> u64 {
+/// How many messages the stream of reminders holds: schedules, and firings
+/// not settled yet.
+pub(crate) async fn stored(server: &Server) -> u64 {
     stream(server)
         .await
         .get_info()

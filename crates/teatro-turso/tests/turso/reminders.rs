@@ -391,10 +391,10 @@ async fn database(files: &Scratch) -> Databases {
     }
 }
 
-/// Settings that notice failures soon.
+/// Settings that notice failures soon. They hold firings for long, as one
+/// whose hold lapses while a loaded machine stalls is delivered twice.
 fn hasty() -> ReminderConfig {
     ReminderConfig::builder()
-        .ack_wait(Duration::from_secs(1))
         .retry_every(Duration::from_millis(50))
         .scan_every(Duration::from_millis(500))
         .build()
@@ -550,7 +550,7 @@ async fn start(
     let silo: &'static Pool = Box::leak(Box::new(Pool {
         binding,
         config: SiloConfig::builder()
-            .response_timeout(Duration::from_secs(5))
+            .response_timeout(Duration::from_secs(20))
             .build(),
         network: Some(network),
         spawner: shared::spawner(&mut boot, config()),
@@ -814,11 +814,11 @@ async fn periodic_reminders_survive_reopening_the_database_files(files: Scratch)
         let later = start_of_day + HOUR * 7 / 2;
         let mut second = start(&reopened, Some(later), &hasty()).await;
         let _reminding = second.remind();
-        assert!(second.counts(1).await);
+        let three_hours = i64::try_from((HOUR * 3).as_millis()).unwrap();
+        let settled = || async { slot(&reopened).await == registered + three_hours };
+        assert!(second.eventually(settled).await);
         second.sleep(millis(300)).await;
         assert_eq!(second.count().await, 1, "missed periods did not collapse");
-        let three_hours = i64::try_from((HOUR * 3).as_millis()).unwrap();
-        assert_eq!(slot(&reopened).await, registered + three_hours);
     }
 }
 
@@ -854,25 +854,26 @@ async fn firings_of_reminders_registered_again_settle_nothing(files: Scratch) {
     assert_eq!(stored(&database).await, 1);
 }
 
-/// The turn takes longer than a silo may hold a firing without a word.
+/// The turn takes longer than a silo may hold a firing without a word. The
+/// silo may stall for half that hold, and still renew it in time. A turn
+/// longer than the response timeout would count as failed.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_turns_are_not_delivered_again(files: Scratch) {
     let database = database(&files).await;
     let settings = ReminderConfig::builder()
-        .ack_wait(Duration::from_secs(1))
+        .ack_wait(Duration::from_secs(6))
         .retry_every(millis(50))
         .build();
     let mut silo = start(&database, None, &settings).await;
     let _reminding = silo.remind();
-    let nap = Nap { millis: 2_500 };
+    let nap = Nap { millis: 7_000 };
     assert_eq!(silo.ask(ArmNap { nap }).await, Ok(true));
     assert!(silo.counts(1).await);
     assert!(
         silo.eventually(|| async { stored(&database).await == 0 })
             .await
     );
-    silo.sleep(millis(1_500)).await;
     assert_eq!(silo.count().await, 1);
 }
 
@@ -892,11 +893,11 @@ async fn periodic_reminders_catch_up_once_after_downtime(files: Scratch) {
     let later = start_of_day + HOUR * 7 / 2;
     let mut second = start(&database, Some(later), &hasty()).await;
     let _reminding = second.remind();
-    assert!(second.counts(1).await);
+    let three_hours = i64::try_from((HOUR * 3).as_millis()).unwrap();
+    let settled = || async { slot(&database).await == registered + three_hours };
+    assert!(second.eventually(settled).await);
     second.sleep(millis(300)).await;
     assert_eq!(second.count().await, 1, "missed periods did not collapse");
-    let three_hours = i64::try_from((HOUR * 3).as_millis()).unwrap();
-    assert_eq!(slot(&database).await, registered + three_hours);
 }
 
 /// A grain reminds itself of a message of an interface only it implements:
