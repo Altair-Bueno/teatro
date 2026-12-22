@@ -12,4 +12,5 @@ extern crate alloc;
 mod border;
 mod http;
 mod plugs;
+mod reports;
 mod silo;

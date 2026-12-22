@@ -740,44 +740,39 @@ async fn a_session_that_leaves_ends_its_authentication() {
     );
 }
 
+/// The plug's answer and what ends the session are both queued before any
+/// task runs. The shard then ends and reopens the session in one go, before
+/// the task that asked the plug reads the answer and reports it.
 #[tokio::test(start_paused = true)]
 async fn a_late_answer_does_not_open_a_session_opened_again() {
-    let first_ticket = 1;
-    let (border, mut questions) = steered(crowded(1));
-    let opened = border.post("s", Some("bob"), call(7, &Get)).await;
-    let _unanswered = questions.recv().await.unwrap();
-    border.authenticated("s", first_ticket, alice()).await;
-    assert_eq!(
-        recv(opened).await,
-        Some(replied(&0_u32)),
-        "the first session of a shard has another ticket, so what follows shows nothing"
-    );
-
     for evict in [true, false] {
         let (border, mut questions) = steered(crowded(1));
-        let left = border.post("s", Some("bob"), call(7, &Get)).await;
-        let _unanswered = questions.recv().await.unwrap();
-        if evict {
-            tokio::time::advance(YIELDS_AFTER).await;
-            let other = border.post("o", Some("bob"), call(7, &Get)).await;
-            assert_eq!(recv(left).await, Some(refused(Refusal::Busy)));
-            let _unanswered = questions.recv().await.unwrap();
+        let get = || call(7, &Get);
+        let left = border.post("s", Some("bob"), get()).await;
+        let (_, late) = questions.recv().await.unwrap();
+        tokio::time::advance(YIELDS_AFTER).await;
+        assert!(late.send(Ok(alice())).is_ok());
+        let refusal = if evict {
+            let _other = border.post("o", Some("bob"), get()).await;
             border.close("o").await;
-            assert_eq!(recv(other).await, Some(refused(Refusal::Closed)));
+            Refusal::Busy
         } else {
             border.close("s").await;
-            assert_eq!(recv(left).await, Some(refused(Refusal::Closed)));
+            Refusal::Closed
+        };
+        let mut again = border.post("s", Some("bob"), get()).await;
+        assert_eq!(recv(left).await, Some(refused(refusal)));
+        let mut asked = questions.recv().await.unwrap();
+        if evict {
+            asked = questions.recv().await.unwrap();
         }
-        let mut again = border.post("s", Some("bob"), call(7, &Get)).await;
-        let (_, answer) = questions.recv().await.unwrap();
-        border.authenticated("s", first_ticket, alice()).await;
         assert_eq!(
             border.refresh("s", "alice").await,
             Some(refused(Refusal::Closed)),
             "a late answer opened the session"
         );
         assert!(again.try_recv().is_err(), "a late answer was acted on");
-        assert!(answer.send(Ok(alice())).is_ok());
+        assert!(asked.1.send(Ok(alice())).is_ok());
         assert_eq!(recv(again).await, Some(replied(&0_u32)));
     }
 }

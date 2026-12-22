@@ -101,13 +101,7 @@ pub trait SessionsApi<K: Channels> {
     fn close(_: Close);
     #[accepts]
     #[local]
-    fn authenticated(_: Authenticated);
-    #[accepts]
-    #[local]
-    fn decided(_: Decided);
-    #[accepts]
-    #[local]
-    fn settled(_: Settled);
+    fn reported(_: Reported);
 }
 
 /// A frame from a peer outside the domain, for its session. The session
@@ -192,53 +186,63 @@ impl Message for Close {
     type Reply = ();
 }
 
-/// What the authentication plug answered for a session; sent by the
-/// shard's own task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Authenticated {
-    /// The session.
-    pub session: SessionKey,
-    /// Which request of the session this answers.
-    pub ticket: u64,
-    /// The subject, or `None` when the plug refused or did not answer.
-    pub subject: Option<Subject>,
-}
+/// Wakes a shard to read what its own tasks reported, such as the answer of
+/// a plug. The shard reads that on every turn, so one that is lost or sent
+/// by anyone else changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reported;
 
-impl Message for Authenticated {
-    const NAME: &'static str = "teatro.router.sessions.authenticated";
+impl Message for Reported {
+    const NAME: &'static str = "teatro.router.sessions.reported";
     type Reply = ();
 }
 
-/// What the authorisation plug decided for a session; sent by the shard's
-/// own task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Decided {
-    /// The session.
-    pub session: SessionKey,
-    /// Which request of the session this answers.
-    pub ticket: u64,
-    /// The decision: [`Decision::Deny`] when the plug did not answer.
-    pub decision: Decision,
+/// What a task a shard spawned found out, queued on the shard's own
+/// channel, which no full mailbox can keep it from.
+enum Report {
+    /// The authentication plug answered request `ticket` of `session`:
+    /// `None` when it refused or did not answer.
+    Authenticated {
+        session: SessionKey,
+        ticket: u64,
+        subject: Option<Subject>,
+    },
+    /// The authorisation plug decided request `ticket` of `session`:
+    /// [`Decision::Deny`] when it did not answer.
+    Decided {
+        session: SessionKey,
+        ticket: u64,
+        decision: Decision,
+    },
+    /// The message `session` admitted as `call` was answered.
+    Settled { session: SessionKey, call: u64 },
 }
 
-impl Message for Decided {
-    const NAME: &'static str = "teatro.router.sessions.decided";
-    type Reply = ();
+/// Takes the report of one task to the shard that spawned it.
+struct Reporter<S: Silo> {
+    silo: &'static S,
+    shard: GrainId<SessionsApi<ChannelsOf<S>>>,
+    reports: <ChannelsOf<S> as Channels>::Sender<Report>,
 }
 
-/// A message a session admitted was answered; sent by the shard's own
-/// task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Settled {
-    /// The session.
-    pub session: SessionKey,
-    /// The id the shard minted for the message.
-    pub call: u64,
-}
-
-impl Message for Settled {
-    const NAME: &'static str = "teatro.router.sessions.settled";
-    type Reply = ();
+impl<S: Border> Reporter<S> {
+    /// Queue `report`, then wake the shard to read it. A wake-up that finds
+    /// the mailbox full may be lost: what fills the mailbox was taken from
+    /// it after `report` was queued, so its turn reads `report`. Only if
+    /// every message there expired, which takes no turn, does `report` wait
+    /// for the next one that comes.
+    async fn report(self, report: Report) {
+        let Self {
+            silo,
+            shard,
+            reports,
+        } = self;
+        if ChannelsOf::<S>::try_send(&reports, report).is_err() {
+            return;
+        }
+        drop(reports);
+        let _shard_busy = silo.tell(shard, Reported).await;
+    }
 }
 
 /// A silo that can be a border: it spawns `Send` tasks and reaches the
@@ -249,9 +253,7 @@ pub trait Border:
     Silo<Binding: Spawn + Binding<Sleep: Send>>
     + Reach<AuthenticateApi, Authenticate>
     + Reach<AuthorizeApi, Decide>
-    + Reach<SessionsApi<ChannelsOf<Self>>, Authenticated>
-    + Reach<SessionsApi<ChannelsOf<Self>>, Decided>
-    + Reach<SessionsApi<ChannelsOf<Self>>, Settled>
+    + Reach<SessionsApi<ChannelsOf<Self>>, Reported>
 {
 }
 
@@ -259,9 +261,7 @@ impl<S> Border for S where
     S: Silo<Binding: Spawn + Binding<Sleep: Send>>
         + Reach<AuthenticateApi, Authenticate>
         + Reach<AuthorizeApi, Decide>
-        + Reach<SessionsApi<ChannelsOf<S>>, Authenticated>
-        + Reach<SessionsApi<ChannelsOf<S>>, Decided>
-        + Reach<SessionsApi<ChannelsOf<S>>, Settled>
+        + Reach<SessionsApi<ChannelsOf<S>>, Reported>
 {
 }
 
@@ -428,6 +428,10 @@ fn room(capacity: Capacity, used: usize) -> bool {
 /// task that waits for the authentication plug, though not the query the
 /// plug took: see [`AuthenticateApi`].
 ///
+/// The tasks a shard spawns report on a channel of its own, which every turn
+/// reads before its message. So the shard's mailbox may be bounded: a full
+/// one loses no answer of a plug and no place of an answered message.
+///
 /// The credentials of a session expire on its shard's turns, not by a
 /// timer: no frame enters without a turn, which checks them first.
 #[derive(Dispatch)]
@@ -439,6 +443,11 @@ pub struct Sessions<S: Silo> {
     open: HashMap<SessionKey, Session<ChannelsOf<S>>>,
     /// The last ticket or call id the shard minted.
     minted: u64,
+    /// Cloned into the tasks the shard spawns, to report on.
+    reports: <ChannelsOf<S> as Channels>::Sender<Report>,
+    /// What those tasks reported since the last turn: no more than ran at
+    /// once, each reporting once.
+    reported: <ChannelsOf<S> as Channels>::Receiver<Report>,
     /// When the shard next drops idle and closed sessions, on the binding's
     /// clock.
     sweep: Duration,
@@ -465,12 +474,15 @@ impl<S: Silo> Sessions<S> {
     /// A shard with `config`, proxying what `exports` lists.
     #[must_use]
     pub fn new(config: RouterConfig, exports: Arc<Exports<S>>) -> Self {
+        let (reports, reported) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         Self {
             config,
             exports,
             opening: HashMap::new(),
             open: HashMap::new(),
             minted: 0,
+            reports,
+            reported,
             sweep: Duration::ZERO,
         }
     }
@@ -517,6 +529,7 @@ struct Turn<'a, S: Border> {
 impl<S: Border> Turn<'_, S>
 where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send,
+    <ChannelsOf<S> as Channels>::Sender<Report>: Send,
     <ChannelsOf<S> as Channels>::Sender<Infallible>: Send,
     <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
 {
@@ -524,8 +537,31 @@ where
         self.silo.binding().spawn(task).is_ok()
     }
 
-    fn me(&self) -> GrainId<SessionsApi<ChannelsOf<S>>> {
-        GrainId::new(self.key)
+    fn reporter(&self) -> Reporter<S> {
+        Reporter {
+            silo: self.silo,
+            shard: GrainId::new(self.key),
+            reports: self.shard.reports.clone(),
+        }
+    }
+
+    /// Act on everything the shard's tasks reported since the last turn.
+    fn absorb(&mut self) {
+        while let Some(report) = ChannelsOf::<S>::try_recv(&mut self.shard.reported) {
+            match report {
+                Report::Authenticated {
+                    session,
+                    ticket,
+                    subject,
+                } => self.authenticated(&session, ticket, subject),
+                Report::Decided {
+                    session,
+                    ticket,
+                    decision,
+                } => self.decided(&session, ticket, decision),
+                Report::Settled { session, call } => self.settled(&session, call),
+            }
+        }
     }
 
     /// Drop idle and closed sessions, if the period passed.
@@ -657,14 +693,15 @@ where
     }
 
     /// Ask the authentication plug about `credentials` for `session`, and
-    /// tell this shard its answer.
+    /// report its answer to this shard.
     fn authenticate(
         &self,
         session: SessionKey,
         ticket: u64,
         credentials: Credentials,
     ) -> impl Future<Output = ()> + Send + use<S> {
-        let (silo, me, timeout) = (self.silo, self.me(), self.shard.config.plug_timeout);
+        let (silo, reporter) = (self.silo, self.reporter());
+        let timeout = self.shard.config.plug_timeout;
         let max = self.shard.config.max_identity_len;
         async move {
             let asked = silo.ask(GrainId::new(()), Authenticate { credentials });
@@ -673,16 +710,12 @@ where
                 .and_then(Result::ok)
                 .and_then(Result::ok)
                 .filter(|subject| subject.identity.0.len() <= max);
-            let _shard_gone = silo
-                .tell(
-                    me,
-                    Authenticated {
-                        session,
-                        ticket,
-                        subject,
-                    },
-                )
-                .await;
+            let report = Report::Authenticated {
+                session,
+                ticket,
+                subject,
+            };
+            reporter.report(report).await;
         }
     }
 
@@ -711,20 +744,15 @@ where
         }
     }
 
-    fn authenticated(&mut self, msg: Authenticated) {
-        let Authenticated {
-            session: key,
-            ticket,
-            subject,
-        } = msg;
+    fn authenticated(&mut self, key: &SessionKey, ticket: u64, subject: Option<Subject>) {
         let now = self.now;
         if let Entry::Occupied(opening) = self.shard.opening.entry(key.clone())
             && opening.get().ticket == ticket
         {
             let opening = opening.remove();
-            return self.opened(&key, opening, subject);
+            return self.opened(key, opening, subject);
         }
-        let Some(session) = self.live(&key) else {
+        let Some(session) = self.live(key) else {
             return;
         };
         let Some((extends, answer)) = session.refreshing.remove(&ticket) else {
@@ -760,7 +788,7 @@ where
         waiting.extend(session.asking.drain().map(|(_, (_, held))| held));
         let _peer_gone = ChannelsOf::<S>::try_send(&answer, Answer::Taken);
         for held in waiting {
-            self.admit(&key, held);
+            self.admit(key, held);
         }
     }
 
@@ -784,11 +812,7 @@ where
         session.refreshing.insert(ticket, (extends, answer));
         let asking = self.authenticate(key.clone(), ticket, credentials);
         if !self.spawn(Box::pin(asking)) {
-            self.authenticated(Authenticated {
-                session: key,
-                ticket,
-                subject: None,
-            });
+            self.authenticated(&key, ticket, None);
         }
     }
 
@@ -886,7 +910,8 @@ where
         action: Action,
         context: Context,
     ) {
-        let (silo, me, timeout) = (self.silo, self.me(), self.shard.config.plug_timeout);
+        let (silo, reporter) = (self.silo, self.reporter());
+        let timeout = self.shard.config.plug_timeout;
         let key = session.clone();
         let task = async move {
             let asked = silo.ask(
@@ -902,38 +927,25 @@ where
                 .await
                 .and_then(Result::ok)
                 .unwrap_or(Decision::Deny);
-            let _shard_gone = silo
-                .tell(
-                    me,
-                    Decided {
-                        session,
-                        ticket,
-                        decision,
-                    },
-                )
-                .await;
+            let report = Report::Decided {
+                session,
+                ticket,
+                decision,
+            };
+            reporter.report(report).await;
         };
         if !self.spawn(Box::pin(task)) {
-            self.decided(Decided {
-                session: key,
-                ticket,
-                decision: Decision::Deny,
-            });
+            self.decided(&key, ticket, Decision::Deny);
         }
     }
 
-    fn decided(&mut self, msg: Decided) {
-        let Decided {
-            session: key,
-            ticket,
-            decision,
-        } = msg;
+    fn decided(&mut self, key: &SessionKey, ticket: u64, decision: Decision) {
         let per_message = self.shard.config.per_message_decisions;
-        let Some(session) = self.live(&key) else {
+        let Some(session) = self.live(key) else {
             return;
         };
         if let Some((used, held)) = session.asking.remove(&ticket) {
-            return self.apply(&key, used, &decision, held);
+            return self.apply(key, used, &decision, held);
         }
         let Some(used) = session
             .decisions
@@ -962,7 +974,7 @@ where
             return;
         };
         for held in held {
-            self.admit(&key, held);
+            self.admit(key, held);
         }
     }
 
@@ -1001,20 +1013,12 @@ where
             return held.answer(Answer::Refused(Refusal::Denied));
         };
         session.pending.insert(call);
-        let (silo, me, session_key) = (self.silo, self.me(), key.clone());
+        let (reporter, session) = (self.reporter(), key.clone());
         let Held { answer, .. } = held;
         let task = async move {
             let answered = proxied.await;
             let _peer_gone = ChannelsOf::<S>::try_send(&answer, answered);
-            let _shard_gone = silo
-                .tell(
-                    me,
-                    Settled {
-                        session: session_key,
-                        call,
-                    },
-                )
-                .await;
+            reporter.report(Report::Settled { session, call }).await;
         };
         if !self.spawn(Box::pin(task))
             && let Some(session) = self.shard.open.get_mut(key)
@@ -1023,20 +1027,22 @@ where
         }
     }
 
-    fn settled(&mut self, msg: &Settled) {
-        if let Some(session) = self.shard.open.get_mut(&msg.session) {
-            session.pending.remove(&msg.call);
+    fn settled(&mut self, key: &SessionKey, call: u64) {
+        if let Some(session) = self.shard.open.get_mut(key) {
+            session.pending.remove(&call);
         }
     }
 }
 
 macro_rules! handle {
-    ($($message:ident$(<$k:ident>)? => |$turn:ident, $msg:ident| $body:expr;)*) => {
+    ($($message:ident$(<$k:ident>)? => |$turn:ident, $msg:ident| $body:block)*) => {
         $(
             impl<S> Handle<$message$(<$k<S>>)?, Cx<S, SessionsApi<ChannelsOf<S>>>> for Sessions<S>
             where
                 S: Border,
                 <ChannelsOf<S> as Channels>::Sender<Answer>: Send,
+                <ChannelsOf<S> as Channels>::Sender<Report>: Send,
+                <ChannelsOf<S> as Channels>::Receiver<Report>: Send,
                 <ChannelsOf<S> as Channels>::Sender<Infallible>: Send,
                 <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
             {
@@ -1052,7 +1058,8 @@ macro_rules! handle {
                         key: *cx.id().key(),
                         now: silo.binding().now(),
                     };
-                    $body;
+                    $turn.absorb();
+                    $body
                     ready(Ok(()))
                 }
             }
@@ -1061,10 +1068,8 @@ macro_rules! handle {
 }
 
 handle! {
-    Inbound<ChannelsOf> => |turn, msg| turn.inbound(msg);
-    Refresh<ChannelsOf> => |turn, msg| turn.refresh(msg);
-    Close => |turn, msg| turn.close(&msg);
-    Authenticated => |turn, msg| turn.authenticated(msg);
-    Decided => |turn, msg| turn.decided(msg);
-    Settled => |turn, msg| turn.settled(&msg);
+    Inbound<ChannelsOf> => |turn, msg| { turn.inbound(msg); }
+    Refresh<ChannelsOf> => |turn, msg| { turn.refresh(msg); }
+    Close => |turn, msg| { turn.close(&msg); }
+    Reported => |turn, _woken| {}
 }

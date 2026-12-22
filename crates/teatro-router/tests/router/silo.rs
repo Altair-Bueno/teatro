@@ -4,6 +4,7 @@
 use alloc::sync::Arc;
 use core::convert::Infallible;
 use core::future::Future;
+use core::pin::Pin;
 use core::time::Duration;
 use std::collections::HashMap;
 
@@ -21,6 +22,9 @@ use teatro::Message;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::runtime::Also;
+use teatro::runtime::Codec;
+use teatro::runtime::Decode;
+use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Continuation;
@@ -30,7 +34,6 @@ use teatro::system::Kind;
 use teatro::system::SpawnApi;
 use teatro_router::Answer;
 use teatro_router::AuthenticateApi;
-use teatro_router::Authenticated;
 use teatro_router::AuthorizeApi;
 use teatro_router::Close;
 use teatro_router::Credentials;
@@ -41,10 +44,9 @@ use teatro_router::Refresh;
 use teatro_router::RouterConfig;
 use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
-use teatro_router::Subject;
 use teatro_router::sessions;
 use teatro_router::shard_of;
-use teatro_silo::Binding as _;
+use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -55,12 +57,14 @@ use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::Spawn;
 use teatro_silo::Standalone;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioChannels;
 use tokio::runtime::Handle as Runtime;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
 /// Counters inside the domain, one per key.
 #[teatro::interface(
@@ -151,13 +155,88 @@ impl<C: Activation<Interface = CounterApi> + Send> Handle<Reset, C> for Counters
     }
 }
 
+/// A wait on a clock that stands still: it lapses when the test says so.
+pub(crate) struct Wait {
+    /// For how long the border meant to wait.
+    pub(crate) wanted: Duration,
+    lapse: oneshot::Sender<()>,
+    dropped: oneshot::Receiver<Infallible>,
+}
+
+impl Wait {
+    /// Whether the border no longer waits, as when what it waited for came
+    /// first.
+    pub(crate) fn is_over(&mut self) -> bool {
+        self.dropped.try_recv() == Err(oneshot::error::TryRecvError::Closed)
+    }
+
+    /// Wait until the border no longer does.
+    pub(crate) async fn over(self) {
+        let _dropped = self.dropped.await;
+    }
+
+    /// Let the time pass, and wait until the border noticed.
+    pub(crate) async fn lapse(self) {
+        assert!(self.lapse.send(()).is_ok(), "the border waits no longer");
+        let _dropped = self.dropped.await;
+    }
+}
+
+/// The tokio binding, on the runtime's clock, or on one that stands still
+/// and hands every wait to the test.
+pub(crate) struct Timed {
+    tokio: Tokio,
+    still: Option<mpsc::UnboundedSender<Wait>>,
+}
+
+impl Binding for Timed {
+    type Channels = TokioChannels;
+    type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    fn now(&self) -> Duration {
+        match &self.still {
+            Some(_) => Duration::ZERO,
+            None => self.tokio.now(),
+        }
+    }
+
+    fn sleep(&self, duration: Duration) -> Self::Sleep {
+        let Some(waits) = &self.still else {
+            return Box::pin(self.tokio.sleep(duration));
+        };
+        let (lapse, lapsed) = oneshot::channel();
+        let (waiting, dropped) = oneshot::channel();
+        let _test_gone = waits.send(Wait {
+            wanted: duration,
+            lapse,
+            dropped,
+        });
+        Box::pin(async move {
+            let _waiting: oneshot::Sender<Infallible> = waiting;
+            if lapsed.await.is_err() {
+                core::future::pending::<()>().await;
+            }
+        })
+    }
+}
+
+impl Spawn for Timed {
+    fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
+        Spawn::spawn(&self.tokio, task)
+    }
+
+    fn offer(&self, task: SendTask) -> impl Future<Output = Result<(), SendTask>> + Send {
+        self.tokio.offer(task)
+    }
+}
+
 /// The time on the border's wall clock when its binding started: a fixed
 /// instant, so tokens can be minted for it.
 pub(crate) const EPOCH: Duration = Duration::from_hours(500_000);
 
 /// A border silo of the domain.
 pub(crate) struct Edge {
-    binding: Tokio,
+    binding: Timed,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     counters: Host<CounterApi, Self>,
@@ -169,10 +248,10 @@ pub(crate) struct Edge {
 }
 
 impl Silo for Edge {
-    type Binding = Tokio;
+    type Binding = Timed;
     type Cluster = Standalone;
 
-    fn binding(&self) -> &Tokio {
+    fn binding(&self) -> &Timed {
         &self.binding
     }
 
@@ -222,6 +301,40 @@ route!(
     AuthorizeApi => authorize,
     SessionsApi<TokioChannels> => sessions,
 );
+
+/// Holds the turn of a shard; dropping it lets the turn go on.
+pub(crate) type Stall = std::sync::mpsc::Sender<Infallible>;
+
+/// A codec that blocks whoever decodes a [`Reset`] until the test, which it
+/// hands a [`Stall`], lets go of that. A shard decodes what it proxies in
+/// its own turn.
+#[derive(Debug, Clone)]
+struct Stalling(mpsc::UnboundedSender<Stall>);
+
+impl Codec for Stalling {
+    type Error = <Postcard as Codec>::Error;
+}
+
+impl Decode<u32> for Stalling {
+    fn decode(&self, bytes: &[u8]) -> Result<u32, Self::Error> {
+        Postcard.decode(bytes)
+    }
+}
+
+impl Decode<Reset> for Stalling {
+    fn decode(&self, bytes: &[u8]) -> Result<Reset, Self::Error> {
+        let (stall, stalled) = std::sync::mpsc::channel();
+        let _test_gone = self.0.send(stall);
+        let _let_go = stalled.recv();
+        Postcard.decode(bytes)
+    }
+}
+
+impl Encode<()> for Stalling {
+    fn encode(&self, value: &(), buf: &mut [u8]) -> Result<usize, Self::Error> {
+        Postcard.encode(value, buf)
+    }
+}
 
 /// What the border exports: calls of `add`, `get` and `hold` and one-way
 /// `add`, never `reset`.
@@ -293,6 +406,16 @@ impl Started {
 
     /// Refresh the session `session` with `token`.
     pub(crate) async fn refresh(&self, session: &str, token: &str) -> Option<Answer> {
+        let answered = self.post_refresh(session, token).await;
+        recv(answered).await
+    }
+
+    /// [`refresh`](Self::refresh), without waiting for the answer.
+    pub(crate) async fn post_refresh(
+        &self,
+        session: &str,
+        token: &str,
+    ) -> <TokioChannels as Channels>::Receiver<Answer> {
         let (answer, answered) = TokioChannels::channel(Capacity::ONE);
         let session = SessionKey(session.as_bytes().to_vec());
         let shard = shard_of(&session, self.silo.router.session_shards);
@@ -306,7 +429,7 @@ impl Started {
             .post(&GrainId::<SessionsApi<TokioChannels>>::new(shard), refresh)
             .await;
         assert!(posted.is_ok(), "the shard took no refresh");
-        recv(answered).await
+        answered
     }
 
     /// Close the session `session`.
@@ -320,22 +443,6 @@ impl Started {
             )
             .await;
         assert!(posted.is_ok(), "the shard took no close");
-    }
-
-    /// Tell the shard of `session` that its request `ticket` established
-    /// `subject`, as the shard's own task does.
-    pub(crate) async fn authenticated(&self, session: &str, ticket: u64, subject: Subject) {
-        let session = SessionKey(session.as_bytes().to_vec());
-        let shard = shard_of(&session, self.silo.router.session_shards);
-        let answer = Authenticated {
-            session,
-            ticket,
-            subject: Some(subject),
-        };
-        let posted = Client::new(self.silo)
-            .post(&GrainId::<SessionsApi<TokioChannels>>::new(shard), answer)
-            .await;
-        assert!(posted.is_ok(), "the shard took no answer");
     }
 }
 
@@ -361,6 +468,55 @@ pub(crate) fn start_with(
     hosted: HostConfig,
     plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
 ) -> Started {
+    let hosting = Hosting {
+        counters: hosted,
+        shards: HostConfig::default(),
+        still: None,
+    };
+    start_on(router, hosting, exports(), plugs)
+}
+
+/// What a test steers of a border whose clock stands still.
+pub(crate) struct Steering {
+    /// Every wait of the border.
+    pub(crate) waits: mpsc::UnboundedReceiver<Wait>,
+    /// A [`Stall`] for every `reset` a shard decodes.
+    pub(crate) stalls: mpsc::UnboundedReceiver<Stall>,
+}
+
+/// [`start`], with the shards hosted with `hosted`, on a clock that stands
+/// still, and exporting `reset` in a codec that stalls the shard's turn.
+pub(crate) fn start_still(
+    router: RouterConfig,
+    hosted: HostConfig,
+    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+) -> (Started, Steering) {
+    let (wait, waits) = mpsc::unbounded_channel();
+    let (stall, stalls) = mpsc::unbounded_channel();
+    let hosting = Hosting {
+        counters: HostConfig::default(),
+        shards: hosted,
+        still: Some(wait),
+    };
+    let exports = exports().call::<CounterApi, Reset, _>(Stalling(stall));
+    let border = start_on(router, hosting, exports, plugs);
+    (border, Steering { waits, stalls })
+}
+
+/// How a border hosts its grains, and on which clock.
+struct Hosting {
+    counters: HostConfig,
+    shards: HostConfig,
+    /// Where the waits go when the clock stands still.
+    still: Option<mpsc::UnboundedSender<Wait>>,
+}
+
+fn start_on(
+    router: RouterConfig,
+    hosting: Hosting,
+    exports: Exports<Edge>,
+    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+) -> Started {
     let (seen, seen_rx) = mpsc::unbounded_channel();
     let (gate, gate_rx) = mpsc::unbounded_channel();
     let mut boot = Boot::new();
@@ -369,16 +525,19 @@ pub(crate) fn start_with(
         seen,
         gate: gate_rx,
     };
-    let exports = Arc::new(exports());
+    let exports = Arc::new(exports);
     let (authenticate, authorize) = plugs(&mut boot);
     let silo = Box::leak(Box::new(Edge {
-        binding: Tokio::new(Runtime::current()),
+        binding: Timed {
+            tokio: Tokio::new(Runtime::current()),
+            still: hosting.still,
+        },
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
-        counters: shared::pin_all(&mut boot, hosted, counters),
+        counters: shared::pin_all(&mut boot, hosting.counters, counters),
         authenticate,
         authorize,
-        sessions: shared::pin(&mut boot, HostConfig::default(), sessions(router, &exports)),
+        sessions: shared::pin(&mut boot, hosting.shards, sessions(router, &exports)),
         router,
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
