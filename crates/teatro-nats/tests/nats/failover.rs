@@ -224,12 +224,8 @@ async fn ledger(server: &Server) -> jetstream::stream::Stream {
 
 /// The last record at `subject` of the directory in NATS, if there is one.
 /// Fails the test when NATS does not tell.
-async fn last(server: &Server, subject: &str) -> Option<StreamMessage> {
-    let asked = ledger(server)
-        .await
-        .get_last_raw_message_by_subject(subject)
-        .await;
-    match asked {
+async fn last(ledger: &jetstream::stream::Stream, subject: &str) -> Option<StreamMessage> {
+    match ledger.get_last_raw_message_by_subject(subject).await {
         Ok(last) => Some(last),
         Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => None,
         Err(error) => panic!("NATS did not tell what is at {subject}: {error}"),
@@ -239,7 +235,8 @@ async fn last(server: &Server, subject: &str) -> Option<StreamMessage> {
 /// Whether the record at `subject` of the directory in NATS stands: it was
 /// neither erased nor did it expire.
 async fn standing(server: &Server, subject: &str) -> bool {
-    last(server, subject).await.is_some_and(|last| {
+    let ledger = ledger(server).await;
+    last(&ledger, subject).await.is_some_and(|last| {
         ["KV-Operation", "Nats-Marker-Reason"]
             .iter()
             .all(|header| last.headers.get(*header).is_none())
@@ -266,7 +263,7 @@ async fn hold(server: &Server, shares: &Shares, key: u32, dead: &Peer) -> Option
         }
         Shares::Nats(_) => {
             let claim = format!("teatro.directory.claim.{interface:016x}.k{key}");
-            let claim = last(server, &claim).await?;
+            let claim = last(&ledger(server).await, &claim).await?;
             let (session, peer) = claim.payload.split_first_chunk::<8>()?;
             let session = format!(
                 "teatro.directory.session.{:016x}",
@@ -461,12 +458,12 @@ async fn silos_cut_off_from_nats_fence_before_their_claims_lapse(
     assert!(eventually(|| async { ask(other.client, 9, bump(1)).await == Ok(2) }).await);
 }
 
-/// Whether the only session in the directory ended.
+/// Whether the record at `session` of the directory in NATS expired. Fails
+/// the test when NATS does not tell.
 async fn session_ended(ledger: &jetstream::stream::Stream, session: &str) -> bool {
-    match ledger.get_last_raw_message_by_subject(session).await {
-        Ok(last) => last.headers.get("Nats-Marker-Reason").is_some(),
-        Err(_) => true,
-    }
+    last(ledger, session)
+        .await
+        .is_none_or(|last| last.headers.get("Nats-Marker-Reason").is_some())
 }
 
 /// A silo whose NATS hangs, rather than being gone, stops serving its grains
@@ -503,10 +500,7 @@ async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
     let way = server.detour().await;
     let hung = Box::pin(start_on(connect(way.address()).await, hasty())).await;
     assert!(eventually(|| async { ask(hung.client, 9, bump(1)).await.is_ok() }).await);
-    let ledger = jetstream::new(server.connect().await)
-        .get_stream("teatro-directory")
-        .await
-        .unwrap();
+    let ledger = ledger(&server).await;
     let sessions: Vec<String> = ledger
         .info_with_subjects("teatro.directory.session.>")
         .await
