@@ -77,7 +77,7 @@ Each ends at its deadline at the latest. Later messages stay with their senders,
 - **Replies and `Moved` notices** are neither counted nor held up: they must not wait behind requests, so they need a way into the ingress of their own.
 - **The link keeps reading.**
 
-Offers of many full grains can use the limit up, and then idle grains of that silo are refused calls as well. That is meant: the silo is full then, and not only a grain of it. The offers of one full grain never do it, as long as the limit is above `W` times the number of sending silos; the outcomes that wait for it and the calls sent on to it have no such bound.
+Offers of many full grains can use the limit up, and then idle grains of that silo are refused calls as well. That is meant: the silo is full then, and not only a grain of it. The offers of one full grain never do it, as long as the limit is above `W` times the number of sending silos; the outcomes that wait for it have no such bound, nor have the messages for it that wait at a silo that sent them on, whose ingress they fill.
 
 ## What senders hear
 
