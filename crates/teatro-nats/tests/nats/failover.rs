@@ -251,7 +251,7 @@ async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, 
     tokio::task::spawn_blocking(|| dying.join().unwrap())
         .await
         .unwrap();
-    let Some(hold) = hold(server, &shares(), survivor, key, dead).await else {
+    let Some(hold) = hold(server, &shares(), survivor, key, dead.clone()).await else {
         assert!(
             born.elapsed() >= cluster().lease,
             "the silo let go of tally {key} {:?} after it started",
