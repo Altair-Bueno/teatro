@@ -31,6 +31,7 @@ use teatro_silo::CallsApi;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
+use teatro_silo::Declined;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
 use teatro_silo::ReplyReceiver;
@@ -120,18 +121,29 @@ struct Reach {
 /// answers a call only once it has its reply, and brings the reply with that
 /// answer. The link hands it to its silo, as one from that border. It takes
 /// nothing but a reply, or that there is none, to the very call it sent: the
-/// border may be hostile too. A call to a border thus keeps its place among
-/// those on their way to it
-/// ([`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight))
-/// until it is answered, or the message's time to live
-/// ([`Message::TTL`](teatro::Message::TTL)) ran out, or, if it has none, the
-/// silo's [`response_timeout`](teatro_silo::SiloConfig::response_timeout). A
-/// one-way message without a time to live, which one with an outcome is too,
-/// has no such limit: a border that never answers one keeps its place for
-/// ever, and holds up the messages to that border.
+/// border may be hostile too. A call takes no place among those on their way
+/// to a border, which
+/// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight) bounds
+/// for one-way messages only. Its request ends once the message's time to
+/// live ([`Message::TTL`](teatro::Message::TTL)) ran out, or, if it has
+/// none, the silo's
+/// [`response_timeout`](teatro_silo::SiloConfig::response_timeout): without
+/// that limit, each unanswered call would keep its task and stream for ever.
+/// A one-way message keeps its place until it is answered or its time to
+/// live ran out. One without a time to live has no such limit: a border that
+/// never answers it keeps its place for ever, and holds up the messages to
+/// that border.
 ///
 /// The outcome of a [`call_into`](teatro::LocalCallInto) comes the same way,
-/// and goes to the grain that the frame named, whatever the border says.
+/// and goes to the grain that the frame named, whatever the border says. The
+/// request of such a message has no limit even when the message has a time to
+/// live, which bounds its wait inside the border, while the outcome comes
+/// once the grain made it: a border that never answers holds its place. A
+/// connection that breaks, or a status that is not the router's, ends without
+/// an outcome: the grain hears nothing, and the
+/// [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
+/// message. An outcome that arrives while this silo is fenced or draining is
+/// sent to the grain again, as one from a member is.
 ///
 /// A reply from a border is input from outside the cluster. So decoding the
 /// reply types of the messages sent through one must not panic, whatever the
@@ -284,7 +296,8 @@ struct Departure {
 
 impl Departure {
     /// Deliver the frame, and tell what came of it. A call without a time to
-    /// live waits for its answer no longer than `patience`.
+    /// live waits for its answer no longer than `patience`, and a message
+    /// with an outcome as long as the peer takes.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         target = "teatro::cluster",
         level = "debug",
@@ -459,7 +472,17 @@ where
                     return;
                 };
                 let header = reply.header;
-                if silo.receive_method(to.clone(), reply).await.is_err() {
+                if matches!(header.kind, Kind::Outcome | Kind::NoOutcome) {
+                    // For a grain of this silo, which is sent it again as a
+                    // peer would: no time passed since it got here.
+                    if let Err(declined) = silo.receive_method(to.clone(), reply.clone()).await {
+                        let fate = match declined {
+                            Declined::Fenced(lapse_in) => Fate::Fenced(lapse_in),
+                            Declined::Busy => Fate::Declined,
+                        };
+                        silo.settle_method(to, reply, fate, Duration::ZERO).await;
+                    }
+                } else if silo.receive_method(to.clone(), reply).await.is_err() {
                     let undeliverable = Undeliverable { header, origin: to, loss: Loss::Refused };
                     let _ingress_gone = silo.undelivered_method(undeliverable).await;
                 }

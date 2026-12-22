@@ -54,6 +54,7 @@ use super::Encode;
 use super::Endpoint;
 use super::Fingerprint;
 use super::Frame;
+use super::Glance;
 use super::GrainId;
 use super::HealthCheckRequest;
 use super::HealthClient;
@@ -68,6 +69,8 @@ use super::Peer;
 use super::Postcard;
 use super::RESPONSE_TIMEOUT;
 use super::RegistryApi;
+use super::Reports;
+use super::Running;
 use super::Survey;
 use super::TallyApi;
 use super::TonicConfig;
@@ -269,6 +272,20 @@ fn start(
     settings: &TonicConfig,
     cluster: ClusterConfig,
 ) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
+    let (silo, losses, _running) = start_running(hosts, settings, cluster);
+    (silo, losses)
+}
+
+/// [`start`], with the handle of the running silo.
+fn start_running(
+    hosts: bool,
+    settings: &TonicConfig,
+    cluster: ClusterConfig,
+) -> (
+    &'static Node,
+    UnboundedReceiver<Undeliverable<Peer>>,
+    Running<Node>,
+) {
     let me = Peer {
         endpoint: "https://outside.test:1".to_owned(),
         incarnation: 1,
@@ -277,8 +294,8 @@ fn start(
     let host = HostConfig::default();
     let (silo, boot): (_, Boot<Node>) =
         build_with(me, hosts, None, settings, Some(lost), host, cluster);
-    let _running = boot.start(silo).unwrap();
-    (silo, losses)
+    let running = boot.start(silo).unwrap();
+    (silo, losses, running)
 }
 
 /// [`ask`] in a task of its own.
@@ -837,6 +854,105 @@ async fn outcomes_reach_the_grain_that_waits_for_them_and_no_other() {
     assert_eq!(ask(silo, 23, LastReport).await, Ok(None));
 }
 
+/// Say that the registry of `silo`, a silo outside, names `border` for
+/// tally `key`.
+async fn claimed_by(silo: Client<Node>, border: &Peer, key: u32) {
+    let registry = GrainId::<RegistryApi>::new(border.clone());
+    let claim = Claim::<Bytes, Peer>::new(Fingerprint::interface::<TallyApi>(), encoded(key));
+    let claimed = silo.request(&registry, claim).await.unwrap();
+    assert_eq!(claimed.reply().await, Ok(Ok(())));
+}
+
+/// The outcome of the [`Survey`] that `asked` carries, saying `(5, 1)`.
+fn surveyed(asked: &Asked) -> Frame<Bytes, Peer> {
+    let mut answer = asked.outside.frame.clone();
+    answer.header.kind = Kind::Outcome;
+    answer.payload = Bytes::from_static(&[5, 1]);
+    answer
+}
+
+/// A silo outside that is fenced as the answer arrives sends the outcome to
+/// its grain again, once the fence lifted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outcome_that_arrives_while_its_silo_is_fenced_reaches_the_grain_once() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    // The answer is there long before the renewal that lifts the fence.
+    let cluster = ClusterConfig::builder()
+        .renew_every(Duration::from_secs(2))
+        .fence_margin(Duration::ZERO)
+        .fenced_retry(Duration::from_millis(20))
+        .build();
+    let (silo, mut losses, running) = start_running(true, &settings, cluster);
+    let silo = Client::new(silo);
+    claimed_by(silo, &border.me, 22).await;
+
+    assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
+    let asked = border.next().await;
+    running.fencer().fence();
+    let outcome = surveyed(&asked);
+    asked.answer(Ok(Some(outcome)));
+    assert!(
+        eventually(|| async { ask(silo, 21, Reports).await == Ok(1) }).await,
+        "the outcome never arrived: {:?}",
+        losses.try_recv()
+    );
+    assert_eq!(ask(silo, 21, LastReport).await, Ok(Some(Ok((5, 1)))));
+
+    // A second outcome is the second the grain hears, not the third.
+    assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
+    let asked = border.next().await;
+    let outcome = surveyed(&asked);
+    asked.answer(Ok(Some(outcome)));
+    assert!(eventually(|| async { ask(silo, 21, Reports).await.is_ok_and(|n| n >= 2) }).await);
+    assert_eq!(ask(silo, 21, Reports).await, Ok(2));
+    assert!(losses.try_recv().is_err());
+}
+
+/// The time to live of a message with an outcome bounds its wait inside the
+/// border, not the request that brings the outcome back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outcome_comes_back_after_the_time_to_live_of_its_message() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let (silo, mut losses) = start(true, &settings, ClusterConfig::default());
+    let silo_client = Client::new(silo);
+    claimed_by(silo_client, &border.me, 22).await;
+    assert_eq!(ask(silo_client, 21, Survey { other: 22 }).await, Ok(()));
+    let first = border.next().await;
+    let mut hurried = first.outside.frame.clone();
+    first.answer(Ok(None));
+
+    let ttl = Duration::from_millis(200);
+    hurried.header.ttl = Some(ttl);
+    transmit(silo, &border.me, hurried).await;
+    let held = border.next().await;
+    assert_eq!(held.outside.frame.header.ttl, Some(ttl));
+    // A request with a longer timeout of its own: once the border gave it
+    // up, the time of the first passed.
+    let mut clock = bump_frame(1);
+    clock.header.ttl = Some(3 * ttl);
+    transmit(silo, &border.me, clock).await;
+    let mut clock = border.next().await;
+    assert_eq!(timeout(PATIENCE, clock.answer.closed()).await, Ok(()));
+    assert!(
+        !held.answer.is_closed(),
+        "the request ended with the message"
+    );
+    let outcome = surveyed(&held);
+    held.answer(Ok(Some(outcome)));
+    assert!(
+        eventually(|| async { ask(silo_client, 21, LastReport).await == Ok(Some(Ok((5, 1)))) })
+            .await,
+        "{:?}",
+        ask(silo_client, 21, LastReport).await
+    );
+    // The clock alone was lost.
+    let lost = timeout(PATIENCE, losses.recv()).await.unwrap().unwrap();
+    assert_eq!(lost.loss, Loss::Lost);
+    assert!(losses.try_recv().is_err());
+}
+
 /// How a server that is not tonic answers a request.
 #[derive(Debug, Clone, Copy)]
 enum Answering {
@@ -892,29 +1008,52 @@ async fn a_status_that_does_not_decode_is_only_a_frame_not_taken() {
     let one = ClusterConfig::builder()
         .in_flight(teatro_silo::Capacity::ONE)
         .build();
-    let (silo, _losses) = outsider(&border, &localhost(), one).await;
-    let asked_at = Instant::now();
-    assert_eq!(asking(silo, 1).await.unwrap(), Err(CallError::NoReply));
-    assert_eq!(asking(silo, 1).await.unwrap(), Err(CallError::NoReply));
-    assert_eq!(asking(silo, 1).await.unwrap(), Err(CallError::Refused));
-    assert!(asked_at.elapsed() < RESPONSE_TIMEOUT);
+    let (silo, mut losses) = outsider(&border, &localhost(), one).await;
+    let tally = GrainId::<TallyApi>::new(1);
+    // Each leaves only once the one before it gave its place back.
+    for loss in [Loss::Lost, Loss::Lost, Loss::Refused] {
+        let posted = Client::new(silo).post(&tally, Bump { by: 1 });
+        assert!(timeout(PATIENCE, posted).await.unwrap().is_ok());
+        let lost = timeout(PATIENCE, losses.recv()).await.unwrap().unwrap();
+        assert_eq!((lost.loss, lost.header.kind), (loss, Kind::Send));
+    }
 }
 
-/// Nobody waits for the reply to a call after the response timeout, so it
-/// gives its place back then.
+/// Nobody waits for the reply to a call after the response timeout, so its
+/// request ends then, and keeps no task and no stream for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_border_that_never_answers_a_call_gives_its_place_back() {
+async fn a_call_that_a_border_never_answers_is_given_up() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let (silo, _losses) = outsider(&border.me, &settings, ClusterConfig::default()).await;
+    let mute = asking(silo, 1);
+    let mut held = border.next().await;
+    assert_eq!(mute.await.unwrap(), Err(CallError::NoReply));
+    assert_eq!(timeout(PATIENCE, held.answer.closed()).await, Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_a_border_never_answers_gives_its_place_back_once_expired() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let one = ClusterConfig::builder()
         .in_flight(teatro_silo::Capacity::ONE)
         .build();
-    let (silo, _losses) = outsider(&border.me, &settings, one).await;
-    let mute = asking(silo, 1);
-    let mut held = border.next().await;
-    assert_eq!(mute.await.unwrap(), Err(CallError::NoReply));
-    let next = asking(silo, 1);
-    border.next().await.reply(4);
-    assert_eq!(next.await.unwrap(), Ok(4));
-    assert_eq!(timeout(PATIENCE, held.answer.closed()).await, Ok(()));
+    let (silo, mut losses) = outsider(&border.me, &settings, one).await;
+    let tally = GrainId::<TallyApi>::new(1);
+    assert!(Client::new(silo).post(&tally, Glance).await.is_ok());
+    let held = border.next().await;
+    assert!(Client::new(silo).post(&tally, Bump { by: 1 }).await.is_ok());
+    let lost = timeout(PATIENCE, losses.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        (lost.loss, lost.header.message),
+        (Loss::Lost, Fingerprint::message::<Glance>())
+    );
+    let next = border.next().await;
+    assert_eq!(
+        next.outside.frame.header.message,
+        Fingerprint::message::<Bump>()
+    );
+    next.answer(Ok(None));
+    drop(held);
 }

@@ -131,6 +131,9 @@ trait TallyApi {
     fn reported(_: Reported);
     #[query]
     fn last_report() -> Option<Result<(u32, u32), ()>>;
+    /// How many [`Reported`] arrived.
+    #[query]
+    fn reports() -> u32;
     /// Count one more, then fail the turn.
     fn trip() -> (u32, u32);
     fn probe(other: u32);
@@ -142,6 +145,9 @@ trait TallyApi {
     fn heard(tally: u32, item: u32);
     /// Count one, after this many milliseconds.
     fn nap(millis: u64);
+    /// Nothing, unless it arrives soon.
+    #[message(ttl = Duration::from_millis(500))]
+    fn glance();
 }
 
 /// The outcome of the [`Read`] a [`Survey`] made of another tally.
@@ -194,6 +200,7 @@ struct Tally {
     count: u32,
     activations: u32,
     report: Option<Result<(u32, u32), ()>>,
+    reports: u32,
 }
 
 impl Grain for Tally {
@@ -254,6 +261,7 @@ impl<C: Send> Handle<Reported, C> for Tally {
         _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         self.report = Some(tally.map_err(|NoReply| ()));
+        self.reports += 1;
         ready(Ok(()))
     }
 }
@@ -265,6 +273,18 @@ impl<C: Send> Query<LastReport, C> for Tally {
         _: &mut C,
     ) -> impl Future<Output = Result<Option<Result<(u32, u32), ()>>, NoReply>> + Send {
         ready(Ok(self.report))
+    }
+}
+
+impl<C: Send> Query<Reports, C> for Tally {
+    fn query(&self, _: Reports, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+        ready(Ok(self.reports))
+    }
+}
+
+impl<C: Send> Handle<Glance, C> for Tally {
+    fn handle(&mut self, _: Glance, _: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
+        ready(Ok(()))
     }
 }
 
