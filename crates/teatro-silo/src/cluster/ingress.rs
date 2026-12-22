@@ -1044,6 +1044,23 @@ macro_rules! flavor {
                 renewal
             }
 
+            /// Withdraw every served interface in `adverts`, and hand back
+            /// those still to withdraw: all of them when the directory did
+            /// not answer.
+            async fn withdraw<'a, S>(
+                silo: &'static S,
+                adverts: &'a [(Fingerprint, u16, crate::cluster::Eligibility<S>)],
+            ) -> &'a [(Fingerprint, u16, crate::cluster::Eligibility<S>)]
+            where
+                S: Silo,
+                $($bounds)*
+            {
+                if adverts.is_empty() || advertise(silo, adverts, Duration::ZERO).await != Renewal::Unconfirmed {
+                    return &[];
+                }
+                adverts
+            }
+
             /// Tell the silo's [`Membership`] to move on through `steer`,
             /// and wait until it did.
             async fn steer<S: Silo>(steer: crate::host::Stopper<S>) {
@@ -1236,11 +1253,7 @@ macro_rules! flavor {
                                 }
                             }
                         }
-                        if !withdrawing.is_empty()
-                            && advertise(silo, withdrawing, Duration::ZERO).await != Renewal::Unconfirmed
-                        {
-                            withdrawing = &[];
-                        }
+                        withdrawing = withdraw(silo, withdrawing).await;
                         let unconfirmed = confirmed
                             .saturating_add(self.lease)
                             .saturating_sub(silo.binding().now());
@@ -1258,9 +1271,7 @@ macro_rules! flavor {
                         match select(wait, next).await {
                             Either::Left(_) => {}
                             Either::Right((Phase::Draining(_done), _)) => {
-                                if advertise(silo, adverts, Duration::ZERO).await == Renewal::Unconfirmed {
-                                    withdrawing = adverts;
-                                }
+                                withdrawing = withdraw(silo, adverts).await;
                                 adverts = &[];
                             }
                             Either::Right((Phase::Drained(_done), _)) => {
