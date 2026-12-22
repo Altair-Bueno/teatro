@@ -39,7 +39,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **A one-way send succeeds once a link took the frame** (2026-12-21). A persistent channel can replay, and otherwise the loss is the architecture the consumer chose. Rejected: waiting for the peer's receipt.
 - **A frame whose link did not answer is never sent again** (2026-12-21). Retrying over a bad link risks delivering the message twice; only a `Refused` answer to `Transmit` shows the frame did not leave.
 - **Calls take no place and are refused at once by a full grain; one-way messages keep places** (2026-12-22). A refused call reaches its caller, but a refused one-way message would simply be lost.
-- **Refused calls get their own error, distinct from `NoReply`** (2026-12-22). A caller must know whether retrying is safe. See [backlog.md](backlog.md).
+- **Refused calls get their own error, distinct from `NoReply`** (2026-12-22). A caller must know whether retrying is safe. Whatever is uncertain is `NoReply`; see `CallError`.
 - **Call ids are a counter in the `Calls` grain** (2026-12-22). They need only be unique per caller inside a trusted domain. Rejected: random, seed-derived or snowflake ids, which complicated minting.
 
 ## Silo identity, directories and stores

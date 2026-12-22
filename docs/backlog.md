@@ -4,9 +4,10 @@ Numbers are stable, so finished items leave gaps; remove an item in the commit t
 
 ## Delivery, drains and fences
 
-- **46. Refused calls need their own error.** A call that a busy peer refused (`Fate::Declined`) reaches its caller as `NoReply`, like a call that may have run, so the caller can't know a retry is safe. Decided: give refused calls a distinct error, which changes the public error type of a call.
 - **47. Waiting for a host belongs to drains only.** Step 1 of [design/drain.md](design/drain.md).
 - **48. A drain must wait for its last turns' replies.** Step 2 of [design/drain.md](design/drain.md).
+- **61. Some refused calls are still reported as `NoReply`.** A call one silo sent on and the next declined, and the outcome of `call_into` once the call was taken, cannot say "refused": no `Kind` of frame carries it. Recommended: add one when the wire format next changes for another reason.
+- **62. One-way messages nobody confirmed are told apart poorly.** One whose link never answered comes back as `Undelivered` although it may still arrive, so the router answers 503 for it. Behind a proxy, tonic reports a frame answered `UNAVAILABLE` as lost, since only a failed connect proves it never arrived (`fate_of` in teatro-tonic `link.rs`). **Needs a decision:** are both acceptable?
 - **49. A full ingress mailbox still holds calls.** A call is refused at once when the grain's mailbox is full, but waits until its deadline when the peer's `Ingress` mailbox is (`cluster/ingress.rs`). No scenario covers it.
 - **32. What a fence still lets through.** A store can't check fencing tokens, so it can't refuse a late write from a silo that doesn't know it is fenced; leftovers live in memory and are lost with a silo that stops for good. `ClusterConfig::fence_margin` must cover slow reads (accepted), and the fence window must stay shorter than the response timeout.
 - **36. What remote backpressure still doesn't do.** The places of `ClusterConfig::in_flight` are per peer, so one busy grain delays sends to idle ones, a message with no TTL can wait the response timeout twice, and a hung gRPC peer holds places until keepalive notices. With `max_forwards` of 1 or less, a silo that doesn't host the interface reports `Loss::Forwarded` where a hosting one reports `Loss::Lost`.
