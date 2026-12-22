@@ -7,6 +7,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use async_nats::jetstream;
+use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use duplicate::duplicate;
 use futures_util::StreamExt as _;
 use rstest::rstest;
@@ -195,6 +196,46 @@ async fn standing(server: &Server, kind: &str) -> usize {
     standing
 }
 
+/// The sequence of what the directory remembers of `silo`, if anything.
+async fn remembered(server: &Server, silo: &Peer) -> Option<u64> {
+    let peer = hex::encode(postcard::to_allocvec(silo).unwrap());
+    let stream = jetstream::new(server.connect().await)
+        .get_stream("teatro-directory")
+        .await
+        .unwrap();
+    let found = stream
+        .get_last_raw_message_by_subject(&format!("teatro.directory.member.m{peer}"))
+        .await;
+    match found {
+        Ok(found) => (!found.payload.is_empty()).then_some(found.sequence),
+        Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => None,
+        Err(error) => panic!("{silo:?} could not be looked up: {error}"),
+    }
+}
+
+/// End every session, as if they had all lapsed.
+async fn lapse(server: &Server) {
+    jetstream::new(server.connect().await)
+        .get_stream("teatro-directory")
+        .await
+        .unwrap()
+        .purge()
+        .filter("teatro.directory.session.>")
+        .await
+        .unwrap();
+}
+
+/// Publishes to `seen`, whose every item is refused.
+fn refusing(seen: UnboundedSender<Presence<Peer>>) -> Plan {
+    Plan {
+        watcher: Some(Watcher {
+            seen: Some(seen),
+            refusals: usize::MAX,
+        }),
+        ..plan(1, None)
+    }
+}
+
 /// On one thread, so that the test hears everything the silo tells.
 #[cfg(feature = "tracing")]
 #[rstest]
@@ -354,14 +395,7 @@ async fn silos_whose_session_lapsed_leave_before_they_join_again(
     let (seen, mut feed) = Feed::new();
     let silo = Box::pin(start(&server, plan(1, Some(&seen)))).await;
     let joined = feed.joined(&silo.me).await;
-    jetstream::new(server.connect().await)
-        .get_stream("teatro-directory")
-        .await
-        .unwrap()
-        .purge()
-        .filter("teatro.directory.session.>")
-        .await
-        .unwrap();
+    lapse(&server).await;
     let left = feed.left(&silo.me).await;
     assert!(left > joined, "left at {left}, joined at {joined}");
     let again = feed
@@ -417,6 +451,58 @@ async fn silos_nobody_announced_are_forgotten(#[future(awt)] nats: Option<Server
         "{} members remembered",
         standing(&server, "member").await
     );
+}
+
+/// The publishing silo told of itself, but went before it knew that it was
+/// heard. A sweep then comes by while nobody publishes.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_that_may_have_been_heard_of_are_not_forgotten(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let (seen, mut feed) = Feed::new();
+    let first = Box::pin(start(&server, refusing(seen.clone()))).await;
+    let joined = feed.joined(&first.me).await;
+    first.hush();
+    first.leave().await;
+    let _staying = Box::pin(start(&server, plan(1, None))).await;
+    let unheard = Box::pin(start(&server, plan(1, None))).await;
+    unheard.leave().await;
+    assert!(
+        eventually(|| async { remembered(&server, &unheard.me).await.is_none() }).await,
+        "no sweep came by"
+    );
+    let _second = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    let left = feed.left(&first.me).await;
+    assert!(left > joined, "left at {left}, joined at {joined}");
+}
+
+/// As above, but the silo joins again under another session, and nobody
+/// publishes in between.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_that_may_have_been_heard_of_leave_before_they_join_again(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (seen, mut feed) = Feed::new();
+    let first = Box::pin(start(&server, refusing(seen.clone()))).await;
+    let joined = feed.joined(&first.me).await;
+    first.hush();
+    let before = remembered(&server, &first.me).await;
+    lapse(&server).await;
+    assert!(
+        eventually(|| async { remembered(&server, &first.me).await > before }).await,
+        "never joined again"
+    );
+    let _second = Box::pin(start(&server, plan(1, Some(&seen)))).await;
+    let left = feed.left(&first.me).await;
+    assert!(left > joined, "left at {left}, joined at {joined}");
+    let again = feed
+        .within(PATIENCE, |event| {
+            joins(event) && *event.silo() == first.me && event.revision() > left
+        })
+        .await;
+    assert!(again.is_some(), "never came back, heard {:?}", feed.heard);
 }
 
 /// Every silo publishes, and the server leading the stream dies over and

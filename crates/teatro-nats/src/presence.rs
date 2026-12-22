@@ -50,6 +50,9 @@ use crate::trace;
 enum Standing {
     /// It joined, which is to be announced.
     Joining,
+    /// It joined, which somebody may have heard: it was about to be
+    /// announced, and may have been.
+    Announcing,
     /// It was announced.
     Joined,
     /// It left, which is to be announced.
@@ -60,12 +63,14 @@ enum Standing {
 ///
 /// An event is announced under the sequence of the record that says it is
 /// due, so it keeps its revision however often and by whomever it is
-/// announced, and those of one silo grow.
+/// announced, and those of one silo grow. For a silo joining that is the one
+/// written just before the first attempt, so a silo whose record says
+/// [`Joining`](Standing::Joining) was heard of by nobody in that session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Member<'a> {
     standing: Standing,
     /// The revision at which the silo left before it joined again, if that
-    /// is to be announced as well; zero otherwise.
+    /// is to be announced as well, first; zero otherwise.
     left: u64,
     session: SessionId,
     peer: &'a [u8],
@@ -77,6 +82,7 @@ impl<'a> Member<'a> {
             Standing::Joining => 0,
             Standing::Joined => 1,
             Standing::Leaving => 2,
+            Standing::Announcing => 3,
         };
         let mut value = vec![standing];
         value.extend_from_slice(&self.left.to_be_bytes());
@@ -90,6 +96,7 @@ impl<'a> Member<'a> {
             0 => Standing::Joining,
             1 => Standing::Joined,
             2 => Standing::Leaving,
+            3 => Standing::Announcing,
             _ => return None,
         };
         let (left, value) = value.split_first_chunk::<8>()?;
@@ -103,8 +110,8 @@ impl<'a> Member<'a> {
     }
 }
 
-/// Remember that silo `me` joined with `session`. If it was announced under
-/// an earlier one, it left in between.
+/// Remember that silo `me` joined with `session`. If it may have been
+/// announced under an earlier one, it left in between.
 pub(crate) async fn enroll(
     ledger: &Ledger,
     session: SessionId,
@@ -121,9 +128,10 @@ pub(crate) async fn enroll(
             Some(before) => match before.standing {
                 Standing::Joining => before.left,
                 Standing::Leaving => sequence,
-                Standing::Joined => {
+                Standing::Announcing | Standing::Joined => {
                     let leaving = Member {
                         standing: Standing::Leaving,
+                        left: 0,
                         ..before
                     };
                     let written = ledger.write(&subject, sequence, leaving.encode(), None);
@@ -150,8 +158,9 @@ pub(crate) async fn enroll(
     Err("the silo's membership keeps changing".into())
 }
 
-/// Forget the silos that left without anybody having heard of them, unless a
-/// silo publishes presence and is about to announce them.
+/// Forget the silos that left before anybody could have heard of them, unless
+/// a silo publishes presence and is about to announce them. The others stay
+/// until a silo published that they left.
 pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
     let turn = ledger.read(&ledger.publisher()).await?;
     if let Some((publishing, _)) = turn.value.as_deref().and_then(signature)
@@ -179,8 +188,10 @@ pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
 /// Every silo of the cluster may run one, but only one publishes at a time;
 /// the others stand by and take over once its session ends. The directory
 /// remembers of every silo what was announced, so changes that happen while
-/// no silo publishes are announced by the next one that does. A silo that
-/// joined and left meanwhile is announced as both.
+/// no silo publishes are announced by the next one that does. So is the
+/// leaving of every silo whose joining a subscriber may have heard of,
+/// whatever became of the silo that published it. A silo that joined and left
+/// while no silo published may be announced as both or not at all.
 ///
 /// An event counts as published once the topic replied to it. Until then the
 /// publishing silo tries again every
@@ -449,6 +460,17 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
             return Ok(true);
         };
         if member.standing == Standing::Joining {
+            member.standing = Standing::Announcing;
+            let Ok(written) = self
+                .ledger
+                .write(subject, revision, member.encode(), None)
+                .await?
+            else {
+                return Ok(true);
+            };
+            revision = written;
+        }
+        if member.standing == Standing::Announcing {
             let before = Presence::Left {
                 silo: silo.clone(),
                 revision: member.left,
