@@ -141,6 +141,8 @@ pub mod reexport {
 }
 mod seed;
 mod spawner;
+#[cfg(test)]
+mod still;
 mod store;
 mod stored;
 mod timers;
