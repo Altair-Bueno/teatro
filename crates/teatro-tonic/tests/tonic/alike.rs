@@ -14,7 +14,6 @@ use teatro::CallError;
 use teatro::system::Kind;
 use teatro::system::Loss;
 use teatro_silo::Capacity;
-use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use tokio::time::timeout;
 
@@ -341,7 +340,7 @@ async fn drain_under_load(host: &Site, turns: &mut Turns, caller: Caller, hostin
         )
     };
     let (drained, sent) = turns.passing(async { tokio::join!(drain, load) }).await;
-    assert!(drained.is_clean(), "{drained:?}");
+    assert!(!drained.cut_short, "{drained:?}");
     assert_eq!(held.await.unwrap(), Learnt::Told(Ok(0)));
     assert_eq!(sent, (4, answers(5..9)));
     turns.pass(9).await;
@@ -418,56 +417,24 @@ async fn senders_to_a_pinned_grain_hear_of_all_a_drain_costs() {
     assert!(pair.turns.is_quiet());
 }
 
-/// Whether message 2, which a pinned grain queued for a caller `from`
-/// there, ran before a drain of its silo ended, or the drain was not clean.
-async fn outlives_a_drain(from: From) -> bool {
-    let kept = Hosting::Kept;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let one_by_one = Plan {
-        cluster: ClusterConfig::builder().in_flight(Capacity::ONE).build(),
-        ..Plan::default()
-    };
-    let (other, turns) = one_by_one.start();
-    let host = Plan {
-        grains: Some(runtime.handle().clone()),
-        server: Some(runtime.handle().clone()),
-        ..hosts(kept)
-    }
-    .join(&other);
-    other.caller.finds(kept, KEY).await;
-    let mut pair = Pair { host, other, turns };
-    let caller = pair.caller(from);
-    assert!(caller.post(kept, KEY, 1).await);
-    let first = pair.turns.next().await;
-    assert!(caller.post(kept, KEY, 2).await);
-    assert!(caller.post(kept, KEY, 3).await, "2 was not answered");
-    let mut drain = pin!(pair.host.running.drain(DrainConfig::default()));
-    let drained = match timeout(Duration::from_secs(1), &mut drain).await {
-        Ok(drained) => drained,
-        Err(_waiting) => {
-            first.pass();
-            pair.turns.passing(drain).await
-        }
-    };
-    let ran = pair.turns.numbers().contains(&2);
-    tokio::task::spawn_blocking(move || drop(runtime))
-        .await
-        .unwrap();
-    ran || !drained.is_clean()
-}
-
-/// A one-way message a pinned grain queued runs before a drain of its silo
-/// ends cleanly, since the silo may stop then.
+/// A drain waits for the turn of a one-way message to a pinned, pooled or
+/// stateless grain, whichever silo sent it, and reports one that goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a drain does not wait for the one-way messages pinned grains queue"]
-async fn drains_leave_no_message_to_a_pinned_grain_behind() {
-    let outlives = [
-        outlives_a_drain(From::TheGrainsSilo).await,
-        outlives_a_drain(From::AnotherSilo).await,
-    ];
-    assert_eq!(outlives, [true; 2]);
+async fn drains_count_one_way_messages_from_any_silo() {
+    for hosting in [Hosting::Kept, Hosting::Pooled, Hosting::Hired] {
+        for from in [From::TheGrainsSilo, From::AnotherSilo] {
+            let plan = Plan {
+                response_timeout: Duration::from_millis(200),
+                ..hosts(hosting)
+            };
+            let mut pair = Pair::start(plan, hosting).await;
+            assert!(pair.caller(from).post(hosting, KEY, 1).await);
+            let running = pair.turns.next().await;
+            let drained = pair.host.running.drain(DrainConfig::default()).await;
+            assert!(!drained.is_clean(), "{hosting:?} {from:?}: {drained:?}");
+            running.pass();
+            let drained = pair.host.running.drain(DrainConfig::default()).await;
+            assert!(drained.is_clean(), "{hosting:?} {from:?}: {drained:?}");
+        }
+    }
 }
