@@ -8,6 +8,7 @@ use async_nats::jetstream;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use rstest::rstest;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
 use teatro::runtime::Encode as _;
@@ -32,6 +33,7 @@ use crate::server::nats;
 use crate::server::nats_cluster;
 use crate::server::proxy;
 use crate::silo::Plan;
+use crate::silo::RESPONSE_TIMEOUT;
 use crate::silo::Shares;
 use crate::silo::Started;
 use crate::silo::ask;
@@ -43,6 +45,7 @@ use crate::silo::start;
 use crate::silo::start_on;
 use crate::tally::Arm;
 use crate::tally::Bump;
+use crate::tally::Nap;
 use crate::tally::Read;
 use crate::tally::TallyApi;
 
@@ -103,6 +106,64 @@ async fn silos_share_grains_through_etcd_and_nats(
 async fn silos_share_grains_through_nats_alone(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     silos_share_grains(&server, || Shares::Nats(1)).await;
+}
+
+/// A caller of a grain nobody holds waits while the only silo that may host
+/// it drains, and gets no reply once that silo left, before its deadline;
+/// a later caller gets none at once.
+async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl Fn() -> Shares) {
+    let caller = Plan {
+        hosts: false,
+        ..plan(shares())
+    };
+    let left = Box::pin(start(server, caller)).await;
+    let right = Box::pin(start(server, plan(shares()))).await;
+    assert!(eventually(|| async { ask(left.client, 99, Read {}).await.is_ok() }).await);
+    let nap = Nap { millis: 2_000 };
+    let (napped, (), waited) = tokio::join!(
+        ask(right.client, 1, nap),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            right.leave().await;
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let asked = Instant::now();
+            assert_eq!(ask(left.client, 2, bump(1)).await, Err(CallError::Refused));
+            asked.elapsed()
+        }
+    );
+    assert_eq!(napped, Ok(()));
+    assert!(waited >= Duration::from_secs(1), "{waited:?}");
+    assert!(waited < RESPONSE_TIMEOUT, "{waited:?}");
+    let asked = Instant::now();
+    assert_eq!(ask(left.client, 3, bump(1)).await, Err(CallError::Refused));
+    assert!(
+        asked.elapsed() < RESPONSE_TIMEOUT / 2,
+        "{:?}",
+        asked.elapsed()
+    );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_wait_while_the_only_host_drains_with_etcd(
+    #[future(awt)] nats: Option<Server>,
+    #[future(awt)] etcd: Option<Etcd>,
+) {
+    let Some(server) = nats else { return };
+    let Some(etcd) = etcd else { return };
+    let shares = || Shares::Etcd(etcd.endpoint().to_owned());
+    callers_wait_while_the_only_host_drains(&server, shares).await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_wait_while_the_only_host_drains_with_nats_alone(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    callers_wait_while_the_only_host_drains(&server, || Shares::Nats(1)).await;
 }
 
 /// Run a silo that hosts tally `key`, counted to 2 and to be reminded of 10
