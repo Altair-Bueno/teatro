@@ -17,6 +17,7 @@ use h2::client::ResponseFuture;
 use prost::Message as _;
 use rcgen::CertificateParams;
 use rcgen::KeyPair;
+use teatro::system::ClaimNumber;
 use teatro_tonic::ClientCertificates;
 use teatro_tonic::NotTaken;
 use teatro_tonic::Outside;
@@ -828,7 +829,11 @@ async fn outcomes_reach_the_grain_that_waits_for_them_and_no_other() {
     let (silo, _losses) = start(true, &settings, ClusterConfig::default());
     let silo = Client::new(silo);
     let registry = GrainId::<RegistryApi>::new(border.me.clone());
-    let claim = Claim::<Bytes, Peer>::new(Fingerprint::interface::<TallyApi>(), encoded(22));
+    let claim = Claim::<Bytes, Peer>::new(
+        Fingerprint::interface::<TallyApi>(),
+        encoded(22),
+        ClaimNumber(1),
+    );
     let claimed = silo.request(&registry, claim).await.unwrap();
     assert_eq!(claimed.reply().await, Ok(Ok(())));
 
@@ -858,7 +863,11 @@ async fn outcomes_reach_the_grain_that_waits_for_them_and_no_other() {
 /// tally `key`.
 async fn claimed_by(silo: Client<Node>, border: &Peer, key: u32) {
     let registry = GrainId::<RegistryApi>::new(border.clone());
-    let claim = Claim::<Bytes, Peer>::new(Fingerprint::interface::<TallyApi>(), encoded(key));
+    let claim = Claim::<Bytes, Peer>::new(
+        Fingerprint::interface::<TallyApi>(),
+        encoded(key),
+        ClaimNumber(1),
+    );
     let claimed = silo.request(&registry, claim).await.unwrap();
     assert_eq!(claimed.reply().await, Ok(Ok(())));
 }

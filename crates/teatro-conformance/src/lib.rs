@@ -10894,10 +10894,10 @@ pub async fn answers_to_an_earlier_claim_settle_nothing<H: Harness>(binding: H::
 /// none if it ends after the claims lapsed.
 async fn claim_beside_a_fenced_turn<H: Harness>(
     right: Client<Kit<H::Binding>>,
-    fencer: &crate::Fencer<Kit<H::Binding>>,
+    fencer: &teatro_silo::Fencer<Kit<H::Binding>>,
     entering: &mut <<H::Binding as Binding>::Channels as Channels>::Receiver<u32>,
     (counter, duration): (u32, Duration),
-) -> Option<crate::Awaiting<Kit<H::Binding>, ()>> {
+) -> Option<teatro_silo::Awaiting<Kit<H::Binding>, ()>> {
     let busy = Busy { duration };
     let grain = GrainId::<CounterApi>::new(counter);
     let ending = right.request_local(&grain, busy).await.ok();
