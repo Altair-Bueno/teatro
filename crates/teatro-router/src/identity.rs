@@ -21,8 +21,10 @@ pub enum Scheme {
 pub struct Credentials {
     /// How the peer proved who it is.
     pub scheme: Scheme,
-    /// What it presented, as the binding read it: the token, or the DER
-    /// chain of its certificate.
+    /// What it presented, as the binding read it: the token, or its
+    /// certificate chain in DER, the peer's own certificate first and each
+    /// one right after the other. DER says where each ends, so nothing goes
+    /// between them.
     pub presented: Vec<u8>,
     /// Whether the transport already verified `presented`, as TLS verifies
     /// a client certificate. A bearer token read from a request is not.
@@ -119,8 +121,9 @@ pub struct Refused;
 /// hands over, once per session and once per refresh, never per message.
 ///
 /// The router asks the grain this interface routes to on the border silo:
-/// a `TokenAuthenticator` (feature `token`), or any grain of the
-/// application's own, such as one asking an external identity provider.
+/// a `TokenAuthenticator` (feature `token`), a `CertificateAuthenticator`
+/// (feature `certificate`), or any grain of the application's own, such as
+/// one asking an external identity provider.
 ///
 /// A plug has to bound its own work. The router stops waiting after
 /// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout), or

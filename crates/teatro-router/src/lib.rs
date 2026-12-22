@@ -60,15 +60,23 @@
 //!
 //! Each plug is an ordinary grain interface placed
 //! [`SiloOnly`](teatro::SiloOnly), as stores and links are: the border silo
-//! routes it to the grain it picks, such as `TokenAuthenticator` and
-//! [`GrantsFromSubject`], or a grain of the application's own. They are
-//! pinned grains of the border silo: the router never asks a plug on another
-//! silo.
+//! routes it to the grain it picks, one of these or a grain of the
+//! application's own. They are pinned grains of the border silo: the router
+//! never asks a plug on another silo.
+//!
+//! - For authentication, `TokenAuthenticator` verifies JSON Web Tokens, and
+//!   `CertificateAuthenticator` knows a peer by the client certificate its
+//!   transport verified.
+//! - For authorisation, [`GrantsFromSubject`] enforces what the credential
+//!   itself grants, as a token does, and [`RulePolicy`] decides by rules over
+//!   the subject's attributes, as for a certificate, which grants nothing.
 //!
 //! # Features
 //!
-//! Both are on by default.
+//! All are on by default.
 //!
+//! - `certificate`: `CertificateAuthenticator`, which reads the identity of a
+//!   verified client certificate with the `x509-parser` crate.
 //! - `token`: `TokenAuthenticator`, which verifies JSON Web Tokens with the
 //!   `jsonwebtoken` crate and maps their claims to attributes and grants.
 //! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.
@@ -77,11 +85,14 @@
 extern crate alloc;
 
 mod authorize;
+#[cfg(feature = "certificate")]
+mod certificate;
 mod config;
 mod exports;
 #[cfg(feature = "http")]
 pub mod http;
 mod identity;
+mod rules;
 mod session;
 #[cfg(feature = "token")]
 mod token;
@@ -96,6 +107,12 @@ pub use authorize::Grant;
 pub use authorize::GrantsFromSubject;
 pub use authorize::KeyRule;
 pub use authorize::Resource;
+#[cfg(feature = "certificate")]
+pub use certificate::AttributeTable;
+#[cfg(feature = "certificate")]
+pub use certificate::CertificateAuthenticator;
+#[cfg(feature = "certificate")]
+pub use certificate::CertificateAuthenticatorConfig;
 pub use config::RouterConfig;
 pub use exports::Answer;
 pub use exports::ChannelsOf;
@@ -111,6 +128,9 @@ pub use identity::Identity;
 pub use identity::Refused;
 pub use identity::Scheme;
 pub use identity::Subject;
+pub use rules::Rule;
+pub use rules::RulePolicy;
+pub use rules::RulePolicyConfig;
 pub use session::Border;
 pub use session::Close;
 pub use session::Inbound;

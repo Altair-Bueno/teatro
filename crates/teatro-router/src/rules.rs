@@ -1,0 +1,112 @@
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::future::Future;
+use core::future::ready;
+
+use teatro::Dispatch;
+use teatro::Grain;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
+use teatro::Pinned;
+use teatro::Query;
+
+use crate::authorize::Action;
+use crate::authorize::AuthorizeApi;
+use crate::authorize::Decide;
+use crate::authorize::Decision;
+use crate::authorize::Grant;
+use crate::authorize::Resource;
+use crate::identity::Attributes;
+use crate::identity::Subject;
+
+/// What subjects with certain attributes may do, in a [`RulePolicyConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// The attributes a subject must have for the rule to hold, every one of
+    /// them with its value. **A rule that lists none holds for every
+    /// authenticated peer**, also for one nothing is known about but its
+    /// identity.
+    pub attributes: Attributes,
+    /// What the subject may then do.
+    pub grants: Vec<Grant>,
+}
+
+impl Rule {
+    fn holds(&self, subject: &Subject) -> bool {
+        self.attributes
+            .0
+            .iter()
+            .all(|(name, value)| subject.attributes.values(name).any(|has| has == value))
+    }
+}
+
+/// Settings of a [`RulePolicy`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+pub struct RulePolicyConfig {
+    /// The rules. A subject gets the grants of every one that holds for it,
+    /// in whatever order they are; with none, everything is denied.
+    #[builder(default)]
+    pub rules: Vec<Rule>,
+}
+
+/// The authorisation plug that decides by rules over the subject's
+/// attributes, as for peers whose credentials say who they are but not what
+/// they may do, such as certificates. It permits what the rules that hold for
+/// the subject grant, for the session, and denies everything else.
+///
+/// It does not read the subject's own [`grants`](Subject::grants), which
+/// [`GrantsFromSubject`](crate::GrantsFromSubject) enforces.
+///
+/// ```ignore
+/// let own = || KeyRule::EqualsAttribute(b"device".to_vec());
+/// let policy = RulePolicy::new(
+///     RulePolicyConfig::builder()
+///         .rules(vec![Rule {
+///             attributes: Attributes(vec![(b"role".to_vec(), b"thermostat".to_vec())]),
+///             grants: vec![Grant::call::<DeviceApi, Switch>(own())],
+///         }])
+///         .build(),
+/// );
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, LocalDispatch, Dispatch)]
+pub struct RulePolicy {
+    config: RulePolicyConfig,
+}
+
+impl Grain for RulePolicy {
+    type Interface = AuthorizeApi;
+    type Error = Infallible;
+}
+
+impl Pinned for RulePolicy {}
+
+impl RulePolicy {
+    /// A policy with `config`.
+    #[must_use]
+    pub const fn new(config: RulePolicyConfig) -> Self {
+        Self { config }
+    }
+
+    /// The decision for `subject` doing `action` on `resource`.
+    #[must_use]
+    pub fn decision(&self, subject: &Subject, resource: &Resource, action: Action) -> Decision {
+        let holding = self.config.rules.iter().filter(|rule| rule.holds(subject));
+        Decision::granted(holding.flat_map(|rule| &rule.grants), resource, action)
+    }
+}
+
+impl<C> LocalQuery<Decide, C> for RulePolicy {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
+        ready(Ok(self.decision(&msg.subject, &msg.resource, msg.action)))
+    }
+}
+
+impl<C> Query<Decide, C> for RulePolicy {
+    fn query(
+        &self,
+        msg: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        ready(Ok(self.decision(&msg.subject, &msg.resource, msg.action)))
+    }
+}

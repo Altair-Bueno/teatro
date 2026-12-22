@@ -9,7 +9,8 @@ publish = false
 description = "The border router of a teatro domain: sessions for untrusted peers, default deny, and pluggable authentication and authorisation."
 
 [features]
-default = ["http", "token"]
+default = ["certificate", "http", "token"]
+certificate = ["dep:x509-parser"]
 token = ["dep:jsonwebtoken", "jsonwebtoken/rust_crypto", "dep:serde", "dep:serde_json"]
 http = ["dep:axum", "dep:hex", "dep:sha2"]
 
@@ -25,12 +26,14 @@ jsonwebtoken = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"], optional = true }
 serde_json = { workspace = true, features = ["std"], optional = true }
 sha2 = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
 teatro-silo = { workspace = true, features = ["conformance"] }
 teatro-tokio = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
+rcgen = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = [
@@ -45,7 +48,7 @@ tower = { workspace = true, features = ["util"] }
 
 [[test]]
 name = "router"
-required-features = ["token", "http"]
+required-features = ["certificate", "http", "token"]
 
 [lints]
 workspace = true

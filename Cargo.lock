@@ -4126,6 +4126,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "postcard",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2",
@@ -4134,6 +4135,7 @@ dependencies = [
  "teatro-tokio",
  "tokio",
  "tower",
+ "x509-parser",
 ]
 
 [[package]]

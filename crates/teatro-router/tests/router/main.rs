@@ -10,6 +10,7 @@
 extern crate alloc;
 
 mod border;
+mod certificates;
 mod drain;
 mod http;
 mod plugs;

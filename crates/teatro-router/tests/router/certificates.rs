@@ -1,0 +1,457 @@
+//! Peers known by a client certificate their transport verified, and rules
+//! over their attributes deciding what each may do.
+
+use core::time::Duration;
+
+use rcgen::CertificateParams;
+use rcgen::CustomExtension;
+use rcgen::KeyPair;
+use rcgen::SanType;
+use rcgen::date_time_ymd;
+use teatro::Message as _;
+use teatro::system::Kind;
+use teatro_router::Answer;
+use teatro_router::AttributeTable;
+use teatro_router::Attributes;
+use teatro_router::CertificateAuthenticator;
+use teatro_router::CertificateAuthenticatorConfig;
+use teatro_router::Credentials;
+use teatro_router::Grant;
+use teatro_router::Identity;
+use teatro_router::KeyRule;
+use teatro_router::Refusal;
+use teatro_router::Refused;
+use teatro_router::RouterConfig;
+use teatro_router::Rule;
+use teatro_router::RulePolicy;
+use teatro_router::RulePolicyConfig;
+use teatro_router::Scheme;
+use teatro_router::Subject;
+use teatro_silo::HostConfig;
+use teatro_silo::shared;
+
+use crate::silo::Add;
+use crate::silo::CounterApi;
+use crate::silo::EPOCH;
+use crate::silo::Get;
+use crate::silo::Started;
+use crate::silo::call;
+use crate::silo::encoded;
+use crate::silo::frame;
+use crate::silo::recv;
+use crate::silo::replied;
+use crate::silo::start;
+
+/// Device 7, at the lab.
+const SEVEN: &str = "spiffe://plant.test/device/7";
+/// Device 8, at no site.
+const EIGHT: &str = "spiffe://plant.test/device/8";
+/// A peer the border's operator lists nowhere.
+const STRANGER: &str = "spiffe://plant.test/stranger";
+
+/// The object identifier of the subject alternative names.
+const ALTERNATIVE_NAMES: &[u64] = &[2, 5, 29, 17];
+
+fn authenticator() -> CertificateAuthenticator {
+    let attributes = AttributeTable::new()
+        .attribute(SEVEN, "role", "device")
+        .attribute(SEVEN, "device", encoded(&7_u32))
+        .attribute(SEVEN, "site", "lab")
+        .attribute(EIGHT, "role", "device")
+        .attribute(EIGHT, "device", encoded(&8_u32));
+    CertificateAuthenticator::new(
+        CertificateAuthenticatorConfig::builder()
+            .attributes(attributes)
+            .build(),
+    )
+}
+
+fn having(attributes: &[(&str, &str)]) -> Attributes {
+    let bytes = |text: &str| text.as_bytes().to_vec();
+    Attributes(
+        attributes
+            .iter()
+            .map(|(name, value)| (bytes(name), bytes(value)))
+            .collect(),
+    )
+}
+
+/// Devices add to their own counter and read it; those at the lab read
+/// every counter.
+fn rules() -> Vec<Rule> {
+    let own = || KeyRule::EqualsAttribute(b"device".to_vec());
+    vec![
+        Rule {
+            attributes: having(&[("role", "device")]),
+            grants: vec![
+                Grant::call::<CounterApi, Add>(own()),
+                Grant::send::<CounterApi, Add>(own()),
+                Grant::call::<CounterApi, Get>(own()),
+            ],
+        },
+        Rule {
+            attributes: having(&[("role", "device"), ("site", "lab")]),
+            grants: vec![Grant::call::<CounterApi, Get>(KeyRule::Any)],
+        },
+    ]
+}
+
+fn border_with(router: RouterConfig, rules: Vec<Rule>) -> Started {
+    let policy = RulePolicy::new(RulePolicyConfig::builder().rules(rules).build());
+    start(router, |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), authenticator()),
+            shared::pin_all(boot, HostConfig::default(), policy),
+        )
+    })
+}
+
+fn border(router: RouterConfig) -> Started {
+    border_with(router, rules())
+}
+
+fn uri(uri: &str) -> SanType {
+    SanType::URI(uri.try_into().unwrap())
+}
+
+/// What a certificate for `names` says, good until `left` after the border
+/// started.
+fn params(names: Vec<SanType>, left: Duration) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.subject_alt_names = names;
+    params.not_after = date_time_ymd(1970, 1, 1) + EPOCH + left;
+    params
+}
+
+fn signed(params: &CertificateParams) -> Vec<u8> {
+    let key = KeyPair::generate().unwrap();
+    params.self_signed(&key).unwrap().der().to_vec()
+}
+
+/// A certificate for the peer `identity`, good for an hour.
+fn certificate(identity: &str) -> Vec<u8> {
+    signed(&params(vec![uri(identity)], Duration::from_hours(1)))
+}
+
+/// `chain`, as a transport that verified it hands it over.
+fn verified(chain: Vec<u8>) -> Credentials {
+    Credentials {
+        scheme: Scheme::Certificate,
+        presented: chain,
+        transport_verified: true,
+        replay_protected: true,
+    }
+}
+
+fn refused(refusal: Refusal) -> Answer {
+    Answer::Refused(refusal)
+}
+
+/// Submit a call of `get` to counter `key` on session `session`.
+async fn get(
+    border: &Started,
+    session: &str,
+    credentials: Option<Credentials>,
+    key: u32,
+) -> Option<Answer> {
+    recv(border.post_as(session, credentials, call(key, &Get)).await).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn credentials_the_transport_did_not_verify_are_refused() {
+    let mut border = border(RouterConfig::default());
+    let chain = certificate(SEVEN);
+    let unverified = Credentials {
+        transport_verified: false,
+        ..verified(chain.clone())
+    };
+    let bearer = Credentials {
+        scheme: Scheme::Bearer,
+        ..verified(chain.clone())
+    };
+    for (session, credentials) in [
+        ("unverified", unverified),
+        ("scheme", bearer),
+        ("token", Credentials::bearer(b"alice".to_vec())),
+    ] {
+        assert_eq!(
+            get(&border, session, Some(credentials), 7).await,
+            Some(refused(Refusal::Unauthenticated)),
+            "{session}"
+        );
+    }
+    assert_eq!(border.seen(), []);
+    assert_eq!(
+        get(&border, "verified", Some(verified(chain)), 7).await,
+        Some(replied(&0_u32))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_reaches_its_own_key_and_no_other() {
+    let mut border = border(RouterConfig::default());
+    let eight = Some(verified(certificate(EIGHT)));
+    let add = |key| call(key, &Add { n: 2 });
+    let own = border.post_as("8", eight, add(8)).await;
+    assert_eq!(recv(own).await, Some(replied(&2_u32)));
+    let sent = border
+        .submit("8", None, frame(8, Kind::Send, &Add { n: 3 }))
+        .await;
+    assert_eq!(sent, Some(Answer::Taken));
+    assert_eq!(get(&border, "8", None, 8).await, Some(replied(&5_u32)));
+
+    assert_eq!(
+        border.submit("8", None, add(7)).await,
+        Some(refused(Refusal::Denied))
+    );
+    assert_eq!(
+        get(&border, "8", None, 7).await,
+        Some(refused(Refusal::Denied))
+    );
+    assert_eq!(
+        border.seen(),
+        [(8, Add::NAME), (8, Add::NAME), (8, Get::NAME)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_subject_gets_what_all_the_rules_that_hold_for_it_grant() {
+    let border = border(RouterConfig::default());
+    let seven = Some(verified(certificate(SEVEN)));
+    assert_eq!(
+        get(&border, "7", seven, 8).await,
+        Some(replied(&0_u32)),
+        "the rule for the lab did not hold"
+    );
+    assert_eq!(
+        border.submit("7", None, call(7, &Add { n: 1 })).await,
+        Some(replied(&1_u32)),
+        "the rule for devices did not hold"
+    );
+    assert_eq!(
+        border.submit("7", None, call(8, &Add { n: 1 })).await,
+        Some(refused(Refusal::Denied))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_no_rule_matches_is_denied() {
+    let mut border = border(RouterConfig::default());
+    let stranger = Some(verified(certificate(STRANGER)));
+    assert_eq!(
+        get(&border, "s", stranger, 7).await,
+        Some(refused(Refusal::Denied)),
+        "it is authenticated, but nothing is granted to it"
+    );
+    assert_eq!(border.seen(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rule_without_conditions_holds_for_every_authenticated_peer() {
+    let everyone = Rule {
+        attributes: Attributes::default(),
+        grants: vec![Grant::call::<CounterApi, Get>(KeyRule::Any)],
+    };
+    let border = border_with(RouterConfig::default(), vec![everyone]);
+    let stranger = verified(certificate(STRANGER));
+    let unverified = Credentials {
+        transport_verified: false,
+        ..stranger.clone()
+    };
+    assert_eq!(
+        get(&border, "s", Some(stranger), 7).await,
+        Some(replied(&0_u32))
+    );
+    assert_eq!(
+        border.submit("s", None, call(7, &Add { n: 1 })).await,
+        Some(refused(Refusal::Denied))
+    );
+    assert_eq!(
+        get(&border, "u", Some(unverified), 7).await,
+        Some(refused(Refusal::Unauthenticated))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_identity_longer_than_the_border_takes_is_refused() {
+    let limit = SEVEN.len();
+    let border = border(RouterConfig::builder().max_identity_len(limit).build());
+    let long = Some(verified(certificate(&format!("{SEVEN}0"))));
+    assert_eq!(
+        get(&border, "long", long, 7).await,
+        Some(refused(Refusal::Unauthenticated))
+    );
+    let seven = Some(verified(certificate(SEVEN)));
+    assert_eq!(get(&border, "7", seven, 7).await, Some(replied(&0_u32)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_whose_certificate_expired_closes_after_the_grace() {
+    let mut border = border(
+        RouterConfig::builder()
+            .refresh_grace(Duration::from_secs(5))
+            .build(),
+    );
+    let short = || {
+        let short = params(vec![uri(SEVEN)], Duration::from_secs(10));
+        verified(signed(&short))
+    };
+    for session in ["left", "refreshed"] {
+        assert_eq!(
+            get(&border, session, Some(short()), 7).await,
+            Some(replied(&0_u32))
+        );
+    }
+    tokio::time::advance(Duration::from_secs(12)).await;
+    assert_eq!(
+        get(&border, "left", None, 7).await,
+        Some(replied(&0_u32)),
+        "the grace was not kept"
+    );
+    let renewed = border
+        .post_refresh_as("refreshed", verified(certificate(SEVEN)))
+        .await;
+    assert_eq!(recv(renewed).await, Some(Answer::Taken));
+
+    tokio::time::advance(Duration::from_secs(4)).await;
+    border.seen();
+    assert_eq!(
+        get(&border, "left", None, 7).await,
+        Some(refused(Refusal::Closed))
+    );
+    assert_eq!(border.seen(), []);
+    assert_eq!(
+        get(&border, "refreshed", None, 7).await,
+        Some(replied(&0_u32))
+    );
+    assert_eq!(
+        get(&border, "new", Some(short()), 7).await,
+        Some(refused(Refusal::Unauthenticated)),
+        "an expired certificate opened a session"
+    );
+}
+
+/// The extension of the subject alternative names, holding `names` in DER.
+fn alternative_names(names: &[u8]) -> CustomExtension {
+    let length = u8::try_from(names.len()).unwrap();
+    let mut content = vec![0x30, length];
+    content.extend(names);
+    CustomExtension::from_oid_content(ALTERNATIVE_NAMES, content)
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_chains_are_refused_and_the_next_peer_is_served() {
+    let mut border = border(RouterConfig::default());
+    let good = certificate(SEVEN);
+    let hour = Duration::from_hours(1);
+    let trailing = |more: &[u8]| [good.as_slice(), more].concat();
+    let twice = {
+        let mut twice = params(vec![uri(SEVEN)], hour);
+        twice.custom_extensions = vec![alternative_names(&[])];
+        signed(&twice)
+    };
+    let not_text = {
+        let mut not_text = params(Vec::new(), hour);
+        // One URI of one byte, and one that is not UTF-8.
+        let names = [0x86, 1, b'a', 0x86, 1, 0xff];
+        not_text.custom_extensions = vec![alternative_names(&names)];
+        signed(&not_text)
+    };
+    let dns = || SanType::DnsName("plant.test".try_into().unwrap());
+    let cases = [
+        ("empty", Vec::new()),
+        ("garbage", b"\xff\xfe not a certificate".to_vec()),
+        ("truncated", good[..good.len() / 2].to_vec()),
+        ("one byte short", good[..good.len() - 1].to_vec()),
+        (
+            "an endless length",
+            vec![0x30, 0x88, 255, 255, 255, 255, 255, 255, 255, 255],
+        ),
+        ("trailing garbage", trailing(b"\xff\xfe")),
+        ("a truncated issuer", trailing(&good[..good.len() / 2])),
+        ("no names", signed(&params(Vec::new(), hour))),
+        ("no URI", signed(&params(vec![dns()], hour))),
+        (
+            "two URIs",
+            signed(&params(vec![uri(SEVEN), uri(EIGHT)], hour)),
+        ),
+        ("names given twice", twice),
+        ("a URI that is no text", not_text),
+    ];
+    for (what, chain) in cases {
+        assert_eq!(
+            get(&border, what, Some(verified(chain)), 7).await,
+            Some(refused(Refusal::Unauthenticated)),
+            "{what}"
+        );
+        assert_eq!(border.seen(), [], "{what}");
+        assert_eq!(
+            get(&border, "7", Some(verified(good.clone())), 7).await,
+            Some(replied(&0_u32)),
+            "the peer after {what}"
+        );
+        border.seen();
+        border.close("7").await;
+    }
+}
+
+/// The subject of `chain` when the border starts.
+fn subject(chain: Vec<u8>) -> Result<Subject, Refused> {
+    authenticator().subject(&verified(chain), EPOCH)
+}
+
+#[test]
+fn only_the_first_certificate_of_a_chain_names_the_peer() {
+    let dns = SanType::DnsName("plant.test".try_into().unwrap());
+    let leaf = signed(&params(vec![dns, uri(SEVEN)], Duration::from_mins(1)));
+    let chain = [leaf, certificate(EIGHT), certificate(STRANGER)].concat();
+    let subject = subject(chain).unwrap();
+    assert_eq!(subject.identity, Identity(SEVEN.as_bytes().to_vec()));
+    assert_eq!(
+        subject.attributes,
+        Attributes(vec![
+            (b"role".to_vec(), b"device".to_vec()),
+            (b"device".to_vec(), encoded(&7_u32)),
+            (b"site".to_vec(), b"lab".to_vec()),
+        ])
+    );
+    assert_eq!(subject.grants, None);
+    assert_eq!(subject.renew_after, Some(Duration::from_mins(1)));
+}
+
+#[test]
+fn dates_at_the_limits_are_read() {
+    let until = |not_after| {
+        let mut params = params(vec![uri(SEVEN)], Duration::ZERO);
+        params.not_before = date_time_ymd(1, 1, 1);
+        params.not_after = not_after;
+        subject(signed(&params)).map(|subject| subject.renew_after)
+    };
+    // 9999-12-31 and 2049-12-31, before and after which the encoding of
+    // dates changes, in seconds since the epoch.
+    let left = |date| Ok(Some(Duration::from_secs(date).saturating_sub(EPOCH)));
+    assert_eq!(until(date_time_ymd(9999, 12, 31)), left(253_402_214_400));
+    assert_eq!(until(date_time_ymd(2049, 12, 31)), left(2_524_521_600));
+    assert_eq!(until(date_time_ymd(1969, 12, 31)), Err(Refused));
+    assert_eq!(until(date_time_ymd(1, 1, 1)), Err(Refused));
+    let second = Duration::from_secs(1);
+    let start = date_time_ymd(1970, 1, 1) + EPOCH;
+    assert_eq!(until(start + second), Ok(Some(second)));
+    assert_eq!(until(start), Err(Refused), "it expires right now");
+}
+
+/// A pinned grain that panics is gone, and every later peer with it.
+#[test]
+fn no_change_to_a_certificate_makes_the_authenticator_panic() {
+    let good = certificate(SEVEN);
+    for end in 0..good.len() {
+        assert_eq!(subject(good[..end].to_vec()), Err(Refused), "{end} bytes");
+    }
+    for at in 0..good.len() {
+        for byte in 0..=u8::MAX {
+            let mut changed = good.clone();
+            changed[at] = byte;
+            let _accepted_or_refused = subject(changed);
+        }
+    }
+}
