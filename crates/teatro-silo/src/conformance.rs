@@ -8162,65 +8162,32 @@ pub async fn places_are_kept_per_peer_and_come_back_when_dropped<H: Harness>(bin
     assert!(again.is_some(), "the dropped place never came back");
 }
 
-/// A call to a grain on another silo waits for a place among the requests
-/// on their way there and leaves once one comes back; a call that waited
-/// in vain, or whose caller gave up, is never handled and keeps no place.
-pub async fn calls_wait_for_places_and_keep_none_they_gave_up<H: Harness>(binding: H::Binding) {
+/// A call to a grain on another silo takes no place among the requests on
+/// their way there: it leaves while every place is taken, is answered and
+/// handled once, and leaves the places to the requests holding them.
+pub async fn calls_leave_while_every_place_to_their_peer_is_taken<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
     let (client, host) = (Client::new(left), Client::new(right));
     advertised(&binding, client).await;
-    let counter = GrainId::<CounterApi>::new(53);
-    let plod = || Plod {
-        duration: Duration::ZERO,
-    };
     let soon = || binding.now().saturating_add(Duration::from_millis(50));
     let held = crate::delivery::local::board(left, RIGHT, soon()).await;
     assert!(held.is_some(), "the first request found no place");
     let started = binding.now();
-    let refused = client.request_local(&counter, plod()).await;
+    let replied = ask::<_, CounterApi, _>(client, 53, Add(1)).await;
     let waited = binding.now().saturating_sub(started);
-    assert!(refused.is_err(), "a call left without a place");
-    assert!(waited >= RESPONSE_TIMEOUT / 2, "the call waited {waited:?}");
-    let abandoned = client.request_local(&counter, plod());
-    let gave_up = matches!(
-        select(
-            pin!(abandoned),
-            pin!(binding.sleep(Duration::from_millis(20)))
-        )
-        .await,
-        Either::Right(_)
-    );
-    assert!(gave_up, "a call left without a place");
-    let released = async {
-        binding.sleep(Duration::from_millis(50)).await;
-        drop(held);
-    };
-    let started = binding.now();
-    let (called, ()) = join(client.request_local(&counter, plod()), released).await;
-    assert!(
-        binding.now().saturating_sub(started) >= Duration::from_millis(40),
-        "the call left before a place came back"
-    );
-    let replied = match called {
-        Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(NoReply),
-    };
-    assert_eq!(replied, Ok(()), "the call that found a place");
-    assert_eq!(count(host, 53).await, Ok(1), "calls given up were handled");
-    let again = eventually(&binding, || async {
-        crate::delivery::local::board(left, RIGHT, soon())
-            .await
-            .is_some()
-    })
-    .await;
-    assert!(again, "a call given up kept its place");
+    assert_eq!(replied, Ok(1), "the call while every place was taken");
+    assert!(waited < RESPONSE_TIMEOUT / 2, "the call waited {waited:?}");
+    assert_eq!(count(host, 53).await, Ok(1), "the call was handled twice");
+    let full = crate::delivery::local::board(left, RIGHT, soon()).await;
+    assert!(full.is_none(), "the call gave back a place it never took");
+    drop(held);
 }
 
-/// A call beyond those a silo may await is handed back before it takes a
-/// place among the requests on their way to its peer.
-pub async fn calls_beyond_those_awaited_take_no_place<H: Harness>(binding: H::Binding) {
+/// A call beyond those a silo may await is refused on its own silo at
+/// once, and never handled, while the call before it is answered.
+pub async fn calls_beyond_those_awaited_are_refused_locally<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder()
         .in_flight(Capacity::ONE)
         .pending_calls(Capacity::ONE)
@@ -8240,13 +8207,7 @@ pub async fn calls_beyond_those_awaited_take_no_place<H: Harness>(binding: H::Bi
         )
         .await;
     assert!(slow.is_ok(), "the first call did not leave");
-    let landed = eventually(&binding, || async {
-        crate::delivery::local::board(left, RIGHT, soon())
-            .await
-            .is_some()
-    })
-    .await;
-    assert!(landed, "the first call kept its place");
+    let started = binding.now();
     let beyond = client
         .request_local(
             &counter,
@@ -8255,20 +8216,18 @@ pub async fn calls_beyond_those_awaited_take_no_place<H: Harness>(binding: H::Bi
             },
         )
         .await;
+    let waited = binding.now().saturating_sub(started);
     assert!(beyond.is_err(), "the call beyond the limit left");
+    assert!(waited < RESPONSE_TIMEOUT / 8, "the refusal took {waited:?}");
     let place = crate::delivery::local::board(left, RIGHT, soon()).await;
-    assert!(place.is_some(), "the call handed back took a place");
+    assert!(place.is_some(), "the call refused took a place");
     drop(place);
     let replied = match slow {
         Ok(awaiting) => awaiting.reply().await,
         Err(_) => Err(NoReply),
     };
     assert_eq!(replied, Ok(()), "the first call");
-    assert_eq!(
-        count(host, 54).await,
-        Ok(1),
-        "the call handed back was handled"
-    );
+    assert_eq!(count(host, 54).await, Ok(1), "the call refused was handled");
 }
 
 /// What [`dropped_at_the_link`] sets up.
@@ -8347,16 +8306,12 @@ async fn one_place_left<B: Binding + SpawnLocal>(binding: &B, left: &'static Kit
 }
 
 /// A call dropped while its link still decides whether to take its frame
-/// keeps its place until the link took the frame and the peer answered,
-/// and then gives it back once.
-pub async fn calls_dropped_at_their_link_keep_their_place_until_it_settles<H: Harness>(
+/// holds no place meanwhile, and arrives once the link took it.
+pub async fn calls_dropped_at_their_link_hold_no_place_and_arrive_once_taken<H: Harness>(
     binding: H::Binding,
 ) {
     let (left, host, kept, decide) = dropped_at_the_link::<H>(&binding, 55).await;
-    let soon = binding.now().saturating_add(Duration::from_millis(50));
-    let early = crate::delivery::local::board(left, RIGHT, soon)
-        .await
-        .is_some();
+    let free = one_place_left(&binding, left).await;
     let taken = <H::Binding as Binding>::Channels::try_send(&decide, true);
     assert!(taken.is_ok(), "the link stopped holding the call");
     assert!(
@@ -8364,28 +8319,29 @@ pub async fn calls_dropped_at_their_link_keep_their_place_until_it_settles<H: Ha
         "the call its link took never arrived: {:?}",
         count(host, 55).await
     );
+    assert!(free, "a call its link still held took a place");
     assert!(
         one_place_left(&binding, left).await,
-        "the place of the call did not come back exactly once"
-    );
-    assert!(
-        !early,
-        "a request took the place of a call its link still held"
+        "a place went missing once the call arrived"
     );
     drop(kept);
 }
 
 /// A call dropped while its link still decides whether to take its frame,
-/// which the link then refuses, gives its place back once.
-pub async fn calls_dropped_at_their_link_give_their_place_back_once_refused<H: Harness>(
+/// which the link then refuses, holds no place and is never handled.
+pub async fn calls_dropped_at_their_link_hold_no_place_and_are_not_handled_once_refused<
+    H: Harness,
+>(
     binding: H::Binding,
 ) {
     let (left, host, kept, decide) = dropped_at_the_link::<H>(&binding, 56).await;
+    let free = one_place_left(&binding, left).await;
     let refused = <H::Binding as Binding>::Channels::try_send(&decide, false);
     assert!(refused.is_ok(), "the link stopped holding the call");
+    assert!(free, "a call its link still held took a place");
     assert!(
         one_place_left(&binding, left).await,
-        "the place of the call did not come back exactly once"
+        "a place went missing once the call was refused"
     );
     assert_eq!(count(host, 56).await, Ok(0), "the refused call was handled");
     drop(kept);
@@ -8396,8 +8352,9 @@ pub async fn calls_dropped_at_their_link_give_their_place_back_once_refused<H: H
 /// each request until the test decides; a request to add one to `counter`,
 /// a call when `call`, whose link holds it past the response timeout and
 /// then takes it. Checks that its sender got it back, that while the link
-/// held it one place was free, that exactly one frame of it reached the
-/// link and was handled, and that its place came back.
+/// held it one place was free for a one-way message and both for a call,
+/// which takes none, that exactly one frame of it reached the link and was
+/// handled, and that every place was free in the end.
 async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, call: bool) {
     let config = ClusterConfig::builder()
         .in_flight(Capacity::from_const(2))
@@ -8429,14 +8386,17 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
         binding.sleep(RESPONSE_TIMEOUT * 2).await;
         let first = crate::delivery::local::board(left, RIGHT, soon()).await;
         let second = crate::delivery::local::board(left, RIGHT, soon()).await;
-        (decide, first.is_some() && second.is_none())
+        (decide, first.is_some() && second.is_some() == call)
     };
-    let (sent, (decide, one_free)) = join(sent, waited).await;
+    let (sent, (decide, kept_its_own)) = join(sent, waited).await;
     assert!(
         !sent,
         "a request its link never answered for was not handed back"
     );
-    assert!(one_free, "the held request did not keep exactly its place");
+    assert!(
+        kept_its_own,
+        "the held request did not keep exactly the places it took"
+    );
     let Some(decide) = decide else {
         unreachable!("the request never reached its link");
     };
@@ -8469,7 +8429,7 @@ async fn held_past_the_timeout<H: Harness>(binding: H::Binding, counter: u32, ca
 
 /// A call whose link does not answer before the response timeout is handed
 /// back to its caller and never sent again, though the link may still take
-/// it, and its place comes back once the link settles it.
+/// it, and holds no place meanwhile.
 pub async fn calls_held_by_their_link_past_the_timeout_leave_once<H: Harness>(binding: H::Binding) {
     held_past_the_timeout::<H>(binding, 57, true).await;
 }
@@ -8664,11 +8624,12 @@ pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(bindi
     assert!(again, "a place given back to a full calls grain was lost");
 }
 
-/// More callers than there are places among the requests on their way to
-/// another silo, behind a calls grain with a small mailbox, wait for a
-/// place, and each is served once: none is lost, refused or served twice.
-pub async fn senders_beyond_every_place_wait_and_are_served_once<H: Harness>(binding: H::Binding) {
-    const CALLS: u32 = 16;
+/// The suite's two silos, [`LEFT`] reaching the counters [`RIGHT`] hosts,
+/// whose mailboxes hold two requests, with at most two requests on their
+/// way at once, behind a calls grain whose mailbox holds two.
+async fn crowded<H: Harness>(
+    binding: &H::Binding,
+) -> (Client<Kit<H::Binding>>, Client<Kit<H::Binding>>) {
     let config = ClusterConfig::builder()
         .in_flight(Capacity::from_const(2))
         .calls_mailbox(Capacity::from_const(2))
@@ -8682,16 +8643,113 @@ pub async fn senders_beyond_every_place_wait_and_are_served_once<H: Harness>(bin
         Capacity::from_const(2),
     );
     let (left, right) = (Client::new(left), Client::new(right));
-    advertised(&binding, left).await;
-    let calls = join_all((0..CALLS).map(|_| ask::<_, CounterApi, _>(left, 64, Add(1)))).await;
-    assert!(calls.iter().all(Result::is_ok), "{calls:?}");
-    let mut counts: Vec<u32> = calls.into_iter().flatten().collect();
-    counts.sort_unstable();
-    assert_eq!(counts, (1..=CALLS).collect::<Vec<_>>());
-    assert_eq!(count(right, 64).await, Ok(CALLS));
+    advertised(binding, left).await;
+    (left, right)
+}
+
+/// More one-way messages than there are places among the requests on their
+/// way to another silo wait for a place, and each is handled once: none is
+/// lost, refused or handled twice.
+pub async fn senders_beyond_every_place_wait_and_are_served_once<H: Harness>(binding: H::Binding) {
+    const POSTS: u32 = 16;
+    let (left, right) = crowded::<H>(&binding).await;
+    let counter = GrainId::<CounterApi>::new(64);
+    let posts = join_all((0..POSTS).map(|_| left.post_local(&counter, Add(1)))).await;
+    assert!(
+        posts.iter().all(Result::is_ok),
+        "a sender got its message back"
+    );
+    assert!(
+        eventually(&binding, || async { count(right, 64).await == Ok(POSTS) }).await,
+        "{:?} of {POSTS}",
+        count(right, 64).await
+    );
     for tally in [REFUSED, NEVER_RECEIVED] {
         assert_eq!(count(right, tally).await, Ok(0), "tally {tally}");
     }
+}
+
+/// More calls at once than a grain on another silo has room for are each
+/// answered before the response timeout, with their reply or, when the
+/// grain had no room, with no reply, and each answered with its reply was
+/// handled once, and no other: a call refused is never handled.
+pub async fn calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_once<H: Harness>(
+    binding: H::Binding,
+) {
+    const CALLS: u32 = 16;
+    let (left, right) = crowded::<H>(&binding).await;
+    let started = binding.now();
+    let calls = join_all((0..CALLS).map(|_| ask::<_, CounterApi, _>(left, 69, Add(1)))).await;
+    let waited = binding.now().saturating_sub(started);
+    assert!(
+        waited < RESPONSE_TIMEOUT / 2,
+        "the callers waited {waited:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| matches!(call, Ok(_) | Err(NoReply))),
+        "{calls:?}"
+    );
+    let mut counts: Vec<u32> = calls.into_iter().flatten().collect();
+    counts.sort_unstable();
+    let answered = u32::try_from(counts.len()).unwrap_or(u32::MAX);
+    assert_eq!(counts, (1..=answered).collect::<Vec<_>>());
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    assert_eq!(
+        count(right, 69).await,
+        Ok(answered),
+        "a call refused was handled"
+    );
+}
+
+/// [`LEFT`] calls a counter on [`RIGHT`] whose mailbox, of room for one
+/// request, holds one behind a turn that lasts twice the response timeout:
+/// what the call got and how long it took, and the counter's count once
+/// the turn and the request behind it were handled.
+async fn called_while_busy<H: Harness>(
+    binding: H::Binding,
+    key: u32,
+) -> (Result<u32, NoReply>, Duration, Result<u32, NoReply>) {
+    let (left, right) = narrow::<H>(binding.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN).await;
+    let counter = GrainId::<CounterApi>::new(key);
+    let busy = Plod {
+        duration: RESPONSE_TIMEOUT * 2,
+    };
+    assert!(left.post_local(&counter, busy).await.is_ok());
+    binding.sleep(Duration::from_millis(20)).await;
+    assert!(left.post_local(&counter, Add(1)).await.is_ok());
+    binding.sleep(Duration::from_millis(20)).await;
+    let started = binding.now();
+    let called = ask::<_, CounterApi, _>(left, key, Add(1)).await;
+    let waited = binding.now().saturating_sub(started);
+    binding.sleep(RESPONSE_TIMEOUT * 2).await;
+    let handled = eventually(&binding, || async { count(right, key).await == Ok(2) }).await;
+    binding.sleep(RESPONSE_TIMEOUT / 2).await;
+    let total = count(right, key).await;
+    assert!(
+        handled,
+        "the busy turn and the request behind it: {total:?}"
+    );
+    (called, waited, total)
+}
+
+/// A call to a grain on another silo whose mailbox is full is answered
+/// with no reply at once, not at the response timeout.
+pub async fn calls_to_a_full_grain_elsewhere_are_refused_at_once<H: Harness>(binding: H::Binding) {
+    let (called, waited, _) = called_while_busy::<H>(binding, 70).await;
+    assert_eq!(called, Err(NoReply), "the call to the full grain");
+    assert!(waited < RESPONSE_TIMEOUT / 4, "the refusal took {waited:?}");
+}
+
+/// A call refused by a grain on another silo whose mailbox was full is
+/// never handled there later.
+pub async fn calls_refused_by_a_full_grain_elsewhere_are_never_handled<H: Harness>(
+    binding: H::Binding,
+) {
+    let (called, _, total) = called_while_busy::<H>(binding, 71).await;
+    assert_eq!(called, Err(NoReply), "the call to the full grain");
+    assert_eq!(total, Ok(2), "the refused call was handled");
 }
 
 /// The most places a silo hands out among the requests on their way to
@@ -9091,10 +9149,10 @@ macro_rules! conformance_tests {
             remote_senders_wait_for_slow_grains,
             remote_grains_that_stay_busy_hand_messages_back,
             places_are_kept_per_peer_and_come_back_when_dropped,
-            calls_wait_for_places_and_keep_none_they_gave_up,
-            calls_beyond_those_awaited_take_no_place,
-            calls_dropped_at_their_link_keep_their_place_until_it_settles,
-            calls_dropped_at_their_link_give_their_place_back_once_refused,
+            calls_leave_while_every_place_to_their_peer_is_taken,
+            calls_beyond_those_awaited_are_refused_locally,
+            calls_dropped_at_their_link_hold_no_place_and_arrive_once_taken,
+            calls_dropped_at_their_link_hold_no_place_and_are_not_handled_once_refused,
             places_given_back_to_a_full_calls_grain_come_back,
             calls_held_by_their_link_past_the_timeout_leave_once,
             one_way_messages_held_by_their_link_past_the_timeout_leave_once,
@@ -9102,6 +9160,9 @@ macro_rules! conformance_tests {
             one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost_by_hosts,
             calls_their_link_never_confirmed_ask_the_directory_again,
             senders_beyond_every_place_wait_and_are_served_once,
+            calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_once,
+            calls_to_a_full_grain_elsewhere_are_refused_at_once,
+            calls_refused_by_a_full_grain_elsewhere_are_never_handled,
             places_to_all_peers_together_are_capped_and_shared,
             replies_cross_full_lanes_back_to_their_caller,
             senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_next_holder,
