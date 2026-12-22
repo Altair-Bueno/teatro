@@ -871,10 +871,10 @@ where
 /// A sender that got no reply knows no order either. It stops waiting after
 /// one response timeout, while its start may still be on its way, and may
 /// take effect after a later stop, or replace the timer of a later start.
-/// No single response timeout bounds that: each step, such as finding the
-/// reminder grain or waiting for the link to its silo, may take one of its
-/// own. Nor does an `Ok` for a later start or stop settle it: the older
-/// start may still land after that one.
+/// No single response timeout bounds that: finding the reminder grain and
+/// then handing the start to its silo may take one each, and a link may
+/// deliver it later still. Nor does an `Ok` for a later start or stop settle
+/// it: the older start may still land after that one.
 ///
 /// It stays because grains reach their timers through
 /// [`LocalSetTimer`](teatro::system::LocalSetTimer), a capability of their

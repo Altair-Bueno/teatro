@@ -55,7 +55,7 @@ Two fields join `Header`:
 
 A message waits for room until its deadline, the end of its caller's wait or the response timeout, whichever comes first; one held for another silo ends earlier, as said above. Its leave ends before that by the margin of the settings below, or by half of what is left if that is less, so that the receipt is back in time. Every message can thus be offered, however short its deadline. One whose leave ended is not offered again: it waits on its silo and ends as `Refused` at its deadline.
 
-**One response timeout covers the wait for room and the reply together**, on every silo. Today a call on the grain's own silo gets it twice and one to another silo once. Giving remote calls two would need word of when a call was queued. The price is that a local call that found room late has less time left for its reply. This is a step of its own, which can land first.
+The caller of a waiting call stops waiting one response timeout after it made the call, however long the call waited for room (`SiloConfig::response_timeout`), so a call that found room late has less time left for its reply.
 
 ## What bounds the queue
 
@@ -113,5 +113,4 @@ These hold on tokio and on embassy, each as a conformance scenario unless anothe
 - offers get their turn among local senders to a full grain, on tokio only;
 - a full ingress still refuses a call at once;
 - a sender's shorter wait for room ends in `Refused` at that time;
-- a call gets one response timeout in all, on its own silo and elsewhere;
 - replies and messages to idle grains pass while more offers wait than `LinkConfig::serving` allows, as a test of teatro-nats.

@@ -36,7 +36,8 @@
 //!   until it ends.
 //! - Expired requests are answered with
 //!   [`CallError::NoReply`](teatro::CallError::NoReply) without running, and
-//!   awaited replies resolve to it after the silo's response timeout.
+//!   awaited replies resolve to it once the silo's response timeout passed
+//!   since the call was made.
 //! - A call no mailbox took is refused: it comes back as
 //!   [`Undelivered`](teatro::Undelivered), or resolves to
 //!   [`CallError::Refused`](teatro::CallError::Refused) when another silo
@@ -45,7 +46,8 @@
 //! # Delivery
 //!
 //! Every send, call and engine message waits while the target's mailbox is
-//! full, until the silo's response timeout or the message's time to live.
+//! full, until the silo's response timeout or the message's time to live. A
+//! call gets that timeout once, for this wait and its reply together.
 //! A message is handed back [`Undelivered`](teatro::Undelivered) only when
 //! no grain serves it here, its placement forbids it, no activation could
 //! be started for it, its mailbox stayed full, or each activation it was

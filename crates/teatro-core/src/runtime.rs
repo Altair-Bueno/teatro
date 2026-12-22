@@ -13,9 +13,10 @@
 //!   load produced [`NoReply`](crate::NoReply): saving a default over
 //!   unreadable state would erase it.
 //! - **Response timeout.** Every awaited reply resolves to
-//!   [`CallError::NoReply`](crate::CallError::NoReply) after a configured
-//!   timeout, including calls to capabilities. This also ends call cycles
-//!   between grains in write turns, which can never be let in.
+//!   [`CallError::NoReply`](crate::CallError::NoReply) once a configured
+//!   timeout passed since the call was made, including calls to capabilities:
+//!   the call's wait for room counts. This also ends call cycles between grains
+//!   in write turns, which can never be let in.
 //! - **Refusals.** A call resolves to
 //!   [`CallError::Refused`](crate::CallError::Refused), or comes back as
 //!   [`Undelivered`](crate::Undelivered), only when its turn certainly never

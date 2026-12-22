@@ -8,16 +8,22 @@ use crate::binding::Capacity;
 /// Settings of a whole silo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct SiloConfig {
-    /// How long an awaited reply may take before it resolves to
-    /// [`CallError::NoReply`](teatro::CallError::NoReply), and how long a
-    /// sender waits for room in a full mailbox before the message is handed
-    /// back undelivered.
+    /// How long a call may take, from when it is made until its caller
+    /// hears an outcome: its wait for room in a full mailbox, its way to
+    /// another silo and the wait for its reply all count, wherever the grain
+    /// lives. A call that found no room by then is handed back undelivered,
+    /// or refused; one that may have run resolves to
+    /// [`CallError::NoReply`](teatro::CallError::NoReply). So a call that
+    /// found room late has less time left for its reply.
     ///
-    /// It also bounds how long a sender waits for the link to another silo
-    /// to answer whether it took a frame. A message whose link has not
-    /// answered by then is never sent again, but the link may still deliver
-    /// it: a call gets no reply, and a one-way message is handed back, which
-    /// then means "not confirmed". Its
+    /// The sender of a one-way message waits as long for room in a full
+    /// mailbox before the message is handed back. For a grain on another
+    /// silo it may wait as long again at each further step: until the
+    /// message may leave, and until the link answers whether it took it.
+    ///
+    /// A message whose link has not answered in time is never sent again,
+    /// but the link may still deliver it: a call gets no reply, and a
+    /// one-way message is handed back, which then means "not confirmed". Its
     /// place among the requests on their way to that silo comes back once
     /// the link answers, and settles the frame if it took it.
     #[builder(default = Duration::from_secs(30))]
@@ -29,7 +35,8 @@ pub struct SiloConfig {
     /// subscribers of that type, and tells the silo's
     /// [undelivered](crate::Boot::on_undelivered) hooks. The grain keeping
     /// those subscribers, which waits no longer than the fanout waits for
-    /// its reply, refuses the item instead, and is offered it again as
+    /// its reply, but for the time the item took to reach another silo,
+    /// refuses the item instead, and is offered it again as
     /// [`delivery_attempts`](Self::delivery_attempts) allows; once it handed
     /// the item to one task, that task delivers what the spawner has no room
     /// for itself.

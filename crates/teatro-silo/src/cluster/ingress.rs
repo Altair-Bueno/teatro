@@ -637,7 +637,7 @@ macro_rules! flavor {
             {
                 let deadline = frame.header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
                 let until = delivery::until(silo, deadline);
-                delivery::hand(silo, peer, frame, deadline, until).await
+                delivery::hand(silo, peer, frame, deadline, until, None).await
             }
 
             /// [`transmit`] `frame` to `holder`, which this silo knows to
@@ -656,7 +656,7 @@ macro_rules! flavor {
             {
                 let handed = transmit(silo, holder.clone(), frame).await;
                 if handed == Handed::Unconfirmed {
-                    delivery::evict::<I, S>(silo, at, holder).await;
+                    delivery::evict::<I, S>(silo, at, holder, None).await;
                 }
                 handed
             }

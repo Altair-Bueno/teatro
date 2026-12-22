@@ -24,7 +24,8 @@
 //! A [`Subscribers`] grain takes an item by handing it, for all its
 //! subscribers, to one task, which shares it out among more. It refuses an
 //! item only when no task took it, and an offer expires once the fanout
-//! that made it waits for the reply no more. So an item offered again
+//! that made it waits for the reply no more, or as much later as it took to
+//! reach another silo. So an item offered again
 //! repeats only when a task took it but the reply telling so got lost or
 //! came too late.
 //!

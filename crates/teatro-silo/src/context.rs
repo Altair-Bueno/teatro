@@ -501,11 +501,13 @@ pub(crate) fn downcast<T: 'static>(reply: Reply) -> Result<T, NoReply> {
         .map_err(|_mismatch| NoReply)
 }
 
-/// A reply being awaited, resolving to [`CallError::NoReply`] after the
-/// silo's response timeout.
+/// A reply being awaited, resolving to [`CallError::NoReply`] once the
+/// silo's response timeout passed since the call was made, however much of
+/// it the call spent waiting for room.
 pub struct Awaiting<S: Silo, T> {
     silo: &'static S,
     receiver: ReplyReceiver<S>,
+    until: Duration,
     reply: PhantomData<fn() -> T>,
     #[cfg(feature = "tracing")]
     call: tracing::Span,
@@ -518,33 +520,45 @@ impl<S: Silo, T> fmt::Debug for Awaiting<S, T> {
 }
 
 impl<S: Silo, T: 'static> Awaiting<S, T> {
-    pub(crate) const fn new(silo: &'static S, receiver: ReplyReceiver<S>) -> Self {
+    /// A reply awaited for the silo's response timeout from now on.
+    pub(crate) fn new(silo: &'static S, receiver: ReplyReceiver<S>) -> Self {
+        Self::ending(silo, receiver, local::until(silo, None))
+    }
+
+    /// A reply awaited until `until`.
+    pub(crate) const fn ending(
+        silo: &'static S,
+        receiver: ReplyReceiver<S>,
+        until: Duration,
+    ) -> Self {
         Self {
             silo,
             receiver,
+            until,
             reply: PhantomData,
             #[cfg(feature = "tracing")]
             call: tracing::Span::none(),
         }
     }
 
-    /// [`new`](Self::new), for a call whose span is the current one and
-    /// lasts until the reply.
-    pub(crate) fn called(silo: &'static S, receiver: ReplyReceiver<S>) -> Self {
+    /// [`ending`](Self::ending), for a call whose span is the current one
+    /// and lasts until the reply.
+    pub(crate) fn called(silo: &'static S, receiver: ReplyReceiver<S>, until: Duration) -> Self {
         Self {
             #[cfg(feature = "tracing")]
             call: tracing::Span::current(),
-            ..Self::new(silo, receiver)
+            ..Self::ending(silo, receiver, until)
         }
     }
 
-    /// Wait for the reply.
+    /// Wait for the reply, until the response timeout passed since the call
+    /// was made. A reply that is already here is returned even later.
     ///
     /// # Errors
     ///
     /// [`CallError::Refused`] when the silo holding the grain had no room
     /// for the call, which never ran. [`CallError::NoReply`] when the turn
-    /// failed, the reply was lost, the response timeout elapsed first, or
+    /// failed, the reply was lost, the response timeout passed first, or
     /// nobody knows whether the call ran.
     pub async fn reply(self) -> Result<T, CallError> {
         let reply = self.outcome().await?;
@@ -557,7 +571,7 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     }
 
     async fn outcome(mut self) -> Result<Reply, CallError> {
-        let wait = self.silo.config().response_timeout;
+        let wait = self.until.saturating_sub(self.silo.binding().now());
         let reply = recv_within(self.silo, &mut self.receiver, wait)
             .await
             .unwrap_or(Err(CallError::NoReply));
@@ -954,7 +968,9 @@ impl<S: Silo> Client<S> {
 
     /// Call `to` with `msg`, also reaching capabilities and other interfaces
     /// grains cannot message directly, waiting while its mailbox is full, as
-    /// a future that stays on the current thread.
+    /// a future that stays on the current thread. The call is made when the
+    /// future is first polled, and from then on one response timeout covers
+    /// that wait and the reply.
     ///
     /// # Errors
     ///

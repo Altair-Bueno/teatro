@@ -657,14 +657,10 @@ impl<S: Silo> Sessions<S> {
 /// response timeout.
 ///
 /// Nothing holds a drain up for ever. The shards wait for the answer of a plug
-/// for [`RouterConfig::plug_timeout`]. A message proxied to a grain on
-/// this silo waits at most the silo's
-/// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) for room,
-/// and as long again for its reply. To a grain on another silo, each of four
-/// steps may take that long: finding the silo that holds the grain, room at
-/// the link to it, the link's answer whether it took the message, and the
-/// reply. It takes longer still when the link refuses the message and it is
-/// sent again, or when mailboxes of the silo's own grains are full.
+/// for [`RouterConfig::plug_timeout`]. A message proxied to a grain
+/// gets the silo's
+/// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) once, for
+/// everything from finding the grain to its reply, on this silo or another.
 ///
 /// A shard notices only at its next message or wake-up that a proxied
 /// message's task panicked, or what a task whose wake-up was lost reported.

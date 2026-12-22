@@ -13,8 +13,8 @@ pub(crate) enum Handed {
     /// The link refused it, or it never reached the link: it did not
     /// leave.
     Refused,
-    /// The link did not answer before the response timeout: it may still
-    /// take the frame, so the frame is not sent again.
+    /// The link did not answer in time: it may still take the frame, so the
+    /// frame is not sent again.
     Unconfirmed,
 }
 
@@ -794,13 +794,13 @@ macro_rules! delivery {
                             match cross::<J, S>(silo, peer.clone(), &at, envelope, handover).await {
                                 Crossed::Sent => return,
                                 Crossed::Unconfirmed(envelope) => {
-                                    evict::<J, S>(silo, at, peer).await;
+                                    evict::<J, S>(silo, at, peer, None).await;
                                     give_up::<J, S>(silo, envelope, None, loss);
                                     return;
                                 }
                                 Crossed::Unfit(envelope) => envelope,
                                 Crossed::Refused(envelope) => {
-                                    evict::<J, S>(silo, at, peer).await;
+                                    evict::<J, S>(silo, at, peer, None).await;
                                     envelope
                                 }
                             }
@@ -880,7 +880,7 @@ macro_rules! delivery {
                             peer: Some(origin),
                         };
                         let until = until(silo, deadline);
-                        match hand(silo, peer, frame, deadline, until).await {
+                        match hand(silo, peer, frame, deadline, until, None).await {
                             Handed::Taken => {
                                 sink.release();
                                 return Crossed::Sent;
@@ -891,7 +891,7 @@ macro_rules! delivery {
                         }
                     }
                     None => {
-                        let terms = Terms { deadline, decode: None };
+                        let terms = Terms { deadline, ends: None, decode: None };
                         match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer, to, key, payload, sink, &terms)).await {
                             Offered::Sent => return Crossed::Sent,
                             Offered::Retry((), sink) => (Some(true), sink),
@@ -1020,14 +1020,16 @@ macro_rules! delivery {
             /// refused it, or until `until`: first, for a request, until
             /// fewer requests than the silo allows are on their way to
             /// `peer`, then until the link has room for it; then for the
-            /// link's answer, until the response timeout, after which the
-            /// link may still take the frame.
+            /// link's answer, until `ends`, when the caller who awaits the
+            /// frame's outcome stops waiting, or for the response timeout
+            /// without one. The link may still take the frame after that.
             pub(crate) async fn hand<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 deadline: Option<Duration>,
                 until: Duration,
+                ends: Option<Duration>,
             ) -> Handed
             where
                 S: Silo,
@@ -1041,7 +1043,7 @@ macro_rules! delivery {
                 } else {
                     None
                 };
-                depart(silo, peer, frame, deadline, until, place).await
+                depart(silo, peer, frame, deadline, until, ends, place).await
             }
 
             /// [`hand`], for a frame that holds `place`, if it boards.
@@ -1051,6 +1053,7 @@ macro_rules! delivery {
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
                 deadline: Option<Duration>,
                 until: Duration,
+                ends: Option<Duration>,
                 place: Option<Place<S>>,
             ) -> Handed
             where
@@ -1079,7 +1082,9 @@ macro_rules! delivery {
                 if handed.is_err() {
                     return Handed::Refused;
                 }
-                let wait = silo.config().response_timeout;
+                let wait = ends.map_or(silo.config().response_timeout, |ends| {
+                    ends.saturating_sub(silo.binding().now())
+                });
                 let answer = recv_within(silo, &mut receiver, wait).await;
                 let answer = answer.and_then(Result::ok);
                 match answer.as_ref().and_then(|reply| reply.0.downcast_ref::<Result<(), Refused>>()) {
@@ -1089,11 +1094,21 @@ macro_rules! delivery {
                 }
             }
 
-            /// How a message travels: until when it is worth delivering, and
+            /// How a message travels: until when it is worth delivering,
+            /// when its caller stops waiting, if one awaits its outcome, and
             /// how its reply is read back from another silo.
             struct Terms<S: Silo> {
                 deadline: Option<Duration>,
+                ends: Option<Duration>,
                 decode: Option<Decoder<S>>,
+            }
+
+            impl<S: Silo> Terms<S> {
+                /// Until when the message may wait to leave, unless the
+                /// response timeout passes first.
+                fn leaves_by(&self) -> Option<Duration> {
+                    self.deadline.into_iter().chain(self.ends).min()
+                }
             }
 
             /// What became of a message offered to another silo.
@@ -1105,8 +1120,8 @@ macro_rules! delivery {
                 /// It cannot cross a link, or the peer stayed too busy for it
                 /// until its deadline, as the loss tells.
                 Failed(M, Sink<S>, Loss),
-                /// Its link did not answer before the response timeout and
-                /// may still deliver it: it is never sent again.
+                /// Its link did not answer in time and may still deliver it: it
+                /// is never sent again.
                 Unconfirmed(M, Sink<S>),
             }
 
@@ -1175,7 +1190,7 @@ macro_rules! delivery {
                     (None, _) => Kind::Send,
                     (Some(_), None) => return Offered::Failed((), sink, Loss::Refused),
                     (Some(reply), Some(decode)) => {
-                        let Some(id) = expect(silo, reply, decode, terms.deadline).await else {
+                        let Some(id) = expect(silo, reply, decode, terms.leaves_by()).await else {
                             return Offered::Failed((), sink, Loss::Refused);
                         };
                         Kind::Call(id)
@@ -1196,8 +1211,8 @@ macro_rules! delivery {
                     continuation,
                     peer: None,
                 };
-                let until = until(silo, terms.deadline);
-                let handed = hand(silo, peer, frame, terms.deadline, until).await;
+                let until = until(silo, terms.leaves_by());
+                let handed = hand(silo, peer, frame, terms.deadline, until, terms.ends).await;
                 if handed == Handed::Taken {
                     sink.release();
                     return Offered::Sent;
@@ -1249,8 +1264,10 @@ macro_rules! delivery {
             }
 
             /// Tell the activator of `J` that `peer` refused a message to
-            /// `key`, or never confirmed taking it.
-            pub(crate) async fn evict<J, S>(silo: &'static S, key: J::Key, peer: PeerOf<S>)
+            /// `key`, or never confirmed taking it, waiting for room until
+            /// `ends`, when the caller of that message stops waiting, or
+            /// for the response timeout.
+            pub(crate) async fn evict<J, S>(silo: &'static S, key: J::Key, peer: PeerOf<S>, ends: Option<Duration>)
             where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
@@ -1259,7 +1276,7 @@ macro_rules! delivery {
                 let Some(activator) = Route::<J>::host(silo).activator().cloned() else {
                     return;
                 };
-                let until = until(silo, None);
+                let until = until(silo, ends);
                 let _activator_gone = offer(silo, activator, until, Evict::<J, S> { key, peer }, |msg| {
                     Envelope::internal((), msg.into())
                 })
@@ -1333,7 +1350,8 @@ macro_rules! delivery {
                 terms.deadline = deadline_of::<S, M>(silo, terms.deadline);
                 #[cfg(feature = "tracing")]
                 let to = key.clone();
-                let until = until(silo, terms.deadline);
+                let leaves_by = terms.leaves_by();
+                let until = until(silo, leaves_by);
                 let mut key = key;
                 let mut value = (msg, sink);
                 let mut drained = false;
@@ -1343,7 +1361,7 @@ macro_rules! delivery {
                         routed::<J, S>,
                         key,
                         value,
-                        terms.deadline,
+                        leaves_by,
                         false,
                         true,
                         Patience::Wait,
@@ -1372,7 +1390,7 @@ macro_rules! delivery {
                             break loss;
                         }
                         Offered::Unconfirmed(msg, sink) => {
-                            evict::<J, S>(silo, at, peer).await;
+                            evict::<J, S>(silo, at, peer, terms.ends).await;
                             if !sink.ignored() {
                                 sink.fail();
                                 return Ok(());
@@ -1389,7 +1407,7 @@ macro_rules! delivery {
                                 ?peer,
                                 "peer refused the message"
                             );
-                            evict::<J, S>(silo, at.clone(), peer).await;
+                            evict::<J, S>(silo, at.clone(), peer, terms.ends).await;
                             key = at;
                             value = (msg, sink);
                             if !wait_out(silo, Duration::ZERO, until).await {
@@ -1433,13 +1451,14 @@ macro_rules! delivery {
                 $($routed)*
                 $($remote)*
             {
-                post(silo, key, msg, Sink::ignore(), Terms { deadline, decode: None })
+                post(silo, key, msg, Sink::ignore(), Terms { deadline, ends: None, decode: None })
                     .await
                     .map_err(|(msg, _, _)| Undelivered::new(msg))
             }
 
             /// Send `msg` to the grain `key`, returning its reply to await, or
-            /// `msg` and why it went nowhere.
+            /// `msg` and why it went nowhere. One response timeout from now
+            /// covers both.
             #[cfg_attr(feature = "tracing", tracing::instrument(
                 target = "teatro::message",
                 level = "debug",
@@ -1465,12 +1484,13 @@ macro_rules! delivery {
                 $($routed)*
                 $($remote)*
             {
+                let ends = until(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let decode = crate::cluster::decoder::<S, J, M>();
                 let sink = Sink::calling(sender, decode);
-                let terms = Terms { deadline, decode: Some(decode) };
+                let terms = Terms { deadline, ends: Some(ends), decode: Some(decode) };
                 match post(silo, key, msg, sink, terms).await {
-                    Ok(()) => Ok(Awaiting::called(silo, receiver)),
+                    Ok(()) => Ok(Awaiting::called(silo, receiver, ends)),
                     Err((msg, _, loss)) => Err((msg, loss)),
                 }
             }
@@ -1520,7 +1540,7 @@ macro_rules! delivery {
                 $($routed)*
                 $($remote)*
             {
-                post(silo, key, msg, Sink::then(silo, then), Terms { deadline, decode: None })
+                post(silo, key, msg, Sink::then(silo, then), Terms { deadline, ends: None, decode: None })
                     .await
                     .map_err(|(msg, _, _)| Undelivered::new(msg))
             }
@@ -1529,9 +1549,8 @@ macro_rules! delivery {
             /// returning its outcome to await: decoded into what the grain
             /// takes when it is here, so that `M` may belong to any interface
             /// the grain implements, and handed on as it is to the silo that
-            /// holds the grain otherwise. Refused when it certainly went
-            /// nowhere, and no reply when its link never confirmed taking
-            /// it.
+            /// holds the grain otherwise. An error when it certainly went
+            /// nowhere. One response timeout from now covers both.
             pub(crate) async fn call_encoded<S, J, M>(
                 silo: &'static S,
                 key: J::Key,
@@ -1569,6 +1588,7 @@ macro_rules! delivery {
                 $($routed)*
                 $($remote)*
             {
+                let ends = until(silo, None);
                 let message = Fingerprint::message::<M>();
                 let decoded = silo.network().and_then(|network| {
                     <S as Route<J>>::Implements::decode_mail(&network.codec, message, payload.as_ref()).ok()
@@ -1576,8 +1596,9 @@ macro_rules! delivery {
                 let mail = <S as Route<J>>::mail(decoded.ok_or(CallError::Refused)?);
                 let deadline = deadline_of::<S, M>(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let terms = Terms { deadline, decode: Some(answered::<S>) };
-                let until = until(silo, deadline);
+                let terms = Terms { deadline, ends: Some(ends), decode: Some(answered::<S>) };
+                let leaves_by = terms.leaves_by();
+                let until = until(silo, leaves_by);
                 let mut key = key;
                 let mut value = (mail, Sink::calling(sender, answered::<S>));
                 let mut drained = false;
@@ -1587,7 +1608,7 @@ macro_rules! delivery {
                         routed::<J, S>,
                         key,
                         value,
-                        deadline,
+                        leaves_by,
                         false,
                         true,
                         Patience::Wait,
@@ -1596,7 +1617,7 @@ macro_rules! delivery {
                     )
                     .await;
                     let (peer, at, (mail, sink)) = match delivered {
-                        Ok(()) => return Ok(Awaiting::called(silo, receiver)),
+                        Ok(()) => return Ok(Awaiting::called(silo, receiver, ends)),
                         Err(Refusal::Refused(_) | Refusal::Fenced(..)) => return Err(CallError::Refused),
                         Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
                     };
@@ -1607,14 +1628,15 @@ macro_rules! delivery {
                     let payload = payload.clone();
                     let to = (Fingerprint::interface::<J>(), J::VERSION, message);
                     match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &terms)).await {
-                        Offered::Sent => return Ok(Awaiting::called(silo, receiver)),
+                        Offered::Sent => return Ok(Awaiting::called(silo, receiver, ends)),
                         Offered::Failed((), _, _) => return Err(CallError::Refused),
-                        Offered::Unconfirmed((), _) => {
-                            evict::<J, S>(silo, at, peer).await;
-                            return Err(CallError::NoReply);
+                        Offered::Unconfirmed((), sink) => {
+                            evict::<J, S>(silo, at, peer, terms.ends).await;
+                            sink.fail();
+                            return Ok(Awaiting::called(silo, receiver, ends));
                         }
                         Offered::Retry((), sink) => {
-                            evict::<J, S>(silo, at.clone(), peer).await;
+                            evict::<J, S>(silo, at.clone(), peer, terms.ends).await;
                             key = at;
                             value = (mail, sink);
                             if !wait_out(silo, Duration::ZERO, until).await {
@@ -1631,9 +1653,10 @@ macro_rules! delivery {
             /// directory names for that grain, returning its outcome to
             /// await, or why the message went nowhere. When that is this
             /// silo, which may host the grain all the same, the message goes
-            /// through its own ingress, as one from another silo would. It
-            /// expires once the response timeout passed, when nobody awaits
-            /// its outcome any more.
+            /// through its own ingress, as one from another silo would. One
+            /// response timeout from now covers the directory's answer, the
+            /// call and its outcome, and the message expires with it, when
+            /// nobody awaits its outcome any more.
             pub(crate) async fn call_unrouted<S, M>(
                 silo: &'static S,
                 (interface, version): (Fingerprint, u16),
@@ -1647,45 +1670,50 @@ macro_rules! delivery {
                 $($directory)*
                 $($ingress)*
             {
-                let deadline = deadline_of::<S, M>(silo, Some(until(silo, None)));
+                let ends = until(silo, None);
+                let deadline = deadline_of::<S, M>(silo, Some(ends));
                 let me = silo.network().ok_or(Loss::Unserved)?.me.clone();
                 let locate = teatro::system::Locate::new(interface, version, key.clone());
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                to_pinned(silo, crate::cluster::directory::<S>, (), locate, None, |key, locate| {
+                to_pinned(silo, crate::cluster::directory::<S>, (), locate, Some(ends), |key, locate| {
                     Envelope::new(key, locate.into(), Sink::awaiting(sender), None)
                 })
                 .await
                 .map_err(|_| Loss::Unreachable)?;
-                let located = Awaiting::<S, Option<PeerOf<S>>>::new(silo, receiver).reply().await;
+                let located = Awaiting::<S, Option<PeerOf<S>>>::ending(silo, receiver, ends).reply().await;
                 let holder = located.map_err(|_| Loss::Unreachable)?.ok_or(Loss::Unserved)?;
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let to = (interface, version, Fingerprint::message::<M>());
                 if holder == me {
-                    enter(silo, me, to, (key, payload), sender, deadline).await?;
-                    return Ok(Awaiting::called(silo, receiver));
+                    enter(silo, me, to, (key, payload), sender, (deadline, ends)).await?;
+                    return Ok(Awaiting::called(silo, receiver, ends));
                 }
-                let terms = Terms { deadline, decode: Some(answered::<S>) };
+                let terms = Terms { deadline, ends: Some(ends), decode: Some(answered::<S>) };
                 let sink = Sink::awaiting(sender);
                 match transmit_encoded::<S>(silo, holder, to, key, payload, sink, &terms).await {
-                    Offered::Sent => Ok(Awaiting::called(silo, receiver)),
+                    Offered::Sent => Ok(Awaiting::called(silo, receiver, ends)),
                     Offered::Retry((), _) => Err(Loss::Unreachable),
                     Offered::Failed((), _, loss) => Err(loss),
-                    Offered::Unconfirmed((), _) => Err(Loss::Lost),
+                    Offered::Unconfirmed((), sink) => {
+                        sink.fail();
+                        Ok(Awaiting::called(silo, receiver, ends))
+                    }
                 }
             }
 
             /// Hand a call, already encoded, to the ingress of this silo,
             /// `me`, as if another silo had sent it, except that no mailbox
             /// its peers filled refuses it, its reply going to `reply`; an
-            /// error when the grain did not take it. `to` is as
-            /// for [`transmit_encoded`].
+            /// error when the grain did not take it. Without word of that
+            /// until `ends`, it may have. `to` is as for
+            /// [`transmit_encoded`].
             async fn enter<S>(
                 silo: &'static S,
                 me: PeerOf<S>,
                 (interface, version, message): (Fingerprint, u16, Fingerprint),
                 (key, payload): (BufferOf<S>, BufferOf<S>),
                 reply: crate::host::ReplySender<S>,
-                deadline: Option<Duration>,
+                (deadline, ends): (Option<Duration>, Duration),
             ) -> Result<(), Loss>
             where
                 S: Silo,
@@ -1712,13 +1740,25 @@ macro_rules! delivery {
                 let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let until = until(silo, deadline);
                 let received = Receive { from: me, frame };
-                let entered = aside(silo, Some(until), received, |msg| {
-                    Envelope::new((), msg.into(), Sink::awaiting(sender), Some(until))
-                })
-                .await;
-                let taken = match entered {
-                    Ok(()) => crate::context::taken::<S>(receipt, true).await,
-                    Err(_) => Err(crate::Declined::Busy),
+                let timeout = silo.binding().sleep(ends.saturating_sub(now));
+                let mut entered = false;
+                let entering = async {
+                    aside(silo, None, received, |msg| {
+                        Envelope::new((), msg.into(), Sink::awaiting(sender), Some(until))
+                    })
+                    .await
+                    .map_err(|_| crate::Declined::Busy)?;
+                    entered = true;
+                    crate::context::taken::<S>(receipt, true).await
+                };
+                let taken = match select(pin!(entering), pin!(timeout)).await {
+                    Either::Left((taken, _)) => Some(taken),
+                    Either::Right(((), _)) => None,
+                };
+                let taken = match taken {
+                    Some(taken) => taken,
+                    None if entered => Ok(()),
+                    None => Err(crate::Declined::Busy),
                 };
                 let Err(declined) = taken else {
                     return Ok(());

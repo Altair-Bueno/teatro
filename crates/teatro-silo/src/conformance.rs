@@ -229,6 +229,7 @@ pub mod delivery;
 pub mod directory;
 pub mod drains;
 pub mod executor;
+pub mod timeouts;
 pub mod timers;
 pub mod topics;
 
@@ -13602,6 +13603,13 @@ macro_rules! conformance_tests {
             messages_missing_idle_activations_end_at_the_deadline,
             grains_that_never_start_refuse_after_every_attempt,
         );
+        $crate::conformance_tests!(@timeouts $harness;
+            calls_that_waited_for_room_here_end_after_one_timeout,
+            calls_their_link_took_late_end_after_one_timeout,
+            encoded_calls_their_link_took_late_end_after_one_timeout,
+            replies_that_overtake_their_links_answer_are_heard,
+            items_for_unknown_types_are_given_up_after_one_timeout,
+        );
         $crate::conformance_tests!(@topics $harness;
             delisted_types_cost_items_nothing,
             delisted_types_are_heard_again_once_one_subscribes,
@@ -13675,6 +13683,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::conformance::Harness>::run(
                     $crate::conformance::delivery::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@timeouts $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::conformance::Harness>::run(
+                    $crate::conformance::timeouts::$scenario::<$harness>,
                 );
             }
         )*

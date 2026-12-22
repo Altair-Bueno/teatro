@@ -366,13 +366,13 @@ impl Fate {
 ///
 /// Links need not keep frames in order, and senders cannot rely on it.
 ///
-/// A sender waits for a link's answer to [`Transmit`] until its silo's
-/// response timeout. Only a [`Refused`] tells it the frame did not leave,
-/// and only then does the silo try again, possibly elsewhere. A link that
-/// has not answered by then may still take the frame and deliver it, so
-/// the silo never sends it again: the sender of a one-way message gets it
-/// back, which then means "not confirmed" rather than "not delivered", and
-/// a call gets [no reply](teatro_core::CallError::NoReply). The place the
+/// A sender waits for a link's answer to [`Transmit`] for its silo's
+/// response timeout, which for a call began when it was made. Only a
+/// [`Refused`] tells it the frame did not leave, and only then does the silo
+/// try again, possibly elsewhere. A link that has not answered by then may
+/// still take the frame and deliver it, so the silo never sends it again: the
+/// sender of a one-way message gets it back, which then means "not confirmed"
+/// rather than "not delivered", and a call gets [no reply](teatro_core::CallError::NoReply). The place the
 /// request holds among those on their way to the peer stays taken until the
 /// link answers, and, if it took the frame, settles it.
 ///

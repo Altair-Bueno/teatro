@@ -127,8 +127,8 @@ pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Messag
 /// Awaiting the returned [`Pending`](LocalCaller::Pending) waits for the
 /// reply inside the current turn; dropping it ignores the reply. A reply is
 /// only sent once the target turn has been saved, and a reply that does not
-/// arrive within the runtime's response timeout becomes
-/// [`CallError::NoReply`].
+/// arrive within the runtime's response timeout, which runs from when the
+/// call was made, becomes [`CallError::NoReply`].
 ///
 /// A call handed back as [`Undelivered`] never left and never runs, and
 /// neither does one whose reply resolves to [`CallError::Refused`], as when
