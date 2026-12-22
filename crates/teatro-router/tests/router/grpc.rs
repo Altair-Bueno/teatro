@@ -8,6 +8,7 @@ use core::time::Duration;
 use bytes::Bytes;
 use teatro::CallError;
 use teatro::Message as _;
+use teatro::NoReply;
 use teatro::system::Continuation;
 use teatro::system::Frame;
 use teatro::system::Kind;
@@ -133,6 +134,20 @@ async fn a_silo_outside_calls_and_sends_what_its_rule_grants() {
     assert!(seven.losses.try_recv().is_err());
 }
 
+/// A grain outside that waits for an outcome as a message hears it, also
+/// when the border refuses what it asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grain_outside_hears_the_outcome_of_what_it_asked() {
+    let mut gate = Gate::open(RouterConfig::default());
+    let mut seven = gate.outsider(SEVEN);
+    assert_eq!(seven.call_into(7, 2).await, Ok(2));
+    assert_eq!(seven.call_into(8, 2).await, Err(NoReply));
+    let mut stranger = gate.outsider(STRANGER);
+    assert_eq!(stranger.call_into(7, 2).await, Err(NoReply));
+    assert_eq!(gate.border.seen(), [(7, Add::NAME)]);
+    assert!(seven.losses.try_recv().is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_outside_its_rule_is_refused_and_the_caller_hears_it_soon() {
     let mut gate = Gate::open(RouterConfig::default());
@@ -195,8 +210,9 @@ async fn a_border_connects_to_no_address_a_peer_names() {
         message: sent.header.message,
         context: Bytes::new(),
     });
+    // Its failed outcome is for a counter, and the border refuses that too.
     seven.transmit(&gate.me, sent).await;
-    assert_eq!(seven.lost().await.loss, Loss::Refused);
+    assert_eq!(seven.lost().await.header.kind, Kind::NoOutcome);
     let nobody = trap.accept().map(|(_, from)| from);
     let nobody = nobody.map_err(|error| error.kind());
     assert_eq!(nobody, Err(std::io::ErrorKind::WouldBlock));

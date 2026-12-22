@@ -15,16 +15,22 @@ use rcgen::IsCa;
 use rcgen::KeyPair;
 use rcgen::SanType;
 use rcgen::date_time_ymd;
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Accepts;
+use teatro::Activation as _;
+use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::Message;
+use teatro::NoReply;
+use teatro::Outcome;
 use teatro::Pinned;
 use teatro::runtime::Also;
 use teatro::runtime::Decodes;
@@ -47,6 +53,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Cx;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -68,6 +75,7 @@ use tonic::transport::ClientTlsConfig;
 use tonic::transport::Identity;
 use tonic::transport::ServerTlsConfig;
 
+use crate::silo::Add;
 use crate::silo::CounterApi;
 
 /// Who signs the certificates of a border and its peers.
@@ -177,6 +185,77 @@ impl<C: Send> Handle<Locate<Bytes, Peer>, C> for Borders {
     }
 }
 
+/// Grains outside that add to a counter inside the domain, and wait for the
+/// outcome as a message.
+#[teatro::interface(
+    name = "test.asker",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, Copy, Serialize, Deserialize),
+)]
+trait AskerApi {
+    /// Add `n` to the counter `counter`.
+    fn ask(counter: u32, n: u32);
+    #[accepts]
+    #[outcome(Add)]
+    fn told(_: Told);
+}
+
+/// The outcome of the [`Add`] an [`Ask`] made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "test.asker.told", reply = ())]
+struct Told {
+    counter: u32,
+    count: Result<u32, NoReply>,
+}
+
+impl Outcome<Add> for Told {
+    type Context = u32;
+}
+
+impl From<(u32, Result<u32, NoReply>)> for Told {
+    fn from((counter, count): (u32, Result<u32, NoReply>)) -> Self {
+        Self { counter, count }
+    }
+}
+
+/// Every asker, in one pinned grain that tells the test the outcomes.
+#[derive(Debug, Dispatch)]
+struct Asker(mpsc::UnboundedSender<(u32, Result<u32, NoReply>)>);
+
+impl Grain for Asker {
+    type Interface = AskerApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Asker {}
+
+impl Handle<Ask, Cx<Far, AskerApi>> for Asker {
+    async fn handle(
+        &mut self,
+        Ask { counter, n }: Ask,
+        cx: &mut Cx<Far, AskerApi>,
+    ) -> Result<(), NoReply> {
+        let me = cx.id().clone();
+        let to = GrainId::<CounterApi>::new(counter);
+        CallInto::<CounterApi, Add, AskerApi, Told>::call_into(cx, &to, Add { n }, &me, counter)
+            .await
+            .map_err(|_undelivered| NoReply)
+    }
+}
+
+impl<C: Send> Handle<Told, C> for Asker {
+    fn handle(
+        &mut self,
+        Told { counter, count }: Told,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        let _test_gone = self.0.send((counter, count));
+        ready(Ok(()))
+    }
+}
+
 /// What a silo outside carries across its links.
 pub(crate) enum Grpc {}
 
@@ -192,6 +271,7 @@ pub(crate) struct Far {
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     counters: Host<CounterApi, Self>,
+    askers: Host<AskerApi, Self>,
     links: Host<LinkApi<Bytes, Peer>, Self>,
     lost: mpsc::UnboundedSender<Undeliverable<Peer>>,
     network: Network<Self>,
@@ -237,6 +317,7 @@ impl Route<LinkApi<Bytes, Peer>> for Far {
 teatro_silo::routes!(Far {
     SpawnApi<SendTask> => spawner,
     CounterApi => counters,
+    AskerApi => askers,
 });
 
 fn report(silo: &'static Far, undeliverable: &Undeliverable<Peer>) {
@@ -250,6 +331,8 @@ pub(crate) struct Outsider {
     pub(crate) losses: mpsc::UnboundedReceiver<Undeliverable<Peer>>,
     /// Which border its directory named, each time it was asked.
     pub(crate) located: mpsc::UnboundedReceiver<Peer>,
+    /// The outcomes its grain hears, each with the counter it asked.
+    told: mpsc::UnboundedReceiver<(u32, Result<u32, NoReply>)>,
 }
 
 /// How long a message of a silo outside may take in all.
@@ -269,6 +352,7 @@ impl Outsider {
         let config = HostConfig::default;
         let (located, asked) = mpsc::unbounded_channel();
         let (lost, losses) = mpsc::unbounded_channel();
+        let (telling, told) = mpsc::unbounded_channel();
         let links = shared::pin_all(&mut boot, config(), TonicLink::new(me.clone(), settings));
         let shared_links = links.share().unwrap();
         let joining = Joining {
@@ -286,6 +370,7 @@ impl Outsider {
             config: SiloConfig::builder().response_timeout(DEADLINE).build(),
             spawner: shared::spawner(&mut boot, config()),
             counters: shared::host_remote::<CounterApi, _>(&mut boot, config()),
+            askers: shared::pin_all(&mut boot, config(), Asker(telling)),
             links: shared_links,
             lost,
             network: shared::network(&mut boot, joining),
@@ -295,6 +380,7 @@ impl Outsider {
             silo,
             losses,
             located: asked,
+            told,
         }
     }
 
@@ -320,6 +406,17 @@ impl Outsider {
         let link = GrainId::<LinkApi<Bytes, Peer>>::new(border.clone());
         let taken = Client::new(self.silo).request(&link, Transmit(frame)).await;
         assert_eq!(taken.unwrap().reply().await, Ok(Ok(())));
+    }
+
+    /// Have its grain add `n` to `counter`, and wait for the outcome it hears.
+    pub(crate) async fn call_into(&mut self, counter: u32, n: u32) -> Result<u32, NoReply> {
+        let asker = GrainId::<AskerApi>::new(1);
+        let ask = Client::new(self.silo).request(&asker, Ask { counter, n });
+        assert_eq!(ask.await.unwrap().reply().await, Ok(()));
+        let told = tokio::time::timeout(DEADLINE * 2, self.told.recv()).await;
+        let (from, count) = told.unwrap().unwrap();
+        assert_eq!(from, counter);
+        count
     }
 
     /// The next message it reports undelivered.

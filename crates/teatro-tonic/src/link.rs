@@ -126,9 +126,12 @@ struct Reach {
 /// until it is answered, or the message's time to live
 /// ([`Message::TTL`](teatro::Message::TTL)) ran out, or, if it has none, the
 /// silo's [`response_timeout`](teatro_silo::SiloConfig::response_timeout). A
-/// one-way message without a time to live
+/// one-way message without a time to live, which one with an outcome is too,
 /// has no such limit: a border that never answers one keeps its place for
 /// ever, and holds up the messages to that border.
+///
+/// The outcome of a [`call_into`](teatro::LocalCallInto) comes the same way,
+/// and goes to the grain that the frame named, whatever the border says.
 ///
 /// A reply from a border is input from outside the cluster. So decoding the
 /// reply types of the messages sent through one must not panic, whatever the
@@ -348,8 +351,8 @@ impl Departure {
             );
         }
         let mut fate = status.as_ref().map_or(Fate::Arrived, fate_of);
-        let mut reply = brought.and_then(|brought| wire::reply_to(&kept, brought));
-        if sent_on && reply.is_some() {
+        let mut reply = brought.and_then(|brought| wire::answer_to(&kept, brought));
+        if sent_on && matches!(header.kind, Kind::Call(_)) && reply.is_some() {
             // The call of another silo, under an id of that silo's: filed
             // here, the reply could complete a call of this one.
             reply = None;

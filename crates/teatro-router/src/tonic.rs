@@ -59,6 +59,10 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// that names this border for the grains it may reach. It calls and sends as
 /// to any silo. The reply to a call comes in the answer to its own request, so
 /// the border opens no connection to a peer, whatever address the peer names.
+/// So does the outcome of a [`call_into`](teatro::LocalCallInto): the router
+/// takes such a message as a call, for which it needs a grant to
+/// [call](crate::Grant::call), and never learns where the outcome goes.
+///
 /// A silo outside has to call the border itself: a call another silo sent on
 /// for it may run, but its reply finds no way back, and its caller hears that
 /// there is none when the answer comes.
@@ -90,8 +94,8 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 ///
 /// - Sessions, frames that wait for a plug, and messages admitted but not
 ///   answered: [`RouterConfig`] bounds each, per shard or per session.
-/// - Requests open at once on a connection, handshakes that never end:
-///   [`OutsideConfig`].
+/// - Requests open at once on a connection, handshakes that never end, and
+///   answers nobody reads when the server is to stop: [`OutsideConfig`].
 /// - The size of a frame:
 ///   [`TonicConfig::max_message`](teatro_tonic::TonicConfig::max_message).
 /// - Connections are not bounded here. Limit them, for each source too, in
@@ -110,6 +114,7 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// | a one-way message was taken | nothing more |
 /// | [`Refusal::Draining`] | it looks the grain up again and sends the message there, until its time runs out: another border may take it |
 /// | any other [`Refusal`], or a call [undelivered](Answer::Undelivered) | the call [was refused](teatro::CallError::Refused), or the one-way message is reported [refused](teatro::system::Loss::Refused): it never ran, and is not sent again |
+/// | anything but a reply, and [`Refusal::Draining`], for a `call_into` | the grain that waits for the outcome gets a failed one |
 /// | a one-way message undelivered | it is reported [lost](teatro::system::Loss::Lost), since it may still arrive |
 ///
 /// The caller cannot tell one refusal from another. Its silo's link logs which
@@ -119,7 +124,8 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 ///
 /// [Drain](teatro_silo::Running::drain) the border silo while this still
 /// serves, then resolve `shutdown`: the server ends once it wrote the answers
-/// it owes. See [`pin_sessions`](crate::pin_sessions).
+/// it owes, or [`OutsideConfig::shutdown_grace`] later, if a peer does not read
+/// them. See [`pin_sessions`](crate::pin_sessions).
 ///
 /// # Errors
 ///
@@ -156,6 +162,7 @@ where
     <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
 {
     let header = frame.header;
+    let waits = Waits::of(&frame);
     let session = session_of(certificates.leaf());
     let to = GrainId::new(shard_of(&session, router.session_shards));
     let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -167,23 +174,60 @@ where
             transport_verified: true,
             replay_protected: true,
         }),
-        frame: outside(frame),
+        frame: outside(frame, waits),
         answer,
     };
-    if silo.tell(to, inbound).await.is_err() {
-        return Err(NotTaken::Refused(BUSY));
-    }
-    verdict(header, ChannelsOf::<S>::recv(&mut answered).await)
+    let answer = if silo.tell(to, inbound).await.is_ok() {
+        ChannelsOf::<S>::recv(&mut answered).await
+    } else {
+        Some(Answer::Refused(Refusal::Busy))
+    };
+    verdict(header, waits, answer)
 }
 
-/// `frame` as the sessions take it. The peer it names is left out: nobody
-/// follows it.
-fn outside(frame: Frame<Bytes, Peer>) -> OutsideFrame {
+/// What a peer's silo waits for after sending a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waits {
+    /// The reply to the call with this id.
+    Reply(u64),
+    /// The outcome of a message, for a grain of its own.
+    Outcome,
+    /// Whether the frame was taken.
+    Taken,
+}
+
+impl Waits {
+    fn of(frame: &Frame<Bytes, Peer>) -> Self {
+        match frame.header.kind {
+            Kind::Call(id) => Self::Reply(id),
+            Kind::Send if frame.continuation.is_some() => Self::Outcome,
+            Kind::Send
+            | Kind::Reply(_)
+            | Kind::NoReply(_)
+            | Kind::Outcome
+            | Kind::NoOutcome
+            | Kind::Moved => Self::Taken,
+        }
+    }
+}
+
+/// `frame` as the sessions take it. One whose outcome its silo waits for is a
+/// call to them, and where that goes stays between this binding and the silo.
+/// The peer a frame names is left out as well: nobody follows it.
+fn outside(frame: Frame<Bytes, Peer>, waits: Waits) -> OutsideFrame {
+    let (kind, continuation) = if waits == Waits::Outcome {
+        (Kind::Call(0), None)
+    } else {
+        (frame.header.kind, frame.continuation)
+    };
     Frame {
-        header: frame.header,
+        header: Header {
+            kind,
+            ..frame.header
+        },
         key: frame.key.into(),
         payload: frame.payload.into(),
-        continuation: frame.continuation.map(|continuation| Continuation {
+        continuation: continuation.map(|continuation| Continuation {
             interface: continuation.interface,
             version: continuation.version,
             key: continuation.key.into(),
@@ -194,40 +238,51 @@ fn outside(frame: Frame<Bytes, Peer>) -> OutsideFrame {
     }
 }
 
-/// The word for a refusal for want of room.
-const BUSY: &str = "busy";
-
 /// What the peer's silo hears of a frame with `header` that the router
 /// answered with `answer`: none when the task that proxied it ended without.
-fn verdict(header: Header, answer: Option<Answer>) -> Result<Option<Frame<Bytes, Peer>>, NotTaken> {
-    let call = if let Kind::Call(id) = header.kind {
-        Some((id, Frame::no_reply(header, id, Bytes::new())))
-    } else {
-        None
-    };
-    match (answer, call) {
-        (Some(Answer::Replied(payload)), Some((id, none))) => Ok(Some(Frame {
+fn verdict(
+    header: Header,
+    waits: Waits,
+    answer: Option<Answer>,
+) -> Result<Option<Frame<Bytes, Peer>>, NotTaken> {
+    let answered = |kind, payload: Vec<u8>| {
+        Ok(Some(Frame {
             header: Header {
-                kind: Kind::Reply(id),
-                ..none.header
+                kind,
+                ttl: None,
+                hops: 0,
+                ..header
             },
+            key: Bytes::new(),
             payload: payload.into(),
-            ..none
-        })),
-        (Some(Answer::NoReply) | None, Some((_, none))) => Ok(Some(none)),
-        (Some(Answer::Taken), _) => Ok(None),
-        (Some(Answer::Undelivered), Some(_)) => Err(NotTaken::Refused("undelivered")),
-        (Some(Answer::Undelivered | Answer::NoReply | Answer::Replied(_)) | None, None) => {
-            Err(NotTaken::Unknown)
-        }
-        (Some(Answer::Refused(refusal)), _) => Err(match refusal {
-            Refusal::Draining => NotTaken::Draining,
-            Refusal::Busy => NotTaken::Refused(BUSY),
-            Refusal::Unauthenticated => NotTaken::Refused("unauthenticated"),
-            Refusal::Denied => NotTaken::Refused("denied"),
-            Refusal::Closed => NotTaken::Refused("closed"),
-            Refusal::NotAccepted => NotTaken::Refused("not accepted"),
-            Refusal::Malformed => NotTaken::Refused("malformed"),
-        }),
+            continuation: None,
+            peer: None,
+        }))
+    };
+    match (waits, answer) {
+        (_, Some(Answer::Refused(Refusal::Draining))) => Err(NotTaken::Draining),
+        (Waits::Outcome, Some(Answer::Replied(reply))) => answered(Kind::Outcome, reply),
+        // A grain waits for the outcome, and nobody else would tell it that
+        // there is none.
+        (Waits::Outcome, _) => answered(Kind::NoOutcome, Vec::new()),
+        (_, Some(Answer::Refused(refusal))) => Err(NotTaken::Refused(word(refusal))),
+        (Waits::Reply(id), Some(Answer::Replied(reply))) => answered(Kind::Reply(id), reply),
+        (Waits::Reply(id), Some(Answer::NoReply) | None) => answered(Kind::NoReply(id), Vec::new()),
+        (Waits::Reply(_), Some(Answer::Undelivered)) => Err(NotTaken::Refused("undelivered")),
+        (_, Some(Answer::Taken)) => Ok(None),
+        (Waits::Taken, _) => Err(NotTaken::Unknown),
+    }
+}
+
+/// The word that tells the peer's silo of `refusal`.
+const fn word(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Draining => "draining",
+        Refusal::Busy => "busy",
+        Refusal::Unauthenticated => "unauthenticated",
+        Refusal::Denied => "denied",
+        Refusal::Closed => "closed",
+        Refusal::NotAccepted => "not accepted",
+        Refusal::Malformed => "malformed",
     }
 }

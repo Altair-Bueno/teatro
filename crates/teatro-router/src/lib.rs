@@ -34,7 +34,9 @@
 //!   own, so the domain sees a call id this silo minted and answers this silo,
 //!   and the reply goes back only on the session's channel for that frame.
 //!   Replies, outcomes, continuations, notices that a grain moved and the peer
-//!   a frame names are never taken from outside.
+//!   a frame names are never taken from outside. A border binding whose peers
+//!   may wait for an outcome, as the gRPC one of the `tonic` feature, keeps the
+//!   continuation to itself and hands the message over as a call.
 //! - **Replay.** Keeping third parties from replaying a peer's frames is up to
 //!   the transport or its border binding, the only ones that can authenticate a
 //!   frame. The router refuses credentials that come without that protection:

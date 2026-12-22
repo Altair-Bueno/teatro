@@ -45,6 +45,7 @@ use super::Boot;
 use super::Bump;
 use super::Bytes;
 use super::CallError;
+use super::Claim;
 use super::Client;
 use super::ClusterConfig;
 use super::Duration;
@@ -59,6 +60,7 @@ use super::HealthClient;
 use super::HostConfig;
 use super::Instant;
 use super::Kind;
+use super::LastReport;
 use super::Listener;
 use super::Loss;
 use super::Node;
@@ -66,11 +68,13 @@ use super::Peer;
 use super::Postcard;
 use super::RESPONSE_TIMEOUT;
 use super::RegistryApi;
+use super::Survey;
 use super::TallyApi;
 use super::TonicConfig;
 use super::Undeliverable;
 use super::ask;
 use super::build_with;
+use super::eventually;
 use super::localhost;
 use super::node_with;
 use super::serve;
@@ -796,6 +800,41 @@ async fn a_frame_with_the_longest_time_to_live_arrives() {
         Some(Duration::from_nanos(u64::MAX))
     );
     asked.answer(Ok(None));
+}
+
+/// The outcome of a `call_into` comes in the answer too, and goes to the
+/// grain that made it, wherever the border says it should.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outcomes_reach_the_grain_that_waits_for_them_and_no_other() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let (silo, _losses) = start(true, &settings, ClusterConfig::default());
+    let silo = Client::new(silo);
+    let registry = GrainId::<RegistryApi>::new(border.me.clone());
+    let claim = Claim::<Bytes, Peer>::new(Fingerprint::interface::<TallyApi>(), encoded(22));
+    let claimed = silo.request(&registry, claim).await.unwrap();
+    assert_eq!(claimed.reply().await, Ok(Ok(())));
+
+    for (kind, learnt) in [
+        (Kind::Outcome, Some(Ok((5, 1)))),
+        (Kind::NoOutcome, Some(Err(()))),
+    ] {
+        assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
+        let asked = border.next().await;
+        let mut answer = asked.outside.frame.clone();
+        assert_eq!(answer.header.kind, Kind::Send);
+        answer.header.kind = kind;
+        answer.payload = Bytes::from_static(&[5, 1]);
+        answer.key = encoded(23);
+        answer.continuation.as_mut().unwrap().key = encoded(23);
+        asked.answer(Ok(Some(answer)));
+        assert!(
+            eventually(|| async { ask(silo, 21, LastReport).await == Ok(learnt) }).await,
+            "{:?}",
+            ask(silo, 21, LastReport).await
+        );
+    }
+    assert_eq!(ask(silo, 23, LastReport).await, Ok(None));
 }
 
 /// How a server that is not tonic answers a request.
