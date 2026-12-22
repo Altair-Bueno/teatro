@@ -167,6 +167,7 @@ use crate::SendChannels;
 use crate::Sends;
 use crate::Silo;
 use crate::SiloConfig;
+use crate::Sleeping;
 use crate::Slots;
 use crate::SpawnLocal;
 use crate::Stream;
@@ -1275,11 +1276,13 @@ type CounterReminders = crate::RemindersApi<CounterApi, CounterMail>;
 const REMINDER_IDLE: Duration = Duration::from_millis(100);
 
 /// The timers of the suite's cluster: their reminder grains retire after
-/// [`REMINDER_IDLE`].
-fn kit_timers() -> TimersConfig {
-    TimersConfig::builder()
-        .reminders(HostConfig::builder().idle(Some(REMINDER_IDLE)).build())
-        .build()
+/// [`REMINDER_IDLE`], and each one's mailbox holds `mailbox` messages.
+fn kit_timers(mailbox: Capacity) -> TimersConfig {
+    let reminders = HostConfig::builder()
+        .idle(Some(REMINDER_IDLE))
+        .mailbox(mailbox)
+        .build();
+    TimersConfig::builder().reminders(reminders).build()
 }
 
 /// Counters listening to [`Ticks`].
@@ -4079,6 +4082,10 @@ struct Tuning {
     per_silo_stores: bool,
     /// The mailbox of the silos' views of the directory.
     directory: Capacity,
+    /// Each reminder grain's mailbox.
+    reminders: Capacity,
+    /// How many grains each silo's clock wakes.
+    clock: Capacity,
 }
 
 impl Tuning {
@@ -4091,7 +4098,14 @@ impl Tuning {
         delivery_attempts: Capacity::from_const(10),
         per_silo_stores: false,
         directory: Capacity::Unbounded,
+        clock: Capacity::Unbounded,
+        reminders: Capacity::Unbounded,
     };
+
+    /// The settings of each silo's clock.
+    fn clock_config(&self) -> ClockConfig {
+        ClockConfig::builder().entries(self.clock).build()
+    }
 
     /// The settings of the host of a silo's view of the directory.
     fn views(&self) -> HostConfig {
@@ -4227,8 +4241,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             ),
             counters,
             counter_store,
-            counter_timers: Self::timers(&mut boot, tuning.per_silo_stores, shared),
-            clock: local::clock(&mut boot, ClockConfig::default()),
+            counter_timers: Self::timers(&mut boot, tuning, shared),
+            clock: local::clock(&mut boot, tuning.clock_config()),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
             tallies: local::pin_all(&mut boot, config(), Tallies::default()),
@@ -4255,14 +4269,14 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
     /// The pool and the pinned grain other silos reach: hosted here as
     /// `role` says, or reached on another silo.
     /// The counters' timers: their reminder grains keep their tables in the
-    /// store of `shared` when given, unless `per_silo_stores`.
+    /// store of `shared` when given, unless `tuning` keeps stores per silo.
     fn timers(
         boot: &mut Boot<Self>,
-        per_silo_stores: bool,
+        tuning: Tuning,
         shared: Option<&'static Self>,
     ) -> TimerHosts<CounterApi, Self, CounterMail> {
-        let mut timers = local::host_timers(boot, kit_timers(), MemoryStores);
-        if !per_silo_stores
+        let mut timers = local::host_timers(boot, kit_timers(tuning.reminders), MemoryStores);
+        if !tuning.per_silo_stores
             && let Some(store) =
                 shared.and_then(|other| other.counter_timers.reminders.store.share())
         {
@@ -6229,6 +6243,585 @@ pub async fn timers_whose_due_finds_their_silo_drained_still_fire<H: Harness>(bi
     assert!(
         eventually(&binding, || async { count(left, 52).await == Ok(1) }).await,
         "the timer was never woken after its Due was lost"
+    );
+}
+
+/// Whether the sleeper task of the clock of the silo of `client` runs.
+async fn clock_sleeping<B: Binding>(client: Client<Kit<B>>) -> Result<bool, NoReply> {
+    let clock = GrainId::<ClockApi<Local>>::new(());
+    match client.request_local(&clock, Sleeping).await {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(NoReply),
+    }
+}
+
+/// Check, as soon as the drain of the silo of `drained` returned, that its
+/// clock wakes no grain and its sleeper ended: whatever it was to wake was
+/// handed over.
+async fn clock_handed_over<B: Binding>(drained: Client<Kit<B>>) {
+    assert_eq!(
+        clock_slots(drained).await,
+        Ok(0),
+        "the drained silo's clock kept entries"
+    );
+    assert_eq!(
+        clock_sleeping(drained).await,
+        Ok(false),
+        "the drained silo's clock kept its sleeper"
+    );
+}
+
+/// A one-shot timer armed on a silo that drains before it is due is woken
+/// on the silo its reminder grain lives on next, as the drain hands it
+/// over, and fires there once, at its deadline.
+pub async fn one_shots_armed_on_a_drained_silo_fire_once<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let due = TIMER_PERIOD * 30;
+    let armed = binding.now();
+    time(right, 200, "once", adding(due, None, 1)).await;
+    assert_eq!(reminders_held(right, 200).await, Some(RIGHT));
+    drain_fully(&running).await;
+    clock_handed_over(right).await;
+    assert!(
+        eventually(&binding, || async {
+            reminders_held(left, 200).await == Some(LEFT) && clock_slots(left).await == Ok(1)
+        })
+        .await,
+        "the reminder grain was not woken on the next silo"
+    );
+    assert_eq!(count(left, 200).await, Ok(0), "the timer fired early");
+    binding
+        .sleep((armed + due).saturating_sub(binding.now()))
+        .await;
+    assert!(
+        eventually(&binding, || async { count(left, 200).await == Ok(1) }).await,
+        "the timer never fired"
+    );
+    binding.sleep(due).await;
+    assert_eq!(count(left, 200).await, Ok(1), "the timer fired twice");
+}
+
+/// Period of the timer whose schedule a drain must keep.
+const SCHEDULE_PERIOD: Duration = Duration::from_millis(80);
+
+/// A periodic timer keeps its schedule across a drain of the silo that
+/// held its reminder grain: none of its firings is skipped and none
+/// repeats. The drain saves the firings the reminder grain deferred as it
+/// retires, so with a shared store no firing since the last save repeats;
+/// only a final save that failed would make them repeat once, collapsed
+/// into one.
+pub async fn periodic_timers_keep_their_schedule_across_a_drain<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let period = SCHEDULE_PERIOD;
+    time(right, 201, "beat", adding(period, Some(period), 1)).await;
+    let armed = binding.now();
+    binding
+        .sleep((armed + period * 5 / 2).saturating_sub(binding.now()))
+        .await;
+    drain_fully(&running).await;
+    clock_handed_over(right).await;
+    binding
+        .sleep((armed + period * 17 / 2).saturating_sub(binding.now()))
+        .await;
+    assert_eq!(
+        count(left, 201).await,
+        Ok(8),
+        "the timer skipped or repeated a firing across the drain"
+    );
+}
+
+/// A periodic timer firing every few milliseconds, so that a `Due` is on
+/// its way while the silo holding its reminder grain drains, keeps firing
+/// on the next silo.
+pub async fn timers_firing_while_their_silo_drains_keep_firing<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    time(
+        right,
+        202,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 202).await.is_ok_and(|n| n >= 2)
+        })
+        .await
+    );
+    drain_fully(&running).await;
+    clock_handed_over(right).await;
+    let before = count(left, 202).await.unwrap_or(0);
+    assert!(
+        eventually(&binding, || async {
+            count(left, 202).await.is_ok_and(|n| n >= before + 5)
+        })
+        .await,
+        "the timer stopped firing after the drain"
+    );
+}
+
+/// A stop sent after the drain of the silo that held a periodic timer's
+/// reminder grain wins: the timer delivers no more, and nothing is left of
+/// its reminder grain.
+pub async fn stops_sent_after_a_drain_win<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    time(
+        right,
+        203,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 203).await.is_ok_and(|n| n >= 1)
+        })
+        .await
+    );
+    drain_fully(&running).await;
+    clock_handed_over(right).await;
+    time(left, 203, "beat", Stop).await;
+    binding.sleep(TIMER_PERIOD * 5).await;
+    let settled = count(left, 203).await;
+    binding.sleep(TIMER_PERIOD * 20).await;
+    assert_eq!(count(left, 203).await, settled, "the stopped timer fired");
+    reminders_gone(&binding, left, 203).await;
+}
+
+/// How many grains' timers the drain scenario for many grains arms.
+const MANY: u32 = 40;
+
+/// The one-shot timers of many grains, armed on a silo that drains before
+/// they are due, all move to the next silo and each fires once.
+pub async fn timers_of_many_grains_all_move_at_a_drain<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let due = RESPONSE_TIMEOUT * 2;
+    let keys = 300..300 + MANY;
+    for key in keys.clone() {
+        time(right, key, "once", adding(due, None, 1)).await;
+    }
+    let armed = binding.now();
+    drain_fully(&running).await;
+    clock_handed_over(right).await;
+    let woken = usize::try_from(MANY).unwrap_or(usize::MAX);
+    assert!(
+        eventually(&binding, || async { clock_slots(left).await == Ok(woken) }).await,
+        "{:?} of {MANY} reminder grains were woken on the next silo",
+        clock_slots(left).await
+    );
+    binding
+        .sleep((armed + due).saturating_sub(binding.now()))
+        .await;
+    for key in keys {
+        assert!(
+            eventually(&binding, || async { count(left, key).await == Ok(1) }).await,
+            "the timer of counter {key} did not fire once: {:?}",
+            count(left, key).await
+        );
+    }
+}
+
+/// A one-shot timer armed on a silo just as it starts draining fires once,
+/// whether its reminder grain took it before or after the drain began.
+pub async fn timers_armed_as_their_silo_drains_fire_once<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    time(right, 204, "warm", adding(TIMER_PERIOD * 300, None, 1)).await;
+    let due = TIMER_PERIOD * 30;
+    join(
+        drain_fully(&running),
+        time(right, 204, "once", adding(due, None, 10)),
+    )
+    .await;
+    clock_handed_over(right).await;
+    binding.sleep(due).await;
+    assert!(
+        eventually(&binding, || async { count(left, 204).await == Ok(10) }).await,
+        "the timer armed as the silo drained did not fire once: {:?}",
+        count(left, 204).await
+    );
+}
+
+/// A known limitation of stores of each silo's own: a drain hands the
+/// timers of the drained silo's reminder grains over, but their tables stay
+/// in that silo's store, so the reminder grain woken on the next silo
+/// finds none, the timers never fire, and nothing is left behind there.
+pub async fn timers_of_a_drained_silo_with_its_own_store_are_lost<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = per_silo_cluster::<H>(binding.clone(), None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let due = TIMER_PERIOD * 30;
+    time(right, 205, "once", adding(due, None, 1)).await;
+    assert_eq!(reminders_held(right, 205).await, Some(RIGHT));
+    drain_fully(&running).await;
+    clock_handed_over(right).await;
+    binding.sleep(due * 2).await;
+    assert_eq!(
+        count(left, 205).await,
+        Ok(0),
+        "the timer moved without its store"
+    );
+    reminders_gone(&binding, left, 205).await;
+}
+
+/// A drain cut short by its window while the reminder grains of the
+/// drained silo still retire, or wait to be woken on the next silo: the
+/// timers they keep still fire once, at their deadline.
+pub async fn timers_of_a_drain_cut_short_still_fire_once<H: Harness>(binding: H::Binding) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let due = TIMER_PERIOD * 30;
+    let keys = 220..230;
+    for key in keys.clone() {
+        time(right, key, "once", adding(due, None, 1)).await;
+    }
+    let armed = binding.now();
+    let cut = DrainConfig::builder().window(Some(Duration::ZERO)).build();
+    let drained = running.drain(cut).await;
+    assert!(drained.cut_short, "the drain was not cut short");
+    binding
+        .sleep((armed + due).saturating_sub(binding.now()))
+        .await;
+    for key in keys {
+        assert!(
+            eventually(&binding, || async { count(left, key).await == Ok(1) }).await,
+            "the timer of counter {key} did not fire once after a drain cut short: {:?}",
+            count(left, key).await
+        );
+    }
+}
+
+/// A drain whose window passes while the `Due` handing a timer over waits
+/// for the directory to say where its reminder grain lives next: the drain
+/// gives that `Due` up, and the timer is still to fire once, at its
+/// deadline, once the directory answers again.
+pub async fn timers_whose_hand_over_waits_past_the_window_still_fire<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, running) = draining_cluster::<H>(
+        binding.clone(),
+        Role::Host,
+        Role::Host,
+        None,
+        ClusterConfig::default(),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let due = RESPONSE_TIMEOUT * 2;
+    time(right, 231, "once", adding(due, None, 1)).await;
+    let armed = binding.now();
+    assert!(
+        eventually(&binding, || async {
+            reminders_held(left, 231).await.is_none()
+        })
+        .await,
+        "the reminder grain did not idle out"
+    );
+    assert_eq!(directory(left, Outage(true)).await, Ok(()));
+    let window = DrainConfig::builder()
+        .window(Some(TIMER_PERIOD * 5))
+        .build();
+    let drained = running.drain(window).await;
+    assert_eq!(directory(left, Outage(false)).await, Ok(()));
+    assert!(drained.cut_short, "the drain was not cut short");
+    assert!(
+        eventually(&binding, || async { count(left, 231).await == Ok(0) }).await,
+        "the counter was not reachable once the directory answered: {:?}",
+        count(left, 231).await
+    );
+    binding
+        .sleep((armed + due).saturating_sub(binding.now()))
+        .await;
+    assert!(
+        eventually(&binding, || async { count(left, 231).await == Ok(1) }).await,
+        "the timer whose hand-over was given up never fired: {:?}",
+        count(left, 231).await
+    );
+}
+
+/// The one-shot timers of many grains move at a drain through views of the
+/// directory whose mailboxes hold only a few requests: each still fires
+/// once.
+pub async fn timers_of_many_grains_move_through_a_narrow_directory<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        directory: Capacity::from_const(2),
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Host);
+    let (left, right, running) = tuned_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        ClusterConfig::default(),
+        tuning,
+        None,
+        None,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let due = RESPONSE_TIMEOUT * 2;
+    let keys = 400..400 + MANY;
+    for key in keys.clone() {
+        time(right, key, "once", adding(due, None, 1)).await;
+    }
+    let armed = binding.now();
+    drain_fully(&running).await;
+    clock_handed_over(right).await;
+    binding
+        .sleep((armed + due).saturating_sub(binding.now()))
+        .await;
+    for key in keys {
+        assert!(
+            eventually(&binding, || async { count(left, key).await == Ok(1) }).await,
+            "the timer of counter {key} did not fire once: {:?}",
+            count(left, key).await
+        );
+    }
+}
+
+/// A stop from another silo reaches its reminder grain as a call, and a
+/// call to a grain whose mailbox is full elsewhere is refused at once: the
+/// stop is answered with no reply, and the timer keeps firing until a stop
+/// is answered. The clock's `Due` is a one-way message, and waits for room
+/// instead.
+pub async fn stops_refused_by_a_busy_reminder_grain_elsewhere_answer_no_reply<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        tight: Tight {
+            mailbox: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        reminders: Capacity::ONE,
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Host);
+    let (left, right, _running) = tuned_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        ClusterConfig::default(),
+        tuning,
+        None,
+        None,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    time(
+        left,
+        241,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(left, 241).await.is_ok_and(|n| n >= 1)
+        })
+        .await
+    );
+    assert_eq!(reminders_held(left, 241).await, Some(LEFT));
+    let plodding = RESPONSE_TIMEOUT / 2;
+    let counter = GrainId::<CounterApi>::new(241);
+    assert!(
+        left.post_local(&counter, Plod { duration: plodding })
+            .await
+            .is_ok()
+    );
+    binding.sleep(TIMER_PERIOD * 6).await;
+    let timer = GrainId::<CounterTimers>::new((GrainId::new(241), "beat"));
+    let filling = time(left, 241, "filler", adding(RESPONSE_TIMEOUT * 4, None, 0));
+    let stopping = async {
+        binding.sleep(TIMER_PERIOD).await;
+        let asked = binding.now();
+        let stopped = match right.request_local(&timer, Stop).await {
+            Ok(awaiting) => awaiting.reply().await,
+            Err(_) => Err(NoReply),
+        };
+        (asked, stopped)
+    };
+    let ((), (asked, stopped)) = join(filling, stopping).await;
+    assert_eq!(
+        stopped,
+        Err(NoReply),
+        "the busy reminder grain took the stop"
+    );
+    assert!(
+        binding.now() < asked + plodding,
+        "the stop waited for room rather than being refused at once"
+    );
+    binding.sleep(plodding).await;
+    let before = count(left, 241).await.unwrap_or(0);
+    assert!(
+        eventually(&binding, || async {
+            count(left, 241).await.is_ok_and(|n| n >= before + 2)
+        })
+        .await,
+        "the timer stopped although its stop was refused"
+    );
+    time(right, 241, "beat", Stop).await;
+    binding.sleep(TIMER_PERIOD * 5).await;
+    let settled = count(left, 241).await;
+    binding.sleep(TIMER_PERIOD * 10).await;
+    assert_eq!(count(left, 241).await, settled, "the stopped timer fired");
+}
+
+/// A reminder grain whose silo drains is woken on a silo whose clock wakes
+/// as many grains as it may: its timer is to fire still, or its loss be
+/// reported, rather than be dropped without a word.
+pub async fn timers_moved_onto_a_full_clock_still_fire<H: Harness>(binding: H::Binding) {
+    let tuning = Tuning {
+        clock: Capacity::from_const(1),
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Host);
+    let (left, right, running) = tuned_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        ClusterConfig::default(),
+        tuning,
+        None,
+        None,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    time(left, 206, "once", adding(TIMER_PERIOD * 200, None, 1)).await;
+    let due = TIMER_PERIOD * 30;
+    time(right, 207, "once", adding(due, None, 1)).await;
+    drain_fully(&running).await;
+    clock_handed_over(right).await;
+    binding.sleep(due).await;
+    assert!(
+        eventually(&binding, || async { count(left, 207).await == Ok(1) }).await,
+        "the timer moved onto a full clock never fired"
+    );
+}
+
+/// The lease settings of the fence scenarios for timers: a short lease, so
+/// that a silo cut off from the directory is fenced within the scenario.
+fn short_lease() -> ClusterConfig {
+    ClusterConfig::builder()
+        .lease(Duration::from_millis(100))
+        .renew_every(Duration::from_millis(40))
+        .fence_margin(Duration::from_millis(10))
+        .fenced_retry(FENCE_MARGIN)
+        .build()
+}
+
+/// A one-shot timer due while the silo holding its reminder grain is
+/// fenced fires once that silo serves again: its clock's `Due` waits out
+/// the fence and reaches the grain where it lives next.
+pub async fn timers_due_while_their_silo_is_fenced_fire_once<H: Harness>(binding: H::Binding) {
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, short_lease());
+    let (left, right) = (Client::new(left), Client::new(right));
+    let due = TIMER_PERIOD * 5;
+    time(right, 208, "once", adding(due, None, 1)).await;
+    running.fencer().fence();
+    binding.sleep(due).await;
+    assert!(
+        eventually(&binding, || async { count(left, 208).await == Ok(1) }).await,
+        "the timer due during the fence never fired"
+    );
+    binding.sleep(due * 4).await;
+    assert_eq!(count(right, 208).await, Ok(1), "the timer fired twice");
+}
+
+/// A periodic timer whose reminder grain's silo is fenced keeps firing
+/// once that silo serves again.
+pub async fn periodic_timers_keep_firing_across_a_fence<H: Harness>(binding: H::Binding) {
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, short_lease());
+    let (left, right) = (Client::new(left), Client::new(right));
+    time(
+        right,
+        209,
+        "beat",
+        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+    )
+    .await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 209).await.is_ok_and(|n| n >= 2)
+        })
+        .await
+    );
+    running.fencer().fence();
+    binding.sleep(TIMER_PERIOD * 5).await;
+    let before = count(left, 209).await.unwrap_or(0);
+    assert!(
+        eventually(&binding, || async {
+            count(left, 209).await.is_ok_and(|n| n >= before + 5)
+        })
+        .await,
+        "the timer stopped firing after the fence"
+    );
+}
+
+/// A timer whose reminder grain's silo is cut off from the directory for
+/// good, as a silo that crashed is, is to fire on another silo once that
+/// silo's claims lapsed. Nothing wakes its reminder grain there until
+/// something touches it: the cut-off silo's clock cannot reach it.
+pub async fn timers_of_a_silo_cut_off_for_good_fire_elsewhere<H: Harness>(binding: H::Binding) {
+    let config = short_lease();
+    let due = config.lease * 4;
+    let (left, right, _running) =
+        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(right, 210, "once", adding(due, None, 1)).await;
+    assert_eq!(reminders_held(right, 210).await, Some(RIGHT));
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    binding.sleep(due).await;
+    assert!(
+        eventually(&binding, || async { count(left, 210).await == Ok(1) }).await,
+        "the timer of the cut-off silo never fired: {:?}",
+        count(left, 210).await
     );
 }
 
@@ -9127,6 +9720,17 @@ macro_rules! conformance_tests {
             fired_one_shots_leave_nothing,
             stops_from_another_silo_miss_timers_kept_in_per_silo_stores,
             stops_from_another_silo_win_with_a_shared_store,
+            timers_whose_due_finds_their_silo_drained_still_fire,
+            one_shots_armed_on_a_drained_silo_fire_once,
+            periodic_timers_keep_their_schedule_across_a_drain,
+            timers_firing_while_their_silo_drains_keep_firing,
+            stops_sent_after_a_drain_win,
+            timers_of_many_grains_all_move_at_a_drain,
+            timers_of_a_drained_silo_with_its_own_store_are_lost,
+            timers_of_a_drain_cut_short_still_fire_once,
+            stops_refused_by_a_busy_reminder_grain_elsewhere_answer_no_reply,
+            timers_due_while_their_silo_is_fenced_fire_once,
+            periodic_timers_keep_firing_across_a_fence,
             subscribers_hear_items_from_other_silos,
             items_for_unknown_subscribers_are_handed_over_again_when_lost,
             items_for_unknown_subscribers_are_handed_over_again_when_refused,
@@ -9173,8 +9777,16 @@ macro_rules! conformance_tests {
                 "open: the directory's answer to a claim goes through the spawner, which drops it when full",
             calls_refused_while_the_spawner_is_full_are_answered =>
                 "open: a refused call's answer goes through the spawner, which drops it when full",
-            timers_whose_due_finds_their_silo_drained_still_fire =>
-                "open: a Due the clock cannot deliver is never sent again (reminder lane 4)",
+            timers_whose_hand_over_waits_past_the_window_still_fire =>
+                "open: a drain cut short while the directory is out leaves the other silo unable to reach the grain at all (inferred: the drained silo could neither withdraw its advertisements nor leave), so whether the Due given up at the window is ever sent again cannot be seen (drain lane D3, reminder lane 4)",
+            timers_of_many_grains_move_through_a_narrow_directory =>
+                "open: on embassy a Due among a burst that meets full views of the directory is lost and never sent again (reminder lane 4)",
+            timers_moved_onto_a_full_clock_still_fire =>
+                "open: a reminder grain whose clock refuses its deadline in a Due turn is never woken again, and nobody hears of it (reminder lane 4)",
+            timers_armed_as_their_silo_drains_fire_once =>
+                "open: a start taken in for a reminder grain still retiring on a draining silo, a typed local Arm, is not handed on to the next silo, and its caller gets NoReply (drain lane D3)",
+            timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
+                "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
             calls_are_answered_only_to_their_sender =>
                 "open: a call's answer goes to the silo its Frame::peer names (router lane 2 strips it at the border)",
             replies_come_only_from_the_peer_called =>
