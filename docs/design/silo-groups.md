@@ -1,6 +1,6 @@
 # Silo groups in one process
 
-Several silos of different types or flavours in one process (say a persistent one on fast cores and a volatile one on efficiency cores) calling each other. **Nothing is built**, and the work waits for the owner.
+Several silos of different types or flavours in one process (say a persistent one on fast cores and a volatile one on efficiency cores) calling each other. **Nothing is built**, and it is built only if one silo with two executors turns out not to be enough.
 
 ## Constraints and reasons
 

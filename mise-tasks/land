@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+#MISE description="Rebase a reviewed branch, run every check once and move sweep and master to it"
+#USAGE arg "<branch>" help="Branch to land, checked out in a worktree of its own"
+#USAGE flag "--reviewed <sha>" help="Tip of the branch that was reviewed" required=#true
+#USAGE flag "--repeat <filter>" help="Nextest filter of the new and changed tests, run ten times"
+set -euo pipefail
+
+branch="$usage_branch"
+common="$(git rev-parse --path-format=absolute --git-common-dir)"
+
+if [ -z "${LAND_LOCKED:-}" ]; then
+  export LAND_LOCKED=1
+  if command -v flock >/dev/null; then exec flock "$common/land.lock" "$0" "$@"; fi
+  exec lockf -k "$common/land.lock" "$0" "$@"
+fi
+
+fail() { echo "NOT LANDED: $*" >&2; exit 1; }
+worktree_of() {
+  git worktree list --porcelain | awk -v want="branch refs/heads/$1" '
+    /^worktree /{ path = substr($0, 10) } $0 == want { print path }'
+}
+
+work="$(worktree_of "$branch")"
+[ -n "$work" ] || fail "$branch is not checked out in a worktree"
+[ -z "$(git -C "$work" status --porcelain)" ] || fail "$work has uncommitted changes"
+[ "$(git -C "$work" rev-parse HEAD)" = "$(git rev-parse "$usage_reviewed^{commit}")" ] ||
+  fail "the tip of $branch is not the commit that was reviewed"
+for target in master sweep; do
+  git show-ref --quiet "refs/heads/$target" || continue
+  git merge-base --is-ancestor "$target" master || fail "$target holds commits master does not"
+done
+
+cd "$work"
+git -c rebase.autoStash=false rebase --quiet master || {
+  conflicts="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+  git rebase --abort
+  fail "conflicts with master in $conflicts"
+}
+
+logs="$work/target/land"
+mkdir -p "$logs"
+export CI=true NEXTEST_NO_FAIL_FAST=1
+check() {
+  local name="$1"
+  shift
+  if "$@" >"$logs/$name.log" 2>&1; then
+    echo "ok $name"
+  else
+    grep -aE '^(error|warning: unused)|^ +(FAIL|SIGABRT|TIMEOUT)|panicked at|Summary' "$logs/$name.log" | sort -u | head -n 40 >&2 || true
+    fail "$name, see $logs/$name.log"
+  fi
+}
+for task in check-fmt typos deny lint check-docs check-embedded test test-failover; do
+  check "$task" mise run "$task"
+done
+if [ -n "${usage_repeat:-}" ]; then
+  check repeat cargo nextest run --workspace -E "$usage_repeat" --stress-count 10
+fi
+
+tip="$(git rev-parse HEAD)"
+for target in master sweep; do
+  git show-ref --quiet "refs/heads/$target" || continue
+  at="$(worktree_of "$target")"
+  if [ -n "$at" ]; then
+    git -C "$at" merge --quiet --ff-only "$tip"
+  else
+    git branch --force "$target" "$tip"
+  fi
+done
+cargo clean --quiet
+echo "LANDED $tip"

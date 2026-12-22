@@ -49,9 +49,9 @@ A change is ready when `lint`, `check-fmt`, `typos`, `check-docs`, `check-embedd
 
 ## Branches and commits
 
-Write the test first. A bug fix needs no approval unless it changes core behaviour or breaks a rule above.
+Write the test first. Who decides what is in [docs/vision.md](docs/vision.md).
 
-Conventional Commits, with `!` and a `BREAKING CHANGE` footer when an API or a behaviour breaks. The history is the changelog: put there what changed, why, and what was measured. `sweep` collects finished work; `master` is fast-forwarded to it once every check passes and the owner agrees.
+Conventional Commits, with `!` and a `BREAKING CHANGE` footer when an API or a behaviour breaks. The history is the changelog: put there what changed, why, and what was measured. Work reaches `master` only through `mise run land`, which takes a reviewed branch, rebases it, runs every check once and fast-forwards `master`. Nothing is pushed without the owner.
 
 Each piece of parallel work has its own git worktree and branch.
 
@@ -59,4 +59,4 @@ Each piece of parallel work has its own git worktree and branch.
 
 A document holds only what the code, its rustdoc, its tests and `git log` do not say. For the rest it points to a file or a symbol, never to a line.
 
-Edit one only when its facts change, in the commit that changes them: the owner decided something, open work appeared or was finished, or a step of a plan was built. The text of a built step goes, and what still matters moves to rustdoc.
+Edit one only when its facts change, in the commit that changes them: something was decided, open work appeared or was finished, or a step of a plan was built. The text of a built step goes, and what still matters moves to rustdoc.

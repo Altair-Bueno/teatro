@@ -4,7 +4,7 @@ Draining a silo without callers seeing errors. Built: `Running::drain`, `DrainCo
 
 ## The contract and its reasons
 
-- **Transparent** means, as proposed in item 60 of [the backlog](../backlog.md): no loss and no error within a message's deadline at a drain; best effort at a fence; at most once at a crash.
+- **Transparent** is what [vision.md](../vision.md) promises: no loss and no error within a message's deadline at a drain; best effort at a fence; at most once at a crash.
 - **It can only be a bounded pause**: one activation per grain, so the old one finishes, saves and releases before the next loads.
 - **State follows only a shared store.** With a per-silo store, a grain may start again from `Default` on another silo, after a drain and also after any idle retirement, while its old value stays behind. Only grains that cannot leave stay with their state.
 - **Some things cannot move**: pinned grains, `SiloOnly` grains and `NextTo` a capability. Draining their silo is an outage of that capability, unless the same named silo (`ClusterConfig::name`) returns within the callers' deadlines. A pinned grain whose state must survive should be a stored virtual grain.

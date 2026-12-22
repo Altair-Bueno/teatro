@@ -1,6 +1,6 @@
 # Decisions
 
-Decisions the project's owner took, with their reasons and the alternatives rejected, so they are not proposed again.
+Decisions taken in this project, by its owner or as [vision.md](vision.md) allows, with their reasons and the alternatives rejected, so they are not proposed again.
 A decision that no longer stands is replaced, not annotated. Open and unbuilt work lives in [backlog.md](backlog.md).
 
 ## Principles
@@ -9,6 +9,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **Peers on other silos should feel local** (2026-12-20). A difference a caller can observe between a local and a remote grain is avoided, also across a trust boundary (2026-12-21).
 - **The user picks what teatro cannot guarantee for every system, such as whether state follows a grain** (2026-12-21). Rejected: dehydrating state at a drain, handing it over, or letting peers read each other's stores.
 - **Every potential message loss gets a conformance scenario** (2026-12-21). One nobody fixes yet is still compiled, and ignored with its reason, in the `@open` list of `conformance_tests!`.
+- **`Activated` and the membership renewal task stay** (2026-12-22). Every grain may ask for `Activated`, so it is no special kind, and a silo's lease must not wait for a grain's turn.
 - **All platforms behave the same** (2026-12-21). So no allocator hook that would pay off only on embedded targets; revisit once `allocator_ext` is stable.
 - **All use cases in [use-cases.md](use-cases.md) are supported** (2026-12-21). This is why remote grains must feel local across trust boundaries, and why a border router exists.
 
@@ -31,6 +32,8 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **A timer has one cluster-wide identity, its target grain and name** (2026-12-21). Starting it again replaces it from anywhere. Rejected: per-silo timers, which fired twice after a grain moved, and ending the old copy as a stopgap.
 - **One stored reminder grain per target, and one clock grain per silo** (2026-12-21). Rejected: an Orleans-style pinned grain holding every timer of a silo, which loses that identity, and a task per timer, which lost or leaked schedules.
 - **A firing is a queued message, never a callback** (2026-12-21). Firings are sent with a continuation whose outcome comes back as a message; rejected: a task that waits for the acknowledgement. See [backlog.md](backlog.md).
+- **A one-shot timer whose turn keeps failing is fired for ever, at growing intervals** (2026-12-22). Giving up by default would lose it. `FiringConfig::ack_wait` stays fixed, because the response timeout does not measure the target's queue. See [backlog.md](backlog.md).
+- **After a crash, a silo scans its own store for timers; shared stores get wake slots** (2026-12-22). A store shared by all silos is too large to scan at every start. See [design/reminders.md](design/reminders.md).
 - **A stop may miss a timer kept in another silo's own store** (2026-12-21). Accepted and documented rather than keeping armed reminder grains alive; see the scenario `stops_from_another_silo_miss_timers_kept_in_per_silo_stores`.
 - **Starting timers must not be serialised behind saves** (2026-12-22). A start may defer its save on a store that does not outlive the silo. Rejected: merely batching saves, since starts arrive one at a time. See [backlog.md](backlog.md).
 
@@ -38,6 +41,8 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 
 - **A one-way send succeeds once a link took the frame** (2026-12-21). A persistent channel can replay, and otherwise the loss is the architecture the consumer chose. Rejected: waiting for the peer's receipt.
 - **A frame whose link did not answer is never sent again** (2026-12-21). Retrying over a bad link risks delivering the message twice; only a `Refused` answer to `Transmit` shows the frame did not leave.
+- **A one-way message nobody confirmed is handed back or reported lost, never sent again** (2026-12-22). It holds behind a proxy as well, where only a failed connect proves that a frame never arrived; see `fate_of` in teatro-tonic.
+- **No one-shot reply channel** (2026-12-22). It saves allocations but slows one-way sends to stored grains and breaks every binding. Its branch is `oneshot-followup`.
 - **Calls take no place and are refused at once by a full grain; one-way messages keep places** (2026-12-22). A refused call reaches its caller, but a refused one-way message would simply be lost.
 - **Refused calls get their own error, distinct from `NoReply`** (2026-12-22). A caller must know whether retrying is safe. Whatever is uncertain is `NoReply`; see `CallError`.
 - **Call ids are a counter in the `Calls` grain** (2026-12-22). They need only be unique per caller inside a trusted domain. Rejected: random, seed-derived or snowflake ids, which complicated minting.
@@ -47,12 +52,17 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **The application draws one `Seed` before the silo starts, and a failed draw fails the start** (2026-12-21). Rejected: `uuid` (same source, too wide for 64-bit ids, poor on embedded), a panicking entropy function, and a clock fallback.
 - **etcd picks lease ids, and `connect` retries while remembering its own leases** (2026-12-22). A nonce cannot tell a duplicate silo from a retry of the same one. See `EtcdConfig::connect_attempts`.
 - **No NATS session grain** (2026-12-20). Making renewals reads would refuse only about a second sooner during a hang, for a routed grain in every silo; safety already holds.
+- **Cleared grains are purged from stores that keep tombstones** (2026-12-22). They would grow without limit. See [backlog.md](backlog.md).
+- **Silo groups only if one silo with two executors is not enough** (2026-12-22). See [design/silo-groups.md](design/silo-groups.md).
 
 ## Trust and the router
 
 - **Silos of a cluster trust each other; untrusted peers meet a router at the domain border** (2026-12-21). So replay, replies matched by call id alone and forged outcomes are not patched inside the cluster. See `teatro-router`.
 - **Authentication and authorisation are separate plugs** (2026-12-21). Protocols that already provide them are used as they are; a SPIFFE-style verification chain is one option, not the model.
 - **Sessions still being authenticated get their own bound** (2026-12-22). Otherwise they can fill a shard. See [backlog.md](backlog.md).
+- **Replay protection is a window per session, only where the transport gives none** (2026-12-22). Rejected: a promise that a message runs exactly once, which the engine's own resending rules out.
+- **Hub calls come back only as router imports** (2026-12-22). See [design/router.md](design/router.md).
+- **A session's deadline is checked on its shard's turns, not by a timer** (2026-12-22). Nothing enters without a turn. Narrowing is enforced by revocation, not by the `teatro-refreshes` header.
 - **`Senders::Certified` stays the tonic default** (2026-12-22). Kept although it refuses a silo whose advertised host, such as a pod IP, is not in its certificate.
 
 ## Dropped
