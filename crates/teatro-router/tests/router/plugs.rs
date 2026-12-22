@@ -22,6 +22,8 @@ use teatro_router::Identity;
 use teatro_router::KeyRule;
 use teatro_router::Refused;
 use teatro_router::Subject;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
 use crate::silo::Add;
 use crate::silo::CounterApi;
@@ -63,6 +65,32 @@ impl<C: Send> Query<Authenticate, C> for Table {
     }
 }
 
+/// What [`Steered`] was asked: the token, and where the test answers.
+pub(crate) type Asked = (Vec<u8>, oneshot::Sender<Result<Subject, Refused>>);
+
+/// An authenticator that hands every token to the test, which answers it.
+#[derive(Dispatch)]
+pub(crate) struct Steered(pub mpsc::UnboundedSender<Asked>);
+
+impl Grain for Steered {
+    type Interface = AuthenticateApi;
+    type Error = Infallible;
+}
+
+impl Pinned for Steered {}
+
+impl<C: Send> Query<Authenticate, C> for Steered {
+    fn query(
+        &self,
+        msg: Authenticate,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+        let (answer, answered) = oneshot::channel();
+        let _test_gone = self.0.send((msg.credentials.presented, answer));
+        async move { Ok(answered.await.unwrap_or(Err(Refused))) }
+    }
+}
+
 /// A subject of `identity` for counter `device`, with `grants`, good for
 /// `renew_after`.
 pub(crate) fn subject(
@@ -93,6 +121,11 @@ pub(crate) fn device_grants() -> Vec<Grant> {
     ]
 }
 
+/// Alice, as [`table`] knows her.
+pub(crate) fn alice() -> Subject {
+    subject("alice", 7, device_grants(), Some(Duration::from_mins(1)))
+}
+
 /// The tokens the scenarios use:
 /// - `alice`: device 7, every device grant, for a minute;
 /// - `narrow`: alice again, who may only read counters;
@@ -102,10 +135,7 @@ pub(crate) fn table() -> Table {
     let minute = Some(Duration::from_mins(1));
     let reads = || vec![Grant::call::<CounterApi, Get>(KeyRule::Any)];
     Table(HashMap::from([
-        (
-            b"alice".to_vec(),
-            subject("alice", 7, device_grants(), minute),
-        ),
+        (b"alice".to_vec(), alice()),
         (b"narrow".to_vec(), subject("alice", 7, reads(), minute)),
         (
             b"short".to_vec(),

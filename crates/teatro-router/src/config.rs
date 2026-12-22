@@ -13,10 +13,37 @@ pub struct RouterConfig {
     /// session goes to the shard [`shard_of`](crate::shard_of) its key.
     #[builder(default = NonZeroU16::MIN.saturating_add(3))]
     pub session_shards: NonZeroU16,
-    /// Sessions one shard keeps. A shard that is full drops the sessions
-    /// that closed or idled first, and refuses new ones if that frees none.
+    /// Authenticated sessions one shard keeps. When a session is
+    /// authenticated and the shard is full, the shard drops the sessions
+    /// that closed or idled, and refuses the new one's frames as busy if
+    /// that frees none.
     #[builder(default = Capacity::from_const(4096))]
     pub sessions_per_shard: Capacity,
+    /// Sessions one shard authenticates at once, apart from
+    /// [`sessions_per_shard`](Self::sessions_per_shard), so that peers who
+    /// never authenticate take no room from those who did. When that many
+    /// are being authenticated, a new session takes the place of the one
+    /// that began first, if that was at least
+    /// [`authenticating_yields_after`](Self::authenticating_yields_after)
+    /// ago, and is refused as busy otherwise.
+    ///
+    /// There is no bound per source, as only the border binding knows where
+    /// a peer comes from. Peers who open sessions faster than about
+    /// `authenticating_per_shard / authenticating_yields_after` on a shard,
+    /// 512 a second by default, can keep others from authenticating there
+    /// for as long as they keep it up. A binding that faces such peers has
+    /// to limit each source itself.
+    #[builder(default = Capacity::from_const(256))]
+    pub authenticating_per_shard: Capacity,
+    /// How long a session may be authenticated before it has to yield its
+    /// place to a new one, when
+    /// [`authenticating_per_shard`](Self::authenticating_per_shard) is
+    /// reached; the frames it held are then refused as busy. While places
+    /// are free, only [`plug_timeout`](Self::plug_timeout) ends it. Set it
+    /// above what the authentication plug usually takes: below that, a rush
+    /// of new sessions pushes out peers about to be accepted.
+    #[builder(default = Duration::from_millis(500))]
+    pub authenticating_yields_after: Duration,
     /// Calls and one-way messages of one session admitted and not yet
     /// answered. Beyond it, the session's new ones are refused as busy.
     #[builder(default = Capacity::from_const(64))]

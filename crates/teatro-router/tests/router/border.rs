@@ -1,6 +1,7 @@
 //! The session core, driven with frames as a border binding hands them
 //! over, against plugs the scenarios steer.
 
+use core::num::NonZeroU16;
 use core::time::Duration;
 
 use teatro::Message as _;
@@ -12,9 +13,13 @@ use teatro_router::RouterConfig;
 use teatro_silo::Capacity;
 use teatro_silo::HostConfig;
 use teatro_silo::shared;
+use tokio::sync::mpsc;
 
+use crate::plugs::Asked;
 use crate::plugs::Mute;
 use crate::plugs::PerMessage;
+use crate::plugs::Steered;
+use crate::plugs::alice;
 use crate::plugs::table;
 use crate::silo::Add;
 use crate::silo::Get;
@@ -39,6 +44,32 @@ fn border(router: RouterConfig) -> Started {
             shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
         )
     })
+}
+
+/// A border whose authenticator the test answers for.
+fn steered(router: RouterConfig) -> (Started, mpsc::UnboundedReceiver<Asked>) {
+    let (asked, questions) = mpsc::unbounded_channel();
+    let border = start(router, |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), Steered(asked)),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+        )
+    });
+    (border, questions)
+}
+
+/// How long the settings of [`crowded`] let a session authenticate before
+/// it yields its place.
+const YIELDS_AFTER: Duration = Duration::from_millis(500);
+
+/// One shard that authenticates `places` sessions at once.
+fn crowded(places: usize) -> RouterConfig {
+    RouterConfig::builder()
+        .session_shards(NonZeroU16::MIN)
+        .authenticating_per_shard(Capacity::from_const(places))
+        .authenticating_yields_after(YIELDS_AFTER)
+        .plug_timeout(Duration::from_secs(10))
+        .build()
 }
 
 fn refused(refusal: Refusal) -> Answer {
@@ -520,10 +551,9 @@ async fn an_authoriser_that_never_answers_denies() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "open: sessions being authenticated count against sessions_per_shard, so peers presenting tokens a slow authenticator never accepts keep real peers out for plug_timeout; no bound per source exists yet"]
 async fn sessions_being_opened_do_not_keep_others_out() {
     let config = RouterConfig::builder()
-        .session_shards(core::num::NonZeroU16::MIN)
+        .session_shards(NonZeroU16::MIN)
         .sessions_per_shard(Capacity::from_const(1))
         .plug_timeout(Duration::from_secs(10))
         .build();
@@ -534,4 +564,220 @@ async fn sessions_being_opened_do_not_keep_others_out() {
         Some(replied(&0_u32)),
         "a session nobody could authenticate kept a real peer out"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_peers_yield_their_places_to_new_ones() {
+    let mut border = border(crowded(2));
+    let first = border.post("x", Some("silent"), call(7, &Get)).await;
+    let queued = border.post("x", Some("silent"), call(7, &Get)).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let second = border.post("y", Some("silent"), call(7, &Get)).await;
+    tokio::time::advance(YIELDS_AFTER).await;
+    assert_eq!(
+        border.submit("a", Some("alice"), call(7, &Get)).await,
+        Some(replied(&0_u32)),
+        "silent peers kept a real one out"
+    );
+    for evicted in [first, queued] {
+        assert_eq!(
+            recv(evicted).await,
+            Some(refused(Refusal::Busy)),
+            "a frame of the session that yielded was not told to come back"
+        );
+    }
+    assert_eq!(
+        recv(second).await,
+        Some(refused(Refusal::Unauthenticated)),
+        "more than the oldest session yielded"
+    );
+    assert_eq!(border.seen(), [(7, Get::NAME)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_keeps_its_place_until_it_has_to_yield() {
+    let (border, mut questions) = steered(crowded(1));
+    let first = border.post("a", Some("alice"), call(7, &Get)).await;
+    let (_, answer) = questions.recv().await.unwrap();
+    tokio::time::advance(YIELDS_AFTER.saturating_sub(Duration::from_millis(1))).await;
+    assert_eq!(
+        border.submit("b", Some("bob"), call(7, &Get)).await,
+        Some(refused(Refusal::Busy))
+    );
+    assert!(answer.send(Ok(alice())).is_ok());
+    assert_eq!(
+        recv(first).await,
+        Some(replied(&0_u32)),
+        "a newcomer disturbed a session being authenticated"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_end_of_an_authentication_frees_its_place() {
+    let config = RouterConfig {
+        authenticating_yields_after: Duration::from_hours(1),
+        ..crowded(1)
+    };
+    let border = border(config);
+    let get = || call(7, &Get);
+    assert_eq!(
+        border.submit("a", Some("alice"), get()).await,
+        Some(replied(&0_u32))
+    );
+    assert_eq!(
+        border.submit("m", Some("mallory"), get()).await,
+        Some(refused(Refusal::Unauthenticated)),
+        "an accepted session kept its place"
+    );
+    assert_eq!(
+        border.submit("s", Some("silent"), get()).await,
+        Some(refused(Refusal::Unauthenticated)),
+        "a refused session kept its place"
+    );
+    let closed = border.post("t", Some("silent"), get()).await;
+    border.close("t").await;
+    assert_eq!(
+        recv(closed).await,
+        Some(refused(Refusal::Closed)),
+        "a session the plug never answered kept its place"
+    );
+    assert_eq!(
+        border.submit("b", Some("bob"), get()).await,
+        Some(replied(&0_u32)),
+        "a closed session kept its place"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_authenticated_into_a_full_shard_is_refused() {
+    let config = RouterConfig {
+        sessions_per_shard: Capacity::from_const(1),
+        ..crowded(1)
+    };
+    let border = border(config);
+    let get = || call(7, &Get);
+    assert_eq!(
+        border.submit("a", Some("alice"), get()).await,
+        Some(replied(&0_u32))
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            border.submit("b", Some("bob"), get()).await,
+            Some(refused(Refusal::Busy))
+        );
+    }
+    assert_eq!(
+        border.submit("a", None, get()).await,
+        Some(replied(&0_u32)),
+        "a session without room disturbed the open one"
+    );
+    border.close("a").await;
+    assert_eq!(
+        border.submit("b", Some("bob"), get()).await,
+        Some(replied(&0_u32)),
+        "the room of a closed session was not given to the next"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn authenticated_sessions_go_on_while_no_other_can_authenticate() {
+    let border = border(crowded(1));
+    let get = || call(7, &Get);
+    assert_eq!(
+        border.submit("a", Some("alice"), get()).await,
+        Some(replied(&0_u32))
+    );
+    let stuck = border.post("x", Some("silent"), get()).await;
+    assert_eq!(
+        border.submit("b", Some("bob"), get()).await,
+        Some(refused(Refusal::Busy))
+    );
+    assert_eq!(border.submit("a", None, get()).await, Some(replied(&0_u32)));
+    assert_eq!(border.refresh("a", "narrow").await, Some(Answer::Taken));
+    assert_eq!(border.submit("a", None, get()).await, Some(replied(&0_u32)));
+    assert_eq!(recv(stuck).await, Some(refused(Refusal::Unauthenticated)));
+}
+
+/// Wait until the runtime runs `count` tasks, without letting time pass,
+/// and hand back how many it runs.
+async fn until_tasks(count: usize) -> usize {
+    let runtime = tokio::runtime::Handle::current().metrics();
+    for _ in 0..1000 {
+        if runtime.num_alive_tasks() == count {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    runtime.num_alive_tasks()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_leaves_ends_its_authentication() {
+    let (border, mut questions) = steered(crowded(1));
+    let mut held = border.post("0", Some("bob"), call(7, &Get)).await;
+    let mut unanswered = vec![questions.recv().await.unwrap()];
+    let one = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    for session in ["1", "2", "3"] {
+        tokio::time::advance(YIELDS_AFTER).await;
+        let next = border.post(session, Some("bob"), call(7, &Get)).await;
+        assert_eq!(recv(held).await, Some(refused(Refusal::Busy)));
+        unanswered.push(questions.recv().await.unwrap());
+        held = next;
+    }
+    assert_eq!(
+        until_tasks(one).await,
+        one,
+        "sessions that yielded left their tasks behind"
+    );
+    border.close("3").await;
+    assert_eq!(recv(held).await, Some(refused(Refusal::Closed)));
+    assert_eq!(
+        until_tasks(one - 1).await,
+        one - 1,
+        "a session that closed left its task behind"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_does_not_open_a_session_opened_again() {
+    let first_ticket = 1;
+    let (border, mut questions) = steered(crowded(1));
+    let opened = border.post("s", Some("bob"), call(7, &Get)).await;
+    let _unanswered = questions.recv().await.unwrap();
+    border.authenticated("s", first_ticket, alice()).await;
+    assert_eq!(
+        recv(opened).await,
+        Some(replied(&0_u32)),
+        "the first session of a shard has another ticket, so what follows shows nothing"
+    );
+
+    for evict in [true, false] {
+        let (border, mut questions) = steered(crowded(1));
+        let left = border.post("s", Some("bob"), call(7, &Get)).await;
+        let _unanswered = questions.recv().await.unwrap();
+        if evict {
+            tokio::time::advance(YIELDS_AFTER).await;
+            let other = border.post("o", Some("bob"), call(7, &Get)).await;
+            assert_eq!(recv(left).await, Some(refused(Refusal::Busy)));
+            let _unanswered = questions.recv().await.unwrap();
+            border.close("o").await;
+            assert_eq!(recv(other).await, Some(refused(Refusal::Closed)));
+        } else {
+            border.close("s").await;
+            assert_eq!(recv(left).await, Some(refused(Refusal::Closed)));
+        }
+        let mut again = border.post("s", Some("bob"), call(7, &Get)).await;
+        let (_, answer) = questions.recv().await.unwrap();
+        border.authenticated("s", first_ticket, alice()).await;
+        assert_eq!(
+            border.refresh("s", "alice").await,
+            Some(refused(Refusal::Closed)),
+            "a late answer opened the session"
+        );
+        assert!(again.try_recv().is_err(), "a late answer was acted on");
+        assert!(answer.send(Ok(alice())).is_ok());
+        assert_eq!(recv(again).await, Some(replied(&0_u32)));
+    }
 }

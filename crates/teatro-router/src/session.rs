@@ -13,6 +13,7 @@ use futures_util::future::Either;
 use futures_util::future::select;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
+use hashbrown::hash_map::Entry;
 use teatro::Activation as _;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -289,16 +290,34 @@ enum Known<K: Channels> {
 /// Which message and action a decision is about.
 type Use = (Fingerprint, Fingerprint, Action);
 
-/// One session of a shard.
+/// A session being authenticated.
+struct Opening<K: Channels> {
+    scheme: Scheme,
+    transport_verified: bool,
+    /// The ticket of the authentication.
+    ticket: u64,
+    /// When the authentication began, on the binding's clock.
+    since: Duration,
+    /// Frames held until the session opens.
+    held: Vec<Held<K>>,
+    /// Ends the task that authenticates the session when dropped.
+    _task: K::Sender<Infallible>,
+}
+
+impl<K: Channels> Opening<K> {
+    /// Refuse every frame the session holds.
+    fn refuse(self, refusal: Refusal) {
+        for held in self.held {
+            held.answer(Answer::Refused(refusal));
+        }
+    }
+}
+
+/// An open session of a shard.
 struct Session<K: Channels> {
     scheme: Scheme,
     transport_verified: bool,
-    /// The subject, once authenticated.
-    subject: Option<Subject>,
-    /// The ticket of the authentication that opens the session.
-    opening: Option<u64>,
-    /// Frames held while the session opens.
-    held: Vec<Held<K>>,
+    subject: Subject,
     /// The refresh being authenticated, by ticket, and whether it extends
     /// the session.
     refreshing: HashMap<u64, (bool, K::Sender<Answer>)>,
@@ -324,18 +343,18 @@ struct Session<K: Channels> {
 }
 
 impl<K: Channels> Session<K> {
-    fn new(credentials: &Credentials, now: Duration) -> Self {
+    /// The session `opening` became when it was authenticated as `subject`
+    /// at `now`.
+    fn new(opening: &Opening<K>, subject: Subject, now: Duration) -> Self {
         Self {
-            scheme: credentials.scheme,
-            transport_verified: credentials.transport_verified,
-            subject: None,
-            opening: None,
-            held: Vec::new(),
+            scheme: opening.scheme,
+            transport_verified: opening.transport_verified,
             refreshing: HashMap::new(),
             retired: false,
             kept_until: None,
             epoch: 0,
-            deadline: None,
+            deadline: subject.renew_after.map(|left| now.saturating_add(left)),
+            subject,
             used: now,
             decisions: HashMap::new(),
             asking: HashMap::new(),
@@ -361,9 +380,6 @@ impl<K: Channels> Session<K> {
 
     /// Refuse every frame the session holds.
     fn refuse_held(&mut self, refusal: Refusal) {
-        for held in self.held.drain(..) {
-            held.answer(Answer::Refused(refusal));
-        }
         for (_, known) in self.decisions.drain() {
             if let Known::Asking { held, .. } = known {
                 for held in held {
@@ -405,10 +421,18 @@ fn room(capacity: Capacity, used: usize) -> bool {
 /// on the frame's answer channel. Nothing a peer outside wrote in a frame's
 /// header beyond its interface, message and call or send kind reaches the
 /// domain.
+///
+/// Sessions being authenticated are bounded apart from the open ones, by
+/// [`RouterConfig::authenticating_per_shard`], and yield their places to
+/// new ones as it says. One that yields or closes meanwhile also ends the
+/// task that waits for the authentication plug, though not the query the
+/// plug took: see [`AuthenticateApi`].
 #[derive(Dispatch)]
 pub struct Sessions<S: Silo> {
     config: RouterConfig,
     exports: Arc<Exports<S>>,
+    /// The sessions being authenticated; none of them is in `open`.
+    opening: HashMap<SessionKey, Opening<ChannelsOf<S>>>,
     open: HashMap<SessionKey, Session<ChannelsOf<S>>>,
     /// The last ticket or call id the shard minted.
     minted: u64,
@@ -421,6 +445,7 @@ impl<S: Silo> fmt::Debug for Sessions<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sessions")
             .field("config", &self.config)
+            .field("authenticating", &self.opening.len())
             .field("sessions", &self.open.len())
             .finish_non_exhaustive()
     }
@@ -440,6 +465,7 @@ impl<S: Silo> Sessions<S> {
         Self {
             config,
             exports,
+            opening: HashMap::new(),
             open: HashMap::new(),
             minted: 0,
             sweep: Duration::ZERO,
@@ -488,6 +514,8 @@ struct Turn<'a, S: Border> {
 impl<S: Border> Turn<'_, S>
 where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send,
+    <ChannelsOf<S> as Channels>::Sender<Infallible>: Send,
+    <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
 {
     fn spawn(&self, task: SendTask) -> bool {
         self.silo.binding().spawn(task).is_ok()
@@ -510,10 +538,8 @@ where
         self.shard.sweep = now.saturating_add(idle);
         self.shard.open.retain(|_, session| {
             let quiet = session.pending.is_empty()
-                && session.held.is_empty()
                 && session.asking.is_empty()
-                && session.refreshing.is_empty()
-                && session.opening.is_none();
+                && session.refreshing.is_empty();
             let idle = quiet && !session.retired && now >= session.used.saturating_add(idle);
             let expired = session.expired(now, grace);
             if expired {
@@ -532,8 +558,7 @@ where
         })
     }
 
-    /// The session `key`, open or opening, closing it first if its
-    /// credentials expired.
+    /// The open session `key`, closing it first if its credentials expired.
     fn live(&mut self, key: &SessionKey) -> Option<&mut Session<ChannelsOf<S>>> {
         let (now, grace) = (self.now, self.shard.config.refresh_grace);
         let session = self.shard.open.get_mut(key)?;
@@ -549,6 +574,7 @@ where
 
     fn inbound(&mut self, msg: Inbound<ChannelsOf<S>>) {
         self.sweep(false);
+        let now = self.now;
         let Inbound {
             session,
             credentials,
@@ -559,44 +585,85 @@ where
         if self.kept(&session) {
             return held.answer(Answer::Refused(Refusal::Closed));
         }
-        if self.live(&session).is_none() {
-            let Some(credentials) = credentials else {
-                return held.answer(Answer::Refused(Refusal::Closed));
-            };
-            if !room(self.shard.config.sessions_per_shard, self.shard.open.len()) {
-                self.sweep(true);
-            }
-            if !room(self.shard.config.sessions_per_shard, self.shard.open.len()) {
-                return held.answer(Answer::Refused(Refusal::Busy));
-            }
-            let ticket = self.shard.mint();
-            let mut opened = Session::new(&credentials, self.now);
-            opened.opening = Some(ticket);
-            self.shard.open.insert(session.clone(), opened);
-            self.authenticate(session.clone(), ticket, credentials);
+        if let Some(open) = self.live(&session) {
+            open.used = now;
+            return self.admit(&session, held);
         }
         let backlog = self.shard.config.admission_backlog;
-        let Some(open) = self.shard.open.get_mut(&session) else {
-            return held.answer(Answer::Refused(Refusal::Closed));
-        };
-        open.used = self.now;
-        if open.subject.is_none() {
-            if room(backlog, open.held.len()) {
-                open.held.push(held);
+        if let Some(opening) = self.shard.opening.get_mut(&session) {
+            if room(backlog, opening.held.len()) {
+                opening.held.push(held);
             } else {
                 held.answer(Answer::Refused(Refusal::Busy));
             }
             return;
         }
-        self.admit(&session, held);
+        match credentials {
+            Some(credentials) => self.open(session, credentials, held),
+            None => held.answer(Answer::Refused(Refusal::Closed)),
+        }
     }
 
-    /// Ask the authentication plug about `credentials` for `session`.
-    fn authenticate(&mut self, session: SessionKey, ticket: u64, credentials: Credentials) {
+    /// Authenticate the new session `key` with `credentials`, holding its
+    /// first frame `held`, if there is a place for it.
+    fn open(&mut self, key: SessionKey, credentials: Credentials, held: Held<ChannelsOf<S>>) {
+        let config = self.shard.config;
+        let yielding = if room(config.authenticating_per_shard, self.shard.opening.len()) {
+            None
+        } else {
+            let oldest = self
+                .shard
+                .opening
+                .iter()
+                .min_by_key(|(_, opening)| (opening.since, opening.ticket))
+                .filter(|(_, opening)| {
+                    let yields = opening
+                        .since
+                        .saturating_add(config.authenticating_yields_after);
+                    self.now >= yields
+                });
+            let Some((oldest, _)) = oldest else {
+                return held.answer(Answer::Refused(Refusal::Busy));
+            };
+            Some(oldest.clone())
+        };
+        let (scheme, transport_verified) = (credentials.scheme, credentials.transport_verified);
+        let ticket = self.shard.mint();
+        let asking = self.authenticate(key.clone(), ticket, credentials);
+        let (task, mut left) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let spawned = self.spawn(Box::pin(async move {
+            select(pin!(asking), ChannelsOf::<S>::recv(&mut left)).await;
+        }));
+        if !spawned {
+            return held.answer(Answer::Refused(Refusal::Unauthenticated));
+        }
+        if let Some(oldest) = yielding.and_then(|oldest| self.shard.opening.remove(&oldest)) {
+            oldest.refuse(Refusal::Busy);
+        }
+        self.shard.opening.insert(
+            key,
+            Opening {
+                scheme,
+                transport_verified,
+                ticket,
+                since: self.now,
+                held: alloc::vec![held],
+                _task: task,
+            },
+        );
+    }
+
+    /// Ask the authentication plug about `credentials` for `session`, and
+    /// tell this shard its answer.
+    fn authenticate(
+        &self,
+        session: SessionKey,
+        ticket: u64,
+        credentials: Credentials,
+    ) -> impl Future<Output = ()> + Send + use<S> {
         let (silo, me, timeout) = (self.silo, self.me(), self.shard.config.plug_timeout);
         let max = self.shard.config.max_identity_len;
-        let key = session.clone();
-        let task = async move {
+        async move {
             let asked = silo.ask(GrainId::new(()), Authenticate { credentials });
             let subject = within(silo, timeout, asked)
                 .await
@@ -613,13 +680,31 @@ where
                     },
                 )
                 .await;
+        }
+    }
+
+    /// Open the session `key` as `subject`, or refuse the frames it held.
+    fn opened(
+        &mut self,
+        key: &SessionKey,
+        mut opening: Opening<ChannelsOf<S>>,
+        subject: Option<Subject>,
+    ) {
+        let Some(subject) = subject else {
+            return opening.refuse(Refusal::Unauthenticated);
         };
-        if !self.spawn(Box::pin(task)) {
-            self.authenticated(Authenticated {
-                session: key,
-                ticket,
-                subject: None,
-            });
+        let capacity = self.shard.config.sessions_per_shard;
+        if !room(capacity, self.shard.open.len()) {
+            self.sweep(true);
+        }
+        if !room(capacity, self.shard.open.len()) {
+            return opening.refuse(Refusal::Busy);
+        }
+        let waiting = core::mem::take(&mut opening.held);
+        let session = Session::new(&opening, subject, self.now);
+        self.shard.open.insert(key.clone(), session);
+        for held in waiting {
+            self.admit(key, held);
         }
     }
 
@@ -630,33 +715,19 @@ where
             subject,
         } = msg;
         let now = self.now;
+        if let Entry::Occupied(opening) = self.shard.opening.entry(key.clone())
+            && opening.get().ticket == ticket
+        {
+            let opening = opening.remove();
+            return self.opened(&key, opening, subject);
+        }
         let Some(session) = self.live(&key) else {
             return;
         };
-        if session.opening == Some(ticket) {
-            session.opening = None;
-            let Some(subject) = subject else {
-                session.refuse_held(Refusal::Unauthenticated);
-                self.shard.open.remove(&key);
-                return;
-            };
-            session.deadline = subject.renew_after.map(|left| now.saturating_add(left));
-            session.subject = Some(subject);
-            let held = core::mem::take(&mut session.held);
-            for held in held {
-                self.admit(&key, held);
-            }
-            return;
-        }
         let Some((extends, answer)) = session.refreshing.remove(&ticket) else {
             return;
         };
-        let same = |fresh: &Subject| {
-            session
-                .subject
-                .as_ref()
-                .is_some_and(|old| old.identity == fresh.identity)
-        };
+        let same = |fresh: &Subject| session.subject.identity == fresh.identity;
         let Some(fresh) = subject.filter(same) else {
             let _peer_gone =
                 ChannelsOf::<S>::try_send(&answer, Answer::Refused(Refusal::Unauthenticated));
@@ -675,7 +746,7 @@ where
                 (old, new) => old.or(new),
             };
         }
-        session.subject = Some(fresh);
+        session.subject = fresh;
         session.epoch = session.epoch.wrapping_add(1);
         let mut waiting = Vec::new();
         for (_, known) in session.decisions.drain() {
@@ -699,7 +770,7 @@ where
             answer,
         } = msg;
         let ticket = self.shard.mint();
-        let Some(session) = self.live(&key).filter(|session| session.subject.is_some()) else {
+        let Some(session) = self.live(&key) else {
             let _peer_gone = ChannelsOf::<S>::try_send(&answer, Answer::Refused(Refusal::Closed));
             return;
         };
@@ -708,10 +779,20 @@ where
             return;
         }
         session.refreshing.insert(ticket, (extends, answer));
-        self.authenticate(key, ticket, credentials);
+        let asking = self.authenticate(key.clone(), ticket, credentials);
+        if !self.spawn(Box::pin(asking)) {
+            self.authenticated(Authenticated {
+                session: key,
+                ticket,
+                subject: None,
+            });
+        }
     }
 
     fn close(&mut self, msg: &Close) {
+        if let Some(opening) = self.shard.opening.remove(&msg.session) {
+            opening.refuse(Refusal::Closed);
+        }
         if let Some(mut session) = self.shard.open.remove(&msg.session) {
             session.refuse_held(Refusal::Closed);
         }
@@ -743,9 +824,7 @@ where
         let Some(session) = self.shard.open.get_mut(key) else {
             return held.answer(Answer::Refused(Refusal::Closed));
         };
-        let Some(subject) = session.subject.clone() else {
-            return held.answer(Answer::Refused(Refusal::Unauthenticated));
-        };
+        let subject = session.subject.clone();
         let context = session.context();
         let resource = |key: Option<Vec<u8>>| Resource {
             interface: header.interface,
@@ -901,10 +980,9 @@ where
         };
         let permitted = match decision {
             Decision::Deny => false,
-            Decision::Permit { keys, .. } => session
-                .subject
-                .as_ref()
-                .is_some_and(|subject| keys.admits(&held.frame.key, &subject.attributes)),
+            Decision::Permit { keys, .. } => {
+                keys.admits(&held.frame.key, &session.subject.attributes)
+            }
         };
         if !permitted {
             return held.answer(Answer::Refused(Refusal::Denied));
@@ -956,6 +1034,8 @@ macro_rules! handle {
             where
                 S: Border,
                 <ChannelsOf<S> as Channels>::Sender<Answer>: Send,
+                <ChannelsOf<S> as Channels>::Sender<Infallible>: Send,
+                <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
             {
                 fn handle(
                     &mut self,

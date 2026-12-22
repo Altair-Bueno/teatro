@@ -30,7 +30,9 @@ use teatro::system::Kind;
 use teatro::system::SpawnApi;
 use teatro_router::Answer;
 use teatro_router::AuthenticateApi;
+use teatro_router::Authenticated;
 use teatro_router::AuthorizeApi;
+use teatro_router::Close;
 use teatro_router::Credentials;
 use teatro_router::Exports;
 use teatro_router::Inbound;
@@ -39,6 +41,7 @@ use teatro_router::Refresh;
 use teatro_router::RouterConfig;
 use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
+use teatro_router::Subject;
 use teatro_router::sessions;
 use teatro_router::shard_of;
 use teatro_silo::Binding as _;
@@ -304,6 +307,35 @@ impl Started {
             .await;
         assert!(posted.is_ok(), "the shard took no refresh");
         recv(answered).await
+    }
+
+    /// Close the session `session`.
+    pub(crate) async fn close(&self, session: &str) {
+        let session = SessionKey(session.as_bytes().to_vec());
+        let shard = shard_of(&session, self.silo.router.session_shards);
+        let posted = Client::new(self.silo)
+            .post(
+                &GrainId::<SessionsApi<TokioChannels>>::new(shard),
+                Close { session },
+            )
+            .await;
+        assert!(posted.is_ok(), "the shard took no close");
+    }
+
+    /// Tell the shard of `session` that its request `ticket` established
+    /// `subject`, as the shard's own task does.
+    pub(crate) async fn authenticated(&self, session: &str, ticket: u64, subject: Subject) {
+        let session = SessionKey(session.as_bytes().to_vec());
+        let shard = shard_of(&session, self.silo.router.session_shards);
+        let answer = Authenticated {
+            session,
+            ticket,
+            subject: Some(subject),
+        };
+        let posted = Client::new(self.silo)
+            .post(&GrainId::<SessionsApi<TokioChannels>>::new(shard), answer)
+            .await;
+        assert!(posted.is_ok(), "the shard took no answer");
     }
 }
 

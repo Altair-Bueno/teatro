@@ -107,6 +107,19 @@ pub struct Refused;
 /// The router asks the grain this interface routes to on the border silo:
 /// a `TokenAuthenticator` (feature `token`), or any grain of the
 /// application's own, such as one asking an external identity provider.
+///
+/// A plug has to bound its own work. The router stops waiting after
+/// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout), or
+/// sooner when the session closes or
+/// [yields](crate::RouterConfig::authenticating_yields_after), but nothing
+/// tells the plug: a query it already took runs to its end, and one still in
+/// its mailbox runs when its turn comes, for an answer nobody reads. As a
+/// pinned grain runs its queries alongside each other, more of them may be
+/// running than [`RouterConfig::authenticating_per_shard`] admits. A plug
+/// that asks another service therefore needs a timeout of its own, and a
+/// limit on how many requests it has open.
+///
+/// [`RouterConfig::authenticating_per_shard`]: crate::RouterConfig::authenticating_per_shard
 #[teatro::interface(
     name = "teatro.router.authenticate",
     version = 1,
