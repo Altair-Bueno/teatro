@@ -21,6 +21,7 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::ChannelId;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -30,15 +31,19 @@ use teatro::LifecycleApi;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
+use teatro::Settled;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
+use teatro::system::Attempt;
+use teatro::system::Entry;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Locate;
+use teatro::system::Progress;
 use teatro::system::Receive;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -93,6 +98,7 @@ trait TallyApi {
 struct Tally {
     count: u32,
     activations: u32,
+    settled: Settled,
 }
 
 impl Grain for Tally {
@@ -100,7 +106,11 @@ impl Grain for Tally {
     type Error = NoReply;
 }
 
-impl Virtual for Tally {}
+impl Virtual for Tally {
+    fn settled(&mut self) -> Option<&mut Settled> {
+        Some(&mut self.settled)
+    }
+}
 
 impl<C> Handle<Bump, C> for Tally {
     fn handle(
@@ -309,6 +319,35 @@ async fn calls_reach_send_grains_on_other_silos() {
     assert_eq!(ask(left, 7, Bump { by: 3 }).await, Ok(5));
     assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
     assert_eq!(ask(left, 7, Read).await, Ok((5, 1)));
+}
+
+/// An attempt handed over on any thread runs once, also when it comes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attempts_run_once_from_any_thread() {
+    let (left, _right) = pool(true, false);
+    let mut payload = vec![0; 8];
+    let written = Encode::<Bump>::encode(&Postcard, &Bump { by: 2 }, &mut payload).unwrap();
+    payload.truncate(written);
+    let attempt = Attempt {
+        channel: ChannelId::from_bytes([7; 16]),
+        limit: Duration::from_secs(60),
+        entries: vec![Entry {
+            position: 1,
+            message: Fingerprint::message::<Bump>(),
+            payload,
+            ttl: None,
+        }],
+    };
+    for _ in 0..2 {
+        let attempting = left.attempt(&GrainId::<TallyApi>::new(7), attempt.clone());
+        let progress = tokio::spawn(attempting).await.unwrap();
+        let settled = Progress {
+            settled: Some(1),
+            ..Progress::default()
+        };
+        assert_eq!(progress, Some(settled));
+    }
+    assert_eq!(ask(left, 7, Read).await, Ok((2, 1)));
 }
 
 /// A call that may not leave its silo reaches a grain there, and comes back
