@@ -379,7 +379,7 @@ pub struct ClusterConfig {
     /// once. A call the grain had no room for waits on this silo, in a queue
     /// with later calls to that grain, and those offered wait at the grain's
     /// silo, in line with its local senders. A call whose fate nobody knows
-    /// counts until it would have been given back.
+    /// counts until the time it had to wait there is over.
     ///
     /// Higher, each silo that sends to a full grain keeps more tasks and
     /// decoded messages on the grain's silo, and more of its callers may hear
@@ -397,6 +397,11 @@ pub struct ClusterConfig {
     /// a call beyond it does not leave and comes back to its caller. One that
     /// waits for its turn at a full grain, as [`offers`](Self::offers) says,
     /// counts once it left, and while it is kept to leave again.
+    ///
+    /// How many of the silo's own calls wait for a turn has no limit. The task
+    /// that made such a call waits for its end anyway, until the call's
+    /// deadline at the latest, and the queue adds one small entry to it. A
+    /// limit would only refuse calls that could still be served.
     #[builder(default = Capacity::Unbounded)]
     pub pending_calls: Capacity,
     /// How many requests may be on their way to one peer at once, until
