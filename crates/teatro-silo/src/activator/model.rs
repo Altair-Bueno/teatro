@@ -277,6 +277,9 @@ struct World {
     late: usize,
     /// Senders told of a fence that did not stand since they asked.
     misled: usize,
+    /// Senders a draining silo told of a fence that keeps the grain, which
+    /// neither runs here nor ended without the activator hearing of it.
+    held_up: usize,
     fenced: bool,
     lapsed: bool,
     refusing: bool,
@@ -321,6 +324,7 @@ impl World {
             unreleased: None,
             late: 0,
             misled: 0,
+            held_up: 0,
             fenced: false,
             lapsed: false,
             refusing: false,
@@ -597,7 +601,11 @@ impl World {
                     let sent = Wires::try_send(&parking, message);
                     self.taken_in += usize::from(sent.is_ok());
                 }
-                Some(Resolved::Fenced(_)) => self.misled += usize::from(!sender.fenced),
+                Some(Resolved::Fenced(_)) => {
+                    self.misled += usize::from(!sender.fenced);
+                    let here = !self.running.is_empty() || !self.ended.is_empty();
+                    self.held_up += usize::from(self.activator.draining && !here);
+                }
                 Some(_) => {}
                 None => self.dropped += usize::from(sender.draining),
             }
@@ -733,6 +741,9 @@ impl World {
         if self.misled > 0 {
             return Some("a silo that is not fenced refused a sender as fenced");
         }
+        if self.held_up > 0 {
+            return Some("a draining silo refused a sender for a grain it does not run");
+        }
         None
     }
 
@@ -769,6 +780,9 @@ impl World {
         }
         if self.holder.is_some_and(|(silo, _)| silo == THIS) {
             return Some("a claim stands in the end");
+        }
+        if !self.senders.is_empty() {
+            return Some("a sender waits for nothing");
         }
         if self.accounted < self.taken_in {
             return Some("a message taken in vanished");
@@ -1048,6 +1062,7 @@ impl Explorer {
 #[case::releases_dropped_and_draining(Budget { asks: 4, drops: 2, drains: 1, losses: 1, timeouts: 1, claims: 1, ..Budget::default() })]
 #[case::releases_dropped_and_fenced(Budget { asks: 3, drops: 1, drains: 1, fences: 1, ..Budget::default() })]
 #[case::fenced_and_draining(Budget { asks: 3, timeouts: 1, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
+#[case::fenced_and_draining_unanswered(Budget { asks: 3, losses: 1, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
 #[case::drained_twice(Budget { asks: 3, fences: 1, drains: 2, ..Budget::default() })]
 fn every_order_keeps_one_claim_for_one_activation(
     #[case] budget: Budget,

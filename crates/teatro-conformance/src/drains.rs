@@ -82,9 +82,11 @@ use super::Kit;
 use super::KitInbox;
 use super::KitReceipt;
 use super::LEFT;
+use super::LOOKED_UP;
 use super::LastReport;
 use super::Listen;
 use super::Note;
+use super::Outage;
 use super::POOL;
 use super::PoolApi;
 use super::RESPONSE_TIMEOUT;
@@ -1413,4 +1415,105 @@ pub async fn outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain<H: 
         unreachable!("the outcome never reached the next host");
     };
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taken, Ok(()));
+}
+
+/// What a call to counter [`LOOKED_UP`], which lives on [`LEFT`], answers on a
+/// silo that drains, and is fenced for longer than the call waits, while the
+/// lookup for it waits in the directory. `answers` runs from then on, given a
+/// client of the directory, what tells that a lookup waits there, and what
+/// lets one go.
+async fn looked_up_under_a_fence<H: Harness>(
+    binding: H::Binding,
+    answers: impl AsyncFnOnce(
+        Client<Kit<H::Binding>>,
+        &mut Receiver<H::Binding, u32>,
+        Sender<H::Binding, ()>,
+    ),
+) -> Result<u32, CallError> {
+    let (lease, renew_every) = LONG_LEASE;
+    let config = ClusterConfig::builder()
+        .lease(lease)
+        .renew_every(renew_every)
+        .fenced_retry(Duration::from_millis(5))
+        .build();
+    let tuning = Tuning {
+        defer_turns: Capacity::from_const(100),
+        ..Tuning::LOOSE
+    };
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let lookups = SaveGate {
+        entered,
+        release: released,
+    };
+    let (entered, mut saving) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (retired, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let (left, right, running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        config,
+        tuning,
+        (Some(saves), (None, None), None, Some(lookups), None),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let there = ask::<_, CounterApi, _>(left, LOOKED_UP, Add(4)).await;
+    assert_eq!(there, Ok(4));
+    let noted = ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await;
+    assert_eq!(noted, Ok(1));
+    let asking = async {
+        // The drain goes on at least until that counter saved.
+        let retiring = <H::Binding as Binding>::Channels::recv(&mut saving).await;
+        assert_eq!(retiring, Some(HELD), "the retiring activation never saved");
+        let called = ask::<_, CounterApi, _>(right, LOOKED_UP, Add(1));
+        let answered = async {
+            looks_up(&binding, &mut entering).await;
+            running.fencer().fence_within(lease);
+            answers(left, &mut entering, release).await;
+            drop(retired);
+        };
+        join(called, answered).await.0
+    };
+    let drain = join(running.drain(DrainConfig::default()), asking);
+    let ended = super::ended_within(&binding, RESPONSE_TIMEOUT * 8, drain).await;
+    let Some((_, added)) = ended else {
+        unreachable!("a sender was never answered, or the drain never ended");
+    };
+    added
+}
+
+/// Wait until the directory holds a lookup of counter [`LOOKED_UP`].
+async fn looks_up<B: Binding>(binding: &B, entering: &mut Receiver<B, u32>) {
+    let entered = super::ended_within(binding, RESPONSE_TIMEOUT, B::Channels::recv(entering));
+    let looked_up = entered.await.flatten();
+    assert_eq!(looked_up, Some(LOOKED_UP), "nobody looked for the counter");
+}
+
+/// A sender on a silo that drains and is fenced waits for the lookup under way
+/// as the fence came, and its message reaches the silo that holds the grain,
+/// long before the claims of its own silo lapse.
+pub async fn fenced_drains_wait_for_the_lookups_they_asked<H: Harness>(binding: H::Binding) {
+    let added = looked_up_under_a_fence::<H>(binding, async |_, _, release| drop(release)).await;
+    assert_eq!(added, Ok(5));
+}
+
+/// When the answer to that lookup is lost, the sender asks again rather than
+/// wait for the claims of its silo to lapse, which holds nothing of the grain.
+pub async fn fenced_drains_ask_again_for_a_lookup_without_an_answer<H: Harness>(
+    binding: H::Binding,
+) {
+    let clock = binding.clone();
+    let added = looked_up_under_a_fence::<H>(binding, async |left, entering, release| {
+        assert_eq!(directory(left, Outage(true)).await, Ok(()));
+        let_go::<H::Binding>(&release);
+        looks_up(&clock, entering).await;
+        assert_eq!(directory(left, Outage(false)).await, Ok(()));
+        drop(release);
+    })
+    .await;
+    assert_eq!(added, Ok(5));
 }

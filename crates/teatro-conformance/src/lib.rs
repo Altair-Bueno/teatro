@@ -4592,13 +4592,16 @@ pub const REGAINED: u32 = 20;
 /// Key of the counter whose first claim a [`HeldDirectory`] refuses.
 pub const STALLED: u32 = 21;
 
+/// Key of the counter whose lookups a [`HeldDirectory`] holds.
+pub const LOOKED_UP: u32 = 22;
+
 /// A [`KitDirectory`] that serves some counters badly when it has a
 /// [`SaveGate`], as a directory out of reach or serving requests side by side
 /// does:
 ///
-/// - claims of [`CLAIMED`] and [`STALLED`], and those of [`HELD`],
-///   [`UNANSWERED`] and [`REGAINED`] after the first, wait at the gate, telling
-///   it the key;
+/// - claims of [`CLAIMED`] and [`STALLED`], those of [`HELD`], [`UNANSWERED`]
+///   and [`REGAINED`] after the first, and lookups of [`LOOKED_UP`] wait at the
+///   gate, telling it the key;
 /// - the first claim of [`STALLED`] is not made then, and gets no reply;
 /// - those of [`UNANSWERED`] then stand, but get no reply;
 /// - after that of [`REGAINED`] renewals get no reply, and do not renew, until
@@ -4731,24 +4734,33 @@ fn counter_of(interface: Fingerprint, key: &[u8]) -> Option<u32> {
         .flatten()
 }
 
-duplicate! {
-    [
-        message;
-        [Leave];
-        [Locate<Vec<u8>, KitPeer>];
-    ]
-    impl<B, C> LocalHandle<message, C> for HeldDirectory<B>
-    where
-        B: Binding,
-        KitDirectory: LocalHandle<message, C>,
-    {
-        fn handle(
-            &mut self,
-            msg: message,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<<message as Message>::Reply, NoReply>> {
-            LocalHandle::handle(&mut self.directory, msg, cx)
+impl<B, C> LocalHandle<Leave, C> for HeldDirectory<B>
+where
+    B: Binding,
+    KitDirectory: LocalHandle<Leave, C>,
+{
+    fn handle(&mut self, leave: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        LocalHandle::handle(&mut self.directory, leave, cx)
+    }
+}
+
+impl<B, C> LocalHandle<Locate<Vec<u8>, KitPeer>, C> for HeldDirectory<B>
+where
+    B: Binding,
+    KitDirectory: LocalHandle<Locate<Vec<u8>, KitPeer>, C>,
+{
+    async fn handle(
+        &mut self,
+        locate: Locate<Vec<u8>, KitPeer>,
+        cx: &mut C,
+    ) -> Result<Located<KitPeer>, NoReply> {
+        if let Some(gate) = &mut self.gate
+            && counter_of(locate.interface, &locate.key) == Some(LOOKED_UP)
+        {
+            let _test_gone = B::Channels::try_send(&gate.entered, LOOKED_UP);
+            let _released_or_gone = B::Channels::recv(&mut gate.release).await;
         }
+        LocalHandle::handle(&mut self.directory, locate, cx).await
     }
 }
 
@@ -15578,6 +15590,8 @@ macro_rules! conformance_tests {
             drains_are_cut_short_by_calls_no_silo_takes,
             calls_into_for_a_retiring_grain_run_on_its_next_silo,
             outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain,
+            fenced_drains_wait_for_the_lookups_they_asked,
+            fenced_drains_ask_again_for_a_lookup_without_an_answer,
         );
         $crate::conformance_tests!(@elsewhere $harness;
             silos_pinning_a_grain_reach_those_pinned_elsewhere,

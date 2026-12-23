@@ -1271,9 +1271,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// claimed and ask again where the grain lives, or tell the senders
     /// `parked` to ask again while no other silo may host it, which only an
     /// answer that named none says for certain, whatever became of this
-    /// silo's lease. They are told so too while `previous` is still ending,
-    /// which keeps the claim until then: they wait for that when they ask
-    /// again.
+    /// silo's lease. That one [drains](Settlement::Draining) says as much, and
+    /// it may be this silo. They are told to ask again too while `previous` is
+    /// still ending, which keeps the claim until then: they wait for that when
+    /// they ask again, or for the claims to lapse if the silo is fenced.
+    /// Without it, a fence tells them nothing: this silo holds nothing of the
+    /// grain whose lapse they could wait for.
     ///
     /// When the directory names this silo although nothing of the grain runs
     /// or is claimed here, a release may have been lost, or a claim served
@@ -1305,9 +1308,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
         let nowhere = matches!(settlement, Settlement::Nowhere | Settlement::Draining);
         for reply in &parked {
-            match self.lapse {
-                _ if nowhere && previous.is_none() => Self::nowhere(reply),
+            match self.lapse.filter(|_| previous.is_some()) {
                 Some(lapse) => Self::refuse(silo, reply, lapse),
+                None if nowhere && previous.is_none() => Self::nowhere(reply),
                 None => Self::ask_again(reply),
             }
         }
@@ -1535,11 +1538,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// serves nothing past the fence's deadline, nothing is handed to it
     /// any more, and every remembered location is forgotten. Until the
     /// silo renewed its lease, every sender, those already waiting for the
-    /// directory too, learns how long until the claims lapse.
+    /// directory too, learns how long until the claims lapse. On a draining
+    /// silo, that goes only for senders to a grain whose activation still runs
+    /// here, as in [`redirect`](Self::redirect): the others wait for the
+    /// directory's answer, which may name another silo, and
+    /// [`settle_draining`](Self::settle_draining) tells them of any other.
     fn fence(&mut self, silo: &'static S, lapse: Duration) {
         let lapse = self.lapse.map_or(lapse, |before| before.min(lapse));
         self.lapse = Some(lapse);
         let deadline = Self::deadline(silo, lapse);
+        let draining = self.draining;
         self.slots.retain(|_, slot| match slot {
             Slot::Active(active) => {
                 active.fence(deadline);
@@ -1548,9 +1556,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 }
                 true
             }
-            Slot::Pending { parked, fenced, .. } => {
-                for reply in parked.drain(..) {
-                    Self::refuse(silo, &reply, lapse);
+            Slot::Pending {
+                parked,
+                fenced,
+                previous,
+                ..
+            } => {
+                if previous.is_some() || !draining {
+                    for reply in parked.drain(..) {
+                        Self::refuse(silo, &reply, lapse);
+                    }
                 }
                 *fenced = true;
                 true
