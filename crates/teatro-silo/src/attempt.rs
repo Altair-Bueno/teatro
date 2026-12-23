@@ -160,7 +160,7 @@ macro_rules! attempts {
                     Target::Activator(activator) => activator.clone(),
                 };
                 let until = delivery::until(silo, None);
-                let resolved = delivery::resolve(silo, activator, key, until, (false, false));
+                let resolved = delivery::resolve(silo, activator, key, until, (false, false, false));
                 matches!(resolved.await, Some(Resolved::Local(..)))
             }
 
@@ -191,6 +191,7 @@ macro_rules! attempts {
                     key,
                     (request, Box::new(attempted), Sink::awaiting(sender)),
                     None,
+                    false,
                     false,
                     false,
                     Patience::Wait,

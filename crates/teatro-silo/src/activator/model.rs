@@ -495,6 +495,7 @@ impl World {
             reply,
             fresh,
             crosses,
+            foreign: false,
         };
         let plan = self.activator.decide(self.silo, resolve);
         self.act(plan);
@@ -1151,6 +1152,7 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
         reply,
         fresh: false,
         crosses: false,
+        foreign: false,
     };
     let Plan::Start(seed, active, _) = world.activator.decide(world.silo, resolve) else {
         panic!("no activation follows the one that closed");

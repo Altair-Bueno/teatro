@@ -1586,8 +1586,17 @@ macro_rules! flavor {
                     ));
                     silo.binding().$method(running).map_err(|_task| Refused)
                 });
-                if mode == Mode::PerKey {
-                    boot.on_fence(fence::<I, S>);
+                match mode {
+                    Mode::PerKey => boot.on_fence(fence::<I, S>),
+                    Mode::PerRequest => {
+                        let leaving = fencing.clone();
+                        boot.on_drain(move |_| {
+                            let _told_before_or_gone =
+                                ChannelsOf::<S>::try_send(&leaving, crate::host::Standing::Leaving);
+                            core::future::ready(())
+                        });
+                    }
+                    Mode::Remote => {}
                 }
                 boot.reach(
                     Fingerprint::interface::<I>(),

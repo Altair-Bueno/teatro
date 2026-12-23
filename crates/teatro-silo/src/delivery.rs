@@ -527,13 +527,13 @@ macro_rules! delivery {
 
             /// The mailbox of the activation of `key`, as its activator
             /// answers before `until`, asked as [`Resolve`] says with
-            /// `fresh` and `crosses`.
+            /// `fresh`, `crosses` and `foreign`.
             pub(crate) async fn resolve<J, S, R>(
                 silo: &'static S,
                 activator: crate::host::Mailbox<crate::ActivatorApi<J, S, R>, S>,
                 key: J::Key,
                 until: Duration,
-                (fresh, crosses): (bool, bool),
+                (fresh, crosses, foreign): (bool, bool, bool),
             ) -> Option<Resolved<J, S, R>>
             where
                 J: GrainInterface<Key: Hash>,
@@ -543,7 +543,7 @@ macro_rules! delivery {
             {
                 let (reply, mut resolution) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let asked = offer(silo, activator, until, (key, reply), |(key, reply)| {
-                    Envelope::internal((), Resolve { key, reply, fresh, crosses }.into())
+                    Envelope::internal((), Resolve { key, reply, fresh, crosses, foreign }.into())
                 });
                 asked.await.ok()?;
                 let wait = until.saturating_sub(silo.binding().now());
@@ -569,10 +569,10 @@ macro_rules! delivery {
                 let mut nowhere_until = None;
                 loop {
                     let asked = until(silo, None);
-                    let asking = resolve::<J, S, Mail<J, S>>(silo, activator.clone(), key.clone(), asked, (false, false));
+                    let asking = resolve::<J, S, Mail<J, S>>(silo, activator.clone(), key.clone(), asked, (false, false, false));
                     match asking.await {
                         Some(Resolved::Nowhere) => {}
-                        Some(Resolved::Local(..) | Resolved::Remote(_)) => return Whereabouts::Somewhere,
+                        Some(Resolved::Local(..) | Resolved::Remote(_) | Resolved::Here) => return Whereabouts::Somewhere,
                         None | Some(Resolved::Draining | Resolved::Fenced(_)) => return Whereabouts::Doubtful,
                     }
                     let until = *nowhere_until.get_or_insert_with(|| until(silo, None));
@@ -641,7 +641,11 @@ macro_rules! delivery {
             /// another silo once wrapped is taken in for an activation
             /// retiring from a draining silo, to be handed on to the
             /// grain's next silo; any other waits for that activation to
-            /// end, and comes back with where the grain lives next.
+            /// end, and comes back with where the grain lives next. One that is
+            /// `foreign`, sent here by a peer for a stateless grain, comes back
+            /// with another silo that hosts the grain once this silo drains;
+            /// it runs here when the directory names none, or does not answer
+            /// in half of the time left.
             #[expect(
                 clippy::too_many_arguments,
                 reason = "every argument is part of the delivery and none belongs with another"
@@ -654,6 +658,7 @@ macro_rules! delivery {
                 deadline: Option<Duration>,
                 fresh: bool,
                 crosses: bool,
+                foreign: bool,
                 patience: Patience,
                 drained: &mut bool,
                 wrap: impl FnOnce(J::Key, T) -> Envelope<J, S, R>,
@@ -697,13 +702,20 @@ macro_rules! delivery {
                     }
                     Either::Right(activator) => activator,
                 };
-                let mut fresh = fresh;
+                let (mut fresh, mut foreign) = (fresh, foreign);
                 let mut fenced = None;
                 let mut attempts = silo.config().resolve_attempts.get();
                 loop {
-                    let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, (fresh, crosses)).await;
+                    let now = silo.binding().now();
+                    let by = if foreign { now.saturating_add(until.saturating_sub(now) / 2) } else { until };
+                    let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), by, (fresh, crosses, foreign)).await;
                     *drained |= matches!(resolved, Some(Resolved::Draining | Resolved::Nowhere));
                     let (mailbox, prepared) = match resolved {
+                        None | Some(Resolved::Here) if foreign => {
+                            foreign = false;
+                            continue;
+                        }
+                        Some(Resolved::Here) => return Err(Refusal::Refused(value)),
                         None if !*drained => {
                             return Err(match fenced {
                                 Some(lapse_in) => Refusal::Fenced(lapse_in, key, value),
@@ -787,6 +799,7 @@ macro_rules! delivery {
                     deadline,
                     false,
                     false,
+                    false,
                     Patience::Wait,
                     &mut false,
                     move |key, value| wrap(key, value).into_mailbox(),
@@ -821,6 +834,7 @@ macro_rules! delivery {
                     key,
                     request,
                     deadline,
+                    false,
                     false,
                     false,
                     Patience::Wait,
@@ -874,6 +888,7 @@ macro_rules! delivery {
                     Some(until),
                     fresh,
                     crosses,
+                    false,
                     Patience::Hasty,
                     &mut false,
                     |key, (request, sink)| Envelope::new(key, S::mail(request), sink, None).caused(None),
@@ -1001,6 +1016,7 @@ macro_rules! delivery {
                         Some(until),
                         true,
                         true,
+                        false,
                         Patience::Wait,
                         &mut false,
                         |_, envelope| envelope,
@@ -1593,7 +1609,7 @@ macro_rules! delivery {
                 $($forward)*
             {
                 async move {
-                    deliver_to(silo, routed::<J, S>, key, value, deadline, false, false, Patience::Wait, &mut false, move |key, value| {
+                    deliver_to(silo, routed::<J, S>, key, value, deadline, false, false, false, Patience::Wait, &mut false, move |key, value| {
                         wrap(key, value).into_mailbox()
                     })
                     .await
@@ -1637,6 +1653,7 @@ macro_rules! delivery {
                         leaves_by,
                         false,
                         true,
+                        false,
                         Patience::Wait,
                         &mut drained,
                         |key, (msg, sink)| {
@@ -1887,6 +1904,7 @@ macro_rules! delivery {
                         leaves_by,
                         false,
                         true,
+                        false,
                         Patience::Wait,
                         &mut drained,
                         |key, (mail, sink)| Envelope::new(key, mail, sink, deadline).caused(Some(M::NAME)),

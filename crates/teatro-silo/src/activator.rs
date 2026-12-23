@@ -5,6 +5,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
+use core::mem;
 use core::task::Poll;
 use core::time::Duration;
 
@@ -155,6 +156,10 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     /// told where the grain lives next, so that it decides what becomes of
     /// its message itself.
     pub crosses: bool,
+    /// Whether a peer sent the message, and no other silo sent it on: one for
+    /// a stateless grain goes to another silo that hosts it once this silo
+    /// drains.
+    pub foreign: bool,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
@@ -163,6 +168,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
             .field("key", &self.key)
             .field("fresh", &self.fresh)
             .field("crosses", &self.crosses)
+            .field("foreign", &self.foreign)
             .finish_non_exhaustive()
     }
 }
@@ -503,6 +509,9 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// The highest number the activator ever asked to claim a grain under.
     claimed: Option<ClaimNumber>,
     draining: bool,
+    /// Whether the silo began to drain, for an activator of stateless
+    /// grains, which no drain retires: those of peers go to other silos.
+    leaving: bool,
     /// Whether the window of the drain passed: senders to grains still
     /// retiring are dropped, until the silo is fenced, and wait from then on.
     overdue: bool,
@@ -579,6 +588,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             questions: 0,
             claimed: None,
             draining: false,
+            leaving: false,
             overdue: false,
             drained: None,
             report: None,
@@ -603,6 +613,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         match standing {
             Standing::Fenced(lapse) => self.fence(silo, lapse),
             Standing::Renewed => self.lapse = None,
+            Standing::Leaving => self.leaving = true,
         }
     }
 
@@ -636,10 +647,18 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             reply,
             fresh,
             crosses,
+            foreign,
         }: Resolve<I, S, Q>,
     ) -> Plan<I, S, Q> {
         if self.draining {
             return self.redirect(silo, key, reply, (fresh, crosses));
+        }
+        if self.leaving && self.local(silo, &key) {
+            return if foreign && silo.network().is_some() {
+                self.send_away(silo, key, reply)
+            } else {
+                self.prepare(silo, key, None, None, vec![reply])
+            };
         }
         let now = silo.binding().now();
         let patience = silo.config().response_timeout;
@@ -688,6 +707,76 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }) => self.place(silo, key, reply, (previous, claim)),
             None => self.place(silo, key, reply, (None, None)),
         }
+    }
+
+    /// On a silo that drains or did: answer `reply`, for a message of a peer
+    /// to the stateless grain `key`, with another silo that hosts the grain,
+    /// as the directory says or said not long ago, or that it runs
+    /// [here](Resolved::Here) when no other does.
+    fn send_away(
+        &mut self,
+        silo: &'static S,
+        key: I::Key,
+        reply: Resolver<I, S, Q>,
+    ) -> Plan<I, S, Q> {
+        let now = silo.binding().now();
+        let patience = silo.config().response_timeout;
+        let ttl = self.locating.ttl;
+        let mut parked = Vec::new();
+        match self.slots.get_mut(&key) {
+            Some(Slot::Elsewhere { peer, since })
+                if ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
+            {
+                let at = if is_me(silo, peer) {
+                    Resolved::Here
+                } else {
+                    Resolved::Remote(peer.clone())
+                };
+                let _caller_gone = ChannelsOf::<S>::try_send(&reply, at);
+                return Plan::Done;
+            }
+            Some(Slot::Pending {
+                parked: waiting,
+                since,
+                ..
+            }) => {
+                if now < since.saturating_add(patience) {
+                    waiting.push(reply);
+                    return Plan::Done;
+                }
+                parked = mem::take(waiting);
+            }
+            Some(Slot::Elsewhere { .. }) => {
+                self.remembered = self.remembered.saturating_sub(1);
+            }
+            Some(Slot::Active(_)) | None => {}
+        }
+        parked.push(reply);
+        let question = self.look_up(silo, &key, parked, (None, None));
+        Plan::Locate(key, question)
+    }
+
+    /// Act on the directory's answer about the stateless grain `key`, other
+    /// than that another silo hosts it, once this silo began to drain: the
+    /// messages `parked` run here. That no silo hosts the grain is remembered
+    /// like any location, while one that names this silo may precede the
+    /// withdrawal of its advertisements.
+    fn keep(
+        &mut self,
+        silo: &'static S,
+        key: I::Key,
+        parked: &[Resolver<I, S, Q>],
+        settlement: &Settlement<PeerOf<S>>,
+    ) -> Plan<I, S, Q> {
+        for reply in parked {
+            let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Here);
+        }
+        if matches!(settlement, Settlement::Nowhere | Settlement::Draining)
+            && let Some(network) = silo.network()
+        {
+            self.remember(key, network.me.clone(), silo.binding().now());
+        }
+        Plan::Done
     }
 
     /// While the silo drains: answer `reply` with the silo known to hold
@@ -1077,6 +1166,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         if self.draining && !elsewhere {
             let answer = (answered, settlement);
             return self.settle_draining(silo, key, parked, (previous, claim), answer);
+        }
+        if self.leaving && !elsewhere && self.local(silo, &key) {
+            return self.keep(silo, key, &parked, &settlement);
         }
         if let Some(lapse) = self.lapse
             && !elsewhere
@@ -1916,7 +2008,7 @@ macro_rules! dispatch {
                         key,
                         lookup::<I, S>(encoded.clone()),
                         located::<S>,
-                        (question, (!this.draining).then(|| lookup_draining::<I, S>(encoded))),
+                        (question, (!this.draining && !this.leaving).then(|| lookup_draining::<I, S>(encoded))),
                     )))),
                     None => {
                         this.slots.remove(&key);

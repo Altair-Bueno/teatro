@@ -1083,7 +1083,9 @@ macro_rules! flavor {
             /// it was refused. An outcome
             /// for a grain retiring from this silo as it drains, which
             /// cannot cross again as a request, waits for the activation to
-            /// end and is sent on as it came. A call held for another silo is
+            /// end and is sent on as it came. A frame for a stateless grain that comes
+            /// straight from its sender goes to another silo that hosts it as
+            /// soon as this one drains. A call held for another silo is
             /// given up in time for its caller to hear of it. The silo's drains wait for
             /// all of this, and for the reply it leads to, through `held`.
             fn inbound<I, S>(
@@ -1116,6 +1118,7 @@ macro_rules! flavor {
                     let (waits, call) = (attempt != Attempt::First || receipt.awaited().is_none(), matches!(header.kind, Kind::Call(_)));
                     let hasty = !waits && call;
                     let (mut fresh, mut drained) = (header.hops > 0 || attempt != Attempt::First, attempt.drained());
+                    let own = silo.network().is_none_or(|network| network.me == origin || network.max_forwards == 0);
                     let mut value = (request, sink);
                     loop {
                         #[cfg(feature = "tracing")]
@@ -1128,6 +1131,7 @@ macro_rules! flavor {
                             times.leaves_by(),
                             fresh,
                             matches!(header.kind, Kind::Send | Kind::Call(_)),
+                            !own && !fresh,
                             if hasty { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse },
                             &mut drained,
                             move |key, (request, sink)| {

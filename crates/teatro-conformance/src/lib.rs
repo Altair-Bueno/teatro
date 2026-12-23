@@ -4087,8 +4087,9 @@ duplicate! {
                 return ready(Err(NoReply));
             }
             self.lease(asking);
-            self.advertised
-                .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
+            self.advertised.retain(|(at, eligible, peer, _)| {
+                *at != advert.interface || *peer != asking || *eligible != advert.eligible
+            });
             if !advert.lease.is_zero() {
                 self.advertised.push((advert.interface, advert.eligible, asking, advert.version));
             }
@@ -15632,6 +15633,10 @@ macro_rules! conformance_tests {
             senders_wait_for_a_grain_whose_silo_drains,
             silos_that_reached_grains_pinned_elsewhere_drain_cleanly,
         );
+        $crate::conformance_tests!(@leaving $harness;
+            callers_of_stateless_grains_move_on_from_a_silo_that_drains,
+            callers_of_stateless_grains_are_served_by_the_last_silo_hosting_them,
+        );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
@@ -15770,6 +15775,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::elsewhere::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@leaving $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::elsewhere::leaving::$scenario::<$harness>,
                 );
             }
         )*

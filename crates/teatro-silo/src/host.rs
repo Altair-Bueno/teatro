@@ -645,6 +645,10 @@ pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>
     /// [`Draining`](Self::Draining), from a silo that drains and that the
     /// directory just told that no silo may host the grain now.
     Nowhere,
+    /// This silo runs the stateless grain although a peer sent the message
+    /// and the silo drains, as no other silo hosts it: the sender asks again
+    /// as for a message of the silo's own.
+    Here,
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
@@ -655,6 +659,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
             Self::Fenced(lapse_in) => f.debug_tuple("Fenced").field(lapse_in).finish(),
             Self::Draining => f.write_str("Draining"),
             Self::Nowhere => f.write_str("Nowhere"),
+            Self::Here => f.write_str("Here"),
         }
     }
 }
@@ -758,7 +763,8 @@ pub type DeadlineSender<S> = <ChannelsOf<S> as Channels>::Sender<Duration>;
 /// tells it of.
 pub type DeadlineReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Duration>;
 
-/// What an activator hears of its silo's lease.
+/// What an activator hears of its silo's lease, and one of stateless grains
+/// of its silo's drains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
     /// The silo may no longer hold its claims, which lapse in the
@@ -767,6 +773,8 @@ pub enum Standing {
     /// The silo renewed its lease since it was fenced: it claims grains
     /// again.
     Renewed,
+    /// The silo began to drain.
+    Leaving,
 }
 
 /// Where an activator hears of its silo's lease.

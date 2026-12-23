@@ -28,6 +28,8 @@ use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Receives;
 use teatro::SiloOnly;
+use teatro::Stateless;
+use teatro::Worker;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
@@ -124,6 +126,11 @@ pub struct Arrived(u32, u32);
 #[message(name = "kit.elsewhere.occupy", reply = ())]
 pub struct Occupy;
 
+/// Suite message `kit.elsewhere.hurry`: a [`Stow`] that soon expires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.elsewhere.hurry", reply = (), ttl = Duration::from_millis(200))]
+pub struct Hurry(pub u32);
+
 impl Outcome<Stow> for Stowed {
     type Context = u32;
 }
@@ -145,6 +152,16 @@ impl From<(u32, u32)> for Arrived {
 }
 
 impl KitWire for Stow {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.0.write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        u32::read(bytes).map(Self)
+    }
+}
+
+impl KitWire for Hurry {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         self.0.write(out)
     }
@@ -193,6 +210,8 @@ pub trait ShelfApi {
     fn arrived(_: Arrived);
     #[accepts]
     fn occupy(_: Occupy);
+    #[accepts]
+    fn hurry(_: Hurry);
 }
 
 /// Grains pooled per key.
@@ -214,6 +233,32 @@ pub trait BinApi {
     fn arrived(_: Arrived);
     #[accepts]
     fn occupy(_: Occupy);
+    #[accepts]
+    fn hurry(_: Hurry);
+}
+
+/// Stateless grains.
+#[teatro::interface(
+    name = "kit.elsewhere.kiosk",
+    version = 1,
+    key = u32,
+    placement = Worker,
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait KioskApi {
+    #[accepts]
+    #[query]
+    fn stow(_: Stow);
+    #[accepts]
+    #[query]
+    #[outcome(Stow)]
+    fn stowed(_: Stowed);
+    #[accepts]
+    #[query]
+    fn occupy(_: Occupy);
+    #[accepts]
+    #[query]
+    fn hurry(_: Hurry);
 }
 
 /// Grains pinned per key that never leave their silo.
@@ -284,17 +329,77 @@ duplicate! {
         }
     }
 
+    impl<B: Binding> LocalHandle<Hurry, Cx<Depot<B>, Api>> for Keeper {
+        fn handle(
+            &mut self,
+            Hurry(item): Hurry,
+            cx: &mut Cx<Depot<B>, Api>,
+        ) -> impl Future<Output = Result<(), NoReply>> {
+            cx.silo().ran(*cx.id().key(), Ran::Stow(item));
+            ready(Ok(()))
+        }
+    }
+
     impl<B: Binding> LocalHandle<Occupy, Cx<Depot<B>, Api>> for Keeper {
         async fn handle(
             &mut self,
             Occupy: Occupy,
             cx: &mut Cx<Depot<B>, Api>,
         ) -> Result<(), NoReply> {
-            let (release, mut released) = B::Channels::channel(Capacity::ONE);
-            let _test_gone = B::Channels::try_send(&cx.silo().busy, release);
-            let _released_or_gone: Option<()> = B::Channels::recv(&mut released).await;
+            cx.silo().occupied().await;
             Ok(())
         }
+    }
+}
+
+/// A stateless grain that tells the test of its turns.
+#[derive(Debug, Default, teatro::LocalDispatch)]
+pub struct Kiosk;
+
+impl Grain for Kiosk {
+    type Interface = KioskApi;
+    type Error = NoReply;
+}
+
+impl Stateless for Kiosk {}
+
+impl<B: Binding> LocalQuery<Stow, Cx<Depot<B>, KioskApi>> for Kiosk {
+    fn query(
+        &self,
+        Stow(item): Stow,
+        cx: &mut Cx<Depot<B>, KioskApi>,
+    ) -> impl Future<Output = Result<u32, NoReply>> {
+        cx.silo().ran(*cx.id().key(), Ran::Stow(item));
+        ready(Ok(item))
+    }
+}
+
+impl<B: Binding> LocalQuery<Stowed, Cx<Depot<B>, KioskApi>> for Kiosk {
+    fn query(
+        &self,
+        Stowed(stowed): Stowed,
+        cx: &mut Cx<Depot<B>, KioskApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().ran(*cx.id().key(), Ran::Stowed(stowed));
+        ready(Ok(()))
+    }
+}
+
+impl<B: Binding> LocalQuery<Hurry, Cx<Depot<B>, KioskApi>> for Kiosk {
+    fn query(
+        &self,
+        Hurry(item): Hurry,
+        cx: &mut Cx<Depot<B>, KioskApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().ran(*cx.id().key(), Ran::Stow(item));
+        ready(Ok(()))
+    }
+}
+
+impl<B: Binding> LocalQuery<Occupy, Cx<Depot<B>, KioskApi>> for Kiosk {
+    async fn query(&self, Occupy: Occupy, cx: &mut Cx<Depot<B>, KioskApi>) -> Result<(), NoReply> {
+        cx.silo().occupied().await;
+        Ok(())
     }
 }
 
@@ -431,6 +536,7 @@ pub struct Depot<B: Binding> {
     shelves: Host<ShelfApi, Self>,
     bins: Host<BinApi, Self>,
     safes: Host<SafeApi, Self>,
+    kiosks: Host<KioskApi, Self>,
     shelf_timers: TimerHosts<ShelfApi, Self>,
     bin_timers: TimerHosts<BinApi, Self>,
     ticks: TopicHosts<Ticks, Self>,
@@ -454,6 +560,13 @@ impl<B: Binding> fmt::Debug for Depot<B> {
 impl<B: Binding> Depot<B> {
     fn ran(&self, key: u32, ran: Ran) {
         let _test_gone = B::Channels::try_send(&self.ran, (self.me, key, ran));
+    }
+
+    /// Wait until the test lets the grain go.
+    async fn occupied(&self) {
+        let (release, mut released) = B::Channels::channel(Capacity::ONE);
+        let _test_gone = B::Channels::try_send(&self.busy, release);
+        let _released_or_gone: Option<()> = B::Channels::recv(&mut released).await;
     }
 }
 
@@ -484,6 +597,7 @@ teatro_silo::routes!(impl<B: Binding> Depot<B> {
     ShelfApi => shelves,
     BinApi => bins,
     SafeApi => safes,
+    KioskApi => kiosks,
     TimerApi<ShelfApi, _> => shelf_timers,
     TimerApi<BinApi, _> => bin_timers,
     topic Ticks => ticks,
@@ -526,6 +640,8 @@ const RETRY: Duration = Duration::from_millis(20);
 enum Hosting {
     Pinned,
     Pooled,
+    /// As stateless grains, of which a silo that hosts any hosts every key.
+    Hired,
 }
 
 const BOTH: [Hosting; 2] = [Hosting::Pinned, Hosting::Pooled];
@@ -543,8 +659,24 @@ macro_rules! on {
                 type $api = BinApi;
                 $do
             }
+            Hosting::Hired => {
+                type $api = KioskApi;
+                $do
+            }
         }
     };
+}
+
+pub mod leaving;
+
+/// What the silos of a [`Yard`] do with stateless grains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kiosks {
+    /// Neither host nor reach them.
+    Nowhere,
+    /// Reach those of other silos.
+    Elsewhere,
+    Here,
 }
 
 /// A silo of a [`Yard`].
@@ -560,6 +692,8 @@ struct Yard<B: Binding> {
     wires: Vec<(KitPeer, KitFrames<B>)>,
     frames: Vec<(KitPeer, KitInbox<B>)>,
     first: Option<&'static Depot<B>>,
+    /// What the next silos do with stateless grains.
+    kiosks: Kiosks,
     tells: (Sender<B, Turn>, Sender<B, Question>, Sender<B, Loss>),
     /// Where a grain that is [occupied](Occupy) hands what lets it go.
     busy: (Sender<B, Relief<B>>, Receiver<B, Relief<B>>),
@@ -586,6 +720,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             wires,
             frames,
             first: None,
+            kiosks: Kiosks::Nowhere,
             tells: (ran, asks, lost),
             busy: B::Channels::channel(Capacity::Unbounded),
             turns,
@@ -709,6 +844,11 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             shelves,
             bins,
             safes: local::pin(&mut boot, config(), keys.iter().map(|key| (*key, Safe))),
+            kiosks: match self.kiosks {
+                Kiosks::Nowhere => Host::nothing(),
+                Kiosks::Elsewhere => local::host_remote(&mut boot, config()),
+                Kiosks::Here => local::host_stateless::<Kiosk, _>(&mut boot, config()),
+            },
             shelf_timers: local::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
             bin_timers: local::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
             ticks,
@@ -872,22 +1012,37 @@ impl<B: Binding + SpawnLocal> Site<B> {
         })
     }
 
-    /// Have a timer of this silo send `item` to the grain `key`.
+    /// Have a timer of this silo send `item` to the pinned or pooled grain
+    /// `key`.
     async fn arm(&self, hosting: Hosting, key: u32, item: u32) {
-        on!(hosting, Api => {
-            let timer = GrainId::<TimerApi<Api>>::new((GrainId::new(key), "stow"));
-            let start = Start::new(Duration::from_millis(1), None, Stow(item).into());
-            self.asks(&timer, start).await;
-        });
+        duplicate! {
+            [
+                kind     Api;
+                [Pinned] [ShelfApi];
+                [Pooled] [BinApi];
+            ]
+            if hosting == Hosting::kind {
+                let timer = GrainId::<TimerApi<Api>>::new((GrainId::new(key), "stow"));
+                let start = Start::new(Duration::from_millis(1), None, Stow(item).into());
+                self.asks(&timer, start).await;
+            }
+        }
     }
 
-    /// Have the grain `key` hear `stream`.
+    /// Have the pinned or pooled grain `key` hear `stream`.
     async fn listen(&self, hosting: Hosting, stream: u32, key: u32) {
-        on!(hosting, Api => {
-            let listeners = GrainId::<SubscribersApi<Ticks, Api, Arrived>>::new(stream);
-            let subscribe = Subscribe { subscriber: key, context: key };
-            self.asks(&listeners, subscribe).await;
-        });
+        duplicate! {
+            [
+                kind     Api;
+                [Pinned] [ShelfApi];
+                [Pooled] [BinApi];
+            ]
+            if hosting == Hosting::kind {
+                let listeners = GrainId::<SubscribersApi<Ticks, Api, Arrived>>::new(stream);
+                let subscribe = Subscribe { subscriber: key, context: key };
+                self.asks(&listeners, subscribe).await;
+            }
+        }
     }
 
     /// Have `grain` run `msg`.
