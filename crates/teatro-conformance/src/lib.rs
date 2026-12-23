@@ -11981,6 +11981,90 @@ pub async fn write_turns_saved_after_the_claims_lapsed_get_no_reply<H: Harness>(
     );
 }
 
+/// The counter a late save scenario reaches from the silo whose save is
+/// late, so that its links hold the turn before it saves.
+const ELSEWHERE: u32 = 20;
+
+/// A turn of [`QUIET`] on [`RIGHT`] that is about to save, held by the frame
+/// it sends, while the directory let the silo's claims lapse without the silo
+/// ever hearing of it, as if its process had stalled: the two silos, the
+/// reply the turn's caller awaits, and what lets the frame go.
+type Stalled<B> = (
+    Client<Kit<B>>,
+    Client<Kit<B>>,
+    Option<teatro_silo::Awaiting<Kit<B>, ()>>,
+    Option<<<B as Binding>::Channels as Channels>::Sender<bool>>,
+);
+
+/// The turn of a [`Stalled`] silo saves 5 over the 4 the store holds.
+async fn stalled_before_its_save<H: Harness>(binding: &H::Binding) -> Stalled<H::Binding> {
+    let (hold, mut frames) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gates = (None, (None, Some(hold)), None, None, None);
+    let (left, right, _running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        fenced_config(FENCE_MARGIN),
+        Tuning::LOOSE,
+        gates,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(binding, left).await;
+    assert_eq!(count(left, ELSEWHERE).await, Ok(0));
+    assert_eq!(ask::<_, CounterApi, _>(right, QUIET, Add(4)).await, Ok(4));
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, QUIET, Stash { n: 1 }).await,
+        Ok(5)
+    );
+    let poking = right
+        .request_local(
+            &GrainId::<CounterApi>::new(QUIET),
+            Poke { other: ELSEWHERE },
+        )
+        .await
+        .ok();
+    let sending = <H::Binding as Binding>::Channels::recv(&mut frames).await;
+    assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
+    assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+    (left, right, poking, sending)
+}
+
+/// A save that a silo which never learnt that its claims lapsed makes after
+/// the grain's next activation saved is refused by the store: its caller
+/// hears no success, and what the next activation saved stays.
+pub async fn late_saves_after_the_next_activation_saved_are_refused<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding).await;
+    assert_eq!(ask::<_, CounterApi, _>(left, QUIET, Add(10)).await, Ok(14));
+    let _link_gone =
+        sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
+    assert_eq!(reply(poking).await, Err(CallError::NoReply));
+    assert_eq!(stored(left, QUIET).await, Some(14));
+    assert_eq!(count(left, QUIET).await, Ok(14));
+}
+
+/// A save that a silo which never learnt that its claims lapsed makes after
+/// the grain's next activation loaded it, but before it saved, is taken, and
+/// answered as done. The next activation reads what it loaded until its own
+/// save conflicts, whose caller hears no success; the grain is loaded again,
+/// with the late change.
+pub async fn late_saves_before_the_next_activation_saves_are_kept<H: Harness>(binding: H::Binding) {
+    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding).await;
+    assert_eq!(count(left, QUIET).await, Ok(4));
+    let _link_gone =
+        sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
+    assert_eq!(reply(poking).await, Ok(()));
+    assert_eq!(count(left, QUIET).await, Ok(4));
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, QUIET, Add(10)).await,
+        Err(CallError::NoReply)
+    );
+    assert_eq!(count(left, QUIET).await, Ok(5));
+    assert_eq!(ask::<_, CounterApi, _>(left, QUIET, Add(10)).await, Ok(15));
+    assert_eq!(stored(left, QUIET).await, Some(15));
+}
+
 /// A write turn whose clear the store answers only after the silo's claims
 /// lapsed gets no reply, as one whose save it answers then.
 pub async fn write_turns_cleared_after_the_claims_lapsed_get_no_reply<H: Harness>(
@@ -14624,6 +14708,8 @@ macro_rules! conformance_tests {
             write_turns_saved_after_the_claims_lapsed_get_no_reply,
             write_turns_cleared_after_the_claims_lapsed_get_no_reply,
             write_turns_saved_within_the_fence_margin_are_answered,
+            late_saves_after_the_next_activation_saved_are_refused,
+            late_saves_before_the_next_activation_saves_are_kept,
             fenced_activations_defer_no_more_turns,
             drains_report_deferred_turns_saved_after_the_claims_lapsed,
             leftovers_reach_the_next_activation_on_another_silo,
