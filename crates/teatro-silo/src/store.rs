@@ -1,8 +1,10 @@
 use alloc::fmt;
+use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
 use core::hash::Hash;
+use core::marker::PhantomData;
 
 use derive_where::derive_where;
 use duplicate::duplicate;
@@ -23,8 +25,12 @@ use teatro::system::ETag;
 use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
+use teatro::system::Scan;
+use teatro::system::ScanApi;
+use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 
+use crate::stored::Scans;
 use crate::stored::Stores;
 
 type Key<G> = GrainId<<G as Grain>::Interface>;
@@ -85,6 +91,30 @@ impl<G: Virtual> Stores<G> for MemoryStores {
     }
 }
 
+impl<G: Virtual> Scans<G> for MemoryStores {
+    type Scanner = MemoryScanner<G>;
+
+    fn scanner(&self) -> MemoryScanner<G> {
+        MemoryScanner::default()
+    }
+}
+
+/// The [`ScanApi`] grain of [`MemoryStores`], which finds no grain, also
+/// while a [`MemoryStore`] holds some.
+///
+/// A scan is for finding what an earlier silo left behind, and these stores
+/// end with their silo.
+#[derive_where(Debug, Default)]
+#[derive(LocalDispatch, Dispatch)]
+pub struct MemoryScanner<G>(PhantomData<fn() -> G>);
+
+impl<G: Virtual> Grain for MemoryScanner<G> {
+    type Interface = ScanApi<G>;
+    type Error = Infallible;
+}
+
+impl<G: Virtual> Pinned for MemoryScanner<G> {}
+
 impl<G: Virtual> Grain for MemoryStore<G> {
     type Interface = StoreApi<G>;
     type Error = Infallible;
@@ -131,10 +161,27 @@ where
 
 duplicate! {
     [
-        handle_trait maybe_send shared_bounds;
-        [LocalHandle] [] [];
-        [Handle] [+ Send] [+ Send + Sync];
+        handle_trait maybe_send shared_bounds scanned_bounds;
+        [LocalHandle] [] [] [];
+        [Handle] [+ Send] [+ Send + Sync] [Send];
     ]
+    impl<G, C> handle_trait<Scan<G>, C> for MemoryScanner<G>
+    where
+        G: Virtual,
+        <G::Interface as GrainInterface>::Key: scanned_bounds,
+    {
+        fn handle(
+            &mut self,
+            _: Scan<G>,
+            _: &mut C,
+        ) -> impl Future<Output = Result<ScanPage<G::Interface>, Infallible>> maybe_send {
+            ready(Ok(ScanPage {
+                ids: Vec::new(),
+                next: None,
+            }))
+        }
+    }
+
     impl<G, C> handle_trait<Load<G>, C> for MemoryStore<G>
     where
         G: Virtual + Clone shared_bounds,
@@ -178,5 +225,63 @@ duplicate! {
         ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> maybe_send {
             ready(Ok(self.clear(cx.id().key(), &clear)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+    use core::num::NonZeroUsize;
+
+    use teatro::Anywhere;
+    use teatro::system::Load;
+    use teatro::system::Save;
+    use teatro::system::Scan;
+    use teatro::system::ScanPage;
+    use teatro::testing::Local;
+    use teatro::testing::Shared;
+    use teatro::testing::Stage;
+
+    use super::GrainId;
+    use super::Infallible;
+    use super::MemoryStores;
+    use super::Scans as _;
+    use super::Stores as _;
+    use super::Virtual;
+
+    #[teatro::interface(name = "test.memory.note", version = 1, key = u32, placement = Anywhere)]
+    trait NoteApi {}
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    struct Note(u32);
+
+    impl teatro::Grain for Note {
+        type Interface = NoteApi;
+        type Error = Infallible;
+    }
+
+    impl Virtual for Note {}
+
+    /// Both silos that move grains between threads and those that do not
+    /// host the scanner.
+    #[test]
+    fn stores_ending_with_their_silo_hold_nothing_to_find() {
+        let stores = &MemoryStores;
+        let mut store = Stage::with(stores.grain(), GrainId::new(7));
+        let save = Save {
+            grain: Note(1),
+            expected: None,
+        };
+        store.on(save).run::<Local>().reply().outcome.unwrap();
+        assert!(store.on(Load::new()).run::<Local>().reply().is_some());
+
+        let mut scanner = Stage::with(stores.scanner(), ());
+        let all = || Scan::new(NonZeroUsize::MIN, |_: &Note| true);
+        let nothing = ScanPage {
+            ids: Vec::new(),
+            next: None,
+        };
+        assert_eq!(scanner.on(all()).run::<Local>().reply(), nothing);
+        assert_eq!(scanner.on(all()).run::<Shared>().reply(), nothing);
     }
 }

@@ -17,6 +17,8 @@
 //! [`NoReply`](teatro_core::NoReply).
 #![no_std]
 
+extern crate alloc;
+
 #[cfg(feature = "serde")]
 mod call_error;
 mod directory;
@@ -24,6 +26,7 @@ mod directory;
 mod fingerprint;
 mod link;
 mod reminder;
+mod scan;
 mod spawn;
 mod store;
 mod timer;
@@ -69,6 +72,10 @@ pub use reminder::ReminderName;
 pub use reminder::Schedule;
 pub use reminder::SetReminder;
 pub use reminder::Unregister;
+pub use scan::Scan;
+pub use scan::ScanApi;
+pub use scan::ScanCursor;
+pub use scan::ScanPage;
 pub use spawn::Spawn;
 pub use spawn::SpawnApi;
 pub use store::Clear;

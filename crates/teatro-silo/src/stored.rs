@@ -92,6 +92,32 @@ pub trait Stores<G: Virtual> {
     }
 }
 
+/// A source of stores that can be asked which grains of type `G` they hold.
+///
+/// It is a trait of its own because few stores are asked. A source that only
+/// keeps grains whose keys are known implements [`Stores`] alone.
+pub trait Scans<G: Virtual>: Stores<G> {
+    /// The pinned grain serving [`ScanApi<G>`](teatro::system::ScanApi).
+    type Scanner;
+
+    /// The grain finding those of type `G` that
+    /// [`Stores::grain`] stored. A silo pins it under the key `()`, next to
+    /// the store grain.
+    ///
+    /// If the store [ends with its silo](Stores::outlives_silo), there is
+    /// nothing to find once a silo starts, and the scanner may answer that
+    /// the store holds no grain, also while it does. Such a source says so.
+    fn scanner(&self) -> Self::Scanner;
+}
+
+impl<G: Virtual, P: Scans<G> + ?Sized> Scans<G> for &P {
+    type Scanner = P::Scanner;
+
+    fn scanner(&self) -> P::Scanner {
+        P::scanner(self)
+    }
+}
+
 impl<G: Virtual, P: Stores<G> + ?Sized> Stores<G> for &P {
     type Grain = P::Grain;
 
