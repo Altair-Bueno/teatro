@@ -18,6 +18,7 @@ mod backpressure;
 mod bundles;
 mod clock;
 mod contract;
+mod crashes;
 mod directory;
 mod etcd;
 mod failover;

@@ -1,4 +1,5 @@
-//! A panic of a grain ends the process, on every binding.
+//! A panic of a grain ends the process, on every binding, as does one of a
+//! loop the silo cannot live without.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -8,15 +9,24 @@ use core::task::Poll;
 pin_project_lite::pin_project! {
     /// Polls `inner`, and aborts the process when it panics, whoever would
     /// catch that further up: nothing outside of `inner` is dropped by then,
-    /// so nothing there can answer for it. Dropping this is no panic.
-    pub(crate) struct Fatal<F> {
+    /// so nothing there can answer for it. Dropping this is no panic. Made by
+    /// [`fatal`].
+    #[derive(Debug)]
+    pub struct Fatal<F> {
         #[pin]
         inner: F,
     }
 }
 
-/// `inner`, whose panics end the process: see [`Fatal`].
-pub(crate) const fn fatal<F>(inner: F) -> Fatal<F> {
+/// `inner`, whose panics end the process as a panic in a grain does: see
+/// [`Fatal`].
+///
+/// For whoever writes a loop that a silo cannot live without, such as a
+/// listener or a backend's deliveries: on an executor that runs it as a task
+/// of its own, a panic would end that task alone, and the silo would go on
+/// without it. Not for tasks that each serve one message, whose panic should
+/// cost that message only.
+pub const fn fatal<F>(inner: F) -> Fatal<F> {
     Fatal { inner }
 }
 

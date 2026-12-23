@@ -94,6 +94,7 @@ use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
+use teatro_silo::fatal;
 use turso::Builder;
 use turso::Connection;
 use turso::IntoParams;
@@ -1121,7 +1122,15 @@ where
     ///
     /// Firings are taken one by one, so that none waits in this silo for
     /// room while its hold runs out.
+    ///
+    /// A panic while it runs, such as of the codec, ends the process, as one
+    /// in a grain does.
     pub async fn run(self, silo: &'static S, shutdown: impl Future<Output = ()> maybe_send) {
+        fatal(self.hand_out(silo, shutdown)).await;
+    }
+
+    /// The loop of [`run`](Self::run).
+    async fn hand_out(self, silo: &'static S, shutdown: impl Future<Output = ()> maybe_send) {
         let Self { woken, plan } = self;
         let plan = &plan;
         let firings = stream::unfold(woken, move |mut woken| async move {

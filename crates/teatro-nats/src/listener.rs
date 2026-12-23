@@ -25,6 +25,7 @@ use teatro_silo::ReplySender;
 use teatro_silo::Seed;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
+use teatro_silo::fatal;
 
 use crate::config::LinkConfig;
 use crate::wire::Parcel;
@@ -143,6 +144,9 @@ impl<D: Decode<Parcel>> NatsListener<D> {
     /// and the frames that already arrived are still handed over. Resolve it
     /// after [draining](teatro_silo::Running::drain) the silo, whose last
     /// turns may still await replies.
+    ///
+    /// A panic while it runs, such as of the codec, ends the process, as one
+    /// in a grain does.
     pub async fn serve<S>(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send)
     where
         D: Send + Sync,
@@ -162,6 +166,8 @@ impl<D: Decode<Parcel>> NatsListener<D> {
 
     /// [`serve`](Self::serve), for a silo keeping its grains on the current
     /// thread.
+    ///
+    /// A panic while it runs ends the process here too.
     pub async fn serve_local<S>(self, silo: &'static S, shutdown: impl Future<Output = ()>)
     where
         S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
@@ -186,9 +192,9 @@ impl<D: Decode<Parcel>> NatsListener<D> {
             codec,
             ..
         } = self;
-        arriving(frames, shutdown)
-            .for_each_concurrent(None, |message| take(&nats, &codec, &receive, message))
-            .await;
+        let taking = arriving(frames, shutdown)
+            .for_each_concurrent(None, |message| take(&nats, &codec, &receive, message));
+        fatal(taking).await;
     }
 }
 

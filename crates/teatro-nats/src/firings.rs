@@ -20,6 +20,7 @@ use teatro_silo::Binding as _;
 use teatro_silo::Capacity;
 use teatro_silo::CodecOf;
 use teatro_silo::Silo;
+use teatro_silo::fatal;
 
 use crate::config::ReminderConfig;
 use crate::reminders::Known;
@@ -99,7 +100,15 @@ where
     ///
     /// The returned future moves between threads when the silo and its
     /// deliveries do, and otherwise stays on the thread of the silo.
+    ///
+    /// A panic while it runs, such as of the codec, ends the process, as one
+    /// in a grain does.
     pub async fn run(self, silo: &'static S, shutdown: impl Future<Output = ()>) {
+        fatal(self.hand_out(silo, shutdown)).await;
+    }
+
+    /// The loop of [`run`](Self::run).
+    async fn hand_out(self, silo: &'static S, shutdown: impl Future<Output = ()>) {
         let shutdown = shutdown.shared();
         loop {
             if let Ok(consumer) = self.stream.create_consumer(self.consumer.clone()).await {

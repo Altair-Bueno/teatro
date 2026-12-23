@@ -979,7 +979,9 @@ impl<S: Silo> Boot<S> {
     /// through a turn, is no such panic. Neither is one in a task beside the
     /// grains, such as those that decode what a peer sent, or one the
     /// application spawned: on tokio it ends only that task. An
-    /// [undelivered hook](Self::on_undelivered) is the exception.
+    /// [undelivered hook](Self::on_undelivered) is the exception, as is a
+    /// loop that runs under [`fatal`](crate::fatal), such as the listener and
+    /// the firings of teatro-nats or the firings of teatro-turso.
     ///
     /// # Errors
     ///

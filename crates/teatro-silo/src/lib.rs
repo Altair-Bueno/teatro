@@ -243,6 +243,8 @@ pub use context::Declined;
 pub use context::LocalPending;
 pub use context::Responder;
 pub use context::SendPending;
+pub use crash::Fatal;
+pub use crash::fatal;
 pub use driver::LocalDriver;
 pub use driver::LocalTasks;
 pub use growing::encode_growing;

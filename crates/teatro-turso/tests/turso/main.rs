@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+mod crashes;
 mod reminders;
 mod silo;
 mod store;
