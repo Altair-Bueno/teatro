@@ -26,22 +26,22 @@ async fn depart<B: Binding + SpawnLocal + Clone>(yard: &mut Yard<B>) -> [Site<B>
     let one = yard.start(ONE, LEFT_BEHIND, None).await;
     yard.kiosks = Kiosks::Elsewhere;
     let none = yard.start(NONE, &[], None).await;
-    named(yard, &none, Some(ONE)).await;
+    named(yard, &none, Located::At(ONE)).await;
     [one, none]
 }
 
-/// Wait until the directory names `peer` for every grain of [`LEFT_BEHIND`],
-/// or no silo.
+/// Wait until the directory answers `located` for every grain of
+/// [`LEFT_BEHIND`].
 async fn named<B: Binding + SpawnLocal + Clone>(
     yard: &Yard<B>,
     site: &Site<B>,
-    peer: Option<KitPeer>,
+    located: Located<KitPeer>,
 ) {
     for key in LEFT_BEHIND {
-        yard.finds(site, *key, peer).await;
+        yard.finds(site, *key, located).await;
     }
     let interface = Fingerprint::interface::<KioskApi>();
-    while claims(site, ONE, Locate::new(interface, 1, counter_key(HERE))).await != peer {
+    while claims(site, ONE, Locate::new(interface, 1, counter_key(HERE))).await != located {
         yard.binding.sleep(Duration::from_millis(1)).await;
     }
 }
@@ -106,7 +106,7 @@ pub async fn callers_of_stateless_grains_move_on_from_a_silo_that_drains<H: Harn
     let release = occupy(&mut yard, &one, Hosting::Hired, HERE).await;
     yard.forget_questions();
     let load = async {
-        named(&yard, &none, Some(LATER)).await;
+        named(&yard, &none, Located::At(LATER)).await;
         for item in 1..4 {
             let called = none.call(Hosting::Hired, HERE, item).await;
             assert_eq!(called, Learnt::Told(Ok(item)));
@@ -135,7 +135,7 @@ pub async fn callers_of_stateless_grains_are_served_by_the_last_silo_hosting_the
     let release = occupy(&mut yard, &one, Hosting::Hired, HERE).await;
     yard.forget_questions();
     let load = async {
-        named(&yard, &none, None).await;
+        named(&yard, &none, Located::Draining).await;
         let calls = (1..4).map(|item| none.call(Hosting::Hired, HERE, item));
         let told = join_all(calls).await;
         assert_eq!(told, [1, 2, 3].map(|item| Learnt::Told(Ok(item))));
@@ -191,7 +191,7 @@ pub async fn requests_of_peers_start_one_activation_on_a_full_spawner<H: Harness
     let one = yard.start(ONE, LEFT_BEHIND, None).await;
     yard.kiosks = Kiosks::Elsewhere;
     let none = yard.start(NONE, &[], None).await;
-    named(&yard, &none, Some(ONE)).await;
+    named(&yard, &none, Located::At(ONE)).await;
     learn(&mut yard, &none, Hosting::Hired, HERE).await;
     for _ in 0..8 {
         let _spawner_gone = <H::Binding as Binding>::Channels::try_send(&holds, ());
@@ -340,7 +340,7 @@ pub async fn outcomes_reach_a_silo_until_its_drain_ends<H: Harness>(binding: H::
     for hosting in [Hosting::Pinned, Hosting::Pooled] {
         let (mut yard, [one, none]) = departing::<H>(binding.clone()).await;
         let two = yard.start(TWO, &[THERE], None).await;
-        yard.finds(&two, THERE, Some(TWO)).await;
+        yard.finds(&two, THERE, Located::At(TWO)).await;
         for key in LEFT_BEHIND {
             learn(&mut yard, &two, hosting, *key).await;
             learn(&mut yard, &none, hosting, *key).await;
@@ -350,7 +350,7 @@ pub async fn outcomes_reach_a_silo_until_its_drain_ends<H: Harness>(binding: H::
         assert!(none.call_into(hosting, THERE, MOVED, 7).await);
         let _later = succeed(&mut yard).await;
         let load = async {
-            named(&yard, &none, Some(LATER)).await;
+            named(&yard, &none, Located::At(LATER)).await;
             for item in 1.. {
                 assert_eq!(none.post(hosting, MOVED, item).await, Ok(()));
                 let (at, key, turn) = yard.turn().await;
@@ -414,7 +414,7 @@ pub async fn silos_take_no_one_way_messages_after_a_dropped_drain<H: Harness>(bi
     for hosting in KEPT {
         let (mut yard, [one, none]) = departing::<H>(binding.clone()).await;
         let two = yard.start(TWO, &[THERE], None).await;
-        yard.finds(&two, THERE, Some(TWO)).await;
+        yard.finds(&two, THERE, Located::At(TWO)).await;
         for site in [&none, &two] {
             learn(&mut yard, site, hosting, HERE).await;
         }
@@ -461,7 +461,7 @@ pub async fn silos_that_drained_send_on_what_lives_elsewhere<H: Harness>(binding
     let drained = one.running.drain(DrainConfig::default()).await;
     assert_eq!(drained, Drained::default());
     let _two = yard.start(TWO, &[THERE], None).await;
-    yard.finds(&none, THERE, Some(TWO)).await;
+    yard.finds(&none, THERE, Located::At(TWO)).await;
     yard.forget_questions();
     assert_eq!(none.post(Hosting::Pinned, THERE, 2).await, Ok(()));
     assert_eq!(yard.turn().await, (TWO, THERE, Ran::Stow(2)));
@@ -509,7 +509,7 @@ pub async fn drains_wait_for_what_no_silo_hosts_yet<H: Harness>(binding: H::Bind
         for sent in [OneWay::Message, OneWay::CallInto, OneWay::Outcome] {
             let (mut yard, [one, _none]) = departing::<H>(binding.clone()).await;
             let two = yard.start(TWO, &[THERE], None).await;
-            yard.finds(&two, THERE, Some(TWO)).await;
+            yard.finds(&two, THERE, Located::At(TWO)).await;
             learn(&mut yard, &two, hosting, HERE).await;
             let drained = one.running.drain(DrainConfig::default()).await;
             assert_eq!(drained, Drained::default(), "{hosting:?} {sent:?}");

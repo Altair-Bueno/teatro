@@ -31,16 +31,19 @@ use core::fmt;
 use core::future::Future;
 use core::time::Duration;
 
+use futures_util::future::join;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
+use teatro::system::Located;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_silo::Binding;
 
-/// What renewals and advertisements of the scenarios last: long enough
+/// What renewals of the scenarios last: long enough
 /// that nothing they hold expires during a scenario.
 pub const LEASE: Duration = Duration::from_secs(60);
 
@@ -108,13 +111,13 @@ pub trait DirectoryMember {
     fn leave(&mut self) -> impl Future<Output = Result<(), NoReply>>;
 
     /// Ask [`Advertise`](teatro::system::Advertise) for `eligible` grains
-    /// of `interface` at `version`, for `lease`.
+    /// of `interface` at `version`, as `hosting`.
     fn advertise(
         &mut self,
         interface: Fingerprint,
         version: u16,
         eligible: Eligible<Vec<u8>>,
-        lease: Duration,
+        hosting: Hosting,
     ) -> impl Future<Output = Result<(), NoReply>>;
 
     /// Ask [`Claim`](teatro::system::Claim) for grain `key` of `interface`,
@@ -142,7 +145,7 @@ pub trait DirectoryMember {
         interface: Fingerprint,
         version: u16,
         key: &[u8],
-    ) -> impl Future<Output = Result<Option<Self::Peer>, NoReply>>;
+    ) -> impl Future<Output = Result<Located<Self::Peer>, NoReply>>;
 }
 
 /// The number of a silo's first claim, and of those after it.
@@ -177,7 +180,10 @@ pub async fn claims_are_exclusive_until_released<H: DirectoryHarness>(mut cluste
     );
     assert_eq!(left.release(tallies(), key, FIRST).await, Ok(()));
     assert_eq!(right.claim(tallies(), key, FIRST).await, Ok(Ok(())));
-    assert_eq!(left.locate(tallies(), 1, key).await, Ok(Some(right.peer())));
+    assert_eq!(
+        left.locate(tallies(), 1, key).await,
+        Ok(Located::At(right.peer()))
+    );
     assert_eq!(left.claim(tallies(), b"", FIRST).await, Ok(Ok(())));
 }
 
@@ -195,12 +201,12 @@ pub async fn releases_give_back_the_claims_up_to_theirs<H: DirectoryHarness>(mut
         assert_eq!(left.release(tallies(), key, FIRST).await, Ok(()));
         assert_eq!(right.claim(tallies(), key, FIRST).await, refused);
         let located = right.locate(tallies(), 1, key).await;
-        assert_eq!(located, Ok(Some(left.peer())));
+        assert_eq!(located, Ok(Located::At(left.peer())));
         assert_eq!(left.release(tallies(), key, released).await, Ok(()));
         assert_eq!(right.claim(tallies(), key, FIRST).await, Ok(Ok(())));
         assert_eq!(left.release(tallies(), key, THIRD).await, Ok(()));
         let located = left.locate(tallies(), 1, key).await;
-        assert_eq!(located, Ok(Some(right.peer())));
+        assert_eq!(located, Ok(Located::At(right.peer())));
     }
 }
 
@@ -243,9 +249,12 @@ pub async fn claims_of_other_interfaces_do_not_collide<H: DirectoryHarness>(mut 
     assert_eq!(right.claim(meters(), b"k", FIRST).await, Ok(Ok(())));
     assert_eq!(
         right.locate(tallies(), 1, b"k").await,
-        Ok(Some(left.peer()))
+        Ok(Located::At(left.peer()))
     );
-    assert_eq!(left.locate(meters(), 1, b"k").await, Ok(Some(right.peer())));
+    assert_eq!(
+        left.locate(meters(), 1, b"k").await,
+        Ok(Located::At(right.peer()))
+    );
 }
 
 /// A lookup answers the silo holding the grain; else one advertising it
@@ -253,22 +262,29 @@ pub async fn claims_of_other_interfaces_do_not_collide<H: DirectoryHarness>(mut 
 pub async fn lookups_prefer_holders_then_current_versions<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
     let mut right = cluster.open(2).await;
-    assert_eq!(left.locate(tallies(), 1, b"k").await, Ok(None));
+    assert_eq!(left.locate(tallies(), 1, b"k").await, Ok(Located::Nowhere));
     let any = Eligible::AnyKey;
     assert_eq!(
-        left.advertise(tallies(), 2, any.clone(), LEASE).await,
+        left.advertise(tallies(), 2, any.clone(), Hosting::Open)
+            .await,
         Ok(())
     );
-    assert_eq!(right.advertise(tallies(), 1, any, LEASE).await, Ok(()));
+    assert_eq!(
+        right.advertise(tallies(), 1, any, Hosting::Open).await,
+        Ok(())
+    );
     for _ in 0..16 {
         assert_eq!(
             right.locate(tallies(), 2, b"k").await,
-            Ok(Some(left.peer()))
+            Ok(Located::At(left.peer()))
         );
-        assert!(matches!(left.locate(tallies(), 3, b"k").await, Ok(Some(_))));
+        assert!(matches!(
+            left.locate(tallies(), 3, b"k").await,
+            Ok(Located::At(_))
+        ));
         let anyone = left.locate(tallies(), 1, b"k").await;
         assert!(
-            anyone == Ok(Some(left.peer())) || anyone == Ok(Some(right.peer())),
+            anyone == Ok(Located::At(left.peer())) || anyone == Ok(Located::At(right.peer())),
             "{anyone:?}"
         );
     }
@@ -276,31 +292,143 @@ pub async fn lookups_prefer_holders_then_current_versions<H: DirectoryHarness>(m
     for _ in 0..16 {
         assert_eq!(
             left.locate(tallies(), 2, b"k").await,
-            Ok(Some(right.peer()))
+            Ok(Located::At(right.peer()))
         );
     }
 }
 
-/// An advertisement for one key covers that key only, and a zero lease
+/// An advertisement for one key covers that key only, until the silo
 /// withdraws it.
 pub async fn advertisements_honour_keys_and_withdrawals<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
     let only = Eligible::Key(b"mine".to_vec());
     assert_eq!(
-        left.advertise(tallies(), 1, only.clone(), LEASE).await,
+        left.advertise(tallies(), 1, only.clone(), Hosting::Open)
+            .await,
         Ok(())
     );
     assert_eq!(
         left.locate(tallies(), 1, b"mine").await,
-        Ok(Some(left.peer()))
+        Ok(Located::At(left.peer()))
     );
-    assert_eq!(left.locate(tallies(), 1, b"yours").await, Ok(None));
-    assert_eq!(left.locate(meters(), 1, b"mine").await, Ok(None));
     assert_eq!(
-        left.advertise(tallies(), 1, only, Duration::ZERO).await,
+        left.locate(tallies(), 1, b"yours").await,
+        Ok(Located::Nowhere)
+    );
+    assert_eq!(
+        left.locate(meters(), 1, b"mine").await,
+        Ok(Located::Nowhere)
+    );
+    assert_eq!(
+        left.advertise(tallies(), 1, only, Hosting::Withdrawn).await,
         Ok(())
     );
-    assert_eq!(left.locate(tallies(), 1, b"mine").await, Ok(None));
+    assert_eq!(
+        left.locate(tallies(), 1, b"mine").await,
+        Ok(Located::Nowhere)
+    );
+}
+
+/// A silo that drains is told of from the answer to its advertisement on, in
+/// place of being named, until it withdraws that or leaves.
+pub async fn draining_silos_are_told_of_until_they_are_gone<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let any = Eligible::AnyKey;
+    for hosting in [Hosting::Open, Hosting::Draining] {
+        let advertised = left.advertise(tallies(), 1, any.clone(), hosting).await;
+        assert_eq!(advertised, Ok(()));
+    }
+    let drains = right.advertise(tallies(), 1, any.clone(), Hosting::Draining);
+    assert_eq!(drains.await, Ok(()));
+    for version in [1, 2] {
+        let located = right.locate(tallies(), version, b"k").await;
+        assert_eq!(located, Ok(Located::Draining));
+    }
+    let located = right.locate(meters(), 1, b"k").await;
+    assert_eq!(located, Ok(Located::Nowhere));
+    let withdrawn = right.advertise(tallies(), 1, any, Hosting::Withdrawn).await;
+    assert_eq!(withdrawn, Ok(()));
+    let located = right.locate(tallies(), 1, b"k").await;
+    assert_eq!(located, Ok(Located::Draining));
+    assert_eq!(left.leave().await, Ok(()));
+    let located = right.locate(tallies(), 1, b"k").await;
+    assert_eq!(located, Ok(Located::Nowhere));
+}
+
+/// A lookup made while a silo turns from hosting to draining finds it as one
+/// or the other, however the two meet, and never finds nothing.
+pub async fn lookups_never_miss_a_silo_that_starts_to_drain<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let any = Eligible::AnyKey;
+    let opened = left
+        .advertise(tallies(), 1, any.clone(), Hosting::Open)
+        .await;
+    assert_eq!(opened, Ok(()));
+    for hosting in [Hosting::Draining, Hosting::Open].repeat(32) {
+        let turning = left.advertise(tallies(), 1, any.clone(), hosting);
+        let looking = async {
+            let mut found = Vec::new();
+            for _ in 0..4 {
+                found.push(right.locate(tallies(), 1, b"k").await);
+            }
+            found
+        };
+        let (turned, found) = join(turning, looking).await;
+        assert_eq!(turned, Ok(()));
+        assert!(!found.contains(&Ok(Located::Nowhere)), "{found:?}");
+    }
+}
+
+/// A silo that holds the grain, or else one that may host it, whatever its
+/// version, is named over those that drain, and a silo that drains may hold
+/// the grain still.
+pub async fn lookups_name_any_host_over_draining_silos<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let any = Eligible::AnyKey;
+    let drains = left.advertise(tallies(), 2, any.clone(), Hosting::Draining);
+    assert_eq!(drains.await, Ok(()));
+    assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
+    let located = right.locate(tallies(), 1, b"k").await;
+    assert_eq!(located, Ok(Located::At(left.peer())));
+    let located = right.locate(tallies(), 1, b"j").await;
+    assert_eq!(located, Ok(Located::Draining));
+    assert_eq!(right.claim(tallies(), b"j", FIRST).await, Ok(Ok(())));
+    let located = left.locate(tallies(), 1, b"j").await;
+    assert_eq!(located, Ok(Located::At(right.peer())));
+    let open = right.advertise(tallies(), 1, any, Hosting::Open).await;
+    assert_eq!(open, Ok(()));
+    for _ in 0..16 {
+        let located = left.locate(tallies(), 2, b"i").await;
+        assert_eq!(located, Ok(Located::At(right.peer())));
+    }
+    let located = right.locate(tallies(), 1, b"k").await;
+    assert_eq!(located, Ok(Located::At(left.peer())));
+}
+
+/// A silo that drains one key of an interface says nothing of the others, nor
+/// of what else it advertises.
+pub async fn draining_one_key_leaves_the_others<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let keys = [b"mine", b"kept"];
+    for key in keys {
+        let only = Eligible::Key(key.to_vec());
+        let opened = left.advertise(tallies(), 1, only, Hosting::Open).await;
+        assert_eq!(opened, Ok(()));
+    }
+    let only = Eligible::Key(b"mine".to_vec());
+    let drains = left.advertise(tallies(), 1, only, Hosting::Draining).await;
+    assert_eq!(drains, Ok(()));
+    let named = Located::At(left.peer());
+    for (key, expected) in [
+        (&b"mine"[..], Located::Draining),
+        (b"kept", named),
+        (b"yours", Located::Nowhere),
+    ] {
+        assert_eq!(left.locate(tallies(), 1, key).await, Ok(expected));
+    }
 }
 
 /// Once a silo's lease ended behind its back, its claims fail until a
@@ -330,16 +458,21 @@ pub async fn advertisements_are_not_taken_under_a_lapsed_lease<H: DirectoryHarne
     let mut left = cluster.open(1).await;
     let any = Eligible::AnyKey;
     assert_eq!(
-        left.advertise(tallies(), 1, any.clone(), LEASE).await,
+        left.advertise(tallies(), 1, any.clone(), Hosting::Open)
+            .await,
         Ok(())
     );
     cluster.lapse().await;
     assert_eq!(
-        left.advertise(tallies(), 1, any.clone(), LEASE).await,
+        left.advertise(tallies(), 1, any.clone(), Hosting::Open)
+            .await,
         Err(NoReply)
     );
     relapsed(&mut left, Term::OPENING).await;
-    assert_eq!(left.advertise(tallies(), 1, any, LEASE).await, Ok(()));
+    assert_eq!(
+        left.advertise(tallies(), 1, any, Hosting::Open).await,
+        Ok(())
+    );
 }
 
 /// What a silo claimed before its lease lapsed belongs to nobody, itself
@@ -416,13 +549,17 @@ pub async fn ended_leases_free_their_grains<H: DirectoryHarness>(mut cluster: H)
     let mut left = cluster.open(1).await;
     let mut right = cluster.open(2).await;
     assert_eq!(
-        left.advertise(tallies(), 1, Eligible::AnyKey, LEASE).await,
+        left.advertise(tallies(), 1, Eligible::AnyKey, Hosting::Open)
+            .await,
         Ok(())
     );
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     assert_eq!(left.leave().await, Ok(()));
     assert_eq!(right.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
-    assert_eq!(right.locate(tallies(), 1, b"other").await, Ok(None));
+    assert_eq!(
+        right.locate(tallies(), 1, b"other").await,
+        Ok(Located::Nowhere)
+    );
 }
 
 /// A silo that left is gone for good: renewing, advertising and claiming
@@ -431,12 +568,14 @@ pub async fn left_silos_are_refused<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
     assert_eq!(left.leave().await, Ok(()));
     assert_eq!(left.renew(LEASE).await, Err(NoReply));
-    let advertised = left.advertise(tallies(), 1, Eligible::AnyKey, LEASE).await;
+    let advertised = left
+        .advertise(tallies(), 1, Eligible::AnyKey, Hosting::Open)
+        .await;
     assert_eq!(advertised, Err(NoReply));
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Err(NoReply));
     assert_eq!(left.renew(LEASE).await, Err(NoReply));
     let mut other = cluster.open(2).await;
-    assert_eq!(other.locate(tallies(), 1, b"k").await, Ok(None));
+    assert_eq!(other.locate(tallies(), 1, b"k").await, Ok(Located::Nowhere));
 }
 
 /// A silo that left stays gone when its identity comes back: whether the
@@ -447,7 +586,9 @@ pub async fn left_silos_stay_gone_when_their_identity_returns<H: DirectoryHarnes
     assert_eq!(first.leave().await, Ok(()));
     let _second = cluster.reopen(1).await;
     assert_eq!(first.renew(LEASE).await, Err(NoReply));
-    let advertised = first.advertise(tallies(), 1, Eligible::AnyKey, LEASE).await;
+    let advertised = first
+        .advertise(tallies(), 1, Eligible::AnyKey, Hosting::Open)
+        .await;
     assert_eq!(advertised, Err(NoReply));
     assert_eq!(first.claim(tallies(), b"k", FIRST).await, Err(NoReply));
 }
@@ -459,25 +600,25 @@ pub async fn left_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluste
     let mut other = cluster.open(2).await;
     for member in [&mut left, &mut other] {
         let advertised = member
-            .advertise(tallies(), 1, Eligible::AnyKey, LEASE)
+            .advertise(tallies(), 1, Eligible::AnyKey, Hosting::Open)
             .await;
         assert_eq!(advertised, Ok(()));
     }
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     assert_eq!(left.leave().await, Ok(()));
     let withdrawn = left
-        .advertise(tallies(), 1, Eligible::AnyKey, Duration::ZERO)
+        .advertise(tallies(), 1, Eligible::AnyKey, Hosting::Withdrawn)
         .await;
     assert_eq!(withdrawn, Err(NoReply));
     assert_eq!(left.release(tallies(), b"k", FIRST).await, Ok(()));
     assert_eq!(
         left.locate(tallies(), 1, b"k").await,
-        Ok(Some(other.peer()))
+        Ok(Located::At(other.peer()))
     );
 }
 
 /// A silo whose lease lapsed behind its back may still release and look
-/// grains up, but its withdrawals, advertisements and claims get no reply,
+/// grains up, but its advertisements and claims get no reply,
 /// withdrawals included: its advertisements went with the lease. Its first
 /// renewal grants another lease.
 pub async fn lapsed_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluster: H) {
@@ -485,7 +626,9 @@ pub async fn lapsed_silos_only_release_and_look_up<H: DirectoryHarness>(mut clus
     let mut other = cluster.open(2).await;
     let any = Eligible::AnyKey;
     assert_eq!(
-        lapsed.advertise(tallies(), 1, any.clone(), LEASE).await,
+        lapsed
+            .advertise(tallies(), 1, any.clone(), Hosting::Open)
+            .await,
         Ok(())
     );
     assert_eq!(lapsed.claim(tallies(), b"j", FIRST).await, Ok(Ok(())));
@@ -493,18 +636,21 @@ pub async fn lapsed_silos_only_release_and_look_up<H: DirectoryHarness>(mut clus
     relapsed(&mut other, Term::OPENING).await;
     assert_eq!(other.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     let withdrawn = lapsed
-        .advertise(tallies(), 1, any.clone(), Duration::ZERO)
+        .advertise(tallies(), 1, any.clone(), Hosting::Withdrawn)
         .await;
     assert_eq!(withdrawn, Err(NoReply));
     assert_eq!(lapsed.claim(tallies(), b"j", FIRST).await, Err(NoReply));
     assert_eq!(lapsed.release(tallies(), b"k", FIRST).await, Ok(()));
     assert_eq!(
         lapsed.locate(tallies(), 1, b"k").await,
-        Ok(Some(other.peer()))
+        Ok(Located::At(other.peer()))
     );
-    assert_eq!(lapsed.locate(tallies(), 1, b"j").await, Ok(None));
     assert_eq!(
-        lapsed.advertise(tallies(), 1, any, LEASE).await,
+        lapsed.locate(tallies(), 1, b"j").await,
+        Ok(Located::Nowhere)
+    );
+    assert_eq!(
+        lapsed.advertise(tallies(), 1, any, Hosting::Open).await,
         Err(NoReply)
     );
     relapsed(&mut lapsed, Term::OPENING).await;
@@ -527,7 +673,7 @@ pub async fn restarted_silos_supersede_their_earlier_incarnation<H: DirectoryHar
     let mut earlier = cluster.open(1).await;
     assert_eq!(
         earlier
-            .advertise(tallies(), 1, Eligible::AnyKey, LEASE)
+            .advertise(tallies(), 1, Eligible::AnyKey, Hosting::Open)
             .await,
         Ok(())
     );
@@ -536,7 +682,10 @@ pub async fn restarted_silos_supersede_their_earlier_incarnation<H: DirectoryHar
     let mut other = cluster.open(2).await;
     assert_eq!(other.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     assert_eq!(earlier.claim(tallies(), b"j", FIRST).await, Err(NoReply));
-    assert_eq!(other.locate(tallies(), 1, b"other").await, Ok(None));
+    assert_eq!(
+        other.locate(tallies(), 1, b"other").await,
+        Ok(Located::Nowhere)
+    );
     assert_ne!(
         earlier.peer(),
         later.peer(),
@@ -630,6 +779,10 @@ macro_rules! directory_scenarios {
             claims_of_other_interfaces_do_not_collide,
             lookups_prefer_holders_then_current_versions,
             advertisements_honour_keys_and_withdrawals,
+            draining_silos_are_told_of_until_they_are_gone,
+            lookups_never_miss_a_silo_that_starts_to_drain,
+            lookups_name_any_host_over_draining_silos,
+            draining_one_key_leaves_the_others,
             claims_fail_until_a_lapsed_lease_is_reported,
             advertisements_are_not_taken_under_a_lapsed_lease,
             lapsed_silos_cannot_reclaim_what_they_held,

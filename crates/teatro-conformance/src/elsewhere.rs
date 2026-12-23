@@ -40,6 +40,7 @@ use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Release;
@@ -511,14 +512,16 @@ where
         &mut self,
         locate: Locate<Vec<u8>, KitPeer>,
         cx: &mut C,
-    ) -> Result<Option<KitPeer>, NoReply> {
+    ) -> Result<Located<KitPeer>, NoReply> {
         let question = (self.me, locate.interface, locate.key.clone());
         let _test_gone = B::Channels::try_send(&self.asked, question);
         if self.me == ONE && locate.key == counter_key(UNHEARD) {
             return pending().await;
         }
-        if self.astray.is_some() && locate.key == counter_key(ASTRAY) {
-            return Ok(self.astray);
+        if let Some(astray) = self.astray
+            && locate.key == counter_key(ASTRAY)
+        {
+            return Ok(Located::At(astray));
         }
         LocalHandle::handle(&mut self.directory, locate, cx).await
     }
@@ -790,8 +793,8 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             yard.start(TWO, &[THERE], None).await,
             yard.start(NONE, &[], None).await,
         ];
-        yard.finds(&sites[2], HERE, Some(ONE)).await;
-        yard.finds(&sites[2], THERE, Some(TWO)).await;
+        yard.finds(&sites[2], HERE, Located::At(ONE)).await;
+        yard.finds(&sites[2], THERE, Located::At(TWO)).await;
         yard.forget_questions();
         (yard, sites)
     }
@@ -929,16 +932,16 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         (silo, running)
     }
 
-    /// Wait until the directory names `peer` for the shelf and the bin `key`,
-    /// or no silo.
-    async fn finds(&self, site: &Site<B>, key: u32, peer: Option<KitPeer>) {
+    /// Wait until the directory answers `located` for the shelf and the bin
+    /// `key`.
+    async fn finds(&self, site: &Site<B>, key: u32, located: Located<KitPeer>) {
         for interface in [
             Fingerprint::interface::<ShelfApi>(),
             Fingerprint::interface::<BinApi>(),
         ] {
             loop {
                 let locate = Locate::new(interface, 1, counter_key(key));
-                if claims(site, ONE, locate).await == peer {
+                if claims(site, ONE, locate).await == located {
                     break;
                 }
                 self.binding.sleep(Duration::from_millis(1)).await;
@@ -1291,7 +1294,7 @@ pub async fn grains_remembered_on_a_silo_that_pins_others_are_found<H: Harness>(
         claims(&one, TWO, release).await;
     }
     let _later = yard.start(LATER, &[MOVED], None).await;
-    yard.finds(&one, MOVED, Some(LATER)).await;
+    yard.finds(&one, MOVED, Located::At(LATER)).await;
     for hosting in BOTH {
         let called = one.call(hosting, MOVED, 7).await;
         assert_eq!(called, Learnt::Told(Ok(7)), "{hosting:?}");
@@ -1310,7 +1313,7 @@ pub async fn senders_wait_for_a_grain_whose_silo_drains<H: Harness>(binding: H::
         assert_eq!(occupied.map_err(|undelivered| undelivered.error()), Ok(()));
         let release = heard(&binding, &mut yard.busy.1).await;
         let senders = async {
-            yard.finds(&none, THERE, None).await;
+            yard.finds(&none, THERE, Located::Draining).await;
             yard.forget_questions();
             let calls = join_all([&one, &none].map(|site| site.call(hosting, THERE, 7)));
             let moving = async {

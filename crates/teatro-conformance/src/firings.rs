@@ -8,6 +8,7 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::Interfaces as _;
 use teatro::runtime::Fingerprint;
+use teatro::system::Hosting;
 use teatro::system::Kind;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -307,10 +308,10 @@ pub async fn silos_that_only_reach_a_grain_never_hold_its_timers<H: Harness>(bin
     binding.sleep(RETRY * 2).await;
     assert_eq!(count(right, 266).await, Ok(1), "the stopped timer fired");
     let reminders = Fingerprint::interface::<CounterReminders>();
-    for (silo, advertises) in [(LEFT, false), (RIGHT, true)] {
+    for (silo, advertised) in [(LEFT, None), (RIGHT, Some(Hosting::Open))] {
         assert_eq!(
             directory(left, Advertises(silo, reminders)).await,
-            Ok(advertises)
+            Ok(advertised)
         );
     }
 }

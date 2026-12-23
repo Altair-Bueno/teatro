@@ -25,6 +25,7 @@ use teatro::system::Continuation;
 use teatro::system::Eligible;
 use teatro::system::Frame;
 use teatro::system::Header;
+use teatro::system::Hosting;
 use teatro::system::IngressApi;
 use teatro::system::IngressApiRequest;
 use teatro::system::Kind;
@@ -54,8 +55,8 @@ use crate::host::Hold;
 use crate::host::Inbox;
 use crate::host::Mailbox;
 use crate::host::Owed;
-use crate::host::Reached;
 use crate::host::Released;
+use crate::host::Relocate;
 use crate::host::Reply;
 use crate::host::Shut;
 use crate::host::Sink;
@@ -286,8 +287,6 @@ fn respond<S: Silo>(
 /// its grains.
 pub(crate) struct Served<S: Silo> {
     pub(crate) interface: Fingerprint,
-    /// The interface advertised in its place while the silo drains.
-    pub(crate) draining: Fingerprint,
     pub(crate) version: u16,
     pub(crate) inbound: Inbound<S>,
     pub(crate) eligibility: Eligibility<S>,
@@ -378,7 +377,7 @@ where
 /// deliver hears whether the call may have run.
 pub struct Ingress<S: Silo, F> {
     pub(crate) inbound: HashMap<Fingerprint, Inbound<S>>,
-    pub(crate) reached: HashMap<Fingerprint, Reached<S>>,
+    pub(crate) reached: HashMap<Fingerprint, Relocate<S>>,
     pub(crate) tasks: PhantomData<fn() -> F>,
 }
 
@@ -647,25 +646,28 @@ struct Mark {
     /// The lease lapsed since it was asked, so that the
     /// directory may have dropped it.
     stale: bool,
-    /// Whether the directory confirmed it when last asked under
-    /// the silo's lease, once it was.
-    stands: Option<bool>,
+    /// Whether the directory answered it, or left it unanswered, under the
+    /// silo's lease.
+    tried: bool,
 }
 
 /// What a silo advertises for now, never asking the directory
 /// for the same twice at a time.
 struct Adverts<'a, S: Silo> {
     served: &'a [Advert<S>],
+    /// As what it advertises them.
+    hosting: Hosting,
     marks: Vec<Mark>,
-    /// The silo is to advertise something else, and only waits
+    /// The silo is to advertise them as something else, and only waits
     /// for what it asked already.
     retiring: bool,
 }
 
 impl<'a, S: Silo> Adverts<'a, S> {
-    fn new(served: &'a [Advert<S>]) -> Self {
+    fn new(served: &'a [Advert<S>], hosting: Hosting) -> Self {
         Self {
             served,
+            hosting,
             marks: served.iter().map(|_| Mark::default()).collect(),
             retiring: false,
         }
@@ -689,13 +691,13 @@ impl<'a, S: Silo> Adverts<'a, S> {
 
     /// The directory answered the one at `at`. Hands it back to ask for it
     /// again at once when the lease lapsed meanwhile.
-    fn answered(&mut self, at: usize, confirmed: bool) -> Option<(usize, Advert<S>)> {
+    fn answered(&mut self, at: usize) -> Option<(usize, Advert<S>)> {
         let mark = self.marks.get_mut(at)?;
         if mem::take(&mut mark.stale) {
             return self.served.get(at).map(|&advert| (at, advert));
         }
         mark.asked = false;
-        mark.stands = Some(confirmed);
+        mark.tried = true;
         None
     }
 
@@ -703,7 +705,7 @@ impl<'a, S: Silo> Adverts<'a, S> {
     fn lapse(&mut self) {
         for mark in &mut self.marks {
             mark.stale = mark.asked && !self.retiring;
-            mark.stands = None;
+            mark.tried = false;
         }
     }
 
@@ -715,7 +717,7 @@ impl<'a, S: Silo> Adverts<'a, S> {
         }
     }
 
-    /// Whether the silo may go on to advertise something else.
+    /// Whether the silo may go on to advertise them as something else.
     fn retired(&self) -> bool {
         self.retiring && !self.marks.iter().any(|mark| mark.asked)
     }
@@ -723,13 +725,7 @@ impl<'a, S: Silo> Adverts<'a, S> {
     /// Whether the directory answered each, or left it
     /// unanswered, under the silo's lease.
     fn tried(&self) -> bool {
-        !self.retiring && self.marks.iter().all(|mark| mark.stands.is_some())
-    }
-
-    /// Whether the directory confirmed them all under the
-    /// silo's lease.
-    fn stand(&self) -> bool {
-        !self.retiring && self.marks.iter().all(|mark| mark.stands == Some(true))
+        !self.retiring && self.marks.iter().all(|mark| mark.tried)
     }
 }
 
@@ -760,8 +756,8 @@ macro_rules! flavor {
 
             use teatro::runtime::{Acknowledgement, Decode, DecodeMail, DecodeRequest, Encode, EncodeMail, Fingerprint};
             use teatro::system::{
-                Advertise, Continuation, Frame, Header, Kind, Wanted,
-                Leave, Locate, Receive, Renew, Respond, SpawnApi, Superseded, Term, Transmit,
+                Advertise, Continuation, Frame, Header, Hosting, Kind, Wanted,
+                Leave, Locate, Located, Receive, Renew, Respond, SpawnApi, Superseded, Term, Transmit,
             };
             use teatro::GrainInterface;
 
@@ -773,7 +769,7 @@ macro_rules! flavor {
             };
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::{
-                Answer, BufferOf, Calls, CodecOf, DrainingApi, Encoded, Joining, Loss, Network,
+                Answer, BufferOf, Calls, CodecOf, Encoded, Joining, Loss, Network,
                 PeerOf,
             };
             use crate::config::HostConfig;
@@ -941,7 +937,7 @@ macro_rules! flavor {
                 from: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
-                attempt: (Attempt, Option<Fingerprint>),
+                attempt: Attempt,
                 held: Hold<S>,
             ) where
                 S: Silo,
@@ -963,7 +959,7 @@ macro_rules! flavor {
                 silo: &'static S,
                 from: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
-                attempt: (Attempt, Option<Fingerprint>),
+                attempt: Attempt,
                 held: Hold<S>,
             ) -> bool
             where
@@ -1028,15 +1024,15 @@ macro_rules! flavor {
             /// deadline while that silo does not take it. When the
             /// directory names no other silo for the grain, or does not
             /// answer, it waits as long only once a drain is known to be
-            /// the reason: as the attempt says, or as the directory names a
-            /// silo under the `draining` interface, if the silo knows it.
+            /// the reason: as the attempt says, or as the directory told that
+            /// a silo which may have hosted the grain drains.
             /// Either way a retried frame waits first, as its attempt says,
             /// and a call is given up in time for its caller to hear of it.
             async fn relay_to<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
-                (attempt, draining): (Attempt, Option<Fingerprint>),
+                attempt: Attempt,
             ) -> Result<(), Loss>
             where
                 S: Silo,
@@ -1064,16 +1060,15 @@ macro_rules! flavor {
                 loop {
                     let locate = Locate::new(header.interface, header.version, frame.key.clone());
                     let asked = ask_directory_by(silo, locate, times.gives_up).await;
-                    let answered = asked.is_some();
-                    let Some(holder) = asked.flatten().filter(|holder| *holder != me) else {
-                        if let Some(draining) = draining.filter(|_| retried && answered && !drained) {
-                            let locate = Locate::new(draining, header.version, frame.key.clone());
-                            drained = ask_directory_by(silo, locate, times.gives_up).await.flatten().is_some();
+                    let holder = match asked {
+                        Some(Located::At(holder)) if holder != me => holder,
+                        other => {
+                            drained |= retried && other == Some(Located::Draining);
+                            if drained && crate::delivery::wait_out(silo, Duration::ZERO, until).await {
+                                continue;
+                            }
+                            return Err(if retried && other.is_none() { Loss::Unreachable } else { Loss::Unserved });
                         }
-                        if drained && crate::delivery::wait_out(silo, Duration::ZERO, until).await {
-                            continue;
-                        }
-                        return Err(if retried && !answered { Loss::Unreachable } else { Loss::Unserved });
                     };
                     if !retried {
                         if header.kind == Kind::Send && header.hops > 0 && holder == from {
@@ -1551,7 +1546,6 @@ macro_rules! flavor {
             {
                 boot.serve(Served {
                     interface: Fingerprint::interface::<I>(),
-                    draining: Fingerprint::interface::<DrainingApi<I>>(),
                     version: I::VERSION,
                     inbound: received::<I, S>,
                     eligibility,
@@ -1692,10 +1686,6 @@ macro_rules! flavor {
                             .iter()
                             .map(|served| (served.interface, served.version, served.eligibility))
                             .collect(),
-                        draining: served
-                            .iter()
-                            .map(|served| (served.draining, served.version, served.eligibility))
-                            .collect(),
                         lease,
                         renew_every,
                     };
@@ -1805,14 +1795,14 @@ macro_rules! flavor {
                 ask_directory(silo, Renew { lease }).await
             }
 
-            /// Advertise one served interface for `lease`, for every key the
-            /// silo may host at once, or withdraw it with a zero lease;
-            /// whether the directory confirmed all of it.
+            /// Advertise one served interface as `hosting` says, for every key
+            /// the silo may host at once, and wait until the directory answered
+            /// or did not.
             async fn advertise<S>(
                 silo: &'static S,
                 (interface, version, eligibility): Advert<S>,
-                lease: Duration,
-            ) -> bool
+                hosting: Hosting,
+            )
             where
                 S: Silo,
                 $($bounds)*
@@ -1823,8 +1813,8 @@ macro_rules! flavor {
                     .unwrap_or_default();
                 let asked = eligible
                     .into_iter()
-                    .map(|eligible| ask_directory(silo, Advertise { interface, version, eligible, lease }));
-                join_all(asked).await.into_iter().all(|answer| answer.is_some())
+                    .map(|eligible| ask_directory(silo, Advertise { interface, version, eligible, hosting }));
+                let _asked_again_later = join_all(asked).await;
             }
 
             /// [`advertise`], telling which of the silo's advertisements it
@@ -1833,30 +1823,14 @@ macro_rules! flavor {
                 silo: &'static S,
                 at: usize,
                 advert: Advert<S>,
-                lease: Duration,
-            ) -> (usize, bool)
+                hosting: Hosting,
+            ) -> usize
             where
                 S: Silo,
                 $($bounds)*
             {
-                (at, advertise(silo, advert, lease).await)
-            }
-
-            /// Withdraw every served interface in `adverts`, one after the
-            /// other; whether the directory confirmed them all.
-            async fn withdraw<S>(
-                silo: &'static S,
-                adverts: &[Advert<S>],
-            ) -> bool
-            where
-                S: Silo,
-                $($bounds)*
-            {
-                let mut confirmed = true;
-                for &advert in adverts {
-                    confirmed &= advertise(silo, advert, Duration::ZERO).await;
-                }
-                confirmed
+                advertise(silo, advert, hosting).await;
+                at
             }
 
             /// Tell the silo's [`Membership`] to move on through `steer`,
@@ -1971,9 +1945,6 @@ macro_rules! flavor {
             /// directory.
             struct Membership<S: Silo> {
                 adverts: Vec<Advert<S>>,
-                /// What the silo advertises in place of `adverts` while it
-                /// drains.
-                draining: Vec<Advert<S>>,
                 lease: Duration,
                 renew_every: Duration,
             }
@@ -1983,11 +1954,9 @@ macro_rules! flavor {
                 /// The directory answered which lease the silo holds, or did
                 /// not.
                 Renewed(Renewed),
-                /// The directory confirmed one of the advertisements, or
-                /// did not.
-                Advertised(usize, bool),
-                /// The directory confirmed all withdrawals, or did not.
-                Withdrawn(bool),
+                /// The directory answered one of the advertisements, or did
+                /// not.
+                Advertised(usize),
                 /// The next renewal is due.
                 Due,
                 /// The lease was not confirmed for a whole lease.
@@ -2115,8 +2084,9 @@ macro_rules! flavor {
                 /// grains meanwhile. The activations are fenced first, as
                 /// what follows may hang and nothing renews the lease any
                 /// more; the drain, whose window passed, waits for no answer
-                /// of the directory. The withdrawals only spare senders a
-                /// wait: what they miss goes with the lease.
+                /// of the directory. The drain is over, so the silo withdraws
+                /// what it advertises, once, which spares senders a wait: what
+                /// that misses goes with the lease.
                 async fn outlast(
                     &self,
                     silo: &'static S,
@@ -2133,8 +2103,8 @@ macro_rules! flavor {
                     );
                     fence(silo, fences, Standing::Fenced(self.lapse(confirmed)));
                     drop(done);
-                    for adverts in [&self.adverts, &self.draining] {
-                        let _lapses_otherwise = withdraw(silo, adverts).await;
+                    for &advert in &self.adverts {
+                        let _lapses_otherwise = advertise(silo, advert, Hosting::Withdrawn).await;
                     }
                 }
 
@@ -2226,17 +2196,14 @@ macro_rules! flavor {
                 ///
                 /// As `withdrawn` tells that the silo drains, it asks for no
                 /// advertisement any more and waits for those under way, as
-                /// one dropped could reach the directory after its
-                /// withdrawal. It then advertises that it drains, under
-                /// [`DrainingApi`], and withdraws the others only once that
-                /// was confirmed, so that a directory that applied one of
-                /// these changes shows the silo under one of them. Two
-                /// questions to a directory whose replicas answer apart may
-                /// still miss both. Withdrawals that went unanswered are
-                /// asked again after the next renewal. The drain waits until
-                /// the silo tried to advertise that it drains, and then, if
-                /// that was confirmed, to withdraw. Handed back with what
-                /// waits on `left` is when the lease was last confirmed.
+                /// one dropped could reach the directory after the next. It
+                /// then advertises the same as [`Hosting::Draining`], which
+                /// takes the place of what it advertised before in one write,
+                /// so a lookup finds the silo as one or the other. What went
+                /// unanswered is asked for again after the next renewal, but
+                /// the drain waits only until the silo tried each once. Handed
+                /// back with what waits on `left` is when the lease was last
+                /// confirmed.
                 async fn attend(
                     &self,
                     silo: &'static S,
@@ -2248,9 +2215,7 @@ macro_rules! flavor {
                 where
                     $($bounds)*
                 {
-                    let mut adverts = Adverts::<S>::new(&self.adverts);
-                    let mut withdrawing: &[_] = &[];
-                    let mut withdraws = false;
+                    let mut adverts = Adverts::<S>::new(&self.adverts, Hosting::Open);
                     let mut confirmed = silo.binding().now();
                     let mut asked = confirmed;
                     let mut fenced = false;
@@ -2258,7 +2223,6 @@ macro_rules! flavor {
                     let mut draining = None::<crate::host::Done<S>>;
                     let mut advertising = FuturesUnordered::new();
                     let mut renewing = pin!(renew(silo, self.lease).fuse());
-                    let mut withdrawal = pin!(Fuse::terminated());
                     let mut due = pin!(Fuse::terminated());
                     let mut deadline = pin!(silo.binding().sleep(self.lease).fuse());
                     loop {
@@ -2270,11 +2234,8 @@ macro_rules! flavor {
                             if let Poll::Ready(answer) = renewing.as_mut().poll(cx) {
                                 return Poll::Ready(News::Renewed(answer));
                             }
-                            if let Poll::Ready(Some((at, confirmed))) = advertising.poll_next_unpin(cx) {
-                                return Poll::Ready(News::Advertised(at, confirmed));
-                            }
-                            if let Poll::Ready(confirmed) = withdrawal.as_mut().poll(cx) {
-                                return Poll::Ready(News::Withdrawn(confirmed));
+                            if let Poll::Ready(Some(at)) = advertising.poll_next_unpin(cx) {
+                                return Poll::Ready(News::Advertised(at));
                             }
                             if retreated
                                 && let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(withdrawn, cx)
@@ -2305,15 +2266,9 @@ macro_rules! flavor {
                                     self.renew_every.min(self.unconfirmed(silo, confirmed))
                                 };
                                 due.set(silo.binding().sleep(pause).fuse());
-                                withdraws = true;
                                 ask = adverts.ask();
                             }
-                            News::Advertised(at, confirmed) => ask.extend(adverts.answered(at, confirmed)),
-                            News::Withdrawn(confirmed) => {
-                                withdrawing = if confirmed { &[] } else { withdrawing };
-                                withdraws = false;
-                                draining = None;
-                            }
+                            News::Advertised(at) => ask.extend(adverts.answered(at)),
                             News::Due => {
                                 fenced |= heard::<S>(alarms);
                                 asked = silo.binding().now();
@@ -2327,22 +2282,15 @@ macro_rules! flavor {
                             News::Moved(Phase::Drained(done)) => return (done, confirmed),
                         }
                         if adverts.retired() {
-                            adverts = Adverts::new(&self.draining);
-                            withdrawing = &self.adverts;
-                            withdraws = true;
+                            adverts = Adverts::new(&self.adverts, Hosting::Draining);
                             ask = adverts.ask();
                         }
                         advertising.extend(
                             ask.into_iter()
-                                .map(|(at, advert)| advertised(silo, at, advert, self.lease)),
+                                .map(|(at, advert)| advertised(silo, at, advert, adverts.hosting)),
                         );
-                        if withdrawal.is_terminated() && adverts.tried() {
-                            if withdraws && !withdrawing.is_empty() && adverts.stand() {
-                                withdraws = false;
-                                withdrawal.set(withdraw(silo, withdrawing).fuse());
-                            } else {
-                                draining = None;
-                            }
+                        if adverts.tried() {
+                            draining = None;
                         }
                     }
                 }
@@ -2380,17 +2328,16 @@ macro_rules! flavor {
                             let header = frame.header;
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                             let continuation = frame.continuation.clone();
-                            let draining = self.reached.get(&header.interface).map(|reached| reached.draining);
                             let declining = receipt.awaited();
                             let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, receipt, attempt, passage)), None),
                                     (None, Kind::Send | Kind::Outcome | Kind::NoOutcome(_)) => {
-                                        let relaying: $task = Box::pin(relay(silo, from, frame, receipt, (attempt, draining), held.clone()));
+                                        let relaying: $task = Box::pin(relay(silo, from, frame, receipt, attempt, held.clone()));
                                         (Some(start(silo, relaying)), None)
                                     }
                                     (None, Kind::Call(_)) if attempt.again() => {
-                                        let relaying: $task = Box::pin(relay(silo, from, frame, receipt, (attempt, draining), held.clone()));
+                                        let relaying: $task = Box::pin(relay(silo, from, frame, receipt, attempt, held.clone()));
                                         (Some(start(silo, relaying)), None)
                                     }
                                     (
@@ -2444,8 +2391,8 @@ macro_rules! flavor {
                         }
                         Kind::Moved => {
                             let reached = self.reached.get(&frame.header.interface);
-                            if let (Some(reached), Some(holder)) = (reached, frame.peer) {
-                                let _spawner_full = (reached.relocate)(silo, from, frame.key, holder);
+                            if let (Some(relocate), Some(holder)) = (reached, frame.peer) {
+                                let _spawner_full = relocate(silo, from, frame.key, holder);
                             }
                             took(receipt);
                             return;

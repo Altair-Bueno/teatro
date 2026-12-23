@@ -438,6 +438,7 @@ impl World {
                 let settlement = match self.holder {
                     Some((THIS, _)) => Settlement::Placed,
                     Some((other, _)) => Settlement::Held(other),
+                    None if self.activator.draining => Settlement::Draining,
                     None => Settlement::Nowhere,
                 };
                 self.answers.push((question, settlement));

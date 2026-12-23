@@ -24,8 +24,10 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Release;
@@ -365,13 +367,13 @@ impl DirectoryMember for Member {
         interface: Fingerprint,
         version: u16,
         eligible: Eligible<Vec<u8>>,
-        lease: Duration,
+        hosting: Hosting,
     ) -> Result<(), NoReply> {
         self.ask(Advertise {
             interface,
             version,
             eligible,
-            lease,
+            hosting,
         })
         .await
     }
@@ -405,7 +407,7 @@ impl DirectoryMember for Member {
         interface: Fingerprint,
         version: u16,
         key: &[u8],
-    ) -> Result<Option<KitPeer>, NoReply> {
+    ) -> Result<Located<KitPeer>, NoReply> {
         self.ask(Locate::new(interface, version, key.to_vec()))
             .await
     }

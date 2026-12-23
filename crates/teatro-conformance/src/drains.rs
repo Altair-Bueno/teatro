@@ -32,12 +32,19 @@ use teatro::Pinned;
 use teatro::Stateless;
 use teatro::Worker;
 use teatro::runtime::Fingerprint;
+use teatro::system::Advertise;
+use teatro::system::Claim;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
+use teatro::system::Continuation;
+use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Kind as FrameKind;
 use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
+use teatro::system::Wanted;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -87,7 +94,9 @@ use super::Reported;
 use super::Role;
 use super::SaveGate;
 use super::Sense;
+use super::Sought;
 use super::SpawnGate;
+use super::THIRD;
 use super::TIGHT_SPAWNER;
 use super::Tight;
 use super::Total;
@@ -100,7 +109,9 @@ use super::ask;
 use super::claim_as;
 use super::claims_as;
 use super::count;
+use super::counter_key;
 use super::directory;
+use super::directory_as;
 use super::drain_fully;
 use super::draining_cluster;
 use super::eventually;
@@ -1166,10 +1177,9 @@ pub async fn grains_whose_turn_outlasts_a_drain_move_once_their_claim_lapsed<H: 
     drain_fully(&running).await;
 }
 
-/// A directory that stops answering once a drain withdrew what its silo
-/// advertised delays neither the end of the drain past its window, nor the
-/// fence of the turns that outlast it: one that ends after the claims lapsed
-/// gets no reply.
+/// A directory that stops answering once a silo told it of its drain delays
+/// neither the end of the drain past its window, nor the fence of the turns
+/// that outlast it: one that ends after the claims lapsed gets no reply.
 pub async fn drains_past_their_window_fence_without_their_directory<H: Harness>(
     binding: H::Binding,
 ) {
@@ -1181,11 +1191,11 @@ pub async fn drains_past_their_window_fence_without_their_directory<H: Harness>(
     let started = binding.now();
     let hanging = async {
         let counters = Fingerprint::interface::<CounterApi>();
-        let withdrawn = eventually(&binding, || async move {
-            directory(left, Advertises(RIGHT, counters)).await == Ok(false)
+        let told = eventually(&binding, || async move {
+            directory(left, Advertises(RIGHT, counters)).await == Ok(Some(Hosting::Draining))
         })
         .await;
-        assert!(withdrawn, "the drain withdrew nothing");
+        assert!(told, "the silo never told of its drain");
         assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
     };
     let (drained, ()) = join(running.drain(OUTLASTED), hanging).await;
@@ -1341,4 +1351,66 @@ pub async fn calls_into_for_a_retiring_grain_run_on_its_next_silo<H: Harness>(bi
     });
     assert!(reported.await, "the outcome never said that the call ran");
     assert_eq!(count(left, HELD).await, Ok(2), "the call did not run once");
+}
+
+/// The outcome a silo owes to a grain of an interface it does not route is
+/// kept while the last silo that hosted the grain drains, and reaches the
+/// grain on the silo that hosts it next: the silo has only the directory's
+/// word for the drain.
+pub async fn outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(Duration::from_millis(5))
+        .build();
+    let gates = (None, None, None, None);
+    let ((left, mut right, mut third), _running) =
+        watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
+    let client = Client::new(left);
+    let (interface, key) = (Fingerprint::interface::<DockApi>(), counter_key(740));
+    let claim = Claim::new(interface, key.clone(), ClaimNumber(1));
+    let claimed = directory_as(client, RIGHT, claim).await;
+    assert_eq!(claimed, Ok(Ok(())));
+    let mut asked = add_one(741, FrameKind::Send);
+    asked.continuation = Some(Continuation {
+        interface,
+        version: 1,
+        key: key.clone(),
+        message: Fingerprint::message::<Logged>(),
+        wanted: Wanted::Reply,
+        context: Vec::new(),
+    });
+    from_right(left, asked).await;
+    let Some(declined) = next_of::<H::Binding>(&mut right, FrameKind::Outcome).await else {
+        unreachable!("no outcome left");
+    };
+    let advertise = |hosting| Advertise {
+        interface,
+        version: 1,
+        eligible: Eligible::AnyKey,
+        hosting,
+    };
+    let drains = directory_as(client, RIGHT, advertise(Hosting::Draining)).await;
+    assert_eq!(drains, Ok(()));
+    let released = teatro::system::Release {
+        interface,
+        key: key.clone(),
+        number: ClaimNumber(1),
+    };
+    assert_eq!(directory_as(client, RIGHT, released).await, Ok(()));
+    let lapse = Err(Declined::Fenced(Duration::from_millis(1)));
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&declined, lapse);
+    let waited = eventually(&binding, || async {
+        matches!(directory(client, Sought(key.clone())).await, Ok(sought) if sought >= 3)
+    })
+    .await;
+    assert!(waited, "the outcome was given up during the drain");
+    let hosts = directory_as(client, THIRD, advertise(Hosting::Open)).await;
+    assert_eq!(hosts, Ok(()));
+    let arrived = pin!(next_of::<H::Binding>(&mut third, FrameKind::Outcome));
+    let patience = pin!(binding.sleep(RESPONSE_TIMEOUT));
+    let Either::Left((Some(taken), _)) = select(arrived, patience).await else {
+        unreachable!("the outcome never reached the next host");
+    };
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taken, Ok(()));
 }

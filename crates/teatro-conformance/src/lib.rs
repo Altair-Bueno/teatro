@@ -59,7 +59,6 @@ use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
-use teatro::InterfaceId;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalCallInto;
@@ -104,6 +103,7 @@ use teatro::system::Enlist;
 use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::Header;
+use teatro::system::Hosting;
 use teatro::system::Kind;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
@@ -111,6 +111,7 @@ use teatro::system::Load;
 use teatro::system::LocalSetTimer;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Receive;
@@ -201,6 +202,7 @@ use teatro_silo::TimerHosts;
 use teatro_silo::TimersConfig;
 use teatro_silo::Undeliverable;
 use teatro_silo::local;
+use teatro_silo::pick_advertiser;
 
 /// Runs the suite on a binding.
 pub trait Harness: 'static {
@@ -2809,7 +2811,7 @@ async fn refused_during_a_drain<H: Harness>(
     );
     let asked = last(right, GrainId::new(key)).await;
     let (drained, ()) = join(running.drain(DrainConfig::default()), async {
-        named_as_draining_beside(&binding, left).await;
+        drains_beside(&binding, left).await;
         drop(release);
     })
     .await;
@@ -2825,14 +2827,15 @@ async fn refused_during_a_drain<H: Harness>(
     );
 }
 
-/// Wait until the directory names [`RIGHT`] as draining, while [`LEFT`]
+/// Wait until [`RIGHT`] told the directory that it drains, while [`LEFT`]
 /// still hosts counters. Its activators were told of the drain before.
-async fn named_as_draining_beside<B: Binding>(binding: &B, client: Client<Kit<B>>) {
-    let named = eventually(binding, || async move {
-        draining_silo(client).await == Ok(Some(RIGHT))
+async fn drains_beside<B: Binding>(binding: &B, client: Client<Kit<B>>) {
+    let counters = Fingerprint::interface::<CounterApi>();
+    let told = eventually(binding, || async move {
+        directory(client, Advertises(RIGHT, counters)).await == Ok(Some(Hosting::Draining))
     })
     .await;
-    assert!(named, "the directory never named the silo as draining");
+    assert!(told, "the silo never told of its drain");
 }
 
 /// A drain during which a queued turn's save is refused reports the turns
@@ -3537,33 +3540,29 @@ pub enum Asked {
     /// To advertise any other interface.
     Advert,
     /// To advertise that the silo's counters drain.
+    CountersDraining,
+    /// To advertise that any other interface drains.
     Draining,
-    /// To withdraw the advertisement of the silo's counters.
-    CountersWithdrawal,
-    /// To withdraw any other advertisement.
+    /// To withdraw any advertisement.
     Withdrawal,
 }
 
 impl From<&Advertise<Vec<u8>>> for Asked {
     fn from(advert: &Advertise<Vec<u8>>) -> Self {
         let counters = advert.interface == Fingerprint::interface::<CounterApi>();
-        match (counters, advert.lease.is_zero()) {
-            (true, true) => Self::CountersWithdrawal,
-            (true, false) => Self::Counters,
-            (false, true) => Self::Withdrawal,
-            (false, false)
-                if advert.interface == Fingerprint::interface::<DrainingApi<CounterApi>>() =>
-            {
-                Self::Draining
-            }
-            (false, false) => Self::Advert,
+        match (advert.hosting, counters) {
+            (Hosting::Open, true) => Self::Counters,
+            (Hosting::Open, false) => Self::Advert,
+            (Hosting::Draining, true) => Self::CountersDraining,
+            (Hosting::Draining, false) => Self::Draining,
+            (Hosting::Withdrawn, _) => Self::Withdrawal,
         }
     }
 }
 
 /// Leave what the silo `0` asks as `1` unanswered from now on. From the
-/// first unanswered [`Asked::Draining`] on, the directory answers the silo
-/// nothing more, as if it had been sent a [`Hang`] then: it stops
+/// first unanswered [`Asked::CountersDraining`] on, the directory answers the
+/// silo nothing more, as if it had been sent a [`Hang`] then: it stops
 /// responding as the silo's drain starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HangFrom(pub KitPeer, pub Asked);
@@ -3616,13 +3615,13 @@ impl Message for Repeated {
     type Reply = usize;
 }
 
-/// Whether the silo `0` advertises the interface `1`.
+/// As what the silo `0` advertises the interface `1`, if it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Advertises(pub KitPeer, pub Fingerprint);
 
 impl Message for Advertises {
     const NAME: &'static str = "kit.claims.advertises";
-    type Reply = bool;
+    type Reply = Option<Hosting>;
 }
 
 /// How often the lease of the silo `0` was renewed since it last ended.
@@ -3700,8 +3699,8 @@ impl Message for Holder {
     type Reply = Option<KitPeer>;
 }
 
-/// How many times silos that found no host for the counter whose encoded
-/// key is `0` asked for one that drains.
+/// How many lookups of grains whose encoded key is `0` found no host, whether
+/// or not a silo drained that may have hosted them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sought(pub Vec<u8>);
 
@@ -3744,7 +3743,7 @@ struct KitLease {
 /// directory is next asked anything, [`Presences`] included.
 #[derive(Debug, Default, teatro::LocalDispatch, teatro::Dispatch)]
 pub struct KitClaims {
-    advertised: Vec<(Fingerprint, Eligible<Vec<u8>>, KitPeer, u16)>,
+    advertised: Vec<(KitPeer, Advertise<Vec<u8>>)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer, ClaimNumber)>,
     leases: Vec<KitLease>,
     hung: Vec<KitPeer>,
@@ -3760,7 +3759,7 @@ pub struct KitClaims {
     waiting: HashMap<(KitPeer, Fingerprint), Duration>,
     /// How often each silo asked again meanwhile.
     repeated: HashMap<KitPeer, usize>,
-    /// The counters looked up among the silos that drain.
+    /// The keys of the grains looked up that no silo hosted.
     sought: Vec<Vec<u8>>,
     down: bool,
     grace: Duration,
@@ -3795,23 +3794,19 @@ impl KitClaims {
             .map(|&(_, _, holder, _)| holder)
     }
 
-    fn locate(&self, interface: Fingerprint, version: u16, key: &[u8]) -> Option<KitPeer> {
+    fn locate(&self, interface: Fingerprint, version: u16, key: &[u8]) -> Located<KitPeer> {
         if let Some(holder) = self.holder(interface, key) {
-            return Some(holder);
+            return Located::At(holder);
         }
-        let eligible = || {
-            self.advertised.iter().filter(move |(at, eligible, _, _)| {
-                *at == interface
-                    && match eligible {
-                        Eligible::AnyKey => true,
-                        Eligible::Key(only) => only == key,
-                    }
-            })
-        };
-        eligible()
-            .find(|&&(_, _, _, at)| at >= version)
-            .or_else(|| eligible().next())
-            .map(|&(_, _, peer, _)| peer)
+        let covering = self.advertised.iter().filter(|(_, advert)| {
+            advert.interface == interface
+                && match &advert.eligible {
+                    Eligible::AnyKey => true,
+                    Eligible::Key(only) => only == key,
+                }
+        });
+        let advertisers = covering.map(|(peer, advert)| (advert.version, advert.hosting, *peer));
+        pick_advertiser(advertisers, version, 0)
     }
 }
 
@@ -3874,7 +3869,7 @@ impl KitClaims {
 
     fn drop_holdings(&mut self, peer: KitPeer) {
         self.claims.retain(|&(_, _, holder, _)| holder != peer);
-        self.advertised.retain(|&(_, _, at, _)| at != peer);
+        self.advertised.retain(|(at, _)| *at != peer);
     }
 
     fn expire(&mut self, now: Duration) {
@@ -3965,7 +3960,7 @@ impl KitClaims {
     /// `asked`.
     fn leave_unanswered(&mut self, asking: KitPeer, asked: Asked) {
         *self.unanswered.entry(asking).or_default() += 1;
-        if asked == Asked::Draining {
+        if asked == Asked::CountersDraining {
             self.hung.push(asking);
         }
     }
@@ -4087,11 +4082,13 @@ duplicate! {
                 return ready(Err(NoReply));
             }
             self.lease(asking);
-            self.advertised.retain(|(at, eligible, peer, _)| {
-                *at != advert.interface || *peer != asking || *eligible != advert.eligible
+            self.advertised.retain(|(peer, before)| {
+                !(before.interface == advert.interface
+                    && before.eligible == advert.eligible
+                    && *peer == asking)
             });
-            if !advert.lease.is_zero() {
-                self.advertised.push((advert.interface, advert.eligible, asking, advert.version));
+            if advert.hosting != Hosting::Withdrawn {
+                self.advertised.push((asking, advert));
             }
             ready(Ok(()))
         }
@@ -4140,16 +4137,16 @@ duplicate! {
             &mut self,
             locate: Locate<Vec<u8>, KitPeer>,
             cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> maybe_send {
+        ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> maybe_send {
             self.expire(cx.silo().binding().now());
             ready(if self.down {
                 Err(NoReply)
             } else {
-                let holder = self.locate(locate.interface, locate.version, &locate.key);
-                if locate.interface == Fingerprint::interface::<DrainingApi<CounterApi>>() {
+                let located = self.locate(locate.interface, locate.version, &locate.key);
+                if !matches!(located, Located::At(_)) {
                     self.sought.push(locate.key);
                 }
-                Ok(holder)
+                Ok(located)
             })
         }
     }
@@ -4267,12 +4264,13 @@ duplicate! {
             &mut self,
             Advertises(silo, interface): Advertises,
             _: &mut C,
-        ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
-            let advertises = self
+        ) -> impl Future<Output = Result<Option<Hosting>, NoReply>> maybe_send {
+            let advertised = self
                 .advertised
                 .iter()
-                .any(|(at, _, peer, _)| *at == interface && *peer == silo);
-            ready(Ok(advertises))
+                .find(|(peer, advert)| advert.interface == interface && *peer == silo)
+                .map(|(_, advert)| advert.hosting);
+            ready(Ok(advertised))
         }
     }
 
@@ -4521,7 +4519,7 @@ duplicate! {
             &mut self,
             msg: Locate<Vec<u8>, KitPeer>,
             cx: &mut C,
-        ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> maybe_send {
+        ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> maybe_send {
             let me = self.me;
             async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
         }
@@ -6038,7 +6036,7 @@ async fn advertised<B: Binding + SpawnLocal>(binding: &B, client: Client<Kit<B>>
 /// `interface`.
 async fn hosted<B: Binding>(client: Client<Kit<B>>, interface: Fingerprint, key: u32) -> bool {
     let locate = Locate::new(interface, 1, counter_key(key));
-    matches!(directory(client, locate).await, Ok(Some(_)))
+    matches!(directory(client, locate).await, Ok(Located::At(_)))
 }
 
 /// A call to a grain hosted only by another silo crosses to it, and the
@@ -8148,40 +8146,24 @@ pub async fn senders_fail_at_once_while_the_directory_does_not_answer<H: Harness
 /// holds.
 const CRASH_LEASE: Duration = Duration::from_millis(100);
 
-/// The interface a draining silo advertises in place of `I`, stated here as
-/// it is on the wire: the suite's directory plays a real one, which knows
-/// interfaces by their fingerprints alone.
-#[teatro::interface(
-    name = "_teatro.draining",
-    version = 1,
-    key = (),
-    placement = SiloOnly,
-    params = &[InterfaceId::of::<I>()],
-)]
-trait DrainingApi<I: GrainInterface> {}
-
-/// The silo the suite's directory names as draining, of those that hosted
-/// counters.
-async fn draining_silo<B: Binding>(client: Client<Kit<B>>) -> Result<Option<KitPeer>, CallError> {
-    let interface = Fingerprint::interface::<DrainingApi<CounterApi>>();
+/// What the suite's directory tells of a counter nothing holds.
+async fn hosts<B: Binding>(client: Client<Kit<B>>) -> Result<Located<KitPeer>, CallError> {
+    let interface = Fingerprint::interface::<CounterApi>();
     directory(client, Locate::new(interface, 1, counter_key(0))).await
 }
 
-/// Wait until the directory names [`RIGHT`] as draining, and no silo that
-/// may host counters.
-async fn named_as_draining<B: Binding>(binding: &B, client: Client<Kit<B>>) {
-    let named = eventually(binding, || async {
-        let interface = Fingerprint::interface::<CounterApi>();
-        let hosts = directory(client, Locate::new(interface, 1, counter_key(0))).await;
-        hosts == Ok(None) && draining_silo(client).await == Ok(Some(RIGHT))
+/// Wait until the directory tells that the silos that hosted counters drain.
+async fn told_of_a_drain<B: Binding>(binding: &B, client: Client<Kit<B>>) {
+    let told = eventually(binding, || async {
+        hosts(client).await == Ok(Located::Draining)
     })
     .await;
-    assert!(named, "the directory never named the silo as draining");
+    assert!(told, "the directory never told of the drain");
 }
 
 /// Once the directory forgot the only host of a grain, cut off from it for
 /// a whole lease, senders to that grain fail at once, whether the silo was
-/// `draining` as it was cut off or not. The directory names it as draining
+/// `draining` as it was cut off or not. The directory tells of a drain
 /// before that only when it was.
 async fn forgotten<H: Harness>(binding: H::Binding, draining: bool) {
     let config = ClusterConfig::builder()
@@ -8202,9 +8184,9 @@ async fn forgotten<H: Harness>(binding: H::Binding, draining: bool) {
     assert!(sent.is_ok(), "the message was refused");
     let crashing = async {
         if draining {
-            named_as_draining(&binding, left).await;
+            told_of_a_drain(&binding, left).await;
         } else {
-            assert_eq!(draining_silo(left).await, Ok(None));
+            assert_eq!(hosts(left).await, Ok(Located::At(RIGHT)));
         }
         assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
         let forgotten = eventually(&binding, || async {
@@ -8289,7 +8271,7 @@ pub async fn new_callers_of_a_draining_last_host_fail_only_at_the_deadline<H: Ha
     let grain = GrainId::<CounterApi>::new(76);
     let (((added, called), (posted, sent)), ()) = join(
         async {
-            named_as_draining(&binding, left).await;
+            told_of_a_drain(&binding, left).await;
             join(
                 timed(&binding, ask::<_, CounterApi, _>(left, 75, Add(1))),
                 timed(&binding, left.post_local(&grain, Add(1))),
@@ -8352,8 +8334,8 @@ fn last_host<H: Harness>(binding: H::Binding) -> LastHost<H::Binding> {
     }
 }
 
-/// Wait until a sender to each counter in `keys` found no host for it and
-/// asked for a silo that drains, from now on.
+/// Wait until a sender to each counter in `keys` found no host for it, from
+/// now on.
 async fn sought_again<B: Binding>(binding: &B, client: Client<Kit<B>>, keys: [u32; 2]) {
     let asked = async |key| directory(client, Sought(counter_key(key))).await.ok();
     let mut before = Vec::new();
@@ -8363,15 +8345,14 @@ async fn sought_again<B: Binding>(binding: &B, client: Client<Kit<B>>, keys: [u3
     for (key, before) in before {
         assert!(
             eventually(binding, || async { asked(key).await > before }).await,
-            "no sender to {key} asked for a silo that drains"
+            "no sender to {key} looked for a host"
         );
     }
 }
 
-/// What `sending` answers, started once the directory names [`RIGHT`] as
-/// draining. That silo leaves only once the senders to the counters `keys`
-/// asked whether one drains, and `then` runs once they asked again after
-/// it left.
+/// What `sending` answers, started once the directory tells that [`RIGHT`]
+/// drains. That silo leaves only once the senders to the counters `keys`
+/// found no host, and `then` runs once they looked again after it left.
 async fn outlive_a_drain<B: Binding + SpawnLocal, F: Future>(
     binding: &B,
     (left, right, running): Pair<B>,
@@ -8391,12 +8372,12 @@ async fn outlive_a_drain<B: Binding + SpawnLocal, F: Future>(
         let _scenario_gone = B::Channels::try_send(&leave, ());
     };
     let waiting = async {
-        named_as_draining(binding, left).await;
+        told_of_a_drain(binding, left).await;
         let watching = async {
             sought_again(binding, left, keys).await;
             drop(release);
             assert_eq!(B::Channels::recv(&mut left_it).await, Some(()));
-            assert_eq!(draining_silo(left).await, Ok(None));
+            assert_eq!(hosts(left).await, Ok(Located::Nowhere));
             sought_again(binding, left, keys).await;
             then().await;
         };
@@ -8519,17 +8500,9 @@ async fn declined_by_a_host_that_left<H: Harness>(
         (None, None, None, None),
     );
     let left = Client::new(silo);
-    let (interface, draining, key) = match role {
-        Role::Host => (
-            Fingerprint::interface::<MeterApi>(),
-            Fingerprint::interface::<DrainingApi<MeterApi>>(),
-            BUS + 1,
-        ),
-        Role::Remote => (
-            Fingerprint::interface::<CounterApi>(),
-            Fingerprint::interface::<DrainingApi<CounterApi>>(),
-            82,
-        ),
+    let (interface, key) = match role {
+        Role::Host => (Fingerprint::interface::<MeterApi>(), BUS + 1),
+        Role::Remote => (Fingerprint::interface::<CounterApi>(), 82),
     };
     let claim = Claim::new(interface, counter_key(key), ClaimNumber(1));
     let claimed = left
@@ -8547,16 +8520,12 @@ async fn declined_by_a_host_that_left<H: Harness>(
             Left::Nobody => {}
             Left::Drainer => {
                 let advert = Advertise {
-                    interface: draining,
+                    interface,
                     version: 1,
                     eligible: Eligible::AnyKey,
-                    lease: Duration::from_secs(60),
+                    hosting: Hosting::Draining,
                 };
-                let advertised = left
-                    .request_local(&GrainId::<KitClaimsApi>::new(GONE), advert)
-                    .await
-                    .ok();
-                assert_eq!(reply(advertised).await, Ok(()));
+                assert_eq!(directory_as(left, GONE, advert).await, Ok(()));
             }
             Left::Silence => assert_eq!(directory(left, Outage(true)).await, Ok(())),
         }
@@ -8676,7 +8645,7 @@ pub async fn hosts_not_advertised_yet_take_the_grains_they_may_host<H: Harness>(
         interface: Fingerprint::interface::<CounterApi>(),
         version: 1,
         eligible: Eligible::AnyKey,
-        lease: Duration::ZERO,
+        hosting: Hosting::Withdrawn,
     };
     assert_eq!(directory(left, withdraw).await, Ok(()));
     assert_eq!(ask::<_, CounterApi, _>(left, 83, Add(1)).await, Ok(1));
@@ -9999,7 +9968,7 @@ pub async fn timers_armed_as_their_silo_drains_fire_once<H: Harness>(binding: H:
     let (left, right) = (Client::new(left), Client::new(right));
     let reminders = Fingerprint::interface::<CounterReminders>();
     let taking_over = eventually(&binding, || async {
-        directory(left, Advertises(LEFT, reminders)).await == Ok(true)
+        directory(left, Advertises(LEFT, reminders)).await == Ok(Some(Hosting::Open))
     })
     .await;
     assert!(taking_over, "the other silo never advertised its reminders");
@@ -10850,7 +10819,7 @@ async fn handing_over<H: Harness>(
         StreamApi::<Ticks>::VERSION,
         counter_key(21),
     );
-    assert_eq!(directory(left, stream).await, Ok(Some(LEFT)));
+    assert_eq!(directory(left, stream).await, Ok(Located::At(LEFT)));
     (left, right, plan, crossed)
 }
 
@@ -10941,9 +10910,9 @@ pub async fn items_for_unknown_subscribers_are_given_up_after_every_attempt<H: H
     assert_eq!(count(right, 61).await, Ok(0));
 }
 
-/// A drained silo withdraws its advertisements, so the directory places
-/// no more grains on it.
-pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H::Binding) {
+/// The directory places no more grains on a drained silo, nor tells of its
+/// drain any longer.
+pub async fn drained_silos_are_named_no_more<H: Harness>(binding: H::Binding) {
     let (left, _right, running) = draining_cluster::<H>(
         binding.clone(),
         Role::Remote,
@@ -10954,16 +10923,13 @@ pub async fn drained_silos_withdraw_their_advertisements<H: Harness>(binding: H:
     let left = Client::new(left);
     advertised(&binding, left).await;
     drain_fully(&running).await;
-    let interface = Fingerprint::interface::<CounterApi>();
-    let located = directory(left, Locate::new(interface, 1, counter_key(0))).await;
-    assert_eq!(located, Ok(None));
+    assert_eq!(hosts(left).await, Ok(Located::Nowhere));
 }
 
-/// A draining silo whose advertisements the directory did not withdraw as
-/// the drain started, because it did not answer, withdraws them once the
-/// directory answers again, while its grains still retire: the directory
-/// stops naming it for grains well before the drain ends.
-pub async fn draining_silos_withdraw_their_advertisements_once_the_directory_answers<H: Harness>(
+/// A silo that starts to drain while the directory does not answer says so
+/// once it answers again, while its grains still retire: the directory stops
+/// naming it for grains well before the drain ends, and tells of the drain.
+pub async fn drains_begun_during_a_directory_outage_show_once_it_answers<H: Harness>(
     binding: H::Binding,
 ) {
     let config = ClusterConfig::builder()
@@ -10982,24 +10948,13 @@ pub async fn draining_silos_withdraw_their_advertisements_once_the_directory_ans
     let grain = GrainId::<CounterApi>::new(key);
     assert!(right.post_local(&grain, busy).await.is_ok());
     assert_eq!(directory(left, Outage(true)).await, Ok(()));
-    let interface = Fingerprint::interface::<CounterApi>();
-    let elsewhere = counter_key(key + 1);
-    let (withdrawn, ()) = join(
-        async {
-            binding.sleep(RETIRING).await;
-            assert_eq!(directory(left, Outage(false)).await, Ok(()));
-            eventually(&binding, || async {
-                directory(left, Locate::new(interface, 1, elsewhere.clone())).await == Ok(None)
-            })
-            .await
-        },
-        drain_fully(&running),
-    )
-    .await;
-    assert!(
-        withdrawn,
-        "the draining silo was named for grains until its drain ended"
-    );
+    let showing = async {
+        binding.sleep(RETIRING).await;
+        assert_eq!(hosts(left).await, Err(CallError::NoReply));
+        assert_eq!(directory(left, Outage(false)).await, Ok(()));
+        told_of_a_drain(&binding, left).await;
+    };
+    join(showing, drain_fully(&running)).await;
 }
 
 /// How long the lease of the silos of
@@ -11065,7 +11020,8 @@ pub async fn drains_during_a_directory_outage_leave_once_it_answers<H: Harness>(
     let interface = Fingerprint::interface::<CounterApi>();
     let left_it = eventually(&binding, || async {
         directory(left, Leases).await == Ok(1)
-            && directory(left, Locate::new(interface, 1, counter_key(key))).await == Ok(Some(LEFT))
+            && directory(left, Locate::new(interface, 1, counter_key(key))).await
+                == Ok(Located::At(LEFT))
     })
     .await;
     assert!(
@@ -11177,7 +11133,7 @@ pub async fn draining_silos_whose_directory_hangs_fence_in_time<H: Harness>(bind
     assert_eq!(count(right, NEAR).await, Ok(0));
     let held = held_turn(&binding, right, &mut entering).await;
     assert_eq!(
-        directory(left, HangFrom(RIGHT, Asked::Draining)).await,
+        directory(left, HangFrom(RIGHT, Asked::CountersDraining)).await,
         Ok(())
     );
     assert_eq!(
@@ -11204,7 +11160,7 @@ pub async fn drains_past_their_window_stop_asking_a_directory_that_hangs<H: Harn
     let left = Client::new(left);
     let _held = held_turn(&binding, Client::new(right), &mut entering).await;
     assert_eq!(
-        directory(left, HangFrom(RIGHT, Asked::Draining)).await,
+        directory(left, HangFrom(RIGHT, Asked::CountersDraining)).await,
         Ok(())
     );
     let window = RESPONSE_TIMEOUT / 10;
@@ -11219,11 +11175,11 @@ pub async fn drains_past_their_window_stop_asking_a_directory_that_hangs<H: Harn
     );
 }
 
-/// A draining silo whose directory answers its renewals, but not all of its
-/// withdrawals, keeps its lease and is not fenced: a turn its grain runs is
-/// answered after more renewals, `renew_every` apart, than its claims would
-/// have lasted without one.
-pub async fn draining_silos_renew_their_lease_while_withdrawals_hang<H: Harness>(
+/// A draining silo whose directory answers its renewals, but not all that it
+/// advertises of its drain, keeps its lease and is not fenced: a turn its grain
+/// runs is answered after more renewals, `renew_every` apart, than its claims
+/// would have lasted without one.
+pub async fn draining_silos_renew_their_lease_while_the_word_of_it_hangs<H: Harness>(
     binding: H::Binding,
 ) {
     let renew_every = RESPONSE_TIMEOUT / 50;
@@ -11232,15 +11188,15 @@ pub async fn draining_silos_renew_their_lease_while_withdrawals_hang<H: Harness>
     let left = Client::new(left);
     let held = held_turn(&binding, Client::new(right), &mut entering).await;
     assert_eq!(
-        directory(left, HangFrom(RIGHT, Asked::Withdrawal)).await,
+        directory(left, HangFrom(RIGHT, Asked::Draining)).await,
         Ok(())
     );
     while_draining(&running, async {
-        let withdrawing = eventually(&binding, || async {
-            directory(left, Unanswered(RIGHT)).await == Ok(1)
+        let telling = eventually(&binding, || async {
+            matches!(directory(left, Unanswered(RIGHT)).await, Ok(hanging) if hanging > 0)
         })
         .await;
-        assert!(withdrawing, "the silo never withdrew an advertisement");
+        assert!(telling, "the silo never told of its drain");
         let before = directory(left, Renewals(RIGHT)).await.unwrap_or_default();
         let kept = eventually(&binding, || async {
             matches!(directory(left, Renewals(RIGHT)).await, Ok(now) if now >= before + 13)
@@ -11357,22 +11313,22 @@ pub async fn silos_whose_lease_lapsed_are_found_again_at_once<H: Harness>(bindin
     assert_eq!(directory(left, Repeated(RIGHT)).await, Ok(0));
 }
 
-/// A drain tries the withdrawals once, and does not wait for another try
-/// when one goes unanswered.
-pub async fn drains_return_while_withdrawals_hang<H: Harness>(binding: H::Binding) {
+/// A drain waits until the silo tried once to tell the directory of it, and
+/// not for another try when that goes unanswered.
+pub async fn drains_return_while_the_word_of_them_hangs<H: Harness>(binding: H::Binding) {
     let renew_every = RESPONSE_TIMEOUT / 50;
     let ((left, _right, running), _gated) =
         leased_cluster::<H>(&binding, renew_every * 10, renew_every).await;
     let left = Client::new(left);
     assert_eq!(
-        directory(left, HangFrom(RIGHT, Asked::CountersWithdrawal)).await,
+        directory(left, HangFrom(RIGHT, Asked::Draining)).await,
         Ok(())
     );
     let drain = pin!(running.drain(DrainConfig::default()));
     let limit = pin!(binding.sleep(RESPONSE_TIMEOUT * 5));
     assert!(
         matches!(select(drain, limit).await, Either::Left(_)),
-        "the drain waited for every withdrawal"
+        "the drain waited for every answer"
     );
     assert!(matches!(directory(left, Unanswered(RIGHT)).await, Ok(hung) if hung > 0));
 }
@@ -12717,7 +12673,7 @@ pub async fn drains_report_deferred_turns_saved_after_the_claims_lapsed<H: Harne
         "the fenced activation never saved its deferred turn"
     );
     let (drained, ()) = join(running.drain(DrainConfig::default()), async {
-        named_as_draining_beside(&binding, left).await;
+        drains_beside(&binding, left).await;
         drop(release);
     })
     .await;
@@ -13249,7 +13205,7 @@ pub async fn capabilities_are_never_advertised<H: Harness>(binding: H::Binding) 
         Fingerprint::interface::<PoolApi>(),
     ] {
         let located = directory(left, Locate::new(interface, 1, counter_key(BUS))).await;
-        assert_eq!(located, Ok(None));
+        assert_eq!(located, Ok(Located::Nowhere));
     }
 }
 
@@ -15317,9 +15273,9 @@ macro_rules! conformance_tests {
             drains_of_the_last_host_give_parked_messages_up_together,
             stale_locations_are_forwarded,
             calls_leave_a_hung_holder_once_its_location_lapsed,
-            drained_silos_withdraw_their_advertisements,
+            drained_silos_are_named_no_more,
             drains_during_a_directory_outage_leave_once_it_answers,
-            draining_silos_withdraw_their_advertisements_once_the_directory_answers,
+            drains_begun_during_a_directory_outage_show_once_it_answers,
             drains_past_their_window_still_leave_the_directory,
             silos_that_lose_their_lease_fence_their_grains,
             silos_whose_lease_lapsed_fence_at_once,
@@ -15330,12 +15286,12 @@ macro_rules! conformance_tests {
             silos_whose_renewals_hang_fence_in_time,
             draining_silos_whose_directory_hangs_fence_in_time,
             drains_past_their_window_stop_asking_a_directory_that_hangs,
-            draining_silos_renew_their_lease_while_withdrawals_hang,
+            draining_silos_renew_their_lease_while_the_word_of_it_hangs,
             silos_renewing_as_their_lease_ends_serve_again,
             silos_renew_their_lease_while_advertisements_hang,
             draining_silos_renew_their_lease_while_advertisements_hang,
             silos_whose_lease_lapsed_are_found_again_at_once,
-            drains_return_while_withdrawals_hang,
+            drains_return_while_the_word_of_them_hangs,
             fenced_silos_serve_nothing_more,
             fenced_silos_claim_again_before_following_closed_activations,
             fenced_activations_hand_their_queued_requests_on,
@@ -15621,6 +15577,7 @@ macro_rules! conformance_tests {
             drains_are_cut_short_by_messages_no_silo_takes,
             drains_are_cut_short_by_calls_no_silo_takes,
             calls_into_for_a_retiring_grain_run_on_its_next_silo,
+            outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain,
         );
         $crate::conformance_tests!(@elsewhere $harness;
             silos_pinning_a_grain_reach_those_pinned_elsewhere,

@@ -320,7 +320,7 @@ macro_rules! delivery {
             use futures_util::TryFutureExt as _;
             use futures_util::future::{Either, select};
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
-            use teatro::system::{Frame, Header, Kind, Receive, Refused, Retry, Transmit};
+            use teatro::system::{Frame, Header, Kind, Located, Receive, Refused, Retry, Transmit};
             use teatro::{CallError, GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
@@ -1967,8 +1967,10 @@ macro_rules! delivery {
                 })
                 .await
                 .map_err(|_| Loss::Unreachable)?;
-                let located = Awaiting::<S, Option<PeerOf<S>>>::ending(silo, receiver, ends).reply().await;
-                let holder = located.map_err(|_| Loss::Unreachable)?.ok_or(Loss::Unserved)?;
+                let located = Awaiting::<S, Located<PeerOf<S>>>::ending(silo, receiver, ends).reply().await;
+                let Located::At(holder) = located.map_err(|_| Loss::Unreachable)? else {
+                    return Err(Loss::Unserved);
+                };
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let to = (interface, version, Fingerprint::message::<M>());
                 if holder == me {

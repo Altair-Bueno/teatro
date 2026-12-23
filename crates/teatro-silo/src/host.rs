@@ -827,17 +827,10 @@ pub struct Boot<S: Silo> {
 /// Tells the activator of one interface that the peer given first found
 /// that the grain whose encoded key is given lives on the peer given last,
 /// from a task, which decodes the key; `false` when the silo's spawner had no
-/// room for the task, or there is no activator.
+/// room for the task, or there is no activator. The silo's ingress has one for
+/// each interface whose grains the silo reaches through an activator, whether
+/// it hosts them or not.
 pub(crate) type Relocate<S> = fn(&'static S, PeerOf<S>, BufferOf<S>, PeerOf<S>) -> bool;
-
-/// What the silo's ingress knows of an interface whose grains the silo
-/// reaches through an activator, whether it hosts them or not.
-pub(crate) struct Reached<S: Silo> {
-    /// The interface a silo that may have hosted its grains advertises
-    /// while it drains.
-    pub(crate) draining: Fingerprint,
-    pub(crate) relocate: Relocate<S>,
-}
 
 /// Tells the activator of one interface how the silo's lease stands: the
 /// silo may no longer hold its claims, so its activations stop serving
@@ -847,7 +840,7 @@ pub(crate) type Fence<S> = fn(&'static S, Standing);
 /// What a silo's hosts registered for its network, whatever order the silo
 /// built them in.
 pub(crate) struct Hooks<S: Silo> {
-    pub(crate) reached: Vec<(Fingerprint, Reached<S>)>,
+    pub(crate) reached: Vec<(Fingerprint, Relocate<S>)>,
     pub(crate) fences: Vec<Fence<S>>,
     pub(crate) served: Vec<Served<S>>,
 }
@@ -960,8 +953,8 @@ impl<S: Silo> Boot<S> {
     }
 
     /// Reach grains of `interface` as `reached` says.
-    pub(crate) fn reach(&mut self, interface: Fingerprint, reached: Reached<S>) {
-        self.hooks.reached.push((interface, reached));
+    pub(crate) fn reach(&mut self, interface: Fingerprint, relocate: Relocate<S>) {
+        self.hooks.reached.push((interface, relocate));
     }
 
     /// Tell `fence` how the silo's lease stands when it is fenced, and when
@@ -1389,10 +1382,11 @@ impl<S: Silo> Running<S> {
     /// response timeout, and the drain is then cut short.
     ///
     /// Pinned and stateless grains keep running, so that the last saves
-    /// reach their stores. A silo in a cluster withdraws its advertisements
-    /// as the drain starts, keeps renewing its lease while activations
-    /// retire, replies leave and pinned grains catch up, and ends the lease
-    /// after that, so other silos
+    /// reach their stores. A silo in a cluster tells its directory as the
+    /// drain starts that it [drains](teatro::system::Hosting::Draining), so
+    /// that it gets no more grains and their senders wait for another silo. It
+    /// keeps renewing its lease while activations retire, replies leave and
+    /// pinned grains catch up, and ends the lease after that, so other silos
     /// may take its grains at once. Draining again waits for the same
     /// activations, those still handing on what they never ran included, and
     /// anew for pinned and stateless grains, but not for the messages that an

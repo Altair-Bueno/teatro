@@ -29,6 +29,7 @@ use teatro::system::Claim;
 use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
@@ -42,7 +43,6 @@ use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
-use crate::cluster::DrainingApi;
 use crate::cluster::PeerOf;
 use crate::cluster::encode;
 use crate::config::Locating;
@@ -782,9 +782,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Act on the directory's answer about the stateless grain `key`, other
     /// than that another silo hosts it, once this silo began to drain: each
-    /// message of those `parked` gets an activation here. That no silo hosts
-    /// the grain is remembered like any location, while an answer that names
-    /// this silo may precede the withdrawal of its advertisements.
+    /// message of those `parked` gets an activation here. That no silo takes
+    /// the grain, be it that only silos that drain hosted it, is remembered
+    /// like any location, while an answer that names this silo may precede
+    /// the advertisement that tells of its drain.
     fn keep(
         &mut self,
         silo: &'static S,
@@ -792,7 +793,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         parked: Vec<Resolver<I, S, Q>>,
         settlement: &Settlement<PeerOf<S>>,
     ) -> Plan<I, S, Q> {
-        if *settlement == Settlement::Nowhere
+        if matches!(settlement, Settlement::Nowhere | Settlement::Draining)
             && let Some(network) = silo.network()
         {
             self.remember(key.clone(), network.me.clone(), silo.binding().now());
@@ -1282,8 +1283,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// began, as a draining silo claims nothing, so no newer claim exists that
     /// the release could remove; and a release removes only claims of the
     /// silo that asks, never another's. It does so once per lookup, since the
-    /// directory may also name this silo for an advertisement it did not
-    /// withdraw yet. Outside a drain a lost release needs nothing: the silo is
+    /// directory may also name this silo for an advertisement made before the
+    /// drain, which the one that says that it drains did not replace yet.
+    /// Outside a drain a lost release needs nothing: the silo is
     /// sent the grain's messages and claims it again.
     fn settle_draining(
         &mut self,
@@ -1670,10 +1672,11 @@ fn claimed<S: Silo>(silo: &'static S, outcome: Result<Reply, NoReply>) -> Settle
 
 /// What the directory's reply to a lookup means for this silo.
 fn located<S: Silo>(silo: &'static S, outcome: Result<Reply, NoReply>) -> Settlement<PeerOf<S>> {
-    match outcome.and_then(downcast::<Option<PeerOf<S>>>) {
-        Ok(Some(peer)) if is_me(silo, &peer) => Settlement::Placed,
-        Ok(Some(peer)) => Settlement::Held(peer),
-        Ok(None) => Settlement::Nowhere,
+    match outcome.and_then(downcast::<Located<PeerOf<S>>>) {
+        Ok(Located::At(peer)) if is_me(silo, &peer) => Settlement::Placed,
+        Ok(Located::At(peer)) => Settlement::Held(peer),
+        Ok(Located::Draining) => Settlement::Draining,
+        Ok(Located::Nowhere) => Settlement::Nowhere,
         Err(NoReply) => Settlement::Failed,
     }
 }
@@ -1687,24 +1690,6 @@ fn answered(received: Option<Result<Reply, CallError>>) -> Result<Reply, NoReply
 /// Asks the directory where the grain of `I` under the encoded `key` lives.
 const fn lookup<I: GrainInterface, S: Silo>(key: BufferOf<S>) -> Locate<BufferOf<S>, PeerOf<S>> {
     Locate::new(Fingerprint::interface::<I>(), I::VERSION, key)
-}
-
-/// Asks the directory for a draining silo that may have hosted the grain of
-/// `I` under the encoded `key`.
-const fn lookup_draining<I: GrainInterface, S: Silo>(
-    key: BufferOf<S>,
-) -> Locate<BufferOf<S>, PeerOf<S>> {
-    Locate::new(Fingerprint::interface::<DrainingApi<I>>(), I::VERSION, key)
-}
-
-/// What the directory's reply to a lookup under [`DrainingApi`] means for a
-/// grain it named no silo for.
-fn draining<S: Silo>(outcome: Result<Reply, NoReply>) -> Settlement<PeerOf<S>> {
-    match outcome.and_then(downcast::<Option<PeerOf<S>>>) {
-        Ok(Some(_)) => Settlement::Draining,
-        Ok(None) => Settlement::Nowhere,
-        Err(NoReply) => Settlement::Failed,
-    }
 }
 
 /// The encoded key of `key`, as the directory knows it.
@@ -1781,16 +1766,14 @@ macro_rules! dispatch {
 
         /// Wait for the directory's reply on `answer`, and tell the
         /// activator of `I` what it means for `key`, as `settle` reads it,
-        /// in a [`Settled`] message, naming the `question` it answers. When it
-        /// names no silo, the directory is asked `drains` first, if given, to
-        /// learn whether one drains. A reply that is not there by `by`, if
-        /// given, is waited for no more.
+        /// in a [`Settled`] message, naming the `question` it answers. A reply
+        /// that is not there by `by`, if given, is waited for no more.
         async fn settle_answer<I, S, Q>(
             silo: &'static S,
             key: I::Key,
             mut answer: crate::host::ReplyReceiver<S>,
             settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
-            (question, drains, by): (Question, Option<Locate<BufferOf<S>, PeerOf<S>>>, Option<Duration>),
+            (question, by): (Question, Option<Duration>),
         ) where
             I: GrainInterface<Key: Hash>,
             Q: 'static,
@@ -1806,13 +1789,7 @@ macro_rules! dispatch {
                 }
                 None => ChannelsOf::<S>::recv(&mut answer).await,
             };
-            let mut settlement = settle(silo, answered(reply));
-            if settlement == Settlement::Nowhere
-                && let Some(drains) = drains
-            {
-                let mut answer = to_directory::<S, _>(silo, drains, None).await;
-                settlement = draining::<S>(answered(ChannelsOf::<S>::recv(&mut answer).await));
-            }
+            let settlement = settle(silo, answered(reply));
             let settled = Settled::<I, S> { key, settlement, question };
             let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
                 return;
@@ -1830,8 +1807,7 @@ macro_rules! dispatch {
 
         /// Ask the directory with `msg`, its reply becoming a [`Settled`]
         /// message to the activator of `I` through `settle`, from a task
-        /// handed to the silo's spawner once it has room for it. That task
-        /// asks `drains`, if given, when the reply names no silo.
+        /// handed to the silo's spawner once it has room for it.
         #[cfg_attr(feature = "tracing", tracing::instrument(
             target = "teatro::cluster",
             level = "debug",
@@ -1844,7 +1820,7 @@ macro_rules! dispatch {
             key: I::Key,
             msg: M,
             settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
-            (question, drains, by): (Question, Option<Locate<BufferOf<S>, PeerOf<S>>>, Option<Duration>),
+            (question, by): (Question, Option<Duration>),
         ) where
             I: GrainInterface<Key: Hash>,
             Q: 'static,
@@ -1859,7 +1835,7 @@ macro_rules! dispatch {
                 return;
             }
             let answer = to_directory::<S, M>(silo, msg, by).await;
-            let settling = settle_answer::<I, S, Q>(silo, key, answer, settle, (question, drains, by));
+            let settling = settle_answer::<I, S, Q>(silo, key, answer, settle, (question, by));
             spawn_waiting::<S>(silo, boxed(Box::pin(settling))).await;
         }
 
@@ -1927,7 +1903,7 @@ macro_rules! dispatch {
             let handing = async move {
                 let _answered = ChannelsOf::<S>::recv(&mut released).await;
                 let answer = to_directory::<S, _>(silo, locate, None).await;
-                settle_answer::<I, S, Q>(silo, key, answer, located::<S>, (question, None, None)).await;
+                settle_answer::<I, S, Q>(silo, key, answer, located::<S>, (question, None)).await;
             };
             spawn_waiting::<S>(silo, boxed(Box::pin(handing))).await;
         }
@@ -2125,7 +2101,7 @@ macro_rules! dispatch {
                             claim,
                         ),
                         claimed::<S>,
-                        (Question::Claim(claim), None, None),
+                        (Question::Claim(claim), None),
                     )))),
                     None => {
                         this.slots.remove(&key);
@@ -2136,9 +2112,9 @@ macro_rules! dispatch {
                     Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, Q, _>(
                         silo,
                         key,
-                        lookup::<I, S>(encoded.clone()),
+                        lookup::<I, S>(encoded),
                         located::<S>,
-                        (question, (!this.draining).then(|| lookup_draining::<I, S>(encoded)), None),
+                        (question, None),
                     )))),
                     None => {
                         this.slots.remove(&key);
@@ -2152,7 +2128,7 @@ macro_rules! dispatch {
                             key.clone(),
                             lookup::<I, S>(encoded),
                             located::<S>,
-                            (question, None, Some(by)),
+                            (question, Some(by)),
                         )))
                     });
                     if asking.is_none() {
@@ -2254,7 +2230,6 @@ mod local_flavor {
     use super::Infallible;
     use super::LocalHandle;
     use super::LocalTask;
-    use super::Locate;
     use super::Message;
     use super::NoReply;
     use super::PeerOf;
@@ -2276,11 +2251,9 @@ mod local_flavor {
     use super::Vec;
     use super::answered;
     use super::claimed;
-    use super::draining;
     use super::encoded_key;
     use super::located;
     use super::lookup;
-    use super::lookup_draining;
     use super::vec;
     use crate::binding::Channels as _;
 
@@ -2311,7 +2284,6 @@ mod shared_flavor {
     use super::Hash;
     use super::Holds;
     use super::Infallible;
-    use super::Locate;
     use super::Mail;
     use super::Mailbox;
     use super::Message;
@@ -2337,11 +2309,9 @@ mod shared_flavor {
     use super::Vec;
     use super::answered;
     use super::claimed;
-    use super::draining;
     use super::encoded_key;
     use super::located;
     use super::lookup;
-    use super::lookup_draining;
     use super::vec;
     use crate::binding::Channels as _;
 

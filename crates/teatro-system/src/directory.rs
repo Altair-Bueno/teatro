@@ -154,27 +154,46 @@ impl Message for Leave {
     type Reply = ();
 }
 
-/// Announce that this silo may host `eligible` grains of `interface` at
-/// `version`, for `lease`. The silo advertises again with every [`Renew`];
-/// a zero lease withdraws the advertisement.
+/// Announce how this silo stands to the `eligible` grains of `interface`,
+/// which it was built with at `version`. An advertisement replaces the one the
+/// silo made before for the same interface and the same
+/// [`eligible`](Self::eligible) keys, and the silo makes it again with every
+/// [`Renew`].
 ///
-/// A silo whose lease lapsed gets no reply to an advertisement, nor to a
-/// withdrawal, whichever directory it asks: only a [`Renew`] grants it
-/// another lease, and so only its answer tells of one.
+/// A silo that drains so says in one write that it takes no more of these
+/// grains and that their senders should wait for the next host. For authors of
+/// directories: no [`Locate`] may find neither the advertisement replaced nor
+/// the one replacing it, as its sender would give up in mid-drain.
+///
+/// A silo whose lease lapsed gets no reply to an advertisement, whatever it
+/// says, and whichever directory it asks: only a [`Renew`] grants it another
+/// lease, and so only its answer tells of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advertise<B> {
     /// Interface the silo registered.
     pub interface: Fingerprint,
     /// Version of that interface the silo was built with.
     pub version: u16,
-    /// Which keys the silo may host.
+    /// Which keys the advertisement covers.
     pub eligible: Eligible<B>,
-    /// Zero withdraws the advertisement. Otherwise a directory keeps it for
-    /// this long without renewal, or for as long as the silo's own lease
-    /// holds, as those shipped with teatro do. Either way it holds while the
-    /// silo renews its lease and advertises again, and goes once that lease
-    /// ended.
-    pub lease: Duration,
+    /// Whether the silo takes these grains. A directory keeps the advertisement
+    /// while the silo renews its lease and advertises again, and drops it once
+    /// that lease ended.
+    pub hosting: Hosting,
+}
+
+/// Whether a silo takes the grains it [advertises](Advertise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Hosting {
+    /// It may host them.
+    Open,
+    /// It drains: it may have hosted them, and takes them no more. Until it
+    /// left the directory, senders of a grain that no other silo hosts wait
+    /// for one.
+    Draining,
+    /// It has nothing to do with them any more: the advertisement goes.
+    Withdrawn,
 }
 
 impl<B: 'static> Message for Advertise<B> {
@@ -278,10 +297,15 @@ impl<B: 'static> Message for Release<B> {
 }
 
 /// Where should a message to grain `key` of `interface` go? The reply is
-/// the silo holding its activation, or else one chosen among the silos
-/// advertising it, preferring those at `version` or above; `None` when no
-/// silo may host it. How to choose is the backend's policy: random,
-/// hashed, closest to the caller or least loaded.
+/// [`Located::At`] the silo holding its activation, or else one chosen among
+/// those advertising it as [`Hosting::Open`], preferring those at `version` or
+/// above. How to choose is the backend's policy: random, hashed, closest to
+/// the caller or least loaded. When there is none either, the reply tells
+/// whether a silo advertises the grain as [`Hosting::Draining`].
+///
+/// For authors of directories: answer from one snapshot of the claims and the
+/// advertisements, or a silo that starts to drain meanwhile may be seen
+/// neither as a host nor as draining.
 pub struct Locate<B, P> {
     /// Interface of the grain.
     pub interface: Fingerprint,
@@ -317,7 +341,20 @@ impl<B, P> Locate<B, P> {
 
 impl<B: 'static, P: 'static> Message for Locate<B, P> {
     const NAME: &'static str = "_teatro.directory.locate";
-    type Reply = Option<P>;
+    type Reply = Located<P>;
+}
+
+/// Where a grain lives, as a directory answers a [`Locate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Located<P> {
+    /// The silo `P` holds it, or may host it.
+    At(P),
+    /// No silo holds it or may host it, but one that may have hosted it
+    /// drains, and did not leave the directory yet.
+    Draining,
+    /// No silo holds it, may host it, or drains after it may have.
+    Nowhere,
 }
 
 /// A silo joining or leaving the cluster.
