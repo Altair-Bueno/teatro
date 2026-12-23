@@ -32,6 +32,7 @@ use teatro::Outcome;
 use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Enlist;
+use teatro::system::Fate;
 use teatro::system::Kind;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
@@ -61,6 +62,7 @@ use teatro_silo::local;
 use super::Add;
 use super::CounterApi;
 use super::FENCED;
+use super::Get;
 use super::HELD;
 use super::Hang;
 use super::Harness;
@@ -71,6 +73,7 @@ use super::LastReport;
 use super::Listen;
 use super::Mishap;
 use super::NEVER_RECEIVED;
+use super::NobodyApi;
 use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
@@ -80,6 +83,7 @@ use super::SpawnGate;
 use super::Steer;
 use super::Survey;
 use super::THIRD;
+use super::TIGHT_SPAWNER;
 use super::Tallied;
 use super::TallyApi;
 use super::TickCounters;
@@ -87,6 +91,7 @@ use super::TickLayout;
 use super::Ticks;
 use super::Tight;
 use super::Tuning;
+use super::UNCLAIMED;
 use super::UNDECODABLE;
 use super::UNSERVED;
 use super::UNWRITABLE;
@@ -94,18 +99,24 @@ use super::add_one;
 use super::advertised;
 use super::ask;
 use super::calling;
+use super::claim_as;
 use super::cluster;
 use super::count;
 use super::directory;
+use super::ended_within;
 use super::eventually;
 use super::from_right;
 use super::handing_over;
 use super::hold_the_spawner;
+use super::in_time;
 use super::located_on_right;
+use super::raw;
 use super::reply_to;
+use super::spawn_gate;
 use super::spawned_at_once;
 use super::steered_cluster;
 use super::tick;
+use super::watched_holding;
 use super::watched_with;
 
 /// How many tasks a [`Narrow`] binding queues.
@@ -658,6 +669,8 @@ pub async fn drains_return_although_the_executor_is_gone<H: Harness>(binding: H:
 pub struct Shutting<B: Binding> {
     inner: B,
     open: Sender<B, ()>,
+    /// Hears of each task it did not take.
+    turned_away: Sender<B, ()>,
 }
 
 impl<B: Binding + Clone> Clone for Shutting<B> {
@@ -665,6 +678,7 @@ impl<B: Binding + Clone> Clone for Shutting<B> {
         Self {
             inner: self.inner.clone(),
             open: self.open.clone(),
+            turned_away: self.turned_away.clone(),
         }
     }
 }
@@ -676,10 +690,17 @@ impl<B: Binding> fmt::Debug for Shutting<B> {
 }
 
 impl<B: Binding> Shutting<B> {
-    /// `inner`, and what ends its room once dropped.
-    fn new(inner: B) -> (Self, Receiver<B, ()>) {
+    /// `inner`, what ends its room once dropped, and what hears of each task
+    /// that is spawned after that.
+    fn new(inner: B) -> (Self, Receiver<B, ()>, Receiver<B, ()>) {
         let (open, shut) = B::Channels::channel(Capacity::ONE);
-        (Self { inner, open }, shut)
+        let (turned_away, turns_away) = B::Channels::channel(Capacity::Unbounded);
+        let binding = Self {
+            inner,
+            open,
+            turned_away,
+        };
+        (binding, shut, turns_away)
     }
 
     fn is_open(&self) -> bool {
@@ -709,6 +730,7 @@ impl<B: Binding + SpawnLocal> SpawnLocal for Shutting<B> {
         if self.is_open() {
             self.inner.spawn_local(task)
         } else {
+            let _nobody_counts = B::Channels::try_send(&self.turned_away, ());
             Err(task)
         }
     }
@@ -739,7 +761,7 @@ impl<H: Harness> Harness for Shuttable<H> {
         T: Future<Output = ()> + 'static,
     {
         H::run(|binding| {
-            let (binding, open) = Shutting::new(binding);
+            let (binding, open, _turned_away) = Shutting::new(binding);
             let test = test(binding);
             async move {
                 test.await;
@@ -752,7 +774,7 @@ impl<H: Harness> Harness for Shuttable<H> {
 /// The reply to a call reaches its caller although neither the executor nor
 /// the silo's spawner has room for a task that reads it.
 pub async fn replies_nobody_has_room_to_decode_arrive<H: Harness>(binding: H::Binding) {
-    let (binding, open) = Shutting::new(binding);
+    let (binding, open, _turned_away) = Shutting::new(binding);
     let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (_unhold, release) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
@@ -788,6 +810,96 @@ pub async fn replies_nobody_has_room_to_decode_arrive<H: Harness>(binding: H::Bi
     );
     from_right(left, reply).await;
     assert_eq!(awaiting.reply().await, Ok(9));
+}
+
+/// A call of another silo that this one sent on, and that comes back while
+/// neither the executor nor the spawner has room, is refused. The refusal
+/// waits for room at the full link of the silo that made the call, and holds
+/// up none of the frames behind it.
+pub async fn refusals_waiting_at_a_full_link_hold_up_no_frame<H: Harness>(binding: H::Binding) {
+    let (binding, open, mut turned_away) = Shutting::new(binding);
+    let (spawns, (holds, mut held, _unhold)) = spawn_gate::<Shutting<H::Binding>>();
+    let (offer, mut handed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tuning = Tuning {
+        links: Capacity::ONE,
+        ..TIGHT_SPAWNER
+    };
+    let ((left, mut to_right, _third), _running) = watched_holding::<Shuttable<H>>(
+        binding.clone(),
+        Role::Host,
+        ClusterConfig::builder()
+            .fenced_retry(Duration::from_millis(10))
+            .build(),
+        tuning,
+        (None, None, Some(spawns), None),
+        Some(super::Holding::InTurn(offer, true)),
+    );
+    let client = Client::new(left);
+    let key = 75;
+    // None of these needs a task once there is no room for one.
+    for counter in [key, UNSERVED] {
+        assert_eq!(count(client, counter).await, Ok(0));
+    }
+    claim_as(client, THIRD, UNCLAIMED).await;
+    hold_the_spawner(left, &holds, &mut held).await;
+    // The link holds the first reply, and its mailbox the second once the
+    // ingress took in what is queued behind it.
+    from_right(left, add_one(key, Kind::Call(1))).await;
+    let first = <H::Binding as Binding>::Channels::recv(&mut handed).await;
+    assert!(first.is_some(), "the link was handed no frame");
+    from_right(left, add_one(key, Kind::Call(2))).await;
+    assert_eq!(count(client, key).await, Ok(2));
+    for _ in 0..2 {
+        from_right(left, add_one(key, Kind::Reply(u64::MAX))).await;
+    }
+    drop(open);
+
+    let mut sent_on = add_one(UNCLAIMED, Kind::Call(3));
+    sent_on.header.hops = 1;
+    sent_on.peer = Some(RIGHT);
+    client
+        .settle_local(THIRD, sent_on, Fate::Unreachable, Duration::ZERO)
+        .await;
+    // Its task, and then the one that counts it as lost.
+    for _ in 0..2 {
+        let turned_away = <H::Binding as Binding>::Channels::recv(&mut turned_away);
+        let turned_away = in_time(&binding, "the end of the call", turned_away).await;
+        assert!(turned_away.is_some());
+    }
+    let get = Fingerprint::message::<Get>();
+    let unserved = raw::<NobodyApi>(1, get, Kind::Call(4), Vec::new());
+    let declined = client.receive_local(RIGHT, unserved);
+    let declined = ended_within(&binding, RESPONSE_TIMEOUT / 2, declined).await;
+    assert_eq!(
+        declined,
+        Some(Err(Declined::Busy)),
+        "the waiting refusal held up the call behind it"
+    );
+
+    // A link that took a frame would need a task to settle it.
+    let mut next = first;
+    for takes in [false, false, true] {
+        let Some(decide) = next else {
+            unreachable!("the link outlives the scenario");
+        };
+        let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, takes);
+        next = if takes {
+            None
+        } else {
+            in_time(
+                &binding,
+                "the next frame",
+                <H::Binding as Binding>::Channels::recv(&mut handed),
+            )
+            .await
+        };
+    }
+    let answer = <H::Binding as Binding>::Channels::recv(&mut to_right);
+    let answer = in_time(&binding, "the refusal", answer).await;
+    assert_eq!(
+        answer.map(|(received, _)| received.frame.header.kind),
+        Some(Kind::NoReply(3, CallError::Refused))
+    );
 }
 
 /// A task waiting for room in a [`LocalDriver`] is queued once the runner

@@ -15627,6 +15627,7 @@ macro_rules! conformance_tests {
             drains_return_although_the_executor_is_gone,
             drivers_queue_waiting_tasks_or_hand_them_back,
             replies_nobody_has_room_to_decode_arrive,
+            refusals_waiting_at_a_full_link_hold_up_no_frame,
             items_a_full_spawner_has_no_room_for_are_delivered_once,
             items_offered_again_before_a_late_turn_are_heard_once,
             items_for_unknown_types_offered_again_before_a_late_turn_are_heard_once,

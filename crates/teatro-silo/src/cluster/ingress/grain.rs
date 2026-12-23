@@ -276,10 +276,10 @@ macro_rules! grain {
                 /// the silo took it. A request it cannot take from a peer is
                 /// declined, so that its sender tells whoever waits. The answer
                 /// to a call it retried and has no room for leaves from a task
-                /// of the silo's spawner, or, while the spawner has no room,
-                /// from the ingress itself, waiting for room at the link; one
-                /// to a call of this silo is filed at once. The silo's drains
-                /// wait for the frame through `passage`.
+                /// of the silo's spawner, and is handed back while the spawner
+                /// has no room, for the ingress to send it beside everything
+                /// else; one to a call of this silo is filed at once. The
+                /// silo's drains wait for the frame through `passage`.
                 async fn receive(
                     &self,
                     silo: &'static S,
@@ -288,7 +288,7 @@ macro_rules! grain {
                     receipt: Sink<S>,
                     attempt: Attempt,
                     passage: Passage<S>,
-                ) {
+                ) -> Option<$task> {
                     let held = passage.held.clone();
                     let answer = match frame.header.kind {
                         Kind::Reply(id) => Answer { id, reply: Ok(frame.payload) },
@@ -319,7 +319,7 @@ macro_rules! grain {
                                 };
                             let loss = if started.is_some() { Loss::Refused } else { Loss::Unserved };
                             if started == Some(true) {
-                                return;
+                                return None;
                             }
                             if matches!(attempt, Attempt::Allowed { .. }) {
                                 drop(turn_of(silo, (&header, id), &origin));
@@ -328,7 +328,8 @@ macro_rules! grain {
                                 lose(silo, header, Some(origin.clone()), loss, None);
                             }
                             if let Some(sender) = declining {
-                                return decline(Sink::<S>::awaiting(sender), crate::Declined::Busy);
+                                decline(Sink::<S>::awaiting(sender), crate::Declined::Busy);
+                                return None;
                             }
                             let error = CallError::from(loss);
                             if let Some(receipt) = receipt {
@@ -341,9 +342,7 @@ macro_rules! grain {
                                 (Kind::Call(id), _) => {
                                     let refusal = answer_frame::<S>(header, id, Err(error));
                                     let answering = send_frame(silo, origin, refusal, Sink::owing(Owed::to(held)));
-                                    if let Err(answering) = try_spawn_detached(silo, answering) {
-                                        answering.await;
-                                    }
+                                    return try_spawn_detached(silo, answering).err();
                                 }
                                 (Kind::Send, Some(continuation)) => {
                                     let none = outcome_frame::<S>(continuation, Err(error), header.trace);
@@ -359,7 +358,7 @@ macro_rules! grain {
                                     _,
                                 ) => {}
                             }
-                            return;
+                            return None;
                         }
                         Kind::Moved => {
                             let reached = self.reached.get(&frame.header.interface);
@@ -367,11 +366,12 @@ macro_rules! grain {
                                 let _spawner_full = relocate(silo, from, frame.key, holder);
                             }
                             took(receipt);
-                            return;
+                            return None;
                         }
                     };
                     took(receipt);
                     file(silo, answer).await;
+                    None
                 }
             }
 
@@ -395,8 +395,9 @@ macro_rules! grain {
             {
                 /// Keep the call or the one-way message that `retry` brings
                 /// back, which is `call` here, and have the calls grain decide
-                /// when it leaves again. The silo's drains wait
-                /// for it through `held`.
+                /// when it leaves again. Hands back what [`allow`](Self::allow)
+                /// does when that grain is gone. The silo's drains wait for it
+                /// through `held`.
                 async fn keep(
                     &self,
                     silo: &'static S,
@@ -404,7 +405,7 @@ macro_rules! grain {
                     retry: Retry<BufferOf<S>, PeerOf<S>>,
                     call: CallId<PeerOf<S>>,
                     held: Hold<S>,
-                ) {
+                ) -> Option<$task> {
                     let Retry { from, mut frame, wait, loss, drained } = retry;
                     let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                     let offered = frame.header.leave.take().is_some();
@@ -438,18 +439,19 @@ macro_rules! grain {
                     let told = delivery::to_pinned(silo, calls, (), back, None, |key, back| {
                         Envelope::internal(key, back.into())
                     });
-                    if told.await.is_err() {
-                        if offered {
-                            drop(Turn::of(silo, call.clone(), Duration::ZERO));
-                        }
-                        let _refused = self.allow(silo, keeping, Allow::End { call, expired: true }).await;
+                    if told.await.is_ok() {
+                        return None;
                     }
+                    if offered {
+                        drop(Turn::of(silo, call.clone(), Duration::ZERO));
+                    }
+                    self.allow(silo, keeping, Allow::End { call, expired: true }).await
                 }
 
                 /// Do with what is kept as the calls grain says, and wake it
                 /// once that is done, as it may have found no room to say more.
                 /// Hands back the answer to a call of another silo that is given
-                /// up, to be sent there. The grain that a one-way message names
+                /// up, or that finds no task to deliver it, to be sent there. The grain that a one-way message names
                 /// for its outcome hears that there is none.
                 async fn allow(
                     &self,
@@ -469,7 +471,7 @@ macro_rules! grain {
                                 turn.hand();
                             }
                             let attempt = Attempt::Allowed { until, loss, drained };
-                            self.receive(silo, from, frame, Sink::ignore(), attempt, Passage { held, entering: None }).await;
+                            return self.receive(silo, from, frame, Sink::ignore(), attempt, Passage { held, entering: None }).await;
                         }
                         Allow::End { call, expired } => {
                             let Kept { from, frame, loss, held, .. } = keeping.calls.remove(&call)?;
@@ -553,29 +555,32 @@ macro_rules! grain {
                                 let shut = foreign && sink.awaited().is_some() && requests.shuts_out(frame.header.kind);
                                 let attempt = if shut { Attempt::Shut } else { Attempt::First };
                                 let receiving = self.receive(silo, from, frame, sink, attempt, passage);
-                                beside(&mut responding, receiving).await;
+                                let answering = beside(&mut responding, receiving).await;
+                                responding.extend(answering);
                             }
                             teatro::system::IngressApiRequest::Retry(retry) => {
                                 let held = sink.into_held().unwrap_or(passage.held);
                                 let origin = retry.frame.peer.as_ref().unwrap_or(&retry.from);
                                 if let Some(call) = call_of(silo, (&retry.frame.header, retry.frame.id), origin) {
                                     let keep = self.keep(silo, &mut keeping, retry, call, held);
-                                    beside(&mut responding, keep).await;
+                                    let answering = beside(&mut responding, keep).await;
+                                    responding.extend(answering);
                                     continue;
                                 }
                                 let Retry { from, frame, wait, loss, drained } = retry;
                                 let sink = Sink::nobody();
                                 let attempt = Attempt::Again { wait, loss, drained };
                                 let receiving = self.receive(silo, from, frame, sink, attempt, Passage { held, entering: None });
-                                beside(&mut responding, receiving).await;
+                                let answering = beside(&mut responding, receiving).await;
+                                responding.extend(answering);
                             }
                             teatro::system::IngressApiRequest::Respond(Respond { to, frame }) => {
                                 responding.push(send_frame(silo, to, frame, sink));
                             }
                             teatro::system::IngressApiRequest::Allow(word) => {
                                 let allowing = self.allow(silo, &mut keeping, word);
-                                let none = beside(&mut responding, allowing).await;
-                                responding.extend(none);
+                                let answering = beside(&mut responding, allowing).await;
+                                responding.extend(answering);
                             }
                             teatro::system::IngressApiRequest::__Phantom(_, never) => match never {},
                         }
