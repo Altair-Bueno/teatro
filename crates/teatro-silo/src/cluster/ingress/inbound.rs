@@ -64,7 +64,7 @@ macro_rules! inbound {
                         Attempt::Allowed { until, .. } => Some(until),
                         Attempt::First | Attempt::Shut | Attempt::Again { .. } => times.waits_until(),
                     };
-                    let mut drained = attempt.drained();
+                    let mut kept = attempt.held_back();
                     let sink = sink_of::<S>(silo, &frame, &origin, passage.held.clone());
                     let Some((key, request)) = decoded::<I, S>(silo, &frame) else {
                         return give_up(silo, (header, &origin), Loss::Undecodable, sink, receipt);
@@ -84,7 +84,7 @@ macro_rules! inbound {
                         true,
                         false,
                         crate::delivery::Patience::Refuse,
-                        &mut drained,
+                        &mut kept,
                         move |key, (request, sink)| {
                             let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, times.deadline);
                             #[cfg(feature = "tracing")]
@@ -107,18 +107,21 @@ macro_rules! inbound {
                             }
                             (sink, Duration::ZERO, Loss::Unreachable)
                         }
-                        delivery::Refusal::Fenced(lapse_in, _, (_, sink)) => (sink, lapse_in, Loss::Fenced),
+                        // Not as refused, which would say that its grain is full.
+                        delivery::Refusal::Fenced(lapse_in, _, (_, sink)) => {
+                            (sink, lapse_in, kept.loss(Loss::held_back(lapse_in)))
+                        }
                         delivery::Refusal::Full((_, sink)) => {
                             // Its leave ended: it is offered no more.
                             frame.header.leave = Some(Duration::ZERO);
                             (sink, Duration::ZERO, Loss::Refused)
                         }
                         delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
-                            return give_up(silo, (header, &origin), Loss::Refused, sink, receipt);
+                            return give_up(silo, (header, &origin), kept.loss(Loss::Refused), sink, receipt);
                         }
                     };
                     sink.release();
-                    let drained = drained || (loss == Loss::Fenced && wait.is_zero());
+                    let drained = kept.drained();
                     keep_again(silo, Retry { from: peer, frame, wait, loss, drained }, times, passage.held, turn).await;
                 })
             }
@@ -287,7 +290,7 @@ macro_rules! inbound {
                     let (waits, call) = (attempt.again() || receipt.awaited().is_none(), matches!(header.kind, Kind::Call(_)));
                     let foreign = silo.network().is_none_or(|network| network.me != peer);
                     let declines = !waits && (call || (foreign && header.kind == Kind::Send));
-                    let (mut fresh, mut drained) = (header.hops > 0 || attempt.again(), attempt.drained());
+                    let (mut fresh, mut kept) = (header.hops > 0 || attempt.again(), attempt.held_back());
                     let mut value = (request, sink);
                     loop {
                         #[cfg(feature = "tracing")]
@@ -302,7 +305,7 @@ macro_rules! inbound {
                             matches!(header.kind, Kind::Send | Kind::Call(_)),
                             !fresh && crate::cluster::ingress::requests::may_send_on(silo, &origin),
                             if declines && foreign && times.leave.is_none() { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse },
-                            &mut drained,
+                            &mut kept,
                             move |key, (request, sink)| {
                                 let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, deadline);
                                 #[cfg(feature = "tracing")]
@@ -352,7 +355,7 @@ macro_rules! inbound {
                             }
                             delivery::Refusal::Fenced(lapse_in, at, (request, sink)) => {
                                 if !crate::delivery::wait_out(silo, lapse_in, until).await {
-                                    return give_up(silo, (header, &origin), Loss::Fenced, sink, receipt);
+                                    return give_up(silo, (header, &origin), kept.loss(Loss::Refused), sink, receipt);
                                 }
                                 (at, (request, sink))
                             }
@@ -365,7 +368,7 @@ macro_rules! inbound {
                                 return decline(receipt, crate::Declined::Busy);
                             }
                             delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Full((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
-                                return give_up(silo, (header, &origin), Loss::Refused, sink, receipt);
+                                return give_up(silo, (header, &origin), kept.loss(Loss::Refused), sink, receipt);
                             }
                         };
                         fresh = true;

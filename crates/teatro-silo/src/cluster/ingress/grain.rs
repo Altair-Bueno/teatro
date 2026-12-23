@@ -462,13 +462,13 @@ macro_rules! grain {
                         Allow::Wake(at) => keeping.wake_at(silo, at),
                         Allow::Leave { call, until, offered } => {
                             let turn = offered.then(|| Turn::of(silo, call.clone(), until));
-                            let Kept { from, mut frame, times, drained, held, .. } = keeping.calls.remove(&call)?;
+                            let Kept { from, mut frame, times, loss, drained, held } = keeping.calls.remove(&call)?;
                             let times = Times { leave: turn.as_ref().map(|_| until), ..times };
                             times.stamp(silo.binding().now(), &mut frame.header);
                             if let Some(turn) = turn {
                                 turn.hand();
                             }
-                            let attempt = Attempt::Allowed { until, drained };
+                            let attempt = Attempt::Allowed { until, loss, drained };
                             self.receive(silo, from, frame, Sink::ignore(), attempt, Passage { held, entering: None }).await;
                         }
                         Allow::End { call, expired } => {

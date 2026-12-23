@@ -388,7 +388,8 @@ impl Fate {
     /// certainly never reached `to` at once, both looked up afresh and
     /// answering the silo that sent them first, with what is left of their
     /// time: once it ran out, they are given up as [held back by the
-    /// fence](Loss::Fenced), or as [unreachable](Loss::Unreachable). A peer
+    /// fence](Loss::Fenced), or [by the drain](Loss::Drained), that `to` told
+    /// of, or as [unreachable](Loss::Unreachable). A peer
     /// that no longer holds the grain is forgotten, and so is one that may
     /// never have received a request, so that the next one asks the
     /// directory. A call or one-way message whose grain is full there is
@@ -422,7 +423,7 @@ impl Fate {
         );
         let (retried, loss) = match self {
             Self::Arrived => return aftermath,
-            Self::Fenced(lapse_in) if for_grain => (Some(lapse_in), Loss::Fenced),
+            Self::Fenced(lapse_in) if for_grain => (Some(lapse_in), Loss::held_back(lapse_in)),
             Self::Unreachable | Self::Gone if for_grain => {
                 (Some(Duration::ZERO), Loss::Unreachable)
             }
@@ -613,6 +614,12 @@ pub enum Loss {
     /// over before the frame's deadline, or before the response timeout
     /// for a frame without one.
     Fenced,
+    /// No silo hosted its grain because of a drain, and none took the grain
+    /// over before the frame's deadline, or before the response timeout for a
+    /// frame without one.
+    /// A silo that does not serve the grain and is asked for the first time to
+    /// send a frame on gives it up at once.
+    Drained,
     /// A persistent channel keeps it, at the [position](Undeliverable::position)
     /// that deleting it asks for, but its grain can never run it where it lives
     /// now, and those behind it for the same grain wait with it. It is not
@@ -620,6 +627,20 @@ pub enum Loss {
     /// run it has the grain, unless it is deleted before. The silo with the
     /// channel hears of it once, until it starts again.
     Held,
+}
+
+impl Loss {
+    /// The loss of a message that a fence or a drain kept back until its time
+    /// ran out: `lapse_in` is how long until the claims of the fenced silo
+    /// lapse, and zero for a drain.
+    #[must_use]
+    pub const fn held_back(lapse_in: Duration) -> Self {
+        if lapse_in.is_zero() {
+            Self::Drained
+        } else {
+            Self::Fenced
+        }
+    }
 }
 
 /// Whether a request lost for this reason may have run. The engine sends a
@@ -634,7 +655,8 @@ impl From<Loss> for CallError {
             | Loss::Refused
             | Loss::Forwarded
             | Loss::Unreachable
-            | Loss::Fenced => Self::Refused,
+            | Loss::Fenced
+            | Loss::Drained => Self::Refused,
             Loss::Lost | Loss::Held => Self::NoReply,
         }
     }
@@ -674,10 +696,12 @@ pub struct Retry<B, P> {
     pub from: P,
     /// The frame, with what is left of its time.
     pub frame: Frame<B, P>,
-    /// How long until the peer's claims lapse; zero when it is not fenced.
+    /// How long until the peer's claims lapse; zero when it is not fenced, as
+    /// for a drain.
     pub wait: Duration,
     /// Why the frame is given up when its time runs out before `wait`
-    /// passed. [`Loss::Refused`] for one whose grain is full.
+    /// passed. [`Loss::Refused`] for one whose grain is full, and
+    /// [`Loss::Fenced`] or [`Loss::Drained`] for one that was kept back.
     pub loss: Loss,
     /// Whether a drain is known to leave the grain without a host, which the
     /// silo then waits for while the directory names none.
@@ -997,12 +1021,17 @@ mod tests {
 
     /// Every fate a request does not survive once its time ran out, and
     /// what whoever waits for its outcome hears.
-    const GIVEN_UP: [(Fate, Loss, CallError); 6] = [
+    const GIVEN_UP: [(Fate, Loss, CallError); 7] = [
         (Fate::Unreachable, Loss::Unreachable, CallError::Refused),
         (Fate::Gone, Loss::Unreachable, CallError::Refused),
         (
             Fate::Fenced(Duration::from_secs(4)),
             Loss::Fenced,
+            CallError::Refused,
+        ),
+        (
+            Fate::Fenced(Duration::ZERO),
+            Loss::Drained,
             CallError::Refused,
         ),
         (Fate::Declined, Loss::Refused, CallError::Refused),
@@ -1118,24 +1147,24 @@ mod tests {
 
     #[test]
     fn requests_a_fenced_peer_refused_are_retried_once_its_claims_lapsed() {
-        let lapse_in = Duration::from_secs(4);
-        for kind in [Kind::Send, Kind::Call(7), Kind::Outcome] {
-            let sent = frame(kind, Some(Duration::from_secs(3)), None);
-            let Aftermath {
-                forget,
-                unanswered,
-                lost,
-                retry,
-            } = aftermath(Fate::Fenced(lapse_in), sent.clone());
-            let mut expected = sent;
-            expected.header.ttl = Some(Duration::from_secs(2));
-            expected.peer = Some(ME);
-            assert_eq!(
-                retry,
-                Some((PEER, expected, lapse_in, Loss::Fenced)),
-                "{kind:?}"
-            );
-            assert_eq!((forget, unanswered, lost), (None, None, None), "{kind:?}");
+        for (lapse_in, loss) in [
+            (Duration::from_secs(4), Loss::Fenced),
+            (Duration::ZERO, Loss::Drained),
+        ] {
+            for kind in [Kind::Send, Kind::Call(7), Kind::Outcome] {
+                let sent = frame(kind, Some(Duration::from_secs(3)), None);
+                let Aftermath {
+                    forget,
+                    unanswered,
+                    lost,
+                    retry,
+                } = aftermath(Fate::Fenced(lapse_in), sent.clone());
+                let mut expected = sent;
+                expected.header.ttl = Some(Duration::from_secs(2));
+                expected.peer = Some(ME);
+                assert_eq!(retry, Some((PEER, expected, lapse_in, loss)), "{kind:?}");
+                assert_eq!((forget, unanswered, lost), (None, None, None), "{kind:?}");
+            }
         }
     }
 
@@ -1156,6 +1185,7 @@ mod tests {
             Loss::Forwarded,
             Loss::Unreachable,
             Loss::Fenced,
+            Loss::Drained,
         ];
         for loss in never_ran {
             assert_eq!(CallError::from(loss), CallError::Refused, "{loss:?}");

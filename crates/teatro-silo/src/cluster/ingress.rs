@@ -10,6 +10,7 @@ use super::BufferOf;
 use super::Loss;
 use super::PeerOf;
 use crate::binding::Silo;
+use crate::held_back::HeldBack;
 use crate::host::Hold;
 use crate::host::Sink;
 
@@ -160,6 +161,8 @@ pub(crate) enum Attempt {
     Allowed {
         /// How long it may wait for room, on the silo's clock.
         until: Duration,
+        /// Why it was kept last.
+        loss: Loss,
         /// Whether a drain is known to leave its grain without a host.
         drained: bool,
     },
@@ -176,6 +179,16 @@ impl Attempt {
         match self {
             Self::First | Self::Shut => false,
             Self::Again { drained, .. } | Self::Allowed { drained, .. } => drained,
+        }
+    }
+
+    /// What is known of why no silo took the frame yet.
+    const fn held_back(self) -> HeldBack {
+        match self {
+            Self::First | Self::Shut => HeldBack::known(false, Loss::Refused),
+            Self::Again { loss, drained, .. } | Self::Allowed { loss, drained, .. } => {
+                HeldBack::known(drained, loss)
+            }
         }
     }
 }

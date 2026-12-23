@@ -326,7 +326,7 @@ macro_rules! attempts {
                         false,
                         false,
                         patience,
-                        &mut false,
+                        &mut crate::held_back::HeldBack::default(),
                         |key, (request, attempted, sink)| {
                             Envelope::new(key, request, sink, None).attempting(attempted).caused(None)
                         },

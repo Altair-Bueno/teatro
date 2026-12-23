@@ -371,8 +371,13 @@ where
             ) => {
                 return lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Refused);
             }
-            Err(local::Refusal::Fenced(_, _, (_, outcome))) => {
-                return lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Fenced);
+            Err(local::Refusal::Fenced(lapse_in, _, (_, outcome))) => {
+                return lose_outcome::<S, M, K, R>(
+                    silo,
+                    wanted,
+                    &outcome,
+                    Loss::held_back(lapse_in),
+                );
             }
         };
         let Some(frame) = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply)
@@ -442,8 +447,13 @@ where
             ) => {
                 return lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Refused);
             }
-            Err(shared::Refusal::Fenced(_, _, (_, outcome))) => {
-                return lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Fenced);
+            Err(shared::Refusal::Fenced(lapse_in, _, (_, outcome))) => {
+                return lose_outcome::<S, M, K, R>(
+                    silo,
+                    wanted,
+                    &outcome,
+                    Loss::held_back(lapse_in),
+                );
             }
         };
         let Some(frame) = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply)

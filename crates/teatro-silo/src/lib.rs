@@ -210,6 +210,7 @@ mod delivery;
 mod driver;
 mod flavor;
 mod growing;
+mod held_back;
 mod host;
 mod lookout;
 #[doc(hidden)]

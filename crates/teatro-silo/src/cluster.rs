@@ -2,6 +2,9 @@
 //! the encodings of the messages it sends, and the grains that move frames
 //! between it and its peers.
 
+#[cfg(test)]
+pub(crate) use calls::tests::Probe;
+
 mod calls;
 mod ingress;
 mod lookup;

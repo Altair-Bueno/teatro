@@ -441,6 +441,7 @@ macro_rules! relay {
                 let Some(drained) = drained else {
                     let holder = match asked {
                         Some(Located::At(holder)) if holder != me => holder,
+                        Some(Located::Draining) => return Err((Loss::Drained, false)),
                         _ => return Err((Loss::Unserved, false)),
                     };
                     if header.kind == Kind::Send && header.hops > 0 && holder == from {
@@ -458,7 +459,11 @@ macro_rules! relay {
                     Some(Located::At(holder)) if holder != me => holder,
                     other => {
                         *drained |= other == Some(Located::Draining);
-                        let loss = if other.is_some() { Loss::Unserved } else { Loss::Unreachable };
+                        let loss = match other {
+                            None => Loss::Unreachable,
+                            Some(_) if *drained => Loss::Drained,
+                            Some(_) => Loss::Unserved,
+                        };
                         return Err((loss, *drained));
                     }
                 };
