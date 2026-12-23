@@ -60,11 +60,16 @@
 //! [`ReminderApi`](teatro::system::ReminderApi) grain and the [`Firings`]
 //! that deliver them.
 //!
+//! The messages of a persistent channel are kept in a database file of their
+//! own, by the [`MessageLog`] grain, which implements
+//! [`LogApi`](teatro::system::LogApi).
+//!
 //! The crate spawns nothing and owns no executor: every operation is a
 //! future the silo's runtime polls.
 
 extern crate alloc;
 
+mod log;
 mod reminders;
 
 use alloc::borrow::Cow;
@@ -80,6 +85,8 @@ use core::num::NonZeroUsize;
 
 use derive_where::derive_where;
 use duplicate::duplicate;
+pub use log::LogConfig;
+pub use log::MessageLog;
 pub use reminders::DropReminder;
 pub use reminders::Firing;
 pub use reminders::Firings;
@@ -383,7 +390,8 @@ fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Why a [`Database`] turn failed. The runtime reports it to the caller as
+/// Why a [`Database`] or [`MessageLog`] turn failed. The runtime reports it
+/// to the caller as
 /// [`NoReply`].
 #[derive(Debug)]
 #[non_exhaustive]
