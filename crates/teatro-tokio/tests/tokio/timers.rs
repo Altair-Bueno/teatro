@@ -3,6 +3,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
+mod full_clock;
+
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
