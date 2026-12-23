@@ -323,6 +323,9 @@ impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for SiloOnly {
 /// routes `I` with its own requests as [mail](Route::Mail), as every silo
 /// routing what [`pin`](crate::shared::pin) returns does. Grains placed
 /// [`SiloOnly`] are looked for nowhere else, and nothing is asked.
+///
+/// A placement of one's own that lets grains live on another silo implements
+/// this by delegating to `<Anywhere as Seeks<S, I, F>>::elsewhere`.
 pub trait Seeks<S: Silo, I: GrainInterface, F>: Serves<S, I, F> {
     /// Start what finds the grains of `I` that other silos pin, once the silo
     /// is shared, as `config` says; `None` when they never live on another

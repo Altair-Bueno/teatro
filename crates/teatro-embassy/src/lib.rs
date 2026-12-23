@@ -109,7 +109,10 @@
 //! The queue of tasks to start has a capacity of its own, `T`, the second
 //! parameter of [`Embassy`]. It must hold every task handed to the binding
 //! before the driver runs: one per pinned grain and activator when the
-//! silo starts. A task the queue cannot take then makes
+//! silo starts. A pinned or pooled host whose interface is not
+//! [`SiloOnly`](teatro::SiloOnly) brings one activator too, so
+//! on a silo in a cluster it counts one task more. A task the queue cannot
+//! take then makes
 //! [`Boot::start`](teatro_silo::Boot::start) fail with
 //! [`Refused`](teatro_silo::Refused). Once the silo runs, the spawner grain
 //! waits for room when it starts more tasks in one turn of the driver than

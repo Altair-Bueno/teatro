@@ -425,6 +425,9 @@ pub struct PoolConfig {
     pub mailbox: Capacity,
     /// How many senders to keys the silo does not pool may wait for where
     /// those live, as [`HostConfig::activator`].
+    ///
+    /// It bounds the activator's mailbox only: senders whose question the
+    /// activator already took wait beyond it, without a bound.
     #[builder(default = Capacity::Unbounded)]
     pub activator: Capacity,
     /// How many keys pooled on other silos the silo remembers the location
@@ -465,6 +468,11 @@ pub struct HostConfig {
     /// Mailbox of the interface's activator: how many senders may wait for
     /// it to resolve the mailbox of an activation, or, for a pinned
     /// interface, where a key that other silos pin lives.
+    ///
+    /// For a pinned interface it bounds the activator's mailbox only: senders
+    /// whose question the activator already took wait beyond it, at most
+    /// [`mailbox`](Self::mailbox) of them for each key, those past that
+    /// asking again until their deadline.
     #[builder(default = Capacity::Unbounded)]
     pub activator: Capacity,
     /// How many deferred turns a virtual activation may hold unsaved; the
