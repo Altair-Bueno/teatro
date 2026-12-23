@@ -5661,6 +5661,16 @@ fn lone_silo<H: Harness>(
     per_silo_stores: bool,
     config: ClusterConfig,
 ) -> Lone<H::Binding> {
+    gated_lone_silo::<H>(binding, per_silo_stores, config, (None, None, None, None))
+}
+
+/// [`lone_silo`], [`RIGHT`] held up and heard as `gates` says.
+fn gated_lone_silo<H: Harness>(
+    binding: H::Binding,
+    per_silo_stores: bool,
+    config: ClusterConfig,
+    gates: MemberGates<H::Binding>,
+) -> Lone<H::Binding> {
     let (to_left, frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -5680,11 +5690,10 @@ fn lone_silo<H: Harness>(
         },
         hold: None,
     };
-    let gates = || (None, None, None, None);
     let host = Role::Host;
-    let (right, right_boot) =
-        Kit::member(binding.clone(), RIGHT, host, None, None, &joint, gates());
-    let (silo, boot) = Kit::member(binding, LEFT, host, None, Some(right), &joint, gates());
+    let (right, right_boot) = Kit::member(binding.clone(), RIGHT, host, None, None, &joint, gates);
+    let ungated = (None, None, None, None);
+    let (silo, boot) = Kit::member(binding, LEFT, host, None, Some(right), &joint, ungated);
     let started = right_boot.start(right);
     assert!(started.is_ok(), "the binding refused a suite grain");
     let Ok(running) = started else {
@@ -10001,6 +10010,36 @@ pub async fn last_silos_drain_while_timers_are_armed<H: Harness>(binding: H::Bin
     );
     binding.sleep(due).await;
     assert_eq!(count(left, 206).await, Ok(1), "the timer fired twice");
+}
+
+/// The last silo of a cluster drains cleanly, and hears of nothing it gave
+/// up, although a timer's reminder grain retired before the turn of its firing
+/// ended, whose outcome no silo takes then.
+pub async fn last_silos_drain_cleanly_as_a_timer_fires<H: Harness>(binding: H::Binding) {
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let gates = (Some(saves), None, None, Some(Ear::Told(ear)));
+    let config = ClusterConfig::default();
+    let (right, running, _late) = gated_lone_silo::<H>(binding.clone(), false, config, gates);
+    time(right, HELD, "once", adding(TIMER_PERIOD, None, 1)).await;
+    let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+    assert_eq!(saving, Some(HELD), "the timer did not fire");
+    let retiring = async {
+        let retired = eventually(&binding, || async {
+            reminders_held(right, HELD).await.is_none()
+        });
+        assert!(retired.await, "the reminder grain did not retire");
+        let _store_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
+    };
+    let drain = running.drain(DrainConfig::default());
+    let (drained, ()) = join(ended_within(&binding, DRAINED, drain), retiring).await;
+    let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    assert_eq!((drained, lost), (Some(Drained::default()), None));
 }
 
 /// The last silo of a cluster whose timers' tables end with it drains
@@ -15231,6 +15270,7 @@ macro_rules! conformance_tests {
             timers_of_a_drain_cut_short_still_fire_once,
             timers_whose_hand_over_waits_past_the_window_still_fire,
             last_silos_drain_while_timers_are_armed,
+            last_silos_drain_cleanly_as_a_timer_fires,
             last_silos_tell_of_the_timers_that_end_with_them,
             silos_joining_as_the_last_one_drains_take_its_timers,
             drains_keep_timers_while_the_directory_is_silent,

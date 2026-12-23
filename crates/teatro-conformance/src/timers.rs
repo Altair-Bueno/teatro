@@ -179,6 +179,10 @@ pub trait BellTimers {
     /// when, until `failures` of them failed, and then strikes itself with 1.
     #[message(name = "kit.bell.stumble")]
     fn stumble(failures: usize);
+    /// Suite message `kit.bell.toll`: the bell strikes itself with `n`, in a
+    /// turn that ends when the scenario says so, if it listens.
+    #[message(name = "kit.bell.toll")]
+    fn toll(n: u32);
 }
 
 /// What a bell takes: the requests of [`BellApi`], [`Activated`] and those of
@@ -213,6 +217,22 @@ impl<B: Binding> LocalHandle<Strike, Cx<Tower<B>, BellApi>> for Bell {
         self.struck.activation = self.activations;
         self.struck_at = Some(cx.silo().binding.now());
         ready(Ok(()))
+    }
+}
+
+impl<B: Binding> LocalHandle<Toll, Cx<Tower<B>, BellApi>> for Bell {
+    async fn handle(
+        &mut self,
+        Toll { n }: Toll,
+        cx: &mut Cx<Tower<B>, BellApi>,
+    ) -> Result<(), NoReply> {
+        if let Some(ears) = &cx.silo().ears {
+            let (release, mut released) = B::Channels::channel(Capacity::ONE);
+            let _test_gone = B::Channels::try_send(&ears.tolls, release);
+            let _released_or_gone: Option<()> = B::Channels::recv(&mut released).await;
+        }
+        self.struck.total += n;
+        Ok(())
     }
 }
 
@@ -438,14 +458,14 @@ impl<B: Binding> Stores<BellReminders> for LossyStores<B> {
     }
 }
 
-/// What lets one save held by a [`GatedStore`] through.
+/// What lets one save held by a [`GatedStore`] through, or one [`Toll`] end.
 pub type Release<B> = <<B as Binding>::Channels as Channels>::Sender<()>;
 
 /// A store for the reminder grains of a tower that takes requests side by
 /// side, as one in front of a remote database does, and holds each save of
 /// the table of bell [`HELD`] until the test lets it through with what the
-/// store sent it. It keeps nothing: it is for reminder grains that never
-/// retire.
+/// store sent it. It keeps nothing: it is for reminder grains that are not
+/// activated again.
 #[derive(LocalDispatch)]
 #[dispatch(reads)]
 pub struct GatedStore<B: Binding> {
@@ -531,8 +551,34 @@ pub struct Tower<B: Binding> {
     store: Host<StoreApi<Bell>, Self>,
     clock: Host<ClockApi<Local>, Self>,
     timers: TimerHosts<BellApi, Self>,
-    /// Where the test hears of the messages the silo gave up, when it asked.
-    told: Option<<B::Channels as Channels>::Sender<Undeliverable<Infallible>>>,
+    /// Where the test hears of the silo, when it asked.
+    ears: Option<Ears<B>>,
+}
+
+/// Where a scenario hears of its [`Tower`].
+struct Ears<B: Binding> {
+    /// The messages the silo gave up.
+    told: <B::Channels as Channels>::Sender<Undeliverable<Infallible>>,
+    /// What ends each [`Toll`] that began.
+    tolls: <B::Channels as Channels>::Sender<Release<B>>,
+}
+
+/// The scenario's end of its [`Ears`].
+struct Hearing<B: Binding> {
+    told: <B::Channels as Channels>::Receiver<Undeliverable<Infallible>>,
+    tolls: <B::Channels as Channels>::Receiver<Release<B>>,
+}
+
+impl<B: Binding> Ears<B> {
+    fn open() -> (Self, Hearing<B>) {
+        let (told, hearing) = B::Channels::channel(Capacity::Unbounded);
+        let (tolls, tolling) = B::Channels::channel(Capacity::Unbounded);
+        let hearing = Hearing {
+            told: hearing,
+            tolls: tolling,
+        };
+        (Self { told, tolls }, hearing)
+    }
 }
 
 /// The reminder grains keeping the timers of bells.
@@ -557,8 +603,8 @@ impl<B: Binding> Silo for Tower<B> {
     }
 
     fn undelivered(&'static self, lost: &Undeliverable<Infallible>) {
-        if let Some(told) = &self.told {
-            let _test_gone = B::Channels::try_send(told, lost.clone());
+        if let Some(ears) = &self.ears {
+            let _test_gone = B::Channels::try_send(&ears.told, lost.clone());
         }
     }
 }
@@ -695,8 +741,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         Self::hearing(binding, bells, timers, clock, config, stores, None)
     }
 
-    /// [`draining`](Self::draining), telling `told` of the messages the silo
-    /// gives up, when given.
+    /// [`draining`](Self::draining), telling `ears` of the silo, when given.
     fn hearing<P, G>(
         binding: B,
         bells: HostConfig,
@@ -704,7 +749,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         clock: ClockConfig,
         config: SiloConfig,
         stores: P,
-        told: Option<<B::Channels as Channels>::Sender<Undeliverable<Infallible>>>,
+        ears: Option<Ears<B>>,
     ) -> (&'static Self, Running<Self>)
     where
         P: Stores<BellReminders, Grain = G>,
@@ -714,7 +759,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config,
-            told,
+            ears,
             spawner: local::spawner(&mut boot, HostConfig::default()),
             bells: local::host_virtual::<Bell, _>(&mut boot, bells),
             store: local::pin_all(
@@ -1394,7 +1439,7 @@ fn firing_timers(attempts: Capacity, ack_wait: Duration) -> TimersConfig {
 /// leaves nothing behind, and its firing never arrives.
 pub async fn one_shots_whose_attempts_run_out_are_given_up<H: TimerHarness>(binding: H::Binding) {
     let timers = firing_timers(Capacity::from_const(2), SETTLED * 100);
-    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (ears, mut hearing) = Ears::open();
     let bells = HostConfig::builder().mailbox(Capacity::ONE).build();
     let (silo, _running) = Tower::hearing(
         binding,
@@ -1403,7 +1448,7 @@ pub async fn one_shots_whose_attempts_run_out_are_given_up<H: TimerHarness>(bind
         ClockConfig::default(),
         busy_config(),
         LastingStores,
-        Some(ear),
+        Some(ears),
     );
     let plod = BUSY_RESPONSE * 3;
     let busy = silo.binding.now() + plod;
@@ -1413,7 +1458,7 @@ pub async fn one_shots_whose_attempts_run_out_are_given_up<H: TimerHarness>(bind
     assert_eq!(silo.silent(BELL).await, 0, "the given-up firing arrived");
     silo.slots_reach(0).await;
     assert!(!silo.stored(BELL).await, "the given-up timer stayed stored");
-    let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing.told);
     let lost = lost.map(|lost| (lost.header.interface, lost.loss));
     let bell = Fingerprint::interface::<BellApi>();
     assert_eq!(lost, Some((bell, Loss::Refused)));
@@ -1970,6 +2015,68 @@ pub async fn silos_without_a_network_tell_of_the_timers_that_end_with_them<H: Ti
     assert_eq!(drained, Some(expected));
 }
 
+/// End the turn or the save that `release` holds.
+fn let_go<B: Binding>(release: Option<Release<B>>) {
+    let released = release.is_some_and(|release| B::Channels::try_send(&release, ()).is_ok());
+    assert!(released, "nothing was held");
+}
+
+/// Drain a silo without a network while the bell runs the turn of a firing of
+/// its timer, which repeats every `period` when given, its table in a store
+/// that outlives the silo. That turn ends only once the reminder grain
+/// retired, which saves the firing on its way with its mailbox closed already.
+async fn drains_cleanly_with_a_firing_under_way<H: TimerHarness>(
+    binding: H::Binding,
+    period: Option<Duration>,
+) {
+    let (held, mut saves) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (ears, mut hearing) = Ears::open();
+    let config = SiloConfig::builder()
+        .response_timeout(RESPONSE_TIMEOUT)
+        .build();
+    let (silo, running) = Tower::hearing(
+        binding,
+        HostConfig::default(),
+        &TimersConfig::default(),
+        ClockConfig::default(),
+        config,
+        GatedStores::<H::Binding> { held },
+        Some(ears),
+    );
+    let start = Start::new(PERIOD, period, Bell::mail(Toll { n: 1 }));
+    let arming = silo.timer(HELD, "toll", start);
+    let armed = <H::Binding as Binding>::Channels::recv(&mut saves);
+    join(arming, async { let_go::<H::Binding>(armed.await) }).await;
+    let turn = <H::Binding as Binding>::Channels::recv(&mut hearing.tolls).await;
+    assert!(turn.is_some(), "the timer did not fire");
+    let retiring = async {
+        let retired = <H::Binding as Binding>::Channels::recv(&mut saves).await;
+        let_go::<H::Binding>(turn);
+        let_go::<H::Binding>(retired);
+    };
+    let drain = running.drain(DrainConfig::default());
+    let drain = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain);
+    let (drained, ()) = join(drain, retiring).await;
+    let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing.told);
+    assert_eq!((drained, lost), (Some(Drained::default()), None));
+}
+
+/// A silo without a network drains cleanly, and hears of nothing it gave up,
+/// although a one-shot timer's reminder grain retired before the turn of its
+/// firing ended: the timer is still in its table.
+pub async fn silos_without_a_network_drain_cleanly_as_a_one_shot_fires<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    drains_cleanly_with_a_firing_under_way::<H>(binding, None).await;
+}
+
+/// The same goes for a timer with a period.
+pub async fn silos_without_a_network_drain_cleanly_as_a_periodic_timer_fires<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    drains_cleanly_with_a_firing_under_way::<H>(binding, Some(SETTLED * 100)).await;
+}
+
 /// The binding of a silo in another process: its monotonic clock runs `ahead`
 /// of the one it wraps, and it tells the time since the epoch if `dated`.
 #[derive(Debug, Clone)]
@@ -2184,6 +2291,8 @@ macro_rules! timer_tests {
             draining_clocks_start_no_sleeper_for_a_late_miss,
             silos_without_a_network_drain_while_timers_are_armed,
             silos_without_a_network_tell_of_the_timers_that_end_with_them,
+            silos_without_a_network_drain_cleanly_as_a_one_shot_fires,
+            silos_without_a_network_drain_cleanly_as_a_periodic_timer_fires,
             tables_read_on_another_clock_keep_their_deadlines,
             timers_kept_longer_than_the_silo_need_the_time_since_the_epoch,
             tables_are_kept_by_silos_without_the_time_since_the_epoch,

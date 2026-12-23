@@ -148,6 +148,15 @@ pub enum Pacing {
 /// it arrived, does not wait that long: it counts as failed at once and is
 /// delivered again after [`retry_every`](Self::retry_every), so that a second
 /// turn may run beside the first.
+///
+/// A drain may cause such a second delivery too, even one that returns clean:
+/// when no other silo can take the reminder grain, as on a silo without a
+/// network, and the turn of a firing ends only once that grain retired, its
+/// outcome reaches nobody. With a store that outlives the silo, the timer is
+/// still in its table then, and a one-shot whose turn ran is delivered again
+/// once something activates its reminder grain. Neither the drain nor
+/// [`Silo::undelivered`](crate::Silo::undelivered) tells of that outcome, as no
+/// message is lost with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, bon::Builder)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FiringConfig {

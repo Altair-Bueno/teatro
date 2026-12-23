@@ -84,6 +84,7 @@ use crate::host::Resolution;
 use crate::host::Resolver;
 use crate::host::Sink;
 use crate::host::recv_within;
+use crate::spawner::Nature;
 use crate::spawner::Underway;
 use crate::spawner::try_spawn_carrying;
 
@@ -271,13 +272,15 @@ type Deliver<S, M, K, R, F> = fn(
 /// the callee's silo sends the outcome to `reply_to` itself; when the callee is
 /// here but `reply_to` lives on another silo, the task encodes the outcome with
 /// `reply` and sends it there in an outcome frame. `read` makes the reply the
-/// callee's turn gave the reply to `M`.
+/// callee's turn gave the reply to `M`, and `nature` says whether losing the
+/// outcome loses a message.
 struct IntoReply<S: Silo, M: Message, K: GrainInterface, R: Outcome<M>, F> {
     reply_to: K::Key,
     context: R::Context,
     task: Deliver<S, M, K, R, F>,
     read: fn(Reply) -> Result<M::Reply, NoReply>,
     reply: EncodeReply<S, M>,
+    nature: Nature,
     message: PhantomData<fn() -> M>,
 }
 
@@ -297,15 +300,21 @@ where
             task,
             read,
             reply,
+            nature,
             ..
         } = *self;
         let outcome = outcome.and_then(|reply| Ok(read(reply)?));
         let value = (reply_to, context, outcome);
-        let started = try_spawn_carrying(silo, value, |(reply_to, context, outcome), underway| {
-            task(silo, reply_to, context, outcome, reply, underway)
-        });
+        let started = try_spawn_carrying(
+            silo,
+            nature,
+            value,
+            |(reply_to, context, outcome), underway| {
+                task(silo, reply_to, context, outcome, reply, underway)
+            },
+        );
         if let Err((reply_to, context, outcome)) = started {
-            without_task::<S, M, K, R>(silo, reply_to, (context, outcome), reply);
+            without_task::<S, M, K, R>(silo, nature, reply_to, (context, outcome), reply);
         }
     }
 
@@ -358,13 +367,16 @@ where
         task,
         read: downcast::<M::Reply>,
         reply,
+        nature: Nature::Message,
         message: PhantomData,
     })
 }
 
 /// [`reply_into`], for a request of which only whether its turn handled it
 /// matters, whichever message it is and whatever the turn replied: `M`
-/// stands for that message, and `handled` is its reply.
+/// stands for that message, and `handled` is its reply. The outcome is an
+/// [acknowledgement](Nature::Acknowledgement): the grain `reply_to` must send
+/// its request again when it does not come.
 pub(crate) fn handled_into<S, M, K, R, F>(
     reply_to: K::Key,
     context: R::Context,
@@ -385,6 +397,7 @@ where
         task,
         read: handled,
         reply: |codec, reply, size| encode(codec, reply, size),
+        nature: Nature::Acknowledgement,
         message: PhantomData,
     })
 }
@@ -428,13 +441,15 @@ where
 /// mailbox when it is pinned here and has room, or else encoded with `reply`
 /// to this silo's ingress, which delivers it here or sends it on as it does
 /// any frame. When neither takes it, as for a grain that is not pinned on a
-/// silo without a network, the silo [hears](Silo::undelivered) of it.
+/// silo without a network, the silo [hears](Silo::undelivered) of it, unless
+/// it is but an [acknowledgement](Nature::Acknowledgement).
 ///
 /// All of it happens before this returns, and so before the turn that led to
 /// the outcome finishes: the silo's drains wait for that turn, and then for
 /// what the ingress has queued.
 fn without_task<S, M, K, R>(
     silo: &'static S,
+    nature: Nature,
     to: K::Key,
     value: (R::Context, Result<M::Reply, CallError>),
     reply: EncodeReply<S, M>,
@@ -454,18 +469,26 @@ fn without_task<S, M, K, R>(
     if frame.is_some_and(|frame| crate::cluster::route(silo, frame)) {
         return;
     }
-    lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
+    lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Refused);
 }
 
 /// Tell the silo that it gave up, for `loss`, the `outcome` of a call, on its
-/// way as message `R` to a grain of `K`.
-fn lose_outcome<S, M, K, R>(silo: &'static S, outcome: &Result<M::Reply, CallError>, loss: Loss)
-where
+/// way as message `R` to a grain of `K`; not of an acknowledgement, which its
+/// grain does without.
+fn lose_outcome<S, M, K, R>(
+    silo: &'static S,
+    nature: Nature,
+    outcome: &Result<M::Reply, CallError>,
+    loss: Loss,
+) where
     S: Silo,
     M: Message,
     K: GrainInterface,
     R: Outcome<M>,
 {
+    if nature == Nature::Acknowledgement {
+        return;
+    }
     let kind = match outcome {
         Ok(_) => Kind::Outcome,
         Err(error) => Kind::NoOutcome(*error),
@@ -505,25 +528,26 @@ where
     let span = crate::trace::detached::<K, S>(silo, &to, R::NAME);
     let sent =
         local::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
+    let nature = underway.nature();
     let sending = async move {
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),
             Err(local::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
             Err(local::Refusal::Refused((_, outcome)) | local::Refusal::Ended((_, outcome))) => {
-                return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
+                return lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Refused);
             }
             Err(local::Refusal::Fenced(_, _, (_, outcome))) => {
-                return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Fenced);
+                return lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Fenced);
             }
         };
         let Some(frame) = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply)
         else {
-            return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Undecodable);
+            return lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Undecodable);
         };
         if local::reroute(silo, frame, Sink::ignore()).await {
             underway.left();
         } else {
-            lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
+            lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Refused);
         }
     };
     #[cfg(feature = "tracing")]
@@ -571,25 +595,26 @@ where
     let span = crate::trace::detached::<K, S>(silo, &to, R::NAME);
     let sent =
         shared::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
+    let nature = underway.nature();
     let sending = async move {
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),
             Err(shared::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
             Err(shared::Refusal::Refused((_, outcome)) | shared::Refusal::Ended((_, outcome))) => {
-                return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
+                return lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Refused);
             }
             Err(shared::Refusal::Fenced(_, _, (_, outcome))) => {
-                return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Fenced);
+                return lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Fenced);
             }
         };
         let Some(frame) = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply)
         else {
-            return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Undecodable);
+            return lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Undecodable);
         };
         if shared::reroute(silo, frame, Sink::ignore()).await {
             underway.left();
         } else {
-            lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
+            lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Refused);
         }
     };
     #[cfg(feature = "tracing")]
