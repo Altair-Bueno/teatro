@@ -1,6 +1,6 @@
 # A transparent drain
 
-Draining a silo without callers seeing errors. Built: `Running::drain`, `DrainConfig` and `Drained` (`crates/teatro-silo/src/host.rs`, `config.rs`), redirection and parking while draining (`activator.rs`: `redirect`, `settle_draining`) and the clock's `Flush` (`clock.rs`). The rustdoc of `Running::drain` states the behaviour.
+Draining a silo without callers seeing errors. Built: `Running::drain`, `DrainConfig` and `Drained` (`crates/teatro-silo/src/host.rs`, `config.rs`), redirection and parking while draining (`activator.rs`: `redirect`, `settle_draining`) and the clock's `Flush` (`clock/`). The rustdoc of `Running::drain` states the behaviour.
 
 ## The contract and its reasons
 
