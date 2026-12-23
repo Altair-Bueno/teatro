@@ -6,6 +6,7 @@ mod bundles;
 mod cluster;
 mod conformance;
 mod conformance_paused;
+mod crashes;
 mod directory;
 mod seed;
 mod shared;

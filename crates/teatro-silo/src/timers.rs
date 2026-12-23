@@ -495,11 +495,11 @@ enum Told {
 /// A start defers its save in the same way when the store of the silo that
 /// hosts the reminder grain does not outlive that silo, as
 /// [`Host::store_outlives_silo`] tells, since saving it first would not
-/// protect it from the end of the silo. Two things then lose the timers
-/// started since the last save, although their starts were answered: a
-/// panic of the reminder grain's own task, and a save the store refuses or
-/// does not answer, be it that of a later start, stop or firing, which ends
-/// the activation. A timer started again since the last save falls back to
+/// protect it from the end of the silo, a panic of any grain included. While
+/// the silo lives, one thing loses the timers started since the last save,
+/// although their starts were answered: a save the store refuses or does not
+/// answer, be it that of a later start, stop or firing, which ends the
+/// activation. A timer started again since the last save falls back to
 /// the one it replaced. A stop, and the end of a one-shot timer, are always
 /// saved at once, so that no timer that was stopped or fired comes back.
 ///

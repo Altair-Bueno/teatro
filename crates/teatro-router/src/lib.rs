@@ -85,7 +85,9 @@
 //! [`SiloOnly`](teatro::SiloOnly), as stores and links are: the border silo
 //! routes it to the grain it picks, one of these or a grain of the
 //! application's own. They are pinned grains of the border silo: the router
-//! never asks a plug on another silo.
+//! never asks a plug on another silo. **A plug that panics on what a peer sent
+//! ends the border's process**, as
+//! [any grain does](teatro_silo::Boot::start).
 //!
 //! - For authentication, `TokenAuthenticator` verifies JSON Web Tokens, and
 //!   `CertificateAuthenticator` knows a peer by the client certificate its

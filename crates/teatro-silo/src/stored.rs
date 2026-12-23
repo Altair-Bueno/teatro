@@ -75,9 +75,8 @@ pub trait Stores<G: Virtual> {
     /// [`MemoryStores`](crate::MemoryStores), lets its grains answer before
     /// they are saved, as its store is lost with the silo just as a grain
     /// not saved yet is: see [`Host::store_outlives_silo`]. It accepts for
-    /// them that a panic of a grain's task, or a later save its store
-    /// refuses or does not answer, loses what they had answered but not
-    /// saved.
+    /// them that a later save its store refuses or does not answer loses what
+    /// they had answered but not saved.
     ///
     /// A source may answer `false` only if its store handles requests in the
     /// order they arrive, as [`MemoryStore`](crate::MemoryStore) does by

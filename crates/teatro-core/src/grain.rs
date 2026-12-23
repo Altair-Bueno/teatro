@@ -102,6 +102,10 @@ impl<I: GrainInterface> fmt::Debug for GrainId<I> {
 /// Grains come in three kinds, [`Virtual`], [`Stateless`] and [`Pinned`],
 /// which share every trait in this module and differ only in how they are
 /// activated and whether they are stored.
+///
+/// A panic in a grain, in a turn or outside of one, ends the process its silo
+/// runs in, as the grain may be left half changed: a turn that cannot go on
+/// returns an error instead.
 pub trait Grain: 'static {
     /// The interface this grain implements.
     type Interface: GrainInterface;

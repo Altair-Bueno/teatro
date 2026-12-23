@@ -1343,7 +1343,7 @@ where
         let (silo, exports) = (self.silo, Arc::clone(&self.shard.exports));
         let _refused_task_settles = self.spawn(Box::pin(async move {
             // Not in the shard's turn: a codec that panics there would end
-            // the shard with all its sessions.
+            // the process.
             let proxied = exports.proxy(silo, used, &frame.key, &frame.payload, size);
             drop((exports, frame));
             let answered = match proxied {

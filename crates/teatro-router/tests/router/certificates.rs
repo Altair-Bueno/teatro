@@ -461,7 +461,7 @@ fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
     assert!(authenticator().subject(&always, Duration::ZERO).is_ok());
 }
 
-/// A pinned grain that panics is gone, and every later peer with it.
+/// A pinned grain that panics ends the process of its border.
 #[test]
 fn no_change_to_a_certificate_makes_the_authenticator_panic() {
     let good = certificate(SEVEN);

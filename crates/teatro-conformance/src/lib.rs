@@ -11,7 +11,8 @@
 //! The suite runs on the [`local`] flavor, which every binding
 //! supports. Bindings with a timer grain run the scenarios of [`timers`] too,
 //! and those whose executor ends only the task that panicked those of
-//! [`panics`].
+//! [`panics`]. The scenario of [`crashes`] ends its process, so it runs in a
+//! child of the test's.
 #![no_std]
 #![expect(
     clippy::missing_panics_doc,
@@ -245,6 +246,7 @@ pub const RELAPSING: u32 = 905;
 pub const BUS: u32 = 1;
 
 pub mod answers;
+pub mod crashes;
 pub mod delivery;
 pub mod directory;
 pub mod drains;

@@ -59,7 +59,7 @@ type Proxy<S> = Box<dyn Fn(&'static S, &[u8], &[u8], FrameSize) -> Proxied>;
 /// interfaces cannot either.
 ///
 /// A codec runs in a turn of the border's grain. **One that panics on what a
-/// peer sent takes the whole border down**, and may take the process: export
+/// peer sent ends the process**, as any grain that panics does: export
 /// only messages whose decoding does not panic, whatever the bytes, and bound
 /// how deep a type that holds itself may nest.
 pub struct LocalExports<S: Silo>(Table<Proxy<S>>);
@@ -208,7 +208,7 @@ impl<K: Channels> Message for Arrived<K> {
 /// **Let only a domain in that this silo trusts**, as an edge trusts its cloud:
 ///
 /// - What a peer sends is decoded in a turn of this grain, and a panic there
-///   ends the border: see [`LocalExports`].
+///   ends the process: see [`LocalExports`].
 /// - One peer can take every place of
 ///   [`open_frames`](LocalBorderConfig::open_frames).
 /// - The dates of a certificate are checked by TLS alone, as a connection

@@ -279,6 +279,7 @@ macro_rules! flavor {
             use crate::cluster::{CodecOf, DrainingApi, Loss, Serves};
             use crate::config::{Deferral, HostConfig, Locating, PoolConfig};
             use crate::context::{Awaiting, Cx, Responder};
+            use crate::crash::fatal;
             use crate::delivery::$flavor as delivery;
             use crate::host::{
                 Activate, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Reply,
@@ -562,7 +563,7 @@ macro_rules! flavor {
             {
                 let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
                 let mut responder = Responder::of(silo, &envelope.sink);
-                let handled = grain.query(envelope.request, &mut cx, &mut responder).await;
+                let handled = fatal(grain.query(envelope.request, &mut cx, &mut responder)).await;
                 #[cfg(feature = "tracing")]
                 crate::trace::handled::<G>(matches!(handled, Ok(Ok(()))));
                 match handled {
@@ -834,7 +835,7 @@ macro_rules! flavor {
                 let mut cx = Cx::new(silo, id, deadline);
                 let mut responder = Responder::of(silo, sink);
                 async move {
-                    let handled = grain.dispatch(request, &mut cx, &mut responder).await;
+                    let handled = fatal(grain.dispatch(request, &mut cx, &mut responder)).await;
                     #[cfg(feature = "tracing")]
                     crate::trace::handled::<G>(handled.is_ok());
                     match handled {
@@ -1242,7 +1243,7 @@ macro_rules! flavor {
                 $($stored)*
                 $($handback)*
             {
-                Box::pin(run_virtual::<G, S>(silo, key, inbox, lineage))
+                Box::pin(fatal(run_virtual::<G, S>(silo, key, inbox, lineage)))
             }
 
             fn placed<G, S>(silo: &'static S, key: &Key<G>) -> bool
@@ -1292,9 +1293,9 @@ macro_rules! flavor {
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
                 let backlog = Backlog::new(inbox, asks, config.activator);
                 spawn_at_boot(boot, move |silo| {
-                    Box::pin(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
+                    Box::pin(fatal(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
                         silo, None, activator, backlog,
-                    ))
+                    )))
                 });
                 if mode == Mode::PerKey {
                     boot.on_fence(fence::<I, S>);
@@ -1377,7 +1378,7 @@ macro_rules! flavor {
                 Key<G>: Hash,
                 $($extra)*
             {
-                Box::pin(run_pinned::<G, S>(silo, None, grain, backlog))
+                Box::pin(fatal(run_pinned::<G, S>(silo, None, grain, backlog)))
             }
 
             /// Start the activator of `G`'s interface once the silo is
@@ -1529,7 +1530,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
             {
-                Box::pin(run_stateless::<G, S>(silo, inbox, Ending(lineage.done)))
+                Box::pin(fatal(run_stateless::<G, S>(silo, inbox, Ending(lineage.done))))
             }
 
             /// Host stateless grains of type `G`: a fresh activation for
@@ -1631,7 +1632,7 @@ macro_rules! flavor {
                     keys.insert(key.clone(), mailbox);
                     let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                     spawn_at_boot(boot, move |silo| {
-                        Box::pin(run_pinned::<G, S>(silo, Some(key), grain, backlog))
+                        Box::pin(fatal(run_pinned::<G, S>(silo, Some(key), grain, backlog)))
                     });
                 }
                 Host::pinned(keys, None)
@@ -1792,7 +1793,7 @@ macro_rules! flavor {
                     mailboxes.insert(key.clone(), mailbox);
                     let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                     spawn_at_boot(boot, move |silo| {
-                        Box::pin(run_pool::<G, S>(silo, key, config.members, backlog))
+                        Box::pin(fatal(run_pool::<G, S>(silo, key, config.members, backlog)))
                     });
                 }
                 Host::pinned(mailboxes, None)
@@ -1911,7 +1912,7 @@ macro_rules! flavor {
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                 let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                 spawn_at_boot(boot, move |silo| {
-                    Box::pin(run_pinned::<Spawner<$task>, S>(silo, None, Spawner::default(), backlog))
+                    Box::pin(fatal(run_pinned::<Spawner<$task>, S>(silo, None, Spawner::default(), backlog)))
                 });
                 Host::pinned(HashMap::new(), Some(mailbox))
             }

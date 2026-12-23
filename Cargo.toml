@@ -58,6 +58,7 @@ opentelemetry-appender-tracing = { version = "0.33.1", default-features = false 
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", default-features = false }
 pathdiff = { version = "0.2.3", default-features = false }
+pin-project-lite = { version = "0.2.19", default-features = false }
 pollster = { version = "1.0.3", default-features = false }
 postcard = { version = "1.2.0", default-features = false }
 proc-macro2 = { version = "1.0.107", default-features = false }

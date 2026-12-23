@@ -573,6 +573,7 @@ macro_rules! flavor {
             use crate::delivery::Handed;
             use crate::host::{Boot, ChannelsOf, Continue, Drained, Envelope, Hold, Hooks, Host, Owed, Sink, Standing};
             use crate::placement::Placed;
+            use crate::crash::fatal;
             use crate::spawner::{Refused, spawn_detached, try_spawn_detached};
 
             /// A task handing `frame` to the link to `peer`, or to the
@@ -1379,9 +1380,9 @@ macro_rules! flavor {
                         undelivered: undelivered.leak(),
                         tasks: PhantomData,
                     };
-                    let ingress: $task = Box::pin(grain.run(silo, Requests::new([inbox, own, overflowed], began, retired)));
+                    let ingress: $task = Box::pin(fatal(grain.run(silo, Requests::new([inbox, own, overflowed], began, retired))));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
-                    let renewing: $task = Box::pin(membership.run(silo, fences, alarms, withdrawn, (left, windows)));
+                    let renewing: $task = Box::pin(fatal(membership.run(silo, fences, alarms, withdrawn, (left, windows))));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
                 boot.on_drain(move |_| steer::<S>(withdraw.clone()));

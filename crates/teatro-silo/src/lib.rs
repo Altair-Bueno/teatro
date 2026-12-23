@@ -122,6 +122,7 @@ mod clock;
 mod cluster;
 mod config;
 mod context;
+mod crash;
 mod delivery;
 mod driver;
 mod growing;
