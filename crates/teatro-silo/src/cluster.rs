@@ -24,6 +24,7 @@ pub(crate) use calls::Landing;
 pub use calls::Load;
 pub use calls::Sound;
 pub use ingress::Ingress;
+pub use ingress::Seeks;
 pub(crate) use ingress::Served;
 pub use ingress::Serves;
 pub(crate) use ingress::local;

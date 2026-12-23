@@ -38,10 +38,12 @@ use super::Loss;
 use super::PeerOf;
 use super::Undeliverable;
 use super::encode;
+use crate::activator::ActivatorApi;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::config::HostConfig;
 use crate::crash::fatal_call;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -49,6 +51,7 @@ use crate::host::Done;
 use crate::host::Envelope;
 use crate::host::Hold;
 use crate::host::Inbox;
+use crate::host::Mailbox;
 use crate::host::Owed;
 use crate::host::Reached;
 use crate::host::Released;
@@ -307,6 +310,29 @@ impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for SiloOnly {
     where
         S: Route<I>,
     {
+        None
+    }
+}
+
+/// How a silo `S` whose tasks are `F` that pins or pools some grains of
+/// interface `I`, which `Self` places, reaches those of other keys.
+///
+/// They may be pinned on other silos, so a placement that lets a grain live on
+/// another silo has the silo ask the directory where they are, as
+/// [`host_remote`](crate::shared::host_remote) does, and asks that the silo
+/// routes `I` with its own requests as [mail](Route::Mail), as every silo
+/// routing what [`pin`](crate::shared::pin) returns does. Grains placed
+/// [`SiloOnly`] are looked for nowhere else, and nothing is asked.
+pub trait Seeks<S: Silo, I: GrainInterface, F>: Serves<S, I, F> {
+    /// Start what finds the grains of `I` that other silos pin, once the silo
+    /// is shared, as `config` says; `None` when they never live on another
+    /// silo.
+    fn elsewhere(boot: &mut Boot<S>, config: &HostConfig)
+    -> Option<Mailbox<ActivatorApi<I, S>, S>>;
+}
+
+impl<S: Silo, I: GrainInterface, F> Seeks<S, I, F> for SiloOnly {
+    fn elsewhere(_: &mut Boot<S>, _: &HostConfig) -> Option<Mailbox<ActivatorApi<I, S>, S>> {
         None
     }
 }

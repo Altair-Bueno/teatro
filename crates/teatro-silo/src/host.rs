@@ -1432,6 +1432,9 @@ enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
     Pinned {
         keys: HashMap<I::Key, Mailbox<I, S, R>>,
         any: Option<Mailbox<I, S, R>>,
+        /// The activator that finds the grains of other keys on other silos,
+        /// and starts none.
+        elsewhere: Option<Mailbox<ActivatorApi<I, S, R>, S>>,
     },
     Activated {
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
@@ -1487,7 +1490,27 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
         any: Option<Mailbox<I, S, R>>,
     ) -> Self {
         Self {
-            hosting: Hosting::Pinned { keys, any },
+            hosting: Hosting::Pinned {
+                keys,
+                any,
+                elsewhere: None,
+            },
+            store_outlives_silo: true,
+        }
+    }
+
+    /// Pinned grains serving `keys`, and `elsewhere`, when given, finding
+    /// those of other keys that other silos pin.
+    pub(crate) const fn pinned_beside(
+        keys: HashMap<I::Key, Mailbox<I, S, R>>,
+        elsewhere: Option<Mailbox<ActivatorApi<I, S, R>, S>>,
+    ) -> Self {
+        Self {
+            hosting: Hosting::Pinned {
+                keys,
+                any: None,
+                elsewhere,
+            },
             store_outlives_silo: true,
         }
     }
@@ -1539,6 +1562,12 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     /// silos share. `None` for hosts that start activations, which belong
     /// to their own silo.
     ///
+    /// Only the pinned grains are shared. The other silo hands back messages
+    /// for a key that none of them serves, even when a third silo pins it,
+    /// as what finds it there belongs to the silo that called
+    /// [`pin`](crate::shared::pin) or [`pool`](crate::shared::pool). Nor does
+    /// it advertise the grains, or serve them to other silos.
+    ///
     /// Sharing a store does not change what the grains saved in it were told
     /// of it: host them with [`Stores`](crate::Stores) that answer `true` to
     /// [`outlives_silo`](crate::Stores::outlives_silo), which
@@ -1547,7 +1576,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     pub fn share(&self) -> Option<Self> {
         match &self.hosting {
             Hosting::Nothing => Some(Self::nothing()),
-            Hosting::Pinned { keys, any } => Some(Self::pinned(keys.clone(), any.clone())),
+            Hosting::Pinned { keys, any, .. } => Some(Self::pinned(keys.clone(), any.clone())),
             Hosting::Activated { .. } => None,
         }
     }
@@ -1566,10 +1595,14 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
         }
     }
 
+    /// The activator that knows where grains live: the one that starts them
+    /// here, or, beside pinned grains, the one that only finds others on
+    /// other silos.
     pub(crate) const fn activator(&self) -> Option<&Mailbox<ActivatorApi<I, S, R>, S>> {
         match &self.hosting {
             Hosting::Activated { activator, .. } => Some(activator),
-            Hosting::Nothing | Hosting::Pinned { .. } => None,
+            Hosting::Pinned { elsewhere, .. } => elsewhere.as_ref(),
+            Hosting::Nothing => None,
         }
     }
 
@@ -1596,7 +1629,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     /// The keys pinned grains serve, and whether one serves every key.
     pub(crate) fn pinned_keys(&self) -> (impl Iterator<Item = &I::Key>, bool) {
         match &self.hosting {
-            Hosting::Pinned { keys, any } => {
+            Hosting::Pinned { keys, any, .. } => {
                 (Some(keys.keys()).into_iter().flatten(), any.is_some())
             }
             Hosting::Nothing | Hosting::Activated { .. } => (None.into_iter().flatten(), false),
@@ -1606,7 +1639,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     /// Whether a pinned grain serves `key`.
     pub(crate) fn pins(&self, key: &I::Key) -> bool {
         match &self.hosting {
-            Hosting::Pinned { keys, any } => any.is_some() || keys.contains_key(key),
+            Hosting::Pinned { keys, any, .. } => any.is_some() || keys.contains_key(key),
             Hosting::Nothing | Hosting::Activated { .. } => false,
         }
     }
@@ -1616,10 +1649,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     pub(crate) fn target(&self, silo: &'static S, key: &I::Key) -> Target<'_, I, S, R> {
         match &self.hosting {
             Hosting::Nothing => Target::Refused,
-            Hosting::Pinned { keys, any } => keys
-                .get(key)
-                .or(any.as_ref())
-                .map_or(Target::Refused, Target::Grain),
+            Hosting::Pinned {
+                keys,
+                any,
+                elsewhere,
+            } => match (keys.get(key).or(any.as_ref()), elsewhere) {
+                (Some(mailbox), _) => Target::Grain(mailbox),
+                (None, Some(activator)) if silo.network().is_some() => Target::Activator(activator),
+                (None, _) => Target::Refused,
+            },
             Hosting::Activated {
                 activator, allows, ..
             } => {

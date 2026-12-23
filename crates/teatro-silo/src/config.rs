@@ -423,6 +423,29 @@ pub struct PoolConfig {
     /// Requests each key queues while every member is busy.
     #[builder(default = Capacity::Unbounded)]
     pub mailbox: Capacity,
+    /// How many senders to keys the silo does not pool may wait for where
+    /// those live, as [`HostConfig::activator`].
+    #[builder(default = Capacity::Unbounded)]
+    pub activator: Capacity,
+    /// How many keys pooled on other silos the silo remembers the location
+    /// of, as [`HostConfig::locations`].
+    #[builder(default = Capacity::Unbounded)]
+    pub locations: Capacity,
+    /// How long such a location is trusted before the directory is asked
+    /// again, as [`HostConfig::location_ttl`].
+    #[builder(required, default = Some(Duration::from_secs(30)))]
+    pub location_ttl: Option<Duration>,
+}
+
+impl PoolConfig {
+    /// The settings of a host that reaches pools on other silos.
+    pub(crate) fn elsewhere(&self) -> HostConfig {
+        HostConfig::builder()
+            .activator(self.activator)
+            .locations(self.locations)
+            .location_ttl(self.location_ttl)
+            .build()
+    }
 }
 
 /// Settings of the grains of one interface on a silo.
@@ -440,7 +463,8 @@ pub struct HostConfig {
     #[builder(default = Capacity::Unbounded)]
     pub mailbox: Capacity,
     /// Mailbox of the interface's activator: how many senders may wait for
-    /// it to resolve the mailbox of an activation.
+    /// it to resolve the mailbox of an activation, or, for a pinned
+    /// interface, where a key that other silos pin lives.
     #[builder(default = Capacity::Unbounded)]
     pub activator: Capacity,
     /// How many deferred turns a virtual activation may hold unsaved; the

@@ -250,6 +250,7 @@ pub mod crashes;
 pub mod delivery;
 pub mod directory;
 pub mod drains;
+pub mod elsewhere;
 pub mod executor;
 pub mod full;
 pub mod panics;
@@ -15468,6 +15469,19 @@ macro_rules! conformance_tests {
             drains_are_cut_short_by_messages_no_silo_takes,
             drains_are_cut_short_by_calls_no_silo_takes,
         );
+        $crate::conformance_tests!(@elsewhere $harness;
+            silos_pinning_a_grain_reach_those_pinned_elsewhere,
+            outcomes_reach_grains_pinned_elsewhere,
+            timers_reach_grains_pinned_elsewhere,
+            items_reach_grains_pinned_elsewhere,
+            grains_nobody_pins_are_refused_alike,
+            capabilities_pinned_elsewhere_are_not_looked_for,
+            lone_silos_refuse_grains_they_do_not_pin_at_once,
+            silos_naming_each_other_for_a_grain_end_its_messages,
+            grains_remembered_on_a_silo_that_pins_others_are_found,
+            senders_wait_for_a_grain_whose_silo_drains,
+            silos_that_reached_grains_pinned_elsewhere_drain_cleanly,
+        );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
                 "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
@@ -15576,6 +15590,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::drains::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@elsewhere $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::elsewhere::$scenario::<$harness>,
                 );
             }
         )*

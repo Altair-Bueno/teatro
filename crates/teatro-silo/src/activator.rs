@@ -361,7 +361,7 @@ pub(crate) enum Mode {
     PerKey,
     /// A fresh activation for every request.
     PerRequest,
-    /// No activation here: every grain lives on another silo.
+    /// No activation here: every grain it is asked for lives on another silo.
     Remote,
 }
 

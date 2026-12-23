@@ -307,6 +307,7 @@ pub use cluster::Loss;
 pub use cluster::Network;
 pub use cluster::PeerOf;
 pub use cluster::Replies;
+pub use cluster::Seeks;
 pub use cluster::Sends;
 pub use cluster::Serves;
 pub use cluster::Sound;

@@ -1,0 +1,1125 @@
+//! Scenarios for a cluster whose silos each pin or pool other keys of the
+//! same interfaces: where a grain lives does not show to a silo that pins
+//! others.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+use core::future::Future;
+use core::future::ready;
+use core::time::Duration;
+
+use duplicate::duplicate;
+use futures_util::FutureExt as _;
+use futures_util::future::join;
+use futures_util::future::join_all;
+use teatro::Activation as _;
+use teatro::Anywhere;
+use teatro::CallError;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::LocalCallInto;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Outcome;
+use teatro::Pinned;
+use teatro::Receives;
+use teatro::SiloOnly;
+use teatro::runtime::Fingerprint;
+use teatro::system::Advertise;
+use teatro::system::Claim;
+use teatro::system::ClaimNumber;
+use teatro::system::Claimed;
+use teatro::system::Delivery;
+use teatro::system::DirectoryApi;
+use teatro::system::Leave;
+use teatro::system::Locate;
+use teatro::system::Publish;
+use teatro::system::Receive;
+use teatro::system::Release;
+use teatro::system::Renew;
+use teatro::system::SpawnApi;
+use teatro::system::Start;
+use teatro::system::Subscribe;
+use teatro::system::SubscribersApi;
+use teatro::system::Superseded;
+use teatro::system::Term;
+use teatro::system::TimerApi;
+use teatro::system::TopicApi;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Cx;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::Local;
+use teatro_silo::LocalTask;
+use teatro_silo::Loss;
+use teatro_silo::MemoryStores;
+use teatro_silo::Network;
+use teatro_silo::PoolConfig;
+use teatro_silo::Running;
+use teatro_silo::Seed;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::SpawnLocal;
+use teatro_silo::Stored;
+use teatro_silo::StoredConfig;
+use teatro_silo::Subscribers;
+use teatro_silo::TimerHosts;
+use teatro_silo::TimersConfig;
+use teatro_silo::TopicConfig;
+use teatro_silo::TopicHosts;
+use teatro_silo::Undeliverable;
+use teatro_silo::local;
+
+use super::Harness;
+use super::KitClaims;
+use super::KitClaimsApi;
+use super::KitCluster;
+use super::KitCodec;
+use super::KitDirectory;
+use super::KitFrames;
+use super::KitInbox;
+use super::KitLink;
+use super::KitPeer;
+use super::KitWire;
+use super::MEMBERS;
+use super::Ticks;
+use super::counter_key;
+use super::ended_within;
+use super::read_pair;
+use super::write_pair;
+
+/// Suite message `kit.elsewhere.stow`: tell the test, and answer the item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.elsewhere.stow", reply = u32)]
+pub struct Stow(pub u32);
+
+/// Suite message `kit.elsewhere.stowed`: what became of a [`Stow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.elsewhere.stowed", reply = ())]
+pub struct Stowed(Result<u32, CallError>);
+
+/// Suite message `kit.elsewhere.arrived`: an item of [`Ticks`], and the
+/// context its grain subscribed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.elsewhere.arrived", reply = ())]
+pub struct Arrived(u32, u32);
+
+/// Suite message `kit.elsewhere.occupy`: keep the grain busy until the test
+/// lets it go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.elsewhere.occupy", reply = ())]
+pub struct Occupy;
+
+impl Outcome<Stow> for Stowed {
+    type Context = u32;
+}
+
+impl From<(u32, Result<u32, CallError>)> for Stowed {
+    fn from((_, stowed): (u32, Result<u32, CallError>)) -> Self {
+        Self(stowed)
+    }
+}
+
+impl Delivery<Ticks> for Arrived {
+    type Context = u32;
+}
+
+impl From<(u32, u32)> for Arrived {
+    fn from((context, item): (u32, u32)) -> Self {
+        Self(context, item)
+    }
+}
+
+impl KitWire for Stow {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.0.write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        u32::read(bytes).map(Self)
+    }
+}
+
+impl KitWire for Occupy {
+    fn write(&self, _: &mut [u8]) -> Option<usize> {
+        Some(0)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.is_empty().then_some(Self)
+    }
+}
+
+impl KitWire for Arrived {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        write_pair(self.0, self.1, out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        read_pair(bytes).map(|(context, item)| Self(context, item))
+    }
+}
+
+/// Grains pinned per key.
+#[teatro::interface(
+    name = "kit.elsewhere.shelf",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait ShelfApi {
+    #[accepts]
+    fn stow(_: Stow);
+    #[accepts]
+    #[outcome(Stow)]
+    fn stowed(_: Stowed);
+    #[accepts]
+    #[callback]
+    fn arrived(_: Arrived);
+    #[accepts]
+    fn occupy(_: Occupy);
+}
+
+/// Grains pooled per key.
+#[teatro::interface(
+    name = "kit.elsewhere.bin",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait BinApi {
+    #[accepts]
+    fn stow(_: Stow);
+    #[accepts]
+    #[outcome(Stow)]
+    fn stowed(_: Stowed);
+    #[accepts]
+    #[callback]
+    fn arrived(_: Arrived);
+    #[accepts]
+    fn occupy(_: Occupy);
+}
+
+/// Grains pinned per key that never leave their silo.
+#[teatro::interface(name = "kit.elsewhere.safe", version = 1, key = u32, placement = SiloOnly)]
+pub trait SafeApi {
+    #[accepts]
+    fn stow(_: Stow);
+}
+
+/// What a grain of a [`Depot`] ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    Stow(u32),
+    Stowed(Result<u32, CallError>),
+    Arrived(u32, u32),
+}
+
+/// A turn: the silo and the key of its grain, and what it ran.
+type Turn = (KitPeer, u32, Ran);
+
+duplicate! {
+    [
+        Keeper  Api;
+        [Shelf] [ShelfApi];
+        [Bin]   [BinApi];
+    ]
+    /// A grain that tells the test of its turns.
+    #[derive(Debug, Default, teatro::LocalDispatch)]
+    pub struct Keeper;
+
+    impl Grain for Keeper {
+        type Interface = Api;
+        type Error = NoReply;
+    }
+
+    impl Pinned for Keeper {}
+
+    impl<B: Binding> LocalHandle<Stow, Cx<Depot<B>, Api>> for Keeper {
+        fn handle(
+            &mut self,
+            Stow(item): Stow,
+            cx: &mut Cx<Depot<B>, Api>,
+        ) -> impl Future<Output = Result<u32, NoReply>> {
+            cx.silo().ran(*cx.id().key(), Ran::Stow(item));
+            ready(Ok(item))
+        }
+    }
+
+    impl<B: Binding> LocalHandle<Stowed, Cx<Depot<B>, Api>> for Keeper {
+        fn handle(
+            &mut self,
+            Stowed(stowed): Stowed,
+            cx: &mut Cx<Depot<B>, Api>,
+        ) -> impl Future<Output = Result<(), NoReply>> {
+            cx.silo().ran(*cx.id().key(), Ran::Stowed(stowed));
+            ready(Ok(()))
+        }
+    }
+
+    impl<B: Binding> LocalHandle<Arrived, Cx<Depot<B>, Api>> for Keeper {
+        fn handle(
+            &mut self,
+            Arrived(context, item): Arrived,
+            cx: &mut Cx<Depot<B>, Api>,
+        ) -> impl Future<Output = Result<(), NoReply>> {
+            cx.silo().ran(*cx.id().key(), Ran::Arrived(context, item));
+            ready(Ok(()))
+        }
+    }
+
+    impl<B: Binding> LocalHandle<Occupy, Cx<Depot<B>, Api>> for Keeper {
+        async fn handle(
+            &mut self,
+            Occupy: Occupy,
+            cx: &mut Cx<Depot<B>, Api>,
+        ) -> Result<(), NoReply> {
+            let (release, mut released) = B::Channels::channel(Capacity::ONE);
+            let _test_gone = B::Channels::try_send(&cx.silo().busy, release);
+            let _released_or_gone: Option<()> = B::Channels::recv(&mut released).await;
+            Ok(())
+        }
+    }
+}
+
+/// A grain that never leaves its silo.
+#[derive(Debug, teatro::LocalDispatch)]
+pub struct Safe;
+
+impl Grain for Safe {
+    type Interface = SafeApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Safe {}
+
+impl<C> LocalHandle<Stow, C> for Safe {
+    fn handle(
+        &mut self,
+        Stow(item): Stow,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(Ok(item))
+    }
+}
+
+type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
+type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
+
+/// Lets an [occupied](Occupy) grain go.
+type Relief<B> = Sender<B, ()>;
+
+/// A question a silo asked the directory: which silo asked, and where which
+/// grain lives.
+type Question = (KitPeer, Fingerprint, Vec<u8>);
+
+/// A silo's view of the directory, which tells the test where the silo asks
+/// that a grain lives, and names a silo of the test's choice for the grains
+/// of one key that nobody pins.
+#[derive(teatro::LocalDispatch)]
+#[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
+pub struct Signpost<B: Binding> {
+    me: KitPeer,
+    directory: KitDirectory,
+    asked: Sender<B, Question>,
+    astray: Option<KitPeer>,
+}
+
+impl<B: Binding> fmt::Debug for Signpost<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Signpost")
+            .field("me", &self.me)
+            .field("astray", &self.astray)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Binding> Grain for Signpost<B> {
+    type Interface = DirectoryApi<Vec<u8>, KitPeer>;
+    type Error = NoReply;
+}
+
+impl<B: Binding> Pinned for Signpost<B> {}
+
+impl<B, C> LocalHandle<Locate<Vec<u8>, KitPeer>, C> for Signpost<B>
+where
+    B: Binding,
+    KitDirectory: LocalHandle<Locate<Vec<u8>, KitPeer>, C>,
+{
+    async fn handle(
+        &mut self,
+        locate: Locate<Vec<u8>, KitPeer>,
+        cx: &mut C,
+    ) -> Result<Option<KitPeer>, NoReply> {
+        let question = (self.me, locate.interface, locate.key.clone());
+        let _test_gone = B::Channels::try_send(&self.asked, question);
+        if self.astray.is_some() && locate.key == counter_key(ASTRAY) {
+            return Ok(self.astray);
+        }
+        LocalHandle::handle(&mut self.directory, locate, cx).await
+    }
+}
+
+duplicate! {
+    [
+        message                      answer;
+        [Leave]                      [()];
+        [Claim<Vec<u8>, KitPeer>]    [Result<(), Claimed<KitPeer>>];
+        [Release<Vec<u8>>]           [()];
+    ]
+    impl<B, C> LocalHandle<message, C> for Signpost<B>
+    where
+        B: Binding,
+        KitDirectory: LocalHandle<message, C>,
+    {
+        fn handle(
+            &mut self,
+            msg: message,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<answer, NoReply>> {
+            LocalHandle::handle(&mut self.directory, msg, cx)
+        }
+    }
+}
+
+duplicate! {
+    [
+        message                 answer;
+        [Renew]                 [Result<Term, Superseded>];
+        [Advertise<Vec<u8>>]    [()];
+    ]
+    impl<B, C> LocalQuery<message, C> for Signpost<B>
+    where
+        B: Binding,
+        KitDirectory: LocalQuery<message, C>,
+    {
+        fn query(
+            &self,
+            msg: message,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<answer, NoReply>> {
+            LocalQuery::query(&self.directory, msg, cx)
+        }
+    }
+}
+
+type Listening<S, J> = Stored<Subscribers<Ticks, J, Arrived>, S>;
+
+/// A silo that pins some shelves and pools some bins, or only reaches them.
+pub struct Depot<B: Binding> {
+    me: KitPeer,
+    binding: B,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
+    clock: Host<ClockApi<Local>, Self>,
+    shelves: Host<ShelfApi, Self>,
+    bins: Host<BinApi, Self>,
+    safes: Host<SafeApi, Self>,
+    shelf_timers: TimerHosts<ShelfApi, Self>,
+    bin_timers: TimerHosts<BinApi, Self>,
+    ticks: TopicHosts<Ticks, Self>,
+    shelf_listeners: Listening<Self, ShelfApi>,
+    bin_listeners: Listening<Self, BinApi>,
+    claims: Host<KitClaimsApi, Self>,
+    network: Option<Network<Self>>,
+    ran: Sender<B, Turn>,
+    lost: Sender<B, Loss>,
+    busy: Sender<B, Relief<B>>,
+}
+
+impl<B: Binding> fmt::Debug for Depot<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Depot")
+            .field("me", &self.me)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Binding> Depot<B> {
+    fn ran(&self, key: u32, ran: Ran) {
+        let _test_gone = B::Channels::try_send(&self.ran, (self.me, key, ran));
+    }
+}
+
+impl<B: Binding> Silo for Depot<B> {
+    type Binding = B;
+    type Cluster = KitCluster;
+
+    fn binding(&self) -> &B {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+
+    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
+        let _test_gone = B::Channels::try_send(&self.lost, lost.loss);
+    }
+}
+
+teatro_silo::routes!(impl<B: Binding> Depot<B> {
+    SpawnApi<LocalTask> => spawner,
+    ClockApi<Local> => clock,
+    ShelfApi => shelves,
+    BinApi => bins,
+    SafeApi => safes,
+    TimerApi<ShelfApi, _> => shelf_timers,
+    TimerApi<BinApi, _> => bin_timers,
+    topic Ticks => ticks,
+    stored SubscribersApi<Ticks, ShelfApi, Arrived> = Subscribers<Ticks, ShelfApi, Arrived>
+        => shelf_listeners,
+    stored SubscribersApi<Ticks, BinApi, Arrived> = Subscribers<Ticks, BinApi, Arrived>
+        => bin_listeners,
+    KitClaimsApi => claims,
+});
+
+/// The silos of a [`Yard`]. [`ONE`] pins and pools key 1, [`TWO`] key 2, and
+/// [`NONE`] no key.
+const ONE: KitPeer = 1;
+const TWO: KitPeer = 2;
+const NONE: KitPeer = 3;
+/// The silo a scenario starts later.
+const LATER: KitPeer = 4;
+
+/// The key that [`ONE`] pins and pools, and the one that [`TWO`] does.
+const HERE: u32 = 1;
+const THERE: u32 = 2;
+/// A key that [`LATER`] pins and pools, when it runs.
+const MOVED: u32 = 5;
+/// A key nobody pins, for which the silos of an [astray](Yard::astray) yard
+/// name each other.
+const ASTRAY: u32 = 8;
+/// A key nobody pins.
+const NOBODYS: u32 = 9;
+
+/// How long a message or its reply may take: no scenario waits for it to
+/// pass, on a busy machine either.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a sender told that a grain's silo drains waits before it asks
+/// again.
+const RETRY: Duration = Duration::from_millis(20);
+
+/// How the keys of a silo are hosted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hosting {
+    Pinned,
+    Pooled,
+}
+
+const BOTH: [Hosting; 2] = [Hosting::Pinned, Hosting::Pooled];
+
+/// Evaluate `$do` with `$api` naming the interface of the grains hosted as
+/// `$hosting` says.
+macro_rules! on {
+    ($hosting:expr, $api:ident => $do:expr) => {
+        match $hosting {
+            Hosting::Pinned => {
+                type $api = ShelfApi;
+                $do
+            }
+            Hosting::Pooled => {
+                type $api = BinApi;
+                $do
+            }
+        }
+    };
+}
+
+/// A silo of a [`Yard`].
+struct Site<B: Binding> {
+    client: Client<Depot<B>>,
+    running: Running<Depot<B>>,
+}
+
+/// A cluster of depots, and what the test hears of them.
+struct Yard<B: Binding> {
+    binding: B,
+    seed: Seed,
+    wires: Vec<(KitPeer, KitFrames<B>)>,
+    frames: Vec<(KitPeer, KitInbox<B>)>,
+    first: Option<&'static Depot<B>>,
+    tells: (Sender<B, Turn>, Sender<B, Question>, Sender<B, Loss>),
+    /// Where a grain that is [occupied](Occupy) hands what lets it go.
+    busy: (Sender<B, Relief<B>>, Receiver<B, Relief<B>>),
+    turns: Receiver<B, Turn>,
+    asked: Receiver<B, Question>,
+    losses: Receiver<B, Loss>,
+}
+
+impl<B: Binding + SpawnLocal + Clone> Yard<B> {
+    fn new<H: Harness<Binding = B>>(binding: B) -> Self {
+        let (wires, frames) = [ONE, TWO, NONE, LATER]
+            .into_iter()
+            .map(|peer| {
+                let (wire, frames) = B::Channels::channel(Capacity::Unbounded);
+                ((peer, wire), (peer, frames))
+            })
+            .unzip();
+        let (ran, turns) = B::Channels::channel(Capacity::Unbounded);
+        let (asks, asked) = B::Channels::channel(Capacity::Unbounded);
+        let (lost, losses) = B::Channels::channel(Capacity::Unbounded);
+        Self {
+            binding,
+            seed: H::seed(),
+            wires,
+            frames,
+            first: None,
+            tells: (ran, asks, lost),
+            busy: B::Channels::channel(Capacity::Unbounded),
+            turns,
+            asked,
+            losses,
+        }
+    }
+
+    /// The silos [`ONE`], [`TWO`] and [`NONE`], once the directory knows who
+    /// hosts what.
+    async fn open<H: Harness<Binding = B>>(binding: B) -> (Self, [Site<B>; 3]) {
+        let mut yard = Self::new::<H>(binding);
+        let sites = [
+            yard.start(ONE, &[HERE], None).await,
+            yard.start(TWO, &[THERE], None).await,
+            yard.start(NONE, &[], None).await,
+        ];
+        yard.finds(&sites[2], HERE, Some(ONE)).await;
+        yard.finds(&sites[2], THERE, Some(TWO)).await;
+        yard.forget_questions();
+        (yard, sites)
+    }
+
+    /// The silos [`ONE`] and [`TWO`], whose directories each name the other
+    /// for [`ASTRAY`].
+    async fn astray<H: Harness<Binding = B>>(binding: B) -> (Self, [Site<B>; 2]) {
+        let mut yard = Self::new::<H>(binding);
+        let sites = [
+            yard.start(ONE, &[HERE], Some(TWO)).await,
+            yard.start(TWO, &[THERE], Some(ONE)).await,
+        ];
+        (yard, sites)
+    }
+
+    /// Start the silo `me`, pinning and pooling `keys`, or reaching both
+    /// kinds of grain on other silos without any, and wait until the executor
+    /// took all it runs, so that the next silo finds room for its own.
+    async fn start(
+        &mut self,
+        me: KitPeer,
+        keys: &'static [u32],
+        astray: Option<KitPeer>,
+    ) -> Site<B> {
+        let mut boot = Boot::new();
+        let config = ClusterConfig::builder().fenced_retry(RETRY).build();
+        let claims = self
+            .first
+            .and_then(|first| first.claims.share())
+            .unwrap_or_else(|| {
+                let claims = KitClaims::new(config.renew_every);
+                local::pin_all(&mut boot, HostConfig::default(), claims)
+            });
+        let link = KitLink::<B>::new(me, self.wires.clone());
+        let signpost = Signpost::<B> {
+            me,
+            directory: KitDirectory::new(me),
+            asked: self.tells.1.clone(),
+            astray,
+        };
+        let joining = Joining {
+            me,
+            codec: KitCodec,
+            seed: self.seed.child(u64::from(me)),
+            config,
+            links: local::pin_all(&mut boot, HostConfig::default(), link),
+            directory: local::pin_all(&mut boot, HostConfig::default(), signpost),
+        };
+        let network = local::network(&mut boot, joining);
+        let (silo, running) = self.build(boot, me, keys, claims, Some(network));
+        self.first.get_or_insert(silo);
+        let at = self.frames.iter().position(|(peer, _)| *peer == me);
+        let Some((_, frames)) = at.map(|at| self.frames.remove(at)) else {
+            unreachable!("no silo starts twice");
+        };
+        read(silo, frames);
+        let (last, mut taken) = B::Channels::channel(Capacity::ONE);
+        let telling: LocalTask = Box::pin(async move {
+            let _test_gone = B::Channels::try_send(&last, ());
+        });
+        let _executor_gone = silo.binding().offer_local(telling).await;
+        heard(&self.binding, &mut taken).await;
+        Site {
+            client: Client::new(silo),
+            running,
+        }
+    }
+
+    /// Start the silo `me`, which reaches others through `network`.
+    fn build(
+        &self,
+        mut boot: Boot<Depot<B>>,
+        me: KitPeer,
+        keys: &'static [u32],
+        claims: Host<KitClaimsApi, Depot<B>>,
+        network: Option<Network<Depot<B>>>,
+    ) -> (&'static Depot<B>, Running<Depot<B>>) {
+        let config = HostConfig::default;
+        let pool = PoolConfig::builder().members(MEMBERS).build();
+        let (shelves, bins) = if keys.is_empty() {
+            (
+                local::host_remote(&mut boot, config()),
+                local::host_remote(&mut boot, config()),
+            )
+        } else {
+            (
+                local::pin(&mut boot, config(), keys.iter().map(|key| (*key, Shelf))),
+                local::pool::<Bin, _>(&mut boot, pool, keys.iter().copied()),
+            )
+        };
+        let (ticks, shelf_listeners, bin_listeners) =
+            local::topic(&mut boot, TopicConfig::default(), MemoryStores)
+                .subscriber::<ShelfApi, Arrived>(StoredConfig::default())
+                .subscriber::<BinApi, Arrived>(StoredConfig::default())
+                .finish();
+        let silo: &'static Depot<B> = Box::leak(Box::new(Depot {
+            me,
+            binding: self.binding.clone(),
+            config: SiloConfig::builder().response_timeout(PATIENCE).build(),
+            spawner: local::spawner(&mut boot, config()),
+            clock: local::clock(&mut boot, ClockConfig::default()),
+            shelves,
+            bins,
+            safes: local::pin(&mut boot, config(), keys.iter().map(|key| (*key, Safe))),
+            shelf_timers: local::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
+            bin_timers: local::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
+            ticks,
+            shelf_listeners,
+            bin_listeners,
+            claims,
+            network,
+            ran: self.tells.0.clone(),
+            lost: self.tells.2.clone(),
+            busy: self.busy.0.clone(),
+        }));
+        let started = boot.start(silo);
+        assert!(started.is_ok(), "the binding refused a grain");
+        let Ok(running) = started else {
+            unreachable!("asserted above");
+        };
+        (silo, running)
+    }
+
+    /// Wait until the directory names `peer` for the shelf and the bin `key`,
+    /// or no silo.
+    async fn finds(&self, site: &Site<B>, key: u32, peer: Option<KitPeer>) {
+        for interface in [
+            Fingerprint::interface::<ShelfApi>(),
+            Fingerprint::interface::<BinApi>(),
+        ] {
+            loop {
+                let locate = Locate::new(interface, 1, counter_key(key));
+                if claims(site, ONE, locate).await == peer {
+                    break;
+                }
+                self.binding.sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    /// The next turn of a grain.
+    async fn turn(&mut self) -> Turn {
+        heard(&self.binding, &mut self.turns).await
+    }
+
+    /// Why the next message given up was lost.
+    async fn loss(&mut self) -> Loss {
+        heard(&self.binding, &mut self.losses).await
+    }
+
+    /// Whether no grain ran a turn, and no message was given up, that the
+    /// test did not hear of yet.
+    fn is_quiet(&mut self) -> bool {
+        B::Channels::try_recv(&mut self.turns).is_none()
+            && B::Channels::try_recv(&mut self.losses).is_none()
+    }
+
+    fn forget_questions(&mut self) {
+        while B::Channels::try_recv(&mut self.asked).is_some() {}
+    }
+
+    /// What the silos asked the directory since they last were
+    /// [forgotten](Self::forget_questions).
+    fn questions(&mut self) -> Vec<Question> {
+        core::iter::from_fn(|| B::Channels::try_recv(&mut self.asked)).collect()
+    }
+
+    /// Wait until each of `silos` asked the directory `times` times where
+    /// `key` lives.
+    async fn questioned(&mut self, silos: [KitPeer; 2], key: u32, times: usize) {
+        let mut asked = [0; 2];
+        while asked.iter().any(|asked| *asked < times) {
+            let (by, _, at) = heard(&self.binding, &mut self.asked).await;
+            for (silo, asked) in silos.iter().zip(&mut asked) {
+                if by == *silo && at == counter_key(key) {
+                    *asked += 1;
+                }
+            }
+        }
+    }
+}
+
+/// What comes next on `receiver`, whose sender the test holds.
+async fn heard<B: Binding, T: 'static>(binding: &B, receiver: &mut Receiver<B, T>) -> T {
+    let next = ended_within(binding, PATIENCE * 2, B::Channels::recv(receiver)).await;
+    assert!(matches!(next, Some(Some(_))), "the scenario waited in vain");
+    let Some(next) = next.flatten() else {
+        unreachable!("asserted above");
+    };
+    next
+}
+
+/// Hand every frame arriving on `frames` to `silo`, each in a task of its
+/// own that tells its sender whether the silo took it.
+fn read<B: Binding + SpawnLocal>(silo: &'static Depot<B>, mut frames: KitInbox<B>) {
+    let reading: LocalTask = Box::pin(async move {
+        while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {
+            let taking: LocalTask = Box::pin(async move {
+                let taken = Client::new(silo).receive_local(from, frame).await;
+                let _sender_gone = B::Channels::try_send(&receipt, taken);
+            });
+            let _executor_gone = silo.binding().offer_local(taking).await;
+        }
+    });
+    assert!(
+        silo.binding().spawn_local(reading).is_ok(),
+        "the binding refused a link reader"
+    );
+}
+
+/// Ask the directory `msg`, as the silo `peer`.
+async fn claims<B, M>(site: &Site<B>, peer: KitPeer, msg: M) -> M::Reply
+where
+    B: Binding,
+    M: Message<Reply: Send + fmt::Debug>,
+    KitClaimsApi: Receives<M>,
+{
+    let directory = GrainId::<KitClaimsApi>::new(peer);
+    let Ok(asked) = site.client.request_local(&directory, msg).await else {
+        unreachable!("the directory's mailbox is unbounded");
+    };
+    let answer = asked.reply().await;
+    assert!(answer.is_ok(), "the directory did not answer");
+    let Ok(answer) = answer else {
+        unreachable!("asserted above");
+    };
+    answer
+}
+
+/// What a caller learns of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Learnt {
+    /// The message came back, as its error says.
+    HandedBack(CallError),
+    Told(Result<u32, CallError>),
+}
+
+impl<B: Binding + SpawnLocal> Site<B> {
+    async fn call(&self, hosting: Hosting, key: u32, item: u32) -> Learnt {
+        on!(hosting, Api => {
+            match self.client.request_local(&GrainId::<Api>::new(key), Stow(item)).await {
+                Ok(asked) => Learnt::Told(asked.reply().await),
+                Err(undelivered) => Learnt::HandedBack(undelivered.error()),
+            }
+        })
+    }
+
+    async fn post(&self, hosting: Hosting, key: u32, item: u32) -> Result<(), CallError> {
+        on!(hosting, Api => {
+            let posted = self.client.post_local(&GrainId::<Api>::new(key), Stow(item)).await;
+            posted.map_err(|undelivered| undelivered.error())
+        })
+    }
+
+    /// Call the grain `to`, the outcome going to the grain `reply_to`.
+    async fn call_into(&self, hosting: Hosting, to: u32, reply_to: u32, item: u32) -> bool {
+        let mut client = self.client;
+        on!(hosting, Api => {
+            let (to, reply_to) = (GrainId::<Api>::new(to), GrainId::<Api>::new(reply_to));
+            LocalCallInto::<Api, Stow, Api, Stowed>::call_into(
+                &mut client, &to, Stow(item), &reply_to, 0,
+            )
+            .await
+            .is_ok()
+        })
+    }
+
+    /// Have a timer of this silo send `item` to the grain `key`.
+    async fn arm(&self, hosting: Hosting, key: u32, item: u32) {
+        on!(hosting, Api => {
+            let timer = GrainId::<TimerApi<Api>>::new((GrainId::new(key), "stow"));
+            let start = Start::new(Duration::from_millis(1), None, Stow(item).into());
+            self.asks(&timer, start).await;
+        });
+    }
+
+    /// Have the grain `key` hear `stream`.
+    async fn listen(&self, hosting: Hosting, stream: u32, key: u32) {
+        on!(hosting, Api => {
+            let listeners = GrainId::<SubscribersApi<Ticks, Api, Arrived>>::new(stream);
+            let subscribe = Subscribe { subscriber: key, context: key };
+            self.asks(&listeners, subscribe).await;
+        });
+    }
+
+    /// Have `grain` run `msg`.
+    async fn asks<J, M>(&self, grain: &GrainId<J>, msg: M)
+    where
+        J: Receives<M>
+            + GrainInterface<
+                Key: core::hash::Hash,
+                Placement: teatro_silo::Sends<Depot<B>, J, M> + teatro_silo::Awaits<Depot<B>, J, M>,
+            >,
+        M: Message<Reply = ()>,
+        Depot<B>: teatro_silo::Route<J>,
+    {
+        let Ok(asked) = self.client.request_local(grain, msg).await else {
+            unreachable!("every silo hosts the grain");
+        };
+        assert_eq!(asked.reply().await, Ok(()));
+    }
+}
+
+/// Calls and one-way messages from a silo that pins or pools a key of an
+/// interface reach the key only another silo does, as those of a silo that
+/// pins none do.
+pub async fn silos_pinning_a_grain_reach_those_pinned_elsewhere<H: Harness>(binding: H::Binding) {
+    let (mut yard, [one, two, none]) = Yard::open::<H>(binding).await;
+    for hosting in BOTH {
+        for (site, key, at) in [(&one, THERE, TWO), (&two, HERE, ONE), (&none, THERE, TWO)] {
+            let called = site.call(hosting, key, 7).await;
+            assert_eq!(called, Learnt::Told(Ok(7)), "{hosting:?} {key}");
+            assert_eq!(yard.turn().await, (at, key, Ran::Stow(7)));
+            let posted = site.post(hosting, key, 8).await;
+            assert_eq!(posted, Ok(()), "{hosting:?} {key}");
+            assert_eq!(yard.turn().await, (at, key, Ran::Stow(8)));
+        }
+    }
+    assert!(yard.is_quiet());
+}
+
+/// A call made with `call_into` reaches a grain that only another silo pins,
+/// and an outcome does, from a silo that pins others.
+pub async fn outcomes_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Binding) {
+    let (mut yard, [one, ..]) = Yard::open::<H>(binding).await;
+    let at = |key| if key == HERE { ONE } else { TWO };
+    for hosting in BOTH {
+        for (to, reply_to) in [(THERE, HERE), (HERE, THERE), (THERE, THERE)] {
+            let called = one.call_into(hosting, to, reply_to, 7).await;
+            assert!(called, "{hosting:?}: the call to {to} was handed back");
+            assert_eq!(yard.turn().await, (at(to), to, Ran::Stow(7)));
+            let outcome = (at(reply_to), reply_to, Ran::Stowed(Ok(7)));
+            assert_eq!(yard.turn().await, outcome, "{hosting:?}");
+        }
+    }
+    assert!(yard.is_quiet());
+}
+
+/// A timer kept on a silo that pins others fires at a grain that only
+/// another silo pins.
+pub async fn timers_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Binding) {
+    let (mut yard, [one, ..]) = Yard::open::<H>(binding).await;
+    for hosting in BOTH {
+        one.arm(hosting, THERE, 7).await;
+        assert_eq!(yard.turn().await, (TWO, THERE, Ran::Stow(7)), "{hosting:?}");
+    }
+    assert!(yard.is_quiet());
+}
+
+/// An item published on a silo that pins others is delivered to a subscriber
+/// that only another silo pins.
+pub async fn items_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Binding) {
+    let (mut yard, [one, ..]) = Yard::open::<H>(binding).await;
+    for (stream, hosting) in (1..).zip(BOTH) {
+        one.listen(hosting, stream, THERE).await;
+        let topic = GrainId::<TopicApi<Ticks>>::new(stream);
+        one.asks(&topic, Publish(7)).await;
+        let heard = (TWO, THERE, Ran::Arrived(THERE, 7));
+        assert_eq!(yard.turn().await, heard, "{hosting:?}");
+    }
+    assert!(yard.is_quiet());
+}
+
+/// Messages for a key nobody pins come back from a silo that pins others as
+/// they do from one that pins none: with the same error, after the same
+/// questions to the directory.
+pub async fn grains_nobody_pins_are_refused_alike<H: Harness>(binding: H::Binding) {
+    let (mut yard, [one, _, none]) = Yard::open::<H>(binding).await;
+    let refused = CallError::Refused;
+    for hosting in BOTH {
+        let mut asked = Vec::new();
+        for site in [&one, &none] {
+            let called = site.call(hosting, NOBODYS, 7).await;
+            assert_eq!(called, Learnt::HandedBack(refused), "{hosting:?}");
+            assert_eq!(site.post(hosting, NOBODYS, 8).await, Err(refused));
+            let questions = yard.questions().into_iter();
+            asked.push(
+                questions
+                    .map(|(_, interface, _)| interface)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(asked[0], asked[1], "{hosting:?}");
+        assert!(!asked[0].is_empty(), "{hosting:?}: nobody was asked");
+    }
+    assert!(yard.is_quiet());
+}
+
+/// A message to a grain that never leaves its silo, pinned under this key on
+/// another one, comes back at once, and nobody is asked where it lives.
+pub async fn capabilities_pinned_elsewhere_are_not_looked_for<H: Harness>(binding: H::Binding) {
+    let (mut yard, [one, ..]) = Yard::open::<H>(binding).await;
+    let safe = GrainId::<SafeApi>::new(THERE);
+    let posted = one.client.post_local(&safe, Stow(7)).now_or_never();
+    let refused = posted.map(|posted| posted.map_err(|undelivered| undelivered.error()));
+    assert_eq!(refused, Some(Err(CallError::Refused)));
+    assert_eq!(yard.questions(), []);
+}
+
+/// A silo without a network hands back messages for keys it does not pin at
+/// once, and drains cleanly.
+pub async fn lone_silos_refuse_grains_they_do_not_pin_at_once<H: Harness>(binding: H::Binding) {
+    let yard = Yard::new::<H>(binding);
+    let (silo, running) = yard.build(Boot::new(), ONE, &[HERE], Host::nothing(), None);
+    let site = Site {
+        client: Client::new(silo),
+        running,
+    };
+    for hosting in BOTH {
+        assert_eq!(site.call(hosting, HERE, 7).await, Learnt::Told(Ok(7)));
+        let posted = site.post(hosting, THERE, 8).now_or_never();
+        assert_eq!(posted, Some(Err(CallError::Refused)), "{hosting:?}");
+        let called = site.call(hosting, THERE, 9).now_or_never();
+        let refused = Learnt::HandedBack(CallError::Refused);
+        assert_eq!(called, Some(refused), "{hosting:?}");
+    }
+    let drained = site.running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default());
+}
+
+/// Two silos that pin other keys, and whose directories each name the other
+/// for a grain nobody pins, do not send its messages round for ever: a call
+/// is refused as forwarded too often, and a one-way message is lost once it
+/// comes back.
+pub async fn silos_naming_each_other_for_a_grain_end_its_messages<H: Harness>(binding: H::Binding) {
+    let (mut yard, [one, two]) = Yard::astray::<H>(binding).await;
+    for hosting in BOTH {
+        for site in [&one, &two] {
+            let called = site.call(hosting, ASTRAY, 7).await;
+            let refused = Learnt::Told(Err(CallError::Refused));
+            assert_eq!(called, refused, "{hosting:?}");
+            assert_eq!(yard.loss().await, Loss::Forwarded, "{hosting:?}");
+            assert_eq!(site.post(hosting, ASTRAY, 8).await, Ok(()), "{hosting:?}");
+            assert_eq!(yard.loss().await, Loss::Lost, "{hosting:?}");
+        }
+    }
+    assert!(yard.is_quiet());
+}
+
+/// A silo that is sent a message for a grain it does not pin, by one that
+/// the directory misled, refuses it while the directory names no other silo,
+/// and sends it on once it does, although the first silo may still remember
+/// the wrong one.
+pub async fn grains_remembered_on_a_silo_that_pins_others_are_found<H: Harness>(
+    binding: H::Binding,
+) {
+    let (mut yard, [one, _two, _none]) = Yard::open::<H>(binding).await;
+    let number = ClaimNumber(1);
+    for hosting in BOTH {
+        let interface = on!(hosting, Api => Fingerprint::interface::<Api>());
+        let claim = Claim::new(interface, counter_key(MOVED), number);
+        assert_eq!(claims(&one, TWO, claim).await, Ok(()));
+        let called = one.call(hosting, MOVED, 7).await;
+        let refused = Learnt::Told(Err(CallError::Refused));
+        assert_eq!(called, refused, "{hosting:?}");
+        let release = Release {
+            interface,
+            key: counter_key(MOVED),
+            number,
+        };
+        claims(&one, TWO, release).await;
+    }
+    let _later = yard.start(LATER, &[MOVED], None).await;
+    yard.finds(&one, MOVED, Some(LATER)).await;
+    for hosting in BOTH {
+        let called = one.call(hosting, MOVED, 7).await;
+        assert_eq!(called, Learnt::Told(Ok(7)), "{hosting:?}");
+        assert_eq!(yard.turn().await, (LATER, MOVED, Ran::Stow(7)));
+    }
+}
+
+/// While the only silo that pins a grain drains, senders on a silo that pins
+/// others wait for another to pin it, as those on a silo that pins none do.
+pub async fn senders_wait_for_a_grain_whose_silo_drains<H: Harness>(binding: H::Binding) {
+    for hosting in BOTH {
+        let (mut yard, [one, two, none]) = Yard::open::<H>(binding.clone()).await;
+        let occupied = on!(hosting, Api => {
+            two.client.post_local(&GrainId::<Api>::new(THERE), Occupy).await
+        });
+        assert_eq!(occupied.map_err(|undelivered| undelivered.error()), Ok(()));
+        let release = heard(&binding, &mut yard.busy.1).await;
+        let senders = async {
+            yard.finds(&none, THERE, None).await;
+            yard.forget_questions();
+            let calls = join_all([&one, &none].map(|site| site.call(hosting, THERE, 7)));
+            let moving = async {
+                yard.questioned([ONE, NONE], THERE, 3).await;
+                yard.start(LATER, &[THERE], None).await
+            };
+            let (told, later) = join(calls, moving).await;
+            let _turn_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
+            (told, later)
+        };
+        let (drained, (told, _later)) =
+            join(two.running.drain(DrainConfig::default()), senders).await;
+        assert_eq!(told, [Learnt::Told(Ok(7)); 2], "{hosting:?}");
+        assert_eq!(drained, Drained::default(), "{hosting:?}");
+        for _ in 0..2 {
+            assert_eq!(yard.turn().await, (LATER, THERE, Ran::Stow(7)));
+        }
+    }
+}
+
+/// A silo that pins some grains and reached others elsewhere drains cleanly.
+pub async fn silos_that_reached_grains_pinned_elsewhere_drain_cleanly<H: Harness>(
+    binding: H::Binding,
+) {
+    let (_yard, [one, two, _none]) = Yard::open::<H>(binding).await;
+    for hosting in BOTH {
+        assert_eq!(one.call(hosting, THERE, 7).await, Learnt::Told(Ok(7)));
+        let refused = Learnt::HandedBack(CallError::Refused);
+        assert_eq!(one.call(hosting, NOBODYS, 7).await, refused);
+    }
+    for site in [&one, &two] {
+        let drained = site.running.drain(DrainConfig::default()).await;
+        assert_eq!(drained, Drained::default());
+    }
+}
