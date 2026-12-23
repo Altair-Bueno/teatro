@@ -225,6 +225,7 @@ pub mod reexport {
     pub use teatro::system::TimerApi;
     pub use teatro::system::TopicApi;
 }
+mod schedule;
 mod seed;
 mod spawner;
 #[cfg(test)]
