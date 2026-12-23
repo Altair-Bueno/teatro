@@ -34,6 +34,7 @@ use teatro::Worker;
 use teatro::runtime::Fingerprint;
 use teatro::system::Claimed;
 use teatro::system::Kind as FrameKind;
+use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
@@ -74,6 +75,7 @@ use super::Kit;
 use super::KitInbox;
 use super::KitReceipt;
 use super::LEFT;
+use super::LastReport;
 use super::Listen;
 use super::Note;
 use super::POOL;
@@ -112,6 +114,7 @@ use super::spawn_gate;
 use super::steered_cluster;
 use super::tick;
 use super::time;
+use super::tuned_cluster;
 use super::watched_draining;
 
 /// Suite message `kit.quay.moor`: tell the test that turn `ship` began,
@@ -1278,4 +1281,64 @@ pub async fn drains_are_cut_short_by_calls_no_silo_takes<H: Harness>(binding: H:
     assert!(asked.is_some(), "the call was refused at once");
     assert_eq!(reply(asked).await, Err(CallError::Refused));
     assert_eq!(drained, cut_short(0));
+}
+
+/// The counter of the silo that sends, which waits for the outcome of the
+/// call of [`calls_into_for_a_retiring_grain_run_on_its_next_silo`].
+const ASKER: u32 = 734;
+
+/// A call of another silo, whose outcome goes to a grain, that reaches a
+/// grain still retiring from a draining silo crosses on to the grain's next
+/// silo, where it runs once: its outcome reaches the grain waiting for it,
+/// and the drain ends cleanly.
+pub async fn calls_into_for_a_retiring_grain_run_on_its_next_silo<H: Harness>(binding: H::Binding) {
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let tuning = Tuning {
+        defer_turns: Capacity::from_const(100),
+        ..Tuning::LOOSE
+    };
+    let (left, right, running) = tuned_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        Some(saves),
+        None,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    assert_eq!(
+        ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
+        Ok(1)
+    );
+    assert_eq!(count(left, HELD).await, Ok(1));
+    assert_eq!(count(left, ASKER).await, Ok(0));
+    let (drained, ()) = join(running.drain(DrainConfig::default()), async {
+        let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+        assert_eq!(saving, Some(HELD), "the retiring activation never saved");
+        let mut from = left;
+        let called = LocalCallInto::<CounterApi, Add, CounterApi, Reported>::call_into(
+            &mut from,
+            &GrainId::new(HELD),
+            Add(1),
+            &GrainId::new(ASKER),
+            Publish(HELD),
+        )
+        .await;
+        assert!(called.is_ok(), "the draining silo took no call");
+        drop(release);
+    })
+    .await;
+    assert_eq!(drained, Drained::default());
+    let reported = eventually(&binding, || async {
+        ask::<_, CounterApi, _>(left, ASKER, LastReport).await == Ok(Some(Ok(2)))
+    });
+    assert!(reported.await, "the outcome never said that the call ran");
+    assert_eq!(count(left, HELD).await, Ok(2), "the call did not run once");
 }

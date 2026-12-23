@@ -992,7 +992,7 @@ macro_rules! flavor {
                 }
 
                 fn continuation(&self, _: &'static S) -> Option<Continuation<BufferOf<S>>> {
-                    None
+                    Some(self.continuation.clone())
                 }
 
                 fn wanted(&self) -> Wanted {

@@ -15590,6 +15590,7 @@ macro_rules! conformance_tests {
             drains_after_one_that_a_turn_outlasted_wait_for_it,
             drains_are_cut_short_by_messages_no_silo_takes,
             drains_are_cut_short_by_calls_no_silo_takes,
+            calls_into_for_a_retiring_grain_run_on_its_next_silo,
         );
         $crate::conformance_tests!(@elsewhere $harness;
             silos_pinning_a_grain_reach_those_pinned_elsewhere,
