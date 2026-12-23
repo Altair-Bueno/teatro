@@ -15381,6 +15381,7 @@ macro_rules! conformance_tests {
             calls_sent_on_are_refused_while_their_caller_still_waits,
             calls_sent_on_unconfirmed_get_no_reply_in_time,
             calls_queued_as_their_caller_stops_waiting_still_run,
+            messages_pass_while_their_silo_sends_others_on,
             messages_a_silo_could_not_send_on_are_refused_once,
             calls_tell_how_long_their_caller_waits,
             calls_handed_over_tell_how_long_their_caller_waits,

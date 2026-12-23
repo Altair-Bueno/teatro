@@ -61,6 +61,7 @@ use teatro_silo::local;
 use super::Add;
 use super::CounterApi;
 use super::FENCED;
+use super::HELD;
 use super::Hang;
 use super::Harness;
 use super::Heard;
@@ -74,6 +75,7 @@ use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
 use super::Role;
+use super::SaveGate;
 use super::SpawnGate;
 use super::Steer;
 use super::Survey;
@@ -92,7 +94,6 @@ use super::add_one;
 use super::advertised;
 use super::ask;
 use super::calling;
-use super::claim_as;
 use super::cluster;
 use super::count;
 use super::directory;
@@ -105,7 +106,6 @@ use super::reply_to;
 use super::spawned_at_once;
 use super::steered_cluster;
 use super::tick;
-use super::tuned_cluster;
 use super::watched_with;
 
 /// How many tasks a [`Narrow`] binding queues.
@@ -555,34 +555,44 @@ pub async fn calls_without_room_for_their_task_are_refused<H: Harness>(binding: 
     }
 }
 
-/// A frame whose task ends with the executor, while it hands the frame on to
-/// another silo, may have been taken: its sender does not hear that the silo
+/// A frame whose task ends with the executor, while it waits for room in its
+/// grain's mailbox, may have been taken: its sender does not hear that the silo
 /// had no room, which would tell a caller that its call never ran.
 pub async fn frames_whose_task_ends_unheard_may_have_been_taken<H: Harness>(binding: H::Binding) {
     let (gone, mut going) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::ONE);
     let narrow = Narrow::until(binding, async move {
         <H::Binding as Binding>::Channels::recv(&mut going).await;
     });
-    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (left, _right, _running) = tuned_cluster::<Narrowed<H>>(
-        narrow.clone(),
-        (Role::Host, Role::Host),
-        None,
-        ClusterConfig::default(),
-        Tuning::LOOSE,
-        None,
-        Some(hold),
-    );
-    let client = Client::new(left);
-    claim_as(client, RIGHT, 102).await;
-    let receiving = client.receive_local(THIRD, add_one(102, Kind::Send));
-    let ending = async {
-        let decide = <H::Binding as Binding>::Channels::recv(&mut decisions).await;
-        assert!(decide.is_some(), "the frame never reached its link");
-        drop(gone);
-        decide
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (_release, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let saves = SaveGate {
+        entered,
+        release: released,
     };
-    let (received, _undecided) = join(receiving, ending).await;
+    let tuning = Tuning {
+        tight: Tight {
+            mailbox: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let gates = (Some(saves), None, None, None);
+    let (left, _right, _third) = watched_with::<Narrowed<H>>(narrow, tuning, gates);
+    let client = Client::new(left);
+    let held = GrainId::<CounterApi>::new(HELD);
+    assert!(client.post_local(&held, Add(1)).await.is_ok());
+    let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+    assert_eq!(saving, Some(HELD), "the turn never saved");
+    assert!(client.post_local(&held, Add(1)).await.is_ok());
+    let receiving = client.receive_local(THIRD, add_one(HELD, Kind::Send));
+    // The ingress starts the task of the frame before that of a later one.
+    let ending = async {
+        let later = client.receive_local(THIRD, add_one(102, Kind::Send)).await;
+        drop(gone);
+        later
+    };
+    let (received, later) = join(receiving, ending).await;
+    assert_eq!(later, Ok(()));
     assert_eq!(received, Err(Declined::Unknown));
 }
 

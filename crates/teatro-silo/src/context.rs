@@ -1523,7 +1523,8 @@ macro_rules! links_side {
             /// Hand a frame a link read from `from` to the silo's ingress
             /// grain, and wait until the silo took it: until the mailbox of
             /// the grain it is for holds it, or the silo answers for it from
-            /// now on, as when it forwards it or reports it undelivered.
+            /// now on, as before it sends it on to the silo that holds the
+            /// grain, or when it reports it undelivered.
             /// While the ingress or that grain has no room, a call is declined
             /// at once, and any other frame waits until its deadline or the
             /// response timeout, in a queue of the silo, which a drain waits

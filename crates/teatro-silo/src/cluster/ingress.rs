@@ -94,6 +94,18 @@ pub(crate) fn took<S: Silo>(receipt: Sink<S>) {
     receipt.complete(Ok(Reply(Box::new(()))));
 }
 
+/// Tell the peer waiting on `receipt`, if one is, that the silo answers for
+/// its frame from now on, before the silo sends that on: whatever becomes of
+/// it, whoever waits hears so from this silo. What is left tells the drains
+/// waiting for a reply this silo routed, which ask whether it left.
+fn answers_for<S: Silo>(receipt: Sink<S>) -> Sink<S> {
+    if receipt.awaited().is_none() {
+        return receipt;
+    }
+    took(receipt);
+    Sink::ignore()
+}
+
 /// Tell the sender of a frame waiting on `receipt` that the silo is done
 /// with it although it gave it up, and the drains waiting for a reply this
 /// silo routed that it was lost.
@@ -597,7 +609,7 @@ macro_rules! flavor {
             use teatro::{CallError, Anywhere, NextTo, Worker};
 
             use super::{
-                Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, decline, gave_up, give_up, held, lose, outcome_frame, respond, route_for,
+                Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, answers_for, decline, gave_up, give_up, held, lose, outcome_frame, respond, route_for,
                 took,
             };
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
@@ -751,7 +763,9 @@ macro_rules! flavor {
             }
 
             /// Send on a frame for a grain of an interface this silo does
-            /// not serve to the silo the directory names for it.
+            /// not serve to the silo the directory names for it. The peer
+            /// that sent it hears at once that this silo answers for it, so
+            /// that the frame holds up none of the peer's others.
             #[cfg_attr(feature = "tracing", tracing::instrument(
                 target = "teatro::cluster",
                 level = "debug",
@@ -774,6 +788,7 @@ macro_rules! flavor {
                 S: Silo,
                 $($bounds)*
             {
+                let receipt = answers_for(receipt);
                 if relay_on(silo, from, frame, attempt, held).await {
                     took(receipt);
                 } else {
@@ -1008,7 +1023,9 @@ macro_rules! flavor {
             /// and any other waits for them to lapse, until its deadline.
             /// A frame whose grain this silo remembers on the silo it came
             /// from is not sent back there: this silo distrusts that
-            /// location and asks again where the grain lives. A call from a
+            /// location and asks again where the grain lives. A frame whose
+            /// grain lives on a third silo is sent on, and the peer hears
+            /// before it leaves that this silo answers for it. A call from a
             /// peer whose grain has no room is declined as
             /// [full](crate::Declined::Full) at once, and any other frame as
             /// [`Busy`](crate::Declined::Busy) once its deadline passed, both
@@ -1098,6 +1115,7 @@ macro_rules! flavor {
                                 return give_up(silo, (header, &origin), Loss::Lost, sink, receipt);
                             }
                             delivery::Refusal::Remote(holder, at, (_, sink)) => {
+                                let receipt = answers_for(receipt);
                                 if let Err(loss) = forward::<I, S>(silo, origin.clone(), (holder, at), frame, times).await {
                                     return give_up(silo, (header, &origin), loss, sink, receipt);
                                 }
