@@ -127,6 +127,12 @@ pub use clocks::grains_a_full_clock_did_not_hear_of_are_told_again;
 pub use clocks::grains_told_by_a_drain_leave_a_full_clock;
 pub use clocks::lookouts_a_full_clock_did_not_hear_of_go_on_looking;
 pub use clocks::sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain;
+pub mod expiry;
+pub use expiry::messages_without_a_time_to_live_are_delivered_late;
+pub use expiry::one_shots_taken_before_they_expire_are_no_loss;
+pub use expiry::one_shots_that_expire_as_their_grain_is_busy_are_given_up_once;
+pub use expiry::periodic_timers_skip_a_period_that_expires_as_their_grain_is_busy;
+pub use expiry::reminders_expire_by_the_time_to_live_of_their_message;
 pub mod lookouts;
 pub use lookouts::draining_silos_stop_looking;
 pub use lookouts::draining_silos_whose_clock_is_full_stop_looking;
@@ -189,6 +195,9 @@ pub trait BellApi {
     /// Suite message `kit.bell.stumbles`: when, on the binding's clock,
     /// each turn a [`Stumble`] started failed.
     fn stumbles() -> Vec<Duration>;
+    /// Suite message `kit.bell.ring_moot`: the bell sets its timer `moot`,
+    /// due at once and then every `period`, to deliver it a [`Moot`].
+    fn ring_moot(period: Option<Duration>) -> Result<(), CallError>;
 }
 
 /// What only a bell's timers deliver to it, which no other grain can send.
@@ -219,6 +228,10 @@ pub trait BellTimers {
     /// turn that ends when the scenario says so, if it listens.
     #[message(name = "kit.bell.toll")]
     fn toll(n: u32);
+    /// Suite message `kit.bell.moot`: a strike with 1 that is worth nothing
+    /// once it is due.
+    #[message(name = "kit.bell.moot", ttl = Duration::ZERO)]
+    fn moot();
 }
 
 /// What a bell takes: the requests of [`BellApi`], [`Activated`] and those of
@@ -383,6 +396,25 @@ impl<C: LocalSetReminder<Self>> LocalHandle<Ring, C> for Bell {
         Ok(cx
             .remind(ReminderName::new("ring"), schedule, Strike { n })
             .await)
+    }
+}
+
+impl<C: LocalSetReminder<Self>> LocalHandle<RingMoot, C> for Bell {
+    async fn handle(
+        &mut self,
+        RingMoot { period }: RingMoot,
+        cx: &mut C,
+    ) -> Result<Result<(), CallError>, NoReply> {
+        let due = Duration::ZERO;
+        let schedule = Schedule { due, period };
+        Ok(cx.remind(ReminderName::new("moot"), schedule, Moot).await)
+    }
+}
+
+impl<C> LocalHandle<Moot, C> for Bell {
+    fn handle(&mut self, Moot: Moot, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.struck.total += 1;
+        ready(Ok(()))
     }
 }
 
@@ -2466,6 +2498,11 @@ macro_rules! timer_tests {
             timers_kept_longer_than_the_silo_need_the_time_since_the_epoch,
             tables_are_kept_by_silos_without_the_time_since_the_epoch,
             timers_kept_longer_than_the_silo_must_be_encodable,
+            messages_without_a_time_to_live_are_delivered_late,
+            one_shots_taken_before_they_expire_are_no_loss,
+            one_shots_that_expire_as_their_grain_is_busy_are_given_up_once,
+            periodic_timers_skip_a_period_that_expires_as_their_grain_is_busy,
+            reminders_expire_by_the_time_to_live_of_their_message,
             timers_of_a_crashed_silo_fire_untouched,
             periodic_timers_of_a_crashed_silo_catch_up_once,
             pages_the_store_fails_are_asked_for_again,

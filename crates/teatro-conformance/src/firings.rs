@@ -135,6 +135,46 @@ pub async fn firings_whose_turn_outlasts_the_response_timeout_run_once<H: Harnes
     assert_eq!(count(right, 261).await, Ok(1), "the firing was repeated");
 }
 
+/// What a firing carries to another silo is what is left of its message's time
+/// to live: the grain there, busy until that passed, does not handle it, and
+/// the timer is given up, which is told once, as nothing of it ran.
+pub async fn firings_that_expire_on_another_silo_are_not_handled<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(count(right, 267).await, Ok(0));
+    let ttl = TIMER_PERIOD * 2;
+    let duration = RESPONSE_TIMEOUT * 2;
+    let counter = GrainId::<CounterApi>::new(267);
+    assert!(right.post_local(&counter, Busy { duration }).await.is_ok());
+    let start = adding(TIMER_PERIOD, None, 1).with_ttl(Some(ttl));
+    time(left, 267, "once", start).await;
+    assert_eq!(reminders_held(left, 267).await, Some(LEFT));
+    binding.sleep(duration).await;
+    ends(&binding, left, 267).await;
+    assert!(eventually(&binding, || async { count(left, REFUSED).await == Ok(1) }).await);
+    assert_eq!(count(right, 267).await, Ok(0), "handled after it expired");
+    binding.sleep(RETRY * 4).await;
+    let given_up = (
+        count(left, REFUSED).await,
+        count(left, NEVER_RECEIVED).await,
+    );
+    assert_eq!(given_up, (Ok(1), Ok(0)), "told more than once");
+}
+
+/// A timer started from another silo than the one that holds its reminder grain
+/// keeps the time to live of its message: one worth nothing once it is due is
+/// given up there, which is told once, and never delivered.
+pub async fn timers_started_from_another_silo_expire<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let start = adding(TIMER_PERIOD, None, 1).with_ttl(Some(Duration::ZERO));
+    time(left, 269, "once", start).await;
+    assert!(eventually(&binding, || async { count(right, REFUSED).await == Ok(1) }).await);
+    ends(&binding, right, 269).await;
+    assert_eq!(count(right, 269).await, Ok(0), "handled after it expired");
+}
+
 /// The silos of [`steered`], where the test plans what happens to the
 /// firings [`RIGHT`] reads, and where it hears of each.
 type Steered<B> = (

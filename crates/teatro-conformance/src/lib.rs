@@ -15646,6 +15646,8 @@ macro_rules! conformance_tests {
             firings_whose_turn_outlasts_the_response_timeout_run_once,
             firings_that_may_still_run_are_not_repeated_before_the_ack_wait,
             firings_nobody_hears_of_are_repeated_after_the_ack_wait,
+            firings_that_expire_on_another_silo_are_not_handled,
+            timers_started_from_another_silo_expire,
             messages_a_silo_cannot_decode_wait_for_one_that_can,
             timers_given_up_are_reported_by_silos_that_cannot_decode_them,
             silos_that_only_reach_a_grain_never_hold_its_timers,
