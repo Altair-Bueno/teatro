@@ -28,6 +28,7 @@ teatro-silo = { workspace = true, features = ["serde"] }
 teatro-tokio = { workspace = true }
 teatro-fixtures = { workspace = true }
 duplicate = { workspace = true }
+insta = { workspace = true }
 rstest = { workspace = true }
 pollster = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }

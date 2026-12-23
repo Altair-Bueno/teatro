@@ -1,0 +1,7 @@
+---
+source: crates/teatro-turso/tests/turso/store.rs
+expression: schema
+---
+index | sqlite_autoindex_teatro_grains_1 | NULL
+table | teatro_grains | CREATE TABLE "teatro_grains" (interface INTEGER NOT NULL, "key" BLOB NOT NULL, value BLOB NOT NULL, etag INTEGER NOT NULL, PRIMARY KEY (interface, "key"))
+table | teatro_grains_cleared | CREATE TABLE "teatro_grains_cleared" (id INTEGER PRIMARY KEY CHECK (id = 0), highest INTEGER NOT NULL)

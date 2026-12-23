@@ -338,6 +338,82 @@ fn memory() -> Fixture {
     memory_with(&DatabaseConfig::default(), &TursoConfig::default())
 }
 
+/// What `sql` selects in the database of `fixture`: one line per row, its
+/// values as SQL writes them.
+///
+/// A snapshot that changed means that the new version keeps something else
+/// in the database than the old one did, which the database still holds
+/// when the new one opens it.
+#[expect(clippy::expect_used, reason = "a failed query fails the test")]
+fn selected(fixture: &Fixture, sql: &str) -> String {
+    pollster::block_on(async {
+        let connection = fixture.connect().expect("connected");
+        let mut rows = connection.query(sql, ()).await.expect("selected");
+        let mut lines = Vec::new();
+        while let Some(row) = rows.next().await.expect("a row") {
+            let values: Vec<String> = (0..row.column_count())
+                .map(|column| match row.get_value(column).expect("a value") {
+                    turso::Value::Null => "NULL".to_owned(),
+                    turso::Value::Integer(value) => value.to_string(),
+                    turso::Value::Real(value) => value.to_string(),
+                    turso::Value::Text(value) => value,
+                    turso::Value::Blob(value) => {
+                        let hex: Vec<String> =
+                            value.iter().map(|byte| format!("{byte:02x}")).collect();
+                        format!("x'{}'", hex.concat())
+                    }
+                })
+                .collect();
+            lines.push(format!("{}\n", values.join(" | ")));
+        }
+        lines.concat()
+    })
+}
+
+/// The tables are created only when missing, so a database keeps those an
+/// earlier version made. A column or a key changed here is not there in
+/// such a database, and statements that count on it fail or misbehave.
+#[test]
+fn the_tables_keep_their_schema() {
+    let fixture = memory();
+    let schema = selected(
+        &fixture,
+        "SELECT type, name, sql FROM sqlite_master ORDER BY name",
+    );
+
+    insta::assert_snapshot!(schema);
+}
+
+/// Saved grains outlive their silo. A version that writes the interface,
+/// the key or the value otherwise does not find the grains saved before and
+/// starts each afresh, or cannot load them.
+#[test]
+fn saved_grains_keep_their_row() {
+    let fixture = memory();
+    let store = fixture.grain::<Counter>();
+    let tag = save(&store, 300, Counter(1), None).outcome.ok();
+    assert!(save(&store, 300, Counter(300), tag).outcome.is_ok());
+
+    insta::assert_snapshot!(selected(&fixture, "SELECT * FROM teatro_grains"));
+}
+
+/// A cleared grain leaves no row, only the highest tag ever cleared, which
+/// a grain saved anew starts above. A version that does not find it there
+/// uses tags again, so that a tag from before the clear may match the grain
+/// saved after it and overwrite it.
+#[test]
+fn cleared_grains_keep_the_highest_tag_cleared() {
+    let fixture = memory();
+    let store = fixture.grain::<Counter>();
+    let tag = save(&store, 1, Counter(1), None).outcome.ok();
+    let tag = save(&store, 1, Counter(2), tag).outcome.ok();
+    assert_eq!(clear(&store, 1, tag), Ok(()));
+    let grains = selected(&fixture, "SELECT * FROM teatro_grains");
+    let cleared = selected(&fixture, "SELECT * FROM teatro_grains_cleared");
+
+    insta::assert_snapshot!(format!("grains\n{grains}cleared\n{cleared}"));
+}
+
 #[test]
 fn every_request_is_a_write_turn_and_query_hands_it_back() {
     let fixture = memory();

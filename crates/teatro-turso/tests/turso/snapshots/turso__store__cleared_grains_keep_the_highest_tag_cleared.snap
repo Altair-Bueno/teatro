@@ -1,0 +1,7 @@
+---
+source: crates/teatro-turso/tests/turso/store.rs
+expression: "format!(\"grains\\n{grains}cleared\\n{cleared}\")"
+---
+grains
+cleared
+0 | 2
