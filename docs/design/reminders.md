@@ -10,6 +10,7 @@ Grain timers that survive idle retirement and drains. Built: the reminder grain 
 - **Resending a firing is not a transport retry.** It is a new delivery the reminder chose; a frame whose link never answered is still never sent again. Delivery is at least once.
 - **A per-silo store cannot move a schedule.** Durability is the store's: there is no hand-over of tables.
 - **A durable table must hold bytes** (`ArmEncoded`): stores encode the grain, and a typed request need not serialise. Use a codec given to the host, not the network's, so standalone and embassy silos work.
+- **A drain ends although no silo can take a timer over.** The clock gives a grain up only when that is certain, and `Drained::unwoken` tells of timers that end with the silo. Until crash wake-up exists, those in a lasting store sleep until something touches their reminder grain.
 - **Crash wake-up cannot rely on listing**: `StoreApi` has no list operation.
 
 ## Left to build, in order
