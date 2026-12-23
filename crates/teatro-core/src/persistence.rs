@@ -40,9 +40,8 @@ pub enum Persistence {
     /// store refuses fails as a refused save does: the caller gets no reply
     /// and the activation ends, leaving the stored grain as it was. Such
     /// a save may still undo a clear that succeeded, if it lands after it and
-    /// was to be the first of its grain. A turn that fails is saved
-    /// regardless, and a read turn, which is never saved, never clears
-    /// either.
+    /// expects nothing stored. A turn that fails is saved regardless, and a
+    /// read turn, which is never saved, never clears either.
     Clear,
 }
 
