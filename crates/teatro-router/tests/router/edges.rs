@@ -156,6 +156,9 @@ trait DeviceApi {
     fn hold() -> u32;
     /// Never exported.
     fn wipe();
+    /// Set the target one way, unless that is too late.
+    #[message(ttl = Duration::from_secs(1))]
+    fn nudge(target: u32);
 }
 
 /// Depots, in the cloud.
@@ -303,6 +306,17 @@ impl<C: Activation<Interface = DeviceApi>> LocalHandle<Hold, C> for Devices {
     async fn handle(&mut self, _: Hold, cx: &mut C) -> Result<u32, NoReply> {
         let _test_gone = self.telling.send(Told::Holding(*cx.id().key()));
         self.gate.recv().await.ok_or(NoReply)
+    }
+}
+
+impl<C: Activation<Interface = DeviceApi>> LocalHandle<Nudge, C> for Devices {
+    fn handle(
+        &mut self,
+        Nudge { target }: Nudge,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        let _test_gone = self.telling.send(Told::Set(*cx.id().key(), target));
+        ready(Ok(()))
     }
 }
 
@@ -471,7 +485,8 @@ impl StartedEdge {
         let exports = LocalExports::new()
             .call::<DeviceApi, Set, _>(Postcard)
             .call::<DeviceApi, Hold, _>(Postcard)
-            .send::<DeviceApi, Set, _>(Postcard);
+            .send::<DeviceApi, Set, _>(Postcard)
+            .send::<DeviceApi, Nudge, _>(Postcard);
         let border = LocalBorderConfig::builder()
             .peers([CLOUD])
             .open_frames(open_frames)
@@ -515,6 +530,30 @@ impl StartedEdge {
             gate,
             losses,
         }
+    }
+
+    /// Hand `frame` to the border, as a peer with `certificate`, and hear
+    /// what became of it.
+    async fn submit(&self, certificate: Vec<u8>, frame: OutsideFrame) -> Option<Answer> {
+        recv(self.arrive(certificate, frame).await).await
+    }
+
+    /// Hand `frame` to the border, and hand back where its answer comes.
+    async fn arrive(
+        &self,
+        certificate: Vec<u8>,
+        frame: OutsideFrame,
+    ) -> <TokioChannels as teatro_silo::Channels>::Receiver<Answer> {
+        let (answer, answered) = TokioChannels::channel(Capacity::ONE);
+        let arrived = Arrived::<TokioChannels> {
+            certificate,
+            frame,
+            answer,
+        };
+        let border = GrainId::<LocalBorderApi<TokioChannels>>::new(());
+        let posted = Client::new(self.silo).post_local(&border, arrived).await;
+        assert!(posted.is_ok());
+        answered
     }
 
     /// Call a grain of `J` with `msg`, as a grain of the edge would.
@@ -623,9 +662,11 @@ duplicate! {
     [LocalHandle] [] [C] [Set] [u32] [0];
     [LocalHandle] [] [C] [Hold] [u32] [0];
     [LocalHandle] [] [C] [Wipe] [()] [()];
+    [LocalHandle] [] [C] [Nudge] [()] [()];
     [Handle] [+ Send] [C: Send] [Set] [u32] [0];
     [Handle] [+ Send] [C: Send] [Hold] [u32] [0];
     [Handle] [+ Send] [C: Send] [Wipe] [()] [()];
+    [Handle] [+ Send] [C: Send] [Nudge] [()] [()];
 ]
 impl<bounds> handle_trait<message, C> for Twin {
     fn handle(
@@ -1104,42 +1145,35 @@ async fn an_edge_refuses_a_certificate_it_does_not_list() {
 /// What a hostile peer does to a frame.
 type Change = fn(&mut OutsideFrame);
 
+/// The frame by which a peer asks the device 7 for `msg`.
+fn asking<M: Message + Serialize>(kind: Kind, msg: &M) -> OutsideFrame {
+    Frame {
+        header: Header {
+            interface: Fingerprint::interface::<DeviceApi>(),
+            version: DeviceApi::VERSION,
+            message: Fingerprint::message::<M>(),
+            kind,
+            ttl: None,
+            hops: 0,
+            trace: None,
+        },
+        key: encoded(&7_u32),
+        payload: encoded(msg),
+        continuation: None,
+        peer: None,
+    }
+}
+
 /// Whatever a peer writes, its frame is refused, and the next one served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_certificates_and_frames_do_an_edge_no_harm() {
     together(async |_cloud: StartedCloud, mut edge: StartedEdge| {
-        let border = GrainId::<LocalBorderApi<TokioChannels>>::new(());
-        let submit = async |certificate: Vec<u8>, frame: OutsideFrame| {
-            let (answer, answered) = TokioChannels::channel(Capacity::ONE);
-            let arrived = Arrived::<TokioChannels> {
-                certificate,
-                frame,
-                answer,
-            };
-            let posted = Client::new(edge.silo).post_local(&border, arrived).await;
-            assert!(posted.is_ok());
-            recv(answered).await
-        };
-        let set = || Frame {
-            header: Header {
-                interface: Fingerprint::interface::<DeviceApi>(),
-                version: DeviceApi::VERSION,
-                message: Fingerprint::message::<Set>(),
-                kind: Kind::Call(1),
-                ttl: None,
-                hops: 0,
-                trace: None,
-            },
-            key: encoded(&7_u32),
-            payload: encoded(&Set { target: 1 }),
-            continuation: None,
-            peer: None,
-        };
+        let set = || asking(Kind::Call(1), &Set { target: 1 });
         let known = certificate(CLOUD);
         let refused = |refusal| Some(Answer::Refused(refusal));
         let half = known[..known.len() / 2].to_vec();
         for unreadable in [Vec::new(), vec![0x30], vec![255; 64], half] {
-            let answer = submit(unreadable, set()).await;
+            let answer = edge.submit(unreadable, set()).await;
             assert_eq!(answer, refused(Refusal::Unauthenticated));
         }
         let changes: [(Change, Refusal); 11] = [
@@ -1179,12 +1213,41 @@ async fn malformed_certificates_and_frames_do_an_edge_no_harm() {
         for (change, refusal) in changes {
             let mut frame = set();
             change(&mut frame);
-            assert_eq!(submit(known.clone(), frame).await, refused(refusal));
+            assert_eq!(edge.submit(known.clone(), frame).await, refused(refusal));
         }
         assert_eq!(already(&mut edge.told), []);
-        assert_eq!(submit(known, set()).await, Some(replied(&70_u32)));
+        assert_eq!(edge.submit(known, set()).await, Some(replied(&70_u32)));
     })
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_way_message_an_edge_took_expires_behind_a_turn() {
+    let binding = TokioLocal::current().unwrap();
+    let trusted = authority();
+    let (cloud, edge) = (Socket::bind(&trusted, CLOUD), Socket::bind(&trusted, SEVEN));
+    let address = cloud.address();
+    binding
+        .run_until(Box::pin(async {
+            let mut edge = StartedEdge::start(&binding, edge, 70, ROOM, &address);
+            let known = certificate(CLOUD);
+            let asked = asking(Kind::Call(1), &Hold);
+            let held = edge.arrive(known.clone(), asked).await;
+            assert_eq!(next(&mut edge.told).await, Told::Holding(7));
+            let nudge = asking(Kind::Send, &Nudge { target: 1 });
+            let set = asking(Kind::Send, &Set { target: 2 });
+            for frame in [nudge, set] {
+                let answer = edge.submit(known.clone(), frame).await;
+                assert_eq!(answer, Some(Answer::Taken));
+            }
+            tokio::time::advance(Nudge::TTL.unwrap() * 2).await;
+            edge.gate.send(9).unwrap();
+            assert_eq!(recv(held).await, Some(replied(&9_u32)));
+            // Behind the nudge, so that one has had its turn or never will.
+            assert_eq!(next(&mut edge.told).await, Told::Set(7, 2));
+            assert_eq!(already(&mut edge.told), []);
+        }))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

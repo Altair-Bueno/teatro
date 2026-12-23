@@ -124,9 +124,7 @@ impl<S: Silo> LocalExports<S> {
             let decoded = decoded::<J, M, D>(&codec, key, payload);
             Box::pin(async move {
                 match decoded {
-                    Some((to, msg)) => {
-                        taken(Client::new(silo).deliver_local(&to, msg.into()).await)
-                    }
+                    Some((to, msg)) => taken(Client::new(silo).deliver_post_local(&to, msg).await),
                     None => Answer::Refused(Refusal::Malformed),
                 }
             })
@@ -218,11 +216,13 @@ impl<K: Channels> Message for Arrived<K> {
 /// Like the sessions, it takes only calls and one-way messages, calls or sends
 /// each as a client of the silo, and never follows the peer a frame names.
 ///
-/// **Nothing it takes leaves the silo again.** It reaches grains that live
-/// here, and answers at once that a message is undelivered when a route or the
+/// **The border never sends a frame on.** It reaches grains that live here,
+/// and answers at once that a message is undelivered when a route or the
 /// directory has its grain elsewhere. The peer's silo reports a one-way message
 /// as lost then. So no message goes round between two domains whose routes
-/// point at each other.
+/// point at each other. In a domain of several silos, though, a message already
+/// queued at a virtual grain follows that grain if this silo is fenced and
+/// another takes the grain over.
 ///
 /// # Draining
 ///

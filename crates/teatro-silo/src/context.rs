@@ -945,6 +945,22 @@ where
     }
 }
 
+/// Queue `msg` with `sink` for the grain `key` of `J`, only if it lives on
+/// this silo, waiting while its mailbox is full and `deadline` allows.
+macro_rules! to_this_silo {
+    ($flavor:ident, $grains:ty, $silo:ident, $key:ident, $msg:ident, $sink:expr, $deadline:ident) => {
+        $flavor::deliver::<$grains, S, _>(
+            $silo,
+            $key,
+            ($msg, $sink),
+            $deadline,
+            |key, (msg, sink)| Envelope::message(key, msg, sink, $deadline),
+        )
+        .await
+        .map_err(|(msg, _sink)| Undelivered::new(msg))
+    };
+}
+
 impl<S: Silo> Client<S> {
     /// Send `msg` one way to `to`, waiting while its mailbox is full, as a
     /// future that stays on the current thread.
@@ -1008,12 +1024,33 @@ impl<S: Silo> Client<S> {
         let (silo, key) = (self.silo, to.key().clone());
         async move {
             let (sink, awaiting, deadline) = calling::<S, J, M>(silo);
-            local::deliver::<J, S, _>(silo, key, (msg, sink), deadline, |key, (msg, sink)| {
-                Envelope::message(key, msg, sink, deadline)
-            })
-            .await
-            .map_err(|(msg, _sink)| Undelivered::new(msg))?;
+            to_this_silo!(local, J, silo, key, msg, sink, deadline)?;
             Ok(awaiting)
+        }
+    }
+
+    /// [`deliver_call_local`](Self::deliver_call_local), one way: it too
+    /// reaches only a grain on this silo. `msg` expires after its
+    /// [`TTL`](Message::TTL), which also bounds the wait for room.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it, as when another silo
+    /// holds the grain.
+    pub fn deliver_post_local<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + use<S, J, M>
+    where
+        S: Route<J>,
+        J: Receives<M> + GrainInterface<Key: Hash>,
+        M: Message,
+    {
+        let (silo, key) = (self.silo, to.key().clone());
+        async move {
+            let deadline = deadline_of::<S, M>(silo, None);
+            to_this_silo!(local, J, silo, key, msg, Sink::ignore(), deadline)
         }
     }
 
@@ -1150,12 +1187,41 @@ impl<S: Silo> Client<S> {
         let (silo, key) = (self.silo, to.key().clone());
         async move {
             let (sink, awaiting, deadline) = calling::<S, J, M>(silo);
-            shared::deliver::<J, S, _>(silo, key, (msg, sink), deadline, |key, (msg, sink)| {
-                Envelope::message(key, msg, sink, deadline)
-            })
-            .await
-            .map_err(|(msg, _sink)| Undelivered::new(msg))?;
+            to_this_silo!(shared, J, silo, key, msg, sink, deadline)?;
             Ok(awaiting)
+        }
+    }
+
+    /// [`deliver_post_local`](Self::deliver_post_local), as a future that
+    /// moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it.
+    pub fn deliver_post<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send + use<S, J, M>
+    where
+        J: Receives<M>,
+        M: Message + Send,
+        S: Route<J> + Sync,
+        J: GrainInterface<Key: Hash + Send>,
+        ChannelsOf<S>: SendChannels,
+        Envelope<J, S, Mail<J, S>>: Send,
+        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Mailbox<J, S, Mail<J, S>>: Send,
+        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Resolution<J, S, Mail<J, S>>: Send,
+        Resolver<J, S, Mail<J, S>>: Send,
+        <S::Binding as Binding>::Sleep: Send,
+        ReplySender<S>: Send,
+    {
+        let (silo, key) = (self.silo, to.key().clone());
+        async move {
+            let deadline = deadline_of::<S, M>(silo, None);
+            to_this_silo!(shared, J, silo, key, msg, Sink::ignore(), deadline)
         }
     }
 
