@@ -1,6 +1,6 @@
 # Replay after a crash
 
-A silo whose user plugs in a persistent channel runs, once it starts again, every one-way message it accepted and did not confirm. **Nothing is built yet.** What was decided and rejected is under "Replay" in [decisions.md](../decisions.md).
+A silo whose user plugs in a persistent channel runs, once it starts again, every one-way message it accepted and did not confirm. **A silo can run and settle what a channel would hand it, but there is no channel yet.** What was decided and rejected is under "Replay" in [decisions.md](../decisions.md).
 
 The case it is for: large amounts of data that need no answer, in a homogeneous cluster whose silos all stop because the database of their grains failed. The operator mends it and starts the silos again, and they run what was pending. Where another silo takes grains over after a crash, nobody plugs a channel in, and nothing changes.
 
@@ -18,14 +18,12 @@ A refused save thus needs no restart: that grain's entries wait until the store 
 
 ## Settling
 
-An entry is settled when the grain's state was saved with the entry's position in it, and not before.
+A silo runs the attempts for grains that live on it: see `Client::attempt_local` in teatro-silo, `Attempt` and `Progress` in teatro-system, `Virtual::settled` and `Settled` in teatro-core, and the scenarios in `replay.rs` of teatro-conformance. What a channel has to know besides:
 
-- **One save can settle many entries**, as a Kafka consumer commits one offset for many records. A turn that asks for `Persistence::Defer` or `Skip`, or that only reads, is saved with the rest of its attempt, and at its end at the latest. This holds whatever `Deferral` the host sets, whose bounds are for turns nobody would run again. What was not saved runs again from the saved state, so nothing deferred is lost. A turn that asks for a save or a clear, or fails, is saved at once, as today.
-- The position goes into a `Settled` that the grain keeps in its own state: for each channel, the highest position it settled. Whatever store the silo has saves both together, so they cannot disagree. As entries come in order, every position up to that one is done, and an entry that comes again is recognised and does not run.
-- The engine reaches `Settled` through a method of `Virtual` whose default is `None`. It takes it out before **every** write turn and puts it back after it, so a grain that resets itself keeps it, whatever message it handled.
-- `Persistence::Clear` would delete it too. A grain that has one is saved as its `Default` with the `Settled` instead, so its row stays in the store.
-- A handler that fails is not run again: its state was saved, so running it again would repeat it.
-- An attempt ends early, with a save and an answer, when a fence or a drain ends the activation, or when it has run for longer than a setting allows, which should be well below the response timeout. One still queued by then is not handed on to the grain's next silo, but answered as it is: its channel tries again.
+- `Client::attempt_local` waits for its answer without a limit, so the channel sets its own, and tries again when it passed. It hears nothing when the attempt never began, and does not learn why.
+- An answer that settles less than the attempt carried does not say whether the limit, a fence or a refused save ended it. It says so only of an entry that can never run.
+- An activation that a drain retires still runs the attempts it had queued. One that comes later waits for that activation to end, and then goes unanswered.
+- When no entry of an attempt can be decoded, the silo answers without asking the grain, as a mailbox holds only decoded requests. So an entry that was settled, and that the grain's silo can no longer decode when it comes again, is held instead of settled. Nothing runs twice, and it settles once the silo can decode it again.
 - A late answer still settles what it names. It must reach the channel directly, as the calls grain drops late replies.
 
 **An entry whose time to live ran out does not run.** The channel hands out none, and the answer to an attempt names those that ran out on the way, so that none is forgotten unseen. Time in the channel counts, the time its silo was down included, so a channel needs a wall clock, or refuses messages with a time to live. `Silo::undelivered` hears `Loss::Refused` if the entry certainly never ran, and `Loss::Lost` if an attempt with it got no clear answer or may have been under way as the silo died.
@@ -59,14 +57,13 @@ A silo that never starts again keeps its entries. Where that matters, the channe
 ## What it costs
 
 - With a channel: an encoding per message, a durable write to store it, which messages that wait together can share, a save per attempt at least, and one write to forget what it settled.
-- Without one: a route's method that returns `None`, known at compile time; a check in the activation, as another silo may have a channel; and nothing on the wire, where attempts and their answers are new variants of `Kind`.
+- Without one: a route's method that returns `None`, known at compile time; a check and a pointer per envelope, as another silo may have a channel; and nothing on the wire, where attempts and their answers are new variants of `Kind`.
 
 What the rustdoc must say:
 
 - A turn that was not saved runs again, and sends its messages again. With `Defer` that can be a whole attempt, once: the entries of a failed attempt are then tried one at a time.
 - **Restoring the grains' database from a backup loses what was settled since**, as the channel forgot it. Keeping settled entries for a while would mend that, and is not part of this plan.
-- A log restored from a backup, or created anew, must get a new identity. Under the old one its positions would count as settled, and its entries would be dropped. So the identity is drawn when the log is created and kept in it, not derived from the silo's name.
-- `Settled` grows by one position for each channel that ever sent to the grain.
+- The identity of a log is drawn when the log is created and kept in it, not derived from the silo's name, and a log restored from a backup draws a new one: see `ChannelId`.
 - `#[local]` messages and those of `SiloOnly` interfaces have no encoding and are not replayed, nor are topic items and firings of timers, whose senders keep them themselves. `Client::deliver` and `deliver_mail`, which take a message already built, are left to the build, which must say what holds.
 - A channel needs the codec of a cluster, so a `Standalone` silo cannot have one. A lone silo joins a cluster of one.
 
@@ -78,9 +75,8 @@ Left to who builds one; the plan only has to leave room for it. A consumer commi
 
 Names not in the code are proposed.
 
-1. **Settling**, in teatro-core, teatro-system and teatro-silo: `Settled`; the variants of `Kind` for an attempt and its answer; running one in `activation.rs` (`run_virtual`, `write_turn`); `inbound` and `decoded` in `cluster/ingress.rs`; the leftovers of an activation in `delivery.rs` (`hand_on`, `cross`).
-2. **The channel**, in teatro-system and teatro-silo: `LogApi`; the way in, in `send` of `delivery.rs`; the way out, on `Client`, whose answer comes back to the channel as a message; the route and its line in `routes!`; the step of the drain; and the order per grain with its pauses, as a plain type that every channel can use. The scenarios run on a channel in memory that outlives its silo.
-3. **teatro-turso**: a log in a file of its own, which should not be the database whose failure it is there to survive. Its positions are never used twice, not even after the newest entry was deleted. Measure messages per second against sending without a channel.
+1. **The channel**, in teatro-system and teatro-silo: attempts for grains on other silos, with the variants of `Kind` for an attempt and its answer, and `inbound` and `decoded` in `cluster/ingress.rs`; `LogApi`; the way in, in `send` of `delivery.rs`; the way out, on `Client`, whose answer comes back to the channel as a message; the route and its line in `routes!`; the step of the drain; and the order per grain with its pauses, as a plain type that every channel can use. The scenarios run on a channel in memory that outlives its silo.
+2. **teatro-turso**: a log in a file of its own, which should not be the database whose failure it is there to survive. Its positions are never used twice, not even after the newest entry was deleted. Measure messages per second against sending without a channel.
 
 ## Done when
 
@@ -88,13 +84,12 @@ Each holds as a conformance scenario on tokio and embassy, unless another place 
 
 - messages accepted while the store refuses saves run once it takes them again, in order, without a restart;
 - after the silo was dropped with entries pending, a new one on the same channel runs them, each once and in order (also in teatro-turso, over a file);
-- deferred entries share a save, and after a crash before it all of them run again from the saved state;
-- an entry that was saved, but whose answer was lost, does not run again, on its own silo and across a link, also when another message reset or cleared the grain in between, and when the turn was a read or skipped its save;
+- after a crash before the save that deferred entries share, all of them run again from the saved state;
+- an entry that was saved, but whose answer was lost on a link, does not run again;
 - an attempt slower than the response timeout runs each entry once;
 - an entry whose save is always refused does not keep those before it from settling, and a batch too large for a link arrives in parts;
-- a handler that fails runs once, and the grain's next entry follows;
 - a call is served while entries of its grain are held, and is not replayed;
-- an entry whose time ran out does not run, also when it ran out in the middle of an attempt, and the silo hears the right loss;
+- of an entry whose time ran out, also in the middle of an attempt, the silo hears the right loss;
 - an entry that cannot be decoded holds up only its own grain, the silo hears of it once, and the grain goes on once its silo can decode it, or the entry was deleted;
 - entries fenced or drained out of a mailbox run once elsewhere;
 - a drained silo's entries run on another silo before it leaves, and what is left is counted and runs at its next start;

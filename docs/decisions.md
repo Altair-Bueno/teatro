@@ -110,7 +110,7 @@ What becomes of a message that no turn answered. "Hears" is what the caller's `R
 
 ## Replay
 
-None of it is built yet; the plan is [design/replay.md](design/replay.md).
+There is no persistent channel yet, only what a grain does with one; the plan is [design/replay.md](design/replay.md).
 
 - **Whether messages are replayed after a crash is the user's choice, made with the channels** (2026-12-22, by the owner). Scenarios differ, and teatro is pluggable for that reason. Where another silo takes a grain over after a crash, messages are not replayed. In a homogeneous cluster that stops because its database failed, they must be: once the operator has mended it and starts the silos again, these run the messages that were not confirmed, as with a Kafka topic, which advances only as its consumer acknowledges messages in order. A stored grain may keep a journal of its own as well.
 - **Only one-way sends are replayed after a crash, never calls** (2026-12-22, by the owner). A call is a transaction between two grains: after a crash nobody is left to reply to, and running it again could leave the two inconsistent. So neither `call` nor `call_into` goes through a persistent channel. Replay is for large amounts of data that need no answer.
