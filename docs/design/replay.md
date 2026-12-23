@@ -70,4 +70,4 @@ Left to who builds one; the plan only has to leave room for it. A consumer commi
 
 ## Left to build
 
-**teatro-turso**: a channel over `MessageLog`, whose messages per second are measured against sending without a channel. It is done when, after a silo was dropped with entries pending, a new one on the same file runs them, each once and in order.
+**The figures**: the `replay` benchmark of teatro-bench sends the same messages with and without a channel over teatro-turso's `MessageLog`; its figures are taken in item 31 of the [backlog](../backlog.md).
