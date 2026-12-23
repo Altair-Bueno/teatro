@@ -12,11 +12,8 @@ Draining a silo without callers seeing errors. Built: `Running::drain`, `DrainCo
 
 ## Left to build, in order
 
-The reasons of the ignored scenarios call step 1 "drain lane D3".
-
-1. **Replies to other silos are not dropped when the spawner is full.** `Answering` in `cluster/ingress.rs` starts a task from a synchronous callback, which cannot wait. Outcomes go through the silo's own ingress then (`without_task` in `context.rs`), but a reply is for a link. The ingress needs a task too, so with the executor full as well, an outcome for a virtual grain is still given up, though the undelivered hooks hear of it. Done when the ignored `replies_to_other_silos_while_the_spawner_is_full_are_answered` passes.
-2. **Pin the per-silo store contract** with a scenario (proposed `per_silo_rows_do_not_follow_an_idle_grain`). Done when it shows a grain starting fresh elsewhere after idling out.
-3. **Rebalancing** (not designed): a per-key "retire now" that is not a drain, a policy and trigger, steering placement away from the current silo, and limits against moving a grain back and forth.
+1. **Pin the per-silo store contract** with a scenario (proposed `per_silo_rows_do_not_follow_an_idle_grain`). Done when it shows a grain starting fresh elsewhere after idling out.
+2. **Rebalancing** (not designed): a per-key "retire now" that is not a drain, a policy and trigger, steering placement away from the current silo, and limits against moving a grain back and forth.
 
 Accepted limits, pinned by ignored scenarios: messages sent once an activation ended may overtake those still handed on, and dropping the `drain()` future drops what it was handing on.
 
