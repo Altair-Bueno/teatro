@@ -15,46 +15,53 @@ pin_project_lite::pin_project! {
     pub struct Fatal<F> {
         #[pin]
         inner: F,
+        name: &'static str,
     }
 }
 
 /// `inner`, whose panics end the process as a panic in a grain does: see
-/// [`Fatal`].
+/// [`Fatal`]. The last message of such a process is that a panic in `name`
+/// ends it, so `name` says what `inner` is to whoever runs the silo, such as
+/// "the NATS listener".
 ///
 /// For whoever writes a loop that a silo cannot live without, such as a
 /// listener or a backend's deliveries: on an executor that runs it as a task
 /// of its own, a panic would end that task alone, and the silo would go on
 /// without it. Not for tasks that each serve one message, whose panic should
 /// cost that message only.
-pub const fn fatal<F>(inner: F) -> Fatal<F> {
-    Fatal { inner }
+pub const fn fatal<F>(name: &'static str, inner: F) -> Fatal<F> {
+    Fatal { inner, name }
 }
 
 impl<F: Future> Future for Fatal<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        fatal_call(|| self.project().inner.poll(cx))
+        let this = self.project();
+        fatal_call(this.name, || this.inner.poll(cx))
     }
 }
 
 /// Run `call`, and abort the process when it panics, before anything outside
 /// of it is dropped: for user code that is called outside of a turn, where
 /// [`fatal`] alone would first drop what the loop around the call holds.
-pub(crate) fn fatal_call<T>(call: impl FnOnce() -> T) -> T {
-    let mut unwinding = Unwinding(true);
+pub(crate) fn fatal_call<T>(name: &'static str, call: impl FnOnce() -> T) -> T {
+    let mut unwinding = Unwinding { name, armed: true };
     let returned = call();
-    unwinding.0 = false;
+    unwinding.armed = false;
     returned
 }
 
-/// Aborts as it is dropped, while it holds `true`.
-struct Unwinding(bool);
+/// Aborts as it is dropped, while armed, naming what panicked.
+struct Unwinding {
+    name: &'static str,
+    armed: bool,
+}
 
 impl Drop for Unwinding {
     fn drop(&mut self) {
-        if self.0 {
-            abort();
+        if self.armed {
+            abort(&self.name);
         }
     }
 }
@@ -62,8 +69,8 @@ impl Drop for Unwinding {
 /// Ends the process without `std`: a panic does not leave a function of the
 /// C ABI, but aborts there.
 #[expect(clippy::panic, reason = "a panic that aborts is the point")]
-extern "C" fn abort() {
-    panic!("a grain panicked, which ends the process");
+extern "C" fn abort(name: &&str) {
+    panic!("a panic in {name} ends the process");
 }
 
 #[cfg(test)]
@@ -82,12 +89,17 @@ mod tests {
     #[test]
     fn what_does_not_panic_is_left_alone() {
         let mut cx = Context::from_waker(Waker::noop());
-        assert_eq!(pin!(fatal(ready(7))).poll(&mut cx), Poll::Ready(7));
-        assert_eq!(fatal_call(|| 7), 7);
-        let mut halfway = Box::pin(fatal(pending::<()>()));
+        assert_eq!(
+            pin!(fatal("a test", ready(7))).poll(&mut cx),
+            Poll::Ready(7)
+        );
+        assert_eq!(fatal_call("a test", || 7), 7);
+        let mut halfway = Box::pin(fatal("a test", pending::<()>()));
         assert!(halfway.as_mut().poll(&mut cx).is_pending());
         drop(halfway);
-        let caught = pin!(fatal(async { catch_unwind(|| panic!("caught")).is_err() }));
+        let caught = pin!(fatal("a test", async {
+            catch_unwind(|| panic!("caught")).is_err()
+        }));
         assert_eq!(caught.poll(&mut cx), Poll::Ready(true));
     }
 
@@ -96,7 +108,7 @@ mod tests {
     #[test]
     fn a_panic_elsewhere_that_drops_the_future_is_left_alone() {
         let unwound = catch_unwind(|| {
-            let mut halfway = Box::pin(fatal(pending::<()>()));
+            let mut halfway = Box::pin(fatal("a test", pending::<()>()));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(halfway.as_mut().poll(&mut cx).is_pending());
             panic!("elsewhere");

@@ -1126,7 +1126,7 @@ where
     /// A panic while it runs, such as of the codec, ends the process, as one
     /// in a grain does.
     pub async fn run(self, silo: &'static S, shutdown: impl Future<Output = ()> maybe_send) {
-        fatal(self.hand_out(silo, shutdown)).await;
+        fatal("the turso firings", self.hand_out(silo, shutdown)).await;
     }
 
     /// The loop of [`run`](Self::run).

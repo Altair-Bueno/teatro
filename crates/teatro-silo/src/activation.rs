@@ -563,7 +563,7 @@ macro_rules! flavor {
             {
                 let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
                 let mut responder = Responder::of(silo, &envelope.sink);
-                let handled = fatal(grain.query(envelope.request, &mut cx, &mut responder)).await;
+                let handled = fatal(Of::<G>::NAME, grain.query(envelope.request, &mut cx, &mut responder)).await;
                 #[cfg(feature = "tracing")]
                 crate::trace::handled::<G>(matches!(handled, Ok(Ok(()))));
                 match handled {
@@ -835,7 +835,7 @@ macro_rules! flavor {
                 let mut cx = Cx::new(silo, id, deadline);
                 let mut responder = Responder::of(silo, sink);
                 async move {
-                    let handled = fatal(grain.dispatch(request, &mut cx, &mut responder)).await;
+                    let handled = fatal(Of::<G>::NAME, grain.dispatch(request, &mut cx, &mut responder)).await;
                     #[cfg(feature = "tracing")]
                     crate::trace::handled::<G>(handled.is_ok());
                     match handled {
@@ -1027,7 +1027,7 @@ macro_rules! flavor {
             {
                 match store::<G, S, Load<G>>(silo, id, Load::new()).await {
                     Ok(Some((grain, tag))) => Some((grain, Some(tag))),
-                    Ok(None) => Some((fatal_call(G::default), None)),
+                    Ok(None) => Some((fatal_call(Of::<G>::NAME, G::default), None)),
                     Err(_) => {
                         #[cfg(feature = "tracing")]
                         tracing::error!(
@@ -1145,7 +1145,7 @@ macro_rules! flavor {
                     new = tag.is_none(),
                     "grain activated"
                 );
-                let mut first = fatal_call(G::activated)
+                let mut first = fatal_call(Of::<G>::NAME, G::activated)
                     .map(|request| Envelope::request(key.clone(), request, Some(ACTIVATED)));
                 let mut held = None;
                 let mut closed = false;
@@ -1243,7 +1243,7 @@ macro_rules! flavor {
                 $($stored)*
                 $($handback)*
             {
-                Box::pin(fatal(run_virtual::<G, S>(silo, key, inbox, lineage)))
+                Box::pin(fatal(Of::<G>::NAME, run_virtual::<G, S>(silo, key, inbox, lineage)))
             }
 
             fn placed<G, S>(silo: &'static S, key: &Key<G>) -> bool
@@ -1293,7 +1293,7 @@ macro_rules! flavor {
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
                 let backlog = Backlog::new(inbox, asks, config.activator);
                 spawn_at_boot(boot, move |silo| {
-                    Box::pin(fatal(run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
+                    Box::pin(fatal(I::NAME, run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(
                         silo, None, activator, backlog,
                     )))
                 });
@@ -1378,7 +1378,7 @@ macro_rules! flavor {
                 Key<G>: Hash,
                 $($extra)*
             {
-                Box::pin(fatal(run_pinned::<G, S>(silo, None, grain, backlog)))
+                Box::pin(fatal(Of::<G>::NAME, run_pinned::<G, S>(silo, None, grain, backlog)))
             }
 
             /// Start the activator of `G`'s interface once the silo is
@@ -1513,7 +1513,7 @@ macro_rules! flavor {
                     envelope.sink.fail(CallError::Refused);
                     return;
                 }
-                let grain = fatal_call(G::default);
+                let grain = fatal_call(Of::<G>::NAME, G::default);
                 turn!(silo, envelope, query_turn(silo, &grain, envelope)).await;
             }
 
@@ -1530,7 +1530,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
             {
-                Box::pin(fatal(run_stateless::<G, S>(silo, inbox, Ending(lineage.done))))
+                Box::pin(fatal(Of::<G>::NAME, run_stateless::<G, S>(silo, inbox, Ending(lineage.done))))
             }
 
             /// Host stateless grains of type `G`: a fresh activation for
@@ -1574,7 +1574,7 @@ macro_rules! flavor {
                 S: Silo,
             {
                 let mut held = key.and_then(|key| {
-                    fatal_call(G::activated).map(|request| {
+                    fatal_call(Of::<G>::NAME, G::activated).map(|request| {
                         let envelope = Envelope::request(key, request, Some(ACTIVATED));
                         (backlog.take(&envelope), envelope)
                     })
@@ -1632,7 +1632,7 @@ macro_rules! flavor {
                     keys.insert(key.clone(), mailbox);
                     let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                     spawn_at_boot(boot, move |silo| {
-                        Box::pin(fatal(run_pinned::<G, S>(silo, Some(key), grain, backlog)))
+                        Box::pin(fatal(Of::<G>::NAME, run_pinned::<G, S>(silo, Some(key), grain, backlog)))
                     });
                 }
                 Host::pinned(keys, None)
@@ -1793,7 +1793,7 @@ macro_rules! flavor {
                     mailboxes.insert(key.clone(), mailbox);
                     let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                     spawn_at_boot(boot, move |silo| {
-                        Box::pin(fatal(run_pool::<G, S>(silo, key, config.members, backlog)))
+                        Box::pin(fatal(Of::<G>::NAME, run_pool::<G, S>(silo, key, config.members, backlog)))
                     });
                 }
                 Host::pinned(mailboxes, None)
@@ -1845,7 +1845,7 @@ macro_rules! flavor {
                             }
                             let member = idle
                                 .pop()
-                                .map_or_else(|| (fatal_call(G::default), Some(key.clone())), |grain| (grain, None));
+                                .map_or_else(|| (fatal_call(Of::<G>::NAME, G::default), Some(key.clone())), |grain| (grain, None));
                             busy.push(serve::<G, S>(silo, member, envelope).map(move |member| (ticket, member)));
                         }
                     }
@@ -1866,7 +1866,7 @@ macro_rules! flavor {
                 S: Silo,
             {
                 if let Some(key) = new
-                    && let Some(request) = fatal_call(G::activated)
+                    && let Some(request) = fatal_call(Of::<G>::NAME, G::activated)
                 {
                     let first = Envelope::request(key, request, Some(ACTIVATED));
                     if !turn!(silo, first, unstored_turn(silo, &mut grain, first)).await {
@@ -1912,7 +1912,7 @@ macro_rules! flavor {
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
                 let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
                 spawn_at_boot(boot, move |silo| {
-                    Box::pin(fatal(run_pinned::<Spawner<$task>, S>(silo, None, Spawner::default(), backlog)))
+                    Box::pin(fatal("the spawner", run_pinned::<Spawner<$task>, S>(silo, None, Spawner::default(), backlog)))
                 });
                 Host::pinned(HashMap::new(), Some(mailbox))
             }

@@ -711,8 +711,8 @@ async fn play(part: &str) {
 }
 
 /// Wherever a grain panics, in a turn or outside of one, its process ends
-/// there, after telling of the panic. A turn that panics is neither saved nor
-/// answered.
+/// there, after telling of the panic and of what panicked. A turn that panics
+/// is neither saved nor answered.
 #[test]
 fn a_grain_that_panics_ends_the_process() {
     if let Some(part) = part() {
@@ -732,8 +732,22 @@ fn a_grain_that_panics_ends_the_process() {
             "undelivered hook" => &["answered Ok(0)"],
             _ => &[],
         };
-        if !ended.aborted() || !ended.stderr.contains(PANIC) || ended.told() != told {
-            wrong.push((part, ended.status, ended.told()));
+        let named = match *part {
+            "virtual write" => "test.crashes.kept",
+            "pinned write" | "pinned read" => "test.crashes.plug",
+            "pool member" => "test.crashes.member",
+            "stateless" => "test.crashes.spark",
+            "virtual default" => "test.crashes.dud",
+            "stateless default" => "test.crashes.dud_spark",
+            "pool member default" => "test.crashes.dud_member",
+            "undelivered hook" | "undelivered hook in a task" => "an undelivered hook",
+            "clock sleeper" => "the sleeper of the clock",
+            _ => "a wake-up of the clock",
+        };
+        let last = format!("a panic in {named} ends the process");
+        let ended_so = ended.aborted() && ended.stderr.contains(PANIC);
+        if !ended_so || !ended.stderr.contains(&last) || ended.told() != told {
+            wrong.push((part, ended.status, ended.told(), ended.stderr.clone()));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

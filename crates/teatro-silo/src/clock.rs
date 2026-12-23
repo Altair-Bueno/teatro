@@ -943,7 +943,7 @@ duplicate::duplicate! {
             S: Route<ClockApi<kind>> + Route<SpawnApi<task>>,
             shared_bounds
         {
-            let sleeper: task = Box::pin(fatal(sleeper::<S>(silo, steered, alive)));
+            let sleeper: task = Box::pin(fatal("the sleeper of the clock", sleeper::<S>(silo, steered, alive)));
             spawn_detached(silo, sleeper)
         }
 
@@ -1025,7 +1025,7 @@ duplicate::duplicate! {
             S: Route<ClockApi<kind>>,
             shared_bounds
         {
-            Box::pin(fatal(async move {
+            Box::pin(fatal("a wake-up of the clock", async move {
                 let told = tell_until::<S, kind>(silo, &*wake, retry).await;
                 let clock = GrainId::<ClockApi<kind>>::new(());
                 let ended = Ended::<kind> { wake, told };

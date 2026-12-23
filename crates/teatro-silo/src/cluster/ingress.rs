@@ -149,7 +149,7 @@ fn call_hooks<S: Silo>(
     undeliverable: &Undeliverable<PeerOf<S>>,
 ) {
     for hook in hooks {
-        fatal_call(|| hook(silo, undeliverable));
+        fatal_call("an undelivered hook", || hook(silo, undeliverable));
     }
 }
 
@@ -1424,10 +1424,10 @@ macro_rules! flavor {
                         undelivered: undelivered.leak(),
                         tasks: PhantomData,
                     };
-                    let ingress: $task = Box::pin(fatal(grain.run(silo, Requests::new([inbox, own, overflowed], began, retired))));
+                    let ingress: $task = Box::pin(fatal("the ingress", grain.run(silo, Requests::new([inbox, own, overflowed], began, retired))));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
                     let told = (alarms, outlasting);
-                    let renewing: $task = Box::pin(fatal(membership.run(silo, fences, told, withdrawn, (left, windows))));
+                    let renewing: $task = Box::pin(fatal("the lease renewal", membership.run(silo, fences, told, withdrawn, (left, windows))));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
                 boot.on_drain(move |_| steer::<S>(withdraw.clone()));

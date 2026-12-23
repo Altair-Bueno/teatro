@@ -194,7 +194,7 @@ impl<D: Decode<Parcel>> NatsListener<D> {
         } = self;
         let taking = arriving(frames, shutdown)
             .for_each_concurrent(None, |message| take(&nats, &codec, &receive, message));
-        fatal(taking).await;
+        fatal("the NATS listener", taking).await;
     }
 }
 
