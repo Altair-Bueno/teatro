@@ -24,6 +24,7 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
+use teatro_silo::Declined;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -359,8 +360,8 @@ async fn stopping_servers_of_local_grains_lose_no_frame_unseen() {
     binding.run_until(servers_stop(host)).await;
 }
 
-/// A call of an interface that nobody serves, which the ingress refuses in
-/// its own turn.
+/// A call of an interface that nobody serves, which the ingress declines in
+/// its own turn, once the hook heard of it.
 fn unserved() -> Frame<Bytes, Peer> {
     let header = Header {
         interface: Fingerprint::message::<Pass>(),
@@ -411,7 +412,7 @@ async fn one_way_frames_wait_unacknowledged_for_a_full_ingress() {
     let mut other = sender_to(&site.me).await;
     // The first call fills the hook's room, and the second blocks it.
     let filled = caller.0.receive(site.me.clone(), unserved()).await;
-    assert_eq!(filled, Ok(()));
+    assert_eq!(filled, Err(Declined::Busy));
     let blocking = tokio::spawn(caller.0.receive(site.me.clone(), unserved()));
     assert_eq!(timeout(PATIENCE, site.blocked.recv()).await, Ok(Some(())));
     let mut host = Receiver::from((site, turns));
@@ -444,7 +445,7 @@ async fn one_way_frames_wait_unacknowledged_for_a_full_ingress() {
     }
     assert_eq!(next.join_all().await, [true; 2]);
     assert_eq!((one.losses.rest(), other.losses.rest()), (vec![], vec![]));
-    assert_eq!(blocking.await.unwrap(), Ok(()));
+    assert_eq!(blocking.await.unwrap(), Err(Declined::Busy));
 }
 
 /// A one-way message is not acknowledged once the grains of the silo
