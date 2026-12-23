@@ -1,0 +1,317 @@
+//! Scenarios for the [`Clock`] of a silo when it is kept from its turns, so
+//! that its mailbox stays full.
+
+use alloc::boxed::Box;
+use core::any::Any;
+use core::fmt;
+use core::future::ready;
+use core::hash::Hasher;
+use core::time::Duration;
+
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::runtime::Access;
+use teatro::runtime::LocalDispatch;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::Clock;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
+use teatro_silo::ClockFlavor;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
+use teatro_silo::HostConfig;
+use teatro_silo::Local;
+use teatro_silo::LocalTask;
+use teatro_silo::MemoryStores;
+use teatro_silo::Running;
+use teatro_silo::Slots;
+use teatro_silo::SpawnLocal;
+use teatro_silo::Told;
+use teatro_silo::Wake;
+use teatro_silo::WakeAt;
+use teatro_silo::local;
+
+use super::BELL;
+use super::BUSY_RESPONSE;
+use super::Bell;
+use super::PERIOD;
+use super::TimerHarness;
+use super::Tower;
+use super::ask_clock;
+use super::busy_config;
+use super::unscanned;
+use crate::KitStore;
+use crate::RESPONSE_TIMEOUT;
+use crate::ended_within;
+
+type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
+type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
+
+/// A [`Clock`] that a scenario can keep from its turns: once it was sent a
+/// channel, it waits for a word on it before each turn and after it, from the
+/// next turn on, until that channel closes.
+struct Held<B: Binding> {
+    clock: Clock<Local, B::Channels>,
+    holds: Receiver<B, Receiver<B, ()>>,
+    until: Option<Receiver<B, ()>>,
+}
+
+impl<B: Binding> fmt::Debug for Held<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.clock.fmt(f)
+    }
+}
+
+impl<B: Binding> Held<B> {
+    async fn wait(&mut self) {
+        if let Some(until) = &mut self.until
+            && B::Channels::recv(until).await.is_none()
+        {
+            self.until = None;
+        }
+    }
+}
+
+impl<B: Binding> Grain for Held<B> {
+    type Interface = ClockApi<Local>;
+    type Error = NoReply;
+}
+
+impl<B: Binding> Pinned for Held<B> {}
+
+impl<B: Binding, C, R> LocalDispatch<C, R> for Held<B>
+where
+    Clock<Local, B::Channels>: LocalDispatch<C, R, Interface = ClockApi<Local>, Error = NoReply>,
+{
+    type Mailbox = <Clock<Local, B::Channels> as LocalDispatch<C, R>>::Mailbox;
+
+    fn access(request: &Self::Mailbox) -> Access {
+        <Clock<Local, B::Channels> as LocalDispatch<C, R>>::access(request)
+    }
+
+    async fn dispatch(
+        &mut self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<(), NoReply> {
+        if let Some(held) = B::Channels::try_recv(&mut self.holds) {
+            self.until = Some(held);
+        }
+        self.wait().await;
+        let handled = self.clock.dispatch(request, cx, responder).await;
+        self.wait().await;
+        handled
+    }
+
+    async fn query(
+        &self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<Result<(), NoReply>, Self::Mailbox> {
+        self.clock.query(request, cx, responder).await
+    }
+}
+
+/// Wakes the grain `0`, which exists only in the scenario: each time the
+/// clock tells it that it is due, the scenario gets what ends the telling.
+struct Rung<B: Binding>(u32, Sender<B, Sender<B, ()>>);
+
+impl<B: Binding> Wake<Local> for Rung<B> {
+    fn due(&self) -> LocalTask {
+        let rings = self.1.clone();
+        Box::pin(async move {
+            let (answer, mut answered) = B::Channels::channel(Capacity::ONE);
+            let _scenario_over = B::Channels::try_send(&rings, answer);
+            B::Channels::recv(&mut answered).await;
+        })
+    }
+
+    fn tell(&self) -> <Local as ClockFlavor>::Telling {
+        Box::pin(ready(Told::Answered))
+    }
+
+    fn another(&self) -> Box<dyn Wake<Local>> {
+        Box::new(Self(self.0, self.1.clone()))
+    }
+
+    fn hash_into(&self, state: &mut dyn Hasher) {
+        state.write_u32(self.0);
+    }
+
+    fn same(&self, other: &dyn Any) -> bool {
+        other
+            .downcast_ref::<Self>()
+            .is_some_and(|other| other.0 == self.0)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// What wakes the grain `grain` at `at`, and where it rings.
+fn rung<B: Binding>(grain: u32, at: Duration) -> (WakeAt<Local>, Receiver<B, Sender<B, ()>>) {
+    let (rings, ringing) = B::Channels::channel(Capacity::Unbounded);
+    let wake: Box<dyn Wake<Local>> = Box::new(Rung::<B>(grain, rings));
+    (WakeAt { at: Some(at), wake }, ringing)
+}
+
+/// A silo whose clock was kept from its turns, its mailbox full, for longer
+/// than the response timeout after its sleeper had to ask what is due.
+struct Stuck<B: Binding> {
+    silo: &'static Tower<B>,
+    running: Running<Tower<B>>,
+    /// Keeps the clock from its turns until it is dropped.
+    hold: Sender<B, ()>,
+    /// The deadline the sleeper asks for, which passed.
+    asked: Duration,
+    /// Rings at that deadline.
+    ringing: Receiver<B, Sender<B, ()>>,
+    /// Ends the telling of a grain that was due before.
+    telling: Sender<B, ()>,
+}
+
+/// A silo with a [`Held`] clock, and where to send it what holds it.
+type HeldTower<B> = (
+    &'static Tower<B>,
+    Running<Tower<B>>,
+    Sender<B, Receiver<B, ()>>,
+);
+
+/// A tower whose clock tells a grain again, and asks again, after `retry`.
+fn held_tower<B: Binding + SpawnLocal>(binding: B, retry: Duration) -> HeldTower<B> {
+    let mailbox = HostConfig::builder().mailbox(Capacity::ONE).build();
+    let config = ClockConfig::builder().retry(retry).host(mailbox).build();
+    let (keep, holds) = B::Channels::channel(Capacity::ONE);
+    let mut boot = Boot::new();
+    // Has the drains flush the clock the silo routes to, and ends as its
+    // host is dropped.
+    drop(local::clock::<Tower<B>>(&mut boot, config));
+    let clock = Held::<B> {
+        clock: Clock::new(&config),
+        holds,
+        until: None,
+    };
+    let silo: &'static Tower<B> = Box::leak(Box::new(Tower {
+        binding,
+        config: busy_config(),
+        ears: None,
+        spawner: local::spawner(&mut boot, HostConfig::default()),
+        bells: local::host_virtual::<Bell, _>(&mut boot, HostConfig::default()),
+        store: local::pin_all(
+            &mut boot,
+            HostConfig::default(),
+            KitStore::<Bell>::default(),
+        ),
+        clock: local::pin_all(&mut boot, config.host, clock),
+        timers: local::host_timers(&mut boot, unscanned(), MemoryStores),
+    }));
+    let started = boot.start(silo);
+    assert!(started.is_ok(), "the binding refused a suite grain");
+    let Ok(running) = started else {
+        unreachable!("asserted above");
+    };
+    (silo, running, keep)
+}
+
+/// Fill the mailbox of a clock that asks again after `retry` until its
+/// sleeper gave up asking once.
+async fn stuck<B: Binding + SpawnLocal>(binding: B, retry: Duration) -> Stuck<B> {
+    let (silo, running, keep) = held_tower(binding, retry);
+    let far = silo.binding.now() + RESPONSE_TIMEOUT * 1_000;
+    assert_eq!(ask_clock(silo, rung::<B>(1, far).0).await, Ok(Ok(())));
+    let (wake, mut ringing) = rung::<B>(2, silo.binding.now());
+    assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
+    // From here on the sleeper asks nothing until it is poked.
+    let telling = rings(silo, &mut ringing).await;
+
+    let (hold, until) = B::Channels::channel(Capacity::Unbounded);
+    assert!(B::Channels::try_send(&keep, until).is_ok());
+    let clock = GrainId::<ClockApi<Local>>::new(());
+    let client = Client::new(silo);
+    let asked = silo.binding.now();
+    let (wake, ringing) = rung::<B>(3, asked);
+    assert!(client.post_local(&clock, wake).await.is_ok());
+    // It has room once the clock took the deadline, which waits for its turn.
+    assert!(client.post_local(&clock, Slots).await.is_ok());
+    assert!(B::Channels::try_send(&hold, ()).is_ok());
+    silo.binding.sleep(BUSY_RESPONSE * 2).await;
+    Stuck {
+        silo,
+        running,
+        hold,
+        asked,
+        ringing,
+        telling,
+    }
+}
+
+/// Wait until the grain behind `ringing` is told that it is due, and hand
+/// back what ends that.
+async fn rings<B: Binding>(
+    silo: &'static Tower<B>,
+    ringing: &mut Receiver<B, Sender<B, ()>>,
+) -> Sender<B, ()> {
+    let rang = ended_within(
+        &silo.binding,
+        RESPONSE_TIMEOUT * 10,
+        B::Channels::recv(ringing),
+    );
+    let rang = rang.await.flatten();
+    assert!(rang.is_some(), "the clock did not wake the grain");
+    let Some(rang) = rang else {
+        unreachable!("asserted above");
+    };
+    rang
+}
+
+/// A clock whose mailbox stayed full for longer than the response timeout
+/// wakes its grains once it takes turns again: the one that was due
+/// meanwhile, and one that asks later, whether its deadline comes after those
+/// the clock knew or before them.
+pub async fn clocks_whose_mailbox_stayed_full_wake_their_grains<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    for earlier in [false, true] {
+        let mut stuck = stuck(binding.clone(), PERIOD).await;
+        let silo = stuck.silo;
+        drop(stuck.hold);
+        if earlier {
+            let (wake, mut ringing) = rung::<H::Binding>(4, stuck.asked.saturating_sub(PERIOD));
+            assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
+            rings(silo, &mut ringing).await;
+        } else {
+            silo.once(BELL, "later", PERIOD, 1).await;
+            silo.reaches(BELL, 1).await;
+        }
+        rings(silo, &mut stuck.ringing).await;
+    }
+}
+
+/// While the sleeper of a clock whose mailbox stayed full waits to ask again,
+/// it goes on telling the grains that were due before, and a drain does not
+/// wait for it.
+pub async fn sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let stuck = stuck(binding, RESPONSE_TIMEOUT * 1_000).await;
+    let silo = stuck.silo;
+    let answered = <H::Binding as Binding>::Channels::try_send(&stuck.telling, ());
+    assert!(answered.is_ok(), "the clock stopped telling the grain");
+    let told = <H::Binding as Binding>::Channels::reserve(&stuck.telling);
+    let told = ended_within(&silo.binding, RESPONSE_TIMEOUT, told).await;
+    assert!(told.is_some(), "nothing went on telling the grain");
+
+    drop(stuck.hold);
+    let drain = stuck.running.drain(DrainConfig::default());
+    let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
+    assert_eq!(drained, Some(Drained::default()), "the sleeper held it up");
+}

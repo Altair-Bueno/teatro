@@ -112,6 +112,9 @@ use super::Role;
 use super::Tap;
 use super::ended_within;
 
+pub mod clocks;
+pub use clocks::clocks_whose_mailbox_stayed_full_wake_their_grains;
+pub use clocks::sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain;
 pub mod lookouts;
 pub use lookouts::draining_silos_stop_looking;
 pub use lookouts::draining_silos_whose_clock_is_full_stop_looking;
@@ -2376,6 +2379,8 @@ macro_rules! timer_tests {
             stale_dues_fire_nothing,
             one_clock_wakes_many_reminder_grains_at_their_deadlines,
             full_clocks_refuse_timers_and_keep_nothing,
+            clocks_whose_mailbox_stayed_full_wake_their_grains,
+            sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain,
             periodic_firings_write_nothing_to_the_store,
             reminder_grains_save_their_table_as_they_idle_out,
             a_lost_deferred_save_repeats_the_last_firing_once,

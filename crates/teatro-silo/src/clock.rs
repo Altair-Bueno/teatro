@@ -371,6 +371,11 @@ pub struct ClockConfig {
     /// did not answer, so it is told once more than it needed only when it
     /// took the message but its answer was lost or came after the response
     /// timeout: at most once per `retry` while that lasts.
+    ///
+    /// Also how long the clock's sleeper waits before it asks again what is
+    /// due when the clock's mailbox had no room for that during a whole
+    /// response timeout. A grain is then told that it is due up to that much
+    /// later still, unless the clock wakes the sleeper before.
     #[builder(default = Duration::from_secs(1))]
     pub retry: Duration,
     /// Settings of the clock's host.
@@ -413,10 +418,16 @@ struct Entry<T: ClockFlavor> {
 /// did not answer, because the message was given up on its way or no answer
 /// came within the response timeout, is told again after the clock's
 /// [`retry`](ClockConfig::retry), as [`Missed`] asks, unless it asked for a
-/// deadline meanwhile. So a wake-up is lost only with the silo of its
-/// clock, and a grain may be told it is due more often than needed: once
-/// per `retry` for as long as it takes the message but its answer does not
-/// come back.
+/// deadline meanwhile. So a grain may be told it is due more often than
+/// needed: once per `retry` for as long as it takes the message but its
+/// answer does not come back.
+///
+/// A clock whose mailbox is bounded and stays full wakes its grains late: its
+/// sleeper asks again, after the same `retry`, for as long as the clock is
+/// there. A wake-up is lost with the silo of its clock, or when the grain did
+/// not answer and the clock's mailbox then has no room for [`Missed`] during a
+/// whole [response timeout](crate::SiloConfig::response_timeout): the grain is
+/// told again only once it asks for a deadline, or as the silo drains.
 ///
 /// When its silo drains, the clock is sent [`Flush`]: it ends its sleeper and
 /// hands back a task telling every grain it holds an entry for that it is
@@ -838,7 +849,8 @@ async fn until_ended<C: Channels>(mut ended: C::Receiver<()>) {
     while C::recv(&mut ended).await.is_some() {}
 }
 
-/// Wait until `at`, or until poked: `false` once the clock is gone.
+/// Wait until `at`, or until poked: `false` once the clock is gone, also when
+/// `at` has passed.
 async fn sleep_until<S: Silo, T: ClockFlavor>(
     silo: &'static S,
     at: Option<Duration>,
@@ -853,9 +865,9 @@ async fn sleep_until<S: Silo, T: ClockFlavor>(
             let sleeping = silo
                 .binding()
                 .sleep(at.saturating_sub(silo.binding().now()));
-            match select(pin!(sleeping), pin!(poked)).await {
-                Either::Left(((), _)) | Either::Right((Some(_), _)) => true,
-                Either::Right((None, _)) => false,
+            match select(pin!(poked), pin!(sleeping)).await {
+                Either::Left((Some(_), _)) | Either::Right(((), _)) => true,
+                Either::Left((None, _)) => false,
             }
         }
         None => poked.await.is_some(),
@@ -934,23 +946,26 @@ duplicate::duplicate! {
             silo: &'static S,
             steered: <crate::host::ChannelsOf<S> as Channels>::Receiver<Steer<kind>>,
             alive: <crate::host::ChannelsOf<S> as Channels>::Sender<()>,
+            retry: core::time::Duration,
         ) -> bool
         where
             S: Route<ClockApi<kind>> + Route<SpawnApi<task>>,
             shared_bounds
         {
-            let sleeper: task = Box::pin(fatal("the sleeper of the clock", sleeper::<S>(silo, steered, alive)));
+            let sleeper: task = Box::pin(fatal("the sleeper of the clock", sleeper::<S>(silo, steered, alive, retry)));
             spawn_detached(silo, sleeper)
         }
 
         /// The sleeper of the silo's clock: asks it what is due, tells
-        /// those grains, and sleeps until the next deadline or a poke. It
-        /// holds `alive` until it ends, once the clock let go of the
-        /// channel it steers it by.
+        /// those grains, and sleeps until the next deadline or a poke. A
+        /// clock that did not take the question is asked again after
+        /// `retry`, or once it pokes. It holds `alive` until it ends, once
+        /// the clock let go of the channel it steers it by.
         pub(crate) async fn sleeper<S>(
             silo: &'static S,
             mut steered: <crate::host::ChannelsOf<S> as Channels>::Receiver<Steer<kind>>,
             alive: <crate::host::ChannelsOf<S> as Channels>::Sender<()>,
+            retry: core::time::Duration,
         ) where
             S: Route<ClockApi<kind>>,
             shared_bounds
@@ -961,7 +976,14 @@ duplicate::duplicate! {
             loop {
                 let asked = Client::new(silo).post_fn(&clock, Tick);
                 if telling_while(&mut telling, asked).await.is_err() {
-                    return;
+                    // The clock is gone only once its channel closes: it may
+                    // have had no room.
+                    let again = silo.binding().now().saturating_add(retry);
+                    let waited = sleep_until::<S, kind>(silo, Some(again), &mut steered);
+                    if !telling_while(&mut telling, waited).await {
+                        return;
+                    }
+                    continue;
                 }
                 let answered = ticked::<S, kind>(&mut steered);
                 let Some((due, next)) = telling_while(&mut telling, answered).await else {
@@ -1168,8 +1190,9 @@ duplicate::duplicate! {
             cx: &mut Cx<S, ClockApi<kind>>,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let silo = cx.silo();
+            let retry = self.retry;
             if self.missed(silo.binding().now(), &*wake) {
-                self.poke(|steered, alive| flavor::start_sleeper(silo, steered, alive));
+                self.poke(|steered, alive| flavor::start_sleeper(silo, steered, alive, retry));
             }
             ready(Ok(()))
         }
@@ -1186,15 +1209,15 @@ duplicate::duplicate! {
             cx: &mut Cx<S, ClockApi<kind>>,
         ) -> impl Future<Output = Result<Result<(), ClockFull>, NoReply>> maybe_send {
             let silo = cx.silo();
+            let retry = self.retry;
             if self.flushed {
-                let retry = self.retry;
                 let woken = self.wake_flushed(wake, |wake| {
                     crate::spawner::spawn_detached(silo, flavor::telling::<S>(silo, wake, retry))
                 });
                 return ready(Ok(woken));
             }
             let woken = self.wake_at(wake, |steered, alive| {
-                flavor::start_sleeper(silo, steered, alive)
+                flavor::start_sleeper(silo, steered, alive, retry)
             });
             ready(Ok(woken))
         }
@@ -1211,8 +1234,9 @@ duplicate::duplicate! {
             cx: &mut Cx<S, ClockApi<kind>>,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let silo = cx.silo();
+            let retry = self.retry;
             self.tick(silo.binding().now(), |steered, alive| {
-                flavor::start_sleeper(silo, steered, alive)
+                flavor::start_sleeper(silo, steered, alive, retry)
             });
             ready(Ok(()))
         }
