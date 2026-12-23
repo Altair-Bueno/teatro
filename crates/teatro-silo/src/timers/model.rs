@@ -5,13 +5,17 @@
 //! Time moves in steps, and a [`Due`](super::Due) may come at any of them,
 //! early, late or twice. A firing leaves or does not, and its outcome comes
 //! at any later step, in any order, or never; at most two are still to come
-//! at once. The table may be copied, as by
-//! a store that a new activation reads, and the timer started again once, or
-//! stopped.
+//! at once. A store that outlives the silo keeps the table when a turn has it
+//! saved, and otherwise at any time or not at all; it may refuse a save, and a
+//! new activation may go on, once, with what it kept last. The timer may be
+//! started again once, or stopped.
+//!
+//! What the timer is to do is worked out here from its schedule, so that the
+//! code is not compared with itself.
 //!
 //! Left out: a table of several timers, which
-//! `the_kept_deadline_is_the_earliest_of_the_table` looks at, and a silo that
-//! does not know the time.
+//! `the_kept_deadline_is_the_earliest_of_the_table` looks at, a start or stop
+//! whose save is refused, and a silo that does not know the time.
 
 extern crate std;
 
@@ -26,6 +30,7 @@ use teatro::runtime::Acknowledgement;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 
+use super::Change;
 use super::Entry;
 use super::Fired;
 use super::Firing;
@@ -53,7 +58,7 @@ trait TimedApi {
 const NAME: ReminderName = ReminderName::new("modelled");
 /// The last step of time, late enough for every timer to retry past the
 /// longest time to live.
-const LAST: u64 = 10;
+const LAST: u64 = 9;
 const RETRY: u64 = 2;
 const ACK_WAIT: u64 = 4;
 const PERIOD: u64 = 4;
@@ -109,16 +114,12 @@ enum Event {
     },
     /// The outcome of the firing sent at this place of [`World::flying`].
     Outcome(usize, Result<Acknowledgement, CallError>),
-    Copy,
+    /// The store keeps the table, as once the host defers its save no longer.
+    Save,
+    /// A new activation goes on with what the store kept, as after a crash.
+    Load,
     StartAgain,
     Stop,
-}
-
-/// A firing whose outcome has not come yet.
-#[derive(Debug, Clone, Copy)]
-struct Flying {
-    firing: Firing,
-    sent: u64,
 }
 
 /// How a one-shot ended.
@@ -129,36 +130,111 @@ enum End {
     Stopped,
 }
 
+/// What the table is to do next, worked out from the schedule alone.
+#[derive(Debug, Clone, Copy)]
+struct Plan {
+    /// When a periodic timer's next period is due, or by when a one-shot is
+    /// to be sent, at the latest.
+    next: u64,
+    /// When a periodic timer's firing that did not leave is sent again.
+    again: Option<u64>,
+    /// When what the last firing delivers expires; a periodic timer's before
+    /// it first fired never does.
+    expires: Option<u64>,
+    /// The number of the firing whose outcome is waited for, and until when.
+    awaits: Option<(u64, u64)>,
+    /// Whether that firing is only counted, and still to be sent.
+    counted: bool,
+    /// How many firings were counted or sent.
+    attempts: usize,
+    /// Whether the wait for an outcome ever ended without one.
+    overdue: bool,
+}
+
+impl Plan {
+    fn started(setting: &Setting, now: u64) -> Self {
+        let next = now + 1;
+        let expires = setting.ttl.filter(|_| setting.kind == Kind::OneShot);
+        Self {
+            next,
+            again: None,
+            expires: expires.map(|ttl| next + ttl),
+            awaits: None,
+            counted: false,
+            attempts: 0,
+            overdue: false,
+        }
+    }
+
+    /// Take the period that a firing `now` stands for, if one is due: the last
+    /// one that passed, found one by one, or the one due with a fixed delay.
+    fn take_period(&mut self, setting: &Setting, now: u64) {
+        let Kind::Periodic(pacing) = setting.kind else {
+            return;
+        };
+        if self.next > now {
+            return;
+        }
+        let mut period = self.next;
+        self.next = now + PERIOD;
+        if pacing == Pacing::FixedRate {
+            let missed = period + PERIOD <= now;
+            if !missed {
+                self.next = period + PERIOD;
+            }
+            while period + PERIOD <= now {
+                period += PERIOD;
+            }
+        }
+        self.expires = setting.ttl.map(|ttl| period + ttl);
+    }
+
+    fn expired(&self, now: u64) -> bool {
+        self.expires.is_some_and(|expires| expires <= now)
+    }
+}
+
 struct World {
     setting: Setting,
     now: u64,
     reminders: Reminders<TimedApi, ()>,
-    flying: Vec<Flying>,
-    /// When what the last firing delivers expires; a periodic timer's before
-    /// it first fired never does.
-    expires: Option<u64>,
-    /// Whether some firing of this start may have run, as far as anybody
-    /// could tell the reminder grain.
+    plan: Plan,
+    /// What the store kept last.
+    saved: (Reminders<TimedApi, ()>, Plan),
+    /// The firings whose outcome has not come yet.
+    flying: Vec<Firing>,
+    /// Whether some firing of this start that is no longer flying may have
+    /// run, as far as anybody could tell the reminder grain.
     may_have_run: bool,
     ended: Option<End>,
     again: bool,
-    events: Vec<Event>,
+    /// Whether an activation went on with what the store kept, as one does at
+    /// most once.
+    loaded: bool,
+    /// What the last event changed in the table.
+    change: Change,
+    events: Vec<(Event, bool)>,
 }
 
 impl World {
     fn new(setting: Setting) -> Self {
+        let plan = Plan::started(&setting, 0);
         let mut world = Self {
             setting,
             now: 0,
             reminders: Reminders::default(),
+            plan,
+            saved: (Reminders::default(), plan),
             flying: vec![],
-            expires: None,
             may_have_run: false,
             ended: None,
             again: false,
+            loaded: false,
+            change: Change::Nothing,
             events: vec![],
         };
         world.start();
+        world.save();
         world
     }
 
@@ -168,10 +244,7 @@ impl World {
         let request = Request::Typed(());
         let entry = Entry::started(armed, at(self.now), timing, request);
         self.reminders.table.insert(NAME, entry);
-        self.expires = match self.setting.kind {
-            Kind::OneShot => self.setting.ttl.map(|ttl| self.now + 1 + ttl),
-            Kind::Periodic(_) => None,
-        };
+        self.plan = Plan::started(&self.setting, self.now);
         self.may_have_run = false;
         self.ended = None;
     }
@@ -194,6 +267,7 @@ impl World {
                 told: *told,
                 interface: *interface,
             },
+            saved: self.saved.clone(),
             flying: self.flying.clone(),
             events: self.events.clone(),
             ..*self
@@ -204,31 +278,44 @@ impl World {
         self.reminders.table.entries.get(&NAME)
     }
 
-    /// What tells two worlds apart: firings by whether they are the one the
+    /// What tells two worlds apart: firings by whether they are the one a
     /// table waits for, as their numbers only have to differ.
     fn key(&self) -> impl Eq + core::hash::Hash + use<> {
-        let entry = self.entry().map(|entry| {
+        let tables = [
+            (&self.reminders, &self.plan),
+            (&self.saved.0, &self.saved.1),
+        ];
+        let entries = tables.map(|(reminders, _)| reminders.table.entries.get(&NAME));
+        let kept = entries.map(|entry| {
             let nanos = |time: Option<TableTime>| time.map(TableTime::nanos);
-            (
-                [entry.due, entry.expires, entry.again, entry.counted].map(nanos),
-                nanos(entry.flight.map(|flight| flight.until)),
-                (entry.attempts, entry.ran, entry.failures),
-            )
+            entry.map(|entry| {
+                (
+                    [entry.due, entry.expires, entry.again, entry.counted].map(nanos),
+                    nanos(entry.flight.map(|flight| flight.until)),
+                    (entry.attempts, entry.ran, entry.failures),
+                )
+            })
         });
-        let current = self.entry().map(|entry| (entry.armed, entry.flight));
+        let plans = tables.map(|(_, plan)| {
+            let until = plan.awaits.map(|(_, until)| until);
+            let times = (plan.next, plan.again, plan.expires, until);
+            (times, plan.counted, plan.attempts, plan.overdue)
+        });
         let flying: Vec<_> = self
             .flying
             .iter()
-            .map(|flying| {
-                let ours = current.is_some_and(|(armed, _)| armed == flying.firing.armed);
-                let awaited = current
-                    .and_then(|(_, flight)| flight)
-                    .is_some_and(|flight| flight.firing == flying.firing.number);
-                (flying.sent, ours, awaited)
+            .map(|firing| {
+                entries.map(|entry| {
+                    let ours = entry.filter(|entry| entry.armed == firing.armed)?;
+                    Some(
+                        ours.flight
+                            .is_some_and(|flight| flight.firing == firing.number),
+                    )
+                })
             })
             .collect();
-        let model = (self.expires, self.may_have_run, self.ended);
-        (self.now, entry, flying, model, self.again)
+        let model = (self.may_have_run, self.ended, self.again, self.loaded);
+        (self.now, kept, plans, flying, model)
     }
 
     fn events(&self) -> Vec<Event> {
@@ -236,8 +323,8 @@ impl World {
         if self.now < LAST {
             events.push(Event::Tick);
         }
-        if self.setting.outlives_silo {
-            events.push(Event::Copy);
+        if self.setting.outlives_silo && !self.loaded {
+            events.extend([Event::Save, Event::Load]);
         }
         if !self.again {
             events.extend([Event::StartAgain, Event::Stop]);
@@ -256,123 +343,137 @@ impl World {
         events
     }
 
-    fn after(&self, event: Event) -> Result<Self, Wrong> {
+    /// The world after `event`, and whether the store took the save that its
+    /// turn asked for: one it refuses ends the activation.
+    fn after(&self, event: Event, takes: bool) -> Result<Self, Wrong> {
         let mut next = self.same();
-        next.events.push(event);
+        next.events.push((event, takes));
+        next.change = Change::Nothing;
         match event {
             Event::Tick => next.now += 1,
             Event::Due { leaves } => next.due(leaves)?,
             Event::Outcome(place, outcome) => next.hear(place, outcome),
-            Event::Copy => next.copy(),
+            Event::Save => next.save(),
+            Event::Load => next.load(),
             Event::StartAgain => {
                 next.start();
                 next.again = true;
+                next.change = Change::Timers;
             }
             Event::Stop => {
                 next.reminders.table.remove(NAME);
                 next.ended = next.ended.or(Some(End::Stopped));
                 next.again = true;
+                next.change = Change::Timers;
             }
+        }
+        if next.setting.outlives_silo && next.change == Change::Timers {
+            if takes || next.loaded || matches!(event, Event::StartAgain | Event::Stop) {
+                next.save();
+            } else {
+                next.load();
+            }
+        }
+        if next.loaded {
+            // Nothing goes on with it any more, so it tells no worlds apart.
+            next.saved = (next.reminders.clone(), next.plan);
         }
         next.check()?;
         Ok(next)
     }
 
-    /// Go on with a copy, for which a firing only counted may have been sent.
-    fn copy(&mut self) {
-        let counted = self.entry().and_then(|entry| {
-            let flight = entry.flight.filter(|_| entry.counted.is_some())?;
-            let firing = Firing {
-                name: NAME,
-                armed: entry.armed,
-                number: flight.firing,
-            };
-            let sent = flight.until.nanos() / 1_000_000 - ACK_WAIT;
-            Some(Flying { firing, sent })
-        });
-        self.flies(counted);
-        self.reminders = self.reminders.clone();
-    }
-
-    /// Take in a firing whose outcome is still to come. That of all but the
-    /// last two never does.
-    fn flies(&mut self, firing: Option<Flying>) {
-        self.flying.extend(firing);
-        if self.flying.len() > 2 {
-            let Flying { firing, sent } = self.flying[0];
-            let ours = self.ours().any(|flying| flying.firing == firing);
-            self.may_have_run |= ours && sent + ACK_WAIT <= self.now;
-            self.flying.remove(0);
-        }
-    }
-
-    /// The firings of the start the table knows, or knew last.
-    fn ours(&self) -> impl Iterator<Item = &Flying> {
-        let armed = self.entry().map(|entry| entry.armed);
-        self.flying
-            .iter()
-            .filter(move |flying| armed == Some(flying.firing.armed))
-    }
-
-    /// The period that a firing now stands for, if one is due: the last one
-    /// that passed, found one by one, or the one due with a fixed delay.
-    fn period_due(&self) -> Option<u64> {
-        let due = self.entry()?.due?.nanos() / 1_000_000;
-        let Kind::Periodic(pacing) = self.setting.kind else {
-            return None;
+    fn save(&mut self) {
+        let lasts = self.setting.kind == Kind::OneShot;
+        let plan = Plan {
+            awaits: self.plan.awaits.filter(|_| lasts),
+            counted: false,
+            ..self.plan
         };
-        let passed = (due..=self.now).step_by(usize::try_from(PERIOD).unwrap());
-        match pacing {
-            Pacing::FixedRate => passed.last(),
-            Pacing::FixedDelay => passed.take(1).last(),
+        self.saved = (self.reminders.clone(), plan);
+    }
+
+    /// Go on with what the store kept. What ran, and what is flying, stays so.
+    fn load(&mut self) {
+        (self.reminders, self.plan) = self.saved.clone();
+        self.loaded = true;
+        if self.entry().is_some() {
+            self.ended = None;
         }
+    }
+
+    /// Whether a firing of the start the table knows is still flying.
+    fn flies(&self) -> bool {
+        let armed = self.entry().map(|entry| entry.armed);
+        let mut flying = self.flying.iter();
+        flying.any(|flying| armed == Some(flying.armed))
     }
 
     fn due(&mut self, leaves: bool) -> Result<(), Wrong> {
-        if let Some(period) = self.period_due() {
-            self.expires = self.setting.ttl.map(|ttl| period + ttl);
-        }
-        let expired = self.expires.is_some_and(|expires| expires <= self.now);
-        let overdue = self.ours().any(|flying| flying.sent + ACK_WAIT <= self.now);
-        let awaited = self.ours().any(|flying| flying.sent + ACK_WAIT > self.now);
-        let limit = self.setting.attempts.limit();
+        let Setting { kind, decodes, .. } = self.setting;
+        let (now, one_shot) = (self.now, kind == Kind::OneShot);
         let kept = self.entry().is_some();
-        let fires = self.entry().is_some_and(|entry| {
-            let ripe = [entry.due, entry.again].into_iter().flatten();
-            entry.flight.is_none()
-                && ripe.min().is_some_and(|ripe| ripe <= at(self.now))
-                && limit.is_none_or(|limit| entry.period.is_some() || entry.attempts < limit)
-        });
-        self.may_have_run |= overdue;
-        let decodes = self.setting.decodes;
+        let first = self.plan.next <= now;
+        let again = self.plan.again.take_if(|again| *again <= now).is_some();
+        if first {
+            self.plan.again = None;
+        }
+        self.plan.take_period(&self.setting, now);
+        let expired = self.plan.expired(now);
+        let counted = core::mem::take(&mut self.plan.counted);
+        let sends = counted && decodes && !expired;
+        if counted && (decodes || expired) {
+            self.plan.awaits = None;
+        }
+        let mut due = first || again;
+        if let Some((_, until)) = self.plan.awaits.take_if(|(_, until)| *until <= now) {
+            self.plan.overdue = true;
+            if one_shot {
+                self.plan.next = until + RETRY * 2;
+                due = self.plan.next <= now;
+            }
+        }
+        let limit = self.setting.attempts.limit().filter(|_| one_shot);
+        let spent = limit.is_some_and(|limit| self.plan.attempts >= limit);
+        let fires = kept && (sends || (due && !spent && self.plan.awaits.is_none()));
+        let may_have_run = self.may_have_run || self.plan.overdue || self.flies();
+
         let fire = self.reminders.fire(
-            at(self.now),
-            ms(CLOCK + self.now),
+            at(now),
+            ms(CLOCK + now),
             self.setting.outlives_silo,
             |_: &Request<()>| decodes.then_some(()),
         );
+        self.change = fire.change;
         ensure(
             kept || fire.firings.is_empty(),
             "a timer that is gone fired",
         )?;
         ensure(kept || fire.given_up.is_empty(), "given up again")?;
         ensure(expired || fire.skipped.is_empty(), "skipped in time")?;
-        let counted = self.entry().is_some_and(|entry| entry.counted.is_some());
+        let counted = self.entry().filter(|entry| entry.counted.is_some());
+        let counted = counted.and_then(|entry| entry.flight);
+        if let Some(flight) = counted {
+            self.plan.counted = true;
+            self.plan.awaits = Some((flight.firing, now + ACK_WAIT));
+            self.plan.attempts += 1;
+        }
         ensure(
-            !fires || expired || !decodes || counted || !fire.firings.is_empty(),
+            !fires || expired || !decodes || counted.is_some() || !fire.firings.is_empty(),
             "not sent although it is due and worth it",
         )?;
         for timer in &fire.given_up {
-            let spent = limit.is_some_and(|limit| timer.attempts >= limit);
-            ensure(self.setting.kind == Kind::OneShot, "a periodic one ended")?;
+            ensure(one_shot, "a periodic one ended")?;
             ensure(expired || spent, "given up too early")?;
-            ensure(!awaited, "given up while a firing may still be handled")?;
             ensure(
-                timer.ran || !self.may_have_run,
+                self.plan.awaits.is_none(),
+                "given up while its outcome is awaited",
+            )?;
+            ensure(
+                timer.ran || !may_have_run,
                 "told as refused, although it may have run",
             )?;
             ensure(
-                !timer.ran || self.may_have_run,
+                !timer.ran || may_have_run,
                 "told as lost, although nothing can have run",
             )?;
             self.ended = Some(End::GivenUp);
@@ -380,19 +481,25 @@ impl World {
         for sending in fire.firings {
             ensure(decodes, "a message nobody can decode was sent")?;
             ensure(!expired, "sent although it expired")?;
-            let left = self.expires.map(|expires| ms(CLOCK + expires));
+            ensure(self.plan.awaits.is_none(), "sent while one is on its way")?;
+            ensure(one_shot || fires, "sent although no period is due")?;
+            let left = self.plan.expires.map(|expires| ms(CLOCK + expires));
             ensure(sending.deadline == left, "sent with another deadline")?;
             ensure(
                 left.is_none_or(|left| sending.until <= left),
                 "waits to leave for longer than it is worth",
             )?;
+            self.plan.attempts += usize::from(!sends);
             if leaves {
-                self.flies(Some(Flying {
-                    firing: sending.firing,
-                    sent: self.now,
-                }));
+                self.plan.awaits = Some((sending.firing.number, now + ACK_WAIT));
+                self.fly(sending.firing);
             } else {
-                self.reminders.unsent(sending.firing, at(self.now));
+                self.reminders.unsent(sending.firing, at(now));
+                if one_shot {
+                    self.plan.next = now + RETRY;
+                } else {
+                    self.plan.again = Some(now + RETRY);
+                }
             }
         }
         let wake = self
@@ -400,27 +507,43 @@ impl World {
             .filter(|entry| entry.counted.is_none())
             .and_then(Entry::wake);
         ensure(
-            wake.is_none_or(|wake| wake > at(self.now)),
+            wake.is_none_or(|wake| wake > at(now)),
             "woken again at once",
         )
     }
 
+    /// Take in a firing whose outcome is still to come. That of all but the
+    /// last two never does.
+    fn fly(&mut self, firing: Firing) {
+        self.flying.push(firing);
+        if self.flying.len() > 2 {
+            let gone = self.flying.remove(0).armed;
+            self.may_have_run |= self.entry().is_some_and(|entry| entry.armed == gone);
+        }
+    }
+
     fn hear(&mut self, place: usize, outcome: Result<Acknowledgement, CallError>) {
-        let Flying { firing, .. } = self.flying.remove(place);
+        let firing = self.flying.remove(place);
         let ours = self
             .entry()
             .is_some_and(|entry| entry.armed == firing.armed);
-        self.reminders
-            .fired(Fired { firing, outcome }, Some(at(self.now)));
+        let fired = Fired { firing, outcome };
+        self.change = self.reminders.fired(fired, Some(at(self.now)));
         if !ours {
             return;
         }
-        match outcome {
-            Ok(Acknowledgement::Handled) if self.setting.kind == Kind::OneShot => {
-                self.ended = Some(End::Handled);
-            }
-            Ok(_) | Err(CallError::NoReply) => self.may_have_run = true,
-            Err(CallError::Refused) => {}
+        self.may_have_run |= outcome != Err(CallError::Refused);
+        if outcome == Err(CallError::NoReply) {
+            return;
+        }
+        let one_shot = self.setting.kind == Kind::OneShot;
+        if one_shot && outcome == Ok(Acknowledgement::Handled) {
+            self.ended = Some(End::Handled);
+        }
+        let awaits = &mut self.plan.awaits;
+        let awaited = awaits.take_if(|(number, _)| *number == firing.number);
+        if awaited.is_some() && one_shot {
+            self.plan.next = self.now + RETRY * 2;
         }
     }
 
@@ -430,8 +553,8 @@ impl World {
             return ensure(self.ended.is_some(), "a timer went without a word");
         };
         ensure(self.ended.is_none(), "a timer that ended is kept")?;
-        let waits = entry.flight.is_none() && self.setting.kind == Kind::OneShot;
-        let Some(expires) = self.expires.filter(|_| waits) else {
+        let waits = self.plan.awaits.is_none() && self.setting.kind == Kind::OneShot;
+        let Some(expires) = self.plan.expires.filter(|_| waits) else {
             return Ok(());
         };
         ensure(
@@ -468,8 +591,9 @@ fn explore(setting: Setting) {
     let mut seen = HashSet::new();
     let mut worlds = vec![World::new(setting)];
     while let Some(world) = worlds.pop() {
-        for event in world.events() {
-            let next = world.after(event).and_then(|next| {
+        let events = world.events().into_iter();
+        for (event, takes) in events.flat_map(|event| [(event, true), (event, false)]) {
+            let next = world.after(event, takes).and_then(|next| {
                 let new = seen.insert(next.key());
                 if new {
                     next.same().settle()?;
@@ -478,7 +602,10 @@ fn explore(setting: Setting) {
             });
             match next {
                 Ok(next) => worlds.extend(next),
-                Err(wrong) => panic!("{wrong}: {setting:?}, {event:?} after {:?}", world.events),
+                Err(wrong) => panic!(
+                    "{wrong}: {setting:?}, {event:?} (saved: {takes}) after {:?}",
+                    world.events
+                ),
             }
         }
     }

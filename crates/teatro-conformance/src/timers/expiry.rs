@@ -26,6 +26,7 @@ use super::Ears;
 use super::Hearing;
 use super::Hosts;
 use super::LastingStores;
+use super::LossyStores;
 use super::PERIOD;
 use super::Release;
 use super::RingMoot;
@@ -39,6 +40,7 @@ use super::Tower;
 use super::busy_config;
 use super::let_go;
 use super::unscanned;
+use crate::Harness;
 use crate::RESPONSE_TIMEOUT;
 use crate::ended_within;
 
@@ -188,6 +190,61 @@ pub async fn one_shots_taken_before_they_expire_are_no_loss<H: TimerHarness>(bin
         assert_eq!(silo.silent(BELL).await, 1);
         ends_cleanly(silo, &running, hearing).await;
     }
+}
+
+/// A one-shot timer whose firing ran is told as lost, not as refused, when the
+/// save that ends the timer is lost and its message expired before its table is
+/// loaded again: whoever hears `Refused` may send the message once more.
+pub async fn one_shots_that_ran_are_never_told_as_refused<H: TimerHarness>(binding: H::Binding) {
+    type Sends<H> = <<H as Harness>::Binding as Binding>::Channels;
+
+    // Long enough for a slow machine to begin the turn.
+    let ttl = SETTLED * 20;
+    let mut timers = unscanned();
+    timers.firings.ack_wait = ttl;
+    let (ears, mut hearing) = Ears::open();
+    let ((silo, running), refuse) = LossyStores::<H::Binding>::hosted(true, |stores| {
+        let bells = Hosts::of(HostConfig::default());
+        let clock = ClockConfig::default();
+        Tower::hearing(
+            binding.clone(),
+            bells,
+            &timers,
+            clock,
+            busy_config(),
+            stores,
+            Some(ears),
+        )
+    });
+    // Keeps the table from being cleared, which the store would not refuse.
+    let far = strike(Schedule::once(Duration::from_secs(3600)), None, 1);
+    silo.timer(BELL, "far", far).await;
+    let toll = Start::new(Schedule::once(PERIOD), Bell::mail(Toll { n: 1 }));
+    silo.timer(BELL, "toll", toll.with_ttl(Some(ttl))).await;
+    let turn = Sends::<H>::recv(&mut hearing.tolls).await;
+    assert!(turn.is_some(), "the timer did not fire");
+    assert!(Sends::<H>::try_send(&refuse, true).is_ok());
+    let_go::<H::Binding>(turn);
+
+    let until = binding.now() + ttl * 10;
+    let mut lost = None;
+    while lost.is_none() && binding.now() < until {
+        // A stop of no timer loads the table, once the refused save ended
+        // the activation.
+        silo.timer(BELL, "none", Stop).await;
+        binding.sleep(PERIOD).await;
+        lost = Sends::<H>::try_recv(&mut hearing.told);
+    }
+    assert_eq!(lost.map(|lost| lost.loss), Some(Loss::Lost));
+
+    assert!(Sends::<H>::try_send(&refuse, false).is_ok());
+    silo.timer(BELL, "far", Stop).await;
+    silo.slots_reach(0).await;
+    while let Some(lost) = Sends::<H>::try_recv(&mut hearing.told) {
+        assert_eq!(lost.loss, Loss::Lost, "told otherwise after a lost save");
+    }
+    assert_eq!(silo.silent(BELL).await, 1, "ran again");
+    ends_cleanly(silo, &running, hearing).await;
 }
 
 /// A one-shot timer whose message has no time to live is delivered, however

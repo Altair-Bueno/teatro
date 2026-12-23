@@ -131,6 +131,7 @@ pub mod expiry;
 pub use expiry::messages_without_a_time_to_live_are_delivered_late;
 pub use expiry::one_shots_taken_before_they_expire_are_no_loss;
 pub use expiry::one_shots_that_expire_as_their_grain_is_busy_are_given_up_once;
+pub use expiry::one_shots_that_ran_are_never_told_as_refused;
 pub use expiry::periodic_timers_skip_a_period_that_expires_as_their_grain_is_busy;
 pub use expiry::reminders_expire_by_the_time_to_live_of_their_message;
 pub mod lookouts;
@@ -512,6 +513,22 @@ struct LossyStores<B: Binding> {
     outlives_silo: bool,
 }
 
+impl<B: Binding> LossyStores<B> {
+    /// What `host` makes of such a store, which counts as outliving its silo or
+    /// not, and what refuses or lets through that store's saves.
+    fn hosted<T>(outlives_silo: bool, host: impl FnOnce(Self) -> T) -> (T, Refuse<B>) {
+        let (refuse, mut refusing) = B::Channels::channel(Capacity::ONE);
+        let hosted = host(Self {
+            refuse,
+            outlives_silo,
+        });
+        let Some(refuse) = B::Channels::try_recv(&mut refusing) else {
+            unreachable!("hosting the timers asks for their store");
+        };
+        (hosted, refuse)
+    }
+}
+
 impl<B: Binding> Stores<BellReminders> for LossyStores<B> {
     type Grain = LossyStore<B>;
 
@@ -791,16 +808,9 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         timers: &TimersConfig,
         outlives_silo: bool,
     ) -> (&'static Self, Refuse<B>) {
-        let (refuse, mut refusing) = B::Channels::channel(Capacity::ONE);
-        let stores = LossyStores::<B> {
-            refuse,
-            outlives_silo,
-        };
-        let silo = Self::start_storing(binding, timers, &stores);
-        let Some(refuse) = B::Channels::try_recv(&mut refusing) else {
-            unreachable!("hosting the timers asks for their store");
-        };
-        (silo, refuse)
+        LossyStores::<B>::hosted(outlives_silo, |stores| {
+            Self::start_storing(binding, timers, stores)
+        })
     }
 
     /// A tower whose reminder grains keep their tables in what `stores`
@@ -2500,6 +2510,7 @@ macro_rules! timer_tests {
             timers_kept_longer_than_the_silo_must_be_encodable,
             messages_without_a_time_to_live_are_delivered_late,
             one_shots_taken_before_they_expire_are_no_loss,
+            one_shots_that_ran_are_never_told_as_refused,
             one_shots_that_expire_as_their_grain_is_busy_are_given_up_once,
             periodic_timers_skip_a_period_that_expires_as_their_grain_is_busy,
             reminders_expire_by_the_time_to_live_of_their_message,

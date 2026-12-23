@@ -555,6 +555,13 @@ impl<Q> Entry<Q> {
         limit.filter(|_| self.period.is_none())
     }
 
+    /// Whether the timer is given up once it fired often enough or its message
+    /// expired, as a one-shot with either bound is. How that is told depends
+    /// on whether a firing left.
+    fn may_be_given_up(&self) -> bool {
+        self.limit().is_some() || (self.period.is_none() && self.expires.is_some())
+    }
+
     /// Whether the timer fired as often as it may.
     fn spent(&self) -> bool {
         self.limit().is_some_and(|limit| self.attempts >= limit)
@@ -668,8 +675,9 @@ enum Told {
 /// `I`, as a table from each timer's name to when it is next due, how it
 /// repeats and the request it delivers. It is an ordinary stored virtual
 /// grain, saved by the store its host was given before it answers a turn
-/// that starts, stops or ends a timer, or counts a firing against its
-/// [limit](FiringConfig::attempts). Any other firing only moves its timer to
+/// that starts, stops or ends a timer, or counts a firing of a one-shot that
+/// has a [limit](FiringConfig::attempts) or whose message
+/// [expires](teatro::Message::TTL). Any other firing only moves its timer to
 /// the next deadline, or notes the one-shot's firing on its way, and defers its
 /// save as the host allows, so that the table is saved once as the grain
 /// retires, drains or is fenced, or within the host's `defer_for`. With a
@@ -718,12 +726,16 @@ enum Told {
 ///   as [lost](crate::Loss::Lost) otherwise. A firing whose outcome did not
 ///   come within `ack_wait`, or of which nobody could tell whether it ran,
 ///   counts as lost once that time passed, and may still run, so a firing may
-///   arrive more than once: firings are at least once. A limit counts across
-///   silos: in a store that outlives the silo, a firing of a timer with one is
+///   arrive more than once: firings are at least once. In a store that outlives
+///   the silo, a firing of a one-shot with a limit or a message that expires is
 ///   counted and saved before it leaves, in a turn of its own, so that not even
-///   a firing that ends the silo goes uncounted. Whoever loads such a count
-///   takes the firing as one that may still run, also when it never left
-///   because the silo ended or drained right then.
+///   a firing that ends the silo goes uncounted, nor is told as refused.
+///   Whoever loads such a count takes the firing as one that may still run,
+///   also when it never left because the silo ended or drained right then.
+/// - A timer given up is told of before the table is saved without it, as
+///   telling after the save could lose the report. If the store refuses that
+///   save, or the silo crashes right then, the timer is still in the store, and
+///   whoever loads it gives it up and tells of it again.
 /// - A firing holds no place in line for a full mailbox, as it could not be
 ///   taken back from there, and a stop must win over it. A grain on the
 ///   reminder grain's silo whose mailbox is full whenever the reminder grain
@@ -1111,9 +1123,10 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// timer skips the period. `clock` is the binding's monotonic time, read no
     /// later than `now`, so that no firing outlives its message.
     ///
-    /// In a table that `outlives_silo`, a firing of a timer with a limit is
-    /// only counted, to be saved with this turn: the next call sends it. Its
-    /// count so outlasts the silo even when the firing ends that.
+    /// In a table that `outlives_silo`, a firing of a timer that may be given
+    /// up is only counted, to be saved with this turn: the next call sends it.
+    /// That it may have run so outlasts the silo even when the firing ends
+    /// that.
     fn fire<T>(
         &mut self,
         now: TableTime,
@@ -1175,7 +1188,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
                 until: now.saturating_after(entry.firings.ack_wait),
             });
             entry.attempts = entry.attempts.saturating_add(1);
-            if outlives_silo && entry.limit().is_some() {
+            if outlives_silo && entry.may_be_given_up() {
                 entry.counted = Some(now);
                 change = Change::Timers;
                 return false;
@@ -1323,8 +1336,8 @@ enum Change {
     /// that fired, or a timer started when the store does not outlive the
     /// silo.
     Deferrable,
-    /// Which timers exist, what they deliver and when, or how often one with
-    /// a limit fired.
+    /// Which timers exist, what they deliver and when, or that one that may be
+    /// given up fired.
     Timers,
 }
 
