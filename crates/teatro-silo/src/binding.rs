@@ -169,8 +169,9 @@ pub trait Channels: 'static {
     fn try_send<T: 'static>(sender: &Self::Sender<T>, value: T) -> Result<(), T>;
 
     /// Wait until the channel has room, and reserve it: `None` once the
-    /// receiver is gone or closed. Dropping the future or the permit gives
-    /// the room back.
+    /// receiver is gone or closed. Dropping the future or the permit gives the
+    /// room back. The future has its task woken only while it lives, so
+    /// whoever polls it by hand keeps it and polls the same one again.
     fn reserve<T: 'static>(
         sender: &Self::Sender<T>,
     ) -> impl Future<Output = Option<Self::Permit<'_, T>>>;
