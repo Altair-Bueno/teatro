@@ -392,7 +392,7 @@ fn saved_grains_keep_their_row() {
     let fixture = memory();
     let store = fixture.grain::<Counter>();
     let tag = save(&store, 300, Counter(1), None).outcome.ok();
-    assert!(save(&store, 300, Counter(300), tag).outcome.is_ok());
+    assert!(save(&store, 300, Counter(1000), tag).outcome.is_ok());
 
     insta::assert_snapshot!(selected(&fixture, "SELECT * FROM teatro_grains"));
 }

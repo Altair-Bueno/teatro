@@ -2,4 +2,4 @@
 source: crates/teatro-turso/tests/turso/store.rs
 expression: "selected(&fixture, \"SELECT * FROM teatro_grains\")"
 ---
-9145795836920157813 | x'ac02' | x'ac02' | 2
+9145795836920157813 | x'ac02' | x'e807' | 2
