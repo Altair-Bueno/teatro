@@ -1362,14 +1362,15 @@ impl<S: Silo> Running<S> {
     /// While stateless grains keep running, requests of peers for them go to
     /// another silo that hosts the grain, from the start of the drain on and
     /// for as long as this silo runs, and the peer hears of that silo. They run
-    /// here when the directory names none, or does not answer in half of the
-    /// time the request has left, as those of this silo itself always do.
+    /// here when the directory names none, or gave no answer by half of the
+    /// time the request had left, as those of this silo itself always do.
     ///
     /// Before it waits for these three, the silo stops taking one-way messages,
     /// a [`CallInto`](teatro::CallInto) included, from peers for its pinned,
-    /// pooled and stateless grains, so that a peer that never stops sending
-    /// them keeps no drain from ending cleanly. The peer then looks for another
-    /// silo that hosts the grain, every
+    /// pooled and stateless grains, also those a peer only sent on, so that a
+    /// peer that never stops sending them keeps no drain from ending cleanly.
+    /// It waits first until the mailboxes of their grains hold those it took.
+    /// The peer then looks for another silo that hosts the grain, every
     /// [`fenced_retry`](crate::ClusterConfig::fenced_retry), and its silo
     /// [hears](Silo::undelivered) of the message as lost when none did by its
     /// deadline. Outcomes of calls are taken until just before the drain

@@ -354,7 +354,8 @@ pub struct ClusterConfig {
     #[builder(default = Duration::from_secs(1))]
     pub fenced_retry: Duration,
     /// How many silos may forward a request whose grain moved on before it
-    /// is refused.
+    /// is refused. One that a silo sends on again, as nobody took it, counts
+    /// that silo once.
     #[builder(default = 2)]
     pub max_forwards: u8,
     /// How long before the caller of a call stops waiting a silo that holds
