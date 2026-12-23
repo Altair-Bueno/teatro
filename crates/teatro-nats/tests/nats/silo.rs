@@ -64,6 +64,20 @@ use teatro_tokio::Tokio;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+#[cfg(feature = "tracing")]
+use tracing::Level;
+#[cfg(feature = "tracing")]
+use tracing_subscriber::Layer as _;
+#[cfg(feature = "tracing")]
+use tracing_subscriber::filter::Targets;
+#[cfg(feature = "tracing")]
+use tracing_subscriber::fmt;
+#[cfg(feature = "tracing")]
+use tracing_subscriber::fmt::TestWriter;
+#[cfg(feature = "tracing")]
+use tracing_subscriber::layer::SubscriberExt as _;
+#[cfg(feature = "tracing")]
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::directory::Registry;
 use crate::directory::RegistryApi;
@@ -438,8 +452,21 @@ pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
     start_on(server.connect().await, plan).await
 }
 
+/// Write teatro's warnings and errors to stderr, which the test harness keeps
+/// to show if the test fails. A subscriber already installed stays.
+#[cfg(feature = "tracing")]
+pub(crate) fn warn_on_stderr() {
+    let teatro = Targets::new().with_target("teatro::", Level::WARN);
+    let stderr = fmt::layer()
+        .with_writer(TestWriter::with_stderr)
+        .with_filter(teatro);
+    let _already_installed = tracing_subscriber::registry().with(stderr).try_init();
+}
+
 /// [`start`], reaching NATS through `nats`.
 pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
+    #[cfg(feature = "tracing")]
+    warn_on_stderr();
     let Plan {
         hosts,
         shared,
@@ -547,7 +574,11 @@ where
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| CallError::Refused)?;
+        .map_err(|undelivered| {
+            let error = undelivered.error();
+            eprintln!("the request was not taken: {error:?}");
+            error
+        })?;
     awaiting.reply().await
 }
 

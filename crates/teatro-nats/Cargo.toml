@@ -54,7 +54,7 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["registry", "std"] }
+tracing-subscriber = { workspace = true, features = ["registry", "std", "fmt"] }
 
 [lints]
 workspace = true

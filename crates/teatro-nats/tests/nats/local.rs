@@ -73,6 +73,8 @@ use crate::silo::RESPONSE_TIMEOUT;
 use crate::silo::eventually;
 use crate::silo::nats_directory;
 use crate::silo::start;
+#[cfg(feature = "tracing")]
+use crate::silo::warn_on_stderr;
 use crate::tally::Arm;
 use crate::tally::ArmChime;
 use crate::tally::ArmNap;
@@ -235,6 +237,8 @@ fn known() -> Known<TallyApi, Edge, LocalDelivery> {
 /// notice failures soon. It holds firings for long, as one whose hold lapses
 /// while a loaded machine stalls is delivered twice.
 async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> Started {
+    #[cfg(feature = "tracing")]
+    warn_on_stderr();
     let config = SiloConfig::builder()
         .response_timeout(RESPONSE_TIMEOUT)
         .build();
@@ -357,7 +361,11 @@ where
     let awaiting = client
         .request_local(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| CallError::Refused)?;
+        .map_err(|undelivered| {
+            let error = undelivered.error();
+            eprintln!("the request was not taken: {error:?}");
+            error
+        })?;
     awaiting.reply().await
 }
 
