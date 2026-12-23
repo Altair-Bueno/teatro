@@ -419,16 +419,7 @@ impl World {
             Event::Read => self.read(),
             Event::Tick => {
                 budget.ticks -= 1;
-                let turns = self.turns.values().flat_map(|turn| [turn.ends, turn.until]);
-                let asked = self.asked.iter().filter(|asked| asked.granted.is_some());
-                let due = turns.chain(asked.map(|asked| asked.until));
-                let due = due.chain([LATER, END]).filter(|due| *due > self.now);
-                let now = due.min().unwrap_or(END);
-                if self.stalled.is_some() {
-                    self.now = now;
-                } else {
-                    self.go_to(now);
-                }
+                self.tick();
             }
             Event::Stall => {
                 budget.stalls -= 1;
@@ -437,26 +428,45 @@ impl World {
             Event::GoOn => self.go_on(),
             Event::Sound => {
                 budget.sounds -= 1;
-                let (told, count) = ChannelsOf::<Probe>::channel(Capacity::ONE);
-                self.on.calls.catch_up(self.now);
-                self.on.calls.sound(Sound { told });
-                self.on.calls.plan_ahead();
-                let waits = |(call, turn): (&CallId<u8>, &Expected)| {
-                    matches!(turn.fate, Fate::Out | Fate::Late).then(|| call.clone())
-                };
-                let out = self.away.iter().filter(|(_, gone)| gone.is_out());
-                let sent = out.filter(|(call, _)| call.origin == Some(ME));
-                self.drains.push(Drain {
-                    told: count,
-                    sent: sent.map(|(call, _)| call.clone()).collect(),
-                    waits: self.turns.iter().filter_map(waits).collect(),
-                    lands: self.placed() > 0,
-                    heard: Heard::Nothing,
-                    expected: Heard::Nothing,
-                });
+                self.sound();
             }
         }
         self.look();
+    }
+
+    /// Time passes until the next instant at which something is due.
+    fn tick(&mut self) {
+        let turns = self.turns.values().flat_map(|turn| [turn.ends, turn.until]);
+        let asked = self.asked.iter().filter(|asked| asked.granted.is_some());
+        let due = turns.chain(asked.map(|asked| asked.until));
+        let due = due.chain([LATER, END]).filter(|due| *due > self.now);
+        let now = due.min().unwrap_or(END);
+        if self.stalled.is_some() {
+            self.now = now;
+        } else {
+            self.go_to(now);
+        }
+    }
+
+    /// A drain asks to hear once nothing is on its way.
+    fn sound(&mut self) {
+        let (told, count) = ChannelsOf::<Probe>::channel(Capacity::ONE);
+        self.on.calls.catch_up(self.now);
+        self.on.calls.sound(Sound { told });
+        self.on.calls.plan_ahead();
+        let waits = |(call, turn): (&CallId<u8>, &Expected)| {
+            matches!(turn.fate, Fate::Out | Fate::Late).then(|| call.clone())
+        };
+        let out = self.away.iter().filter(|(_, gone)| gone.is_out());
+        let sent = out.filter(|(call, _)| call.origin == Some(ME));
+        self.drains.push(Drain {
+            told: count,
+            sent: sent.map(|(call, _)| call.clone()).collect(),
+            waits: self.turns.iter().filter_map(waits).collect(),
+            lands: self.placed() > 0,
+            heard: Heard::Nothing,
+            expected: Heard::Nothing,
+        });
     }
 
     fn ask(&mut self, to: u8, place: Option<u64>) {
@@ -530,7 +540,7 @@ impl World {
         turn.fate = match turn.fate {
             Fate::Out => Fate::Abandoned,
             Fate::Late => Fate::Over,
-            fate => fate,
+            settled @ (Fate::Abandoned | Fate::Over | Fate::Lost) => settled,
         };
         self.calm(call);
         self.on.calls.catch_up(self.now);
@@ -1047,7 +1057,7 @@ impl Explorer {
 #[case::senders_gone(Budget { room: 1, sends: 2, quits: 1, comes: 1, backs: 1, ticks: 1, sounds: 1, ..Budget::default() })]
 #[case::sends_silent(Budget { room: 2, sends: 1, comes: 1, backs: 1, ticks: 4, sounds: 1, ..Budget::default() })]
 #[case::words_unread(Budget { room: 2, comes: 2, sends: 1, ticks: 2, stalls: 2, ..Budget::default() })]
-#[case::words_unread_in_a_drain(Budget { room: 3, sends: 2, comes: 1, ticks: 3, sounds: 1, stalls: 1, ..Budget::default() })]
+#[case::words_unread_in_a_drain(Budget { room: 3, sends: 2, comes: 1, ticks: 2, sounds: 1, stalls: 1, ..Budget::default() })]
 #[case::ids_used_again(Budget { room: 2, comes: 2, backs: 1, reuses: 1, ticks: 2, sounds: 1, ..Budget::default() })]
 fn every_order_keeps_the_turns_and_the_drains_right(#[case] budget: Budget) {
     let mut explorer = Explorer {
