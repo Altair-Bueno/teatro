@@ -323,11 +323,11 @@ where
 }
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
-fn clear<G>(store: &Store<G>, key: u32, expected: ETag) -> Result<(), Conflict>
+fn clear<G>(store: &Store<G>, key: u32, expected: impl Into<Option<ETag>>) -> Result<(), Conflict>
 where
     G: Virtual<Interface: GrainInterface<Key = u32>> + Serialize + DeserializeOwned + Send,
 {
-    turn(store, key, Clear::new(expected)).expect("clear succeeds")
+    turn(store, key, Clear::new(expected.into())).expect("clear succeeds")
 }
 
 fn memory_with(database: &DatabaseConfig, store: &TursoConfig) -> Fixture {
@@ -349,7 +349,10 @@ fn every_request_is_a_write_turn_and_query_hands_it_back() {
         .run::<Local>();
     store.stage(1).on(Load::new()).hands_back::<Local>();
     store.stage(1).on(Load::new()).hands_back::<Shared>();
-    store.stage(1).on(Clear::new(ETag(1))).hands_back::<Local>();
+    store
+        .stage(1)
+        .on(Clear::new(Some(ETag(1))))
+        .hands_back::<Local>();
 }
 
 #[test]
@@ -422,6 +425,18 @@ fn clear_compares_the_tag() {
 fn clearing_a_grain_never_stored_conflicts() {
     let store = memory().grain::<Counter>();
     assert_eq!(clear(&store, 7, ETag(1)), Err(Conflict));
+}
+
+#[test]
+fn clears_expecting_nothing_stored_conflict_with_a_stored_grain() {
+    let store = memory().grain::<Counter>();
+    assert_eq!(clear(&store, 7, None), Ok(()));
+    let tag = save(&store, 7, Counter(1), None).outcome.expect("saved");
+    assert_eq!(clear(&store, 7, None), Err(Conflict));
+    assert_eq!(load(&store, 7), Some((Counter(1), tag)));
+    assert_eq!(clear(&store, 7, tag), Ok(()));
+    assert_eq!(clear(&store, 7, None), Ok(()));
+    assert_eq!(load(&store, 7), None);
 }
 
 #[test]
@@ -562,7 +577,7 @@ fn connections_racing_to_save_and_clear_never_issue_a_tag_twice() {
                     jobs,
                     ClearRow {
                         row: row(),
-                        expected,
+                        expected: Some(expected),
                     },
                 );
                 continue;

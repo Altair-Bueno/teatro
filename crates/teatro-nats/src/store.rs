@@ -680,11 +680,22 @@ impl<D> Shared<D> {
 
     /// Replace the grain with a marker that expires. It must be a purge:
     /// where a marker of another kind expires, servers write one of their
-    /// own, which may erase a grain saved meanwhile.
-    async fn clear(&self, entry: &str, expected: ETag) -> Result<Result<(), Conflict>, StoreError> {
+    /// own, which may erase a grain saved meanwhile. Expecting no grain, only
+    /// look, as a load does.
+    async fn clear(
+        &self,
+        entry: &str,
+        expected: Option<ETag>,
+    ) -> Result<Result<(), Conflict>, StoreError> {
+        let Some(ETag(expected)) = expected else {
+            return Ok(match self.read(entry).await? {
+                Held::Nothing | Held::Cleared(_) => Ok(()),
+                Held::Value(..) => Err(Conflict),
+            });
+        };
         let purge = || {
             self.bucket
-                .purge_expect_revision_with_ttl(entry, expected.0, self.marker_ttl)
+                .purge_expect_revision_with_ttl(entry, expected, self.marker_ttl)
         };
         match decided(&self.timer, self.deadline(), self.resend_every, purge).await {
             Ok(()) => Ok(Ok(())),

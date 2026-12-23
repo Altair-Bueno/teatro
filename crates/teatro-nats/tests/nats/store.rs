@@ -142,8 +142,12 @@ async fn save(
     saved.outcome
 }
 
-async fn clear(store: &NatsStore<Postcard>, key: u32, expected: ETag) -> Result<(), Conflict> {
-    turn::<Counter, _>(store, key, Clear::new(expected))
+async fn clear(
+    store: &NatsStore<Postcard>,
+    key: u32,
+    expected: impl Into<Option<ETag>>,
+) -> Result<(), Conflict> {
+    turn::<Counter, _>(store, key, Clear::new(expected.into()))
         .await
         .unwrap()
 }
@@ -202,6 +206,31 @@ async fn cleared_grains_start_over_under_tags_never_used_before(
     assert_ne!(before, after);
     assert_eq!(clear(&store, 1, before).await, Err(Conflict));
     assert_eq!(load(&store, 1).await, Some((Counter(3), after)));
+}
+
+/// Neither the marker of a cleared grain counts as one, nor does such a clear
+/// write one.
+#[rstest]
+#[tokio::test]
+async fn clears_expecting_nothing_stored_conflict_with_a_stored_grain(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    let mut bucket = jetstream::new(server.connect().await)
+        .get_stream("KV_teatro-grains")
+        .await
+        .unwrap();
+    assert_eq!(clear(&store, 1, None).await, Ok(()));
+    assert_eq!(bucket.info().await.unwrap().state.last_sequence, 0);
+    let tag = save(&store, 1, 1, None).await.unwrap();
+    assert_eq!(clear(&store, 1, None).await, Err(Conflict));
+    assert_eq!(load(&store, 1).await, Some((Counter(1), tag)));
+    assert_eq!(clear(&store, 1, tag).await, Ok(()));
+    let cleared = bucket.info().await.unwrap().state.last_sequence;
+    assert_eq!(clear(&store, 1, None).await, Ok(()));
+    assert_eq!(bucket.info().await.unwrap().state.last_sequence, cleared);
+    assert_eq!(load(&store, 1).await, None);
 }
 
 #[rstest]
@@ -523,7 +552,7 @@ impl Writes {
                 let saved: Saved<Counter> = turn::<Counter, _>(store, 1, msg).await?;
                 Ok(saved.outcome.map(drop))
             }
-            Self::Clear => turn::<Counter, _>(store, 1, Clear::new(tag.unwrap())).await,
+            Self::Clear => turn::<Counter, _>(store, 1, Clear::new(tag)).await,
         }
     }
 }

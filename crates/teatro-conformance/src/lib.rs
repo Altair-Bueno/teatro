@@ -711,7 +711,7 @@ where
     ) -> impl Future<Output = Result<Result<(), Conflict>, ()>> {
         let key = *cx.id().key().key();
         let current = self.grains.get(&key).map(|(_, tag)| *tag);
-        let outcome = if key != UNCLEARABLE && current == Some(clear.expected) {
+        let outcome = if key != UNCLEARABLE && current == clear.expected {
             self.grains.remove(&key);
             Ok(())
         } else {

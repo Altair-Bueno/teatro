@@ -139,7 +139,7 @@ impl EtcdRows {
     ) -> Result<Result<(), Conflict>, NoReply> {
         let key = self.key(&row);
         let delete = TxnOp::delete(key.clone(), None);
-        let cleared = self.change(key, Some(expected), delete).await?;
+        let cleared = self.change(key, expected, delete).await?;
         Ok(cleared.map(|_revision| ()))
     }
 }

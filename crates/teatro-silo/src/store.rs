@@ -150,7 +150,7 @@ where
     }
 
     fn clear(&mut self, key: &Key<G>, clear: &Clear<G>) -> Result<(), Conflict> {
-        if self.current(key) == Some(clear.expected) {
+        if self.current(key) == clear.expected {
             self.grains.remove(key);
             Ok(())
         } else {
@@ -234,6 +234,8 @@ mod tests {
     use core::num::NonZeroUsize;
 
     use teatro::Anywhere;
+    use teatro::system::Clear;
+    use teatro::system::Conflict;
     use teatro::system::Load;
     use teatro::system::Save;
     use teatro::system::Scan;
@@ -261,6 +263,25 @@ mod tests {
     }
 
     impl Virtual for Note {}
+
+    #[test]
+    fn clears_expecting_nothing_stored_conflict_with_a_stored_grain() {
+        let mut store = Stage::with(MemoryStores.grain(), GrainId::new(7));
+        let clear =
+            |store: &mut Stage<_>, expected| store.on(Clear::new(expected)).run::<Local>().reply();
+        assert_eq!(clear(&mut store, None), Ok(()));
+        let save = Save {
+            grain: Note(1),
+            expected: None,
+        };
+        let tag = store.on(save).run::<Local>().reply().outcome.unwrap();
+        assert_eq!(clear(&mut store, None), Err(Conflict));
+        let kept = store.on(Load::new()).run::<Local>().reply();
+        assert_eq!(kept, Some((Note(1), tag)));
+        assert_eq!(clear(&mut store, Some(tag)), Ok(()));
+        assert_eq!(clear(&mut store, None), Ok(()));
+        assert_eq!(store.on(Load::new()).run::<Local>().reply(), None);
+    }
 
     /// Both silos that move grains between threads and those that do not
     /// host the scanner.

@@ -98,9 +98,13 @@ impl<G: Virtual> Message for Save<G> {
 }
 
 /// Delete the grain if the stored tag still equals `expected`.
+///
+/// Expecting nothing stored asks the store to confirm it: the store writes
+/// nothing, and answers [`Conflict`] if it holds the grain after all.
 pub struct Clear<G> {
-    /// Tag returned by the last load or save.
-    pub expected: ETag,
+    /// Tag returned by the last load or save; `None` for a grain never
+    /// stored, or cleared since.
+    pub expected: Option<ETag>,
     grain: PhantomData<fn() -> G>,
 }
 
@@ -115,7 +119,7 @@ impl<G> fmt::Debug for Clear<G> {
 impl<G> Clear<G> {
     /// Delete the grain if its tag is still `expected`.
     #[must_use]
-    pub const fn new(expected: ETag) -> Self {
+    pub const fn new(expected: Option<ETag>) -> Self {
         Self {
             expected,
             grain: PhantomData,

@@ -772,7 +772,11 @@ macro_rules! flavor {
             /// Delete the stored grain `id` if the store still holds
             /// `expected`: `false` when it could not be deleted and the
             /// activation must end.
-            async fn clear<G, S>(silo: &'static S, id: &GrainId<Of<G>>, expected: ETag) -> bool
+            async fn clear<G, S>(
+                silo: &'static S,
+                id: &GrainId<Of<G>>,
+                expected: Option<ETag>,
+            ) -> bool
             where
                 G: Virtual,
                 S: Route<StoreApi<G>>,
@@ -884,7 +888,7 @@ macro_rules! flavor {
                     }
                     Persistence::Clear => {
                         let cleared = match expected {
-                            Some(tag) => clear::<G, S>(silo, id, tag).await,
+                            Some(tag) => clear::<G, S>(silo, id, Some(tag)).await,
                             None => true,
                         };
                         cleared.then_some((grain, None))

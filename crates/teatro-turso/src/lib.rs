@@ -261,13 +261,15 @@ impl Message for SaveRow {
 }
 
 /// Delete a row if its tag still equals `expected`. Its tags are never
-/// issued again.
+/// issued again. Expecting no row writes nothing, and conflicts with one
+/// that is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClearRow {
     /// The row to clear.
     pub row: RowId,
-    /// Tag returned by the last load or save.
-    pub expected: ETag,
+    /// Tag returned by the last load or save; `None` for a row never saved
+    /// or cleared since.
+    pub expected: Option<ETag>,
 }
 
 impl Message for ClearRow {
@@ -553,7 +555,8 @@ impl Database {
     /// Retire the tag, then delete the row under it. Each statement stands
     /// alone, since a turn dropped inside a transaction would leave the
     /// connection in it. Whatever happens in between, a tag retired without
-    /// its row being deleted only makes later grains start higher.
+    /// its row being deleted only makes later grains start higher. Expecting
+    /// no row, only look for one.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -566,10 +569,14 @@ impl Database {
     )]
     async fn clear(&mut self, clear: ClearRow) -> Result<Result<(), Conflict>, DatabaseError> {
         let ClearRow { row, expected } = clear;
-        let Ok(tag) = i64::try_from(expected.0) else {
+        let interface = column(row.interface);
+        let Some(ETag(tag)) = expected else {
+            let found = self.query_one(|s| &s.load, (interface, row.key)).await?;
+            return Ok(found.map_or(Ok(()), |_| Err(Conflict)));
+        };
+        let Ok(tag) = i64::try_from(tag) else {
             return Ok(Err(Conflict));
         };
-        let interface = column(row.interface);
         self.connection
             .execute(&self.statements.retire, (interface, row.key.clone(), tag))
             .await?;
