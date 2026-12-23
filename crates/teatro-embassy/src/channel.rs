@@ -31,6 +31,10 @@ use teatro_silo::Channels;
 /// `N` is therefore the largest number of values any queue of the silo
 /// holds at once, including those configured as unbounded.
 ///
+/// A [`Binding`](teatro_silo::Binding) built on these channels therefore needs
+/// `N` of at least 3, as [`Channels::channel`] asks of it;
+/// [`Embassy`](crate::Embassy) does not build with less.
+///
 /// # Ends
 ///
 /// Embassy channels never close, so senders reach the queue through a
