@@ -302,7 +302,7 @@ These numbers decide what may be checked per message.
 
 **Attestation and checks.**
 
-1. **Directory.** Only a silo whose identity is in the grain's allowed set (D or S) may claim it. Claims must be bound to identity (backlog item 3), and fencing must still hold across operators (backlog item 32).
+1. **Directory.** Only a silo whose identity is in the grain's allowed set (D or S) may claim it. Claims must be bound to identity (backlog item 3), and fencing must still hold across operators (see "What is promised" in the crate docs of teatro-silo).
 2. **Store.** Either S can read D's store, which is a cross-domain store credential, or the state is handed over sealed: encrypted to S's attested key and signed by D. This is the Alder/TALOS problem: prevent rollback and cloning with a monotonic version in the signed state.
 3. **Receiving silo.** It checks the signature, the version and the code identity (the interface fingerprint and version, already in frames) before `Activated`.
 4. **Pinned and `SiloOnly` resources** (keys, bus handles) never move; a grain that needs them is placed `NextTo` and does not migrate.

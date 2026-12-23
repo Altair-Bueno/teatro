@@ -4,11 +4,9 @@ Draining a silo without callers seeing errors. Built: `Running::drain`, `DrainCo
 
 ## The contract and its reasons
 
-- **Transparent** is what [vision.md](../vision.md) promises: no loss and no error within a message's deadline at a drain; best effort at a fence; at most once at a crash.
 - **It can only be a bounded pause**: one activation per grain, so the old one finishes, saves and releases before the next loads.
 - **State follows only a shared store.** With a per-silo store, a grain may start again from `Default` on another silo, after a drain and also after any idle retirement, while its old value stays behind. Only grains that cannot leave stay with their state.
 - **Some things cannot move**: pinned grains, `SiloOnly` grains and `NextTo` a capability. Draining their silo is an outage of that capability: messages sent while it drains wait until their deadline, and arrive if the same named silo (`ClusterConfig::name`) returns before that; those first sent once it left the directory fail at once. A pinned grain whose state must survive should be a stored virtual grain.
-- **A crash hands nothing over**: queued mail and deferred turns are lost, and a frame whose link did not answer is never sent again.
 - **No lifecycle hooks on grains.** What must hear of a drain registers with `Boot::on_drain` and sends ordinary messages.
 - **Waiting for a host is for drains.** Outside one, senders of a grain no silo can host, or whose directory does not answer, fail at once. For new messages a drain is over once its silo left the directory (`DrainingApi` in `cluster.rs`); a sender told to wait before that waits until its deadline.
 
