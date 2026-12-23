@@ -47,7 +47,6 @@ use crate::binding::SpawnLocal;
 use crate::clock::ClockApi;
 use crate::clock::ClockFlavor;
 use crate::clock::Local;
-use crate::clock::Missed;
 use crate::clock::Shared;
 use crate::clock::Told;
 use crate::clock::Wake;
@@ -628,7 +627,7 @@ duplicate::duplicate! {
         Q: 'static,
         shared_bounds
     {
-        fn due(&self) -> task {
+        fn due(&self, retry: Duration) -> task {
             let silo = self.silo;
             Box::pin(async move {
                 let lookout = GrainId::<LookoutApi<I, Q>>::new(());
@@ -640,8 +639,7 @@ duplicate::duplicate! {
                     return;
                 }
                 let wake: Box<<kind as ClockFlavor>::Wake> = Box::new(Self::new(silo));
-                let clock = GrainId::<ClockApi<kind>>::new(());
-                let _clock_gone = Client::new(silo).post_fn(&clock, Missed::<kind> { wake }).await;
+                crate::clock::flavor::missed(silo, wake, retry).await;
             })
         }
 

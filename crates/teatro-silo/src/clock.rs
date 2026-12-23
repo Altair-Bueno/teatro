@@ -57,8 +57,9 @@ pub trait Wake<K: ClockFlavor>: Any {
     /// answered. When the grain did not answer, because the message was
     /// given up or refused, or no answer came within the response timeout,
     /// the task sends the clock [`Missed`] with a [`Wake`] of the same
-    /// grain, so that the clock tells it again.
-    fn due(&self) -> K::Task;
+    /// grain, again after each `retry` until the clock took it, so that the
+    /// clock tells the grain again. The clock drops the task as it ends.
+    fn due(&self, retry: Duration) -> K::Task;
 
     /// The task telling the grain, as its silo drains, that it is due once
     /// some silo hosts it, and waiting until the grain answered, or no silo
@@ -682,7 +683,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         {
             self.retime(slot, None);
             if let Some(entry) = self.entry(slot) {
-                due.push(entry.wake.due());
+                due.push(entry.wake.due(self.retry));
                 slots.push(slot);
             }
         }
@@ -905,9 +906,9 @@ async fn ticked<S: Silo, T: ClockFlavor>(
 
 duplicate::duplicate! {
     [
-        flavor handle_trait task kind post_fn pin_all_path maybe_send post_bounds shared_bounds;
-        [local] [LocalHandle] [LocalTask] [Local] [post_local] [crate::activation::local::PinAll] [] [] [];
-        [shared] [Handle] [SendTask] [Shared] [post] [crate::activation::shared::PinAll] [+ Send] [
+        flavor route_trait handle_trait task kind post_fn pin_all_path maybe_send post_bounds shared_bounds;
+        [local] [Route] [LocalHandle] [LocalTask] [Local] [post_local] [crate::activation::local::PinAll] [] [] [];
+        [shared] [crate::SharedRoute] [Handle] [SendTask] [Shared] [post] [crate::activation::shared::PinAll] [+ Send] [
             S: crate::SharedRoute<ClockApi<Shared>>,
             crate::host::ReplySender<S>: Sync,
             <crate::host::ChannelsOf<S> as Channels>::Sender<Vec<SendTask>>: Send,
@@ -928,7 +929,7 @@ duplicate::duplicate! {
         use futures_util::future::{Either, join_all, select};
         use futures_util::stream::StreamExt as _;
 
-        use super::{Clock, ClockApi, ClockConfig, ClockFlavor, Ended, Flush, Flushed, Settle, Steer, Tick, sleep_until, tell_until, telling_while, ticked};
+        use super::{Clock, ClockApi, ClockConfig, ClockFlavor, Ended, Flush, Flushed, Missed, Settle, Steer, Tick, sleep_until, tell_until, telling_while, ticked};
         use teatro::system::SpawnApi;
 
         use crate::binding::{Binding as _, Capacity, Channels, Route, Silo, task};
@@ -1031,6 +1032,25 @@ duplicate::duplicate! {
             boot.on_drain(flush::<S>);
             boot.on_moved(settled::<S>);
             Clock::<kind, crate::host::ChannelsOf<S>>::new(&config).hosted(boot, config.host)
+        }
+
+        /// Tell the silo's clock that the grain of `wake` did not answer, again
+        /// after each `retry` until the clock had room for it. It goes on
+        /// after the clock is gone, so only a task of the [`sleeper`] waits
+        /// for it, which ends with the clock.
+        pub(crate) async fn missed<S>(
+            silo: &'static S,
+            wake: Box<<kind as ClockFlavor>::Wake>,
+            retry: core::time::Duration,
+        ) where
+            S: route_trait<ClockApi<kind>>,
+        {
+            let clock = GrainId::<ClockApi<kind>>::new(());
+            let mut missed = Missed::<kind> { wake };
+            while let Err(refused) = Client::new(silo).post_fn(&clock, missed).await {
+                missed = refused.into_message();
+                silo.binding().sleep(retry).await;
+            }
         }
 
         /// Tell the grain of `wake` until that [`Ended`], and tell the clock.
@@ -1295,7 +1315,7 @@ mod tests {
     struct Numbered(u8);
 
     impl Wake<Local> for Numbered {
-        fn due(&self) -> LocalTask {
+        fn due(&self, _: Duration) -> LocalTask {
             Box::pin(ready(()))
         }
 

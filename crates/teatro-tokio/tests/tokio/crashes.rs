@@ -602,7 +602,7 @@ async fn relay() {
 struct Bomb;
 
 impl Wake<Shared> for Bomb {
-    fn due(&self) -> SendTask {
+    fn due(&self, _: Duration) -> SendTask {
         Box::pin(async { panic!("{PANIC}") })
     }
 

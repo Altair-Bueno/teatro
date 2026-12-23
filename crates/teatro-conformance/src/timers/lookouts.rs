@@ -160,7 +160,7 @@ type Held<B> = (
 
 /// A page a [`ToldScanner`] was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Asked {
+pub(super) struct Asked {
     /// The first key it may hold.
     from: u32,
     limit: usize,
@@ -225,7 +225,7 @@ impl<B: Binding> LocalHandle<Scan<BellReminders>, Cx<Tower<B>, ScanApi<BellRemin
 
 /// Hands out a store that holds what a silo that crashed left in it, and its
 /// [`ToldScanner`].
-struct LeftBehind<B: Binding> {
+pub(super) struct LeftBehind<B: Binding> {
     tables: Vec<(u32, BellReminders)>,
     asked: <B::Channels as Channels>::Sender<Asked>,
     failing: (u32, u32),
@@ -234,10 +234,10 @@ struct LeftBehind<B: Binding> {
 }
 
 /// What the test hears of the pages its silo asks for.
-type Pages<B> = <<B as Binding>::Channels as Channels>::Receiver<Asked>;
+pub(super) type Pages<B> = <<B as Binding>::Channels as Channels>::Receiver<Asked>;
 
 impl<B: Binding> LeftBehind<B> {
-    fn new(tables: Vec<(u32, BellReminders)>) -> (Self, Pages<B>) {
+    pub(super) fn new(tables: Vec<(u32, BellReminders)>) -> (Self, Pages<B>) {
         let (asked, pages) = B::Channels::channel(Capacity::Unbounded);
         let left = Self {
             tables,
@@ -282,7 +282,7 @@ impl<B: Binding> Scans<BellReminders> for LeftBehind<B> {
 
 /// Timers that look every `every`, two tables at a time, and ask again
 /// [`PERIOD`] after a page failed.
-fn looking(every: Duration) -> TimersConfig {
+pub(super) fn looking(every: Duration) -> TimersConfig {
     let scan = ScanConfig::builder()
         .every(Some(every))
         .page(TWO)
@@ -340,7 +340,7 @@ fn tower<B: Binding + SpawnLocal>(
 }
 
 /// The next page the silo asks for.
-async fn next<B: Binding>(pages: &mut Pages<B>) -> Asked {
+pub(super) async fn next<B: Binding>(pages: &mut Pages<B>) -> Asked {
     let asked = B::Channels::recv(pages).await;
     assert!(asked.is_some(), "the scanner is gone");
     asked.unwrap_or(Asked {

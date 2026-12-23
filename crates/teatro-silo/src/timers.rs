@@ -1376,7 +1376,6 @@ macro_rules! flavor {
         $task:ty,
         $kind:ty,
         $request:ident,
-        $post:ident,
         $outcome:ident,
         [$($send:tt)*],
         [$($wake:tt)*],
@@ -1424,7 +1423,7 @@ macro_rules! flavor {
                 Box::new(Self { silo: self.silo, key: self.key.clone() })
             }
 
-            fn due(&self) -> $task {
+            fn due(&self, retry: Duration) -> $task {
                 let silo = self.silo;
                 let key = self.key.clone();
                 Box::pin(async move {
@@ -1437,9 +1436,7 @@ macro_rules! flavor {
                         return;
                     }
                     let wake: Box<<$kind as crate::clock::ClockFlavor>::Wake> = Box::new(Self { silo, key });
-                    let clock = GrainId::<ClockApi<$kind>>::new(());
-                    let missed = crate::clock::Missed::<$kind> { wake };
-                    let _clock_gone = crate::context::Client::new(silo).$post::<ClockApi<$kind>, _>(&clock, missed).await;
+                    crate::clock::$flavor::missed(silo, wake, retry).await;
                 })
             }
 
@@ -1978,7 +1975,6 @@ flavor!(
     crate::binding::LocalTask,
     crate::clock::Local,
     request_local,
-    post_local,
     send_local,
     [],
     [],
@@ -1995,11 +1991,10 @@ flavor!(
     crate::binding::SendTask,
     crate::clock::Shared,
     request,
-    post,
     send_shared,
     [+ Send],
     [
-        S: Sync,
+        S: crate::SharedRoute<ClockApi<crate::clock::Shared>>,
         J::Key: Send + Sync,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         <S::Binding as crate::binding::Binding>::Channels: crate::binding::SendChannels,
@@ -2015,14 +2010,6 @@ flavor!(
         crate::host::Envelope<crate::CallsApi<S>, S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-        crate::host::Envelope<ClockApi<crate::clock::Shared>, S>: Send,
-        crate::host::Envelope<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
-        crate::host::Envelope<crate::ActivatorApi<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>, S>: Send,
-        crate::host::Mailbox<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>, S>: Send,
-        crate::host::Resolution<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
-        crate::host::Resolver<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
-        crate::host::Mailbox<ClockApi<crate::clock::Shared>, S>: Send,
     ],
     [
         S: Sync,

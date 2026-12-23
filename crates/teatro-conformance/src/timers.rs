@@ -113,7 +113,10 @@ use super::Tap;
 use super::ended_within;
 
 pub mod clocks;
+pub use clocks::clocks_still_to_hear_of_a_grain_hold_up_no_drain;
 pub use clocks::clocks_whose_mailbox_stayed_full_wake_their_grains;
+pub use clocks::grains_a_full_clock_did_not_hear_of_are_told_again;
+pub use clocks::lookouts_a_full_clock_did_not_hear_of_go_on_looking;
 pub use clocks::sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain;
 pub mod lookouts;
 pub use lookouts::draining_silos_stop_looking;
@@ -1853,7 +1856,7 @@ type Answer<B> = <<B as Binding>::Channels as Channels>::Sender<Told>;
 struct Scripted<B: Binding>(u32, <B::Channels as Channels>::Sender<Answer<B>>);
 
 impl<B: Binding> Wake<Local> for Scripted<B> {
-    fn due(&self) -> LocalTask {
+    fn due(&self, _: Duration) -> LocalTask {
         Box::pin(ready(()))
     }
 
@@ -2381,6 +2384,9 @@ macro_rules! timer_tests {
             full_clocks_refuse_timers_and_keep_nothing,
             clocks_whose_mailbox_stayed_full_wake_their_grains,
             sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain,
+            grains_a_full_clock_did_not_hear_of_are_told_again,
+            lookouts_a_full_clock_did_not_hear_of_go_on_looking,
+            clocks_still_to_hear_of_a_grain_hold_up_no_drain,
             periodic_firings_write_nothing_to_the_store,
             reminder_grains_save_their_table_as_they_idle_out,
             a_lost_deferred_save_repeats_the_last_firing_once,
