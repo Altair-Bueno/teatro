@@ -502,8 +502,9 @@ pub struct ClusterConfig {
     /// its room at once, this second one takes `N` times the size of a peer's
     /// address, two flags and a waker.
     ///
-    /// Every one-way message or outcome to another silo takes one exchange
-    /// with the grain that counts them, also when this is
+    /// Messages that a [persistent channel](ReplayConfig) keeps take no place
+    /// here. Every other one-way message or outcome to another silo takes one
+    /// exchange with the grain that counts them, also when this is
     /// [`Capacity::Unbounded`], since a [drain](crate::Running::drain) waits
     /// until none is on its way. A link must therefore
     /// [settle](crate::Client::settle) every frame it took: each drain waits
