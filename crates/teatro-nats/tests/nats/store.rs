@@ -32,9 +32,19 @@ use teatro_nats::StoreConfig;
 use teatro_nats::StoreError;
 use teatro_nats::StoreGrain;
 use teatro_silo::HostConfig;
+use teatro_tokio::Tokio;
 
+use crate::clock::PAUSE;
+use crate::clock::PAUSES;
+use crate::clock::RESEND_FOR;
+use crate::clock::Stepped;
+use crate::clock::answered;
+use crate::server::Fate;
+use crate::server::Meddler;
 use crate::server::Server;
+use crate::server::UNDECIDED;
 use crate::server::connect;
+use crate::server::meddling;
 use crate::server::nats;
 use crate::server::posing;
 use crate::silo::Plan;
@@ -68,6 +78,10 @@ macro_rules! grains {
 grains! {
     Counter(u64), CounterApi => "nats.store.counter";
     Blob(Vec<u8>), BlobApi => "nats.store.blob";
+}
+
+fn binding() -> Tokio {
+    Tokio::current().unwrap()
 }
 
 type Store<G> = StoreGrain<G, Postcard>;
@@ -122,7 +136,7 @@ async fn clear(store: &NatsStore<Postcard>, key: u32, expected: ETag) -> Result<
 
 async fn open(server: &Server, settings: &StoreConfig) -> NatsStore<Postcard> {
     let jetstream = jetstream::new(server.connect().await);
-    NatsStore::open(&jetstream, Postcard, settings)
+    NatsStore::open(&jetstream, &binding(), Postcard, settings)
         .await
         .unwrap()
 }
@@ -296,7 +310,7 @@ async fn buckets_that_forget_are_refused(#[future(awt)] nats: Option<Server>) {
         })
         .await
         .unwrap();
-    let opened = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
+    let opened = NatsStore::open(&jetstream, &binding(), Postcard, &StoreConfig::default()).await;
     assert!(matches!(opened, Err(BucketError::Expiring)), "{opened:?}");
 }
 
@@ -316,7 +330,7 @@ async fn buckets_that_keep_markers_are_refused_until_they_allow_message_ttls(
         })
         .await
         .unwrap();
-    let opened = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
+    let opened = NatsStore::open(&jetstream, &binding(), Postcard, &StoreConfig::default()).await;
     assert!(
         matches!(opened, Err(BucketError::LastingMarkers)),
         "{opened:?}"
@@ -394,7 +408,8 @@ async fn servers_that_lose_grains_are_refused(
     for (version, refused) in [("2.11.6", true), ("2.13.99", true), ("2.14.0", false)] {
         let (address, _proxy) = posing(&server, version).await;
         let jetstream = jetstream::new(connect(address).await);
-        let opened = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
+        let opened =
+            NatsStore::open(&jetstream, &binding(), Postcard, &StoreConfig::default()).await;
         assert_eq!(
             matches!(opened, Err(BucketError::OldServer)),
             refused,
@@ -440,4 +455,147 @@ async fn grains_that_clear_themselves_leave_nothing_in_the_bucket_to_reload(
     tokio::time::sleep(idle * 3).await;
     assert!(!holds_tally(&store, 7).await);
     assert_eq!(ask(node.client, 7, Read {}).await, Ok((0, 0)));
+}
+
+/// A request that writes to the bucket.
+#[derive(Debug, Clone, Copy)]
+enum Writes {
+    /// A first save.
+    Create,
+    /// A save over what was saved before.
+    Update,
+    Clear,
+}
+
+/// Whether what was sent writes a grain.
+fn writes_grain(sent: &str) -> bool {
+    sent.contains("$KV.teatro-grains.")
+}
+
+/// A store whose writes can be meddled with, on a clock the test steps.
+async fn meddled(server: &Server) -> (NatsStore<Postcard>, Meddler, Stepped) {
+    let (address, meddler) = meddling(server).await;
+    let jetstream = jetstream::new(connect(address).await);
+    let settings = StoreConfig::builder()
+        .resend_every(PAUSE)
+        .resend_for(RESEND_FOR)
+        .build();
+    let clock = Stepped::new();
+    let store = NatsStore::open(&jetstream, &clock, Postcard, &settings).await;
+    (store.unwrap(), meddler, clock)
+}
+
+impl Writes {
+    /// Save what the request starts from, if anything.
+    async fn prepare(self, store: &NatsStore<Postcard>) -> Option<ETag> {
+        match self {
+            Self::Create => None,
+            Self::Update | Self::Clear => Some(save(store, 1, 1, None).await.unwrap()),
+        }
+    }
+
+    async fn make(
+        self,
+        store: &NatsStore<Postcard>,
+        tag: Option<ETag>,
+    ) -> Result<Result<(), Conflict>, StoreError> {
+        let grain = Counter(2);
+        match self {
+            Self::Create | Self::Update => {
+                let msg = Save {
+                    grain,
+                    expected: tag,
+                };
+                let saved: Saved<Counter> = turn::<Counter, _>(store, 1, msg).await?;
+                Ok(saved.outcome.map(drop))
+            }
+            Self::Clear => turn::<Counter, _>(store, 1, Clear::new(tag.unwrap())).await,
+        }
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn refused_writes_are_sent_again_until_they_are_decided(
+    #[future(awt)] nats: Option<Server>,
+    #[values(Writes::Create, Writes::Update, Writes::Clear)] writes: Writes,
+) {
+    let Some(server) = nats else { return };
+    let (store, meddler, clock) = meddled(&server).await;
+    let tag = writes.prepare(&store).await;
+    let mut pauses = clock.pauses();
+    for _ in 0..3 {
+        meddler.refuse(UNDECIDED, Fate::Unsent, writes_grain);
+    }
+    let outcome = pauses.through(3, writes.make(&store, tag)).await;
+    assert_eq!(outcome.unwrap(), Ok(()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn refused_writes_are_given_up_after_a_while(
+    #[future(awt)] nats: Option<Server>,
+    #[values(Writes::Create, Writes::Update, Writes::Clear)] writes: Writes,
+) {
+    let Some(server) = nats else { return };
+    let (store, meddler, clock) = meddled(&server).await;
+    let tag = writes.prepare(&store).await;
+    let mut pauses = clock.pauses();
+    for _ in 0..=PAUSES {
+        meddler.refuse(UNDECIDED, Fate::Unsent, writes_grain);
+    }
+    let outcome = pauses.through(PAUSES, writes.make(&store, tag)).await;
+    assert!(
+        matches!(outcome, Err(StoreError::JetStream(_))),
+        "{outcome:?}"
+    );
+}
+
+/// The write the server was still deciding on won.
+#[rstest]
+#[tokio::test]
+async fn refused_writes_that_lost_are_conflicts(
+    #[future(awt)] nats: Option<Server>,
+    #[values(Writes::Create, Writes::Update, Writes::Clear)] writes: Writes,
+) {
+    let Some(server) = nats else { return };
+    let (store, meddler, clock) = meddled(&server).await;
+    let tag = writes.prepare(&store).await;
+    let theirs = counters(&server).await;
+    let mut pauses = clock.pauses();
+    meddler.refuse(UNDECIDED, Fate::Unsent, writes_grain);
+    let (outcome, ()) = answered(async {
+        tokio::join!(writes.make(&store, tag), async {
+            pauses.next().await;
+            save(&theirs, 1, 3, tag).await.unwrap();
+            pauses.end();
+        })
+    })
+    .await;
+    assert_eq!(outcome.unwrap(), Err(Conflict));
+}
+
+/// A first save over a marker writes twice, and has one while for both.
+#[rstest]
+#[tokio::test]
+async fn the_writes_of_a_save_share_their_while(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let (store, meddler, clock) = meddled(&server).await;
+    let tag = save(&store, 1, 1, None).await.unwrap();
+    assert_eq!(clear(&store, 1, tag).await, Ok(()));
+    let mut pauses = clock.pauses();
+    for _ in 0..PAUSES / 2 {
+        meddler.refuse(UNDECIDED, Fate::Unsent, writes_grain);
+    }
+    meddler.pass(writes_grain);
+    for _ in 0..=PAUSES {
+        meddler.refuse(UNDECIDED, Fate::Unsent, writes_grain);
+    }
+    let outcome = pauses
+        .through(PAUSES, Writes::Create.make(&store, None))
+        .await;
+    assert!(
+        matches!(outcome, Err(StoreError::JetStream(_))),
+        "{outcome:?}"
+    );
 }

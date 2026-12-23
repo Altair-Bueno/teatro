@@ -16,6 +16,7 @@ extern crate alloc;
 
 mod backpressure;
 mod bundles;
+mod clock;
 mod contract;
 mod directory;
 mod etcd;

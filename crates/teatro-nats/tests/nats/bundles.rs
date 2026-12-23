@@ -181,9 +181,14 @@ fn node(store: &NatsStore<Postcard>) -> &'static Node {
 
 async fn open(server: &Server) -> NatsStore<Postcard> {
     let jetstream = jetstream::new(server.connect().await);
-    NatsStore::open(&jetstream, Postcard, &StoreConfig::default())
-        .await
-        .unwrap()
+    NatsStore::open(
+        &jetstream,
+        &Tokio::current().unwrap(),
+        Postcard,
+        &StoreConfig::default(),
+    )
+    .await
+    .unwrap()
 }
 
 #[rstest]

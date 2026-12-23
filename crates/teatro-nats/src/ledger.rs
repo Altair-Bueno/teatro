@@ -23,6 +23,7 @@ use teatro::system::ClaimNumber;
 use crate::config::DirectoryConfig;
 use crate::server::OPERATION;
 use crate::server::PURGE;
+use crate::server::decided;
 use crate::server::outdated;
 use crate::timer::Timer;
 
@@ -129,6 +130,8 @@ pub(crate) struct Ledger {
     direct_get: String,
     timeout: Duration,
     marker_ttl: Duration,
+    resend_every: Duration,
+    resend_for: Duration,
     timer: Timer,
 }
 
@@ -196,6 +199,8 @@ impl Ledger {
             prefix: settings.prefix.clone().into_owned(),
             timeout: settings.request_timeout,
             marker_ttl,
+            resend_every: settings.resend_every,
+            resend_for: settings.resend_for,
             timer,
         })
     }
@@ -281,12 +286,15 @@ impl Ledger {
         if let Some(expected) = expected {
             headers.insert("Nats-Expected-Last-Subject-Sequence", expected.to_string());
         }
-        let stored = self
-            .jetstream
-            .publish_with_headers(subject.to_owned(), headers, value)
-            .await?
-            .await;
-        match stored {
+        let send = || {
+            let (subject, headers, value) = (subject.to_owned(), headers.clone(), value.clone());
+            async move {
+                let sent = self.jetstream.publish_with_headers(subject, headers, value);
+                sent.await?.await
+            }
+        };
+        let deadline = self.timer.now() + self.resend_for;
+        match decided(&self.timer, deadline, self.resend_every, send).await {
             Ok(stored) => Ok(Ok(stored.sequence)),
             Err(error) if error.kind() == PublishErrorKind::WrongLastSequence => Ok(Err(Outdated)),
             Err(error) => Err(error.into()),
@@ -306,10 +314,12 @@ impl Ledger {
         if found.value.is_some() {
             return Ok(false);
         }
-        if found.sequence > 0 {
+        if found.sequence > 0 || self.erase(&subject, Some(0)).await?.is_ok() {
             return Ok(true);
         }
-        Ok(self.erase(&subject, Some(0)).await?.is_ok())
+        // Somebody wrote it meanwhile: its mark, or the session itself.
+        let found = self.read(&subject).await?;
+        Ok(found.value.is_none() && found.sequence > 0)
     }
 
     /// End `session`, whatever its silo thinks.

@@ -363,6 +363,7 @@ async fn store(
         let jetstream = async_nats::jetstream::new(nats.clone());
         let store = NatsStore::open(
             &jetstream,
+            &Tokio::current().unwrap(),
             Postcard,
             &StoreConfig::builder().replicas(replicas).build(),
         )

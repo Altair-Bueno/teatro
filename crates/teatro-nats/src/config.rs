@@ -123,6 +123,14 @@ pub struct StoreConfig {
     /// until it fits or reaches its bound.
     #[builder(default = 256)]
     pub initial_buffer_len: usize,
+    /// How long after the servers refused a write, as another one to the
+    /// same entry was still undecided, it is sent again.
+    #[builder(default = Duration::from_millis(20))]
+    pub resend_every: Duration,
+    /// How long the writes of one save or clear are sent again as
+    /// [`resend_every`](Self::resend_every) says, before it fails.
+    #[builder(default = Duration::from_secs(1))]
+    pub resend_for: Duration,
 }
 
 impl Default for StoreConfig {
@@ -182,6 +190,14 @@ pub struct DirectoryConfig {
     /// to start claims nothing until that renewal.
     #[builder(default = Duration::from_secs(15))]
     pub start_allowance: Duration,
+    /// How long after the servers refused a write, as another one to the
+    /// same record was still undecided, it is sent again.
+    #[builder(default = Duration::from_millis(20))]
+    pub resend_every: Duration,
+    /// How long a write is sent again as
+    /// [`resend_every`](Self::resend_every) says, before it fails.
+    #[builder(default = Duration::from_secs(1))]
+    pub resend_for: Duration,
     /// How long the traces of ended sessions and released claims stay in the
     /// stream, at least a second.
     #[builder(default = Duration::from_secs(60))]

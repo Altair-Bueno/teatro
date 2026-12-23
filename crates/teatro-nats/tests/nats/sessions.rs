@@ -3,10 +3,7 @@
 //! test by far, so nothing rests on when the server expires them.
 
 use alloc::borrow::Cow;
-use core::future::Future;
-use core::pin::Pin;
 use core::time::Duration;
-use std::sync::mpsc;
 
 use async_nats::HeaderMap;
 use async_nats::jetstream;
@@ -39,15 +36,19 @@ use teatro_nats::DirectoryConfig;
 use teatro_nats::DirectoryError;
 use teatro_nats::NatsDirectory;
 use teatro_nats::Peer;
-use teatro_silo::Binding;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Seed;
-use teatro_tokio::Tokio;
 use tokio::sync::oneshot;
 
+use crate::clock::PAUSE;
+use crate::clock::PAUSES;
+use crate::clock::RESEND_FOR;
+use crate::clock::Stepped;
+use crate::clock::answered;
 use crate::server::Fate;
 use crate::server::Meddler;
 use crate::server::Server;
+use crate::server::UNDECIDED;
 use crate::server::connect;
 use crate::server::meddling;
 use crate::server::nats;
@@ -76,64 +77,6 @@ const REQUEST: Duration = Duration::from_secs(5);
 const MARGIN: Duration = Duration::from_secs(200);
 /// The age at which a session is over.
 const OVER: Duration = Duration::from_secs(330);
-
-/// What is asked of the thread that keeps the time.
-enum Tick {
-    Now(mpsc::Sender<Duration>),
-    Sleep(Duration, oneshot::Sender<()>),
-    Step(Duration),
-}
-
-/// A clock that stands still but for the steps of the test, which alone end
-/// its sleeps.
-#[derive(Clone)]
-struct Stepped {
-    ticks: mpsc::Sender<Tick>,
-}
-
-impl Stepped {
-    fn new() -> Self {
-        let (ticks, asked) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut now = Duration::ZERO;
-            let mut sleeping: Vec<(Duration, oneshot::Sender<()>)> = Vec::new();
-            for tick in asked {
-                match tick {
-                    Tick::Now(reply) => reply.send(now).unwrap(),
-                    Tick::Sleep(limit, woken) => sleeping.push((now + limit, woken)),
-                    Tick::Step(by) => {
-                        now += by;
-                        for (_, woken) in sleeping.extract_if(.., |(until, _)| *until <= now) {
-                            let _nobody_waits = woken.send(());
-                        }
-                    }
-                }
-            }
-        });
-        Self { ticks }
-    }
-
-    fn step(&self, by: Duration) {
-        self.ticks.send(Tick::Step(by)).unwrap();
-    }
-}
-
-impl Binding for Stepped {
-    type Channels = <Tokio as Binding>::Channels;
-    type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-    fn now(&self) -> Duration {
-        let (reply, now) = mpsc::channel();
-        self.ticks.send(Tick::Now(reply)).unwrap();
-        now.recv().unwrap()
-    }
-
-    fn sleep(&self, duration: Duration) -> Self::Sleep {
-        let (wake, woken) = oneshot::channel();
-        self.ticks.send(Tick::Sleep(duration, wake)).unwrap();
-        Box::pin(async move { woken.await.unwrap() })
-    }
-}
 
 /// One silo's directory, asked without a silo around it, on a clock of its
 /// own.
@@ -168,6 +111,8 @@ impl Member {
             .ttl_margin(MARGIN)
             .start_allowance(ALLOWANCE)
             .request_timeout(REQUEST)
+            .resend_every(PAUSE)
+            .resend_for(RESEND_FOR)
             .marker_ttl(Duration::from_secs(600))
             .build();
         let clock = Stepped::new();
@@ -303,6 +248,16 @@ impl Ledger {
         last.is_err_and(|error| error.kind() == LastRawMessageErrorKind::NoMessageFound)
     }
 
+    /// Mark `session` as ended from outside, as another silo does.
+    async fn mark(&self, session: &str) {
+        let mut headers = HeaderMap::new();
+        headers.insert("KV-Operation", "PURGE");
+        let marked = self
+            .jetstream
+            .publish_with_headers(session.to_owned(), headers, Bytes::new());
+        marked.await.unwrap().await.unwrap();
+    }
+
     /// Renew `session` from outside, as a renewal does that lands after its
     /// silo gave up on it. Tells its sequence.
     async fn land(&self, session: &str) -> u64 {
@@ -320,12 +275,6 @@ impl Ledger {
 async fn kept(kept: oneshot::Receiver<()>) {
     let kept = tokio::time::timeout(Duration::from_secs(60), kept).await;
     assert!(matches!(kept, Ok(Ok(()))), "it was never sent");
-}
-
-/// `reply`, which must not wait for the server.
-async fn answered<T>(reply: impl Future<Output = T>) -> T {
-    let reply = tokio::time::timeout(Duration::from_secs(30), reply).await;
-    reply.expect("still waiting for the server")
 }
 
 /// How long the last message of a subject lasts, in seconds.
@@ -780,4 +729,151 @@ async fn lookups_are_cut_at_their_bound_as_a_whole(#[future(awt)] nats: Option<S
     });
     assert_eq!(replied, Err(NoReply));
     assert_eq!(answered(left.renew()).await, Ok(Ok(Term::OPENING)));
+}
+
+/// A request that writes to the directory.
+#[derive(Debug, Clone, Copy)]
+enum Writes {
+    Claim,
+    Release,
+    Renew,
+}
+
+impl Writes {
+    /// Whether what was sent is the write of this request.
+    fn chosen(self) -> fn(&str) -> bool {
+        match self {
+            Self::Claim | Self::Release => |sent| sent.contains(".claim."),
+            Self::Renew => |sent| sent.contains(".session."),
+        }
+    }
+
+    /// Join as `left`, ready to make the request.
+    async fn prepare(self, nats: async_nats::Client) -> Member {
+        let mut left = Member::join(nats, LEFT).await;
+        if matches!(self, Self::Release) {
+            assert_eq!(left.claim("k").await, Ok(Ok(())));
+        }
+        left.clock.step(COALESCE * 2);
+        left
+    }
+
+    async fn make(self, left: &mut Member) -> Result<(), NoReply> {
+        match self {
+            Self::Claim => left.claim("k").await.map(|claimed| claimed.unwrap()),
+            Self::Release => left.release("k").await,
+            Self::Renew => left.renew().await.map(|term| {
+                assert_eq!(term, Ok(Term::OPENING));
+            }),
+        }
+    }
+}
+
+/// A server refuses a write while another one to its subject is undecided,
+/// and does not store it, so it is sent again.
+#[rstest]
+#[tokio::test]
+async fn refused_writes_are_sent_again_until_they_are_decided(
+    #[future(awt)] nats: Option<Server>,
+    #[values(Writes::Claim, Writes::Release, Writes::Renew)] writes: Writes,
+) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut left = Box::pin(writes.prepare(connect(address).await)).await;
+    let mut pauses = left.clock.pauses();
+    for _ in 0..3 {
+        meddler.refuse(UNDECIDED, Fate::Unsent, writes.chosen());
+    }
+    let replied = pauses.through(3, Box::pin(writes.make(&mut left))).await;
+    assert_eq!(replied, Ok(()));
+}
+
+/// The request fails once the while passed, and the session, whose renewal
+/// that may have been, is not taken for lost.
+#[rstest]
+#[tokio::test]
+async fn refused_writes_are_given_up_after_a_while(
+    #[future(awt)] nats: Option<Server>,
+    #[values(Writes::Claim, Writes::Release, Writes::Renew)] writes: Writes,
+) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut left = Box::pin(writes.prepare(connect(address).await)).await;
+    let mut pauses = left.clock.pauses();
+    for _ in 0..=PAUSES {
+        meddler.refuse(UNDECIDED, Fate::Unsent, writes.chosen());
+    }
+    let replied = pauses
+        .through(PAUSES, Box::pin(writes.make(&mut left)))
+        .await;
+    assert_eq!(replied, Err(NoReply));
+    assert_eq!(left.renew().await, Ok(Ok(Term::OPENING)));
+}
+
+/// The write was stored although its writer was told it was not, so sending
+/// it again finds its own.
+#[rstest]
+#[tokio::test]
+async fn refused_writes_that_were_stored_succeed(
+    #[future(awt)] nats: Option<Server>,
+    #[values(Writes::Claim, Writes::Release, Writes::Renew)] writes: Writes,
+) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut left = Box::pin(writes.prepare(connect(address).await)).await;
+    let mut pauses = left.clock.pauses();
+    meddler.refuse(UNDECIDED, Fate::Unanswered, writes.chosen());
+    let replied = pauses.through(1, Box::pin(writes.make(&mut left))).await;
+    assert_eq!(replied, Ok(()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn claims_that_lost_to_an_undecided_write_name_the_holder(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut left = Box::pin(Writes::Claim.prepare(connect(address).await)).await;
+    let mut other = Member::join(server.connect().await, RIGHT).await;
+    let mut pauses = left.clock.pauses();
+    meddler.refuse(UNDECIDED, Fate::Unsent, Writes::Claim.chosen());
+    let (claimed, ()) = answered(async {
+        tokio::join!(Box::pin(left.claim("k")), async {
+            pauses.next().await;
+            assert_eq!(other.claim("k").await, Ok(Ok(())));
+            pauses.end();
+        })
+    })
+    .await;
+    assert_eq!(claimed, Ok(Err(Claimed(RIGHT))));
+}
+
+/// Two claims made after a crash both mark the dead session as ended. The one
+/// whose mark lost must not take the other's for a living session.
+#[rstest]
+#[tokio::test]
+async fn claims_are_granted_when_another_marked_the_dead_session(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let mut dead = Member::join(server.connect().await, LEFT).await;
+    assert_eq!(dead.claim("k").await, Ok(Ok(())));
+    let ledger = Ledger::of(&server).await;
+    let session = ledger.session().await;
+    let (address, meddler) = meddling(&server).await;
+    let mut right = Member::join(connect(address).await, RIGHT).await;
+    // Nothing is left of the session, as where its mark expired.
+    ledger.stream.purge().filter(&session).await.unwrap();
+    let mut pauses = right.clock.pauses();
+    meddler.refuse(UNDECIDED, Fate::Unsent, Writes::Renew.chosen());
+    let (claimed, ()) = answered(async {
+        tokio::join!(right.claim("k"), async {
+            pauses.next().await;
+            ledger.mark(&session).await;
+            pauses.end();
+        })
+    })
+    .await;
+    assert_eq!(claimed, Ok(Ok(())));
 }

@@ -32,10 +32,13 @@ use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::StoreApi;
+use teatro_silo::Binding;
 
 use crate::config::StoreConfig;
 use crate::server::OPERATION;
+use crate::server::decided;
 use crate::server::outdated;
+use crate::timer::Timer;
 use crate::trace;
 use crate::wire::encode;
 
@@ -118,6 +121,9 @@ struct Shared<D> {
     max_key_len: usize,
     max_encoded_len: usize,
     initial_buffer_len: usize,
+    resend_every: Duration,
+    resend_for: Duration,
+    timer: Timer,
 }
 
 /// Grain state in a `JetStream` key-value bucket, handing out the store
@@ -133,6 +139,10 @@ struct Shared<D> {
 /// fingerprint of its interface, which leaves out the version, and its key,
 /// encoded with the codec and written in hex. Reading values written by an
 /// earlier version of the grain is the codec's job.
+///
+/// A save or a clear told of a [`Conflict`] may have met its own write: one
+/// that was stored although its answer said otherwise is sent again, and
+/// refused.
 ///
 /// The [`ETag`] of a grain is the revision of its entry. Revisions grow
 /// across the whole bucket and are never used twice, so a tag never matches
@@ -166,7 +176,8 @@ impl<D> fmt::Debug for NatsStore<D> {
 
 impl<D> NatsStore<D> {
     /// Keep grains in the bucket `settings` name, creating it if missing,
-    /// and encode them and their keys with `codec`.
+    /// and encode them and their keys with `codec`. The store waits on the
+    /// clock of `binding`, the one its silo runs on.
     ///
     /// A bucket created by hand, or by a version of this crate that let
     /// markers stand for good, may not allow message TTLs, and is refused.
@@ -192,11 +203,16 @@ impl<D> NatsStore<D> {
     /// exists and its entries expire or it does not allow message TTLs. A
     /// cluster electing the bucket's leader may fail for a moment: try
     /// again.
-    pub async fn open(
+    pub async fn open<B>(
         jetstream: &JetStream,
+        binding: &B,
         codec: D,
         settings: &StoreConfig,
-    ) -> Result<Self, BucketError> {
+    ) -> Result<Self, BucketError>
+    where
+        B: Binding + Clone + Send + Sync,
+        B::Sleep: Send + 'static,
+    {
         let marker_ttl = whole_seconds(settings.marker_ttl);
         let found = jetstream.get_key_value(settings.bucket.as_ref()).await;
         if outdated(jetstream) {
@@ -233,6 +249,9 @@ impl<D> NatsStore<D> {
                 max_key_len: settings.max_key_len,
                 max_encoded_len: settings.max_encoded_len,
                 initial_buffer_len: settings.initial_buffer_len,
+                resend_every: settings.resend_every,
+                resend_for: settings.resend_for,
+                timer: Timer::new(binding),
             }),
         })
     }
@@ -339,6 +358,12 @@ impl<D> Shared<D> {
         }
     }
 
+    /// Until when the writes made now are sent again while the servers
+    /// refuse them as another one is undecided.
+    fn deadline(&self) -> Duration {
+        self.timer.now() + self.resend_for
+    }
+
     /// Write `value` if the last revision of `entry` is still `expected`,
     /// which is zero for an entry holding nothing.
     async fn write(
@@ -346,8 +371,10 @@ impl<D> Shared<D> {
         entry: &str,
         value: Bytes,
         ETag(expected): ETag,
+        deadline: Duration,
     ) -> Result<Result<ETag, Conflict>, StoreError> {
-        match self.bucket.update(entry, value, expected).await {
+        let update = || self.bucket.update(entry, value.clone(), expected);
+        match decided(&self.timer, deadline, self.resend_every, update).await {
             Ok(revision) => Ok(Ok(ETag(revision))),
             Err(error) if error.kind() == UpdateErrorKind::WrongLastRevision => Ok(Err(Conflict)),
             Err(error) => Err(failed(error)),
@@ -360,15 +387,16 @@ impl<D> Shared<D> {
         value: Bytes,
         expected: Option<ETag>,
     ) -> Result<Result<ETag, Conflict>, StoreError> {
+        let deadline = self.deadline();
         if let Some(expected) = expected {
-            return self.write(entry, value, expected).await;
+            return self.write(entry, value, expected, deadline).await;
         }
-        let created = self.write(entry, value.clone(), ETag(0)).await?;
+        let created = self.write(entry, value.clone(), ETag(0), deadline).await?;
         if created.is_ok() {
             return Ok(created);
         }
         let held = self.read(entry).await?;
-        self.start_over(entry, value, held).await
+        self.start_over(entry, value, held, deadline).await
     }
 
     /// Save a new grain to an entry that was not empty, and then `held` this.
@@ -379,29 +407,30 @@ impl<D> Shared<D> {
         entry: &str,
         value: Bytes,
         held: Held,
+        deadline: Duration,
     ) -> Result<Result<ETag, Conflict>, StoreError> {
         match held {
             Held::Value(..) => return Ok(Err(Conflict)),
             Held::Cleared(marker) => {
-                let replaced = self.write(entry, value.clone(), marker).await?;
+                let replaced = self.write(entry, value.clone(), marker, deadline).await?;
                 if replaced.is_ok() {
                     return Ok(replaced);
                 }
             }
             Held::Nothing => {}
         }
-        self.write(entry, value, ETag(0)).await
+        self.write(entry, value, ETag(0), deadline).await
     }
 
     /// Replace the grain with a marker that expires. It must be a purge:
     /// where a marker of another kind expires, servers write one of their
     /// own, which may erase a grain saved meanwhile.
     async fn clear(&self, entry: &str, expected: ETag) -> Result<Result<(), Conflict>, StoreError> {
-        match self
-            .bucket
-            .purge_expect_revision_with_ttl(entry, expected.0, self.marker_ttl)
-            .await
-        {
+        let purge = || {
+            self.bucket
+                .purge_expect_revision_with_ttl(entry, expected.0, self.marker_ttl)
+        };
+        match decided(&self.timer, self.deadline(), self.resend_every, purge).await {
             Ok(()) => Ok(Ok(())),
             Err(error) if error.kind() == UpdateErrorKind::WrongLastRevision => Ok(Err(Conflict)),
             Err(error) => Err(failed(error)),
@@ -496,6 +525,7 @@ mod tests {
     use teatro::system::ETag;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
+    use teatro_tokio::Tokio;
 
     use super::Held;
     use super::NatsStore;
@@ -513,7 +543,9 @@ mod tests {
 
     async fn shared(server: &Nats) -> Arc<Shared<Postcard>> {
         let jetstream = jetstream::new(server.connect().await);
-        let store = NatsStore::open(&jetstream, Postcard, &StoreConfig::default()).await;
+        let binding = Tokio::current().unwrap();
+        let settings = StoreConfig::default();
+        let store = NatsStore::open(&jetstream, &binding, Postcard, &settings).await;
         store.unwrap().shared
     }
 
@@ -529,7 +561,8 @@ mod tests {
     ) {
         let Some(server) = nats else { return };
         let shared = shared(&server).await;
-        let saved = shared.start_over("grain", "new".into(), held).await;
+        let saved = shared.start_over("grain", "new".into(), held, shared.deadline());
+        let saved = saved.await;
         let tag = saved.unwrap().unwrap();
         let found = shared.read("grain").await.unwrap();
         assert!(matches!(found, Held::Value(value, at) if value == "new" && at == tag));
@@ -548,7 +581,8 @@ mod tests {
         let shared = shared(&server).await;
         let theirs = shared.save("grain", "theirs".into(), None).await;
         let theirs = theirs.unwrap().unwrap();
-        let ours = shared.start_over("grain", "ours".into(), held).await;
+        let ours = shared.start_over("grain", "ours".into(), held, shared.deadline());
+        let ours = ours.await;
         assert_eq!(ours.unwrap(), Err(Conflict));
         let found = shared.read("grain").await.unwrap();
         assert!(matches!(found, Held::Value(value, at) if value == "theirs" && at == theirs));

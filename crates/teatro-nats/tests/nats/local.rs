@@ -269,9 +269,14 @@ async fn edge_with(
     .await
     .unwrap();
     let jetstream = async_nats::jetstream::new(nats.clone());
-    let store = NatsStore::open(&jetstream, Postcard, &StoreConfig::default())
-        .await
-        .unwrap();
+    let store = NatsStore::open(
+        &jetstream,
+        &teatro_tokio::Tokio::current().unwrap(),
+        Postcard,
+        &StoreConfig::default(),
+    )
+    .await
+    .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let tallies = if holder.is_none() {

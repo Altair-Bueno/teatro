@@ -166,9 +166,17 @@ pub(crate) enum Fate {
     Unanswered,
 }
 
+/// The code of a server that refuses a write while another one to its
+/// subject is undecided.
+pub(crate) const UNDECIDED: u32 = 10164;
+
+/// The code of a server that could not store a message.
+const FAILED: u32 = 10008;
+
 /// What a [`Meddler`] does with the answer to a write.
 enum Answer {
-    Fail,
+    Pass,
+    Fail(u32),
     Hold(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
 
@@ -189,10 +197,26 @@ impl Meddler {
     /// Have the next write that `chosen` picks fail. Writers are told of an
     /// error, as nothing then waits for a timeout.
     pub(crate) fn fail(&self, fate: Fate, chosen: fn(&str) -> bool) {
+        self.refuse(FAILED, fate, chosen);
+    }
+
+    /// [`fail`](Self::fail) with the error code of a `JetStream` server.
+    /// Each call takes one more of the writes that `chosen` picks, in turn.
+    pub(crate) fn refuse(&self, code: u32, fate: Fate, chosen: fn(&str) -> bool) {
+        self.ask(chosen, fate == Fate::Unanswered, Answer::Fail(code));
+    }
+
+    /// Leave the next write that `chosen` picks as it is, for what is asked
+    /// after this to take a later one.
+    pub(crate) fn pass(&self, chosen: fn(&str) -> bool) {
+        self.ask(chosen, true, Answer::Pass);
+    }
+
+    fn ask(&self, chosen: fn(&str) -> bool, sent: bool, answer: Answer) {
         let asked = self.asks.send(Meddling {
             chosen,
-            sent: fate == Fate::Unanswered,
-            answer: Answer::Fail,
+            sent,
+            answer,
         });
         assert!(asked.is_ok(), "the connection ended");
     }
@@ -202,20 +226,67 @@ impl Meddler {
     pub(crate) fn hold(&self, chosen: fn(&str) -> bool) -> Withheld {
         let (keeps, kept) = oneshot::channel();
         let (pass, passed) = oneshot::channel();
-        let asked = self.asks.send(Meddling {
-            chosen,
-            sent: true,
-            answer: Answer::Hold(keeps, passed),
-        });
-        assert!(asked.is_ok(), "the connection ended");
+        self.ask(chosen, true, Answer::Hold(keeps, passed));
         Withheld { kept, pass }
     }
 }
 
-/// The answer of a server that could not store a message.
-fn failure(inbox: &str, subscription: &str) -> Vec<u8> {
-    let error = r#"{"error":{"code":503,"err_code":10008,"description":"meddled with"}}"#;
+/// The answer of a server that did not store a message, with error `code`.
+fn failure(inbox: &str, subscription: &str, code: u32) -> Vec<u8> {
+    let error =
+        format!(r#"{{"error":{{"code":503,"err_code":{code},"description":"meddled with"}}}}"#);
     format!("MSG {inbox} {subscription} {}\r\n{error}\r\n", error.len()).into_bytes()
+}
+
+/// Pass what the server says on to the client, meddling with what answers
+/// the messages `expected` names.
+async fn answering(
+    from_server: impl AsyncRead + Unpin,
+    mut expected: mpsc::UnboundedReceiver<(String, Answer)>,
+    answers: mpsc::UnboundedSender<Vec<u8>>,
+) {
+    let mut from_server = BufReader::new(from_server);
+    let mut awaited = None;
+    let mut holding: Option<(String, mpsc::UnboundedSender<Vec<u8>>)> = None;
+    while let Some(mut message) = command(&mut from_server).await {
+        while let Ok(next) = expected.try_recv() {
+            awaited = Some(next);
+        }
+        let line = String::from_utf8_lossy(&message).into_owned();
+        let mut words = line.split_whitespace().skip(1);
+        let (subject, subscription) = (words.next(), words.next());
+        if let Some((inbox, held)) = &holding
+            && subject == Some(inbox.as_str())
+        {
+            let _client_gone = held.send(message);
+            continue;
+        }
+        let answers_it = |(inbox, _): &mut (String, _)| subject == Some(inbox.as_str());
+        match awaited.take_if(answers_it) {
+            Some((inbox, Answer::Fail(code))) => {
+                message = failure(&inbox, subscription.unwrap(), code);
+            }
+            Some((inbox, Answer::Hold(keeps, passed))) => {
+                let (held, mut back) = mpsc::unbounded_channel();
+                let _taken = held.send(message);
+                holding = Some((inbox, held));
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let _test_gone = keeps.send(());
+                    if passed.await.is_ok() {
+                        while let Some(message) = back.recv().await {
+                            let _client_gone = answers.send(message);
+                        }
+                    }
+                });
+                continue;
+            }
+            Some((_, Answer::Pass)) | None => {}
+        }
+        if answers.send(message).is_err() {
+            return;
+        }
+    }
 }
 
 /// A way to `server` for one connection whose writes can be meddled with.
@@ -237,52 +308,9 @@ pub(crate) async fn meddling(server: &Server) -> (String, Meddler) {
                 }
             }
         });
-        let (expects, mut expected) = mpsc::unbounded_channel::<(String, Answer)>();
+        let (expects, expected) = mpsc::unbounded_channel::<(String, Answer)>();
         let answers = sender.clone();
-        tokio::spawn(async move {
-            let mut from_server = BufReader::new(from_server);
-            let mut awaited = None;
-            let mut holding: Option<(String, mpsc::UnboundedSender<Vec<u8>>)> = None;
-            while let Some(mut message) = command(&mut from_server).await {
-                while let Ok(next) = expected.try_recv() {
-                    awaited = Some(next);
-                }
-                let line = String::from_utf8_lossy(&message).into_owned();
-                let mut words = line.split_whitespace().skip(1);
-                let (subject, subscription) = (words.next(), words.next());
-                if let Some((inbox, held)) = &holding
-                    && subject == Some(inbox.as_str())
-                {
-                    let _client_gone = held.send(message);
-                    continue;
-                }
-                let answers_it = |(inbox, _): &mut (String, _)| subject == Some(inbox.as_str());
-                match awaited.take_if(answers_it) {
-                    Some((inbox, Answer::Fail)) => {
-                        message = failure(&inbox, subscription.unwrap());
-                    }
-                    Some((inbox, Answer::Hold(keeps, passed))) => {
-                        let (held, mut back) = mpsc::unbounded_channel();
-                        let _taken = held.send(message);
-                        holding = Some((inbox, held));
-                        let answers = answers.clone();
-                        tokio::spawn(async move {
-                            let _test_gone = keeps.send(());
-                            if passed.await.is_ok() {
-                                while let Some(message) = back.recv().await {
-                                    let _client_gone = answers.send(message);
-                                }
-                            }
-                        });
-                        continue;
-                    }
-                    None => {}
-                }
-                if answers.send(message).is_err() {
-                    return;
-                }
-            }
-        });
+        tokio::spawn(answering(from_server, expected, answers));
         let mut from_client = BufReader::new(from_client);
         let mut inboxes = Vec::new();
         let mut next = None;
@@ -295,15 +323,20 @@ pub(crate) async fn meddling(server: &Server) -> (String, Meddler) {
             }
             next = next.or_else(|| asked.try_recv().ok());
             let meddles = |next: &Meddling| match next.answer {
-                Answer::Fail => text.starts_with("HPUB "),
+                Answer::Pass | Answer::Fail(_) => text.starts_with("HPUB "),
                 Answer::Hold(..) => text.starts_with("HPUB ") || text.starts_with("PUB "),
             };
             if let Some(meddled) = next.take_if(|next| meddles(next) && (next.chosen)(&text)) {
                 let inbox = words.get(2).copied().unwrap();
-                if !meddled.sent {
+                if let Meddling {
+                    sent: false,
+                    answer: Answer::Fail(code),
+                    ..
+                } = meddled
+                {
                     let subscribed = |(to, _): &&(String, _)| inbox.starts_with(to.as_str());
                     let (_, subscription) = inboxes.iter().rfind(subscribed).unwrap();
-                    let _client_gone = sender.send(failure(inbox, subscription));
+                    let _client_gone = sender.send(failure(inbox, subscription, code));
                     continue;
                 }
                 let _server_gone = expects.send((inbox.to_owned(), meddled.answer));
