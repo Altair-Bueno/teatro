@@ -1154,6 +1154,29 @@ pub async fn drains_past_their_window_keep_the_claims_of_running_turns<H: Harnes
     assert_eq!(count(right, RETIRED).await, Ok(0));
 }
 
+/// A drain whose window passes while a turn runs withdraws what its silo
+/// advertises, long before the lease that it leaves behind ends: the directory
+/// tells of a drain no more once that is over.
+pub async fn drains_past_their_window_withdraw_what_they_advertise<H: Harness>(
+    binding: H::Binding,
+) {
+    let (lease, renew_every) = LONG_LEASE;
+    let ((left, silo, running), (mut entering, _release)) =
+        leased_cluster::<H>(&binding, lease, renew_every).await;
+    let left = Client::new(left);
+    let _held = held_turn(&binding, Client::new(silo), &mut entering).await;
+    let counters = Fingerprint::interface::<CounterApi>();
+    let before = directory(left, Advertises(RIGHT, counters)).await;
+    assert_eq!(before, Ok(Some(Hosting::Open)));
+    let drained = running.drain(OUTLASTED).await;
+    assert!(drained.cut_short, "the drain ended {drained:?}");
+    let withdrawn = eventually(&binding, || async {
+        directory(left, Advertises(RIGHT, counters)).await == Ok(None)
+    })
+    .await;
+    assert!(withdrawn, "the directory still tells of the drain");
+}
+
 /// Another silo gets the grain of a turn that outlasted a drain once the
 /// drained silo's claims lapsed, and a caller there waits for that. The turn
 /// gets no reply when it ends after that, as the grain's next activation does

@@ -11411,7 +11411,10 @@ pub async fn silos_whose_lease_lapsed_are_found_again_at_once<H: Harness>(bindin
 }
 
 /// A drain waits until the silo tried once to tell the directory of it, and
-/// not for another try when that goes unanswered.
+/// not for another try when that goes unanswered. The suite's directory then
+/// answers nothing that writes either, so the drain waits a response timeout
+/// each, one after the other: for its word, for the pinned directory to finish
+/// anything, and for the answer to its leaving.
 pub async fn drains_return_while_the_word_of_them_hangs<H: Harness>(binding: H::Binding) {
     let renew_every = RESPONSE_TIMEOUT / 50;
     let ((left, _right, running), _gated) =
@@ -11421,11 +11424,17 @@ pub async fn drains_return_while_the_word_of_them_hangs<H: Harness>(binding: H::
         directory(left, HangFrom(RIGHT, Asked::Draining)).await,
         Ok(())
     );
+    let started = binding.now();
     let drain = pin!(running.drain(DrainConfig::default()));
     let limit = pin!(binding.sleep(RESPONSE_TIMEOUT * 5));
     assert!(
         matches!(select(drain, limit).await, Either::Left(_)),
         "the drain waited for every answer"
+    );
+    let took = binding.now().saturating_sub(started);
+    assert!(
+        took >= RESPONSE_TIMEOUT * 3,
+        "the drain took {took:?}, and did not wait for its word"
     );
     assert!(matches!(directory(left, Unanswered(RIGHT)).await, Ok(hung) if hung > 0));
 }
@@ -15696,6 +15705,7 @@ macro_rules! conformance_tests {
             outcomes_wait_behind_no_request_in_flight,
             drains_wait_for_outcomes_of_the_last_turns_of_pinned_grains,
             drains_past_their_window_keep_the_claims_of_running_turns,
+            drains_past_their_window_withdraw_what_they_advertise,
             grains_whose_turn_outlasts_a_drain_move_once_their_claim_lapsed,
             drains_past_their_window_fence_without_their_directory,
             drains_after_one_that_a_turn_outlasted_wait_for_it,
