@@ -261,6 +261,7 @@ pub mod elsewhere;
 pub mod executor;
 pub mod firings;
 pub mod full;
+pub mod held_back;
 pub mod losses;
 pub mod panics;
 pub mod queues;
@@ -1575,12 +1576,19 @@ enum TickLayout {
     /// Every silo hosts every tick grain, but no fanout knows
     /// [`TickCounters`].
     SubscribersUnknown,
+    /// [`RIGHT`] alone hosts streams and [`TickCounters`], which its fanout
+    /// does not know.
+    SubscribersUnknownRight,
 }
 
 impl TickLayout {
     /// Whether silo `me` hosts streams.
     fn streams(self, me: KitPeer) -> bool {
-        matches!(self, Self::Everywhere | Self::SubscribersUnknown) || me == LEFT
+        match self {
+            Self::Everywhere | Self::SubscribersUnknown => true,
+            Self::SubscribersRight | Self::SubscribersUnknownLeft => me == LEFT,
+            Self::SubscribersUnknownRight => me == RIGHT,
+        }
     }
 
     /// Whether silo `me` hosts [`TickCounters`].
@@ -1601,7 +1609,7 @@ impl<B: Binding + SpawnLocal> TickHosts<B> {
         let unknown = match layout {
             TickLayout::Everywhere | TickLayout::SubscribersRight => false,
             TickLayout::SubscribersUnknownLeft => me == LEFT,
-            TickLayout::SubscribersUnknown => true,
+            TickLayout::SubscribersUnknown | TickLayout::SubscribersUnknownRight => true,
         };
         let fanout = if unknown {
             fanout
@@ -5665,12 +5673,16 @@ pub const REFUSED: u32 = 95;
 /// them rather than a counter.
 pub const FENCED: u32 = 94;
 
+/// The tally of each silo that counts the messages it gave up because no
+/// silo hosted their grain for a drain in time, kept as [`FENCED`] is.
+pub const LOST_TO_DRAIN: u32 = 93;
+
 /// Count every frame dropped for having been forwarded too often in counter
 /// [`LOST`], for failing to decode in [`UNDECODABLE`], for an interface the
 /// silo does not serve in [`UNSERVED`], for never reaching the silo
 /// holding its grain in [`NEVER_RECEIVED`], and for finding no room in its
 /// grain in [`REFUSED`]; tally every message given up for a fence in
-/// [`FENCED`].
+/// [`FENCED`], and for a drain in [`LOST_TO_DRAIN`].
 fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undeliverable<KitPeer>) {
     let tally = match undeliverable.loss {
         Loss::Forwarded => LOST,
@@ -5679,15 +5691,8 @@ fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undelive
         Loss::Lost => NEVER_RECEIVED,
         Loss::Refused => REFUSED,
         Loss::Unreachable | Loss::Held => return,
-        Loss::Fenced => {
-            let tallied: LocalTask = Box::pin(async move {
-                let _uncounted = Client::new(silo)
-                    .post_local(&GrainId::<TallyApi>::new(FENCED), Bump)
-                    .await;
-            });
-            let _refused = silo.binding().spawn_local(tallied);
-            return;
-        }
+        Loss::Fenced => return tallied(silo, FENCED),
+        Loss::Drained => return tallied(silo, LOST_TO_DRAIN),
     };
     let counted: LocalTask = Box::pin(async move {
         let _uncounted = Client::new(silo)
@@ -5695,6 +5700,16 @@ fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undelive
             .await;
     });
     let _refused = silo.binding().spawn_local(counted);
+}
+
+/// Count one more in `tally` of `silo`.
+fn tallied<B: Binding + SpawnLocal>(silo: &'static Kit<B>, tally: u32) {
+    let tallied: LocalTask = Box::pin(async move {
+        let _uncounted = Client::new(silo)
+            .post_local(&GrainId::<TallyApi>::new(tally), Bump)
+            .await;
+    });
+    let _refused = silo.binding().spawn_local(tallied);
 }
 
 /// The suite's two-silo cluster on `binding`, started: [`LEFT`] and
@@ -15654,6 +15669,13 @@ macro_rules! conformance_tests {
             calls_that_waited_for_a_link_say_what_is_left_of_their_time_to_live,
             items_no_task_can_hand_to_unknown_subscribers_are_reported_refused,
         );
+        $crate::conformance_tests!(@held_back $harness;
+            posts_peers_decline_are_reported_by_the_last_answer,
+            messages_sent_on_are_reported_by_the_last_answer,
+            outcomes_peers_decline_are_reported_by_the_last_answer,
+            items_for_unknown_types_wait_out_a_fence_of_their_silo,
+            items_for_unknown_types_wait_out_a_drain_of_their_last_host,
+        );
         $crate::conformance_tests!(@queues $harness;
             calls_to_a_full_grain_elsewhere_are_served_once_it_has_room,
             calls_shorter_than_the_margin_are_served_once_there_is_room,
@@ -15944,6 +15966,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::full::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@held_back $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::held_back::$scenario::<$harness>,
                 );
             }
         )*

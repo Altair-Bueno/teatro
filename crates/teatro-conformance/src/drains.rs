@@ -83,6 +83,7 @@ use super::KitInbox;
 use super::KitReceipt;
 use super::LEFT;
 use super::LOOKED_UP;
+use super::LOST_TO_DRAIN;
 use super::LastReport;
 use super::Listen;
 use super::Note;
@@ -100,6 +101,8 @@ use super::Sought;
 use super::SpawnGate;
 use super::THIRD;
 use super::TIGHT_SPAWNER;
+use super::Tallied;
+use super::TallyApi;
 use super::Tight;
 use super::Total;
 use super::Tuning;
@@ -1295,14 +1298,20 @@ async fn sent_to_the_last_host<H: Harness, T>(
 }
 
 /// A drain that gives up a one-way message taken in for a retiring
-/// activation, as no other silo hosts its grain, says that it was cut short.
+/// activation, as no other silo hosts its grain, says that it was cut short,
+/// and the message is reported for the drain.
 pub async fn drains_are_cut_short_by_messages_no_silo_takes<H: Harness>(binding: H::Binding) {
-    let (drained, posted) = sent_to_the_last_host::<H, _>(binding, async |client, grain| {
-        client.post_local(&grain, Add(1)).await.is_ok()
-    })
-    .await;
+    let (drained, (posted, client)) =
+        sent_to_the_last_host::<H, _>(binding.clone(), async |client, grain| {
+            (client.post_local(&grain, Add(1)).await.is_ok(), client)
+        })
+        .await;
     assert!(posted, "the one-way message was refused at once");
     assert_eq!(drained, cut_short(0));
+    let reported = eventually(&binding, || async {
+        ask::<_, TallyApi, _>(client, LOST_TO_DRAIN, Tallied).await == Ok(1)
+    });
+    assert!(reported.await, "the message was not reported for the drain");
 }
 
 /// A drain that gives up a call taken in for a retiring activation, as no

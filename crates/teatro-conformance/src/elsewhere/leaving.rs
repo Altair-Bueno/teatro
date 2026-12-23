@@ -267,12 +267,7 @@ pub async fn one_way_messages_after_a_drain_are_reported_at_their_deadline<H: Ha
             none.client.post_local(&GrainId::<Api>::new(HERE), Hurry(1)).await.is_ok()
         });
         assert!(posted, "{hosting:?}");
-        // As the silo waits to try again, or asks where the grain lives.
-        let loss = yard.loss().await;
-        assert!(
-            matches!(loss, Loss::Fenced | Loss::Unserved),
-            "{hosting:?}: {loss:?}"
-        );
+        assert_eq!(yard.loss().await, Loss::Drained, "{hosting:?}");
         let waited = binding.now().saturating_sub(sent_at);
         assert!(waited >= HURRY, "{hosting:?}: given up after {waited:?}");
         assert!(yard.stays_quiet().await, "{hosting:?}");
@@ -487,7 +482,7 @@ pub async fn messages_sent_on_are_tried_until_their_deadline<H: Harness>(binding
     let sent_at = binding.now();
     let to = GrainId::<ShelfApi>::new(ASTRAY);
     assert!(none.client.post_local(&to, Hurry(2)).await.is_ok());
-    assert_eq!(yard.loss().await, Loss::Fenced);
+    assert_eq!(yard.loss().await, Loss::Drained);
     let waited = binding.now().saturating_sub(sent_at);
     assert!(waited >= HURRY, "given up after {waited:?}");
     assert!(yard.stays_quiet().await);

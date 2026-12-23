@@ -382,7 +382,7 @@ async fn senders_to_a_pinned_grain_hear_of_all_a_drain_costs() {
             }
             lost = pair.other.losses.next() => {
                 assert_eq!(lost.header.kind, Kind::Send);
-                assert!(matches!(lost.loss, Loss::Fenced | Loss::Unserved), "{lost:?}");
+                assert_eq!(lost.loss, Loss::Drained, "{lost:?}");
                 refused += 1;
             }
         }
