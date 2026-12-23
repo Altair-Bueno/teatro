@@ -213,6 +213,10 @@ impl Binding for Timed {
         }
     }
 
+    fn since_epoch(&self) -> Option<Duration> {
+        self.tokio.since_epoch()
+    }
+
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         let Some(waits) = &self.still else {
             return Box::pin(self.tokio.sleep(duration));

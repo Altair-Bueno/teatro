@@ -438,6 +438,10 @@ impl Binding for Lagging {
         self.0.now()
     }
 
+    fn since_epoch(&self) -> Option<Duration> {
+        self.0.since_epoch()
+    }
+
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         self.0.sleep(duration + Duration::from_secs(1))
     }

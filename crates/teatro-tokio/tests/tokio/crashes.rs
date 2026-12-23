@@ -374,6 +374,10 @@ impl Binding for Dropping {
         self.tokio.now()
     }
 
+    fn since_epoch(&self) -> Option<Duration> {
+        self.tokio.since_epoch()
+    }
+
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         self.tokio.sleep(duration)
     }
