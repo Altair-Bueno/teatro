@@ -428,8 +428,9 @@ impl Lease {
         Ok(())
     }
 
-    /// Revoke the lease `id`, repeating it as `repeat` allows: only one that
-    /// nobody is granted again may be revoked twice.
+    /// Revoke the lease `id`, repeating it as `repeat` allows. A lease
+    /// revoked twice may, between the two, be granted again to its silo,
+    /// which the second then lapses once more.
     async fn revoke(&self, repeat: Repeat, id: i64) -> Result<(), Error> {
         self.members
             .ask(
@@ -438,6 +439,19 @@ impl Lease {
             )
             .await?;
         Ok(())
+    }
+
+    /// Revoke the lease `id`, repeating it when no answer came. One already
+    /// gone counts as revoked, as it does when an earlier try revoked it.
+    async fn end(&self, id: i64) -> Result<(), Error> {
+        match self.revoke(Repeat::Unanswered, id).await {
+            Err(Error::Etcd(etcd_client::Error::GRpcStatus(status)))
+                if status.message().ends_with(LEASE_GONE) =>
+            {
+                Ok(())
+            }
+            revoked => revoked,
+        }
     }
 
     /// Keep the lease alive once, and report whether it still existed. It
@@ -872,15 +886,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         for leave in &self.leaving {
             let _watch_gone = leave.send(());
         }
-        match self.lease.revoke(Repeat::Unanswered, self.lease.id).await {
-            Ok(()) => Ok(()),
-            Err(Error::Etcd(etcd_client::Error::GRpcStatus(status)))
-                if status.message().ends_with(LEASE_GONE) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        self.lease.end(self.lease.id).await
     }
 
     /// Keep the silo's lease alive, or grant it again if it ended, and name
@@ -1033,9 +1039,16 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
 
 impl Lease {
     /// Revoke the lease of an earlier incarnation known by the same name,
-    /// so its claims and advertisements go with it. Revoking is not repeated
-    /// once sent, as that incarnation may still run and be granted the same
-    /// id again.
+    /// so its claims and advertisements go with it.
+    ///
+    /// Revoking is repeated when no answer came, so that a member that hangs
+    /// does not leave the lease, and this silo refused. That incarnation may
+    /// still run and be granted the same id again, and a late copy then ends
+    /// that lease too. That is one more lapse, which the silo learns of and
+    /// fences for as for the first, and which a revoke sent once causes as
+    /// well when it arrives late. No other silo is granted that id, and the
+    /// key is read only once, so no lease of a silo that took the name since
+    /// is ended.
     async fn supersede(&self) -> Result<(), Error> {
         let found = self.members.get(self.presence.clone(), None).await?;
         let found = found.kvs().first();
@@ -1043,7 +1056,7 @@ impl Lease {
             return Ok(());
         };
         if peer != self.me.as_slice() {
-            let _revoked_or_gone = self.revoke(Repeat::Unsent, id).await;
+            self.end(id).await?;
         }
         Ok(())
     }

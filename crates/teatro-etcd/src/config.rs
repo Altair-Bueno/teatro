@@ -65,8 +65,9 @@ pub struct EtcdConfig {
     /// whatever it is, a limited number of times. One that was sent but got
     /// no answer may have been carried out, and is tried again only when
     /// doing it twice, or late, does no harm: lookups, renewals of the lease
-    /// and of advertisements etcd still holds, opening watches, and taking
-    /// or giving up the lease as the silo joins or leaves. When none has
+    /// and of advertisements etcd still holds, opening watches, taking
+    /// or giving up the lease as the silo joins or leaves, and revoking that
+    /// of an earlier incarnation of the same name. When none has
     /// answered for this time divided by one more than the number of
     /// endpoints, 1.25 seconds with three, such a request also goes to the
     /// next endpoint, over a new connection, and the first answer counts. So

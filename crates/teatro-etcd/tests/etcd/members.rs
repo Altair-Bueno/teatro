@@ -11,6 +11,7 @@ use core::time::Duration;
 use rstest::rstest;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
+use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Eligible;
 use teatro::system::Presence;
@@ -22,6 +23,8 @@ use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::etcd;
+use teatro_silo::ClusterConfig;
+use teatro_tokio::Tokio;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -151,6 +154,39 @@ async fn a_member_that_hangs_fails_no_request_that_may_be_repeated(
     warm_up(&mut stage).await;
     tell.send(stuck).unwrap();
     assert_answered_until_dropped(&mut stage, &mut holds, 1).await;
+}
+
+/// A silo that starts again under its name ends the lease of its earlier
+/// incarnation first. When the member that hangs swallows that request, the
+/// other one is asked, so the earlier incarnation is not taken for another
+/// silo. About half the requests go to the member that hangs.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_silo_connects_past_a_member_that_hangs(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
+    let Some(server) = etcd else { return };
+    let (tell, _holds, address) = gated(server.endpoint()).await;
+    let named = ClusterConfig::builder().name("silo").build();
+    let connect = async |me: u8, settings: &EtcdConfig| {
+        Box::pin(Etcd::connect(
+            &me,
+            &Tokio::current().unwrap(),
+            Postcard,
+            teatro_tokio::seed().unwrap(),
+            &named,
+            settings,
+        ))
+        .await
+    };
+    let healthy = server.endpoint().to_owned();
+    connect(0, &config(vec![healthy.clone()])).await.unwrap();
+    tell.send(Gate::Silent).unwrap();
+    let settings = config(vec![healthy, format!("http://{address}")]);
+    for me in 1..=8 {
+        let connected = connect(me, &settings).await;
+        assert!(connected.is_ok(), "incarnation {me}: {connected:?}");
+    }
 }
 
 /// A member whose TLS handshake never ends fails a connection each time
