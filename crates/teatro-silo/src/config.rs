@@ -195,9 +195,12 @@ pub struct FiringConfig {
     pub ack_wait: Duration,
     /// How many times a one-shot timer's firing is delivered before the
     /// reminder grain gives it up, drops the timer, and [the silo
-    /// hears](crate::Silo::undelivered) of the firing as a one-way message
-    /// lost for [`Loss::Refused`](teatro::system::Loss::Refused). Finding the grain's
-    /// mailbox full counts as one. A firing whose outcome did not come in
+    /// hears](crate::Silo::undelivered) of the firing as a one-way message:
+    /// as [`Loss::Refused`](teatro::system::Loss::Refused) if none of its
+    /// firings can have run, and as [`Loss::Lost`](teatro::system::Loss::Lost)
+    /// otherwise. Finding the grain's
+    /// mailbox full counts as one, and finding that the silo cannot decode the
+    /// message does not. A firing whose outcome did not come in
     /// time counts as not delivered, and may still arrive, even once given
     /// up. In a store that outlives the silo, each is counted there before it
     /// leaves, at the price of a save, so that a firing that ends its silo is

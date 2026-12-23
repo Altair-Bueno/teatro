@@ -10533,8 +10533,8 @@ pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
 
 /// Arm on [`LEFT`] a one-shot timer of counter `key` delivering [`Fail`],
 /// whose turn always fails, with two attempts, and check that the reminder
-/// grain gives it up and reports it, so that each attempt was a turn that
-/// failed rather than a message taken into the counter's mailbox.
+/// grain gives it up and reports it as lost, so that each attempt was a turn
+/// that failed rather than a message taken into the counter's mailbox.
 async fn failing_firing_is_given_up<H: Harness>(
     binding: H::Binding,
     roles: (Role, Role),
@@ -10557,16 +10557,16 @@ async fn failing_firing_is_given_up<H: Harness>(
     if roles.0 == Role::Remote {
         advertised(&binding, left).await;
     }
-    let refused = count(left, REFUSED).await.unwrap_or(0);
+    let lost = count(left, NEVER_RECEIVED).await.unwrap_or(0);
     let failing = Start::new(TIMER_PERIOD, None, Counter::mail(Fail));
     time(left, key, "once", failing).await;
     assert!(
         eventually(&binding, || async {
-            count(left, REFUSED).await == Ok(refused + 1)
+            count(left, NEVER_RECEIVED).await == Ok(lost + 1)
         })
         .await,
         "the firing whose turn failed was not delivered again and given up: {:?}",
-        count(left, REFUSED).await
+        count(left, NEVER_RECEIVED).await
     );
     reminders_gone(&binding, left, key).await;
 }
@@ -15498,6 +15498,8 @@ macro_rules! conformance_tests {
             firings_whose_turn_outlasts_the_response_timeout_run_once,
             firings_that_may_still_run_are_not_repeated_before_the_ack_wait,
             firings_nobody_hears_of_are_repeated_after_the_ack_wait,
+            messages_a_silo_cannot_decode_wait_for_one_that_can,
+            timers_given_up_are_reported_by_silos_that_cannot_decode_them,
         );
         $crate::conformance_tests!(@refusals $harness;
             requests_behind_a_refused_save_run_once,
