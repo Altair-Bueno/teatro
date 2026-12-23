@@ -1591,7 +1591,7 @@ where
 }
 
 macro_rules! dispatch {
-    ($handle:ident, $task:ty, $delivery:ident, [$($send:tt)*], [$($bounds:tt)*], [$($mail:tt)*]) => {
+    ($handle:ident, $task:ty, $delivery:ident, [$($send:tt)*], [$($bounds:tt)*], [$($key:tt)*], [$($mail:tt)*]) => {
         /// `future` as a task of this flavor.
         fn boxed<W: Future<Output = ()> $($send)* + 'static>(future: core::pin::Pin<Box<W>>) -> $task {
             future
@@ -1603,9 +1603,8 @@ macro_rules! dispatch {
         /// to end, so room comes once it read the tasks queued before; no
         /// activator holds it up. `task` is dropped only when the spawner
         /// or the executor is gone.
-        async fn spawn_waiting<I, S>(silo: &'static S, task: $task)
+        async fn spawn_waiting<S>(silo: &'static S, task: $task)
         where
-            I: GrainInterface,
             S: Route<SpawnApi<$task>>,
             $($bounds)*
         {
@@ -1632,9 +1631,8 @@ macro_rules! dispatch {
         /// Send `msg` to the directory, waiting for room in its mailbox,
         /// and hand back where its reply comes: [`NoReply`] when it did not
         /// take `msg`.
-        async fn to_directory<I, S, M>(silo: &'static S, msg: M) -> crate::host::ReplyReceiver<S>
+        async fn to_directory<S, M>(silo: &'static S, msg: M) -> crate::host::ReplyReceiver<S>
         where
-            I: GrainInterface,
             S: Route<SpawnApi<$task>>,
             M: Message $($send)*,
             <teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request: From<M>,
@@ -1669,13 +1667,14 @@ macro_rules! dispatch {
             Q: 'static,
             S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             $($bounds)*
+            $($key)*
             $($mail)*
         {
             let mut settlement = settle(silo, answered(ChannelsOf::<S>::recv(&mut answer).await));
             if settlement == Settlement::Nowhere
                 && let Some(drains) = drains
             {
-                let mut answer = to_directory::<I, S, _>(silo, drains).await;
+                let mut answer = to_directory::<S, _>(silo, drains).await;
                 settlement = draining::<S>(answered(ChannelsOf::<S>::recv(&mut answer).await));
             }
             let settled = Settled::<I, S> { key, settlement, question };
@@ -1717,14 +1716,15 @@ macro_rules! dispatch {
             M: Message $($send)*,
             <teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request: From<M>,
             $($bounds)*
+            $($key)*
             $($mail)*
         {
             if silo.network().is_none() {
                 return;
             }
-            let answer = to_directory::<I, S, M>(silo, msg).await;
+            let answer = to_directory::<S, M>(silo, msg).await;
             let settling = settle_answer::<I, S, Q>(silo, key, answer, settle, (question, drains));
-            spawn_waiting::<I, S>(silo, boxed(Box::pin(settling))).await;
+            spawn_waiting::<S>(silo, boxed(Box::pin(settling))).await;
         }
 
         /// Tell the directory this silo no longer holds `key` under any claim
@@ -1742,6 +1742,7 @@ macro_rules! dispatch {
             S: Route<SpawnApi<$task>>,
             CodecOf<S>: Encode<I::Key>,
             $($bounds)*
+            $($key)*
         {
             let Some(key) = encoded_key::<I, S>(silo, &key) else {
                 return;
@@ -1780,18 +1781,19 @@ macro_rules! dispatch {
             Q: 'static,
             S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             $($bounds)*
+            $($key)*
             $($mail)*
         {
             let interface = Fingerprint::interface::<I>();
             let locate = lookup::<I, S>(encoded.clone());
             let msg = Release { interface, key: encoded, number: claim };
-            let mut released = to_directory::<I, S, _>(silo, msg).await;
+            let mut released = to_directory::<S, _>(silo, msg).await;
             let handing = async move {
                 let _answered = ChannelsOf::<S>::recv(&mut released).await;
-                let answer = to_directory::<I, S, _>(silo, locate).await;
+                let answer = to_directory::<S, _>(silo, locate).await;
                 settle_answer::<I, S, Q>(silo, key, answer, located::<S>, (question, None)).await;
             };
-            spawn_waiting::<I, S>(silo, boxed(Box::pin(handing))).await;
+            spawn_waiting::<S>(silo, boxed(Box::pin(handing))).await;
         }
 
         /// Await `work`, fencing every activation as soon as a fence
@@ -1808,6 +1810,7 @@ macro_rules! dispatch {
             S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             W: Future $($send)* + 'a,
             $($bounds)*
+            $($key)*
             $($mail)*
         {
             async move {
@@ -1841,9 +1844,8 @@ macro_rules! dispatch {
 
         /// Have the activations that still hand requests on hold each drain
         /// of `asking`.
-        async fn ask_to_hold<I, S>(silo: &'static S, asking: Holds<S>)
+        async fn ask_to_hold<S>(silo: &'static S, asking: Holds<S>)
         where
-            I: GrainInterface,
             S: Route<SpawnApi<$task>>,
             $($bounds)*
         {
@@ -1864,6 +1866,7 @@ macro_rules! dispatch {
             S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
             CodecOf<S>: Encode<I::Key>,
             $($bounds)*
+            $($key)*
             $($mail)*
         {
             for mut inbox in this.abandoned.drain(..) {
@@ -1961,7 +1964,7 @@ macro_rules! dispatch {
                     }
                 }
                 let asking = core::mem::take(&mut this.asking);
-                let ((), _fenced) = fencing(this, silo, ask_to_hold::<I, S>(silo, asking)).await;
+                let ((), _fenced) = fencing(this, silo, ask_to_hold::<S>(silo, asking)).await;
                 this.settle_drain();
                 Ok(())
             }
@@ -1976,6 +1979,7 @@ macro_rules! dispatch {
             M: Message<Reply = ()>,
             Self: Decide<M, I, S, Q>,
             $($bounds)*
+            $($key)*
             $($mail)*
         {
             fn handle(
@@ -2048,7 +2052,7 @@ mod local_flavor {
     use super::lookup_draining;
     use crate::binding::Channels as _;
 
-    dispatch!(LocalHandle, LocalTask, local, [], [I::Key: Send,], []);
+    dispatch!(LocalHandle, LocalTask, local, [], [], [], []);
 }
 
 mod shared_flavor {
@@ -2113,7 +2117,6 @@ mod shared_flavor {
         [+ Send],
         [
             S: Sync,
-            I::Key: Send,
             Done<S>: Send,
             crate::host::Stop<S>: Send,
             Stopper<S>: Send,
@@ -2134,6 +2137,7 @@ mod shared_flavor {
             Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
             Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         ],
+        [I::Key: Send,],
         [
             Activator<I, S, SendTask, Q>: Send + Sync,
             <ActivatorApi<I, S, Q> as GrainInterface>::Request: Send,
