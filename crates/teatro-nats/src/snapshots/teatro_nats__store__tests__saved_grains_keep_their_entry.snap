@@ -1,6 +1,6 @@
 ---
-source: crates/teatro-nats/tests/nats/store.rs
-expression: entries(&server).await
+source: crates/teatro-nats/src/store.rs
+expression: "kept(&server, 300, false).await"
 ---
 $KV.teatro-grains.96315317e885e5a1.k01
   Nats-Expected-Last-Subject-Sequence: 0

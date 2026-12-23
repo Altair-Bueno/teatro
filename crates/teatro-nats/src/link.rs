@@ -279,10 +279,12 @@ mod tests {
             incarnation,
         };
         let settings = LinkConfig::builder().build();
-        let link = NatsLink::new(server.connect().await, peer("left", 1), Postcard, &settings);
+        // The peer listens on the link's own connection: the server takes
+        // what one connection sends in order, so it knows the subscription
+        // when the frame is published.
         let peers = server.connect().await;
         let mut inbox = peers.subscribe("teatro.link.>").await.unwrap();
-        peers.flush().await.unwrap();
+        let link = NatsLink::new(peers.clone(), peer("left", 1), Postcard, &settings);
         let frame = Frame {
             header: Header {
                 interface: Fingerprint::from(0x0123_4567_89ab_cdef),
@@ -291,7 +293,7 @@ mod tests {
                 kind: Kind::Call(9),
                 ttl: Some(Duration::new(30, 5)),
                 waits: Some(Duration::new(2, 7)),
-                hops: 1,
+                hops: 4,
                 trace: Some(TraceContext {
                     trace: NonZeroU128::MIN.saturating_add(0x0102_0304),
                     span: NonZeroU64::MIN.saturating_add(0x1112_1314),

@@ -1,5 +1,6 @@
 //! What a stream holds, as text a golden test keeps.
 
+use async_nats::HeaderMap;
 use async_nats::jetstream;
 
 /// Every message `stream` holds under a subject starting with `prefix`,
@@ -28,34 +29,38 @@ pub(crate) async fn records(
         if !message.subject.starts_with(prefix) {
             continue;
         }
-        let mut headers: Vec<String> = message
-            .headers
-            .iter()
-            .flat_map(|(name, values)| {
-                values.iter().map(move |value| {
-                    let name = name.to_string();
-                    let expects = name == "Nats-Expected-Last-Subject-Sequence";
-                    let value = match value.as_str() {
-                        "0" => "0",
-                        _ if expects => "<revision>",
-                        value => value,
-                    };
-                    format!("  {name}: {value}\n")
-                })
-            })
-            .collect();
-        headers.sort();
-        let mut payload = hex::encode(&message.payload);
-        if payload.is_empty() {
-            "(empty)".clone_into(&mut payload);
-        }
-        text.push(format!(
-            "{}\n{}  {payload}\n",
-            message.subject,
-            headers.concat()
+        text.push(written(
+            &message.subject,
+            &message.headers,
+            &message.payload,
         ));
     }
     names.iter().fold(text.concat(), |text, (needle, name)| {
         text.replace(needle, name)
     })
+}
+
+/// One message as `records` lists it.
+pub(crate) fn written(subject: &str, headers: &HeaderMap, payload: &[u8]) -> String {
+    let mut headers: Vec<String> = headers
+        .iter()
+        .flat_map(|(name, values)| {
+            values.iter().map(move |value| {
+                let name = name.to_string();
+                let expects = name == "Nats-Expected-Last-Subject-Sequence";
+                let value = match value.as_str() {
+                    "0" => "0",
+                    _ if expects => "<revision>",
+                    value => value,
+                };
+                format!("  {name}: {value}\n")
+            })
+        })
+        .collect();
+    headers.sort();
+    let mut payload = hex::encode(payload);
+    if payload.is_empty() {
+        "(empty)".clone_into(&mut payload);
+    }
+    format!("{subject}\n{}  {payload}\n", headers.concat())
 }

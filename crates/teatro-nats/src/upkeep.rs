@@ -109,3 +109,103 @@ impl Upkeep {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::pin::pin;
+    use core::time::Duration;
+
+    use async_nats::jetstream;
+    use async_nats::jetstream::consumer::DeliverPolicy;
+    use async_nats::jetstream::consumer::pull::OrderedConfig;
+    use bytes::Bytes;
+    use futures_util::StreamExt as _;
+    use futures_util::future::Either;
+    use futures_util::future::select;
+    use rstest::rstest;
+    use teatro::runtime::Postcard;
+    use teatro_fixtures::Nats;
+    use teatro_fixtures::nats;
+    use teatro_silo::Cluster;
+    use teatro_silo::Silo;
+    use teatro_silo::SiloConfig;
+    use teatro_tokio::Tokio;
+
+    use super::Upkeep;
+    use crate::DirectoryConfig;
+    use crate::Peer;
+    use crate::golden::written;
+    use crate::ledger::Ledger;
+    use crate::timer::Timer;
+
+    enum OverNats {}
+
+    impl Cluster for OverNats {
+        type Codec = Postcard;
+        type Buffer = Bytes;
+        type Peer = Peer;
+    }
+
+    /// A silo that only lends the sweep its clock.
+    struct Bare {
+        binding: Tokio,
+        config: SiloConfig,
+    }
+
+    impl Silo for Bare {
+        type Binding = Tokio;
+        type Cluster = OverNats;
+
+        fn binding(&self) -> &Tokio {
+            &self.binding
+        }
+
+        fn config(&self) -> &SiloConfig {
+            &self.config
+        }
+    }
+
+    /// Silos take turns at sweeping ended sessions: whoever finds no record
+    /// here writes one and sweeps, and the next can once it expired. A
+    /// version that writes it without a time to live the server knows leaves
+    /// it for good, and no silo of either version sweeps again. One with
+    /// another subject takes turns of its own, so both sweep, which is only
+    /// more work, as a sweep erases what has not changed since it looked.
+    #[rstest]
+    #[tokio::test]
+    async fn the_turn_to_sweep_keeps_its_record(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let jetstream = jetstream::new(server.connect().await);
+        let timer = Timer::new(&Tokio::current().unwrap());
+        let ledger = Ledger::open(jetstream.clone(), &DirectoryConfig::default(), timer)
+            .await
+            .unwrap();
+        // Watching from before the first turn, this is handed the record as
+        // it is stored, however soon it expires.
+        let watch = OrderedConfig {
+            filter_subject: ledger.turn(),
+            deliver_policy: DeliverPolicy::All,
+            ..Default::default()
+        };
+        let stream = jetstream.get_stream("teatro-directory").await.unwrap();
+        let consumer = stream.create_consumer(watch).await.unwrap();
+        let mut stored = consumer.messages().await.unwrap();
+        let silo: &'static Bare = Box::leak(Box::new(Bare {
+            binding: Tokio::current().unwrap(),
+            config: SiloConfig::default(),
+        }));
+        let upkeep = Upkeep::new(ledger, Duration::from_millis(100));
+
+        let turn = match select(pin!(upkeep.run(silo)), pin!(stored.next())).await {
+            Either::Left(_) => panic!("the upkeep ended"),
+            Either::Right((turn, _)) => turn.unwrap().unwrap(),
+        };
+        let headers = turn.headers.clone().unwrap_or_default();
+        // Whether this is the first turn taken or a later one says nothing
+        // about the format.
+        let turn = written(&turn.subject, &headers, &turn.payload)
+            .replace("Sequence: 0\n", "Sequence: <revision>\n");
+
+        insta::assert_snapshot!(turn);
+    }
+}

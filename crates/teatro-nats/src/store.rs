@@ -864,9 +864,17 @@ mod tests {
     use async_nats::jetstream;
     use futures_util::StreamExt as _;
     use rstest::rstest;
+    use serde::Deserialize;
+    use serde::Serialize;
+    use teatro::Anywhere;
+    use teatro::Grain;
+    use teatro::NoReply;
+    use teatro::Virtual;
     use teatro::runtime::Postcard;
+    use teatro::system::Clear;
     use teatro::system::Conflict;
     use teatro::system::ETag;
+    use teatro::system::Save;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
     use teatro_tokio::Tokio;
@@ -883,6 +891,7 @@ mod tests {
     use super::pull;
     use super::whole_seconds;
     use crate::StoreConfig;
+    use crate::golden::records;
 
     #[test]
     fn markers_last_whole_seconds_of_at_least_one() {
@@ -903,6 +912,69 @@ mod tests {
         });
 
         insta::assert_snapshot!(hex::encode(cursor.as_bytes()));
+    }
+
+    #[teatro::interface(name = "nats.store.counter", version = 1, key = u32, placement = Anywhere)]
+    trait CounterApi {}
+
+    #[derive(Default, Serialize, Deserialize)]
+    struct Counter(u64);
+
+    impl Grain for Counter {
+        type Interface = CounterApi;
+        type Error = NoReply;
+    }
+
+    impl Virtual for Counter {}
+
+    /// What the bucket holds once `count` was saved as grain 1, and cleared
+    /// again if `clear` says so.
+    async fn kept(server: &Nats, count: u64, clear: bool) -> String {
+        let jetstream = jetstream::new(server.connect().await);
+        let binding = Tokio::current().unwrap();
+        let settings = StoreConfig::default();
+        let store = NatsStore::open(&jetstream, &binding, Postcard, &settings).await;
+        let store = store.unwrap();
+        let grain = store.grain::<Counter>();
+        let entry = || store.shared.entry::<Counter>(&1);
+        let save = Save {
+            grain: Counter(count),
+            expected: None,
+        };
+        let tag = grain.save(entry(), save).await.unwrap().outcome.unwrap();
+        if clear {
+            let cleared = grain.clear(entry(), Clear::new(Some(tag))).await;
+            assert_eq!(cleared.unwrap(), Ok(()));
+        }
+        records(
+            server.connect().await,
+            "KV_teatro-grains",
+            "$KV.teatro-grains.",
+            &[],
+        )
+        .await
+    }
+
+    /// Saved grains outlive every silo. A version that names the entry
+    /// otherwise does not find them and starts each grain afresh, and one
+    /// that reads the value otherwise cannot load them.
+    #[rstest]
+    #[tokio::test]
+    async fn saved_grains_keep_their_entry(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+
+        insta::assert_snapshot!(kept(&server, 300, false).await);
+    }
+
+    /// A cleared grain leaves a marker until it expires. A version that does
+    /// not read it as one takes the grain for saved with no bytes, and what
+    /// comes of loading that is up to its codec.
+    #[rstest]
+    #[tokio::test]
+    async fn cleared_grains_keep_their_marker(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+
+        insta::assert_snapshot!(kept(&server, 300, true).await);
     }
 
     async fn shared(server: &Nats) -> Arc<Shared<Postcard>> {

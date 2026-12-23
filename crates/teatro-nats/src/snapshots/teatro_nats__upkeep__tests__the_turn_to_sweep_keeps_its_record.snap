@@ -1,0 +1,8 @@
+---
+source: crates/teatro-nats/src/upkeep.rs
+expression: turn
+---
+teatro.directory.sweep
+  Nats-Expected-Last-Subject-Sequence: <revision>
+  Nats-TTL: 1
+  (empty)

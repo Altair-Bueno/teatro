@@ -483,22 +483,14 @@ pub(crate) fn record(sequence: u64, headers: &HeaderMap, payload: Bytes) -> Reco
 mod tests {
     use core::time::Duration;
 
-    use async_nats::jetstream;
-    use rstest::rstest;
     use teatro::system::ClaimNumber;
-    use teatro_fixtures::Nats;
-    use teatro_fixtures::nats;
-    use teatro_tokio::Tokio;
 
-    use super::Ledger;
     use super::SessionId;
     use super::claim_of;
     use super::claimed;
     use super::seconds;
     use super::signature;
     use super::signed;
-    use crate::DirectoryConfig;
-    use crate::timer::Timer;
 
     #[test]
     fn signatures_read_back_what_was_signed() {
@@ -514,23 +506,6 @@ mod tests {
         let value = claimed(session, number, b"\0silo");
         assert_eq!(claim_of(&value), Some((session, number, &b"\0silo"[..])));
         assert_eq!(signature(&value).map(|(session, _)| session), Some(session));
-    }
-
-    /// Silos take turns at sweeping ended sessions under this subject. A
-    /// version with another takes turns of its own, so both sweep: more
-    /// work, but harmless, as a sweep erases only what has not changed
-    /// since it looked.
-    #[rstest]
-    #[tokio::test]
-    async fn the_turn_to_sweep_keeps_its_subject(#[future(awt)] nats: Option<Nats>) {
-        let Some(server) = nats else { return };
-        let jetstream = jetstream::new(server.connect().await);
-        let timer = Timer::new(&Tokio::current().unwrap());
-        let ledger = Ledger::open(jetstream, &DirectoryConfig::default(), timer)
-            .await
-            .unwrap();
-
-        insta::assert_snapshot!(ledger.turn());
     }
 
     #[test]
