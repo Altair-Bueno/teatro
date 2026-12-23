@@ -37,6 +37,7 @@ use super::comes;
 use super::decided;
 use super::fill_at_home;
 use super::offering;
+use super::outcome;
 use super::reaches_link;
 use super::read;
 use super::stays_quiet;
@@ -73,7 +74,6 @@ use crate::directory;
 use crate::eventually;
 use crate::once;
 use crate::refusals::in_time;
-use crate::reported_to;
 use crate::watched_as;
 use crate::watched_draining;
 use crate::watched_holding;
@@ -82,7 +82,11 @@ use crate::watched_holding;
 const ASKER: u32 = 162;
 
 /// Whether a one-way message adding `n` to counter `key` left `client`.
-async fn sends<B: Binding + SpawnLocal>(client: Client<Kit<B>>, key: u32, n: u32) -> bool {
+pub(super) async fn sends<B: Binding + SpawnLocal>(
+    client: Client<Kit<B>>,
+    key: u32,
+    n: u32,
+) -> bool {
     let counter = GrainId::<CounterApi>::new(key);
     client.post_local(&counter, Add(n)).await.is_ok()
 }
@@ -521,10 +525,7 @@ pub async fn drains_wait_for_sends_their_links_still_have<H: Harness>(binding: H
 pub async fn outcomes_for_a_full_grain_wait_there<H: Harness>(binding: H::Binding) {
     let full = Full::new::<H>(&binding, Role::Remote, offering(1)).await;
     let right = full.right;
-    let mut outcome = add_one(HELD, Kind::Outcome);
-    outcome.continuation = Some(reported_to(HELD, 5));
-    outcome.header.message = Fingerprint::message::<Reported>();
-    let mut handed = Box::pin(right.receive_local(LEFT, outcome));
+    let mut handed = Box::pin(right.receive_local(LEFT, outcome(HELD)));
     let waits = pin!(binding.sleep(SETTLE));
     let waits = matches!(select(&mut handed, waits).await, Either::Right(_));
     assert!(waits, "the full grain gave the outcome back");

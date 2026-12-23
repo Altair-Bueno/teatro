@@ -2,11 +2,13 @@
 //! queue on the caller's silo, which offers a few of them at a time, are
 //! served once the grain has room, and are refused at their deadline
 //! otherwise, without ever running then. Those for one-way messages, which wait
-//! in the same queue, are in a module of their own.
+//! in the same queue, are in a module of their own, and so are those for what a
+//! silo's ingress holds at most.
 //!
 //! [`fair_tests!`](crate::fair_tests) runs the one that only some bindings
 //! can pass.
 
+mod limits;
 mod sends;
 
 use alloc::vec::Vec;
@@ -17,6 +19,7 @@ use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
+pub use limits::*;
 pub use sends::*;
 use teatro::CallError;
 use teatro::ChannelId;
@@ -54,6 +57,7 @@ use super::LastReport;
 use super::Plod;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
+use super::Reported;
 use super::Ring;
 use super::Role;
 use super::SETTLE;
@@ -76,6 +80,7 @@ use super::once;
 use super::refusals::in_time;
 use super::reply;
 use super::reply_to;
+use super::reported_to;
 use super::steered_cluster;
 use super::watched_as;
 
@@ -102,6 +107,14 @@ fn offering(offers: usize) -> ClusterConfig {
         config.offers = offers;
     }
     config
+}
+
+/// A frame telling counter `key` the outcome of a call it made.
+fn outcome(key: u32) -> KitFrame {
+    let mut outcome = add_one(key, Kind::Outcome);
+    outcome.continuation = Some(reported_to(key, 5));
+    outcome.header.message = Fingerprint::message::<Reported>();
+    outcome
 }
 
 /// Counters whose mailboxes hold one request.

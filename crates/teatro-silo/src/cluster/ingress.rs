@@ -92,8 +92,10 @@ mod prelude {
     pub(super) use crate::host::Host;
 }
 
+mod alarm;
 mod grain;
 mod inbound;
+mod line;
 mod membership;
 mod receipts;
 mod relay;
@@ -101,6 +103,7 @@ mod requests;
 mod serve;
 
 pub use grain::Ingress;
+pub(crate) use line::Counted;
 pub(crate) use receipts::lose;
 pub(crate) use receipts::outcome_frame;
 pub(crate) use receipts::route;

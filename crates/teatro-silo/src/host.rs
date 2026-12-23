@@ -41,6 +41,7 @@ use crate::channel::Routing;
 use crate::cluster::Berth;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
+use crate::cluster::Counted;
 use crate::cluster::FrameSize;
 use crate::cluster::PeerOf;
 use crate::cluster::Served;
@@ -172,6 +173,9 @@ struct Calling<S: Silo> {
 enum Outcome<S: Silo> {
     Ignore,
     Await(ReplySender<S>, Option<Calling<S>>),
+    /// A peer awaits, unless it heard already, and the request is one of those
+    /// that the ingress may hold.
+    Counted(Option<ReplySender<S>>, Counted<S>),
     Owe(Owed<S>),
     Board(ReplySender<S>, &'static S, Berth<PeerOf<S>>),
     Offer(ReplySender<S>, Box<Turn<S>>),
@@ -184,6 +188,13 @@ impl<S: Silo> Outcome<S> {
             Self::Ignore => {}
             Self::Await(sender, _) => {
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
+            }
+            Self::Counted(sender, place) => {
+                // Whoever hears finds the place free.
+                drop(place);
+                if let Some(sender) = sender {
+                    let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
+                }
             }
             Self::Owe(reply) => {
                 let ingress_took = outcome.as_ref().is_ok_and(|taken| taken.0.is::<()>());
@@ -322,6 +333,37 @@ impl<S: Silo> Sink<S> {
         }
     }
 
+    /// Have what a peer awaits take `place` among the requests that the
+    /// ingress holds, until the outcome is told. It is free again at once when
+    /// no peer waits.
+    fn count(&mut self, place: Counted<S>) {
+        self.outcome = match self.outcome.take() {
+            Some(Outcome::Await(sender, _)) => Some(Outcome::Counted(Some(sender), place)),
+            other => other,
+        };
+    }
+
+    /// The caller has its reply: what is left tells nobody, and keeps the place
+    /// of the request among those that the ingress holds.
+    pub(crate) fn heard(mut self) -> Self {
+        let outcome = match self.outcome.take() {
+            Some(Outcome::Counted(_, place)) => Outcome::Counted(None, place),
+            Some(
+                Outcome::Ignore
+                | Outcome::Await(..)
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..)
+                | Outcome::Continue(..),
+            )
+            | None => Outcome::Ignore,
+        };
+        Self {
+            outcome: Some(outcome),
+            wire: None,
+        }
+    }
+
     /// Whether the turn encodes its reply for the wire.
     pub(crate) const fn is_wire(&self) -> bool {
         self.wire.is_some()
@@ -335,6 +377,7 @@ impl<S: Silo> Sink<S> {
             Some(
                 Outcome::Ignore
                 | Outcome::Await(..)
+                | Outcome::Counted(..)
                 | Outcome::Board(..)
                 | Outcome::Offer(..)
                 | Outcome::Continue(..),
@@ -353,6 +396,7 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn awaited(&self) -> Option<ReplySender<S>> {
         match &self.outcome {
             Some(Outcome::Await(sender, _)) => Some(sender.clone()),
+            Some(Outcome::Counted(sender, _)) => sender.clone(),
             Some(
                 Outcome::Ignore
                 | Outcome::Owe(_)
@@ -380,7 +424,12 @@ impl<S: Silo> Sink<S> {
     const fn awaits(&self) -> bool {
         matches!(
             self.outcome,
-            Some(Outcome::Await(..) | Outcome::Board(..) | Outcome::Offer(..))
+            Some(
+                Outcome::Await(..)
+                    | Outcome::Counted(Some(_), _)
+                    | Outcome::Board(..)
+                    | Outcome::Offer(..)
+            )
         )
     }
 
@@ -396,6 +445,7 @@ impl<S: Silo> Sink<S> {
             Some(
                 Outcome::Ignore
                 | Outcome::Await(..)
+                | Outcome::Counted(..)
                 | Outcome::Owe(_)
                 | Outcome::Board(..)
                 | Outcome::Offer(..),
@@ -411,6 +461,7 @@ impl<S: Silo> Sink<S> {
             Some(
                 Outcome::Ignore
                 | Outcome::Await(..)
+                | Outcome::Counted(..)
                 | Outcome::Owe(_)
                 | Outcome::Board(..)
                 | Outcome::Offer(..),
@@ -426,6 +477,7 @@ impl<S: Silo> Sink<S> {
             Some(Outcome::Await(_, calling)) => calling.map(|calling| calling.decode),
             Some(
                 Outcome::Ignore
+                | Outcome::Counted(..)
                 | Outcome::Owe(_)
                 | Outcome::Board(..)
                 | Outcome::Offer(..)
@@ -443,6 +495,7 @@ impl<S: Silo> Sink<S> {
             Some(
                 Outcome::Ignore
                 | Outcome::Await(..)
+                | Outcome::Counted(..)
                 | Outcome::Owe(_)
                 | Outcome::Board(..)
                 | Outcome::Offer(..),
@@ -457,7 +510,13 @@ impl<S: Silo> Sink<S> {
         match &self.outcome {
             Some(Outcome::Await(_, calling)) => calling.map(|calling| calling.ends),
             Some(Outcome::Continue(_, next)) => next.ends(),
-            Some(Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..) | Outcome::Offer(..))
+            Some(
+                Outcome::Ignore
+                | Outcome::Counted(..)
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..),
+            )
             | None => None,
         }
     }
@@ -469,6 +528,7 @@ impl<S: Silo> Sink<S> {
             Some(Outcome::Await(_, calling)) => calling.and_then(|calling| calling.place),
             Some(
                 Outcome::Ignore
+                | Outcome::Counted(..)
                 | Outcome::Owe(_)
                 | Outcome::Board(..)
                 | Outcome::Offer(..)
@@ -617,6 +677,15 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
     /// This request, one of those of `attempt`.
     pub(crate) fn attempting(mut self, attempt: Box<Attempted<R>>) -> Self {
         self.term = Term::Attempt(attempt);
+        self
+    }
+
+    /// The request with `place` among those that the ingress holds, if it is
+    /// counted.
+    pub(crate) fn counted(mut self, place: Option<Counted<S>>) -> Self {
+        if let Some(place) = place {
+            self.sink.count(place);
+        }
         self
     }
 
@@ -1596,7 +1665,9 @@ impl<S: Silo> Running<S> {
     /// [`CallInto`](teatro::CallInto) included, and those of pinned and
     /// stateless grains too, as a drain should lose no reply. Those are the
     /// requests from other silos, one-way ones that found the ingress's
-    /// [mailbox](crate::ClusterConfig::ingress_mailbox) full included, and
+    /// [mailbox](crate::ClusterConfig::ingress_mailbox) full, or
+    /// [as many held](crate::ClusterConfig::ingress_requests) as may be,
+    /// included, and
     /// those that another silo refused or never received, the silo's own or
     /// sent on for another, which wait to be sent again.
     /// It waits for them for the response timeout at most once the

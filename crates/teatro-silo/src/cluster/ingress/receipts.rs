@@ -76,13 +76,15 @@ pub(crate) fn took<S: Silo>(receipt: Sink<S>) {
 /// Tell the peer waiting on `receipt`, if one is, that the silo answers for
 /// its frame from now on, before the silo sends that on: whatever becomes of
 /// it, whoever waits hears so from this silo. What is left tells the drains
-/// waiting for a reply this silo routed, which ask whether it left.
+/// waiting for a reply this silo routed, which ask whether it left, and keeps
+/// the place of a peer's request among those that the ingress holds: keep it
+/// until the frame left or was given up.
 pub(super) fn answers_for<S: Silo>(receipt: Sink<S>) -> Sink<S> {
-    if receipt.awaited().is_none() {
+    let Some(sender) = receipt.awaited() else {
         return receipt;
-    }
-    took(receipt);
-    Sink::ignore()
+    };
+    took(Sink::<S>::awaiting(sender));
+    receipt.heard()
 }
 
 /// Tell the sender of a frame waiting on `receipt` that the silo is done

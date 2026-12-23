@@ -238,6 +238,15 @@ const HELD: u32 = 1_100;
 /// how long its silo lets a message wait for room.
 const BUSY: Duration = Duration::from_secs(120);
 
+/// A cluster whose ingresses hold more than [`HELD`] requests, so that only
+/// a limit of the listener could refuse the next.
+fn roomy() -> ClusterConfig {
+    ClusterConfig {
+        ingress_requests: Capacity::from_const(2_048),
+        ..cluster()
+    }
+}
+
 /// Frames waiting for room in a full grain do not keep its silo from
 /// reading those for an idle one.
 #[rstest]
@@ -257,6 +266,7 @@ async fn idle_grain_answers(server: &Server) {
             shared: Some(left.silo),
             tallies: Some(tight()),
             response_timeout: Some(BUSY),
+            cluster: Some(roomy()),
             ..Plan::default()
         },
     ))

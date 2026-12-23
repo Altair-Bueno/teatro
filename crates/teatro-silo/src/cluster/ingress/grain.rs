@@ -120,7 +120,7 @@ macro_rules! grain {
                 let (retire, retired) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let shutting = crate::cluster::ingress::requests::shutting(boot);
                 boot.on_fence(alarmed::<S>);
-                let (lease, renew_every) = (config.lease, config.renew_every);
+                let (lease, renew_every, limit) = (config.lease, config.renew_every, config.ingress_requests);
                 boot.join(move |silo, hooks| {
                     crate::cluster::ingress::membership::warn_of_short_timeout(silo, renew_every);
                     let Hooks { reached, fences, served } = hooks;
@@ -140,7 +140,7 @@ macro_rules! grain {
                         reached: reached.into_iter().collect(),
                         tasks: PhantomData,
                     };
-                    let ingress: $task = Box::pin(fatal("the ingress", grain.run(silo, Requests::new([inbox, own, overflowed, allowed], began, retired, shutting))));
+                    let ingress: $task = Box::pin(fatal("the ingress", grain.run(silo, Requests::new([inbox, own, overflowed, allowed], began, retired, shutting, limit))));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
                     let renewing: $task = Box::pin(fatal("the lease renewal", membership.run(silo, fences, (alarms, outlasting), withdrawn, (left, windows))));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
@@ -461,7 +461,7 @@ macro_rules! grain {
                 ) -> Option<$task> {
                     crate::delivery::nudge(silo);
                     match word {
-                        Allow::Wake(at) => keeping.wake_at(silo, at),
+                        Allow::Wake(at) => keeping.alarm.set(silo, at),
                         Allow::Leave { call, until, offered } => {
                             let turn = offered.then(|| Turn::of(silo, call.clone(), until));
                             let Kept { from, mut frame, times, loss, drained, held } = keeping.calls.remove(&call)?;
@@ -526,64 +526,52 @@ macro_rules! grain {
                 /// Take every frame `requests` brings until the silo stops,
                 /// telling each sender that awaits it whether the silo took
                 /// the frame once its grain's mailbox holds it, rather than
-                /// once its turn here ends. A frame that found no room in the
-                /// ingress's mailbox, and whose deadline passed since, is
-                /// declined. The replies that found no task wait for room at
-                /// their links [beside] all of this, and hold up none
-                /// of it.
+                /// once its turn here ends. The replies that found no task wait
+                /// for room at their links [beside] all of this, and hold up
+                /// none of it.
                 async fn run(self, silo: &'static S, mut requests: Requests<S>) {
                     let mut responding = FuturesUnordered::<$task>::new();
                     let mut keeping = Keeping::<S>::new();
-                    while let Some((envelope, mut passage)) = beside(&mut responding, poll_fn(|cx| {
-                        keeping.poll_alarm(silo, cx);
-                        requests.poll_next(cx)
+                    while let Some((envelope, passage)) = beside(&mut responding, poll_fn(|cx| {
+                        if keeping.alarm.poll(silo, cx) {
+                            crate::delivery::nudge(silo);
+                        }
+                        requests.poll_next(silo, cx)
                     }))
                     .await
                     {
-                        let expired = envelope.expired(silo);
                         let Envelope { request, sink, .. } = envelope;
-                        if expired {
-                            decline(sink, crate::Declined::Busy);
-                            continue;
-                        }
-                        match request {
+                        let answering = match request {
                             teatro::system::IngressApiRequest::Receive(Receive { from, frame }) => {
-                                let foreign = silo.network().is_some_and(|network| network.me != from);
-                                if !foreign {
-                                    passage.entering = None;
-                                }
-                                let shut = foreign && sink.awaited().is_some() && requests.shuts_out(frame.header.kind);
+                                let shut = passage.entering.is_some() && sink.awaited().is_some() && requests.shuts_out(frame.header.kind);
                                 let attempt = if shut { Attempt::Shut } else { Attempt::First };
                                 let receiving = self.receive(silo, from, frame, sink, attempt, passage);
-                                let answering = beside(&mut responding, receiving).await;
-                                responding.extend(answering);
+                                beside(&mut responding, receiving).await
                             }
                             teatro::system::IngressApiRequest::Retry(retry) => {
                                 let held = sink.into_held().unwrap_or(passage.held);
                                 let origin = retry.frame.peer.as_ref().unwrap_or(&retry.from);
                                 if let Some(call) = call_of(silo, (&retry.frame.header, retry.frame.id), origin) {
                                     let keep = self.keep(silo, &mut keeping, retry, call, held);
-                                    let answering = beside(&mut responding, keep).await;
-                                    responding.extend(answering);
-                                    continue;
+                                    beside(&mut responding, keep).await
+                                } else {
+                                    let Retry { from, frame, wait, loss, drained } = retry;
+                                    let sink = Sink::nobody();
+                                    let attempt = Attempt::Again { wait, loss, drained };
+                                    let receiving = self.receive(silo, from, frame, sink, attempt, Passage { held, entering: None });
+                                    beside(&mut responding, receiving).await
                                 }
-                                let Retry { from, frame, wait, loss, drained } = retry;
-                                let sink = Sink::nobody();
-                                let attempt = Attempt::Again { wait, loss, drained };
-                                let receiving = self.receive(silo, from, frame, sink, attempt, Passage { held, entering: None });
-                                let answering = beside(&mut responding, receiving).await;
-                                responding.extend(answering);
                             }
                             teatro::system::IngressApiRequest::Respond(Respond { to, frame }) => {
-                                responding.push(send_frame(silo, to, frame, sink));
+                                Some(send_frame(silo, to, frame, sink))
                             }
                             teatro::system::IngressApiRequest::Allow(word) => {
                                 let allowing = self.allow(silo, &mut keeping, word);
-                                let answering = beside(&mut responding, allowing).await;
-                                responding.extend(answering);
+                                beside(&mut responding, allowing).await
                             }
                             teatro::system::IngressApiRequest::__Phantom(_, never) => match never {},
-                        }
+                        };
+                        responding.extend(answering);
                     }
                 }
             }

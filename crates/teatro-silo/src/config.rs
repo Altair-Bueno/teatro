@@ -525,8 +525,46 @@ pub struct ClusterConfig {
     /// it no longer awaits [`Client::receive`](crate::Client::receive). It
     /// bounds nothing the silo hands to that grain itself, such as messages
     /// to send again and reports of lost ones.
+    ///
+    /// The ingress reads its mailbox at once unless the silo is overloaded, so
+    /// this bounds what it did not read yet. What it read, and what became of
+    /// it is not settled, counts for
+    /// [`ingress_requests`](Self::ingress_requests) instead.
     #[builder(default = Capacity::Unbounded)]
     pub ingress_mailbox: Capacity,
+    /// How many requests of other silos the ingress holds at once, all peers
+    /// together, and as many outcomes besides. A call or a one-way message
+    /// counts from when the ingress reads it until the mailbox of its grain
+    /// holds it: while the grain starts, and while what is
+    /// [offered](Self::offers) waits for room. One that this silo sends on
+    /// counts until it left, or was given up. Outcomes count apart, as a grain
+    /// may wait for one to go on, and requests for that grain.
+    ///
+    /// At the limit, a call is refused at once, an offered one too, and its
+    /// caller hears [`CallError::Refused`](teatro::CallError::Refused). A
+    /// one-way message or an outcome waits until fewer are held, in the order
+    /// it came, for as long as it would have waited for its grain: its sender
+    /// does not hear before that it arrived, so the
+    /// [`in_flight`](Self::in_flight) and [`offers`](Self::offers) of every
+    /// peer bound how many messages wait. Outcomes are bounded only by the
+    /// calls whose outcome a grain here waits for. Replies count for nothing
+    /// and wait for nothing, nor does what the silo hands itself. Once a drain
+    /// has the silo take no more messages of a kind, those that wait, and any
+    /// that still come, need no place.
+    ///
+    /// What the ingress still has to tell the callers whose calls it gave up
+    /// does not count: it tells them beside everything else, and while the
+    /// binding takes no more tasks, that waits for the links here.
+    ///
+    /// Have it above `offers` times the number of silos that send to this one:
+    /// as many messages may wait here for one full grain, and calls to idle
+    /// grains are refused while they take every place. Each place costs the
+    /// memory of one request while it is taken, and two small channels, one for
+    /// requests and one for outcomes, hold a word for each. On a binding that
+    /// bounds every channel, no more are held than these have room for. With
+    /// [`Capacity::Unbounded`] nothing is counted.
+    #[builder(default = Capacity::from_const(1024))]
+    pub ingress_requests: Capacity,
 }
 
 impl Default for ClusterConfig {

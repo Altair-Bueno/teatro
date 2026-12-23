@@ -80,12 +80,12 @@ trait ModelApi {}
 
 /// The only grain, and the two silos.
 const GRAIN: u8 = 0;
-const THIS: u8 = 1;
+pub(crate) const THIS: u8 = 1;
 const OTHER: u8 = 2;
 
 /// Where the clock stands: far enough from its origin for a question asked
 /// there to have waited too long.
-const NOW: Duration = Duration::from_secs(3_600);
+pub(crate) const NOW: Duration = Duration::from_secs(3_600);
 
 pub(crate) struct Wire;
 
@@ -121,14 +121,19 @@ impl Silo for Node {
 
 type Wires = ChannelsOf<Node>;
 
-fn node() -> &'static Node {
+pub(crate) fn node() -> &'static Node {
+    node_at(NOW)
+}
+
+/// A silo whose clock stands at `now`.
+pub(crate) fn node_at(now: Duration) -> &'static Node {
     let (alarm, _) = Wires::channel(Capacity::ONE);
     let (landing, _, _) = crate::cluster::Landing::open(Capacity::ONE);
     let (outlasted, _) = Wires::channel(Capacity::ONE);
     let (aside, _) = Wires::channel(Capacity::ONE);
     let (overflow, _) = Wires::channel(Capacity::ONE);
     Box::leak(Box::new(Node {
-        binding: Still(NOW),
+        binding: Still(now),
         config: SiloConfig::default(),
         network: Network {
             me: THIS,

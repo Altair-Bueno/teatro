@@ -25,7 +25,7 @@ macro_rules! inbound {
             use crate::binding::{Binding as _, Route, Silo, $spawn};
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::{Attempt, Passage};
-            use crate::cluster::ingress::receipts::{answers_for, decline, gave_up, give_up, outcome_frame, respond, route_for, took, turn_of};
+            use crate::cluster::ingress::receipts::{answers_for, decline, give_up, outcome_frame, respond, route_for, took, turn_of};
             use crate::cluster::ingress::relay::$flavor::{abandon, answer_frame, forward, keep_again, rest, send_frame, transmit_to};
             use crate::cluster::{CodecOf, Encoded, Loss};
             use crate::delivery::$flavor as delivery;
@@ -522,8 +522,7 @@ macro_rules! inbound {
                     let times = Times::of(silo, &header, &origin, attempt.again());
                     if let Err(loss) = rest(silo, attempt, times.leaves_by()).await {
                         let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);
-                        abandon(silo, header, origin, continuation, loss, passage.held).await;
-                        return gave_up(receipt);
+                        return abandon(silo, header, origin, continuation, loss, (receipt, passage.held)).await;
                     }
                     times.stamp(silo.binding().now(), &mut frame.header);
                     inbound::<I, S>(silo, peer, frame, receipt, attempt, passage).await;
@@ -533,7 +532,8 @@ macro_rules! inbound {
             /// Hand the attempt in `frame`, which `peer` sent, to its grain of
             /// `I`, and answer how far the grain got. The peer hears at once that
             /// the frame arrived, so that a grain without room holds up none of
-            /// its others. One whose grain lives elsewhere is not sent on: `peer`
+            /// its others, and the frame counts among those the ingress holds until
+            /// its grain has it. One whose grain lives elsewhere is not sent on: `peer`
             /// hears where the grain is, and that no answer will come. The silo's
             /// drains wait for all of this through `passage`, but not for a fence
             /// to lapse or for a silo that hosts the grain.
@@ -567,6 +567,7 @@ macro_rules! inbound {
                     let asker = Some(origin.clone());
                     let patience = crate::delivery::Patience::Refuse;
                     let offered = crate::attempt::$flavor::offer::<I, S>(silo, key, decoded, asker, patience).await;
+                    took(receipt);
                     let progress = match offered {
                         Offered::Queued(answer) => crate::attempt::answered::<S>(answer).await,
                         Offered::Answered(progress) => Some(progress),
@@ -578,7 +579,6 @@ macro_rules! inbound {
                         }
                         Offered::Unknown => None,
                     };
-                    took(receipt);
                     match progress {
                         Some(progress) => {
                             let progress = BufferOf::<S>::from(progress.to_bytes());

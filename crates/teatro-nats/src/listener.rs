@@ -67,17 +67,12 @@ impl core::error::Error for ListenError {
 /// Serving, it reads every frame as it arrives, so that those waiting for
 /// room in a full grain hold up no others, and holds each until the silo
 /// [took it](teatro_silo::Client::receive). The listener sets no limit on
-/// them: calls waiting for the ingress are bounded by
-/// [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox),
-/// those waiting for room in a full grain by their senders'
-/// [`ClusterConfig::offers`](teatro_silo::ClusterConfig::offers), and other
-/// one-way messages by their
-/// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
-/// `ingress_mailbox` is unbounded by default, and the others count for each
-/// sending silo. No limit counts the outcomes of `call_into`
-/// waiting for room, which take no `in_flight` place, nor the calls the
-/// ingress took whose grain is still activating. Each such wait ends at the
-/// frame's deadline or the response timeout.
+/// them, as the silo does, for every link alike:
+/// [`ClusterConfig::ingress_requests`](teatro_silo::ClusterConfig::ingress_requests)
+/// says how many requests it holds for its peers and what becomes of others,
+/// and what bounds those that wait. What the silo did not read yet counts for
+/// [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox).
+/// Each such wait ends at the frame's deadline or the response timeout.
 pub struct NatsListener<D> {
     nats: Nats,
     frames: Subscriber,

@@ -1,17 +1,11 @@
 //! Frames for grains of interfaces this silo does not serve, or that live
 //! elsewhere: sending them on, and keeping the calls that came back.
 
-use alloc::boxed::Box;
-use core::future::Future as _;
-use core::pin::Pin;
-use core::task::Context;
-use core::time::Duration;
-
 use hashbrown::HashMap;
 use teatro::system::CallId;
 use teatro::system::Frame;
 
-use crate::binding::Binding;
+use super::alarm::Alarm;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::Loss;
@@ -31,43 +25,18 @@ pub(super) struct Kept<S: Silo> {
     pub(super) held: Hold<S>,
 }
 
-/// A wait on the clock of silo `S`.
-type Asleep<S> = Pin<Box<<<S as Silo>::Binding as Binding>::Sleep>>;
-
 /// The calls the ingress keeps, and the one timer that serves them all.
 pub(super) struct Keeping<S: Silo> {
     pub(super) calls: HashMap<CallId<PeerOf<S>>, Kept<S>>,
-    /// When to wake the calls grain, and what ends then.
-    alarm: Option<(Duration, Asleep<S>)>,
+    /// Rings when it is time to wake the calls grain.
+    pub(super) alarm: Alarm<S>,
 }
 
 impl<S: Silo> Keeping<S> {
     pub(super) fn new() -> Self {
         Self {
             calls: HashMap::new(),
-            alarm: None,
-        }
-    }
-
-    /// Wake the calls grain at `at`, and not when asked before.
-    pub(super) fn wake_at(&mut self, silo: &'static S, at: Duration) {
-        let wait = at.saturating_sub(silo.binding().now());
-        self.alarm = Some((at, Box::pin(silo.binding().sleep(wait))));
-    }
-
-    /// Wake the calls grain once it is time to, however early the binding's
-    /// clock ends a sleep.
-    pub(super) fn poll_alarm(&mut self, silo: &'static S, cx: &mut Context<'_>) {
-        while let Some((at, sleep)) = &mut self.alarm
-            && sleep.as_mut().poll(cx).is_ready()
-        {
-            let at = *at;
-            self.alarm = None;
-            if silo.binding().now() < at {
-                self.wake_at(silo, at);
-            } else {
-                crate::delivery::nudge(silo);
-            }
+            alarm: Alarm::new(),
         }
     }
 }
@@ -249,7 +218,10 @@ macro_rules! relay {
             /// Send on a frame for a grain of an interface this silo does
             /// not serve to the silo the directory names for it. The peer
             /// that sent it hears at once that this silo answers for it, so
-            /// that the frame holds up none of the peer's others.
+            /// that the frame holds up none of the peer's others. Once given
+            /// up, the silo hears of it, and whoever waits for its outcome,
+            /// which drains wait for through `held`. What the ingress kept, and
+            /// that did not leave, goes back to it while it has time left.
             #[cfg_attr(feature = "tracing", tracing::instrument(
                 target = "teatro::cluster",
                 level = "debug",
@@ -273,29 +245,6 @@ macro_rules! relay {
                 $($bounds)*
             {
                 let receipt = answers_for(receipt);
-                if relay_on(silo, from, frame, attempt, held).await {
-                    took(receipt);
-                } else {
-                    gave_up(receipt);
-                }
-            }
-
-            /// [`relay`](fn@relay), whatever becomes of the frame: once given up, the
-            /// silo hears of it, and whoever waits for its outcome,
-            /// which drains wait for through `held`. What the ingress
-            /// kept, and that did not leave, goes back to it while it has time
-            /// left. Returns whether it was sent on.
-            async fn relay_on<S>(
-                silo: &'static S,
-                from: PeerOf<S>,
-                frame: Frame<BufferOf<S>, PeerOf<S>>,
-                attempt: Attempt,
-                held: Hold<S>,
-            ) -> bool
-            where
-                S: Silo,
-                $($bounds)*
-            {
                 let header = frame.header;
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                 let continuation = frame.continuation.clone().filter(|_| header.kind == Kind::Send);
@@ -310,21 +259,21 @@ macro_rules! relay {
                             let drained = kept.drained();
                             let retry = Retry { from, frame, wait: Duration::ZERO, loss, drained };
                             keep_again(silo, retry, times, held, turn).await;
-                            return true;
+                            return took(receipt);
                         }
                     }
                 } else {
                     relay_to(silo, from, frame, attempt).await
                 };
-                let Err(loss) = relayed else {
-                    return true;
-                };
-                abandon(silo, header, origin, continuation, loss, held).await;
-                false
+                match relayed {
+                    Ok(()) => took(receipt),
+                    Err(loss) => abandon(silo, header, origin, continuation, loss, (receipt, held)).await,
+                }
             }
 
             /// Give up as `loss` on the frame described by `header`, sent
-            /// first by `origin`: the silo hears of it, and whoever
+            /// first by `origin`: the silo hears of it, its sender, on
+            /// `receipt`, that the silo is done with it, and whoever
             /// made a call, or the grain `continuation` names, that no reply
             /// comes and whether the call may have run, which drains wait
             /// for through `held`.
@@ -334,12 +283,13 @@ macro_rules! relay {
                 origin: PeerOf<S>,
                 continuation: Option<Continuation<BufferOf<S>>>,
                 loss: Loss,
-                held: Hold<S>,
+                (receipt, held): (Sink<S>, Hold<S>),
             ) where
                 S: Silo,
                 $($bounds)*
             {
                 lose(silo, header, Some(origin.clone()), loss, None);
+                gave_up(receipt);
                 let error = CallError::from(loss);
                 if let Some(continuation) = continuation {
                     let none = outcome_frame::<S>(continuation, Err(error), header.trace);

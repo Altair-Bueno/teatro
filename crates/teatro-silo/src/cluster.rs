@@ -34,6 +34,7 @@ pub use calls::Sort;
 pub use calls::Sound;
 pub use calls::TimeOut;
 pub(crate) use calls::Waits;
+pub(crate) use ingress::Counted;
 pub use ingress::Ingress;
 pub use ingress::Seeks;
 pub(crate) use ingress::Served;

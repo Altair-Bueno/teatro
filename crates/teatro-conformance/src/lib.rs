@@ -15723,6 +15723,13 @@ macro_rules! conformance_tests {
             sends_wait_one_response_timeout_in_all,
             sends_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them,
             sends_given_up_as_room_appears_never_arrive,
+            requests_past_the_limit_of_an_ingress_wait_or_are_refused,
+            requests_sent_on_count_until_they_left,
+            outcomes_past_the_limit_of_an_ingress_hold_up_no_request,
+            sends_past_the_limit_of_an_ingress_end_with_their_time,
+            offers_past_the_limit_of_an_ingress_arrive_once,
+            drains_lose_nothing_past_the_limit_of_an_ingress,
+            messages_past_the_limit_of_an_ingress_leave_with_its_drain,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,

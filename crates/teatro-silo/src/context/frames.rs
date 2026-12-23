@@ -35,9 +35,10 @@ use crate::host::ReplySender;
 pub enum Declined {
     /// It cannot take the frame, which certainly reached no mailbox: no
     /// grain here serves its key, no activation could be started, or its
-    /// ingress had no room for a call as that arrived; or its ingress or the
-    /// grain had no room for any other frame until its deadline or the
-    /// response timeout. The peer learns the frame was
+    /// ingress had no room for a call as that arrived, in its mailbox or
+    /// among [those it holds](crate::ClusterConfig::ingress_requests); or its
+    /// ingress or the grain had no room for any other frame until its deadline
+    /// or the response timeout. The peer learns the frame was
     /// [declined](teatro::system::Fate::Declined).
     Busy,
     /// The mailbox of the grain that a call or a one-way message is for is
@@ -115,9 +116,13 @@ macro_rules! links_side {
             /// declined at once, unless it comes with
             /// [leave](teatro::system::Header::leave) to wait for that, and an
             /// outcome waits until its deadline or the response timeout. While
-            /// the ingress has no room, a call is declined at once, and any
-            /// other frame waits as long, in a queue of the silo, which a drain
-            /// waits for: dropping the future does not take it back. Links call it
+            /// the ingress has no room, in its
+            /// [mailbox](crate::ClusterConfig::ingress_mailbox) or among
+            /// [those it holds](crate::ClusterConfig::ingress_requests), a call
+            /// is declined at once, and any other frame waits as long, or until
+            /// its leave ended, in a queue of the silo, which a drain
+            /// waits for: dropping the future does not take it back. Replies
+            /// wait for room in the mailbox alone. Links call it
             /// from the task that reads their transport, one per frame, and
             /// answer the peer once it returns.
             ///
