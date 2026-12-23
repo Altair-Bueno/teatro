@@ -26,7 +26,7 @@ use teatro_embassy::drive;
 pub(crate) const STEP: Duration = Duration::from_millis(1);
 
 /// The time since the Unix epoch as a suite's silo starts.
-pub(crate) const SINCE_EPOCH: core::time::Duration = core::time::Duration::from_secs(1_800_000_000);
+pub(crate) const SINCE_EPOCH: core::time::Duration = core::time::Duration::from_hours(500_000);
 
 /// Moves the clock one [`STEP`], waking the timers then due. Call it only
 /// when no task can run.
