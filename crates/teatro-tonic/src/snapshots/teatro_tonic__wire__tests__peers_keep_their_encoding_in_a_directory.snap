@@ -1,0 +1,5 @@
+---
+source: crates/teatro-tonic/src/wire.rs
+expression: hex.concat()
+---
+15687474703a2f2f73696c6f2e746573743a37303730888e98a8c0e0808101

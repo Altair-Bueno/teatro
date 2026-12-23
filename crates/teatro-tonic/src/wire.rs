@@ -450,6 +450,18 @@ mod tests {
         insta::assert_snapshot!(encodings(samples));
     }
 
+    /// A [`Peer`] also leaves the link: a cluster's directory keeps it, in
+    /// the cluster's codec, in claims and records of silos. A version that
+    /// encodes it otherwise reads those of the other as another address, or
+    /// not at all, whatever the frames between them say.
+    #[test]
+    fn peers_keep_their_encoding_in_a_directory() {
+        let bytes = postcard::to_allocvec(&me()).unwrap();
+        let hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+
+        insta::assert_snapshot!(hex.concat());
+    }
+
     /// Where a delivery is sent. A silo of another name answers
     /// `UNIMPLEMENTED`, so no frame would pass between old and new silos,
     /// nor from a client outside to a border.
