@@ -118,9 +118,11 @@
 //! or of the silo's own outcomes that was lost. Where no other silo can stand
 //! in, senders see more than a pause: a standalone silo hands messages back,
 //! and senders to grains that cannot leave their silo wait until their
-//! deadline. And a message that a link took and could not deliver, with nobody
-//! having told of a drain, may fail before its deadline once the drained silo
-//! left.
+//! deadline. A timer's firing, and what the clock tells a reminder grain, is
+//! given up sooner, once no silo can host its grain: the timer stays in its
+//! table and fires again. And a message that a link took and could not deliver,
+//! with nobody having told of a drain, may fail before its deadline once the
+//! drained silo left.
 //!
 //! A [fence](Fencer::fence) does as much as it can: queued messages go to the
 //! grain's next activation, but one may fail at its deadline or the response

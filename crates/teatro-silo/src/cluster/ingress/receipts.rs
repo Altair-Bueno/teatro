@@ -15,6 +15,7 @@ use teatro::system::OneWayId;
 use teatro::system::Receive;
 use teatro::system::Respond;
 use teatro::system::TraceContext;
+use teatro::system::Wanted;
 
 use crate::binding::Binding as _;
 use crate::binding::Channels as _;
@@ -24,6 +25,7 @@ use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::cluster::Undeliverable;
 use crate::crash::fatal_call;
+use crate::delivery::Need;
 use crate::delivery::Turn;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -107,7 +109,8 @@ pub(crate) fn decline<S: Silo>(receipt: Sink<S>, why: crate::Declined) {
 
 /// Trace that the message `header` describes, sent first by `origin`, was
 /// given up for `loss`, and [tell](Silo::undelivered) the silo, unless it was
-/// an [attempt](Header::is_attempt), which is made again.
+/// an [attempt](Header::is_attempt), which is made again, or the outcome of a
+/// timer's firing, which its grain does without.
 pub(crate) fn lose<S: Silo>(
     silo: &'static S,
     header: Header,
@@ -134,7 +137,7 @@ pub(crate) fn undelivered<S: Silo>(
     crate::trace::lost(given_up, to);
     #[cfg(not(feature = "tracing"))]
     let _: Option<(&'static str, &dyn fmt::Debug)> = to;
-    if given_up.header.is_attempt() {
+    if given_up.header.is_attempt() || crate::timers::is_fired(&given_up.header) {
         return;
     }
     fatal_call("an undelivered hook", || silo.undelivered(given_up));
@@ -154,6 +157,27 @@ pub(super) fn give_up<S: Silo>(
     lose(silo, header, Some(origin.clone()), loss, None);
     gave_up(receipt);
     sink.fail(loss.into());
+}
+
+/// Whether a frame described by `header`, with `continuation`, is needed: not
+/// a firing, nor the outcome of one, nor a call of the clock, which are sent
+/// again or done without.
+pub(super) fn need_of<S: Silo>(
+    header: &Header,
+    continuation: Option<&Continuation<BufferOf<S>>>,
+) -> Need {
+    let expendable = match header.kind {
+        Kind::Send | Kind::Outcome | Kind::NoOutcome(_) => {
+            continuation.is_some_and(|to| to.wanted == Wanted::Acknowledgement)
+        }
+        Kind::Call(_) => crate::timers::is_due(header.message),
+        Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => false,
+    };
+    if expendable {
+        Need::Expendable
+    } else {
+        Need::Needed
+    }
 }
 
 /// The frame carrying the outcome of a call to the grain its

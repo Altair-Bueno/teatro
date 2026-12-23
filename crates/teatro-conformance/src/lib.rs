@@ -816,6 +816,78 @@ impl<G: Virtual> Scans<G> for LastingStores {
     }
 }
 
+/// The store of the counters' reminder grains: a [`MemoryStore`] whose saves
+/// of the timers of counter [`HELD`] wait at its [`SaveGate`], when it has one.
+#[derive(teatro::LocalDispatch)]
+pub struct HeldTables<B: Binding> {
+    store: MemoryStore<CounterTables>,
+    gate: Option<SaveGate<B>>,
+}
+
+impl<B: Binding> fmt::Debug for HeldTables<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldTables")
+            .field("gated", &self.gate.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Binding> Grain for HeldTables<B> {
+    type Interface = StoreApi<CounterTables>;
+    type Error = Infallible;
+}
+
+impl<B: Binding> Pinned for HeldTables<B> {}
+
+impl<B, C> LocalHandle<Load<CounterTables>, C> for HeldTables<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<CounterTables>>,
+{
+    fn handle(
+        &mut self,
+        load: Load<CounterTables>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Option<(CounterTables, ETag)>, Infallible>> {
+        LocalHandle::handle(&mut self.store, load, cx)
+    }
+}
+
+impl<B, C> LocalHandle<Clear<CounterTables>, C> for HeldTables<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<CounterTables>>,
+{
+    fn handle(
+        &mut self,
+        clear: Clear<CounterTables>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> {
+        LocalHandle::handle(&mut self.store, clear, cx)
+    }
+}
+
+impl<B, C> LocalHandle<Save<CounterTables>, C> for HeldTables<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = StoreApi<CounterTables>>,
+{
+    async fn handle(
+        &mut self,
+        save: Save<CounterTables>,
+        cx: &mut C,
+    ) -> Result<Saved<CounterTables>, Infallible> {
+        let key = *cx.id().key().key();
+        if key == HELD
+            && let Some(gate) = &mut self.gate
+        {
+            let _test_gone = B::Channels::try_send(&gate.entered, key);
+            let _released_or_gone = B::Channels::recv(&mut gate.release).await;
+        }
+        LocalHandle::handle(&mut self.store, save, cx).await
+    }
+}
+
 /// Key of the counter whose saves a [`HeldStore`] holds.
 pub const HELD: u32 = 15;
 
@@ -1518,6 +1590,9 @@ type CounterTimers = TimerApi<CounterApi, CounterMail>;
 
 /// The reminder grains that keep a counter's timers.
 type CounterReminders = teatro_silo::RemindersApi<CounterApi, CounterMail>;
+
+/// Their state, as the store has it.
+type CounterTables = Reminders<CounterApi, CounterMail>;
 
 /// How long a reminder grain of the suite's cluster may idle before it
 /// retires.
@@ -4879,12 +4954,14 @@ where
 /// The gates of one silo of the suite's cluster: where its counters'
 /// store holds saves, where its view of the directory holds claims, and
 /// where its spawner holds tasks, each when given, and who else hears of the
-/// messages it gives up.
+/// messages it gives up, and where the store of its reminder grains holds
+/// saves.
 type MemberGates<B> = (
     Option<SaveGate<B>>,
     Option<SaveGate<B>>,
     Option<SpawnGate<B>>,
     Option<Ear<B>>,
+    Option<SaveGate<B>>,
 );
 
 /// Where a [`HeldSpawner`] is told to hold the next task it is handed,
@@ -5436,7 +5513,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         idle: Option<Duration>,
         shared: Option<&'static Self>,
         joint: &Joint<'_, B>,
-        (saves, claiming, spawns, ear): MemberGates<B>,
+        (saves, claiming, spawns, ear, tables): MemberGates<B>,
     ) -> (&'static Self, Boot<Self>) {
         let Joint {
             wires,
@@ -5509,7 +5586,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             ),
             counters,
             counter_store,
-            counter_timers: Self::timers(&mut boot, tuning, shared),
+            counter_timers: Self::timers(&mut boot, tuning, shared, tables),
             clock: local::clock(&mut boot, tuning.clock_config()),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
@@ -5542,13 +5619,16 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
     /// The pool and the pinned grain other silos reach: hosted here as
     /// `role` says, or reached on another silo.
     /// The counters' timers: their reminder grains keep their tables in the
-    /// store of `shared` when given, unless `tuning` keeps stores per silo.
+    /// store of `shared` when given, or in one that holds their saves at
+    /// `tables`, those of firings deferred until they retire, unless `tuning`
+    /// keeps stores per silo.
     fn timers(
         boot: &mut Boot<Self>,
         tuning: Tuning,
         shared: Option<&'static Self>,
+        tables: Option<SaveGate<B>>,
     ) -> TimerHosts<CounterApi, Self> {
-        let config = kit_timers(
+        let mut config = kit_timers(
             tuning.reminders,
             tuning.firing_attempts,
             tuning.ack_wait,
@@ -5557,7 +5637,17 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         if tuning.per_silo_stores {
             return local::host_timers(boot, config, MemoryStores);
         }
+        if tables.is_some() {
+            config.reminders.defer_for = Some(RESPONSE_TIMEOUT * 100);
+        }
         let mut timers = local::host_timers(boot, config, LastingStores);
+        if let Some(gate) = tables {
+            let held = HeldTables {
+                store: MemoryStore::default(),
+                gate: Some(gate),
+            };
+            timers.reminders.store = local::pin_all(boot, HostConfig::default(), held);
+        }
         if let Some(store) = shared.and_then(|other| other.counter_timers.reminders.store.share()) {
             timers.reminders.store = store;
         }
@@ -5876,13 +5966,13 @@ fn linked_cluster<H: Harness>(
         idle,
         None,
         &joint,
-        (saves, None, None, None),
+        (saves, None, None, None, None),
     );
     let joint = Joint {
         hold: right_hold,
         ..joint
     };
-    let gates = (None, claims, spawns, ear);
+    let gates = (None, claims, spawns, ear, None);
     let (r, mut right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, gates);
     prepare(&mut right_boot);
     assert!(
@@ -5933,7 +6023,13 @@ fn lone_silo<H: Harness>(
         per_silo_stores,
         ..Tuning::LOOSE
     };
-    gated_lone_silo::<H>(binding, tuning, config, (None, None, None, None), None)
+    gated_lone_silo::<H>(
+        binding,
+        tuning,
+        config,
+        (None, None, None, None, None),
+        None,
+    )
 }
 
 /// [`lone_silo`], its silos tuned as `tuning` says, and [`RIGHT`] held up and
@@ -5964,7 +6060,7 @@ fn gated_lone_silo<H: Harness>(
     };
     let host = Role::Host;
     let (right, right_boot) = Kit::member(binding.clone(), RIGHT, host, None, None, &joint, gates);
-    let ungated = (None, None, None, None);
+    let ungated = (None, None, None, None, None);
     let (silo, boot) = Kit::member(binding, LEFT, host, None, Some(right), &joint, ungated);
     let started = right_boot.start(right);
     assert!(started.is_ok(), "the binding refused a suite grain");
@@ -8586,7 +8682,7 @@ pub async fn messages_waiting_out_a_drain_reach_the_next_host_once<H: Harness>(
             tuning: Tuning::LOOSE,
             hold: None,
         };
-        let gates = (None, None, None, None);
+        let gates = (None, None, None, None, None);
         let (next, boot) = Kit::member(
             binding.clone(),
             THIRD,
@@ -8640,7 +8736,7 @@ async fn declined_by_a_host_that_left<H: Harness>(
         role,
         config,
         Tuning::LOOSE,
-        (None, None, None, None),
+        (None, None, None, None, None),
     );
     let left = Client::new(silo);
     let (interface, key) = match role {
@@ -9308,7 +9404,7 @@ pub async fn calls_leave_a_hung_holder_once_its_location_lapsed<H: Harness>(bind
         Role::Host,
         ClusterConfig::default(),
         tuning,
-        (None, None, None, None),
+        (None, None, None, None, None),
     );
     let left = Client::new(silo);
     advertised(&binding, left).await;
@@ -10266,7 +10362,7 @@ pub async fn last_silos_drain_cleanly_as_a_timer_fires<H: Harness>(binding: H::B
         entered,
         release: released,
     };
-    let gates = (Some(saves), None, None, Some(Ear::Told(ear)));
+    let gates = (Some(saves), None, None, Some(Ear::Told(ear)), None);
     let config = ClusterConfig::default();
     let (right, running, _late) =
         gated_lone_silo::<H>(binding.clone(), Tuning::LOOSE, config, gates, None);
@@ -13401,7 +13497,7 @@ type Watched<B> = (&'static Kit<B>, KitInbox<B>, KitInbox<B>);
 /// [`lone`], also reaching [`THIRD`]: the frames [`LEFT`] sends to
 /// [`RIGHT`], then those it sends to [`THIRD`], which no silo reads either.
 fn watched<H: Harness>(binding: H::Binding) -> Watched<H::Binding> {
-    watched_with::<H>(binding, Tuning::LOOSE, (None, None, None, None))
+    watched_with::<H>(binding, Tuning::LOOSE, (None, None, None, None, None))
 }
 
 /// [`watched`], [`LEFT`] tuned as `tuning` says and holding at `gates`.
@@ -13888,7 +13984,7 @@ pub async fn moved_notices_do_not_make_a_location_trusted_longer<H: Harness>(bin
         binding.clone(),
         ClusterConfig::default(),
         tuning,
-        (None, None, None, None),
+        (None, None, None, None, None),
     );
     located_on_right(&binding, left, (&mut right, &mut third), 64).await;
     binding.sleep(ttl * 3 / 4).await;
@@ -14804,7 +14900,7 @@ pub async fn calls_refused_once_sent_again_are_refused<H: Harness>(binding: H::B
         binding.clone(),
         config,
         Tuning::LOOSE,
-        (None, None, None, None),
+        (None, None, None, None, None),
     );
     let client = Client::new(left);
     claim_as(client, RIGHT, 81).await;
@@ -15210,7 +15306,7 @@ pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(bindi
         Role::Host,
         ClusterConfig::default(),
         tuning,
-        (None, None, Some(spawns), None),
+        (None, None, Some(spawns), None, None),
         Some(Holding::InTurn(offer, true)),
     );
     let client = Client::new(left);
@@ -15290,8 +15386,11 @@ pub async fn calls_nobody_here_serves_are_declined_while_the_spawner_is_full<H: 
         entered: spawn_entered,
         release: spawn_released,
     };
-    let (left, _right, _third) =
-        watched_with::<H>(binding.clone(), tuning, (None, None, Some(spawns), None));
+    let (left, _right, _third) = watched_with::<H>(
+        binding.clone(),
+        tuning,
+        (None, None, Some(spawns), None, None),
+    );
     hold_the_spawner(left, &holds, &mut held).await;
     let get = Fingerprint::message::<Get>();
     let call = raw::<NobodyApi>(1, get, Kind::Call(9), Vec::new());
@@ -15879,8 +15978,15 @@ macro_rules! conformance_tests {
             drains_after_one_that_a_turn_outlasted_wait_for_it,
             drains_are_cut_short_by_messages_no_silo_takes,
             drains_are_cut_short_by_calls_no_silo_takes,
+            drains_give_up_acknowledgements_no_silo_takes_without_waiting,
+            drains_give_up_acknowledgement_frames_their_last_host_declined,
+            drains_give_up_dues_no_silo_takes_without_waiting,
+            drains_give_up_firings_no_silo_takes_without_waiting,
+            drains_wait_for_messages_taken_in_as_a_firing_is,
             calls_into_for_a_retiring_grain_run_on_its_next_silo,
             outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain,
+            drains_give_up_acknowledgement_frames_no_silo_takes,
+            drains_hand_acknowledgements_to_the_silo_of_their_grain,
             fenced_drains_wait_for_the_lookups_they_asked,
             fenced_drains_ask_again_for_a_lookup_without_an_answer,
         );
@@ -15893,6 +15999,7 @@ macro_rules! conformance_tests {
             drains_tell_of_turns_lost_before_their_first_poll,
             drains_tell_of_messages_behind_a_refused_save,
             drains_tell_of_messages_to_a_grain_that_does_not_load,
+            drains_do_not_tell_of_firings_for_a_grain_that_does_not_load,
             drains_tell_of_messages_to_a_grain_whose_first_save_is_refused,
             drains_do_not_tell_of_messages_given_up_before_them,
             drains_hand_on_for_more_grains_than_a_channel_holds,

@@ -267,7 +267,7 @@ pub async fn waiting_sends_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
             entered,
             release: released,
         };
-        let gates = (Some(saves), None, None, None);
+        let gates = (Some(saves), None, None, None, None);
         let (left, mut right, _third) =
             watched_as::<H>(binding.clone(), Role::Host, offering(1), TIGHT, gates);
         let left = Client::new(left);
@@ -299,7 +299,7 @@ pub async fn waiting_sends_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
 pub async fn drains_wait_for_sends_to_a_full_grain<H: Harness>(binding: H::Binding) {
     for window in [None, Some(SETTLE)] {
         let key = 166;
-        let gates = (None, None, None, None);
+        let gates = (None, None, None, None, None);
         let ((left, mut right, _third), running) = watched_draining::<H>(
             binding.clone(),
             Role::Remote,
@@ -348,7 +348,7 @@ pub async fn sends_whose_receipt_is_late_are_reported_once<H: Harness>(binding: 
         let key = 167;
         let mut config = offering(1);
         config.refusal_margin = RESPONSE_TIMEOUT / 2;
-        let gates = (None, None, None, None);
+        let gates = (None, None, None, None, None);
         let ((left, mut right, _third), running) =
             watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
         let left = Client::new(left);
@@ -491,7 +491,7 @@ pub async fn drains_wait_for_sends_their_links_still_have<H: Harness>(binding: H
     for (fate, loss) in fates {
         let key = 172;
         let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-        let gates = (None, None, None, Some(Ear::Told(ear)));
+        let gates = (None, None, None, Some(Ear::Told(ear)), None);
         let ((left, mut right, _third), running) = watched_draining::<H>(
             binding.clone(),
             Role::Host,
@@ -581,7 +581,7 @@ pub async fn calls_into_a_grain_that_stays_full_end_refused<H: Harness>(binding:
 /// request, and no drain waits for it after that.
 pub async fn offers_answered_with_an_outcome_give_their_turn_back<H: Harness>(binding: H::Binding) {
     let key = 175;
-    let gates = (None, None, None, None);
+    let gates = (None, None, None, None, None);
     let ((left, mut right, _third), running) = watched_draining::<H>(
         binding.clone(),
         Role::Host,
@@ -627,7 +627,7 @@ pub async fn sends_wait_one_response_timeout_in_all<H: Harness>(binding: H::Bind
     let key = 169;
     let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
     let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gates = (None, None, None, None);
+    let gates = (None, None, None, None, None);
     let links = Some(Holding::Abreast(gate));
     let ((left, mut right, _third), _running) = watched_holding::<H>(
         binding.clone(),

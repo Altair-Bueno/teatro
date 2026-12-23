@@ -48,6 +48,7 @@ use crate::cluster::Served;
 use crate::cluster::encode;
 use crate::config::Deferral;
 use crate::config::DrainConfig;
+use crate::delivery::Need;
 use crate::delivery::Turn;
 use crate::spawner::Refused;
 #[cfg(feature = "tracing")]
@@ -97,6 +98,11 @@ pub(crate) trait Proceed<S: Silo>: Send {
         Wanted::Reply
     }
 
+    /// Whether the request is [expendable](Sink::expendable).
+    fn expendable(&self) -> bool {
+        self.wanted() == Wanted::Acknowledgement
+    }
+
     /// The silo whose call this answers, and the call's correlation id,
     /// when the outcome is the reply to a call from another silo.
     fn caller(&self) -> Option<(PeerOf<S>, u64)> {
@@ -137,13 +143,15 @@ pub(crate) type Released<S> = ReplyReceiver<S>;
 
 /// A reply to another silo that did not leave yet, which holds up the
 /// silo's drains: until it is [settled](Self::settle), or dropped before
-/// then, which tells them that the reply was lost.
-pub(crate) struct Owed<S: Silo>(Option<Hold<S>>);
+/// then, which tells them that the reply was lost, unless its grain does
+/// without it.
+pub(crate) struct Owed<S: Silo>(Option<Hold<S>>, Need);
 
 impl<S: Silo> Owed<S> {
-    /// The reply to a request that holds up drains through `held`.
-    pub(crate) const fn to(held: Hold<S>) -> Self {
-        Self(Some(held))
+    /// The reply to a request that holds up drains through `held`, and is
+    /// lost if it does not leave, as `need` says.
+    pub(crate) const fn to(held: Hold<S>, need: Need) -> Self {
+        Self(Some(held), need)
     }
 
     /// The reply left the silo: let the drains go.
@@ -154,7 +162,7 @@ impl<S: Silo> Owed<S> {
 
 impl<S: Silo> Drop for Owed<S> {
     fn drop(&mut self) {
-        if let Some(held) = &self.0 {
+        if let Self(Some(held), Need::Needed) = self {
             let _told_already = ChannelsOf::<S>::try_send(held, Err(CallError::NoReply));
         }
     }
@@ -168,6 +176,8 @@ struct Calling<S: Silo> {
     ends: Duration,
     /// The place of its call in the order of all calls, once it asked to leave.
     place: Option<u64>,
+    /// Whether the request is [expendable](Sink::expendable).
+    expendable: bool,
 }
 
 enum Outcome<S: Silo> {
@@ -239,7 +249,8 @@ pub(crate) struct Sink<S: Silo> {
 }
 
 impl<S: Silo> Sink<S> {
-    /// A request the engine sends for its own sake, which nobody misses.
+    /// A request the engine sends for its own sake, or an acknowledgement:
+    /// nobody misses it.
     pub(crate) const fn nobody() -> Self {
         Self {
             outcome: None,
@@ -264,11 +275,13 @@ impl<S: Silo> Sink<S> {
     }
 
     /// A caller awaits the reply until `ends`, which `decode` reads back when
-    /// it comes from another silo.
+    /// it comes from another silo. The caller of an `expendable` request asks
+    /// again.
     pub(crate) const fn calling(
         sender: ReplySender<S>,
         decode: crate::cluster::Decoder<S>,
         ends: Duration,
+        expendable: bool,
     ) -> Self {
         Self {
             outcome: Some(Outcome::Await(
@@ -277,6 +290,7 @@ impl<S: Silo> Sink<S> {
                     decode,
                     ends,
                     place: None,
+                    expendable,
                 }),
             )),
             wire: None,
@@ -470,6 +484,24 @@ impl<S: Silo> Sink<S> {
         }
     }
 
+    /// Whether giving the request up is no loss, as whoever sent it sends it
+    /// again, or does without: a firing, the outcome of one, a
+    /// [`Due`](crate::timers::Due), or what the engine sends for its own sake.
+    pub(crate) fn expendable(&self) -> bool {
+        match &self.outcome {
+            None => true,
+            Some(Outcome::Await(_, calling)) => calling.is_some_and(|calling| calling.expendable),
+            Some(Outcome::Continue(_, next)) => next.expendable(),
+            Some(
+                Outcome::Ignore
+                | Outcome::Counted(..)
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..),
+            ) => false,
+        }
+    }
+
     /// How the reply a caller awaits is read back from another silo, when
     /// the caller said.
     pub(crate) fn decoder(&self) -> Option<crate::cluster::Decoder<S>> {
@@ -562,8 +594,9 @@ impl<S: Silo> Sink<S> {
     }
 
     fn deliver(&mut self, outcome: Result<Reply, CallError>) {
+        let need = Need::of(self);
         if let Some(sink) = self.outcome.take() {
-            sink.deliver(outcome, Owed(self.wire.take()));
+            sink.deliver(outcome, Owed(self.wire.take(), need));
         }
     }
 
@@ -1523,6 +1556,13 @@ pub struct Drained {
     /// silo's [persistent channel](crate::local::channel) did not say how many
     /// messages it keeps, or had not read yet what its log holds, so that
     /// [`kept`](Self::kept) is only what is known of.
+    ///
+    /// Giving up a timer's firing, the [acknowledgement] of one, or what the
+    /// clock tells a reminder grain does not set it by itself, as the timer
+    /// stays in its table and fires again. Such a message still under way as
+    /// the window passes does, like any other.
+    ///
+    /// [acknowledgement]: teatro::system::Wanted::Acknowledgement
     ///
     /// Activations of virtual grains may still run then, which this does not
     /// tell apart: their silo is fenced and keeps their claims until its lease

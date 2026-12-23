@@ -919,7 +919,7 @@ pub async fn drains_do_not_wait_for_the_grains_a_look_woke<H: TimerHarness>(bind
         ..Tuning::LOOSE
     };
     let config = ClusterConfig::default();
-    let gates = (None, None, None, None);
+    let gates = (None, None, None, None, None);
     let (right, _right_running, late) =
         gated_lone_silo::<H>(binding.clone(), tuning, config, gates, Some(steer));
     advertised(&binding, right).await;

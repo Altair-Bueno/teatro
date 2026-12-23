@@ -1,6 +1,7 @@
 //! Two drains that overlap and one activation that ends meanwhile, in every
 //! order of their steps: what is lost between the beginning of a drain and
-//! its last look is in the report of that drain, and nothing else is.
+//! its last look is in the report of that drain, and nothing else is. An
+//! [expendable](Sink::expendable) message given up is no loss.
 //!
 //! The [`Activator`], its [`Backlog`] and what a drain [looks](look) at are
 //! the real ones. The steps of the task of the activation, of a drain and of
@@ -182,10 +183,15 @@ struct Overlap {
     /// Messages still to ask, and drains that may still be dropped.
     asks: u32,
     drops: u8,
+    /// How many ask in all.
+    asked_for: u32,
+    /// The messages whose loss is none.
+    expendable: &'static [u32],
     /// What became of each message, by its number.
     delivered: Vec<u32>,
     given_up: Vec<u32>,
-    /// When a message was given up last, and when the turns were lost.
+    /// When a message was given up last that is a loss, and when the turns were
+    /// lost.
     lost: Option<Duration>,
     turns: Option<Duration>,
     /// The latest loss the activator was told of, and of how many lost turns.
@@ -214,7 +220,12 @@ fn ended(finished: &mut Finished<Node>) -> bool {
 
 impl Overlap {
     /// An activation that runs, and two drains to begin.
-    fn new(silo: &'static Node, windows: [Option<Duration>; 2], asks: u32, drops: u8) -> Self {
+    fn new(
+        silo: &'static Node,
+        windows: [Option<Duration>; 2],
+        (asks, drops): (u32, u8),
+        expendable: &'static [u32],
+    ) -> Self {
         let (fences, standings) = Wires::channel(Capacity::Unbounded);
         let (asker, questions) = Wires::channel(Capacity::Unbounded);
         let (_, inbox) = Wires::channel(Capacity::ONE);
@@ -232,7 +243,7 @@ impl Overlap {
             (standings, asker.clone()),
         );
         let (reply, _answer) = Wires::channel(Capacity::ONE);
-        let Plan::Claim(_, claim) = activator.decide(silo, resolve(reply, false)) else {
+        let Plan::Claim(_, claim) = activator.decide(silo, resolve(reply, false, false)) else {
             unreachable!("nothing is known of the grain");
         };
         let settled = Settled {
@@ -277,6 +288,8 @@ impl Overlap {
             drains,
             asks,
             drops,
+            asked_for: asks,
+            expendable,
             delivered: Vec::new(),
             given_up: Vec::new(),
             lost: None,
@@ -293,10 +306,14 @@ impl Overlap {
         self.backlog.hear(&mut Context::from_waker(Waker::noop()));
     }
 
-    fn give_up(&mut self, message: u32) -> Duration {
+    /// Give a message up, and return when, if it is a loss to tell of.
+    fn give_up(&mut self, message: u32) -> Option<Duration> {
         self.given_up.push(message);
+        if self.expendable.contains(&message) {
+            return None;
+        }
         self.lost = Some(self.now);
-        self.now
+        self.lost
     }
 
     fn tell_gave_up(&mut self, at: Option<Duration>) {
@@ -321,7 +338,9 @@ impl Overlap {
             Mail::Resolve(message) => {
                 let (reply, answer) = Wires::channel(Capacity::ONE);
                 self.senders.push((message, answer));
-                self.activator.decide(self.silo, resolve(reply, true))
+                let expendable = self.expendable.contains(&message);
+                let resolve = resolve(reply, true, expendable);
+                self.activator.decide(self.silo, resolve)
             }
             Mail::Settled(question) => {
                 let settled = Settled {
@@ -336,14 +355,15 @@ impl Overlap {
             self.asked.push_back(question);
         }
         let told = !take(&mut self.activator.turned_away).is_empty();
-        let dropped = self.answer();
+        let mut dropped = self.answer();
         let mut gave_up = told.then_some(self.now);
         for mut inbox in take(&mut self.activator.abandoned) {
             while let Some(envelope) = Wires::try_recv(&mut inbox) {
-                gave_up = Some(self.give_up(envelope.request));
+                dropped = true;
+                gave_up = self.give_up(envelope.request).or(gave_up);
             }
         }
-        if (dropped || gave_up.is_some()) && (!self.passed || self.awaited()) {
+        if (dropped || told) && (!self.passed || self.awaited()) {
             self.wrong = Some("the activator gave a message up while a drain waited for it");
         }
         self.tell_gave_up(gave_up);
@@ -362,7 +382,12 @@ impl Overlap {
             match Wires::poll_recv(&mut answer, cx) {
                 Poll::Pending => self.senders.push((message, answer)),
                 Poll::Ready(Some(Resolved::Local(parking, _))) => {
-                    let envelope = Envelope::new(GRAIN, message, Sink::nobody(), None);
+                    let sink = if self.expendable.contains(&message) {
+                        Sink::nobody()
+                    } else {
+                        Sink::ignore()
+                    };
+                    let envelope = Envelope::new(GRAIN, message, sink, None);
                     let _taken = Wires::try_send(&parking, envelope);
                 }
                 Poll::Ready(Some(_)) => self.delivered.push(message),
@@ -390,7 +415,7 @@ impl Overlap {
             End::Leftovers => (false, true),
             End::Refused => (true, true),
             End::Unserved => {
-                self.ran.gave_up = Some(self.give_up(LEFTOVER));
+                self.ran.gave_up = self.give_up(LEFTOVER);
                 self.ran.steps.push_back(Step::Finish);
                 (false, false)
             }
@@ -434,7 +459,7 @@ impl Overlap {
             Some(Step::HandBack) => {
                 if let Some(message) = self.ran.leftover.take() {
                     if gives_up {
-                        self.ran.gave_up = Some(self.give_up(message));
+                        self.ran.gave_up = self.give_up(message);
                     } else {
                         self.delivered.push(message);
                     }
@@ -489,7 +514,7 @@ impl Overlap {
         };
         if gives_up {
             for message in take(&mut handed.left) {
-                handed.gave_up = Some(self.give_up(message));
+                handed.gave_up = self.give_up(message).or(handed.gave_up);
             }
         } else if let Some(message) = handed.left.pop_front() {
             self.delivered.push(message);
@@ -745,6 +770,12 @@ impl Overlap {
             (phase, runs)
         });
         let mail: Vec<_> = self.mail.iter().map(Mail::kind).collect();
+        // They are parked in the order they asked in.
+        let ended =
+            |message: &u32| self.delivered.contains(message) || self.given_up.contains(message);
+        let open: Vec<_> = (self.asks..self.asked_for)
+            .filter(|it| !ended(it))
+            .collect();
         let activator = &self.activator;
         let kept = (
             activator.draining,
@@ -762,7 +793,7 @@ impl Overlap {
                 .collect::<Vec<_>>(),
         );
         let ran = &self.ran;
-        let handed = ran.handed.as_ref().map(|handed| handed.left.len());
+        let handed = ran.handed.as_ref().map(|handed| &handed.left);
         let task = (
             ran.held.is_some(),
             &ran.steps,
@@ -782,7 +813,11 @@ impl Overlap {
             self.asks,
             self.drops,
             self.passed,
-            self.senders.len(),
+            self.senders
+                .iter()
+                .map(|(message, _)| *message)
+                .collect::<Vec<_>>(),
+            open,
             self.asked.len(),
             slot,
         );
@@ -811,6 +846,7 @@ const fn is_elsewhere(slot: &Slot<ModelApi, Node, u32>) -> bool {
 fn resolve(
     reply: <Wires as Channels>::Sender<Resolved<ModelApi, Node, u32>>,
     crosses: bool,
+    expendable: bool,
 ) -> Resolve<ModelApi, Node, u32> {
     Resolve {
         key: GRAIN,
@@ -818,6 +854,7 @@ fn resolve(
         fresh: false,
         crosses,
         foreign: None,
+        expendable,
     }
 }
 
@@ -825,21 +862,26 @@ const EARLY: Duration = Duration::from_secs(7_200);
 const LATE: Duration = Duration::from_secs(10_800);
 
 #[rstest]
-#[case::two_messages([None, None], 2, 0)]
-#[case::one_dropped([None, None], 1, 1)]
-#[case::one_with_a_window([Some(EARLY), None], 1, 0)]
-#[case::one_with_a_window_and_one_dropped([Some(EARLY), None], 1, 1)]
-#[case::windows_that_differ([Some(EARLY), Some(LATE)], 1, 0)]
+#[case::two_messages([None, None], (2, 0), &[])]
+#[case::one_dropped([None, None], (1, 1), &[])]
+#[case::one_with_a_window([Some(EARLY), None], (1, 0), &[])]
+#[case::one_with_a_window_and_one_dropped([Some(EARLY), None], (1, 1), &[])]
+#[case::windows_that_differ([Some(EARLY), Some(LATE)], (1, 0), &[])]
+#[case::one_of_two_messages_expendable([None, None], (2, 0), &[1])]
+#[case::the_message_expendable([Some(EARLY), None], (1, 0), &[0])]
+#[case::the_leftover_expendable([Some(EARLY), None], (1, 0), &[LEFTOVER])]
+#[case::all_expendable([Some(EARLY), Some(LATE)], (1, 0), &[0, LEFTOVER])]
+#[case::all_expendable_and_one_dropped([Some(EARLY), None], (1, 1), &[0, LEFTOVER])]
 fn overlapping_drains_tell_of_every_loss_in_their_span(
     #[case] windows: [Option<Duration>; 2],
-    #[case] asks: u32,
-    #[case] drops: u8,
+    #[case] left: (u32, u8),
+    #[case] expendable: &'static [u32],
 ) {
     let silo = node();
     let mut seen = HashSet::new();
     let mut orders = alloc::vec![Vec::new()];
     while let Some(order) = orders.pop() {
-        let mut world = Overlap::new(silo, windows, asks, drops);
+        let mut world = Overlap::new(silo, windows, left, expendable);
         for event in &order {
             world.step(*event);
         }

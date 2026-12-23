@@ -311,6 +311,29 @@ pub(crate) enum Patience {
     Hasty,
 }
 
+/// What a delivery does once the directory answered that no silo can host
+/// the grain because of a drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// Wait for a host, as the delivery's [`Patience`] says.
+    Needed,
+    /// Hand the value back as refused at that answer: it is
+    /// [expendable](crate::host::Sink::expendable), and a drain is not to
+    /// wait for it.
+    Expendable,
+}
+
+impl Need {
+    /// The need for a request whose outcome goes to `sink`.
+    pub(crate) fn of<S: crate::binding::Silo>(sink: &crate::host::Sink<S>) -> Self {
+        if sink.expendable() {
+            Self::Expendable
+        } else {
+            Self::Needed
+        }
+    }
+}
+
 /// Where a grain lives, for a draining silo that waited for it.
 pub(crate) enum Whereabouts {
     /// Some silo hosts it, or may.
@@ -567,7 +590,7 @@ macro_rules! delivery {
             use crate::context::{Awaiting, deadline_of, downcast};
             use crate::held_back::{HeldBack, Unrouted};
             use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Mailbox, ReplyReceiver, ReplySender, Resolved, Sink, Target, recv_within};
-            use super::{Asking, Handed, Leaving, Lent, Patience, Place, Turn, Whereabouts, wait_out};
+            use super::{Asking, Handed, Leaving, Lent, Need, Patience, Place, Turn, Whereabouts, wait_out};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
 
@@ -763,13 +786,15 @@ macro_rules! delivery {
 
             /// The mailbox of the activation of `key`, as its activator
             /// answers before `until`, asked as [`Resolve`] says with
-            /// `fresh` and `crosses`, and with `until` when `foreign`.
+            /// `fresh` and `crosses`, with `until` when `foreign`, and as
+            /// `need` says.
             pub(crate) async fn resolve<J, S, R>(
                 silo: &'static S,
                 activator: crate::host::Mailbox<crate::ActivatorApi<J, S, R>, S>,
                 key: J::Key,
                 until: Duration,
                 (fresh, crosses, foreign): (bool, bool, bool),
+                need: Need,
             ) -> Option<Resolved<J, S, R>>
             where
                 J: GrainInterface<Key: Hash>,
@@ -778,9 +803,10 @@ macro_rules! delivery {
                 $($deliver)*
             {
                 let foreign = foreign.then_some(until);
+                let expendable = need == Need::Expendable;
                 let (reply, mut resolution) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let asked = offer(silo, activator, until, (key, reply), |(key, reply)| {
-                    Envelope::internal((), Resolve { key, reply, fresh, crosses, foreign }.into())
+                    Envelope::internal((), Resolve { key, reply, fresh, crosses, foreign, expendable }.into())
                 });
                 asked.await.ok()?;
                 let wait = until.saturating_sub(silo.binding().now());
@@ -806,7 +832,7 @@ macro_rules! delivery {
                 let mut nowhere_until = None;
                 loop {
                     let asked = until(silo, None);
-                    let asking = resolve::<J, S, Mail<J, S>>(silo, activator.clone(), key.clone(), asked, (false, false, false));
+                    let asking = resolve::<J, S, Mail<J, S>>(silo, activator.clone(), key.clone(), asked, (false, false, false), Need::Expendable);
                     match asking.await {
                         Some(Resolved::Nowhere) => {}
                         Some(Resolved::Local(..) | Resolved::Remote(_)) => return Whereabouts::Somewhere,
@@ -894,7 +920,9 @@ macro_rules! delivery {
             /// end, and comes back with where the grain lives next. One that is
             /// `foreign`, sent here by a peer for a stateless grain, comes back
             /// with another silo that hosts the grain once this silo drains,
-            /// when the directory names one.
+            /// when the directory names one. One that is not
+            /// [needed](Need::Expendable) waits for no host once the directory
+            /// answered that none can be.
             #[expect(
                 clippy::too_many_arguments,
                 reason = "every argument is part of the delivery and none belongs with another"
@@ -908,7 +936,7 @@ macro_rules! delivery {
                 fresh: bool,
                 crosses: bool,
                 foreign: bool,
-                patience: Patience,
+                (patience, need): (Patience, Need),
                 kept: &mut HeldBack,
                 wrap: impl FnOnce(J::Key, T) -> Envelope<J, S, R>,
             ) -> Result<(), Refusal<J, S, T>>
@@ -957,11 +985,14 @@ macro_rules! delivery {
                 let mut fresh = fresh;
                 let mut attempts = silo.config().resolve_attempts.get();
                 loop {
-                    let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, (fresh, crosses, foreign)).await;
+                    let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, (fresh, crosses, foreign), need).await;
                     kept.resolved(resolved.as_ref());
                     let (mailbox, prepared) = match resolved {
                         None if !kept.drained() && patience != Patience::Wait => return Err(Refusal::Refused(value)),
                         None if !kept.drained() => return Err(Refusal::kept(*kept, key, value)),
+                        Some(Resolved::Nowhere) if need == Need::Expendable => {
+                            return Err(Refusal::Refused(value));
+                        }
                         None | Some(Resolved::Draining | Resolved::Nowhere) => {
                             if patience != Patience::Wait {
                                 return Err(Refusal::Fenced(Duration::ZERO, key, value));
@@ -1039,7 +1070,7 @@ macro_rules! delivery {
                     false,
                     false,
                     false,
-                    Patience::Wait,
+                    (Patience::Wait, Need::Needed),
                     &mut HeldBack::default(),
                     move |key, value| wrap(key, value).into_mailbox(),
                 )
@@ -1076,7 +1107,7 @@ macro_rules! delivery {
                     false,
                     false,
                     false,
-                    Patience::Wait,
+                    (Patience::Wait, Need::Needed),
                     &mut HeldBack::default(),
                     |key, request| Envelope::<J, S, Mail<J, S>>::request(key, request, None),
                 )
@@ -1120,6 +1151,7 @@ macro_rules! delivery {
                 let crosses = silo.network().is_some_and(|network| {
                     <S as Route<J>>::Implements::encode_mail(&network.codec, &request, &mut []).is_some()
                 });
+                let need = Need::of(&sink);
                 let delivered = deliver_to::<J, S, _, _>(
                     silo,
                     routed::<J, S>,
@@ -1129,7 +1161,7 @@ macro_rules! delivery {
                     fresh,
                     crosses,
                     false,
-                    Patience::Hasty,
+                    (Patience::Hasty, need),
                     &mut HeldBack::default(),
                     |key, (request, sink)| Envelope::new(key, S::mail(request), sink, deadline).caused(None),
                 )
@@ -1201,7 +1233,8 @@ macro_rules! delivery {
             /// [refused](Loss::Refused), whichever kept it back
             /// last; or as [lost](Loss::Lost) when its link
             /// never told whether it took it, as it may have run then.
-            /// Tells when the last of those given up was, if any was.
+            /// Tells when the last of those given up was, if any was, but for
+            /// the [expendable](Sink::expendable) ones, which are no loss.
             pub(crate) async fn hand_back<J, S>(
                 silo: &'static S,
                 key: J::Key,
@@ -1235,8 +1268,10 @@ macro_rules! delivery {
             /// or the silo it names did not take it, until `until`, then
             /// give it up as [`hand_back`] says. A silo without a network
             /// that answers for no activation, as while it drains, gives it
-            /// up at once: the grain can live nowhere else. Tells when it was
-            /// given up, if it was.
+            /// up at once: the grain can live nowhere else. An
+            /// [expendable](Sink::expendable) one is given up as soon as the
+            /// directory answered that no silo can host the grain. Tells when
+            /// it was given up, if it was and is not expendable.
             async fn hand_on<J, S>(
                 silo: &'static S,
                 key: J::Key,
@@ -1250,6 +1285,8 @@ macro_rules! delivery {
                 $($remote)*
             {
                 let handover = Route::<J>::host(silo).handover();
+                let need = Need::of(&envelope.sink);
+                let lost = || (need == Need::Needed).then(|| silo.binding().now());
                 let mut envelope = envelope;
                 let mut kept = HeldBack::default();
                 loop {
@@ -1263,12 +1300,13 @@ macro_rules! delivery {
                         true,
                         true,
                         false,
-                        Patience::Wait,
+                        (Patience::Wait, need),
                         &mut kept,
                         |_, envelope| envelope,
                     )
                     .await;
-                    let nowhere = silo.network().is_none() && matches!(delivered, Err(Refusal::Refused(_)));
+                    let settled = silo.network().is_none() || (kept.drained() && need == Need::Expendable);
+                    let nowhere = settled && matches!(delivered, Err(Refusal::Refused(_)));
                     let loss;
                     (envelope, loss) = match (delivered, handover) {
                         (Ok(()), _) => return None,
@@ -1278,7 +1316,7 @@ macro_rules! delivery {
                                 Crossed::Unconfirmed(envelope) => {
                                     evict::<J, S>(silo, at, peer, None).await;
                                     give_up::<J, S>(silo, envelope, None, Loss::Lost);
-                                    return Some(silo.binding().now());
+                                    return lost();
                                 }
                                 Crossed::Unfit(envelope) => (envelope, Loss::Refused),
                                 Crossed::Refused(envelope) => {
@@ -1290,11 +1328,11 @@ macro_rules! delivery {
                         (Err(Refusal::Fenced(lapse_in, _, envelope)), _) => {
                             (envelope, Loss::held_back(lapse_in))
                         }
-                        (Err(refusal), _) => (refusal.into_value(), Loss::Refused),
+                        (Err(refusal), _) => (refusal.into_value(), kept.loss(Loss::Refused)),
                     };
                     if nowhere || !wait_out(silo, Duration::ZERO, until).await {
                         give_up_queued::<J, S>(silo, &key, envelope, loss);
-                        return Some(silo.binding().now());
+                        return lost();
                     }
                 }
             }
@@ -1975,12 +2013,13 @@ macro_rules! delivery {
             }
 
             /// [`forward`], telling apart a value refused here from one
-            /// for a grain another silo holds.
+            /// for a grain another silo holds, and waiting for a host as
+            /// `need` says.
             pub(crate) fn forward_to<J, S, T>(
                 silo: &'static S,
                 key: J::Key,
                 value: T,
-                deadline: Option<Duration>,
+                need: Need,
                 wrap: impl FnOnce(J::Key, T) -> Envelope<J, S> $($send)* + 'static,
             ) -> impl Future<Output = Result<(), Refusal<J, S, T>>> $($send)*
             where
@@ -1991,7 +2030,7 @@ macro_rules! delivery {
                 $($forward)*
             {
                 async move {
-                    deliver_to(silo, routed::<J, S>, key, value, deadline, false, false, false, Patience::Wait, &mut HeldBack::default(), move |key, value| {
+                    deliver_to(silo, routed::<J, S>, key, value, None, false, false, false, (Patience::Wait, need), &mut HeldBack::default(), move |key, value| {
                         wrap(key, value).into_mailbox()
                     })
                     .await
@@ -2030,6 +2069,7 @@ macro_rules! delivery {
                 let to = key.clone();
                 let until = terms.leaves_by();
                 let mut key = key;
+                let need = Need::of(&sink);
                 let mut value = (msg, sink);
                 let mut kept = HeldBack::default();
                 let mut turn = None::<Turn<S>>;
@@ -2044,7 +2084,7 @@ macro_rules! delivery {
                         turn.is_some(),
                         true,
                         false,
-                        patience,
+                        (patience, need),
                         &mut kept,
                         |key, (msg, sink)| {
                             Envelope::message(key, msg, sink, terms.deadline).into_mailbox()
@@ -2285,7 +2325,8 @@ macro_rules! delivery {
                 let ends = until(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let decode = crate::cluster::decoder::<S, J, M>();
-                let sink = Sink::calling(sender, decode, ends);
+                let expendable = crate::timers::is_due(Fingerprint::message::<M>());
+                let sink = Sink::calling(sender, decode, ends, expendable);
                 let terms = Terms::awaited(deadline, ends, decode, true);
                 match post(silo, key, msg, sink, terms).await {
                     Ok(()) => Ok(Awaiting::called(silo, receiver, ends)),
@@ -2367,7 +2408,7 @@ macro_rules! delivery {
             {
                 let ends = until(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let sink = Sink::calling(sender, progressed::<S>, ends);
+                let sink = Sink::calling(sender, progressed::<S>, ends, false);
                 let mut terms = Terms::awaited(None, ends, progressed::<S>, false);
                 let to = (Fingerprint::interface::<J>(), J::VERSION, ATTEMPT);
                 let sending = transmit_encoded::<S>(silo, peer.clone(), to, encoded, attempt, sink, &mut terms, None);
@@ -2419,7 +2460,7 @@ macro_rules! delivery {
                 let to = (interface, version, Fingerprint::message::<M>());
                 let mut terms = Terms::awaited(deadline, ends, answered::<S>, true);
                 let leaves_by = terms.leaves_by();
-                let mut sink = Sink::calling(sender, answered::<S>, ends);
+                let mut sink = Sink::calling(sender, answered::<S>, ends, false);
                 let mut turn = None::<Turn<S>>;
                 let mut kept = HeldBack::default();
                 loop {
@@ -2453,7 +2494,7 @@ macro_rules! delivery {
                             }
                             let sender;
                             (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                            sink = Sink::calling(sender, answered::<S>, ends);
+                            sink = Sink::calling(sender, answered::<S>, ends, false);
                             if let Some(place) = place {
                                 sink.keep_place(place);
                             }

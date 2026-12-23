@@ -520,7 +520,7 @@ async fn wired<H: Harness>(
     KitInbox<H::Binding>,
     KitInbox<H::Binding>,
 ) {
-    let gates = (None, None, None, None);
+    let gates = (None, None, None, None, None);
     let (left, right, third) = watched_as::<H>(binding.clone(), role, config, Tuning::LOOSE, gates);
     let left = Client::new(left);
     claim_as(left, RIGHT, key).await;
@@ -729,7 +729,7 @@ pub async fn waiting_calls_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
             entered,
             release: released,
         };
-        let gates = (Some(saves), None, None, None);
+        let gates = (Some(saves), None, None, None, None);
         let (left, mut right, _third) =
             watched_as::<H>(binding.clone(), Role::Host, offering(1), TIGHT, gates);
         let left = Client::new(left);

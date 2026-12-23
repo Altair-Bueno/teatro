@@ -160,7 +160,9 @@ pub enum Wanted {
     Reply,
     /// Only whether a turn handled it: the grain's silo drops the reply, and
     /// tells a turn that [failed] from a fate nobody knows. A grain that does
-    /// not get one sends its request again, so losing it loses no message.
+    /// not get one sends its request again, so losing it, or the request,
+    /// loses no message: a draining silo gives either up without waiting for
+    /// a host once no silo can take it, and its drain may still be clean.
     ///
     /// [failed]: teatro_core::runtime::Acknowledgement::Failed
     Acknowledgement,

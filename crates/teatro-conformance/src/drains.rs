@@ -55,6 +55,8 @@ use teatro_silo::Cx;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Due;
+use teatro_silo::Fired;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -64,6 +66,7 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
+use teatro_silo::Undeliverable;
 use teatro_silo::local;
 
 use super::Add;
@@ -73,6 +76,8 @@ use super::BusApi;
 use super::Busy;
 use super::Count;
 use super::CounterApi;
+use super::CounterReminders;
+use super::Ear;
 use super::FENCE_MARGIN;
 use super::Get;
 use super::HELD;
@@ -80,6 +85,7 @@ use super::Hang;
 use super::Harness;
 use super::Kit;
 use super::KitInbox;
+use super::KitPeer;
 use super::KitReceipt;
 use super::LEFT;
 use super::LOOKED_UP;
@@ -101,6 +107,7 @@ use super::Sought;
 use super::SpawnGate;
 use super::THIRD;
 use super::TIGHT_SPAWNER;
+use super::TIMER_PERIOD;
 use super::Tallied;
 use super::TallyApi;
 use super::Tight;
@@ -122,8 +129,10 @@ use super::draining_cluster;
 use super::eventually;
 use super::fenced_config;
 use super::from_right;
+use super::gated_lone_silo;
 use super::held_turn;
 use super::hold_the_spawner;
+use super::hosted;
 use super::leased_cluster;
 use super::reply;
 use super::spawn_gate;
@@ -705,7 +714,7 @@ async fn outbound<H: Harness>(binding: &H::Binding, in_flight: Capacity) -> Outb
         .in_flight(in_flight)
         .fenced_retry(Duration::from_millis(5))
         .build();
-    let gates = (None, None, None, None);
+    let gates = (None, None, None, None, None);
     let role = Role::Host;
     let ((left, right, third), running) =
         watched_draining::<H>(binding.clone(), role, config, Tuning::LOOSE, gates);
@@ -953,7 +962,7 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
         ..Tuning::LOOSE
     };
     let config = ClusterConfig::default();
-    let gates = (None, None, Some(spawns), None);
+    let gates = (None, None, Some(spawns), None, None);
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding, Role::Host, config, tuning, gates);
     let client = Client::new(left);
@@ -990,7 +999,7 @@ pub async fn drains_wait_for_replies_the_spawner_had_no_room_for<H: Harness>(bin
         release: finished,
     };
     let (config, tuning) = (ClusterConfig::default(), TIGHT_SPAWNER);
-    let gates = (Some(saves), None, Some(spawns), None);
+    let gates = (Some(saves), None, Some(spawns), None, None);
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding, Role::Host, config, tuning, gates);
     assert_eq!(count(Client::new(left), HELD).await, Ok(0));
@@ -1327,6 +1336,204 @@ pub async fn drains_are_cut_short_by_calls_no_silo_takes<H: Harness>(binding: H:
     assert_eq!(drained, cut_short(0));
 }
 
+/// Drain the only silo that hosts counters while counter [`HELD`] retires
+/// for having been idle, the store holding its last save, and let that save
+/// end half a response timeout later. A periodic timer of the counter is
+/// armed, which first fires after `due`, on what follows that activation.
+/// Returns how the drain ended, and how long it took.
+async fn drained_while_retiring<H: Harness>(
+    binding: &H::Binding,
+    due: Duration,
+) -> (Drained, Duration) {
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let tuning = Tuning {
+        defer_turns: Capacity::from_const(100),
+        ..Tuning::LOOSE
+    };
+    let (_left, silo, running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        Some(TIMER_PERIOD),
+        fenced_config(FENCE_MARGIN),
+        tuning,
+        (Some(saves), (None, None), None, None, None),
+    );
+    let client = Client::new(silo);
+    let noted = ask::<_, CounterApi, _>(client, HELD, Note { n: 1 }).await;
+    assert_eq!(noted, Ok(1));
+    let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+    assert_eq!(saving, Some(HELD), "the idle activation never saved");
+    let period = Some(RESPONSE_TIMEOUT * 100);
+    time(client, HELD, "late", adding(due, period, 1)).await;
+    binding.sleep(TIMER_PERIOD * 2).await;
+    let started = binding.now();
+    let (drained, ()) = join(running.drain(DrainConfig::default()), async {
+        binding.sleep(RESPONSE_TIMEOUT / 2).await;
+        drop(release);
+    })
+    .await;
+    (drained, binding.now().saturating_sub(started))
+}
+
+/// The acknowledgement of a firing that ran while the silo drains is no loss
+/// once no silo hosts the reminder grain, and the drain does not wait for a
+/// host: it takes no longer than one with no firing on its way.
+pub async fn drains_give_up_acknowledgements_no_silo_takes_without_waiting<H: Harness>(
+    binding: H::Binding,
+) {
+    let late = RESPONSE_TIMEOUT * 100;
+    let (drained, usual) = drained_while_retiring::<H>(&binding, late).await;
+    assert_eq!(drained, Drained::default(), "without a firing");
+    let (drained, took) = drained_while_retiring::<H>(&binding, TIMER_PERIOD).await;
+    assert_eq!(drained, Drained::default(), "with a firing");
+    let most = usual + RESPONSE_TIMEOUT / 4;
+    assert!(took < most, "the drain took {took:?} instead of {usual:?}");
+}
+
+/// Drain the only silo that hosts counters while the reminder grain of counter
+/// [`HELD`] retires for having been idle, the store holding its last save, and
+/// let that save end once the drain withdrew the silo, and once the grain was
+/// sent what the clock tells it as a timer is due, when `told`. Its timer
+/// fired once and is due again long after the drain. Returns how the drain
+/// ended, and how long it took.
+async fn drained_while_reminders_retire<H: Harness>(
+    binding: &H::Binding,
+    told: bool,
+) -> (Drained, Duration) {
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tables = SaveGate {
+        entered,
+        release: released,
+    };
+    let gates = (None, None, None, None, Some(tables));
+    let config = fenced_config(FENCE_MARGIN);
+    let (silo, running, _late) =
+        gated_lone_silo::<H>(binding.clone(), Tuning::LOOSE, config, gates, None);
+    let let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
+    assert!(let_go.is_ok(), "the store is gone");
+    let period = Some(RESPONSE_TIMEOUT * 100);
+    time(silo, HELD, "again", adding(TIMER_PERIOD, period, 1)).await;
+    let started = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+    assert_eq!(started, Some(HELD), "the timer was not saved as it started");
+    let retiring = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+    assert_eq!(retiring, Some(HELD), "the idle reminder grain never saved");
+    let began = binding.now();
+    let interface = Fingerprint::interface::<CounterReminders>();
+    let telling = async {
+        let withdrawn = eventually(binding, || async { !hosted(silo, interface, 0).await });
+        assert!(withdrawn.await, "the draining silo still hosts timers");
+        let reminders = GrainId::<CounterReminders>::new(HELD);
+        if told {
+            let due = silo.request_local(&reminders, Due).await;
+            assert!(due.is_ok(), "the retiring grain was not told");
+            drop(release);
+            assert_eq!(reply(due.ok()).await, Err(CallError::Refused));
+        } else {
+            drop(release);
+        }
+    };
+    let (drained, ()) = join(running.drain(DrainConfig::default()), telling).await;
+    (drained, binding.now().saturating_sub(began))
+}
+
+/// What the clock tells a reminder grain that retires as the silo drains is
+/// no loss once no silo hosts that grain, although the clock hears it was
+/// refused, and the drain does not wait for a host: it takes no longer than
+/// one with the same timer whose clock had nothing to tell.
+pub async fn drains_give_up_dues_no_silo_takes_without_waiting<H: Harness>(binding: H::Binding) {
+    let (drained, usual) = drained_while_reminders_retire::<H>(&binding, false).await;
+    assert_eq!(drained, Drained::default(), "without a due");
+    let (drained, took) = drained_while_reminders_retire::<H>(&binding, true).await;
+    assert_eq!(drained, Drained::default(), "with a due");
+    let most = usual + RESPONSE_TIMEOUT / 4;
+    assert!(took < most, "the drain took {took:?} instead of {usual:?}");
+}
+
+/// Drain the only silo that hosts counters while the store holds the last
+/// save of counter [`HELD`], and let that save end once `send` has sent the
+/// counter something from the other silo, given a client of that silo and one
+/// of the silo that drains. Returns how the drain ended, and how long it took
+/// from then on.
+async fn sent_to_the_last_host_from_afar<H: Harness>(
+    binding: &H::Binding,
+    send: impl AsyncFnOnce(Client<Kit<H::Binding>>, Client<Kit<H::Binding>>),
+) -> (Drained, Duration) {
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let tuning = Tuning {
+        defer_turns: Capacity::from_const(100),
+        ..Tuning::LOOSE
+    };
+    let (left, right, running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        fenced_config(FENCE_MARGIN),
+        tuning,
+        (Some(saves), (None, None), None, None, None),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(binding, left).await;
+    let noted = ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await;
+    assert_eq!(noted, Ok(1));
+    let (drained, started) = join(running.drain(DrainConfig::default()), async {
+        let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+        assert_eq!(saving, Some(HELD), "the retiring activation never saved");
+        send(left, right).await;
+        drop(release);
+        binding.now()
+    })
+    .await;
+    (drained, binding.now().saturating_sub(started))
+}
+
+/// A firing taken in for a retiring grain that no other silo hosts is no loss
+/// of the drain, and does not make it wait for a host: the timer fires again
+/// on the grain's next silo. Nor does the acknowledgement that says so, whose
+/// reminder grain has no silo either.
+pub async fn drains_give_up_firings_no_silo_takes_without_waiting<H: Harness>(binding: H::Binding) {
+    let fire = async |_, right: Client<Kit<H::Binding>>| {
+        let mut firing = add_one(HELD, FrameKind::Send);
+        firing.continuation = Some(Continuation {
+            interface: Fingerprint::interface::<CounterReminders>(),
+            version: 1,
+            key: counter_key(HELD),
+            message: Fingerprint::message::<Fired>(),
+            wanted: Wanted::Acknowledgement,
+            context: Vec::new(),
+        });
+        let received = right.receive_local(LEFT, firing).await;
+        assert!(received.is_ok(), "the ingress refused the firing");
+    };
+    let (drained, took) = sent_to_the_last_host_from_afar::<H>(&binding, fire).await;
+    assert_eq!(drained, Drained::default());
+    assert!(took < RESPONSE_TIMEOUT / 2, "the drain waited {took:?}");
+}
+
+/// Any other message in the place of that firing is lost, and the drain waits
+/// for a silo to take it.
+pub async fn drains_wait_for_messages_taken_in_as_a_firing_is<H: Harness>(binding: H::Binding) {
+    let send = async |_, right: Client<Kit<H::Binding>>| {
+        let received = right
+            .receive_local(LEFT, add_one(HELD, FrameKind::Send))
+            .await;
+        assert!(received.is_ok(), "the ingress refused the message");
+    };
+    let (drained, took) = sent_to_the_last_host_from_afar::<H>(&binding, send).await;
+    assert_eq!(drained, cut_short(0));
+    assert!(took >= RESPONSE_TIMEOUT * 3 / 4, "it waited only {took:?}");
+}
+
 /// The counter of the silo that sends, which waits for the outcome of the
 /// call of [`calls_into_for_a_retiring_grain_run_on_its_next_silo`].
 const ASKER: u32 = 734;
@@ -1387,6 +1594,24 @@ pub async fn calls_into_for_a_retiring_grain_run_on_its_next_silo<H: Harness>(bi
     assert_eq!(count(left, HELD).await, Ok(2), "the call did not run once");
 }
 
+/// Have [`RIGHT`], the last host of `interface`, drain, and give up its claim
+/// of the grain `key`, given a client of the directory.
+async fn lets_go<B: Binding>(client: Client<Kit<B>>, interface: Fingerprint, key: Vec<u8>) {
+    let draining = Advertise {
+        interface,
+        version: 1,
+        eligible: Eligible::AnyKey,
+        hosting: Hosting::Draining,
+    };
+    assert_eq!(directory_as(client, RIGHT, draining).await, Ok(()));
+    let released = teatro::system::Release {
+        interface,
+        key,
+        number: ClaimNumber(1),
+    };
+    assert_eq!(directory_as(client, RIGHT, released).await, Ok(()));
+}
+
 /// The outcome a silo owes to a grain of an interface it does not route is
 /// kept while the last silo that hosted the grain drains, and reaches the
 /// grain on the silo that hosts it next: the silo has only the directory's
@@ -1397,7 +1622,7 @@ pub async fn outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain<H: 
     let config = ClusterConfig::builder()
         .fenced_retry(Duration::from_millis(5))
         .build();
-    let gates = (None, None, None, None);
+    let gates = (None, None, None, None, None);
     let ((left, mut right, mut third), _running) =
         watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
     let client = Client::new(left);
@@ -1418,20 +1643,7 @@ pub async fn outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain<H: 
     let Some(declined) = next_of::<H::Binding>(&mut right, FrameKind::Outcome).await else {
         unreachable!("no outcome left");
     };
-    let advertise = |hosting| Advertise {
-        interface,
-        version: 1,
-        eligible: Eligible::AnyKey,
-        hosting,
-    };
-    let drains = directory_as(client, RIGHT, advertise(Hosting::Draining)).await;
-    assert_eq!(drains, Ok(()));
-    let released = teatro::system::Release {
-        interface,
-        key: key.clone(),
-        number: ClaimNumber(1),
-    };
-    assert_eq!(directory_as(client, RIGHT, released).await, Ok(()));
+    lets_go(client, interface, key.clone()).await;
     let lapse = Err(Declined::Fenced(Duration::from_millis(1)));
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&declined, lapse);
     let waited = eventually(&binding, || async {
@@ -1439,7 +1651,13 @@ pub async fn outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain<H: 
     })
     .await;
     assert!(waited, "the outcome was given up during the drain");
-    let hosts = directory_as(client, THIRD, advertise(Hosting::Open)).await;
+    let open = Advertise {
+        interface,
+        version: 1,
+        eligible: Eligible::AnyKey,
+        hosting: Hosting::Open,
+    };
+    let hosts = directory_as(client, THIRD, open).await;
     assert_eq!(hosts, Ok(()));
     let arrived = pin!(next_of::<H::Binding>(&mut third, FrameKind::Outcome));
     let patience = pin!(binding.sleep(RESPONSE_TIMEOUT));
@@ -1447,6 +1665,108 @@ pub async fn outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain<H: 
         unreachable!("the outcome never reached the next host");
     };
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taken, Ok(()));
+}
+
+/// Where the reminder grain is that an acknowledgement goes to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reminders {
+    Nowhere,
+    /// On [`RIGHT`], which takes the acknowledgement.
+    Hosted,
+    /// On [`RIGHT`], which declines it, as its last host drains and lets go
+    /// of the grain.
+    Leaving,
+}
+
+/// Drain [`LEFT`] while the turn of a firing [`RIGHT`] sent it is held, let
+/// that turn end, and return how the drain ended, how long it took from then
+/// on, and what became of the acknowledgement. The reminder grain, of an
+/// interface [`LEFT`] does not route, is where `reminders` says.
+async fn acknowledged_while_draining<H: Harness>(
+    binding: H::Binding,
+    reminders: Reminders,
+) -> (Drained, Duration, Vec<Undeliverable<KitPeer>>) {
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gates = (Some(saves), None, None, Some(Ear::Told(ear)), None);
+    let config = fenced_config(FENCE_MARGIN);
+    let ((left, mut right, _third), running) =
+        watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
+    let (interface, key) = (Fingerprint::interface::<DockApi>(), counter_key(740));
+    if reminders != Reminders::Nowhere {
+        let claim = Claim::new(interface, key.clone(), ClaimNumber(1));
+        let claimed = directory_as(Client::new(left), RIGHT, claim).await;
+        assert_eq!(claimed, Ok(Ok(())));
+    }
+    let mut firing = add_one(HELD, FrameKind::Send);
+    firing.continuation = Some(Continuation {
+        interface,
+        version: 1,
+        key: key.clone(),
+        message: Fingerprint::message::<Fired>(),
+        wanted: Wanted::Acknowledgement,
+        context: Vec::new(),
+    });
+    from_right(left, firing).await;
+    let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+    assert_eq!(saving, Some(HELD), "the firing's turn never saved");
+    let (drained, started) = join(running.drain(DrainConfig::default()), async {
+        let started = binding.now();
+        drop(release);
+        if reminders != Reminders::Nowhere {
+            let Some(taken) = next_of::<H::Binding>(&mut right, FrameKind::Outcome).await else {
+                unreachable!("the acknowledgement never left");
+            };
+            let answer = if reminders == Reminders::Leaving {
+                lets_go(Client::new(left), interface, key).await;
+                Err(Declined::Fenced(Duration::from_millis(1)))
+            } else {
+                Ok(())
+            };
+            let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taken, answer);
+        }
+        started
+    })
+    .await;
+    let took = binding.now().saturating_sub(started);
+    let mut lost = Vec::new();
+    while let Some(given_up) = <H::Binding as Binding>::Channels::try_recv(&mut hearing) {
+        lost.push(given_up);
+    }
+    (drained, took, lost)
+}
+
+/// An acknowledgement on its way to a silo that takes none of its reminder
+/// grain's messages is no loss once no silo hosts that grain: the drain does
+/// not wait for a host, and nobody hears of a message given up.
+pub async fn drains_give_up_acknowledgement_frames_no_silo_takes<H: Harness>(binding: H::Binding) {
+    let (drained, took, lost) = acknowledged_while_draining::<H>(binding, Reminders::Nowhere).await;
+    assert_eq!((drained, lost), (Drained::default(), Vec::new()));
+    assert!(took < RESPONSE_TIMEOUT / 2, "the drain waited {took:?}");
+}
+
+/// Nor does the drain wait for a host once the last silo that hosted that
+/// grain declined the acknowledgement, as it drains too.
+pub async fn drains_give_up_acknowledgement_frames_their_last_host_declined<H: Harness>(
+    binding: H::Binding,
+) {
+    let (drained, took, lost) = acknowledged_while_draining::<H>(binding, Reminders::Leaving).await;
+    assert_eq!((drained, lost), (Drained::default(), Vec::new()));
+    assert!(took < RESPONSE_TIMEOUT / 2, "the drain waited {took:?}");
+}
+
+/// The same acknowledgement still reaches its reminder grain while another
+/// silo hosts it.
+pub async fn drains_hand_acknowledgements_to_the_silo_of_their_grain<H: Harness>(
+    binding: H::Binding,
+) {
+    let (drained, _, lost) = acknowledged_while_draining::<H>(binding, Reminders::Hosted).await;
+    assert_eq!((drained, lost), (Drained::default(), Vec::new()));
 }
 
 /// What a call to counter [`LOOKED_UP`], which lives on [`LEFT`], answers on a

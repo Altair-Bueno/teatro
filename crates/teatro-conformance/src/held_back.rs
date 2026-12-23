@@ -139,7 +139,7 @@ async fn reported_declined<B: Binding + SpawnLocal>(
 /// A silo whose peers the test plays, in role `role`.
 fn declined<H: Harness>(binding: &H::Binding, role: Role) -> super::Watched<H::Binding> {
     let config = ClusterConfig::builder().fenced_retry(FENCE_MARGIN).build();
-    let gates = (None, None, None, None);
+    let gates = (None, None, None, None, None);
     watched_as::<H>(binding.clone(), role, config, Tuning::LOOSE, gates)
 }
 
@@ -365,7 +365,7 @@ pub async fn items_for_unknown_types_wait_out_a_drain_of_their_last_host<H: Harn
             ..Tuning::LOOSE
         };
         let config = ClusterConfig::builder().fenced_retry(FENCE_MARGIN).build();
-        let gates = (None, None, None, None);
+        let gates = (None, None, None, None, None);
         let (left, _right, mut third) =
             watched_as::<H>(binding.clone(), Role::Host, config, tuning, gates);
         let client = Client::new(left);

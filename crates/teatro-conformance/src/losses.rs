@@ -2,6 +2,7 @@
 //! while it ran, and of the turns they lost: whichever drain gave them up,
 //! and also when none did.
 
+use alloc::vec::Vec;
 use core::pin::pin;
 use core::time::Duration;
 
@@ -12,20 +13,24 @@ use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::runtime::Fingerprint;
+use teatro::system::Continuation;
 use teatro::system::Kind;
 use teatro::system::Locate;
 use teatro::system::Located;
+use teatro::system::Wanted;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Fired;
 use teatro_silo::Running;
 
 use super::Add;
 use super::CONFLICTING;
 use super::CounterApi;
+use super::CounterReminders;
 use super::FENCE_MARGIN;
 use super::HELD;
 use super::Harness;
@@ -35,6 +40,7 @@ use super::LEFT;
 use super::LOOKED_UP;
 use super::Note;
 use super::Pair;
+use super::Reported;
 use super::Role;
 use super::SaveGate;
 use super::Tuning;
@@ -48,6 +54,7 @@ use super::counter_key;
 use super::directory;
 use super::eventually;
 use super::fenced_config;
+use super::raw;
 use super::reply;
 use super::steered_cluster;
 
@@ -295,20 +302,19 @@ pub async fn drains_tell_of_turns_lost_before_their_first_poll<H: Harness>(bindi
     assert_eq!(drain.await, lost);
 }
 
-/// Drain the only silo that hosts counters once counter `key` was sent
-/// `posts` messages while the store was busy, and tell how that ended.
+/// Drain the only silo that hosts counters once `send` sent it messages while
+/// the store was busy, and tell how that ended.
 async fn drained_behind_a_busy_store<H: Harness>(
     binding: &H::Binding,
-    key: u32,
-    posts: u32,
     prepare: impl AsyncFnOnce(Client<Kit<H::Binding>>),
+    send: impl AsyncFnOnce(&Dock<H::Binding>),
 ) -> Drained {
     let mut dock = dock::<H>(binding, Role::Remote, None);
     prepare(dock.right).await;
     let grain = GrainId::<CounterApi>::new(HELD);
     let held = dock.right.request_local(&grain, Add(1)).await.ok();
     saving::<H::Binding>(&mut dock.entering).await;
-    dock.post(key, posts).await;
+    send(&dock).await;
     let (drained, ()) = join(dock.running.drain(DrainConfig::default()), async {
         drop(dock.release);
     })
@@ -322,7 +328,8 @@ async fn drained_behind_a_busy_store<H: Harness>(
 /// up, as no other silo hosts the grain.
 pub async fn drains_tell_of_messages_behind_a_refused_save<H: Harness>(binding: H::Binding) {
     let started = async |client| assert_eq!(count(client, CONFLICTING).await, Ok(0));
-    let drained = drained_behind_a_busy_store::<H>(&binding, CONFLICTING, 2, started).await;
+    let post = async |dock: &Dock<H::Binding>| dock.post(CONFLICTING, 2).await;
+    let drained = drained_behind_a_busy_store::<H>(&binding, started, post).await;
     assert_eq!(drained, GAVE_UP);
 }
 
@@ -332,8 +339,45 @@ pub async fn drains_tell_of_messages_to_a_grain_that_does_not_load<H: Harness>(
     binding: H::Binding,
 ) {
     let nothing = async |_| {};
-    let drained = drained_behind_a_busy_store::<H>(&binding, UNREADABLE, 1, nothing).await;
+    let post = async |dock: &Dock<H::Binding>| dock.post(UNREADABLE, 1).await;
+    let drained = drained_behind_a_busy_store::<H>(&binding, nothing, post).await;
     assert_eq!(drained, GAVE_UP);
+}
+
+/// A firing and an acknowledgement in the place of that message are no loss:
+/// the drain ends cleanly.
+pub async fn drains_do_not_tell_of_firings_for_a_grain_that_does_not_load<H: Harness>(
+    binding: H::Binding,
+) {
+    let nothing = async |_| {};
+    let fire = async |dock: &Dock<H::Binding>| {
+        let mut firing = add_one(UNREADABLE, Kind::Send);
+        firing.continuation = Some(Continuation {
+            interface: Fingerprint::interface::<CounterReminders>(),
+            version: 1,
+            key: counter_key(UNREADABLE),
+            message: Fingerprint::message::<Fired>(),
+            wanted: Wanted::Acknowledgement,
+            context: Vec::new(),
+        });
+        let received = dock.right.receive_local(LEFT, firing).await;
+        assert_eq!(received, Ok(()), "the ingress refused the firing");
+        let reported = Fingerprint::message::<Reported>();
+        let refused = Kind::NoOutcome(CallError::Refused);
+        let mut outcome = raw::<CounterApi>(UNREADABLE, reported, refused, Vec::new());
+        outcome.continuation = Some(Continuation {
+            interface: Fingerprint::interface::<CounterApi>(),
+            version: 1,
+            key: counter_key(UNREADABLE),
+            message: reported,
+            wanted: Wanted::Acknowledgement,
+            context: 1_u32.to_le_bytes().to_vec(),
+        });
+        let received = dock.right.receive_local(LEFT, outcome).await;
+        assert_eq!(received, Ok(()), "the ingress refused the outcome");
+    };
+    let drained = drained_behind_a_busy_store::<H>(&binding, nothing, fire).await;
+    assert_eq!(drained, Drained::default());
 }
 
 /// A drain says that it was cut short when the store refuses the `Activated`
@@ -342,7 +386,8 @@ pub async fn drains_tell_of_messages_to_a_grain_whose_first_save_is_refused<H: H
     binding: H::Binding,
 ) {
     let nothing = async |_| {};
-    let drained = drained_behind_a_busy_store::<H>(&binding, UNSAVABLE, 1, nothing).await;
+    let post = async |dock: &Dock<H::Binding>| dock.post(UNSAVABLE, 1).await;
+    let drained = drained_behind_a_busy_store::<H>(&binding, nothing, post).await;
     assert_eq!(drained, GAVE_UP);
 }
 

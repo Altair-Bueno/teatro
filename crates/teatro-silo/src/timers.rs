@@ -40,6 +40,8 @@ use teatro::runtime::Acknowledgement;
 use teatro::runtime::DecodeMail;
 use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
+use teatro::system::Header;
+use teatro::system::Kind;
 use teatro::system::ReminderName;
 use teatro::system::ScanApi;
 use teatro::system::Schedule;
@@ -190,6 +192,19 @@ pub struct Due;
 impl Message for Due {
     const NAME: &'static str = "_teatro.reminders.due";
     type Reply = ();
+}
+
+/// Whether `message` is [`Due`], which a clock that hears nothing of it sends
+/// again.
+pub(crate) fn is_due(message: Fingerprint) -> bool {
+    message == Fingerprint::message::<Due>()
+}
+
+/// Whether `header` is that of a firing's outcome, which its reminder grain
+/// does without: it fires again.
+pub(crate) fn is_fired(header: &Header) -> bool {
+    matches!(header.kind, Kind::Outcome | Kind::NoOutcome(_))
+        && header.message == Fingerprint::message::<Fired>()
 }
 
 /// The message a timer delivers, whichever it is, as the call whose outcome
@@ -2004,7 +2019,7 @@ macro_rules! flavor {
                     silo,
                     key,
                     (arm, Sink::awaiting(sender)),
-                    None,
+                    crate::delivery::Need::Needed,
                     |key, (arm, sink)| crate::host::Envelope::message(key, arm, sink, None),
                 )
                 .await;

@@ -396,7 +396,8 @@ macro_rules! flavor {
             /// response timeout after the one before it left, whichever
             /// comes first; once one waited that long, the others are given
             /// up with it rather than each waiting in turn. The activator
-            /// hears of those given up before this ends.
+            /// hears of those given up before this ends, but for the
+            /// [expendable](crate::host::Sink::expendable) ones.
             async fn hand_parked<I, S>(
                 silo: &'static S,
                 key: I::Key,
@@ -417,8 +418,11 @@ macro_rules! flavor {
                 let mut gave_up = None;
                 for envelope in leftovers::<I, S>(&mut inbox, None).await {
                     if silo.binding().now() >= cutoff {
+                        let expendable = envelope.sink.expendable();
                         delivery::give_up::<I, S>(silo, envelope, None, Loss::Refused);
-                        gave_up = Some(silo.binding().now());
+                        if !expendable {
+                            gave_up = Some(silo.binding().now());
+                        }
                         continue;
                     }
                     let parked = alloc::vec![envelope];
@@ -1350,10 +1354,13 @@ macro_rules! flavor {
                 if fenced || served || leftovers.is_empty() {
                     return leftovers;
                 }
+                let lost = leftovers.iter().any(|envelope| !envelope.sink.expendable());
                 for envelope in leftovers {
                     delivery::give_up_queued::<I, S>(silo, key, envelope, Loss::Refused);
                 }
-                tell_loss::<I, S>(silo, Ask::GaveUp(silo.binding().now())).await;
+                if lost {
+                    tell_loss::<I, S>(silo, Ask::GaveUp(silo.binding().now())).await;
+                }
                 Vec::new()
             }
 

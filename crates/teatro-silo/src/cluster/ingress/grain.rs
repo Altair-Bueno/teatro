@@ -73,7 +73,7 @@ macro_rules! grain {
             use crate::cluster::ingress::inbound::$flavor::start;
             use crate::cluster::ingress::membership::$flavor::{Membership, alarmed, steer};
             use crate::cluster::ingress::prelude::*;
-            use crate::cluster::ingress::receipts::{call_of, decline, lose, outcome_frame, route_for, took, turn_of};
+            use crate::cluster::ingress::receipts::{call_of, decline, lose, need_of, outcome_frame, route_for, took, turn_of};
             use crate::cluster::ingress::relay::{Keeping, Kept};
             use crate::cluster::ingress::relay::$flavor::{answer_frame, relay, send_frame};
             use crate::cluster::ingress::requests::Requests;
@@ -332,6 +332,7 @@ macro_rules! grain {
                                 return None;
                             }
                             let error = CallError::from(loss);
+                            let need = need_of::<S>(&header, continuation.as_ref());
                             if let Some(receipt) = receipt {
                                 took(receipt);
                             }
@@ -341,12 +342,12 @@ macro_rules! grain {
                                 }
                                 (Kind::Call(id), _) => {
                                     let refusal = answer_frame::<S>(header, id, Err(error));
-                                    let answering = send_frame(silo, origin, refusal, Sink::owing(Owed::to(held)));
+                                    let answering = send_frame(silo, origin, refusal, Sink::owing(Owed::to(held, need)));
                                     return try_spawn_detached(silo, answering).err();
                                 }
                                 (Kind::Send, Some(continuation)) => {
                                     let none = outcome_frame::<S>(continuation, Err(error), header.trace);
-                                    let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held)));
+                                    let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held, need)));
                                 }
                                 (
                                     Kind::Send
@@ -490,13 +491,15 @@ macro_rules! grain {
                             }
                             if frame.header.kind == Kind::Send {
                                 if let Some(continuation) = frame.continuation {
+                                    let need = need_of::<S>(&frame.header, Some(&continuation));
                                     let none = outcome_frame::<S>(continuation, Err(loss.into()), frame.header.trace);
-                                    let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held)));
+                                    let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held, need)));
                                 }
                                 return None;
                             }
+                            let need = need_of::<S>(&frame.header, None);
                             let none = answer_frame::<S>(frame.header, call.id, Err(loss.into()));
-                            return Some(send_frame(silo, origin, none, Sink::owing(Owed::to(held))));
+                            return Some(send_frame(silo, origin, none, Sink::owing(Owed::to(held, need))));
                         }
                     }
                     None

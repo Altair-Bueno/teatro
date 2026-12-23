@@ -270,7 +270,10 @@ pub trait Silo: Sized + 'static {
     /// message the silo itself gives up, such as a topic item offered as
     /// often as [`delivery_attempts`](crate::SiloConfig::delivery_attempts)
     /// allows, or a timer's firing. Every silo calls it, one without a
-    /// network too.
+    /// network too. It hears nothing of a lost [acknowledgement] of a firing,
+    /// which is no loss: the timer fires again.
+    ///
+    /// [acknowledgement]: teatro::system::Wanted::Acknowledgement
     ///
     /// It runs in whatever task or turn gave the message up, so it must not
     /// block: hand any work to a grain or a task. A panic in it ends the

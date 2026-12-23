@@ -513,6 +513,7 @@ impl World {
             fresh,
             crosses,
             foreign: None,
+            expendable: false,
         };
         let plan = self.activator.decide(self.silo, resolve);
         self.act(plan);
@@ -607,7 +608,7 @@ impl World {
             };
             match answer {
                 Some(Resolved::Local(parking, _)) if sender.draining => {
-                    let message = Envelope::new(GRAIN, 0, Sink::nobody(), None);
+                    let message = Envelope::new(GRAIN, 0, Sink::ignore(), None);
                     let sent = Wires::try_send(&parking, message);
                     self.taken_in += usize::from(sent.is_ok());
                 }
@@ -1179,6 +1180,7 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
         fresh: false,
         crosses: false,
         foreign: None,
+        expendable: false,
     };
     let Plan::Start(seed, active, _) = world.activator.decide(world.silo, resolve) else {
         panic!("no activation follows the one that closed");
@@ -1233,6 +1235,7 @@ fn sent(
         fresh: false,
         crosses: true,
         foreign,
+        expendable: false,
     };
     (activator.decide(silo, resolve), answer)
 }

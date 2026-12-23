@@ -225,7 +225,7 @@ pub async fn silos_that_decline_a_call_give_no_outcome<H: Harness>(binding: H::B
         },
         ..Tuning::LOOSE
     };
-    let gates = (Some(saves), None, None, None);
+    let gates = (Some(saves), None, None, None, None);
     let (left, _right, mut third) = watched_with::<H>(binding.clone(), tuning, gates);
     let client = Client::new(left);
     claim_as(client, THIRD, ASKER).await;
@@ -253,7 +253,7 @@ pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
     binding: H::Binding,
 ) {
     let config = ClusterConfig::default();
-    let gates = (None, None, None, None);
+    let gates = (None, None, None, None, None);
     let ((left, mut right, mut third), running) =
         watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
     let client = Client::new(left);

@@ -35,6 +35,7 @@ use crate::cluster::FrameSize;
 use crate::cluster::PeerOf;
 use crate::cluster::Replies;
 use crate::cluster::encode;
+use crate::delivery::Need;
 use crate::delivery::local;
 use crate::delivery::shared;
 use crate::host::ChannelsOf;
@@ -290,7 +291,9 @@ fn without_task<S, M, K, R>(
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
     let host = Route::<K>::host(silo);
-    let delivered = host.try_deliver(silo, to.clone(), value, outcome_of::<S, M, K, R>);
+    let delivered = host.try_deliver(silo, to.clone(), value, |key, value| {
+        outcome_of::<S, M, K, R>(reply.wanted, key, value)
+    });
     let Err((context, outcome)) = delivered else {
         return;
     };
@@ -357,9 +360,12 @@ where
 {
     #[cfg(feature = "tracing")]
     let span = crate::trace::detached::<K, S>(silo, &to, R::NAME);
-    let sent =
-        local::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     let wanted = underway.wanted();
+    let need = need_for(wanted);
+    let sent =
+        local::forward_to::<K, S, _>(silo, to, (context, outcome), need, move |key, value| {
+            outcome_of::<S, M, K, R>(wanted, key, value)
+        });
     let sending = async move {
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),
@@ -395,14 +401,27 @@ where
     Box::pin(sending)
 }
 
-/// The envelope carrying the outcome built from `context` and `outcome` to
-/// grain `key`.
+/// Whether an outcome waits for a silo that can host its grain: not an
+/// [acknowledgement](Wanted::Acknowledgement), which its grain does without.
+const fn need_for(wanted: Wanted) -> Need {
+    match wanted {
+        Wanted::Reply => Need::Needed,
+        Wanted::Acknowledgement => Need::Expendable,
+    }
+}
+
+/// The envelope carrying the outcome in `value` of a request, and the context
+/// of its caller, the grain `key`, which wants to learn `wanted` of it.
 fn outcome_of<S: Silo, M: Message, K: Receives<R>, R: Outcome<M>>(
+    wanted: Wanted,
     key: K::Key,
-    (context, outcome): (R::Context, Result<M::Reply, CallError>),
+    value: (R::Context, Result<M::Reply, CallError>),
 ) -> Envelope<K, S> {
-    let outcome = R::from((context, outcome));
-    Envelope::message(key, outcome, Sink::ignore(), None)
+    let sink = match wanted {
+        Wanted::Reply => Sink::ignore(),
+        Wanted::Acknowledgement => Sink::nobody(),
+    };
+    Envelope::message(key, R::from(value), sink, None)
 }
 
 /// [`send_local`], on any thread.
@@ -433,9 +452,12 @@ where
 {
     #[cfg(feature = "tracing")]
     let span = crate::trace::detached::<K, S>(silo, &to, R::NAME);
-    let sent =
-        shared::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     let wanted = underway.wanted();
+    let need = need_for(wanted);
+    let sent =
+        shared::forward_to::<K, S, _>(silo, to, (context, outcome), need, move |key, value| {
+            outcome_of::<S, M, K, R>(wanted, key, value)
+        });
     let sending = async move {
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),

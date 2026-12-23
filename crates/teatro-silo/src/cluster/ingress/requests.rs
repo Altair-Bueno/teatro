@@ -406,6 +406,7 @@ mod tests {
     use crate::activator::model::node;
     use crate::binding::Capacity;
     use crate::binding::Channels;
+    use crate::delivery::Need;
     use crate::host::ChannelsOf;
     use crate::host::Done;
     use crate::host::Envelope;
@@ -507,7 +508,7 @@ mod tests {
     impl Wake for Begins {
         fn wake(self: Arc<Self>) {
             assert!(Wires::try_send(&self.begin, self.told.clone()).is_ok());
-            drop(Owed::<Node>::to(self.held.clone()));
+            drop(Owed::<Node>::to(self.held.clone(), Need::Needed));
         }
     }
 
@@ -531,10 +532,33 @@ mod tests {
             let cx = &mut Context::from_waker(&waker);
             assert!(Wires::poll_recv(waiting, cx).is_pending());
         }
-        drop(Owed::<Node>::to(passage.held));
+        drop(Owed::<Node>::to(passage.held, Need::Needed));
         assert!(requests.poll_next(silo, cx).is_pending());
         let first = [(); 2].map(|()| Wires::try_recv(&mut woken));
         assert_eq!(first, [Some("told"), Some("let go")]);
+    }
+
+    /// A drain waits for a reply its grain does without, and is not told when
+    /// that one is lost.
+    #[test]
+    fn drains_hear_nothing_of_the_loss_of_an_expendable_reply() {
+        let silo = node();
+        let cx = &mut Context::from_waker(Waker::noop());
+        let (ends, mut requests) = ingress(Capacity::Unbounded);
+        let passage = take(&ends, &mut requests, Kind::Outcome);
+        let (told, mut lost) = Wires::channel(Capacity::ONE);
+        assert!(Wires::try_send(&ends.begin, told).is_ok());
+        let (done, mut finished) = Wires::channel(Capacity::ONE);
+        assert!(Wires::try_send(&ends.retire, done).is_ok());
+        assert!(requests.poll_next(silo, cx).is_pending());
+        assert!(Wires::poll_recv(&mut finished, cx).is_pending());
+        drop(Owed::<Node>::to(passage.held, Need::Expendable));
+        assert!(requests.poll_next(silo, cx).is_pending());
+        assert!(Wires::poll_recv(&mut finished, cx).is_ready());
+        assert!(!matches!(
+            Wires::poll_recv(&mut lost, cx),
+            Poll::Ready(Some(()))
+        ));
     }
 
     /// The end of another drain's wait at the door is where this one begins
@@ -573,7 +597,7 @@ mod tests {
             let passage = take(&ends, &mut requests, Kind::Call(1));
             let (told, mut lost) = Wires::channel(Capacity::ONE);
             assert!(Wires::try_send(&ends.begin, told).is_ok());
-            drop(Owed::<Node>::to(passage.held));
+            drop(Owed::<Node>::to(passage.held, Need::Needed));
             let all_spent = runtime.block_on(async {
                 for _ in 0..spent {
                     coop::consume_budget().await;

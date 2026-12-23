@@ -161,6 +161,9 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     /// it can wait: one for a stateless grain goes to another silo that hosts
     /// it once this silo drains. Until then this changes nothing.
     pub foreign: Option<Duration>,
+    /// Whether giving the message up is no loss, so that no drain hears of its
+    /// sender when it is dropped.
+    pub expendable: bool,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
@@ -170,6 +173,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
             .field("fresh", &self.fresh)
             .field("crosses", &self.crosses)
             .field("foreign", &self.foreign)
+            .field("expendable", &self.expendable)
             .finish_non_exhaustive()
     }
 }
@@ -425,7 +429,7 @@ struct Active<I: GrainInterface, S: Silo, Q: 'static> {
     fence: Option<DeadlineSender<S>>,
     before: Option<DeadlineSender<S>>,
     parking: Option<Parking<I, S, Q>>,
-    waiting: Vec<Resolver<I, S, Q>>,
+    waiting: Vec<Asking<I, S, Q>>,
     claim: Option<ClaimNumber>,
 }
 
@@ -494,7 +498,7 @@ enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
     /// then on they run here.
     Pending {
         question: Question,
-        parked: Vec<Resolver<I, S, Q>>,
+        parked: Vec<Asking<I, S, Q>>,
         since: Duration,
         previous: Option<Active<I, S, Q>>,
         fenced: bool,
@@ -504,6 +508,24 @@ enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
     /// The silo `peer` holds the grain, as learnt from the directory at
     /// `since`, or from the silo then remembered to hold it.
     Elsewhere { peer: PeerOf<S>, since: Duration },
+}
+
+/// A sender that asked where its message goes.
+struct Asking<I: GrainInterface, S: Silo, Q: 'static> {
+    reply: Resolver<I, S, Q>,
+    /// Whether giving its message up is no loss, as in [`Resolve`].
+    expendable: bool,
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> Asking<I, S, Q> {
+    fn answer(&self, resolved: Resolved<I, S, Q>) {
+        let _caller_gone = ChannelsOf::<S>::try_send(&self.reply, resolved);
+    }
+
+    /// Whether the sender still waits for the answer.
+    fn waits(&self) -> bool {
+        ChannelsOf::<S>::room(&self.reply).is_some()
+    }
 }
 
 /// What an activation is started from, handed back when the spawner grain
@@ -555,8 +577,9 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     abandoned: Vec<Inbox<I, S, Q>>,
     /// Senders to drop by the end of the turn because the window of a drain
     /// passed. They then give their message up, and may be the silo's ingress,
-    /// which tells no drain.
-    turned_away: Vec<Resolver<I, S, Q>>,
+    /// which tells no drain. Those of [expendable](Resolve::expendable)
+    /// messages are not among them.
+    turned_away: Vec<Asking<I, S, Q>>,
     /// A drain whose window passed, let go at the end of the turn, once the
     /// loss of `abandoned` and `turned_away` was told.
     letting_go: Option<Done<S>>,
@@ -591,14 +614,14 @@ impl<I: GrainInterface, S: Silo, F: 'static, Q: 'static> Pinned for Activator<I,
 /// What a turn does once it decided, without waiting.
 enum Plan<I: GrainInterface, S: Silo, Q: 'static> {
     Done,
-    Start(Seed<I, S, Q>, Active<I, S, Q>, Vec<Resolver<I, S, Q>>),
+    Start(Seed<I, S, Q>, Active<I, S, Q>, Vec<Asking<I, S, Q>>),
     /// Start an activation of a stateless grain for each of the senders.
-    StartEach(I::Key, Vec<Resolver<I, S, Q>>),
+    StartEach(I::Key, Vec<Asking<I, S, Q>>),
     Claim(I::Key, ClaimNumber),
     Locate(I::Key, Question),
     /// Like [`Locate`](Self::Locate), giving the directory until then, once
     /// each of the senders has an [activation](Self::StartEach).
-    Seek(I::Key, Question, Duration, Vec<Resolver<I, S, Q>>),
+    Seek(I::Key, Question, Duration, Vec<Asking<I, S, Q>>),
     Release(I::Key, ClaimNumber),
     Hand(I::Key, ClaimNumber, Question),
 }
@@ -665,9 +688,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Answer `reply` that the silo is fenced, with how long until its
     /// claims lapse at `lapse`.
-    fn refuse(silo: &'static S, reply: &Resolver<I, S, Q>, lapse: Duration) {
+    fn refuse(silo: &'static S, reply: &Asking<I, S, Q>, lapse: Duration) {
         let lapse_in = lapse.saturating_sub(silo.binding().now());
-        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Fenced(lapse_in));
+        reply.answer(Resolved::Fenced(lapse_in));
     }
 
     /// Whether this silo may run the grain `key`.
@@ -685,8 +708,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             fresh,
             crosses,
             foreign,
+            expendable,
         }: Resolve<I, S, Q>,
     ) -> Plan<I, S, Q> {
+        let reply = Asking { reply, expendable };
         if self.draining {
             return self.redirect(silo, key, reply, (fresh, crosses));
         }
@@ -703,7 +728,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Active(active))
                 if !active.fenced && ChannelsOf::<S>::room(&active.mailbox).is_some() =>
             {
-                let _caller_gone = ChannelsOf::<S>::try_send(&reply, active.resolved());
+                reply.answer(active.resolved());
                 return Plan::Done;
             }
             Some(Slot::Pending { parked, since, .. })
@@ -715,8 +740,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Elsewhere { peer, since })
                 if !fresh && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
             {
-                let _caller_gone =
-                    ChannelsOf::<S>::try_send(&reply, Resolved::Remote(peer.clone()));
+                reply.answer(Resolved::Remote(peer.clone()));
                 return Plan::Done;
             }
             Some(_) | None => {}
@@ -759,7 +783,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: I::Key,
-        reply: Resolver<I, S, Q>,
+        reply: Asking<I, S, Q>,
         until: Duration,
     ) -> Plan<I, S, Q> {
         let now = silo.binding().now();
@@ -773,8 +797,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 if is_me(silo, peer) {
                     return self.prepare(silo, key, None, None, vec![reply]);
                 }
-                let _caller_gone =
-                    ChannelsOf::<S>::try_send(&reply, Resolved::Remote(peer.clone()));
+                reply.answer(Resolved::Remote(peer.clone()));
                 return Plan::Done;
             }
             Some(Slot::Pending {
@@ -818,7 +841,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: I::Key,
-        parked: Vec<Resolver<I, S, Q>>,
+        parked: Vec<Asking<I, S, Q>>,
         settlement: &Settlement<PeerOf<S>>,
     ) -> Plan<I, S, Q> {
         if matches!(settlement, Settlement::Nowhere | Settlement::Draining)
@@ -843,7 +866,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: I::Key,
-        reply: Resolver<I, S, Q>,
+        reply: Asking<I, S, Q>,
         (fresh, crosses): (bool, bool),
     ) -> Plan<I, S, Q> {
         if silo.network().is_none() {
@@ -865,7 +888,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 return Plan::Done;
             }
             Some(Slot::Active(_)) if overdue => {
-                self.turned_away.push(reply);
+                if !reply.expendable {
+                    self.turned_away.push(reply);
+                }
                 return Plan::Done;
             }
             Some(Slot::Active(active)) if crosses => {
@@ -883,8 +908,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Elsewhere { peer, since })
                 if !fresh && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
             {
-                let _caller_gone =
-                    ChannelsOf::<S>::try_send(&reply, Resolved::Remote(peer.clone()));
+                reply.answer(Resolved::Remote(peer.clone()));
                 return Plan::Done;
             }
             Some(_) | None => {}
@@ -913,23 +937,23 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// mailbox, until its deadline.
     fn take_in(
         active: &mut Active<I, S, Q>,
-        reply: &Resolver<I, S, Q>,
+        reply: &Asking<I, S, Q>,
         most: Capacity,
         now: Duration,
     ) {
         let (parking, _) = active
             .parking
             .get_or_insert_with(|| ChannelsOf::<S>::channel(most));
-        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Local(parking.clone(), now));
+        reply.answer(Resolved::Local(parking.clone(), now));
     }
 
     /// Add `reply` to the senders `parked`, at most `most` of them still
     /// waiting; past that, tell it to ask again.
-    fn park(parked: &mut Vec<Resolver<I, S, Q>>, reply: Resolver<I, S, Q>, most: Capacity) {
+    fn park(parked: &mut Vec<Asking<I, S, Q>>, reply: Asking<I, S, Q>, most: Capacity) {
         if let Capacity::Bounded(most) = most
             && parked.len() >= most.get()
         {
-            parked.retain(|parked| ChannelsOf::<S>::room(parked).is_some());
+            parked.retain(Asking::waits);
             if parked.len() >= most.get() {
                 Self::ask_again(&reply);
                 return;
@@ -940,14 +964,14 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Tell `reply` that no silo takes its message yet because of a drain,
     /// so that it asks again until its deadline.
-    fn ask_again(reply: &Resolver<I, S, Q>) {
-        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Draining);
+    fn ask_again(reply: &Asking<I, S, Q>) {
+        reply.answer(Resolved::Draining);
     }
 
     /// [`ask_again`](Self::ask_again), the directory having answered that no
     /// silo may host the grain.
-    fn nowhere(reply: &Resolver<I, S, Q>) {
-        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Nowhere);
+    fn nowhere(reply: &Asking<I, S, Q>) {
+        reply.answer(Resolved::Nowhere);
     }
 
     /// The number of the next question to the directory.
@@ -962,7 +986,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: &I::Key,
-        parked: Vec<Resolver<I, S, Q>>,
+        parked: Vec<Asking<I, S, Q>>,
         held: Held<I, S, Q>,
     ) -> Question {
         let question = Question::Lookup(self.number());
@@ -978,7 +1002,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         silo: &'static S,
         key: &I::Key,
         question: Question,
-        parked: Vec<Resolver<I, S, Q>>,
+        parked: Vec<Asking<I, S, Q>>,
         (previous, claim): Held<I, S, Q>,
     ) {
         let pending = Slot::Pending {
@@ -1000,7 +1024,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: I::Key,
-        reply: Resolver<I, S, Q>,
+        reply: Asking<I, S, Q>,
         (previous, claim): Held<I, S, Q>,
     ) -> Plan<I, S, Q> {
         let local = self.local(silo, &key);
@@ -1027,7 +1051,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         key: I::Key,
         claim: Option<ClaimNumber>,
         previous: Option<(Option<Finished<S>>, Predecessor<S>)>,
-        replies: Vec<Resolver<I, S, Q>>,
+        replies: Vec<Asking<I, S, Q>>,
     ) -> Plan<I, S, Q> {
         let (seed, active) = self.seed(silo, key, claim, previous);
         Plan::Start(seed, active, replies)
@@ -1093,7 +1117,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         silo: &'static S,
         key: I::Key,
         mut active: Active<I, S, Q>,
-        replies: &[Resolver<I, S, Q>],
+        replies: &[Asking<I, S, Q>],
         fenced: Option<Duration>,
     ) {
         if self.mode == Mode::PerRequest
@@ -1111,7 +1135,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             None => {
                 for reply in replies {
-                    let _caller_gone = ChannelsOf::<S>::try_send(reply, active.resolved());
+                    reply.answer(active.resolved());
                 }
             }
         }
@@ -1272,8 +1296,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             Settlement::Held(peer) => {
                 for reply in &parked {
-                    let _caller_gone =
-                        ChannelsOf::<S>::try_send(reply, Resolved::Remote(peer.clone()));
+                    reply.answer(Resolved::Remote(peer.clone()));
                 }
                 self.held(silo, key, peer, (previous, claim))
             }
@@ -1325,7 +1348,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: I::Key,
-        parked: Vec<Resolver<I, S, Q>>,
+        parked: Vec<Asking<I, S, Q>>,
         (previous, claim): Held<I, S, Q>,
         (question, settlement): (Question, Settlement<PeerOf<S>>),
     ) -> Plan<I, S, Q> {
@@ -1355,7 +1378,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         silo: &'static S,
         key: I::Key,
         claim: ClaimNumber,
-        parked: Vec<Resolver<I, S, Q>>,
+        parked: Vec<Asking<I, S, Q>>,
     ) -> Plan<I, S, Q> {
         let question = Question::Handed(self.number());
         self.ask(silo, &key, question, parked, (None, None));
@@ -1368,7 +1391,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         &mut self,
         silo: &'static S,
         key: I::Key,
-        parked: Vec<Resolver<I, S, Q>>,
+        parked: Vec<Asking<I, S, Q>>,
         previous: Option<Active<I, S, Q>>,
     ) -> Plan<I, S, Q> {
         let claim = ClaimNumber(self.number());
@@ -1459,9 +1482,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             return;
         }
         let asked = self.slots.values().any(|slot| match slot {
-            Slot::Pending { parked, .. } => parked
-                .iter()
-                .any(|parked| ChannelsOf::<S>::room(parked).is_some()),
+            Slot::Pending { parked, .. } => parked.iter().any(Asking::waits),
             Slot::Active(_) | Slot::Elsewhere { .. } => false,
         });
         if !asked && !self.runs() {
@@ -1526,8 +1547,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                     Slot::Pending { parked, .. } => parked,
                     Slot::Elsewhere { .. } => continue,
                 };
-                let waits = |reply: &Resolver<I, S, Q>| ChannelsOf::<S>::room(reply).is_some();
-                self.turned_away.extend(waiting.drain(..).filter(waits));
+                let lost = |asking: &Asking<I, S, Q>| asking.waits() && !asking.expendable;
+                self.turned_away.extend(waiting.drain(..).filter(lost));
             }
         }
         let lapsing = self
@@ -2037,15 +2058,16 @@ macro_rules! dispatch {
 
         /// Drop the senders `turned_away`, give up every message queued in
         /// `abandoned`, and tell `asker`, the activator's own, which hears it
-        /// as this turn runs. An attempt among the messages goes unanswered,
-        /// as whoever keeps its messages tries again.
+        /// as this turn runs, unless every message was
+        /// [expendable](crate::host::Sink::expendable). An attempt among the
+        /// messages goes unanswered, as whoever keeps its messages tries again.
         ///
         /// Of the senders it is told before they are dropped, for a drain that
         /// waits for the activator no more and may look at any time, and again
         /// after, for one that begins meanwhile.
         fn give_up_abandoned<I, S, Q>(
             silo: &'static S,
-            turned_away: Vec<Resolver<I, S, Q>>,
+            turned_away: Vec<Asking<I, S, Q>>,
             abandoned: Vec<crate::host::Inbox<I, S, Q>>,
             asker: Asker<S>,
         ) -> impl Future<Output = ()> $($send)* + use<I, S, Q>
@@ -2075,8 +2097,11 @@ macro_rules! dispatch {
                             continue;
                         }
                         let loss = crate::cluster::Loss::Refused;
+                        let expendable = envelope.sink.expendable();
                         crate::delivery::$delivery::give_up::<I, S>(silo, envelope, None, loss);
-                        gave_up = Some(now());
+                        if !expendable {
+                            gave_up = Some(now());
+                        }
                     }
                 }
                 if let Some(at) = gave_up {
@@ -2121,7 +2146,7 @@ macro_rules! dispatch {
             this: &'a mut Activator<I, S, $task, Q>,
             silo: &'static S,
             spawning: impl Future<Output = Result<(), Seed<I, S, Q>>> $($send)* + 'a,
-            (key, active, replies): (I::Key, Active<I, S, Q>, Vec<Resolver<I, S, Q>>),
+            (key, active, replies): (I::Key, Active<I, S, Q>, Vec<Asking<I, S, Q>>),
         ) -> impl Future<Output = ()> $($send)* + 'a
         where
             I: GrainInterface<Key: Hash>,
@@ -2159,7 +2184,7 @@ macro_rules! dispatch {
             this: &'a mut Activator<I, S, $task, Q>,
             silo: &'static S,
             key: I::Key,
-            replies: Vec<Resolver<I, S, Q>>,
+            replies: Vec<Asking<I, S, Q>>,
         ) -> impl Future<Output = ()> $($send)* + 'a
         where
             I: GrainInterface<Key: Hash>,
@@ -2172,7 +2197,7 @@ macro_rules! dispatch {
         {
             async move {
                 for reply in replies {
-                    if ChannelsOf::<S>::room(&reply).is_none() {
+                    if !reply.waits() {
                         continue;
                     }
                     let (seed, active) = this.seed(silo, key.clone(), None, None);
@@ -2321,8 +2346,8 @@ macro_rules! dispatch {
 /// What a turn awaits once it planned.
 enum Step<I: GrainInterface, S: Silo, Q: 'static, W, A> {
     Done,
-    Start(W, I::Key, Active<I, S, Q>, Vec<Resolver<I, S, Q>>),
-    StartEach(I::Key, Vec<Resolver<I, S, Q>>, Option<A>),
+    Start(W, I::Key, Active<I, S, Q>, Vec<Asking<I, S, Q>>),
+    StartEach(I::Key, Vec<Asking<I, S, Q>>, Option<A>),
     Ask(A),
 }
 
@@ -2332,6 +2357,7 @@ mod local_flavor {
     use super::Active;
     use super::Ask;
     use super::Asker;
+    use super::Asking;
     use super::Box;
     use super::BufferOf;
     use super::ChannelsOf;
@@ -2359,7 +2385,6 @@ mod local_flavor {
     use super::Question;
     use super::Release;
     use super::Reply;
-    use super::Resolver;
     use super::Route;
     use super::Run;
     use super::Seed;
@@ -2387,6 +2412,7 @@ mod shared_flavor {
     use super::Active;
     use super::Ask;
     use super::Asker;
+    use super::Asking;
     use super::Box;
     use super::BufferOf;
     use super::ChannelsOf;

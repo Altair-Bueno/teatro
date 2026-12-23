@@ -553,7 +553,7 @@ pub async fn calls_without_room_for_their_task_are_refused<H: Harness>(binding: 
         },
         ..Tuning::LOOSE
     };
-    let gates = (None, None, Some(spawns), None);
+    let gates = (None, None, Some(spawns), None, None);
     let (left, _right, _third) = watched_with::<Narrowed<H>>(narrow.clone(), tuning, gates);
     hold_the_spawner(left, &holds, &mut held).await;
     drop(gone);
@@ -587,7 +587,7 @@ pub async fn frames_whose_task_ends_unheard_may_have_been_taken<H: Harness>(bind
         },
         ..Tuning::LOOSE
     };
-    let gates = (Some(saves), None, None, None);
+    let gates = (Some(saves), None, None, None, None);
     let (left, _right, _third) = watched_with::<Narrowed<H>>(narrow, tuning, gates);
     let client = Client::new(left);
     let held = GrainId::<CounterApi>::new(HELD);
@@ -790,8 +790,11 @@ pub async fn replies_nobody_has_room_to_decode_arrive<H: Harness>(binding: H::Bi
         entered,
         release,
     };
-    let (left, mut right, mut third) =
-        watched_with::<Shuttable<H>>(binding.clone(), tuning, (None, None, Some(spawns), None));
+    let (left, mut right, mut third) = watched_with::<Shuttable<H>>(
+        binding.clone(),
+        tuning,
+        (None, None, Some(spawns), None, None),
+    );
     located_on_right(&binding, left, (&mut right, &mut third), 82).await;
     // The suite's links start a task per frame, so the call leaves first.
     let (awaiting, call) = calling(&binding, left, (&mut right, &mut third), 82).await;
@@ -831,7 +834,7 @@ pub async fn refusals_waiting_at_a_full_link_hold_up_no_frame<H: Harness>(bindin
             .fenced_retry(Duration::from_millis(10))
             .build(),
         tuning,
-        (None, None, Some(spawns), None),
+        (None, None, Some(spawns), None, None),
         Some(super::Holding::InTurn(offer, true)),
     );
     let client = Client::new(left);

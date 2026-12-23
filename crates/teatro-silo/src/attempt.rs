@@ -234,6 +234,7 @@ macro_rules! attempts {
             use super::*;
             use crate::channel::Routed;
             use crate::cluster::routed;
+            use crate::delivery::Need;
             use crate::delivery::Patience;
             use crate::delivery::$flavor as delivery;
             use crate::delivery::$flavor::Refusal;
@@ -266,7 +267,7 @@ macro_rules! attempts {
                     loop {
                         let until = delivery::until(silo, None);
                         let asked = (fresh, false, false);
-                        match delivery::resolve(silo, activator.clone(), key.clone(), until, asked).await {
+                        match delivery::resolve(silo, activator.clone(), key.clone(), until, asked, Need::Needed).await {
                             Some(Resolved::Local(..)) => break,
                             Some(Resolved::Remote(holder)) if !fresh && asker.as_ref() == Some(&holder) => {
                                 fresh = true;
@@ -325,7 +326,7 @@ macro_rules! attempts {
                         fresh,
                         false,
                         false,
-                        patience,
+                        (patience, Need::Needed),
                         &mut crate::held_back::HeldBack::default(),
                         |key, (request, attempted, sink)| {
                             Envelope::new(key, request, sink, None).attempting(attempted).caused(None)

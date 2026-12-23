@@ -404,7 +404,7 @@ where
 {
     let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
     let ends = local::until(silo, None);
-    let sink = Sink::calling(sender, crate::cluster::decoder::<S, J, M>(), ends);
+    let sink = Sink::calling(sender, crate::cluster::decoder::<S, J, M>(), ends, false);
     let awaiting = Awaiting::ending(silo, receiver, ends);
     (sink, awaiting, deadline_of::<S, M>(silo, None))
 }
