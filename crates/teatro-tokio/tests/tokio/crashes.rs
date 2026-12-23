@@ -561,6 +561,7 @@ fn unhosted() -> Header {
         message: Fingerprint::message::<Count>(),
         kind: Kind::Send,
         ttl: None,
+        waits: None,
         hops: 0,
         trace: None,
     }

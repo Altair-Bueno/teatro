@@ -161,6 +161,7 @@ fn bump_frame(key: u32) -> Frame<Bytes, Peer> {
             message: Fingerprint::message::<Bump>(),
             kind: Kind::Send,
             ttl: None,
+            waits: None,
             hops: 0,
             trace: None,
         },

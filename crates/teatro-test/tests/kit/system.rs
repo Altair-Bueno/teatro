@@ -101,6 +101,7 @@ fn header(kind: Kind) -> Header {
         message: Fingerprint::from(0xfedc_ba98_7654_3210),
         kind,
         ttl: Some(Duration::new(30, 5)),
+        waits: Some(Duration::new(2, 7)),
         hops: 1,
         trace: Some(TraceContext {
             trace: NonZeroU128::MIN.saturating_add(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f0f),
@@ -148,6 +149,7 @@ fn frames_keep_their_encoding() {
         &Frame::<Vec<u8>, u8> {
             header: Header {
                 ttl: None,
+                waits: None,
                 trace: None,
                 ..header(Kind::Send)
             },

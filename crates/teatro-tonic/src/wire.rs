@@ -41,6 +41,24 @@ pub(crate) fn lapse(status: &Status) -> Option<Duration> {
     Some(Duration::from_nanos(nanos))
 }
 
+/// The metadata key of the answer of a silo whose grain has no room for the
+/// frame, whatever its value.
+const FULL: &str = "teatro-full";
+
+/// The answer of a silo whose grain's mailbox is open and has no room:
+/// `RESOURCE_EXHAUSTED`, as from any silo that cannot take a frame, saying
+/// that this is why.
+pub(crate) fn full() -> Status {
+    let mut metadata = MetadataMap::new();
+    metadata.insert(FULL, MetadataValue::from_static("1"));
+    Status::with_metadata(Code::ResourceExhausted, "the grain is full", metadata)
+}
+
+/// Whether `status` is the answer of a silo whose grain has no room.
+pub(crate) fn is_full(status: &Status) -> bool {
+    status.code() == Code::ResourceExhausted && status.metadata().contains_key(FULL)
+}
+
 /// Address of a silo reached over gRPC: the URI its server answers at, and
 /// the incarnation it drew when it started, so that frames meant for a
 /// silo that restarted at the same address are refused.
@@ -118,6 +136,11 @@ fn unkind(kind: i32, id: u64, refused: bool) -> Result<Kind, Status> {
     })
 }
 
+/// `time` in the nanoseconds a frame carries, or the most it can say.
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn version(version: u32) -> Result<u16, Status> {
     u16::try_from(version).map_err(|_| Status::invalid_argument("version out of range"))
 }
@@ -138,9 +161,8 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
         message: header.message.get(),
         kind: kind.into(),
         correlation,
-        ttl_nanos: header
-            .ttl
-            .map(|ttl| u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX)),
+        ttl_nanos: header.ttl.map(nanos),
+        waits_nanos: header.waits.map(nanos),
         hops: u32::from(header.hops),
         key,
         payload,
@@ -199,6 +221,7 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
             message: Fingerprint::from(frame.message),
             kind: unkind(frame.kind, frame.correlation, frame.refused)?,
             ttl: frame.ttl_nanos.map(Duration::from_nanos),
+            waits: frame.waits_nanos.map(Duration::from_nanos),
             hops: u8::try_from(frame.hops)
                 .map_err(|_| Status::invalid_argument("hops out of range"))?,
             trace: frame.trace.as_ref().and_then(traced),
@@ -237,6 +260,7 @@ pub(crate) fn answer_to(
     let header = Header {
         kind: answered,
         ttl: None,
+        waits: None,
         hops: 0,
         ..header
     };
@@ -283,6 +307,8 @@ mod tests {
     use super::answer_to;
     use super::fenced;
     use super::frame;
+    use super::full;
+    use super::is_full;
     use super::lapse;
     use super::unframe;
     use crate::proto;
@@ -295,6 +321,7 @@ mod tests {
                 message: Fingerprint::from(3),
                 kind,
                 ttl,
+                waits: None,
                 hops: 4,
                 trace: None,
             },
@@ -316,6 +343,23 @@ mod tests {
         assert_eq!(lapse(&fenced(lapse_in)), Some(lapse_in));
         assert_eq!(lapse(&tonic::Status::aborted("aborted")), None);
         assert_eq!(lapse(&tonic::Status::resource_exhausted("busy")), None);
+    }
+
+    #[test]
+    fn only_silos_whose_grain_has_no_room_say_so() {
+        assert!(is_full(&full()));
+        assert!(!is_full(&tonic::Status::resource_exhausted("busy")));
+        assert!(!is_full(&fenced(Duration::ZERO)));
+    }
+
+    #[test]
+    fn frames_keep_how_long_their_caller_waits() {
+        let waits = [Duration::from_nanos(1), Duration::from_nanos(u64::MAX)];
+        for waits in waits.map(Some).into_iter().chain([None]) {
+            let mut sent = sent(Kind::Call(5), Some(Duration::from_secs(3)));
+            sent.header.waits = waits;
+            assert_eq!(across_the_wire(sent.clone()), sent);
+        }
     }
 
     #[test]
@@ -414,6 +458,7 @@ mod tests {
                     message: Fingerprint::from(2),
                     kind: Kind::Send,
                     ttl: None,
+                    waits: None,
                     hops: 0,
                     trace,
                 },

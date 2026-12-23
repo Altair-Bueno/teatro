@@ -233,7 +233,8 @@ impl Listener {
     /// valid for with `PERMISSION_DENIED`. Every other frame is answered once
     /// the silo took it, as [`Client::receive`] says: once the mailbox of the
     /// grain it is for holds it, with `RESOURCE_EXHAUSTED` when the silo
-    /// [declined](teatro_silo::Declined::Busy) it, or with `ABORTED` and
+    /// [declined](teatro_silo::Declined::Busy) it, saying so when it is
+    /// [full](teatro_silo::Declined::Full), or with `ABORTED` and
     /// how long until its claims lapse when it is
     /// [fenced](teatro_silo::Declined::Fenced).
     ///
@@ -545,6 +546,7 @@ fn busy() -> Status {
 fn declined(declined: Declined) -> Status {
     match declined {
         Declined::Busy => busy(),
+        Declined::Full => wire::full(),
         Declined::Fenced(lapse_in) => wire::fenced(lapse_in),
         Declined::Unknown => Status::unknown("the silo cannot tell whether it took the frame"),
     }

@@ -499,6 +499,7 @@ fn lose_outcome<S, M, K, R>(
         message: Fingerprint::message::<R>(),
         kind,
         ttl: None,
+        waits: None,
         hops: 0,
         trace: crate::cluster::sender(silo),
     };
@@ -1447,11 +1448,17 @@ impl<S: Silo> Client<S> {
 /// link's [`Fate`](teatro::system::Fate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Declined {
-    /// Its ingress or the grain the frame is for had no room: for a call, as
-    /// it arrived, and for any other frame, until its deadline or the
+    /// It cannot take the frame, which certainly reached no mailbox: no
+    /// grain here serves its key, no activation could be started, or its
+    /// ingress had no room for a call as that arrived; or its ingress or the
+    /// grain had no room for any other frame until its deadline or the
     /// response timeout. The peer learns the frame was
     /// [declined](teatro::system::Fate::Declined).
     Busy,
+    /// The mailbox of the grain that a call is for is open and has no room:
+    /// the call was certainly not queued. The peer learns that the grain is
+    /// [full](teatro::system::Fate::Full).
+    Full,
     /// The silo is fenced and claims nothing until it renewed its lease;
     /// its claims lapse this long from now, when another silo may take the
     /// grain over. Zero when no silo hosts the grain because of a drain
@@ -1509,7 +1516,7 @@ macro_rules! links_side {
             /// grain, and wait until the silo took it: until the mailbox of
             /// the grain it is for holds it, or the silo answers for it from
             /// now on, as when it forwards it or reports it undelivered.
-            /// While the ingress or that grain has no room, a call is refused
+            /// While the ingress or that grain has no room, a call is declined
             /// at once, and any other frame waits until its deadline or the
             /// response timeout, in a queue of the silo, which a drain waits
             /// for: dropping the future does not take it back. Links call it
@@ -1518,13 +1525,15 @@ macro_rules! links_side {
             ///
             /// # Errors
             ///
-            /// [`Declined::Busy`] when the silo has no network, or the
-            /// ingress or the grain was full, for a call, or stayed full
-            /// until the frame's deadline or the response timeout: the peer
-            /// then reports the frame refused, and tells whoever waits for
-            /// the reply or the outcome of a call that it never ran, which
-            /// this silo does not, so a link that lost this answer must not
-            /// say so itself.
+            /// [`Declined::Busy`] when the silo cannot take the frame: it has
+            /// no network, does not host the grain or could not start it, its
+            /// ingress was full, for a call, or its ingress or the grain
+            /// stayed full until the deadline of any other frame or the
+            /// response timeout. [`Declined::Full`] when the grain had no
+            /// room for a call. The peer then reports the frame refused, and
+            /// tells whoever waits for the reply or the outcome of a call
+            /// that it never ran, which this silo does not, so a link that
+            /// lost this answer must not say so itself.
             /// [`Declined::Unknown`] when nobody can tell whether the silo
             /// took a frame that is no call.
             /// [`Declined::Fenced`] when the silo is fenced and
@@ -1652,6 +1661,7 @@ macro_rules! links_side {
                         Ok(()) => return drop(place),
                         Err(Declined::Fenced(lapse_in)) => teatro::system::Fate::Fenced(lapse_in),
                         Err(Declined::Busy) => teatro::system::Fate::Declined,
+                        Err(Declined::Full) => teatro::system::Fate::Full,
                         Err(Declined::Unknown) => teatro::system::Fate::Unknown,
                     };
                     let _given_back_as_it_settles = place.hand();

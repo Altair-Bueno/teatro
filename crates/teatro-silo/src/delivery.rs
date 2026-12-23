@@ -197,6 +197,7 @@ pub(crate) fn report<S: crate::binding::Silo>(
         message,
         kind: teatro::system::Kind::Send,
         ttl: None,
+        waits: None,
         hops: 0,
         trace: crate::cluster::sender(silo),
     };
@@ -822,6 +823,7 @@ macro_rules! delivery {
                         message,
                         kind: Kind::Send,
                         ttl: None,
+                        waits: None,
                         hops: 0,
                         trace: crate::cluster::sender(silo),
                     },
@@ -1000,6 +1002,7 @@ macro_rules! delivery {
                                 message,
                                 kind: Kind::Call(id),
                                 ttl: deadline.map(|deadline| deadline.saturating_sub(now)),
+                                waits: None,
                                 hops: 1,
                                 trace: crate::cluster::sender(silo),
                             },
@@ -1361,6 +1364,7 @@ macro_rules! delivery {
                         message,
                         kind,
                         ttl: terms.deadline.map(|deadline| deadline.saturating_sub(now)),
+                        waits: None,
                         hops: 0,
                         trace: crate::cluster::sender(silo),
                     },
@@ -1890,6 +1894,7 @@ macro_rules! delivery {
                         message,
                         kind: Kind::Call(id),
                         ttl: deadline.map(|deadline| deadline.saturating_sub(now)),
+                        waits: None,
                         hops: 0,
                         trace: crate::cluster::sender(silo),
                     },
@@ -1926,7 +1931,7 @@ macro_rules! delivery {
                 };
                 forget(silo, id).await;
                 Err(match declined {
-                    crate::Declined::Busy => Loss::Refused,
+                    crate::Declined::Busy | crate::Declined::Full => Loss::Refused,
                     crate::Declined::Fenced(_) => Loss::Fenced,
                     crate::Declined::Unknown => Loss::Lost,
                 })

@@ -97,11 +97,12 @@ const ASKER: u32 = 88;
 
 /// Every fate of a frame whose time ran out as its silo learnt it, and what
 /// its caller hears.
-const GIVEN_UP: [(Fate, CallError); 5] = [
+const GIVEN_UP: [(Fate, CallError); 6] = [
     (Fate::Unreachable, CallError::Refused),
     (Fate::Gone, CallError::Refused),
     (Fate::Fenced(Duration::from_secs(1)), CallError::Refused),
     (Fate::Declined, CallError::Refused),
+    (Fate::Full, CallError::Refused),
     (Fate::Unknown, CallError::NoReply),
 ];
 
@@ -178,6 +179,7 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
     let mut frame = None;
     for (taken, error) in [
         (Some(Err(Declined::Busy)), CallError::Refused),
+        (Some(Err(Declined::Full)), CallError::Refused),
         (None, CallError::NoReply),
     ] {
         let mut from = client;

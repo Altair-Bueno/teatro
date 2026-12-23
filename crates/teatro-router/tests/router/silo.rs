@@ -713,6 +713,7 @@ pub(crate) fn frame<M: Message + Serialize>(key: u32, kind: Kind, msg: &M) -> Ou
             message: Fingerprint::message::<M>(),
             kind,
             ttl: None,
+            waits: None,
             hops: 0,
             trace: None,
         },

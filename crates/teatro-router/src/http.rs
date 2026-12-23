@@ -280,6 +280,7 @@ where
             message: exported.message,
             kind,
             ttl: None,
+            waits: None,
             hops: 0,
             trace: None,
         },

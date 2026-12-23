@@ -47,6 +47,7 @@ fn header() -> Header {
         message: Fingerprint::message::<Blob>(),
         kind: Kind::Call(9),
         ttl: Some(Duration::from_secs(30)),
+        waits: None,
         hops: 0,
         trace: None,
     }

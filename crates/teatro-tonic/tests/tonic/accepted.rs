@@ -368,6 +368,7 @@ fn unserved() -> Frame<Bytes, Peer> {
         message: Fingerprint::message::<Pass>(),
         kind: Kind::Call(0),
         ttl: None,
+        waits: None,
         hops: 0,
         trace: None,
     };

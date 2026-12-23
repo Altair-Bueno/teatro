@@ -1224,6 +1224,7 @@ fn asking<M: Message + Serialize>(kind: Kind, msg: &M) -> OutsideFrame {
             message: Fingerprint::message::<M>(),
             kind,
             ttl: None,
+            waits: None,
             hops: 0,
             trace: None,
         },

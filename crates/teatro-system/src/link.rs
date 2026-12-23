@@ -55,6 +55,15 @@ pub struct Header {
     /// just before the frame left; `None` never expires. The receiving silo
     /// counts it from the frame's arrival, so transit time is not part of it.
     pub ttl: Option<Duration>,
+    /// How long whoever made the call still waits for its reply, on a
+    /// [`Kind::Call`], as the sender computed it just before the frame left.
+    /// A call queued for its grain runs even after that, unless its
+    /// [`ttl`](Self::ttl) passed too: this only tells a silo that holds the
+    /// call for another one until when its caller hears what became of it.
+    /// `None` when nobody waits, as for a call whose outcome goes to a
+    /// [`Continuation`], or the sender did not say. Like the `ttl`, it is
+    /// counted from the frame's arrival.
+    pub waits: Option<Duration>,
     /// How many silos forwarded the frame because the grain it names had
     /// moved on; silos stop forwarding past their own limit.
     pub hops: u8,
@@ -153,6 +162,7 @@ impl<B, P> Frame<B, P> {
             header: Header {
                 kind: Kind::Moved,
                 ttl: None,
+                waits: None,
                 hops: 0,
                 ..header
             },
@@ -174,6 +184,7 @@ impl<B, P> Frame<B, P> {
             header: Header {
                 kind: Kind::NoReply(id, error),
                 ttl: None,
+                waits: None,
                 hops: 0,
                 ..header
             },
@@ -209,6 +220,7 @@ impl<B, P> Frame<B, P> {
                 message: continuation.message,
                 kind,
                 ttl: None,
+                waits: None,
                 hops: 0,
                 trace,
             },
@@ -221,20 +233,21 @@ impl<B, P> Frame<B, P> {
 
     /// The one-way frame that did not reach its peer, `elapsed` after it was
     /// sent, as its silo delivers it again: one hop further, so that its
-    /// grain is looked up afresh, with what is left of its time; `None` once
-    /// it expired.
+    /// grain is looked up afresh, [aged](Self::aged) by then; `None` once its
+    /// time ran out.
     #[must_use]
     pub fn resend(mut self, elapsed: Duration) -> Option<Self> {
         self.header.hops = self.header.hops.checked_add(1)?;
         self.aged(elapsed)
     }
 
-    /// This frame `elapsed` later, with what is left of its time; `None`
-    /// once it expired.
+    /// This frame `elapsed` later, with what is left of its time and of its
+    /// caller's; `None` once either ran out.
     #[must_use]
     pub fn aged(mut self, elapsed: Duration) -> Option<Self> {
-        if let Some(ttl) = self.header.ttl {
-            self.header.ttl = Some(ttl.checked_sub(elapsed).filter(|left| !left.is_zero())?);
+        let header = &mut self.header;
+        for left in header.ttl.iter_mut().chain(&mut header.waits) {
+            *left = left.checked_sub(elapsed).filter(|left| !left.is_zero())?;
         }
         Some(self)
     }
@@ -246,12 +259,18 @@ pub enum Fate {
     /// The peer took it: the mailbox of the grain it is for holds it, or
     /// the peer answers for it from now on.
     Arrived,
-    /// The peer is there, and holds the grain, but had no room for it until
-    /// its deadline. A link says so only when the peer did, which then answers
-    /// nobody: whoever waits for the outcome of a call learns from this silo
-    /// that it was [refused](teatro_core::CallError::Refused), and may make
-    /// it again.
+    /// The peer is there and cannot take it: it does not host the grain,
+    /// could not start it, or found no room for the frame, as when its
+    /// ingress is full. The frame certainly reached no mailbox. A link says
+    /// so only when the peer did, which then answers nobody: whoever waits
+    /// for the outcome of a call learns from this silo that it was
+    /// [refused](teatro_core::CallError::Refused), and may make it again.
     Declined,
+    /// The peer holds the grain, whose mailbox is open but had no room for
+    /// the frame, which was certainly not queued. Peers say so of calls only.
+    /// Like for [`Declined`](Self::Declined), the peer answers nobody, and
+    /// this silo tells whoever waits that the call was refused.
+    Full,
     /// The peer cannot be reached right now: the frame certainly never
     /// arrived, and is sent again.
     Unreachable,
@@ -302,9 +321,8 @@ impl Fate {
     /// fence](Loss::Fenced), or as [unreachable](Loss::Unreachable). A peer
     /// that no longer holds the grain is forgotten, and so is one that may
     /// never have received a request, so that the next one asks the
-    /// directory. A request `to` declined is given up as
-    /// [refused](Loss::Refused), as `to` holds its grain and it has nowhere
-    /// else to go, and one that may have arrived as [lost](Loss::Lost).
+    /// directory. A request `to` declined, or whose grain is full there, is
+    /// given up as [refused](Loss::Refused), and one that may have arrived as [lost](Loss::Lost).
     ///
     /// Whoever waits for the reply or the outcome of a request given up
     /// [learns so](Aftermath::unanswered), and from its [loss](Loss) whether
@@ -334,7 +352,7 @@ impl Fate {
             Self::Unreachable | Self::Gone if for_grain => {
                 (Some(Duration::ZERO), Loss::Unreachable)
             }
-            Self::Declined | Self::Fenced(_) => (None, Loss::Refused),
+            Self::Declined | Self::Full | Self::Fenced(_) => (None, Loss::Refused),
             Self::Unreachable | Self::Gone | Self::Unknown => (None, Loss::Lost),
         };
         if self == Self::Gone || (self == Self::Unknown && for_grain) {
@@ -624,6 +642,7 @@ mod tests {
             message: Fingerprint::message::<crate::link::Retry<&'static [u8], u8>>(),
             kind,
             ttl,
+            waits: None,
             hops: 0,
             trace: None,
         }
@@ -681,6 +700,42 @@ mod tests {
     }
 
     #[test]
+    fn calls_are_retried_with_what_is_left_of_their_callers_time() {
+        for (waits, left) in [(3, Some(2)), (1, None)] {
+            let mut sent = frame(Kind::Call(7), None, None);
+            sent.header.waits = Some(Duration::from_secs(waits));
+            let refused = Frame::no_reply(sent.header, 7, CallError::Refused, EMPTY);
+            let Aftermath {
+                retry, unanswered, ..
+            } = aftermath(Fate::Unreachable, sent);
+            let times = retry.map(|(_, frame, _, _)| (frame.header.ttl, frame.header.waits));
+            let left = left.map(Duration::from_secs);
+            assert_eq!(times, left.map(|left| (None, Some(left))));
+            let given_up = left.is_none().then_some((ME, refused));
+            assert_eq!(unanswered, given_up, "{waits} s left as the call was sent");
+        }
+    }
+
+    #[test]
+    fn answers_say_nothing_of_who_waited() {
+        let mut call = header(Kind::Call(7), None);
+        call.waits = Some(Duration::from_secs(1));
+        let none = Frame::<_, u8>::no_reply(call, 7, CallError::Refused, EMPTY);
+        let moved = Frame::moved(call, EMPTY, EMPTY, PEER);
+        assert_eq!((none.header.waits, moved.header.waits), (None, None));
+    }
+
+    #[test]
+    fn requests_a_full_grain_gave_back_are_not_sent_again() {
+        for kind in [Kind::Send, Kind::Call(7), Kind::Outcome] {
+            let sent = frame(kind, None, Some(ORIGIN));
+            let full = aftermath(Fate::Full, sent.clone());
+            assert_eq!((&full.retry, &full.forget), (&None, &None), "{kind:?}");
+            assert_eq!(full, aftermath(Fate::Declined, sent), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn expired_one_way_frames_are_unreachable() {
         let sent = frame(Kind::Send, Some(Duration::from_secs(1)), Some(ORIGIN));
         let Aftermath {
@@ -726,7 +781,7 @@ mod tests {
 
     /// Every fate a request does not survive once its time ran out, and
     /// what whoever waits for its outcome hears.
-    const GIVEN_UP: [(Fate, Loss, CallError); 5] = [
+    const GIVEN_UP: [(Fate, Loss, CallError); 6] = [
         (Fate::Unreachable, Loss::Unreachable, CallError::Refused),
         (Fate::Gone, Loss::Unreachable, CallError::Refused),
         (
@@ -735,6 +790,7 @@ mod tests {
             CallError::Refused,
         ),
         (Fate::Declined, Loss::Refused, CallError::Refused),
+        (Fate::Full, Loss::Refused, CallError::Refused),
         (Fate::Unknown, Loss::Lost, CallError::NoReply),
     ];
 

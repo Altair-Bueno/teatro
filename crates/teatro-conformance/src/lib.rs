@@ -4844,6 +4844,7 @@ async fn kit_fate<B: Binding>(mut answer: KitAnswer<B>) -> Fate {
     match B::Channels::recv(&mut answer).await {
         Some(Ok(())) => Fate::Arrived,
         Some(Err(Declined::Busy)) => Fate::Declined,
+        Some(Err(Declined::Full)) => Fate::Full,
         Some(Err(Declined::Fenced(lapse_in))) => Fate::Fenced(lapse_in),
         Some(Err(Declined::Unknown)) | None => Fate::Unknown,
     }
@@ -13243,6 +13244,7 @@ fn raw<I: GrainInterface>(
             message,
             kind,
             ttl: None,
+            waits: None,
             hops: 0,
             trace: None,
         },
@@ -13504,6 +13506,7 @@ fn reply_to(call: &KitFrame, shift: u64, value: u32) -> Option<KitFrame> {
         header: Header {
             kind,
             ttl: None,
+            waits: None,
             hops: 0,
             ..call.header
         },

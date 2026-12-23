@@ -47,6 +47,9 @@ message Frame {
   // Of KIND_NO_REPLY and KIND_NO_OUTCOME: the call certainly never ran, and
   // never will. Without it, nobody can tell.
   bool refused = 13;
+  // Of KIND_CALL: how long its caller still waits for the reply. A call
+  // already queued runs even after that, unless its ttl_nanos passed too.
+  optional uint64 waits_nanos = 14;
 }
 
 message TraceContext {

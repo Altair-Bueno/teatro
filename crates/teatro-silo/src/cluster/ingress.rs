@@ -654,7 +654,7 @@ macro_rules! flavor {
                     Err(error) => (Kind::NoReply(id, error), BufferOf::<S>::from(Vec::new())),
                 };
                 Frame {
-                    header: Header { kind, ttl: None, hops: 0, ..header },
+                    header: Header { kind, ttl: None, waits: None, hops: 0, ..header },
                     key: BufferOf::<S>::from(Vec::new()),
                     payload,
                     continuation: None,

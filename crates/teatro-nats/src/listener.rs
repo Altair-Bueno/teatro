@@ -233,6 +233,7 @@ async fn take<F>(
         Ok(Parcel { from, frame }) => match receive(from, frame).await {
             Ok(()) => Receipt::Accepted,
             Err(Declined::Busy) => Receipt::Busy,
+            Err(Declined::Full) => Receipt::Full,
             Err(Declined::Fenced(lapse_in)) => Receipt::Fenced(lapse_in),
             Err(Declined::Unknown) => Receipt::Unknown,
         },

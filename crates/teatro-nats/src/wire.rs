@@ -85,8 +85,11 @@ pub(crate) enum Receipt {
     /// It took the frame: the mailbox of the grain it is for holds it, or
     /// the silo answers for it from now on.
     Accepted,
-    /// It had no room for it until its deadline.
+    /// It cannot take the frame, which reached no mailbox.
     Busy,
+    /// The mailbox of the grain is open and has no room for the frame, which
+    /// was not queued.
+    Full,
     /// It is fenced, and its claims lapse this long from now: written as
     /// `fenced:` and the nanoseconds.
     Fenced(Duration),
@@ -107,6 +110,7 @@ impl From<Receipt> for Bytes {
         match receipt {
             Receipt::Accepted => Self::from_static(b"accepted"),
             Receipt::Busy => Self::from_static(b"busy"),
+            Receipt::Full => Self::from_static(b"full"),
             Receipt::Fenced(lapse_in) => {
                 let mut fenced = FENCED.to_vec();
                 fenced.extend_from_slice(lapse_in.as_nanos().to_string().as_bytes());
@@ -126,6 +130,7 @@ impl From<&[u8]> for Receipt {
         match bytes {
             b"accepted" => Self::Accepted,
             b"busy" => Self::Busy,
+            b"full" => Self::Full,
             b"refused" => Self::Refused,
             b"unknown" => Self::Unknown,
             _ => bytes
@@ -154,9 +159,17 @@ mod tests {
     use core::time::Duration;
 
     use bytes::Bytes;
+    use teatro::runtime::Decode as _;
+    use teatro::runtime::Fingerprint;
+    use teatro::runtime::Postcard;
+    use teatro::system::Frame;
+    use teatro::system::Header;
+    use teatro::system::Kind;
 
+    use super::Parcel;
     use super::Peer;
     use super::Receipt;
+    use super::encode;
     use super::named;
 
     #[test]
@@ -164,6 +177,7 @@ mod tests {
         let receipts = [
             Receipt::Accepted,
             Receipt::Busy,
+            Receipt::Full,
             Receipt::Fenced(Duration::from_nanos(1_234_567_890)),
             Receipt::Unknown,
             Receipt::Unreadable,
@@ -172,6 +186,37 @@ mod tests {
         for receipt in receipts {
             let bytes = Bytes::from(receipt);
             assert_eq!(Receipt::from(bytes.as_ref()), receipt);
+        }
+    }
+
+    #[test]
+    fn parcels_keep_how_long_their_caller_waits() {
+        for waits in [None, Some(Duration::new(3, 7))] {
+            let parcel = Parcel {
+                from: Peer {
+                    name: "left".into(),
+                    incarnation: 1,
+                },
+                frame: Frame {
+                    header: Header {
+                        interface: Fingerprint::from(1),
+                        version: 2,
+                        message: Fingerprint::from(3),
+                        kind: Kind::Call(4),
+                        ttl: Some(Duration::from_secs(5)),
+                        waits,
+                        hops: 0,
+                        trace: None,
+                    },
+                    key: Bytes::from_static(b"key"),
+                    payload: Bytes::from_static(b"payload"),
+                    continuation: None,
+                    peer: None,
+                },
+            };
+            let written = encode(&Postcard, &parcel, 16, 1024).unwrap();
+            let read: Parcel = Postcard.decode(&written).unwrap();
+            assert_eq!(read, parcel);
         }
     }
 

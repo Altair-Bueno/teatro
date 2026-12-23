@@ -406,6 +406,7 @@ fn fate_of(status: &Status) -> Fate {
     match status.code() {
         Code::Unavailable if never_connected(status) => Fate::Unreachable,
         Code::FailedPrecondition => Fate::Gone,
+        Code::ResourceExhausted if status.source().is_none() && wire::is_full(status) => Fate::Full,
         Code::ResourceExhausted if status.source().is_none() => Fate::Declined,
         Code::Ok
         | Code::Cancelled
@@ -532,6 +533,7 @@ mod tests {
     fn frames_the_peer_answered_fare_as_it_says() {
         let lapse_in = Duration::from_millis(7);
         assert_eq!(fate_of(&Status::resource_exhausted("busy")), Fate::Declined);
+        assert_eq!(fate_of(&wire::full()), Fate::Full);
         assert_eq!(fate_of(&Status::failed_precondition("gone")), Fate::Gone);
         assert_eq!(fate_of(&wire::fenced(lapse_in)), Fate::Fenced(lapse_in));
     }

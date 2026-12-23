@@ -342,6 +342,7 @@ fn verdict(
             header: Header {
                 kind,
                 ttl: None,
+                waits: None,
                 hops: 0,
                 ..header
             },

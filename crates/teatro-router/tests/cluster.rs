@@ -308,6 +308,7 @@ async fn bumped_from_outside(border: &'static Node) -> Option<Answer> {
             message: Fingerprint::message::<Bump>(),
             kind: Kind::Call(OUTSIDE_ID),
             ttl: None,
+            waits: None,
             hops: 0,
             trace: None,
         },
