@@ -12,18 +12,12 @@ use futures_util::future::Either;
 use futures_util::stream;
 use teatro::runtime::Decode;
 use teatro::system::Frame;
-use teatro::system::IngressApi;
-use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
 use teatro_silo::Domain;
-use teatro_silo::Envelope;
-use teatro_silo::Mailbox;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
 use teatro_silo::Seed;
-use teatro_silo::SendChannels;
+use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
 use teatro_silo::fatal;
 
@@ -152,13 +146,7 @@ impl<D: Decode<Parcel>> NatsListener<D> {
     pub async fn serve<S>(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send)
     where
         D: Send + Sync,
-        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
-        <S::Binding as Binding>::Channels: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<IngressApi<Bytes, Peer>, S>: Send,
-        Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
+        S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
         self.run(shutdown, |from, frame| {
             Client::new(silo).receive(from, frame)
