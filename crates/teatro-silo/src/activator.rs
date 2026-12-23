@@ -437,13 +437,13 @@ struct Predecessor<S: Silo> {
     fence: Option<DeadlineSender<S>>,
 }
 
-/// What an activator still has of a grain while it asks the directory about
-/// it: the fenced activation that may still be ending, and the highest number
-/// it asked to claim the grain under and did not release.
 /// What the activations that hand requests on must be sent for the drains
 /// to wait for them.
 type Holds<S> = Vec<(Stopper<S>, Done<S>)>;
 
+/// What an activator still has of a grain while it asks the directory about
+/// it: the fenced activation that may still be ending, and the highest number
+/// it asked to claim the grain under and did not release.
 type Held<I, S, Q> = (Option<Active<I, S, Q>>, Option<ClaimNumber>);
 
 /// What the activator knows about a key.
