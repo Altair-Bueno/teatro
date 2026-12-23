@@ -530,7 +530,9 @@ pub struct Undeliverable<P> {
     /// Routing information of the frame.
     pub header: Header,
     /// The silo that sent the message first; `None` when a silo without a
-    /// network, which has no address, gave it up.
+    /// network, which has no address, gave it up. A silo that gives up a
+    /// one-way message from a mailbox names itself, as nobody keeps who sent
+    /// it.
     pub origin: Option<P>,
     /// Why it was dropped.
     pub loss: Loss,
