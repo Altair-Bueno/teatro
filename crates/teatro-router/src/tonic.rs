@@ -141,10 +141,11 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// way. When a connection breaks, or a status is not the router's, the grain
 /// hears that there is [no reply](teatro::CallError::NoReply), and the peer
 /// silo's [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
-/// message. When the peer's silo itself drains and stops while the request is
-/// open, nobody hears: its drain does not wait for the request, may report
-/// that it was clean, and the outcome is lost. A border that never answers
-/// holds such a message's place among those on their way to it.
+/// message. When the peer's silo itself drains while the request is open, its
+/// drain waits for the outcome, and is
+/// [cut short](teatro_silo::Drained::cut_short) if none came in time: if that
+/// silo then stops, the outcome is lost. A border that never answers holds
+/// such a message's place among those on their way to it.
 ///
 /// # Stopping
 ///

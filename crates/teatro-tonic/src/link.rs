@@ -141,11 +141,12 @@ struct Reach {
 /// the router's, the grain hears that there is
 /// [no reply](teatro::CallError::NoReply), and the
 /// [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
-/// message. When this silo itself drains and stops, nobody hears: its
-/// [drain](teatro_silo::Running::drain) does not wait for a request that is
-/// still open, may report that it was clean, and the outcome is lost. An
-/// outcome that arrives while this silo is fenced or draining is
-/// sent to the grain again, as one from a member is.
+/// message. A [drain](teatro_silo::Running::drain) of this silo waits for a
+/// request that is still open, and is
+/// [cut short](teatro_silo::Drained::cut_short) if no answer came in time: if
+/// this silo then stops, the outcome is lost. An outcome that arrives while
+/// this silo is fenced or draining is sent to the grain again, as one from a
+/// member is.
 ///
 /// Whether a call without a reply [was refused](teatro::CallError::Refused),
 /// and so never ran, is for whoever hosts its grain to say, and nothing here
