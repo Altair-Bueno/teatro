@@ -1464,6 +1464,57 @@ pub async fn one_shots_whose_attempts_run_out_are_given_up<H: TimerHarness>(bind
     assert_eq!(lost, Some((bell, Loss::Refused)));
 }
 
+/// Wait until a turn of bell [`BELL`] on `silo` failed, and return when the
+/// first did, and the table the store of the reminder grains holds by then;
+/// `None` once it holds none.
+async fn stumbled<B: Binding + SpawnLocal>(
+    silo: &'static Tower<B>,
+) -> Option<(Duration, BellReminders)> {
+    for _ in 0..ATTEMPTS {
+        let stumbles = silo.ask(BELL, Stumbles).await.unwrap_or_default();
+        let (table, _) = silo.load(BELL).await?;
+        if let Some(first) = stumbles.first() {
+            return Some((*first, table));
+        }
+        silo.binding.sleep(PERIOD).await;
+    }
+    unreachable!("the timer neither fired nor was given up");
+}
+
+/// A one-shot timer with a limit on its attempts, each of whose silos ends
+/// right after a firing left, as when the firing ends it, is given up after
+/// that many firings across all of them: each is counted in the store before
+/// it leaves. The next silo takes it as one that may still run, and waits for
+/// its `ack_wait` before it fires again.
+pub async fn limits_on_attempts_count_across_silos_that_end_as_they_fire<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    const LIMIT: usize = 2;
+    let ack_wait = PERIOD * 5;
+    let mut timers = firing_timers(Capacity::from_const(LIMIT), ack_wait);
+    // Long enough that no silo fires again before it counts as ended.
+    timers.firings.retry_every = SETTLED * 5;
+    let tower = || Tower::start_with(binding.clone(), None, &timers, ClockConfig::default());
+    let silo = tower();
+    let failures = usize::MAX;
+    silo.once_mail(BELL, "once", PERIOD, Bell::mail(Stumble { failures }))
+        .await;
+    let mut ended = stumbled(silo).await;
+    let mut firings = 0;
+    while let Some((fired, table)) = ended {
+        firings += 1;
+        assert!(firings <= LIMIT, "the limit did not outlast the silos");
+        let silo = tower();
+        silo.restore(BELL, table).await;
+        silo.due(BELL).await;
+        ended = stumbled(silo).await;
+        if let Some((again, _)) = &ended {
+            assert!(*again >= fired + ack_wait, "fired while it may still run");
+        }
+    }
+    assert_eq!(firings, LIMIT, "given up too early");
+}
+
 /// A firing whose outcome its reminder grain did not hear of within its
 /// `ack_wait` is delivered again, while the first delivery may still arrive:
 /// firings are at least once, and a grain busy for longer than `ack_wait`

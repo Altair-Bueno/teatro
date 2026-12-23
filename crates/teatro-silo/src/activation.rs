@@ -576,7 +576,7 @@ macro_rules! flavor {
                 crate::trace::handled::<G>(matches!(handled, Ok(Ok(()))));
                 match handled {
                     Ok(Ok(())) => envelope.sink.complete(responder.take()),
-                    Ok(Err(_)) | Err(_) => envelope.sink.fail(CallError::NoReply),
+                    Ok(Err(_)) | Err(_) => envelope.sink.turn_failed(),
                 }
             }
 
@@ -852,7 +852,7 @@ macro_rules! flavor {
                     crate::trace::handled::<G>(handled.is_ok());
                     match handled {
                         Ok(()) => (Ok(cx.persistence()), responder.take()),
-                        Err(_) => (Err(NoReply), Err(CallError::NoReply)),
+                        Err(_) => (Err(NoReply), responder.failed()),
                     }
                 }
             }
@@ -918,7 +918,7 @@ macro_rules! flavor {
                     unsaved.settle(late);
                 }
                 if kept.is_none() || late {
-                    sink.fail(CallError::NoReply);
+                    sink.turn_failed();
                 } else {
                     sink.complete(reply);
                 }

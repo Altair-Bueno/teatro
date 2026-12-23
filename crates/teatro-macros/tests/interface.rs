@@ -32,6 +32,7 @@ use teatro::Query;
 use teatro::Worker;
 use teatro::runtime;
 use teatro::runtime::Access;
+use teatro::runtime::Acknowledgement;
 use teatro::runtime::Also;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
@@ -252,32 +253,42 @@ fn outcomes_are_decoded_from_their_context_and_reply() {
     mailbox(derive(Debug, PartialEq)),
 )]
 trait PollerApi {
-    #[outcome(Get, reply = 1)]
-    fn answered(from: u8, answers: u32);
+    #[outcome(Asked, acknowledged)]
+    fn answered(from: u8, handled: Result<Acknowledgement, CallError>);
 }
 
-impl Outcome<Get> for Answered {
+struct Asked;
+
+impl Message for Asked {
+    const NAME: &'static str = "test.poller.asked";
+    type Reply = Acknowledgement;
+}
+
+impl Outcome<Asked> for Answered {
     type Context = u8;
 }
 
-impl From<(u8, Result<u32, CallError>)> for Answered {
-    fn from((from, answers): (u8, Result<u32, CallError>)) -> Self {
-        let answers = answers.unwrap_or(0);
-        Self { from, answers }
+impl From<(u8, Result<Acknowledgement, CallError>)> for Answered {
+    fn from((from, handled): (u8, Result<Acknowledgement, CallError>)) -> Self {
+        Self { from, handled }
     }
 }
 
 #[test]
-fn an_outcome_that_names_its_reply_decodes_none() {
+fn an_acknowledged_outcome_needs_no_codec_for_its_reply() {
     let answered = Fingerprint::message::<Answered>();
-    for (reply, answers) in [
-        (Ok(&[3, 4, 5][..]), 1),
-        (Ok(&[]), 1),
-        (Err(CallError::NoReply), 0),
+    let acknowledged = |ended: Acknowledgement| (Ok(ended.as_bytes()), Ok(ended));
+    for (reply, handled) in [
+        acknowledged(Acknowledgement::Handled),
+        acknowledged(Acknowledgement::Failed),
+        (Ok(&[3, 4, 5][..]), Err(CallError::NoReply)),
+        (Ok(&[]), Err(CallError::NoReply)),
+        (Err(CallError::NoReply), Err(CallError::NoReply)),
+        (Err(CallError::Refused), Err(CallError::Refused)),
     ] {
         assert_eq!(
             PollerApi::decode_outcome(&Bytes, answered, &[7], reply),
-            Ok(Answered { from: 7, answers }.into())
+            Ok(Answered { from: 7, handled }.into())
         );
     }
 }

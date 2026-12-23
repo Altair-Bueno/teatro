@@ -93,6 +93,7 @@ use teatro::system::Claimed;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::Continuation;
+use teatro::system::DEFAULT_FRAME_LIMIT;
 use teatro::system::Delist;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
@@ -136,6 +137,7 @@ use teatro::system::TopicApi;
 use teatro::system::TraceContext;
 use teatro::system::Transmit;
 use teatro::system::Unsubscribe;
+use teatro::system::Wanted;
 use teatro_silo::ActivatorApi;
 use teatro_silo::ArmEncoded;
 use teatro_silo::Awaits;
@@ -161,7 +163,6 @@ use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::Firing;
 use teatro_silo::FiringConfig;
-use teatro_silo::Handled;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -252,6 +253,7 @@ pub mod directory;
 pub mod drains;
 pub mod elsewhere;
 pub mod executor;
+pub mod firings;
 pub mod full;
 pub mod panics;
 pub mod refusals;
@@ -374,6 +376,10 @@ pub trait CounterChimes {
     /// Suite message `kit.counter.chime`.
     #[message(name = "kit.counter.chime")]
     fn chime(n: u32);
+    /// Suite message `kit.counter.swell`: count `n` more, and reply with
+    /// more bytes than any silo of the suite sends in a frame.
+    #[message(name = "kit.counter.swell")]
+    fn swell(n: u32) -> Vec<u8>;
 }
 
 /// What a counter takes: the requests of [`CounterApi`], [`Activated`] and
@@ -473,6 +479,17 @@ impl<C> LocalHandle<Chime, C> for Counter {
     fn handle(&mut self, Chime { n }: Chime, _: &mut C) -> impl Future<Output = Result<(), ()>> {
         self.count += n;
         ready(Ok(()))
+    }
+}
+
+impl<C> LocalHandle<Swell, C> for Counter {
+    fn handle(
+        &mut self,
+        Swell { n }: Swell,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<u8>, ()>> {
+        self.count += n;
+        ready(Ok(alloc::vec![0; DEFAULT_FRAME_LIMIT + 1]))
     }
 }
 
@@ -1412,8 +1429,8 @@ const REMINDER_IDLE: Duration = Duration::from_millis(100);
 /// The timers of the suite's cluster: their reminder grains retire after
 /// [`REMINDER_IDLE`], and each one's mailbox holds `mailbox` messages; a
 /// firing not delivered is delivered again five timer periods later, up to
-/// `attempts` times.
-fn kit_timers(mailbox: Capacity, attempts: Capacity) -> TimersConfig {
+/// `attempts` times, and one nothing is heard of after `ack_wait`.
+fn kit_timers(mailbox: Capacity, attempts: Capacity, ack_wait: Duration) -> TimersConfig {
     let reminders = HostConfig::builder()
         .idle(Some(REMINDER_IDLE))
         .mailbox(mailbox)
@@ -1421,6 +1438,7 @@ fn kit_timers(mailbox: Capacity, attempts: Capacity) -> TimersConfig {
     let firings = FiringConfig::builder()
         .retry_every(TIMER_PERIOD * 5)
         .attempts(attempts)
+        .ack_wait(ack_wait)
         .build();
     TimersConfig::builder()
         .reminders(reminders)
@@ -2941,9 +2959,19 @@ pub async fn draining_after_an_abandoned_drain_waits<B: Binding + SpawnLocal>(bi
 }
 
 /// The suite's wire format: little-endian `u32`s, and nothing for messages
-/// without fields.
+/// without fields, as a silo of some version of the suite reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct KitCodec;
+pub struct KitCodec(pub Version);
+
+/// Which messages a silo of the suite knows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Version {
+    /// Every one.
+    #[default]
+    Current,
+    /// All but the [recent](KitWire::RECENT) ones, which it cannot read.
+    Older,
+}
 
 /// [`KitCodec`] could not write or read a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2961,6 +2989,33 @@ pub trait KitWire: Sized {
     /// Read a value back.
     #[must_use]
     fn read(bytes: &[u8]) -> Option<Self>;
+
+    /// Whether a silo of an [older version](Version::Older) does not know the
+    /// value.
+    const RECENT: bool = false;
+}
+
+impl KitWire for Vec<u8> {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        out.get_mut(..self.len())?.copy_from_slice(self);
+        Some(self.len())
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        Some(bytes.to_vec())
+    }
+}
+
+impl KitWire for Chime {
+    const RECENT: bool = true;
+
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.n.write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        u32::read(bytes).map(|n| Self { n })
+    }
 }
 
 impl KitWire for Duration {
@@ -3111,18 +3166,6 @@ impl KitWire for Firing {
     }
 }
 
-impl KitWire for Handled {
-    fn write(&self, _: &mut [u8]) -> Option<usize> {
-        Some(0)
-    }
-
-    /// No silo reads one: what comes back is the reply to whichever message
-    /// the timer delivered.
-    fn read(_: &[u8]) -> Option<Self> {
-        None
-    }
-}
-
 impl KitWire for ArmEncoded {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         let at = Disarm { name: self.name }.write(out)?;
@@ -3208,7 +3251,7 @@ macro_rules! kit_wire {
 kit_wire!(
     units: Get, Fail, Erase, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek, Lend, Kept, Due;
     numbers: Add { 0 }, Stash { n }, Note { n }, Poke { other }, Survey { other }, Listen { stream },
-        Unlisten { stream }, Chime { n };
+        Unlisten { stream }, Swell { n };
     durations: Slow { duration }, Busy { duration }, Plod { duration }, Arm { due },
 );
 
@@ -3309,6 +3352,9 @@ impl<T: KitWire> Encode<T> for KitCodec {
 
 impl<T: KitWire> Decode<T> for KitCodec {
     fn decode(&self, bytes: &[u8]) -> Result<T, Unreadable> {
+        if T::RECENT && self.0 == Version::Older {
+            return Err(Unreadable);
+        }
         T::read(bytes).ok_or(Unreadable)
     }
 }
@@ -5098,6 +5144,10 @@ struct Tuning {
     reminders: Capacity,
     /// How many times a one-shot timer's firing is delivered.
     firing_attempts: Capacity,
+    /// How long a reminder grain waits to hear what became of a firing.
+    ack_wait: Duration,
+    /// The silo of an [older version](Version::Older), if any.
+    older: Option<KitPeer>,
     /// How many grains each silo's clock wakes.
     clock: Capacity,
     /// Whether the counters' hosts claim them before asking the directory.
@@ -5125,6 +5175,8 @@ impl Tuning {
         prefer_local: true,
         reminders: Capacity::Unbounded,
         firing_attempts: Capacity::Unbounded,
+        ack_wait: Duration::from_secs(90),
+        older: None,
         short_location_ttl: None,
     };
 
@@ -5183,11 +5235,21 @@ enum Mishap {
     Refuse,
     /// The silo's reader takes the frame, and the silo never sees it.
     Keep,
+    /// The silo takes the frame, and its sender never hears of it.
+    Mute,
 }
 
-/// How a test steers the requests of one interface that a silo reads: each
-/// one is told to the test on `seen`, and meets the next mishap planned on
-/// `plans`, if there is one.
+/// Tell the sender of a frame, unless its test keeps that from it, how the
+/// silo took it.
+fn tell_sender<B: Binding>(receipt: Option<KitReceipt<B>>, taken: Result<(), Declined>) {
+    if let Some(receipt) = receipt {
+        let _sender_gone = B::Channels::try_send(&receipt, taken);
+    }
+}
+
+/// How a test steers the calls and followed one-way requests of one interface
+/// that a silo reads: each one is told to the test on `seen`, and meets the
+/// next mishap planned on `plans`, if there is one.
 struct Steer<B: Binding> {
     interface: Fingerprint,
     plans: <B::Channels as Channels>::Receiver<Mishap>,
@@ -5265,7 +5327,11 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let (lending, keepers) = Self::lent(&mut boot, role);
         let joining = Joining {
             me,
-            codec: KitCodec,
+            codec: KitCodec(if tuning.older == Some(me) {
+                Version::Older
+            } else {
+                Version::Current
+            }),
             seed: seed.child(u64::from(me)),
             config: cluster.clone(),
             links,
@@ -5319,7 +5385,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         tuning: Tuning,
         shared: Option<&'static Self>,
     ) -> TimerHosts<CounterApi, Self> {
-        let config = kit_timers(tuning.reminders, tuning.firing_attempts);
+        let config = kit_timers(tuning.reminders, tuning.firing_attempts, tuning.ack_wait);
         if tuning.per_silo_stores {
             return local::host_timers(boot, config, MemoryStores);
         }
@@ -5377,27 +5443,30 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                 B::Channels::recv(&mut frames).await
             {
                 let steered = steer.as_mut().filter(|steer| {
-                    steer.interface == frame.header.interface
-                        && matches!(frame.header.kind, Kind::Call(_))
+                    let followed = matches!(frame.header.kind, Kind::Call(_))
+                        || (frame.header.kind == Kind::Send && frame.continuation.is_some());
+                    steer.interface == frame.header.interface && followed
                 });
+                let mut receipt = Some(receipt);
                 if let Some(steer) = steered {
                     let _test_gone = B::Channels::try_send(&steer.seen, frame.header.kind);
                     match B::Channels::try_recv(&mut steer.plans) {
                         Some(Mishap::Lose) => continue,
                         Some(Mishap::Refuse) => {
-                            let _sender_gone = B::Channels::try_send(&receipt, Err(Declined::Busy));
+                            tell_sender::<B>(receipt, Err(Declined::Busy));
                             continue;
                         }
                         Some(Mishap::Keep) => {
-                            let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+                            tell_sender::<B>(receipt, Ok(()));
                             continue;
                         }
+                        Some(Mishap::Mute) => receipt = None,
                         None => {}
                     }
                 }
                 let taking: LocalTask = Box::pin(async move {
                     let taken = Client::new(silo).receive_local(from, frame).await;
-                    let _sender_gone = B::Channels::try_send(&receipt, taken);
+                    tell_sender::<B>(receipt, taken);
                 });
                 let _executor_gone = silo.binding().offer_local(taking).await;
             }
@@ -13473,6 +13542,7 @@ pub async fn calls_the_holder_never_received_answer_no_outcome<H: Harness>(bindi
         key: counter_key(46),
         message: Fingerprint::message::<Reported>(),
         context: counter_key(45),
+        wanted: Wanted::Reply,
     });
     let received = left.receive_local(RIGHT, frame).await;
     assert!(received.is_ok(), "the ingress refused the frame");
@@ -15423,6 +15493,12 @@ macro_rules! conformance_tests {
             replies_that_overtake_their_links_answer_are_heard,
             items_for_unknown_types_are_given_up_after_one_timeout,
         );
+        $crate::conformance_tests!(@firings $harness;
+            one_shots_whose_reply_exceeds_the_frame_limit_fire_once,
+            firings_whose_turn_outlasts_the_response_timeout_run_once,
+            firings_that_may_still_run_are_not_repeated_before_the_ack_wait,
+            firings_nobody_hears_of_are_repeated_after_the_ack_wait,
+        );
         $crate::conformance_tests!(@refusals $harness;
             requests_behind_a_refused_save_run_once,
             requests_behind_a_refused_clear_run_once,
@@ -15564,6 +15640,16 @@ macro_rules! conformance_tests {
             }
         )*
     };
+    (@firings $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::firings::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
     (@refusals $harness:ty; $($scenario:ident),* $(,)?) => {
         $(
             #[test]
@@ -15677,6 +15763,7 @@ fn reported_to(key: u32, context: u32) -> Continuation<Vec<u8>> {
         key: counter_key(key),
         message: Fingerprint::message::<Reported>(),
         context: counter_key(context),
+        wanted: Wanted::Reply,
     }
 }
 

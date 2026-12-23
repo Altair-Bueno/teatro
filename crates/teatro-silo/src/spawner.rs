@@ -12,6 +12,7 @@ use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
+use teatro::system::Wanted;
 
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
@@ -83,25 +84,14 @@ where
     }
 }
 
-/// What the outcome of a call is to the grain it goes to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Nature {
-    /// A message: once it is lost, nothing brings it back, so the silo
-    /// [hears](Silo::undelivered) of it and its drains count it.
-    Message,
-    /// Only an acknowledgement: a grain that does not get it sends its request
-    /// again, so losing it loses no message, and nobody is told.
-    Acknowledgement,
-}
-
 /// Held by a task that carries the outcome of a call to its grain, and tells
 /// the other end as it is dropped, wherever that is: the outcome
 /// [left](Self::left), or was given up, as when the task never ran, which only
-/// a [message](Nature::Message) tells.
+/// one that was to bring the [reply](Wanted::Reply) tells.
 pub(crate) struct Underway<S: Silo> {
     silo: &'static S,
     held: Hold<S>,
-    nature: Nature,
+    wanted: Wanted,
     left: bool,
 }
 
@@ -111,20 +101,20 @@ pub(crate) struct GaveUp(pub(crate) Duration);
 impl<S: Silo> Underway<S> {
     /// What a task holds, and where the grain that starts it reads that it
     /// ended.
-    pub(crate) fn new(silo: &'static S, nature: Nature) -> (Self, Released<S>) {
+    pub(crate) fn new(silo: &'static S, wanted: Wanted) -> (Self, Released<S>) {
         let (held, ended) = ChannelsOf::<S>::channel(Capacity::ONE);
         let underway = Self {
             silo,
             held,
-            nature,
+            wanted,
             left: false,
         };
         (underway, ended)
     }
 
-    /// What the outcome is to its grain.
-    pub(crate) const fn nature(&self) -> Nature {
-        self.nature
+    /// What the outcome is to tell its grain.
+    pub(crate) const fn wanted(&self) -> Wanted {
+        self.wanted
     }
 
     /// The outcome is in its grain's mailbox, or with the silo's ingress,
@@ -136,7 +126,7 @@ impl<S: Silo> Underway<S> {
 
 impl<S: Silo> Drop for Underway<S> {
     fn drop(&mut self) {
-        let told = if self.left || self.nature == Nature::Acknowledgement {
+        let told = if self.left || self.wanted == Wanted::Acknowledgement {
             Reply(Box::new(()))
         } else {
             Reply(Box::new(GaveUp(self.silo.binding().now())))
@@ -146,13 +136,13 @@ impl<S: Silo> Drop for Underway<S> {
 }
 
 /// Have the silo's spawner run the task `build` makes of `value`, which
-/// carries the outcome of a call, of the given `nature`, and holds the
-/// [`Underway`] it is given: the silo's drains wait for it from now on. Hands
-/// `value` back when the spawner has no room, and then nothing is built, nor
-/// counted.
+/// carries the outcome of a call, which is to tell what is `wanted`, and holds
+/// the [`Underway`] it is given: the silo's drains wait for it from now on.
+/// Hands `value` back when the spawner has no room, and then nothing is built,
+/// nor counted.
 pub(crate) fn try_spawn_carrying<S, F, T>(
     silo: &'static S,
-    nature: Nature,
+    wanted: Wanted,
     value: T,
     build: impl FnOnce(T, Underway<S>) -> F,
 ) -> Result<(), T>
@@ -161,7 +151,7 @@ where
     F: Future<Output = ()> + 'static,
 {
     Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), value, |key, value| {
-        let (underway, ended) = Underway::new(silo, nature);
+        let (underway, ended) = Underway::new(silo, wanted);
         Envelope::internal(key, Run(build(value, underway)).into()).outlasted_by(ended)
     })
 }

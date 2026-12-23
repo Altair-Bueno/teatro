@@ -36,6 +36,7 @@ use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::TraceContext;
 use teatro::system::Unsubscribe;
+use teatro::system::Wanted;
 use teatro_silo::ArmEncoded;
 use teatro_silo::Disarm;
 use teatro_silo::Due;
@@ -122,9 +123,18 @@ fn frame(kind: Kind) -> Frame<Vec<u8>, u8> {
             key: vec![8],
             message: Fingerprint::from(0x5555_6666_7777_8888),
             context: vec![9, 9],
+            wanted: Wanted::Reply,
         }),
         peer: Some(4),
     }
+}
+
+fn acknowledged() -> Frame<Vec<u8>, u8> {
+    let mut frame = frame(Kind::Send);
+    if let Some(continuation) = &mut frame.continuation {
+        continuation.wanted = Wanted::Acknowledgement;
+    }
+    frame
 }
 
 #[test]
@@ -144,6 +154,7 @@ fn frames_keep_their_encoding() {
     .fold(Encodings::new(postcard()), |encodings, kind| {
         encodings.sample(&format!("{kind:?}"), &frame(kind))
     })
+    .sample("wanting an acknowledgement", &acknowledged())
     .sample(
         "bare frame",
         &Frame::<Vec<u8>, u8> {

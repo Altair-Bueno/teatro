@@ -70,6 +70,49 @@ pub trait Decode<T>: Codec {
     fn decode(&self, bytes: &[u8]) -> Result<T, Self::Error>;
 }
 
+/// What becomes known of a request whose sender asked only whether it was
+/// handled, once a turn took it: it stands for the turn's reply, which is
+/// dropped where the turn ran, so that neither its size nor its encoding
+/// matters.
+///
+/// A request no turn took gets a [`CallError`] instead, which tells whether
+/// that is certain. An interface reads one from the outcome of such a request
+/// with `#[outcome(M, acknowledged)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Acknowledgement {
+    /// The turn handled it.
+    Handled,
+    /// The turn ended without that: it failed, or what it changed could not
+    /// be saved, or was saved too late to count. It runs no more.
+    Failed,
+}
+
+impl Acknowledgement {
+    /// How it crosses silos, whatever their codec.
+    #[must_use]
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Handled => &[0],
+            Self::Failed => &[1],
+        }
+    }
+
+    /// The acknowledgement `bytes` carried; [`CallError::NoReply`] when they
+    /// are none, as nobody can tell then what became of the request.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::NoReply`], when `bytes` are not from
+    /// [`as_bytes`](Self::as_bytes).
+    pub const fn from_bytes(bytes: &[u8]) -> Result<Self, CallError> {
+        match bytes {
+            [0] => Ok(Self::Handled),
+            [1] => Ok(Self::Failed),
+            _ => Err(CallError::NoReply),
+        }
+    }
+}
+
 /// Interface `Self` decodes message `M` from the request frames it
 /// receives, so that `M` may travel or be stored encoded, as a reminder
 /// stores its message, and reach a grain of `Self` on any silo. Generated

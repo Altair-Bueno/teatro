@@ -36,6 +36,7 @@ use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Virtual;
+use teatro::runtime::Acknowledgement;
 use teatro::runtime::DecodeMail;
 use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
@@ -80,7 +81,7 @@ pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Re
     #[accepts]
     fn due(_: Due);
     #[accepts]
-    #[outcome(Delivery, reply = Handled)]
+    #[outcome(Delivery, acknowledged)]
     fn fired(_: Fired);
 }
 
@@ -192,20 +193,7 @@ pub struct Delivery;
 
 impl Message for Delivery {
     const NAME: &'static str = "_teatro.reminders.delivery";
-    type Reply = Handled;
-}
-
-/// The turn that took a timer's firing handled it, whatever it replied. A
-/// silo that hears of a reply to a firing counts it as this without reading
-/// it, so the cluster's codec need not decode a `Handled`, only encode one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Handled;
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for Handled {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_unit()
-    }
+    type Reply = Acknowledgement;
 }
 
 /// One firing of a timer: what travels with it, and comes back in its
@@ -223,7 +211,8 @@ pub struct Firing {
 }
 
 /// The outcome of a timer's firing, which comes back to the reminder grain
-/// that sent it: whether a turn of the timer's grain handled it.
+/// that sent it: what became of it at the timer's grain, whatever its turn
+/// replied.
 ///
 /// A `Fired` of an earlier start of the timer, or of a timer that is gone,
 /// changes nothing, so one that comes late, twice, or after the timer was
@@ -232,8 +221,10 @@ pub struct Firing {
 pub struct Fired {
     /// The firing.
     pub firing: Firing,
-    /// Whether a turn of the timer's grain handled it.
-    pub delivered: bool,
+    /// How the turn that took it ended. [`CallError::Refused`] when none
+    /// did, nor will; [`CallError::NoReply`] when nobody knows: it may still
+    /// run.
+    pub outcome: Result<Acknowledgement, CallError>,
 }
 
 impl Message for Fired {
@@ -245,12 +236,9 @@ impl Outcome<Delivery> for Fired {
     type Context = Firing;
 }
 
-impl From<(Firing, Result<Handled, CallError>)> for Fired {
-    fn from((firing, handled): (Firing, Result<Handled, CallError>)) -> Self {
-        Self {
-            firing,
-            delivered: handled.is_ok(),
-        }
+impl From<(Firing, Result<Acknowledgement, CallError>)> for Fired {
+    fn from((firing, outcome): (Firing, Result<Acknowledgement, CallError>)) -> Self {
+        Self { firing, outcome }
     }
 }
 
@@ -602,8 +590,9 @@ enum Told {
 /// ingress to the silo that holds it, with where its outcome goes, as
 /// [`CallInto`](teatro::CallInto) does; once a turn of the grain handled it,
 /// or failed, or the firing was lost on its way, that comes back to the
-/// reminder grain as [`Fired`], a message like any other. The reminder grain
-/// waits neither for its grain nor for room in its mailbox, so it takes a
+/// reminder grain as [`Fired`], a message like any other. It asks for no
+/// reply, which is dropped where the turn ran, whatever its size. The reminder
+/// grain waits neither for its grain nor for room in its mailbox, so it takes a
 /// stop, or a start from the grain's own turn, while a firing is on its
 /// way. Its timers' settings, their [`FiringConfig`], decide the rest:
 ///
@@ -614,8 +603,9 @@ enum Told {
 ///   twice as long each further time, up to `retry_max`. There is no limit to
 ///   how often unless `attempts` sets one; past it, the timer is dropped and
 ///   the silo [hears](Silo::undelivered) of the firing, unless it can no longer
-///   decode it. A firing whose outcome did not come within `ack_wait` counts as
-///   lost, and may still arrive, so a firing may arrive more than once: firings
+///   decode it. A firing whose outcome did not come within `ack_wait`, or of
+///   which nobody could tell whether it ran, counts as lost once that time
+///   passed, and may still run, so a firing may arrive more than once: firings
 ///   are at least once.
 /// - A firing holds no place in line for a full mailbox, as it could not be
 ///   taken back from there, and a stop must win over it. A grain on the
@@ -630,7 +620,7 @@ enum Told {
 ///   periodic firing its grain had no room for is delivered again after
 ///   `retry_every`, unless the next period's is due first; one that was lost,
 ///   or whose turn failed, is not: the next period's is. A periodic firing
-///   whose outcome never comes holds the timer's later firings back for its
+///   nobody knows the fate of holds the timer's later firings back for its
 ///   `ack_wait`.
 /// - A stop or a new start of a timer wins over its firing on its way: the
 ///   firing may still arrive, but is never delivered again, and its outcome
@@ -985,12 +975,18 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
         });
     }
 
-    /// Take the outcome of the firing `firing` of the timer `name` at
-    /// `now`: a one-shot delivered is removed, one not delivered is due
-    /// again later, and a periodic timer only waits no more. What changed in
-    /// the table. Without the time, a one-shot not delivered keeps its firing
-    /// on its way, to be counted as lost once the time is known.
-    fn fired(&mut self, Fired { firing, delivered }: Fired, now: Option<TableTime>) -> Change {
+    /// Take the outcome of a firing, learnt at `now`: a one-shot handled is
+    /// removed, one whose turn failed or that never ran is due again later,
+    /// and a periodic timer only waits no more. A firing nobody knows the fate
+    /// of may still run, and stays on its way until its `ack_wait` ends. What
+    /// changed in the table. Without the time, a one-shot not handled keeps
+    /// its firing on its way, to be counted as lost once the time is known.
+    fn fired(&mut self, Fired { firing, outcome }: Fired, now: Option<TableTime>) -> Change {
+        let delivered = match outcome {
+            Ok(Acknowledgement::Handled) => true,
+            Ok(Acknowledgement::Failed) | Err(CallError::Refused) => false,
+            Err(CallError::NoReply) => return Change::Nothing,
+        };
         let Some(entry) = self
             .table
             .entries
@@ -1382,7 +1378,7 @@ macro_rules! flavor {
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
 
             use super::{
-                Arm, ArmEncoded, Change, Delivery, Disarm, Due, Entry, Fired, Firing, Handled, NotArmed,
+                Arm, ArmEncoded, Change, Delivery, Disarm, Due, Entry, Fired, Firing, NotArmed,
                 Reminders, RemindersApi, Request, Sending, TimerHosts, Timers, Waking, encoded,
                 table_now, undated,
             };
@@ -1481,18 +1477,17 @@ macro_rules! flavor {
                     + Route<SpawnApi<$task>>,
                 I: GrainInterface<Key: Hash + Send>,
                 Q: Clone + 'static,
-                CodecOf<S>: Encode<I::Key> + Encode<Firing> + Encode<Handled>,
+                CodecOf<S>: Encode<I::Key> + Encode<Firing>,
                 Implemented<I, S>: From<Q>,
                 $($reminders)*
             {
                 let Some(request) = request.of::<S, I>(silo) else {
                     return false;
                 };
-                let then = crate::context::handled_into::<S, Delivery, Api<I, Q>, Fired, $task>(
+                let then = crate::context::acknowledged_into::<S, Delivery, Api<I, Q>, Fired, $task>(
                     key.clone(),
                     firing,
                     crate::context::$outcome::<S, Delivery, Api<I, Q>, Fired>,
-                    |_reply| Ok(Handled),
                 );
                 let sink = Sink::then(silo, then);
                 crate::delivery::$flavor::send_into::<I, S>(silo, key.clone(), request, sink, (until, fresh)).await
@@ -1594,7 +1589,7 @@ macro_rules! flavor {
                     + Route<SpawnApi<$task>>,
                 I: GrainInterface<Key: Hash + Send>,
                 Q: Clone + 'static,
-                CodecOf<S>: Encode<I::Key> + Encode<Firing> + Encode<Handled>,
+                CodecOf<S>: Encode<I::Key> + Encode<Firing>,
                 Implemented<I, S>: From<Q>,
                 Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
                 $($reminders)*
@@ -1922,6 +1917,8 @@ mod tests {
 
     use siphasher::sip::SipHasher24;
     use teatro::Anywhere;
+    use teatro::CallError;
+    use teatro::runtime::Acknowledgement;
     #[cfg(feature = "serde")]
     use teatro::runtime::Fingerprint;
     use teatro::system::ReminderName;
@@ -2131,8 +2128,13 @@ mod tests {
                 7 | 8 if !sent.is_empty() => {
                     let firing =
                         sent.swap_remove(usize::try_from(dice.below(8)).unwrap() % sent.len());
-                    let delivered = dice.below(2) > 0;
-                    reminders.fired(Fired { firing, delivered }, Some(now));
+                    let outcome = match dice.below(4) {
+                        0 => Ok(Acknowledgement::Handled),
+                        1 => Ok(Acknowledgement::Failed),
+                        2 => Err(CallError::Refused),
+                        _ => Err(CallError::NoReply),
+                    };
+                    reminders.fired(Fired { firing, outcome }, Some(now));
                     "an outcome"
                 }
                 _ => {
@@ -2143,6 +2145,64 @@ mod tests {
             check(&mut reminders, step, done);
         }
         assert!(given_up > 0, "no one-shot was given up");
+    }
+
+    /// A one-shot due at once that waits ten milliseconds to be sent again
+    /// and a hundred for its outcome.
+    fn due_at_once() -> Timed {
+        let ms = Duration::from_millis;
+        let mut dice = Dice {
+            hasher: SipHasher24::new(),
+            thrown: 0,
+        };
+        let mut reminders = Timed::default();
+        let entry = Entry {
+            due: Some(TableTime::at(Duration::ZERO)),
+            period: None,
+            firings: FiringConfig::builder()
+                .retry_every(ms(10))
+                .ack_wait(ms(100))
+                .build(),
+            ..dice.entry(0, TableTime::at(Duration::ZERO))
+        };
+        reminders.table.insert(dice.name(), entry);
+        reminders
+    }
+
+    #[test]
+    fn a_one_shot_that_may_still_run_is_not_sent_again_before_its_ack_wait() {
+        let at = |ms| TableTime::at(Duration::from_millis(ms));
+        for (outcome, again) in [
+            (Err(CallError::Refused), 11),
+            (Ok(Acknowledgement::Failed), 11),
+            (Err(CallError::NoReply), 110),
+        ] {
+            let mut reminders = due_at_once();
+            let [sent] = &reminders.fire(at(0), Duration::ZERO).firings[..] else {
+                unreachable!("the timer is due");
+            };
+            let firing = sent.firing;
+            reminders.fired(Fired { firing, outcome }, Some(at(1)));
+            let mut now = at(1);
+            while reminders.fire(now, Duration::ZERO).firings.is_empty() {
+                now = reminders.table.earliest().unwrap();
+            }
+            assert_eq!(now, at(again), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_firing_that_may_still_run_ends_its_one_shot_once_handled() {
+        let at = |ms| TableTime::at(Duration::from_millis(ms));
+        let mut reminders = due_at_once();
+        let [sent] = &reminders.fire(at(0), Duration::ZERO).firings[..] else {
+            unreachable!("the timer is due");
+        };
+        let firing = sent.firing;
+        for outcome in [Err(CallError::NoReply), Ok(Acknowledgement::Handled)] {
+            reminders.fired(Fired { firing, outcome }, Some(at(1)));
+        }
+        assert!(reminders.table.entries.is_empty(), "the timer goes on");
     }
 
     #[test]
@@ -2172,10 +2232,10 @@ mod tests {
                 unreachable!("the timer is due");
             };
             let firing = sending.firing;
-            let delivered = false;
+            let outcome = Ok(Acknowledgement::Failed);
             match step {
                 "failed" => {
-                    reminders.fired(Fired { firing, delivered }, Some(now));
+                    reminders.fired(Fired { firing, outcome }, Some(now));
                 }
                 "unsent" => reminders.unsent(firing, now),
                 _ => {
@@ -2184,7 +2244,7 @@ mod tests {
                         reminders.fire(now, Duration::ZERO).firings.is_empty(),
                         "fired at once"
                     );
-                    let late = Fired { firing, delivered };
+                    let late = Fired { firing, outcome };
                     reminders.fired(late, Some(now));
                 }
             }

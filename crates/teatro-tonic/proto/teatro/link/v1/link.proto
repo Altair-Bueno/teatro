@@ -29,6 +29,9 @@ message Continuation {
   bytes key = 3;
   fixed64 message = 4;
   bytes context = 5;
+  // The grain wants to know only whether the call was handled: the payload of
+  // the outcome is an acknowledgement in place of the reply.
+  bool acknowledge = 6;
 }
 
 message Frame {

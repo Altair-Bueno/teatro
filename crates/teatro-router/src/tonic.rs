@@ -11,10 +11,12 @@ use sha2::Digest as _;
 use sha2::Sha256;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::runtime::Acknowledgement;
 use teatro::system::Continuation;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
+use teatro::system::Wanted;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 #[cfg(feature = "certificate")]
@@ -282,23 +284,26 @@ where
 enum Waits {
     /// The reply to the call with this id.
     Reply(u64),
-    /// The outcome of a message, for a grain of its own.
-    Outcome,
+    /// What a grain of its own wants to learn of the outcome of a message.
+    Outcome(Wanted),
     /// Whether the frame was taken.
     Taken,
 }
 
 impl Waits {
     fn of(frame: &Frame<Bytes, Peer>) -> Self {
-        match frame.header.kind {
-            Kind::Call(id) => Self::Reply(id),
-            Kind::Send if frame.continuation.is_some() => Self::Outcome,
-            Kind::Send
-            | Kind::Reply(_)
-            | Kind::NoReply(..)
-            | Kind::Outcome
-            | Kind::NoOutcome(_)
-            | Kind::Moved => Self::Taken,
+        match (frame.header.kind, &frame.continuation) {
+            (Kind::Call(id), _) => Self::Reply(id),
+            (Kind::Send, Some(continuation)) => Self::Outcome(continuation.wanted),
+            (
+                Kind::Send
+                | Kind::Reply(_)
+                | Kind::NoReply(..)
+                | Kind::Outcome
+                | Kind::NoOutcome(_)
+                | Kind::Moved,
+                _,
+            ) => Self::Taken,
         }
     }
 }
@@ -307,7 +312,7 @@ impl Waits {
 /// call to them, and where that goes stays between this binding and the silo.
 /// The peer a frame names is left out as well: nobody follows it.
 fn outside(frame: Frame<Bytes, Peer>, waits: Waits) -> OutsideFrame {
-    let (kind, continuation) = if waits == Waits::Outcome {
+    let (kind, continuation) = if matches!(waits, Waits::Outcome(_)) {
         (Kind::Call(0), None)
     } else {
         (frame.header.kind, frame.continuation)
@@ -325,6 +330,7 @@ fn outside(frame: Frame<Bytes, Peer>, waits: Waits) -> OutsideFrame {
             key: continuation.key.into(),
             message: continuation.message,
             context: continuation.context.into(),
+            wanted: continuation.wanted,
         }),
         peer: None,
     }
@@ -354,12 +360,18 @@ fn verdict(
     };
     match (waits, answer) {
         (_, Some(Answer::Refused(Refusal::Draining))) => Err(NotTaken::Draining),
-        (Waits::Outcome, Some(Answer::Replied(reply))) => answered(Kind::Outcome, reply),
+        (Waits::Outcome(Wanted::Reply), Some(Answer::Replied(reply))) => {
+            answered(Kind::Outcome, reply)
+        }
+        (Waits::Outcome(Wanted::Acknowledgement), Some(Answer::Replied(_))) => {
+            let handled = Acknowledgement::Handled.as_bytes();
+            answered(Kind::Outcome, handled.to_vec())
+        }
         // A grain waits for the outcome: it hears here why there is none.
-        (Waits::Outcome, Some(Answer::Refused(_) | Answer::Undelivered)) => {
+        (Waits::Outcome(_), Some(Answer::Refused(_) | Answer::Undelivered)) => {
             answered(Kind::NoOutcome(CallError::Refused), Vec::new())
         }
-        (Waits::Outcome, Some(Answer::Taken | Answer::NoReply) | None) => {
+        (Waits::Outcome(_), Some(Answer::Taken | Answer::NoReply) | None) => {
             answered(Kind::NoOutcome(CallError::NoReply), Vec::new())
         }
         (_, Some(Answer::Refused(refusal))) => Err(NotTaken::Refused(word(refusal))),
@@ -383,5 +395,50 @@ const fn word(refusal: Refusal) -> &'static str {
         Refusal::Closed => "closed",
         Refusal::NotAccepted => "not accepted",
         Refusal::Malformed => "malformed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use teatro::runtime::Acknowledgement;
+    use teatro::runtime::Fingerprint;
+    use teatro::system::Header;
+    use teatro::system::Kind;
+    use teatro::system::Wanted;
+
+    use super::Answer;
+    use super::Waits;
+    use super::verdict;
+
+    /// The silo behind the border replies as to any call, but a peer that
+    /// asked only whether its message was handled is told just that.
+    #[test]
+    fn a_reply_reaches_a_peer_as_what_it_asked_for() {
+        let header = Header {
+            interface: Fingerprint::from(1),
+            version: 1,
+            message: Fingerprint::from(2),
+            kind: Kind::Send,
+            ttl: None,
+            waits: None,
+            hops: 0,
+            trace: None,
+        };
+        let handled = Acknowledgement::Handled.as_bytes();
+        for (wanted, told) in [
+            (Wanted::Reply, &[1, 2, 3][..]),
+            (Wanted::Acknowledgement, handled),
+        ] {
+            let answer = Some(Answer::Replied(vec![1, 2, 3]));
+            let Ok(Some(frame)) = verdict(header, Waits::Outcome(wanted), answer) else {
+                unreachable!("the reply is an outcome");
+            };
+            assert_eq!(
+                (frame.header.kind, &frame.payload[..]),
+                (Kind::Outcome, told)
+            );
+        }
     }
 }

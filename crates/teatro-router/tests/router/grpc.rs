@@ -12,6 +12,7 @@ use teatro::system::Continuation;
 use teatro::system::Frame;
 use teatro::system::Kind;
 use teatro::system::Loss;
+use teatro::system::Wanted;
 use teatro_fixtures::eventually;
 use teatro_router::Answer;
 use teatro_router::Refusal;
@@ -210,6 +211,7 @@ async fn a_border_connects_to_no_address_a_peer_names() {
         key: Bytes::from_static(&[7]),
         message: sent.header.message,
         context: Bytes::new(),
+        wanted: Wanted::Reply,
     });
     // Its failed outcome is for a counter, and the border refuses that too.
     seven.transmit(&gate.me, sent).await;

@@ -186,10 +186,11 @@ pub struct FiringConfig {
     /// handled before it delivers it again. That takes as long as the
     /// firing waits in the mailbox of the timer's grain, and its turn runs,
     /// so `ack_wait` should outlast both, or the grain is delivered a
-    /// firing it still holds a second time. A firing whose outcome is lost,
-    /// as with a silo that crashed, counts as lost only then, and one whose
-    /// link cannot tell whether it arrived at once. This wait
-    /// never grows.
+    /// firing it still holds a second time. A firing that may still run
+    /// although nobody knows, as when its silo crashed or its link cannot tell
+    /// whether it arrived, counts as lost only then. One that certainly never
+    /// ran, or whose turn failed, does not wait for this. This wait never
+    /// grows.
     #[builder(default = Duration::from_secs(90))]
     pub ack_wait: Duration,
     /// How many times a one-shot timer's firing is delivered before the

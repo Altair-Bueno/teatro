@@ -1,0 +1,359 @@
+//! Scenarios for the firings of timers in a cluster: what a reminder grain
+//! learns of one its grain takes on another silo, and which silos hold
+//! reminder grains.
+
+use core::time::Duration;
+
+use teatro::CallError;
+use teatro::GrainId;
+use teatro::Interfaces as _;
+use teatro::runtime::Fingerprint;
+use teatro::system::Kind;
+use teatro::system::Start;
+use teatro::system::Stop;
+use teatro_silo::Binding;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
+use teatro_silo::SpawnLocal;
+
+use super::Advertises;
+use super::Busy;
+use super::Chime;
+use super::Counter;
+use super::CounterApi;
+use super::CounterMail;
+use super::CounterReminders;
+use super::CounterTimers;
+use super::DRAINED;
+use super::Harness;
+use super::Kit;
+use super::LEFT;
+use super::Mishap;
+use super::NEVER_RECEIVED;
+use super::Plod;
+use super::REFUSED;
+use super::RESPONSE_TIMEOUT;
+use super::RIGHT;
+use super::Role;
+use super::Steer;
+use super::Swell;
+use super::TIMER_PERIOD;
+use super::Tuning;
+use super::adding;
+use super::advertised;
+use super::clock_handed_over;
+use super::cluster;
+use super::count;
+use super::directory;
+use super::drain_fully;
+use super::ended_within;
+use super::eventually;
+use super::reminders_held;
+use super::reminders_stored;
+use super::steered_cluster;
+use super::time;
+use super::tuned_cluster;
+
+/// How long after a firing that did not count the suite's reminder grains
+/// deliver it again.
+const RETRY: Duration = Duration::from_millis(50);
+
+/// Every silo hosts counters.
+const HOSTS: (Role, Role) = (Role::Host, Role::Host);
+
+/// A one-shot delivering `mail` after one period.
+fn once(mail: CounterMail) -> Start<CounterApi, CounterMail> {
+    Start::new(TIMER_PERIOD, None, mail)
+}
+
+/// Start `start` on [`LEFT`] for counter `key`, which lives on [`RIGHT`]
+/// already, so that its reminder grain and the counter are on different silos.
+async fn time_apart<B: Binding + SpawnLocal>(
+    (left, right): (Client<Kit<B>>, Client<Kit<B>>),
+    key: u32,
+    start: Start<CounterApi, CounterMail>,
+) {
+    assert_eq!(count(right, key).await, Ok(0));
+    time(left, key, "once", start).await;
+    assert_eq!(
+        reminders_held(left, key).await,
+        Some(LEFT),
+        "the reminder grain is not apart from its grain"
+    );
+}
+
+/// Check that the timer of counter `key` ends: the store holds no table of
+/// its reminder grain any more. The outcome of a firing may end it on
+/// another silo than the one it was sent from, whose clock then still tells
+/// the grain once that it is due, with nothing to fire.
+async fn ends<B: Binding>(binding: &B, client: Client<Kit<B>>, key: u32) {
+    let ended = eventually(binding, || async { !reminders_stored(client, key).await });
+    assert!(ended.await, "the timer of counter {key} goes on");
+}
+
+/// A one-shot whose turn on another silo replies with more than a frame
+/// holds counts as handled, and fires once: a firing asks whether it was
+/// handled, not for the reply.
+pub async fn one_shots_whose_reply_exceeds_the_frame_limit_fire_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    time_apart((left, right), 260, once(Counter::mail(Swell { n: 1 }))).await;
+    assert!(eventually(&binding, || async { count(right, 260).await == Ok(1) }).await);
+    ends(&binding, left, 260).await;
+    binding.sleep(RETRY * 4).await;
+    assert_eq!(count(right, 260).await, Ok(1), "the firing was repeated");
+}
+
+/// A firing whose turn on another silo takes longer than the response
+/// timeout, but ends within the reminder grain's `ack_wait`, runs once.
+pub async fn firings_whose_turn_outlasts_the_response_timeout_run_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    let duration = RESPONSE_TIMEOUT * 2;
+    let plod = once(Counter::mail(Plod { duration }));
+    time_apart((left, right), 261, plod).await;
+    binding.sleep(TIMER_PERIOD + duration).await;
+    assert!(eventually(&binding, || async { count(right, 261).await == Ok(1) }).await);
+    ends(&binding, left, 261).await;
+    binding.sleep(duration + RETRY * 2).await;
+    assert_eq!(count(right, 261).await, Ok(1), "the firing was repeated");
+}
+
+/// The silos of [`steered`], where the test plans what happens to the
+/// firings [`RIGHT`] reads, and where it hears of each.
+type Steered<B> = (
+    (Client<Kit<B>>, Client<Kit<B>>),
+    <<B as Binding>::Channels as Channels>::Sender<Mishap>,
+    <<B as Binding>::Channels as Channels>::Receiver<Kind>,
+);
+
+/// Two silos hosting counters, whose reminder grains wait `ack_wait` to hear
+/// of a firing.
+fn steered<H: Harness>(binding: H::Binding, ack_wait: Duration) -> Steered<H::Binding> {
+    let (plan, plans) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (seen, firings) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let steer = Steer {
+        interface: Fingerprint::interface::<CounterApi>(),
+        plans,
+        seen,
+    };
+    let tuning = Tuning {
+        ack_wait,
+        ..Tuning::LOOSE
+    };
+    let (left, right, _running) = steered_cluster::<H>(
+        binding,
+        HOSTS,
+        None,
+        ClusterConfig::default(),
+        tuning,
+        (None, (None, None), Some(steer), None, None),
+    );
+    ((Client::new(left), Client::new(right)), plan, firings)
+}
+
+/// A firing whose link never told whether it arrived may still be running,
+/// so it is not delivered again after the retry wait of one that failed, and
+/// the turn that handled it ends the timer.
+pub async fn firings_that_may_still_run_are_not_repeated_before_the_ack_wait<H: Harness>(
+    binding: H::Binding,
+) {
+    let (clients, plan, mut firings) = steered::<H>(binding.clone(), Duration::from_secs(90));
+    assert!(<H::Binding as Binding>::Channels::try_send(&plan, Mishap::Mute).is_ok());
+    let duration = RETRY * 4;
+    time_apart(clients, 262, once(Counter::mail(Plod { duration }))).await;
+    let seen = <H::Binding as Binding>::Channels::recv(&mut firings).await;
+    assert_eq!(seen, Some(Kind::Send));
+    binding.sleep(duration).await;
+    ends(&binding, clients.0, 262).await;
+    binding.sleep(duration).await;
+    assert_eq!(count(clients.1, 262).await, Ok(1), "the firing ran twice");
+}
+
+/// A firing nobody can tell the fate of is delivered again once the reminder
+/// grain waited `ack_wait` for it, and no sooner.
+pub async fn firings_nobody_hears_of_are_repeated_after_the_ack_wait<H: Harness>(
+    binding: H::Binding,
+) {
+    let ack_wait = RETRY * 5;
+    let (clients, plan, mut firings) = steered::<H>(binding.clone(), ack_wait);
+    assert!(<H::Binding as Binding>::Channels::try_send(&plan, Mishap::Lose).is_ok());
+    let sent = binding.now() + TIMER_PERIOD;
+    time_apart(clients, 263, adding(TIMER_PERIOD, None, 1)).await;
+    for _ in 0..2 {
+        let seen = <H::Binding as Binding>::Channels::recv(&mut firings).await;
+        assert_eq!(seen, Some(Kind::Send));
+    }
+    assert!(
+        binding.now() >= sent + ack_wait,
+        "the firing was repeated while it might still run"
+    );
+    ends(&binding, clients.0, 263).await;
+    assert_eq!(count(clients.1, 263).await, Ok(1));
+}
+
+/// A silo that cannot decode what a timer delivers, as one of an older
+/// version, keeps the timer without using up any of its attempts, until its
+/// reminder grain lives on a silo that can: it then fires once.
+pub async fn messages_a_silo_cannot_decode_wait_for_one_that_can<H: Harness>(binding: H::Binding) {
+    let tuning = Tuning {
+        firing_attempts: Capacity::ONE,
+        older: Some(RIGHT),
+        ..Tuning::LOOSE
+    };
+    let config = ClusterConfig::default();
+    let (left, right, running) =
+        tuned_cluster::<H>(binding.clone(), HOSTS, None, config, tuning, None, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(count(left, 264).await, Ok(0));
+    time(right, 264, "once", once(Counter::mail(Chime { n: 1 }))).await;
+    assert_eq!(reminders_held(left, 264).await, Some(RIGHT));
+    binding.sleep(TIMER_PERIOD + RETRY * 5).await;
+    assert_eq!(count(left, 264).await, Ok(0), "RIGHT decoded the message");
+    assert_eq!(reminders_held(left, 264).await, Some(RIGHT));
+    drain_fully(&running).await;
+    assert!(
+        eventually(&binding, || async { count(left, 264).await == Ok(1) }).await,
+        "the timer did not fire on the silo that knows its message"
+    );
+    ends(&binding, left, 264).await;
+    let given_up = (
+        count(left, REFUSED).await,
+        count(left, NEVER_RECEIVED).await,
+    );
+    assert_eq!(given_up, (Ok(0), Ok(0)), "the timer was given up");
+}
+
+/// Have [`RIGHT`] take the reminder grain of counter `key` once [`LEFT`]
+/// retired it.
+async fn moved_to_right<B: Binding + SpawnLocal>(
+    binding: &B,
+    (left, right): (Client<Kit<B>>, Client<Kit<B>>),
+    key: u32,
+) {
+    let released = eventually(binding, || async {
+        reminders_held(left, key).await.is_none()
+    });
+    assert!(released.await, "the reminder grain did not idle out");
+    time(right, key, "other", Stop).await;
+    assert_eq!(reminders_held(left, key).await, Some(RIGHT));
+}
+
+/// A timer given up on a silo that cannot decode what it delivers is still
+/// reported, and as lost rather than refused, as one of its firings may have
+/// run.
+pub async fn timers_given_up_are_reported_by_silos_that_cannot_decode_them<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        firing_attempts: Capacity::ONE,
+        ack_wait: RESPONSE_TIMEOUT,
+        older: Some(RIGHT),
+        ..Tuning::LOOSE
+    };
+    let config = ClusterConfig::default();
+    let (left, right, _running) =
+        tuned_cluster::<H>(binding.clone(), HOSTS, None, config, tuning, None, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    assert_eq!(count(left, 265).await, Ok(0));
+    let duration = RESPONSE_TIMEOUT * 3;
+    let counter = GrainId::<CounterApi>::new(265);
+    assert!(left.post_local(&counter, Busy { duration }).await.is_ok());
+    time(left, 265, "once", once(Counter::mail(Chime { n: 1 }))).await;
+    moved_to_right(&binding, (left, right), 265).await;
+    // Kept there until it gave the timer up, as either silo's clock may wake
+    // it.
+    let given_up = async || {
+        time(right, 265, "other", Stop).await;
+        count(left, NEVER_RECEIVED).await == Ok(1)
+    };
+    let until = binding.now() + RESPONSE_TIMEOUT * 2;
+    while binding.now() < until && !given_up().await {
+        binding.sleep(TIMER_PERIOD).await;
+    }
+    assert!(
+        given_up().await,
+        "the timer given up was not reported as lost: {:?}",
+        count(left, NEVER_RECEIVED).await
+    );
+    ends(&binding, left, 265).await;
+}
+
+/// A silo that only reaches a grain hands the starts and stops of its timers
+/// on to one that may host it, never holds its reminder grain, and does not
+/// advertise that it could.
+pub async fn silos_that_only_reach_a_grain_never_hold_its_timers<H: Harness>(binding: H::Binding) {
+    let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(left, 266, "once", adding(TIMER_PERIOD, None, 1)).await;
+    time(left, 266, "stopped", adding(RETRY * 2, None, 1000)).await;
+    assert_eq!(reminders_held(left, 266).await, Some(RIGHT));
+    time(left, 266, "stopped", Stop).await;
+    assert!(eventually(&binding, || async { count(right, 266).await == Ok(1) }).await);
+    binding.sleep(RETRY * 2).await;
+    assert_eq!(count(right, 266).await, Ok(1), "the stopped timer fired");
+    let reminders = Fingerprint::interface::<CounterReminders>();
+    for (silo, advertises) in [(LEFT, false), (RIGHT, true)] {
+        assert_eq!(
+            directory(left, Advertises(silo, reminders)).await,
+            Ok(advertises)
+        );
+    }
+}
+
+/// When the last silo that may host a grain drains, no silo takes its
+/// reminder grain, although others reach the grain: the drain still ends,
+/// and tells of the timers that end with the silo.
+pub async fn drains_end_when_only_silos_that_reach_a_grain_are_left<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        per_silo_stores: true,
+        ..Tuning::LOOSE
+    };
+    let (left, right, running) = tuned_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        None,
+        None,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    time(left, 267, "once", adding(DRAINED * 100, None, 1)).await;
+    let drain = running.drain(DrainConfig::default());
+    let drained = ended_within(&binding, DRAINED, drain).await;
+    let expected = Drained {
+        unwoken: 1,
+        ..Drained::default()
+    };
+    assert_eq!(drained, Some(expected));
+    clock_handed_over(right).await;
+}
+
+/// A start for a grain no silo hosts is answered with an error, rather than
+/// kept as a timer that can never fire.
+pub async fn starts_for_grains_no_silo_hosts_are_refused<H: Harness>(binding: H::Binding) {
+    let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
+    let left = Client::new(left);
+    let timer = GrainId::<CounterTimers>::new((GrainId::new(268), "once"));
+    let started = match left
+        .request_local(&timer, adding(TIMER_PERIOD, None, 1))
+        .await
+    {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(undelivered) => Err(undelivered.error()),
+    };
+    assert_eq!(started, Err(CallError::NoReply), "the timer was kept");
+}

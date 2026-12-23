@@ -61,6 +61,7 @@ pub use crate::identity::MessageInfo;
 pub use crate::identity::Reach;
 #[cfg(feature = "postcard")]
 pub use crate::postcard::Postcard;
+pub use crate::wire::Acknowledgement;
 pub use crate::wire::Codec;
 pub use crate::wire::Crosses;
 pub use crate::wire::Decode;

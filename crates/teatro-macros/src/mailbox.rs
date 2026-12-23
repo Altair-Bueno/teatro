@@ -1,6 +1,5 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::Expr;
 use syn::Generics;
 use syn::Ident;
 use syn::Token;
@@ -23,13 +22,20 @@ pub(crate) enum Wire {
 }
 
 /// The call a variant's message is the outcome of, as `#[outcome(M)]` or
-/// `#[outcome(M, reply = value)]` gives it.
+/// `#[outcome(M, acknowledged)]` gives it.
 #[derive(Clone)]
 pub(crate) struct Call {
     message: Type,
-    /// What stands for the reply of a call that has one, whatever its bytes
-    /// are; without it, the reply is decoded from them.
-    reply: Option<Expr>,
+    replied: Replied,
+}
+
+/// How the bytes of the reply to a [`Call`] are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replied {
+    /// With the codec, as the reply to its message.
+    Decoded,
+    /// As an `Acknowledgement`.
+    Acknowledged,
 }
 
 impl Parse for Call {
@@ -38,17 +44,18 @@ impl Parse for Call {
         if input.is_empty() {
             return Ok(Self {
                 message,
-                reply: None,
+                replied: Replied::Decoded,
             });
         }
         input.parse::<Token![,]>()?;
         let name: Ident = input.parse()?;
-        if name != "reply" {
-            return Err(syn::Error::new(name.span(), "expected `reply`"));
+        if name != "acknowledged" {
+            return Err(syn::Error::new(name.span(), "expected `acknowledged`"));
         }
-        input.parse::<Token![=]>()?;
-        let reply = Some(input.parse()?);
-        Ok(Self { message, reply })
+        Ok(Self {
+            message,
+            replied: Replied::Acknowledged,
+        })
     }
 }
 
@@ -105,7 +112,7 @@ pub(crate) fn decode_request(
                 let called = &call.message;
                 let context = quote!(<#message as #krate::Outcome<#called>>::Context);
                 predicates.push(parse_quote!(#codec: #runtime::Decode<#context>));
-                if call.reply.is_none() {
+                if call.replied == Replied::Decoded {
                     let reply = quote!(<#called as #krate::Message>::Reply);
                     predicates.push(parse_quote!(#codec: #runtime::Decode<#reply>));
                 }
@@ -238,24 +245,21 @@ fn outcome(
     let called = &call.message;
     let context = quote!(<#message as #krate::Outcome<#called>>::Context);
     let replied = quote!(<#called as #krate::Message>::Reply);
-    let (bytes, reply) = match &call.reply {
-        Some(reply) => (quote!(_), quote!(#reply)),
-        None => (
-            quote!(reply),
-            quote! {
+    let read = match call.replied {
+        Replied::Acknowledged => quote!(#runtime::Acknowledgement::from_bytes(reply)),
+        Replied::Decoded => quote! {
+            ::core::result::Result::Ok(
                 #runtime::Decode::<#replied>::decode(codec, reply)
-                    .map_err(#runtime::DecodeError::Codec)?
-            },
-        ),
+                    .map_err(#runtime::DecodeError::Codec)?,
+            )
+        },
     };
     quote! {
                     if message == #runtime::Fingerprint::message::<#message>() {
                         let context = #runtime::Decode::<#context>::decode(codec, context)
                             .map_err(#runtime::DecodeError::Codec)?;
-                        let reply = match reply {
-                            ::core::result::Result::Ok(#bytes) => {
-                                ::core::result::Result::<#replied, #krate::CallError>::Ok(#reply)
-                            }
+                        let reply: ::core::result::Result<#replied, #krate::CallError> = match reply {
+                            ::core::result::Result::Ok(reply) => #read,
                             ::core::result::Result::Err(error) => {
                                 ::core::result::Result::Err(error)
                             }

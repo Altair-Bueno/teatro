@@ -106,7 +106,9 @@ impl fmt::Display for TraceContext {
 /// of the grain `key` of `interface`, with the caller's encoded `context`.
 ///
 /// The callee answers with a [`Kind::Outcome`] frame carrying the encoded
-/// reply, or a [`Kind::NoOutcome`] frame, addressed to that grain and
+/// reply, or an [`Acknowledgement`](teatro_core::runtime::Acknowledgement)
+/// when that is what is [`wanted`](Self::wanted), or with a
+/// [`Kind::NoOutcome`] frame, addressed to that grain and
 /// echoing this continuation, unless it [declines](Fate::Declined) the call:
 /// then the silo that sent it answers, as it does when it gives the call up
 /// itself; the receiving silo rebuilds the
@@ -126,6 +128,24 @@ pub struct Continuation<B> {
     pub message: Fingerprint,
     /// Encoded context the caller attached to the call.
     pub context: B,
+    /// What the caller wants to learn of the call.
+    pub wanted: Wanted,
+}
+
+/// What the grain a [`Continuation`] names wants to learn of the request that
+/// carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Wanted {
+    /// The reply.
+    #[default]
+    Reply,
+    /// Only whether a turn handled it: the grain's silo drops the reply, and
+    /// tells a turn that [failed] from a fate nobody knows. A grain that does
+    /// not get one sends its request again, so losing it loses no message.
+    ///
+    /// [failed]: teatro_core::runtime::Acknowledgement::Failed
+    Acknowledgement,
 }
 
 /// One message, reply or outcome crossing a link. `B` is the link's owned
@@ -633,6 +653,7 @@ mod tests {
     use super::Loss;
     use super::Receive;
     use super::Undeliverable;
+    use super::Wanted;
 
     const ME: u8 = 1;
     const PEER: u8 = 2;
@@ -825,6 +846,7 @@ mod tests {
             key: &b"asker"[..],
             message: Fingerprint::message::<Receive<&'static [u8], u8>>(),
             context: &b"context"[..],
+            wanted: Wanted::Reply,
         };
         for (fate, loss, error) in GIVEN_UP {
             let sent = Frame {
@@ -858,6 +880,7 @@ mod tests {
                     key: &b"asker"[..],
                     message: Fingerprint::message::<Receive<&'static [u8], u8>>(),
                     context: EMPTY,
+                    wanted: Wanted::Reply,
                 },
                 Ok(EMPTY),
                 None,

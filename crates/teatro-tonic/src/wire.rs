@@ -10,6 +10,7 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::TraceContext;
+use teatro::system::Wanted;
 use tonic::Code;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
@@ -172,6 +173,7 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
             key: continuation.key,
             message: continuation.message.get(),
             context: continuation.context,
+            acknowledge: continuation.wanted == Wanted::Acknowledgement,
         }),
         peer: peer.map(proto::Peer::from),
         trace: header.trace.map(proto::TraceContext::from),
@@ -211,6 +213,11 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
                 key: continuation.key,
                 message: Fingerprint::from(continuation.message),
                 context: continuation.context,
+                wanted: if continuation.acknowledge {
+                    Wanted::Acknowledgement
+                } else {
+                    Wanted::Reply
+                },
             })
         })
         .transpose()?;
@@ -302,6 +309,7 @@ mod tests {
     use teatro::system::Header;
     use teatro::system::Kind;
     use teatro::system::TraceContext;
+    use teatro::system::Wanted;
 
     use super::Peer;
     use super::answer_to;
@@ -370,6 +378,7 @@ mod tests {
                 key: Bytes::from_static(b"reply to"),
                 message: Fingerprint::from(0x5555_6666_7777_8888),
                 context: Bytes::from_static(b"context"),
+                wanted: Wanted::Reply,
             }),
             peer: Some(me()),
         }
@@ -414,8 +423,13 @@ mod tests {
                 (format!("{kind:?}, bare"), frame(bare_frame(kind))),
             ]
         });
+        let mut acknowledged = full_frame(Kind::Send);
+        if let Some(to) = &mut acknowledged.continuation {
+            to.wanted = Wanted::Acknowledgement;
+        }
+        let acknowledged = ("Send, acknowledged".to_owned(), frame(acknowledged));
 
-        insta::assert_snapshot!(encodings(samples));
+        insta::assert_snapshot!(encodings(samples.chain([acknowledged])));
     }
 
     /// The request of `Deliver`. A silo that reads another number where `to`
@@ -587,10 +601,11 @@ mod tests {
 
     #[test]
     fn frames_keep_where_the_outcome_of_their_call_goes() {
-        for kind in [
-            Kind::Send,
-            Kind::Outcome,
-            Kind::NoOutcome(CallError::Refused),
+        for (kind, wanted) in [
+            (Kind::Send, Wanted::Reply),
+            (Kind::Send, Wanted::Acknowledgement),
+            (Kind::Outcome, Wanted::Reply),
+            (Kind::NoOutcome(CallError::Refused), Wanted::Acknowledgement),
         ] {
             let sent = Frame {
                 continuation: Some(Continuation {
@@ -599,6 +614,7 @@ mod tests {
                     key: Bytes::from_static(b"reply to"),
                     message: Fingerprint::from(13),
                     context: Bytes::from_static(b"context"),
+                    wanted,
                 }),
                 peer: Some(Peer {
                     endpoint: "http://127.0.0.1:7070".to_owned(),
@@ -650,6 +666,7 @@ mod tests {
             key: Bytes::from_static(b"own"),
             message: Fingerprint::from(13),
             context: Bytes::from_static(b"context"),
+            wanted: Wanted::Reply,
         };
         let foreign = Continuation {
             key: Bytes::from_static(b"foreign"),

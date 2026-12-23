@@ -17,9 +17,11 @@ use hashbrown::HashMap;
 use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Message;
+use teatro::runtime::Acknowledgement;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Mailboxes;
 use teatro::system::Continuation;
+use teatro::system::Wanted;
 
 use crate::activator::ActivatorApi;
 use crate::binding::Binding;
@@ -75,6 +77,11 @@ pub(crate) trait Proceed<S: Silo>: Send {
     /// Where the outcome goes, encoded for a frame, when the request
     /// crosses to another silo; `None` when it cannot.
     fn continuation(&self, silo: &'static S) -> Option<Continuation<BufferOf<S>>>;
+
+    /// What the outcome is to tell of the request.
+    fn wanted(&self) -> Wanted {
+        Wanted::Reply
+    }
 
     /// The silo whose call this answers, and the call's correlation id,
     /// when the outcome is the reply to a call from another silo.
@@ -323,6 +330,15 @@ impl<S: Silo> Sink<S> {
         }
     }
 
+    /// What the outcome is to tell of the request.
+    pub(crate) fn wanted(&self) -> Wanted {
+        match &self.outcome {
+            Some(Outcome::Continue(_, next)) => next.wanted(),
+            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Owe(_) | Outcome::Board(..))
+            | None => Wanted::Reply,
+        }
+    }
+
     /// How the reply a caller awaits is read back from another silo, when
     /// the caller said.
     pub(crate) fn decoder(&self) -> Option<crate::cluster::Decoder<S>> {
@@ -364,6 +380,13 @@ impl<S: Silo> Sink<S> {
         self.deliver(outcome);
     }
 
+    /// Answer that the request's turn ended without handling it, as
+    /// [`failed`] tells.
+    pub(crate) fn turn_failed(self) {
+        let outcome = failed(self.wanted());
+        self.complete(outcome);
+    }
+
     fn deliver(&mut self, outcome: Result<Reply, CallError>) {
         if let Some(sink) = self.outcome.take() {
             sink.deliver(outcome, Owed(self.wire.take()));
@@ -380,6 +403,15 @@ impl<S: Silo> Sink<S> {
 impl<S: Silo> Drop for Sink<S> {
     fn drop(&mut self) {
         self.deliver(Err(CallError::NoReply));
+    }
+}
+
+/// The outcome of a request whose turn ended without handling it: whoever
+/// wants an acknowledgement learns that, and anyone else gets no reply.
+pub(crate) fn failed(wanted: Wanted) -> Result<Reply, CallError> {
+    match wanted {
+        Wanted::Reply => Err(CallError::NoReply),
+        Wanted::Acknowledgement => Ok(Reply(Box::new(Acknowledgement::Failed))),
     }
 }
 

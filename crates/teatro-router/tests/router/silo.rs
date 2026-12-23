@@ -32,6 +32,7 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::SpawnApi;
+use teatro::system::Wanted;
 use teatro_router::Answer;
 use teatro_router::AttributeTable;
 use teatro_router::AttributesApi;
@@ -733,5 +734,6 @@ pub(crate) fn continuation(key: u32) -> Continuation<Vec<u8>> {
         key: encoded(&key),
         message: Fingerprint::message::<Add>(),
         context: Vec::new(),
+        wanted: Wanted::Reply,
     }
 }

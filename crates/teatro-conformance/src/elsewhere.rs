@@ -647,7 +647,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         };
         let joining = Joining {
             me,
-            codec: KitCodec,
+            codec: KitCodec::default(),
             seed: self.seed.child(u64::from(me)),
             config,
             links: local::pin_all(&mut boot, HostConfig::default(), link),

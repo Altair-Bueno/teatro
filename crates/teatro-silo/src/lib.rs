@@ -389,7 +389,6 @@ pub use timers::Disarm;
 pub use timers::Due;
 pub use timers::Fired;
 pub use timers::Firing;
-pub use timers::Handled;
 pub use timers::NotArmed;
 pub use timers::Reminders;
 pub use timers::RemindersApi;

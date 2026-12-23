@@ -68,8 +68,9 @@ mod message;
 /// never decoded from a frame, so they reach only grains on the sender's
 /// silo: sending one to an interface whose placement lets its grains live on
 /// another silo does not compile. `#[outcome(M)]` ones are decoded only as the
-/// outcome of a call with `M`; with `#[outcome(M, reply = value)]`, any reply
-/// to that call counts as `value`, and its bytes are not decoded. `#[outcome]`
+/// outcome of a call with `M`; with `#[outcome(M, acknowledged)]`, of a
+/// request that asked only whether it was handled, whose reply is an
+/// `Acknowledgement` that no codec decodes. `#[outcome]`
 /// and `#[callback]` messages, such as topic items, are only `Receives`: the
 /// runtime delivers them, callers cannot send them:
 ///

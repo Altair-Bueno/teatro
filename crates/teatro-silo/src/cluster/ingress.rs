@@ -628,9 +628,9 @@ macro_rules! flavor {
             use futures_util::stream::{FuturesUnordered, StreamExt as _};
             use hashbrown::HashMap;
 
-            use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Encode, EncodeMail, Fingerprint};
+            use teatro::runtime::{Acknowledgement, Decode, DecodeMail, DecodeRequest, Encode, EncodeMail, Fingerprint};
             use teatro::system::{
-                Advertise, Continuation, Frame, Header, Kind,
+                Advertise, Continuation, Frame, Header, Kind, Wanted,
                 Leave, Locate, Receive, Renew, Respond, SpawnApi, Superseded, Term, Transmit,
             };
             use teatro::GrainInterface;
@@ -971,18 +971,46 @@ macro_rules! flavor {
                 encoded.map(|encoded| encoded.0).map_err(|_unencoded| CallError::NoReply)
             }
 
-            /// Where the outcome of a request carrying `continuation` goes:
-            /// as an outcome frame, encoded or empty, to the grain the
-            /// continuation names.
-            fn outcome<S: Silo>(
+            /// Where the outcome of a request goes that carried
+            /// `continuation`: as an outcome frame, encoded or empty, to the
+            /// grain the continuation names.
+            struct Reporting<S: Silo> {
                 continuation: Continuation<BufferOf<S>>,
                 trace: Option<teatro::system::TraceContext>,
-            ) -> Continue<S> {
-                Box::new(move |silo: &'static S, outcome: Result<crate::host::Reply, CallError>, owed: Owed<S>| {
-                    let reply = encoded::<S>(outcome);
+            }
+
+            impl<S: Silo> crate::host::Proceed<S> for Reporting<S>
+            where
+                BufferOf<S>: Send,
+            {
+                fn proceed(
+                    self: Box<Self>,
+                    silo: &'static S,
+                    outcome: Result<crate::host::Reply, CallError>,
+                    owed: Owed<S>,
+                ) {
+                    let Self { continuation, trace } = *self;
+                    let reply = match continuation.wanted {
+                        Wanted::Reply => encoded::<S>(outcome),
+                        Wanted::Acknowledgement => acknowledged::<S>(outcome),
+                    };
                     let frame = outcome_frame::<S>(continuation, reply, trace);
                     let _ingress_full = route_for(silo, frame, Sink::owing(owed));
-                })
+                }
+
+                fn continuation(&self, _: &'static S) -> Option<Continuation<BufferOf<S>>> {
+                    None
+                }
+
+                fn wanted(&self) -> Wanted {
+                    self.continuation.wanted
+                }
+            }
+
+            /// The acknowledgement in `outcome`, as it crosses silos.
+            fn acknowledged<S: Silo>(outcome: Result<crate::host::Reply, CallError>) -> Result<BufferOf<S>, CallError> {
+                let ended = crate::context::downcast::<Acknowledgement>(outcome?)?;
+                Ok(BufferOf::<S>::from(ended.as_bytes().to_vec()))
             }
 
             /// Where the outcome of call `id` from `peer` goes: back across
@@ -1196,7 +1224,7 @@ macro_rules! flavor {
                 match (header.kind, frame.continuation.clone()) {
                     (Kind::Call(id), _) => Sink::wire(silo, answer::<S>(silo, origin.clone(), id, header), held),
                     (Kind::Send, Some(continuation)) => {
-                        Sink::wire(silo, outcome::<S>(continuation, header.trace), held)
+                        Sink::wire(silo, Box::new(Reporting::<S> { continuation, trace: header.trace }), held)
                     }
                     (
                         Kind::Send

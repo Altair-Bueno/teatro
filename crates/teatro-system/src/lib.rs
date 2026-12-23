@@ -64,6 +64,7 @@ pub use link::Retry;
 pub use link::TraceContext;
 pub use link::Transmit;
 pub use link::Undeliverable;
+pub use link::Wanted;
 pub use reminder::Forget;
 pub use reminder::LocalForget;
 pub use reminder::LocalSetReminder;
