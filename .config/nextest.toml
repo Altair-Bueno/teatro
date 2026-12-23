@@ -6,7 +6,7 @@
 # the pool of mr-boxington.
 test-threads = 6
 fail-fast = false
-default-filter = "not (package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders)$/))"
+default-filter = "not (package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|timers::a_running_silo_fires_its_timers_after_nats_was_down)$/))"
 
 # The clock of these tests, of many of them on tokio, moves only when no task
 # can run, so a busy loop would hang its test for ever instead of failing it.
@@ -16,7 +16,7 @@ filter = "package(teatro-embassy) | package(teatro-tokio)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 [profile.failover]
-default-filter = "package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders)$/)"
+default-filter = "package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|timers::a_running_silo_fires_its_timers_after_nats_was_down)$/)"
 
 # Fails about once in a hundred runs for a reason not yet known, see item 67
 # of docs/backlog.md. A retry that passes is still reported as FLAKY.

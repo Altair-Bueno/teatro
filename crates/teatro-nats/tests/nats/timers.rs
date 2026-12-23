@@ -141,3 +141,54 @@ async fn timers_survive_nats_crashing(#[future(awt)] nats: Option<Server>) {
     });
     assert!(fired.await, "the timer did not survive");
 }
+
+/// A silo that runs through an outage of NATS fires the timers that fell due
+/// meanwhile late, and a periodic one does not make up for the periods it
+/// missed. Firings are at least once.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_silo_fires_its_timers_after_nats_was_down(#[future(awt)] nats: Option<Server>) {
+    const ONCE: u32 = 74;
+    const PACED: u32 = 75;
+    const PERIOD: Duration = Duration::from_secs(2);
+    let Some(mut server) = nats else { return };
+    let silo = Box::pin(start(&server, plan())).await;
+    let armed = Instant::now();
+    for (key, schedule) in [
+        (ONCE, Schedule::once(PERIOD)),
+        (PACED, Schedule::every(PERIOD)),
+    ] {
+        let timer = GrainId::<TimerApi<TallyApi, TallyMail>>::new((
+            GrainId::new(key),
+            ReminderName::new("late"),
+        ));
+        let bump = Bump { by: 1, failures: 0 };
+        let start = Start::new(schedule, Tally::mail(bump));
+        let arming = silo.client.request(&timer, start).await.ok();
+        arming.expect("arming").reply().await.unwrap();
+    }
+    server.stop().await;
+    assert!(armed.elapsed() < PERIOD, "a timer may have fired already");
+    tokio::time::sleep(PERIOD * 5).await;
+    server.restart().await;
+
+    let counted = async |key| match ask(silo.client, key, Read {}).await {
+        Ok((count, _)) => count,
+        Err(_) => 0,
+    };
+    let once = eventually(async || counted(ONCE).await > 0);
+    assert!(once.await, "the one-shot timer did not fire");
+    let paced = eventually(async || counted(PACED).await > 0);
+    assert!(paced.await, "the periodic timer did not fire");
+    let first = Instant::now();
+    tokio::time::sleep(PERIOD * 2).await;
+    let count = counted(PACED).await;
+    let paces = first.elapsed().as_secs() / PERIOD.as_secs();
+    // The late firing, one for each period since and two to spare, for one
+    // already due and one delivered again: not the five that were missed.
+    assert!(count >= 2, "the periodic timer did not go on");
+    assert!(
+        u64::from(count) <= paces + 3,
+        "{count} firings in {paces} periods"
+    );
+}
