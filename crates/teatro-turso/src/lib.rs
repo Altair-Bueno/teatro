@@ -60,7 +60,8 @@
 //!
 //! The messages of a persistent channel are kept in a database file of their
 //! own, by the [`MessageLog`] grain, which implements
-//! [`LogApi`](teatro::system::LogApi).
+//! [`LogApi`](teatro::system::LogApi) and shows how a silo puts it behind a
+//! channel.
 //!
 //! The crate spawns nothing and owns no executor: every operation is a
 //! future the silo's runtime polls.

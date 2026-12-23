@@ -163,6 +163,125 @@ impl Statements {
 /// [`Database`](crate::Database): the log is there to keep messages while
 /// that one fails.
 ///
+/// A silo pins the log and a [`channel`](teatro_silo::shared::channel), and
+/// routes the interfaces whose one-way messages are to outlive it `through`
+/// the channel. It also joins a network, as with any cluster:
+///
+/// ```
+/// use serde::{Deserialize, Serialize};
+/// use teatro::runtime::Postcard;
+/// use teatro::system::{LogApi, SpawnApi};
+/// use teatro_silo::{
+///     Boot, ChannelApi, Cluster, Host, HostConfig, Network, ReplayConfig, SendTask, Silo,
+///     SiloConfig, Stored, StoredConfig, shared,
+/// };
+/// use teatro_tokio::Tokio;
+/// use teatro_turso::{
+///     Database, DatabaseApi, DatabaseConfig, LogConfig, MessageLog, TursoConfig, TursoStore,
+/// };
+///
+/// #[teatro::interface(
+///     name = "doc.order",
+///     version = 1,
+///     key = u64,
+///     placement = teatro::Anywhere,
+///     derive(Clone, Serialize, Deserialize),
+/// )]
+/// trait OrderApi {
+///     #[message(name = "doc.order.add")]
+///     fn add(item: u32);
+/// }
+///
+/// #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
+/// struct Order {
+///     items: Vec<u32>,
+///     // Saved with the items, so that a message handed over again adds nothing.
+///     settled: teatro::Settled,
+/// }
+///
+/// impl teatro::Grain for Order {
+///     type Interface = OrderApi;
+///     type Error = teatro::NoReply;
+/// }
+///
+/// impl teatro::Virtual for Order {
+///     fn settled(&mut self) -> Option<&mut teatro::Settled> {
+///         Some(&mut self.settled)
+///     }
+/// }
+///
+/// impl<C: Send> teatro::Handle<Add, C> for Order {
+///     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), teatro::NoReply> {
+///         self.items.push(item);
+///         Ok(())
+///     }
+/// }
+///
+/// enum Shops {}
+///
+/// impl Cluster for Shops {
+///     type Codec = Postcard;
+///     type Buffer = Vec<u8>;
+///     type Peer = u64;
+/// }
+///
+/// struct Shop {
+///     binding: Tokio,
+///     config: SiloConfig,
+///     spawner: Host<SpawnApi<SendTask>, Self>,
+///     orders: Stored<Order, Self>,
+///     databases: Host<DatabaseApi, Self>,
+///     outbox: Host<ChannelApi<Self>, Self>,
+///     log: Host<LogApi, Self>,
+///     network: Network<Self>,
+/// }
+///
+/// impl Silo for Shop {
+///     type Binding = Tokio;
+///     type Cluster = Shops;
+///
+///     fn binding(&self) -> &Tokio {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+///
+///     fn network(&self) -> Option<&Network<Self>> {
+///         Some(&self.network)
+///     }
+/// }
+///
+/// teatro_silo::routes!(Shop {
+///     SpawnApi<SendTask> => spawner,
+///     through outbox: stored OrderApi = Order => orders,
+///     DatabaseApi => databases,
+///     LogApi => log,
+/// });
+///
+/// async fn shop(
+///     binding: Tokio,
+///     boot: &mut Boot<Shop>,
+///     network: Network<Shop>,
+/// ) -> Result<Shop, turso::Error> {
+///     let config = HostConfig::default;
+///     let database = Database::open("shop.db", &DatabaseConfig::default()).await?;
+///     let log = MessageLog::open("shop-log.db", &LogConfig::default()).await?;
+///     let store = TursoStore::new(Postcard, &TursoConfig::default());
+///     Ok(Shop {
+///         binding,
+///         config: SiloConfig::default(),
+///         spawner: shared::spawner(boot, config()),
+///         orders: shared::host_stored(boot, StoredConfig::default(), store),
+///         databases: shared::pin_all(boot, config(), database),
+///         outbox: shared::channel(boot, ReplayConfig::default()),
+///         log: shared::pin_all(boot, config(), log),
+///         network,
+///     })
+/// }
+/// ```
+///
 /// # Durability
 ///
 /// With turso's defaults, which this grain keeps, the database writes ahead
