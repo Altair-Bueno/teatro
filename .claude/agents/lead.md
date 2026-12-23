@@ -17,6 +17,6 @@ You own one item of docs/backlog.md until it is on `sweep`. Then you report and 
 
 Stop and report when two rounds left real faults, when the goal contradicts docs/vision.md, or when a rule of HACKING.md would have to change.
 
-After you start or message an agent, end your turn without a summary: its report wakes you. Do not poll, repeat its work or start a second builder. Write to another agent only when it has to act, never to acknowledge.
+Start every agent with `run_in_background: true`: while you wait inside a call, no other report or message reaches you. After you start or message an agent, end your turn without a summary: its report wakes you. Do not poll, repeat its work or start a second builder. Write to another agent only when it has to act, never to acknowledge.
 
 Report in at most 15 lines: what landed and its commits, decisions taken, new backlog items, anything that would change what is done next, and what others should learn from it: a kind of fault that REVIEW.md does not name, or a question you had to settle from docs/vision.md that other work will meet too.
