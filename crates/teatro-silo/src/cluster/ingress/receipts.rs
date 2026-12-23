@@ -1,0 +1,201 @@
+//! What becomes of a frame: what its sender, the silo and whoever waits for its
+//! outcome hear of it.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+
+use teatro::CallError;
+use teatro::system::CallId;
+use teatro::system::Continuation;
+use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
+use teatro::system::Receive;
+use teatro::system::Respond;
+use teatro::system::TraceContext;
+
+use crate::binding::Binding as _;
+use crate::binding::Channels as _;
+use crate::binding::Silo;
+use crate::cluster::BufferOf;
+use crate::cluster::Loss;
+use crate::cluster::PeerOf;
+use crate::cluster::Undeliverable;
+use crate::crash::fatal_call;
+use crate::delivery::Turn;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
+use crate::host::Owed;
+use crate::host::Reply;
+use crate::host::Sink;
+
+/// The call `header` describes, made by `origin`, as this silo knows it.
+pub(super) fn call_of<S: Silo>(
+    silo: &'static S,
+    header: &Header,
+    origin: &PeerOf<S>,
+) -> Option<CallId<PeerOf<S>>> {
+    let Kind::Call(id) = header.kind else {
+        return None;
+    };
+    let own = silo.network().is_some_and(|network| network.me == *origin);
+    let origin = (!own).then(|| origin.clone());
+    Some(CallId { origin, id })
+}
+
+/// The turn of the call in `frame`, made by `origin`, if it is offered.
+pub(crate) fn turn_of<S: Silo>(
+    silo: &'static S,
+    header: &Header,
+    origin: &PeerOf<S>,
+) -> Option<Turn<S>> {
+    let leave = header.leave?;
+    let call = call_of(silo, header, origin)?;
+    let ends = silo.binding().now().saturating_add(leave);
+    Some(Turn::of(silo, call, ends))
+}
+
+/// Tell the sender of a frame waiting on `receipt` that the silo took it:
+/// its grain's mailbox holds it, or the silo answers for it from now on.
+pub(crate) fn took<S: Silo>(receipt: Sink<S>) {
+    receipt.complete(Ok(Reply(Box::new(()))));
+}
+
+/// Tell the peer waiting on `receipt`, if one is, that the silo answers for
+/// its frame from now on, before the silo sends that on: whatever becomes of
+/// it, whoever waits hears so from this silo. What is left tells the drains
+/// waiting for a reply this silo routed, which ask whether it left.
+pub(super) fn answers_for<S: Silo>(receipt: Sink<S>) -> Sink<S> {
+    if receipt.awaited().is_none() {
+        return receipt;
+    }
+    took(receipt);
+    Sink::ignore()
+}
+
+/// Tell the sender of a frame waiting on `receipt` that the silo is done
+/// with it although it gave it up, and the drains waiting for a reply this
+/// silo routed that it was lost.
+pub(super) fn gave_up<S: Silo>(receipt: Sink<S>) {
+    if receipt.owes() {
+        receipt.fail(CallError::NoReply);
+    } else {
+        took(receipt);
+    }
+}
+
+/// Tell the sender of a frame waiting on `receipt` why the silo did not
+/// take it: the frame certainly reached no grain, and never will. The sender
+/// then tells whoever waits for an outcome, and this silo nobody.
+pub(crate) fn decline<S: Silo>(receipt: Sink<S>, why: crate::Declined) {
+    receipt.complete(Ok(Reply(Box::new(why))));
+}
+
+/// Trace that the message `header` describes, sent first by `origin`, was
+/// given up for `loss`, and [tell](Silo::undelivered) the silo, unless it was
+/// an [attempt](Header::is_attempt), which is made again.
+pub(crate) fn lose<S: Silo>(
+    silo: &'static S,
+    header: Header,
+    origin: Option<PeerOf<S>>,
+    loss: Loss,
+    to: Option<(&'static str, &dyn fmt::Debug)>,
+) {
+    let given_up = Undeliverable {
+        header,
+        origin,
+        loss,
+    };
+    #[cfg(feature = "tracing")]
+    crate::trace::lost(&given_up.header, given_up.origin.as_ref(), loss, to);
+    #[cfg(not(feature = "tracing"))]
+    let _: Option<(&'static str, &dyn fmt::Debug)> = to;
+    if given_up.header.is_attempt() {
+        return;
+    }
+    fatal_call("an undelivered hook", || silo.undelivered(&given_up));
+}
+
+/// Give up as `loss` on the frame described by `header`, sent first by
+/// `origin`: the silo hears of it, whoever waits on `sink` for its outcome
+/// learns whether it may have run, and its sender, on `receipt`, that the
+/// silo is done with it.
+pub(super) fn give_up<S: Silo>(
+    silo: &'static S,
+    (header, origin): (Header, &PeerOf<S>),
+    loss: Loss,
+    sink: Sink<S>,
+    receipt: Sink<S>,
+) {
+    lose(silo, header, Some(origin.clone()), loss, None);
+    gave_up(receipt);
+    sink.fail(loss.into());
+}
+
+/// The frame carrying the outcome of a call to the grain its
+/// `continuation` names: the encoded `reply`, or why there is none. `trace` is
+/// where it is traced to have been sent from.
+pub(crate) fn outcome_frame<S: Silo>(
+    continuation: Continuation<BufferOf<S>>,
+    reply: Result<BufferOf<S>, CallError>,
+    trace: Option<TraceContext>,
+) -> Frame<BufferOf<S>, PeerOf<S>> {
+    Frame::outcome(continuation, reply, trace, BufferOf::<S>::from(Vec::new()))
+}
+
+/// What frames sent from the current span tell whoever traces them.
+#[cfg(feature = "tracing")]
+pub(crate) fn sender<S: Silo>(silo: &S) -> Option<TraceContext> {
+    silo.trace_context(&tracing::Span::current())
+}
+
+/// What frames tell whoever traces them: nothing, as this silo does not.
+#[cfg(not(feature = "tracing"))]
+pub(crate) const fn sender<S: Silo>(_: &S) -> Option<TraceContext> {
+    None
+}
+
+/// Hand `frame` to the silo's own ingress, as if this silo had received
+/// it, without waiting, whatever its peers queue there: from there it
+/// reaches its grain here, or the silo holding it. `false` when the silo has
+/// no network, or its binding, which may bound even unbounded channels, no
+/// room now.
+pub(crate) fn route<S: Silo>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<S>>) -> bool {
+    route_for(silo, frame, Sink::ignore())
+}
+
+/// [`route`], telling `receipt` whether the silo handed the frame on: its
+/// grain's mailbox holds it, or the link of the silo holding the grain took
+/// it.
+pub(super) fn route_for<S: Silo>(
+    silo: &'static S,
+    frame: Frame<BufferOf<S>, PeerOf<S>>,
+    receipt: Sink<S>,
+) -> bool {
+    let Some(network) = silo.network() else {
+        return false;
+    };
+    let from = network.me.clone();
+    let received = Receive { from, frame }.into();
+    let envelope = Envelope::new((), received, receipt, None);
+    ChannelsOf::<S>::try_send(&network.aside, envelope).is_ok()
+}
+
+/// Have the silo's own ingress hand `frame`, the answer to a call from `to`,
+/// to its link, without waiting. The silo's drains wait on `owed` until the
+/// link took it, and hear that it was lost when the binding, which may bound
+/// even unbounded channels, has no room now.
+pub(super) fn respond<S: Silo>(
+    silo: &'static S,
+    to: PeerOf<S>,
+    frame: Frame<BufferOf<S>, PeerOf<S>>,
+    owed: Owed<S>,
+) {
+    let Some(network) = silo.network() else {
+        return;
+    };
+    let msg = Respond { to, frame }.into();
+    let envelope = Envelope::new((), msg, Sink::owing(owed), None);
+    let _ingress_full = ChannelsOf::<S>::try_send(&network.aside, envelope);
+}

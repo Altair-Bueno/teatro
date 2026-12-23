@@ -15,7 +15,7 @@ What the build must keep:
 
 A queue has no limit of its own, for calls or for one-way messages. The rustdoc of `ClusterConfig::pending_calls` says why a silo's own calls need none. For one-way messages, a full queue would have to lose those whose senders already heard `Ok`. Only messages already on their way when the queue began, or sent on for other silos, can be given back, which for one-way messages is at most `ClusterConfig::in_flight` per peer, unless that is unbounded. Each ends at its deadline at the latest. Later messages stay with their senders, who have not heard `Ok` yet.
 
-One given up is reported as `Loss::Refused`, or as `Loss::Lost` if its last attempt has an unknown fate. If it is a `call_into`, its continuation also gets an outcome, `Refused` or `NoReply` by the same rule as a call; `abandon` in `cluster/ingress.rs` tells both today.
+One given up is reported as `Loss::Refused`, or as `Loss::Lost` if its last attempt has an unknown fate. If it is a `call_into`, its continuation also gets an outcome, `Refused` or `NoReply` by the same rule as a call; `abandon` in `cluster/ingress/relay.rs` tells both today.
 
 ## What bounds a silo's frames from its peers
 
