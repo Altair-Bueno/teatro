@@ -4,8 +4,8 @@
 //!
 //! - [`Database`] is a [`Pinned`] grain owning the silo's one [`Connection`] to
 //!   the database. It implements the [`DatabaseApi`] capability, whose messages
-//!   are byte operations on rows: [`LoadRow`], [`SaveRow`] and [`ClearRow`]. It
-//!   knows nothing about grains or codecs.
+//!   are byte operations on rows: [`LoadRow`], [`SaveRow`], [`ClearRow`] and
+//!   [`ScanRows`]. It knows nothing about grains or codecs.
 //! - [`StoreGrain`] is the [`StoreApi<G>`] grain of one stored grain type `G`,
 //!   handed out by a [`TursoStore`]. It encodes and decodes `G` and its key
 //!   with the store's codec and asks the database grain of its silo to read and
@@ -25,6 +25,11 @@
 //!
 //! and routes [`DatabaseApi`] to the first host and each [`StoreApi<G>`] to
 //! its own.
+//!
+//! A silo that must find stored grains without knowing their keys also pins
+//! [`TursoStore::scanner`], the [`ScanApi<G>`] grain of one type. It asks the
+//! database grain for one page of rows at a time, in the order of their
+//! encoded keys, and needs a codec that decodes those keys too.
 //!
 //! Because every statement of a silo runs in a turn of its one database
 //! grain, store grains of different types never contend for SQLite's single
@@ -71,6 +76,7 @@ use core::error::Error;
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
+use core::num::NonZeroUsize;
 
 use derive_where::derive_where;
 use duplicate::duplicate;
@@ -95,6 +101,7 @@ pub use reminders::WallClock;
 pub use reminders::reminders;
 use teatro::Activation;
 use teatro::Grain;
+use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::LocalHandle;
@@ -115,6 +122,10 @@ use teatro::system::ETag;
 use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
+use teatro::system::Scan;
+use teatro::system::ScanApi;
+use teatro::system::ScanCursor;
+use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 use turso::Builder;
 use turso::Connection;
@@ -190,6 +201,9 @@ pub trait DatabaseApi {
     #[accepts]
     #[local]
     fn clear(_: ClearRow);
+    #[accepts]
+    #[local]
+    fn scan(_: ScanRows);
 }
 
 /// Address of a stored row: the interface of the stored grain and its
@@ -256,6 +270,34 @@ impl Message for ClearRow {
     type Reply = Result<(), Conflict>;
 }
 
+/// Read the next rows of one interface, in the order of their keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanRows {
+    /// Fingerprint of the stored grains' interface.
+    pub interface: Fingerprint,
+    /// The key of the last row read before, or `None` to start with the
+    /// first one.
+    pub after: Option<Vec<u8>>,
+    /// How many rows to read at most.
+    pub limit: NonZeroUsize,
+}
+
+impl Message for ScanRows {
+    const NAME: &'static str = "_teatro.turso.database.scan";
+    type Reply = ScannedRows;
+}
+
+/// The rows a [`ScanRows`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedRows {
+    /// The encoded key and value of each row. A row whose value is not
+    /// bytes is left out, and traced as an error.
+    pub rows: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The key of the last row read, to read on after it; `None` once there
+    /// are no more.
+    pub next: Option<Vec<u8>>,
+}
+
 struct Statements {
     load: String,
     insert: String,
@@ -264,6 +306,10 @@ struct Statements {
     retire: String,
     /// Deletes a row whose tag was retired.
     delete: String,
+    /// The first rows of an interface. Keys that are not blobs sort before
+    /// every blob, and no row of this crate has one.
+    scan: String,
+    scan_after: String,
 }
 
 impl Statements {
@@ -313,6 +359,14 @@ impl Statements {
                  WHERE interface = ?1 AND key = ?2 AND etag = ?3 \
                  AND etag <= (SELECT highest FROM {cleared}) \
                  RETURNING etag"
+            ),
+            scan: format!(
+                "SELECT key, value FROM {table} \
+                 WHERE interface = ?1 AND key >= x'' ORDER BY key LIMIT ?2"
+            ),
+            scan_after: format!(
+                "SELECT key, value FROM {table} \
+                 WHERE interface = ?1 AND key > ?2 ORDER BY key LIMIT ?3"
             ),
         }
     }
@@ -519,6 +573,62 @@ impl Database {
             .await?;
         Ok(found.map(|_| ()).ok_or(Conflict))
     }
+
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            target = "teatro::grain",
+            level = "debug",
+            name = "database",
+            skip_all,
+            err,
+        )
+    )]
+    async fn scan(&mut self, scan: ScanRows) -> Result<ScannedRows, DatabaseError> {
+        let ScanRows {
+            interface,
+            after,
+            limit,
+        } = scan;
+        let interface = column(interface);
+        let most = i64::try_from(limit.get()).unwrap_or(i64::MAX);
+        let mut found = match after {
+            None => {
+                let first = (interface, most);
+                self.connection.query(&self.statements.scan, first).await?
+            }
+            Some(after) => {
+                let next = (interface, after, most);
+                self.connection
+                    .query(&self.statements.scan_after, next)
+                    .await?
+            }
+        };
+        let mut rows = Vec::new();
+        let mut last = None;
+        let mut read = 0;
+        while let Some(row) = found.next().await? {
+            read += 1;
+            let Value::Blob(key) = row.get_value(0)? else {
+                return Err(DatabaseError::Malformed);
+            };
+            match row.get_value(1)? {
+                Value::Blob(value) => rows.push((key.clone(), value)),
+                Value::Null | Value::Integer(_) | Value::Real(_) | Value::Text(_) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        target: "teatro::grain",
+                        "a stored row without bytes is left out of a scan"
+                    );
+                }
+            }
+            last = Some(key);
+        }
+        Ok(ScannedRows {
+            rows,
+            next: last.filter(|_| read == limit.get()),
+        })
+    }
 }
 
 type LoadReply = <LoadRow as Message>::Reply;
@@ -551,9 +661,11 @@ duplicate! {
         [LocalHandle] [] [LoadRow] [load];
         [LocalHandle] [] [SaveRow] [save];
         [LocalHandle] [] [ClearRow] [clear];
+        [LocalHandle] [] [ScanRows] [scan];
         [Handle] [+ Send] [LoadRow] [load];
         [Handle] [+ Send] [SaveRow] [save];
         [Handle] [+ Send] [ClearRow] [clear];
+        [Handle] [+ Send] [ScanRows] [scan];
     ]
     impl<C> handle_trait<message, C> for Database {
         fn handle(
@@ -677,6 +789,25 @@ impl<D> TursoStore<D> {
             grain: PhantomData,
         }
     }
+
+    /// The grain finding the grains of type `G` that the store grain of
+    /// [`grain`](Self::grain) stored, for the silo to pin next to it. It
+    /// reads them through the silo's [`Database`] grain.
+    #[must_use]
+    pub fn scanner<G: Virtual>(&self) -> ScanGrain<G, D> {
+        ScanGrain {
+            shared: Arc::clone(&self.shared),
+            grain: PhantomData,
+        }
+    }
+}
+
+impl<G: Virtual, D> teatro_silo::Scans<G> for TursoStore<D> {
+    type Scanner = ScanGrain<G, D>;
+
+    fn scanner(&self) -> ScanGrain<G, D> {
+        Self::scanner::<G>(self)
+    }
 }
 
 impl<G: Virtual, D> teatro_silo::Stores<G> for TursoStore<D> {
@@ -684,6 +815,112 @@ impl<G: Virtual, D> teatro_silo::Stores<G> for TursoStore<D> {
 
     fn grain(&self) -> StoreGrain<G, D> {
         Self::grain::<G>(self)
+    }
+}
+
+/// The [`ScanApi<G>`] grain of a [`TursoStore`]: it finds the grains of
+/// type `G` that the store grain of [`TursoStore::grain`] saved, one page of
+/// rows for each turn of the [`Database`] grain.
+///
+/// Its context must implement [`LocalOnSilo`] or [`OnSilo`] for
+/// [`DatabaseApi`] and [`ScanRows`]. A row whose value or key the codec cannot
+/// read is left out and traced as an error. The cursor is the encoded key of
+/// the last row read.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+pub struct ScanGrain<G, D> {
+    shared: Arc<Shared<D>>,
+    grain: PhantomData<fn() -> G>,
+}
+
+impl<G, D> fmt::Debug for ScanGrain<G, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanGrain").finish_non_exhaustive()
+    }
+}
+
+impl<G: Virtual, D: Codec + 'static> Grain for ScanGrain<G, D> {
+    type Interface = ScanApi<G>;
+    type Error = StoreError<D::Error>;
+}
+
+impl<G: Virtual, D: Codec + 'static> Pinned for ScanGrain<G, D> {}
+
+impl<G, D> ScanGrain<G, D>
+where
+    G: Virtual,
+    D: Codec + Decode<G> + Decode<KeyOf<G>>,
+{
+    /// The page of the grains in `scanned` that `scan` looks for.
+    fn page(&self, scan: &Scan<G>, scanned: ScannedRows) -> ScanPage<G::Interface> {
+        let ids = scanned
+            .rows
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let found = self.found(scan, &key, &value);
+                found
+                    .inspect_err(|_error| {
+                        #[cfg(feature = "tracing")]
+                        tracing::error!(
+                            target: "teatro::grain",
+                            grain = <G::Interface as GrainInterface>::NAME,
+                            "a stored grain that could not be decoded is left out of a scan"
+                        );
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .collect();
+        ScanPage {
+            ids,
+            next: scanned.next.map(ScanCursor::new),
+        }
+    }
+
+    /// The id of the grain of one row, if `scan` looks for it.
+    fn found(
+        &self,
+        scan: &Scan<G>,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<GrainId<G::Interface>>, D::Error> {
+        let grain: G = self.shared.codec.decode(value)?;
+        if !scan.matches(&grain) {
+            return Ok(None);
+        }
+        Ok(Some(GrainId::new(self.shared.codec.decode(key)?)))
+    }
+}
+
+duplicate! {
+    [
+        handle_trait on_silo_trait codec_trait maybe_send shared_bounds;
+        [LocalHandle] [LocalOnSilo] [Codec] [] [];
+        [Handle] [OnSilo] [Codec<Error: Send>] [+ Send] [+ Send + Sync];
+    ]
+    impl<G, D, C> handle_trait<Scan<G>, C> for ScanGrain<G, D>
+    where
+        G: Virtual maybe_send,
+        D: codec_trait + Decode<G> + Decode<KeyOf<G>> shared_bounds + 'static,
+        C: on_silo_trait<DatabaseApi, ScanRows> maybe_send,
+    {
+        fn handle(
+            &mut self,
+            scan: Scan<G>,
+            cx: &mut C,
+        ) -> impl Future<Output = Result<ScanPage<G::Interface>, Self::Error>> maybe_send {
+            let store = &*self;
+            async move {
+                let rows = ScanRows {
+                    interface: Fingerprint::interface::<G::Interface>(),
+                    after: scan.cursor().map(|cursor| cursor.as_bytes().to_vec()),
+                    limit: scan.limit(),
+                };
+                let scanned = on_silo_trait::<DatabaseApi, ScanRows>::call_local(cx, &(), rows)
+                    .await
+                    .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
+                Ok(store.page(&scan, scanned))
+            }
+        }
     }
 }
 

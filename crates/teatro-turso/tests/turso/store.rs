@@ -5,6 +5,7 @@ use core::any::Any;
 use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
+use core::num::NonZeroUsize;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -30,6 +31,9 @@ use teatro::system::ETag;
 use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
+use teatro::system::Scan;
+use teatro::system::ScanCursor;
+use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 use teatro::testing::Drive;
 use teatro::testing::Local;
@@ -76,6 +80,19 @@ impl Grain for Thermostat {
 }
 
 impl Virtual for Thermostat {}
+
+#[teatro::interface(name = "test.single", version = 1, key = (), placement = Anywhere)]
+trait SingleApi {}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Single(u64);
+
+impl Grain for Single {
+    type Interface = SingleApi;
+    type Error = ();
+}
+
+impl Virtual for Single {}
 
 #[teatro::interface(name = "test.blob", version = 1, key = u32, placement = Anywhere)]
 trait BlobApi {}
@@ -974,4 +991,171 @@ fn grains_are_stored_in_the_configured_table() {
         Some(Some(1))
     );
     assert!(fixture.count("SELECT count(*) FROM teatro_grains").is_err());
+}
+
+/// One page of a scan of the grains of type `G`.
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn page<G>(fixture: &Fixture, scan: Scan<G>) -> ScanPage<G::Interface>
+where
+    G: Virtual + DeserializeOwned + Send,
+    <G::Interface as GrainInterface>::Key: DeserializeOwned + Send,
+{
+    let mut stage = Stage::with(fixture.store.scanner::<G>(), ());
+    stage.hosts((), Remote(fixture.database.jobs.clone()));
+    let page: Result<_, Failure> = stage.on(scan).run::<Shared>().result;
+    page.expect("the page is read")
+}
+
+/// The keys every page of a scan found, sorted, each as often as it was
+/// found, and how many pages it took. `between` runs after each page.
+#[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+fn pages<G>(
+    fixture: &Fixture,
+    limit: usize,
+    matches: fn(&G) -> bool,
+    mut between: impl FnMut(usize),
+) -> (Vec<u32>, usize)
+where
+    G: Virtual<Interface: GrainInterface<Key = u32>> + DeserializeOwned + Send,
+{
+    let limit = NonZeroUsize::new(limit).expect("a limit");
+    let mut found = Vec::new();
+    let mut cursor: Option<ScanCursor> = None;
+    let mut read = 0;
+    while read < 100 {
+        let page = page(fixture, Scan::new(limit, matches).after(cursor));
+        assert!(page.ids.len() <= limit.get(), "{page:?}");
+        found.extend(page.ids.iter().map(|id| *id.key()));
+        read += 1;
+        between(read);
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(cursor, None, "the scan did not end: {found:?}");
+    found.sort_unstable();
+    (found, read)
+}
+
+fn scanned(fixture: &Fixture, limit: usize) -> (Vec<u32>, usize) {
+    pages::<Counter>(fixture, limit, |_| true, |_| {})
+}
+
+/// Counters `keys`, each holding its key.
+#[expect(clippy::expect_used, reason = "a failed turn fails the test")]
+fn counted(fixture: &Fixture, keys: impl IntoIterator<Item = u32>) -> Vec<ETag> {
+    let store = fixture.grain::<Counter>();
+    keys.into_iter()
+        .map(|key| {
+            let saved = save(&store, key, Counter(key.into()), None);
+            saved.outcome.expect("saved")
+        })
+        .collect()
+}
+
+#[test]
+fn a_scan_of_an_empty_store_ends_at_once() {
+    let fixture = memory();
+    assert_eq!(scanned(&fixture, 3), (Vec::new(), 1));
+    let mut stage = Stage::with(fixture.store.scanner::<Counter>(), ());
+    stage.hosts((), Remote(fixture.database.jobs.clone()));
+    let all = Scan::new(NonZeroUsize::MIN, |_: &Counter| true);
+    let page: Result<_, Failure> = stage.on(all).run::<Local>().result;
+    assert_eq!(page.expect("read").next, None);
+}
+
+#[test]
+fn scans_find_each_stored_grain_of_their_type_once() {
+    let fixture = memory();
+    let tags = counted(&fixture, 0..20);
+    let thermostats = fixture.grain::<Thermostat>();
+    for key in 0..30 {
+        save(&thermostats, key, Thermostat::default(), None)
+            .outcome
+            .expect("saved");
+    }
+    let store = fixture.grain::<Counter>();
+    for (key, tag) in [(0, tags[0]), (7, tags[7]), (19, tags[19])] {
+        clear(&store, key, tag).expect("cleared");
+    }
+    let held: Vec<u32> = (1..19).filter(|key| *key != 7).collect();
+    assert_eq!(scanned(&fixture, 3), (held, 6));
+    let even = pages::<Counter>(&fixture, 3, |Counter(n)| n % 2 == 0, |_| {});
+    assert_eq!(even.0, [2, 4, 6, 8, 10, 12, 14, 16, 18]);
+}
+
+/// The page after the last full one finds nothing and ends the scan.
+#[test]
+fn scans_of_a_whole_number_of_pages_end() {
+    let fixture = memory();
+    counted(&fixture, 0..6);
+    assert_eq!(scanned(&fixture, 3), ((0..6).collect(), 3));
+}
+
+#[test]
+fn scans_find_a_grain_whose_encoded_key_is_empty() {
+    let fixture = memory();
+    let value = postcard::to_allocvec(&Single(5)).expect("an encoded grain");
+    let save = SaveRow {
+        row: RowId::of::<SingleApi>(Vec::new()),
+        value,
+        expected: None,
+    };
+    assert!(matches!(fixture.call(save), Ok(Ok(_))), "saved");
+    let five = || Scan::new(NonZeroUsize::MIN, |Single(n)| *n == 5);
+    let first = page(&fixture, five());
+    assert_eq!(first.ids, [GrainId::new(())]);
+    let second = page(&fixture, five().after(first.next));
+    assert_eq!((second.ids, second.next), (Vec::new(), None));
+}
+
+/// A value the codec cannot read, or of no bytes at all, a key it cannot
+/// read and one of no bytes are passed over.
+#[test]
+fn scans_pass_over_rows_they_cannot_read() {
+    let fixture = memory();
+    let tags = counted(&fixture, 0..5);
+    let row =
+        |key: u32| RowId::of::<CounterApi>(postcard::to_allocvec(&key).expect("an encoded key"));
+    let corrupt = SaveRow {
+        row: row(1),
+        value: Vec::new(),
+        expected: Some(tags[1]),
+    };
+    assert!(matches!(fixture.call(corrupt), Ok(Ok(_))), "corrupted");
+    let unreadable_key = SaveRow {
+        row: RowId::of::<CounterApi>(vec![0xff; 16]),
+        value: vec![1],
+        expected: None,
+    };
+    assert!(matches!(fixture.call(unreadable_key), Ok(Ok(_))), "saved");
+    let no_bytes_key = "INSERT INTO teatro_grains (interface, key, value, etag) \
+         SELECT interface, 'text', x'01', 1 FROM teatro_grains LIMIT 1 RETURNING 0";
+    assert_eq!(fixture.count(no_bytes_key).ok(), Some(Some(0)));
+    let text = "UPDATE teatro_grains SET value = 'text' WHERE key = x'03' RETURNING 0";
+    assert_eq!(fixture.count(text).ok(), Some(Some(0)));
+    assert_eq!(scanned(&fixture, 1).0, [0, 2, 4]);
+}
+
+#[test]
+fn a_grain_saved_between_two_pages_is_not_found_twice() {
+    let fixture = memory();
+    let tags = counted(&fixture, 0..6);
+    let store = fixture.grain::<Counter>();
+    let found = pages::<Counter>(
+        &fixture,
+        2,
+        |_| true,
+        |read| {
+            if read == 1 {
+                for (key, tag) in [(0, tags[0]), (5, tags[5])] {
+                    save(&store, key, Counter(100), Some(tag))
+                        .outcome
+                        .expect("saved again");
+                }
+            }
+        },
+    );
+    assert_eq!(found.0, (0..6).collect::<Vec<_>>());
 }

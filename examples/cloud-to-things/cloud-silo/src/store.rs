@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 
 use etcd_client::Client;
@@ -29,6 +30,8 @@ use teatro_turso::DatabaseApi;
 use teatro_turso::LoadRow;
 use teatro_turso::RowId;
 use teatro_turso::SaveRow;
+use teatro_turso::ScanRows;
+use teatro_turso::ScannedRows;
 use tokio::time::timeout;
 
 /// The rows of a cluster, in the etcd holding its directory. A row's tag is
@@ -36,6 +39,9 @@ use tokio::time::timeout;
 ///
 /// Every request runs as a read turn, because etcd orders the changes: rows
 /// are loaded and saved alongside each other.
+///
+/// No silo of the example asks which rows there are, so a [`ScanRows`] gets
+/// no reply.
 #[derive(Clone, Dispatch)]
 #[dispatch(reads)]
 pub struct EtcdRows {
@@ -168,6 +174,16 @@ impl<C> Query<SaveRow, C> for EtcdRows {
         _: &mut C,
     ) -> impl Future<Output = Result<Result<ETag, Conflict>, NoReply>> + Send {
         self.save(save)
+    }
+}
+
+impl<C> Query<ScanRows, C> for EtcdRows {
+    fn query(
+        &self,
+        _: ScanRows,
+        _: &mut C,
+    ) -> impl Future<Output = Result<ScannedRows, NoReply>> + Send {
+        ready(Err(NoReply))
     }
 }
 

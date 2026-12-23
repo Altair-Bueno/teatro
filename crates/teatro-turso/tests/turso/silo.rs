@@ -5,6 +5,7 @@ use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use duplicate::duplicate;
@@ -27,6 +28,8 @@ use teatro::Virtual;
 use teatro::runtime::Decodes;
 use teatro::runtime::Postcard;
 use teatro::system::Load;
+use teatro::system::Scan;
+use teatro::system::ScanApi;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_silo::Awaiting;
@@ -158,6 +161,7 @@ struct Orchard {
     stored_apples: Host<StoreApi<Tally<Apples>>, Self>,
     stored_pears: Host<StoreApi<Tally<Pears>>, Self>,
     databases: Host<DatabaseApi, Self>,
+    scanned_apples: Host<ScanApi<Tally<Apples>>, Self>,
 }
 
 impl Silo for Orchard {
@@ -180,6 +184,7 @@ teatro_silo::routes!(Orchard {
     StoreApi<Tally<Apples>> => stored_apples,
     StoreApi<Tally<Pears>> => stored_pears,
     DatabaseApi => databases,
+    ScanApi<Tally<Apples>> => scanned_apples,
 });
 
 #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
@@ -203,6 +208,7 @@ async fn orchard(idle: Option<Duration>) -> Client<Orchard> {
         ),
         stored_apples: shared::pin_all(&mut boot, HostConfig::default(), store.grain()),
         stored_pears: shared::pin_all(&mut boot, HostConfig::default(), store.grain()),
+        scanned_apples: shared::pin_all(&mut boot, HostConfig::default(), store.scanner()),
         databases: shared::pin_all(&mut boot, HostConfig::default(), database),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -257,6 +263,22 @@ async fn grains_of_two_types_save_at_once_through_one_database_grain() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn activations_retiring_on_many_threads_lose_no_saves() {
     tally_concurrently(orchard(Some(Duration::from_millis(1))).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silo_is_asked_which_grains_its_database_holds() {
+    let client = orchard(None).await;
+    for (key, n) in [(1, 5), (2, 7)] {
+        let total = add::<Apples>(client, key, n).await.reply().await;
+        assert_eq!(total, Ok(n));
+    }
+    let scan = Scan::new(NonZeroUsize::MAX, |tally: &Tally<Apples>| tally.total > 5);
+    let scanner = GrainId::<ScanApi<Tally<Apples>>>::new(());
+    let sent = client.request_local(&scanner, scan).await;
+    let page = sent.map_err(|_| CallError::Refused).expect("delivered");
+    let page = page.reply().await.expect("scanned");
+    assert_eq!(page.ids, [GrainId::new(2)]);
+    assert_eq!(page.next, None);
 }
 
 struct Grove {
