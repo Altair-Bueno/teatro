@@ -2284,19 +2284,28 @@ pub async fn attempts_a_link_refuses_leave_nothing<H: Harness>(binding: H::Bindi
 
 /// An attempt that is larger than a frame may be does not leave, while one of
 /// that size runs: whoever makes attempts can tell from
-/// [`Attempt::added`] how much fits.
+/// [`Attempt::added`] how much fits. One with a single entry is held, unless
+/// that expired, and nobody knows how one of several fared.
 pub async fn attempts_too_large_for_a_link_do_not_leave<H: Harness>(binding: H::Binding) {
     let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
     right.post(KEY, 1, How::Save).await;
     let fits = DEFAULT_FRAME_LIMIT - Attempt::<Vec<u8>>::added(1);
-    let of = |size| {
-        attempt([Entry {
-            payload: alloc::vec![0; size],
-            ..unknown(2)
-        }])
+    let of = |size| Entry {
+        payload: alloc::vec![0; size],
+        ..unknown(2)
+    };
+    let expired = Entry {
+        ttl: Some(Duration::ZERO),
+        ..of(fits + 1)
     };
     let undecodable = held(None, 2, Unrunnable::Undecodable);
-    assert_eq!(left.attempt(of(fits)).await, Some(undecodable));
-    assert_eq!(left.attempt(of(fits + 1)).await, None);
+    assert_eq!(left.attempt(attempt([of(fits)])).await, Some(undecodable));
+    let oversized = held(None, 2, Unrunnable::Oversized);
+    let single = attempt([of(fits + 1)]);
+    assert_eq!(left.attempt(single).await, Some(oversized));
+    let nothing = Some(Progress::default());
+    assert_eq!(left.attempt(attempt([expired])).await, nothing);
+    let several = attempt([of(fits), unknown(3)]);
+    assert_eq!(left.attempt(several).await, None);
     assert_eq!(reading.ran(), [1]);
 }

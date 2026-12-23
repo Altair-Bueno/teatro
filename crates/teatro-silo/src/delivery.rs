@@ -2332,16 +2332,16 @@ macro_rules! delivery {
                     })
             }
 
-            /// Hand `attempt`, encoded, to `peer`, which held the grain `key`
-            /// when last heard of, and await for a response timeout how far
-            /// the grain got. It is handed over once, and to no other silo:
+            /// Hand `attempt`, encoded, to `peer`, which held the grain
+            /// `key`, also given `encoded`, when last heard of, and await for a
+            /// response timeout how far the grain got. It is handed over once, and to no other silo:
             /// whoever keeps the messages tries again. As nothing sends it on
             /// from a silo that lost the grain, the activator then forgets that
             /// `peer` holds it, so that the next attempt asks the directory.
             pub(crate) async fn attempt_encoded<S, J>(
                 silo: &'static S,
                 peer: PeerOf<S>,
-                key: J::Key,
+                (key, encoded): (J::Key, BufferOf<S>),
                 attempt: BufferOf<S>,
             ) -> Option<Progress>
             where
@@ -2352,8 +2352,6 @@ macro_rules! delivery {
                 $($remote)*
             {
                 let ends = until(silo, None);
-                let network = silo.network()?;
-                let encoded = encode(&network.codec, &key, network.frame(silo))?;
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let sink = Sink::calling(sender, progressed::<S>, ends);
                 let mut terms = Terms::awaited(None, ends, progressed::<S>, false);

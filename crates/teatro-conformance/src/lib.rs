@@ -15795,6 +15795,7 @@ macro_rules! conformance_tests {
             a_slow_turn_runs_once,
             a_message_that_is_never_saved_holds_up_its_grain_alone,
             stored_messages_cross_small_frames,
+            a_message_too_large_for_a_frame_is_held,
             a_failing_log_tells_what_it_stored,
             a_next_life_runs_no_expired_message,
             a_message_that_expires_behind_another_does_not_run,

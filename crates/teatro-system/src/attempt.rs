@@ -90,4 +90,9 @@ pub enum Unrunnable {
     Unsettled,
     /// The grain is pinned, pooled or stateless, so it is never saved.
     Unsaved,
+    /// It lives on another silo, and the entry alone is too large for a frame
+    /// there, by the limit of the silo that keeps it. The silo that hands the
+    /// entry over tells this, without asking the other: the entry may have been
+    /// settled before.
+    Oversized,
 }

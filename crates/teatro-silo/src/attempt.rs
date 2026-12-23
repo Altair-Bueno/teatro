@@ -29,6 +29,7 @@ use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
+use crate::cluster::encode;
 use crate::context::Client;
 use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
@@ -139,6 +140,20 @@ pub(crate) const fn held(position: u64, why: Unrunnable) -> Progress {
         unsaved: None,
         held: Some(Held { position, why }),
     }
+}
+
+/// What is answered to an attempt that does not fit in a frame: a single entry
+/// is held, unless its time to live is over. Of several, one alone may still
+/// fit, so nothing is told and whoever keeps the messages tries that.
+fn oversized<B>(attempt: &Attempt<B>) -> Option<Progress> {
+    let [entry] = attempt.entries.as_slice() else {
+        return None;
+    };
+    Some(if entry.ttl == Some(Duration::ZERO) {
+        Progress::default()
+    } else {
+        held(entry.position, Unrunnable::Oversized)
+    })
 }
 
 /// Decode `attempt` into what grains of `J` take on this silo. It may begin
@@ -381,10 +396,14 @@ macro_rules! attempts {
                 for ttl in attempt.entries.iter_mut().filter_map(|entry| entry.ttl.as_mut()) {
                     *ttl = ttl.saturating_sub(waited);
                 }
-                let limit = silo.network()?.frame_limit;
-                let bytes = attempt.to_bytes().filter(|bytes| bytes.len() <= limit)?;
+                let network = silo.network()?;
+                let encoded = encode(&network.codec, &key, network.frame(silo));
+                let bytes = attempt.to_bytes().filter(|bytes| bytes.len() <= network.frame_limit);
+                let (Some(encoded), Some(bytes)) = (encoded, bytes) else {
+                    return oversized(&attempt);
+                };
                 drop(attempt);
-                delivery::attempt_encoded::<S, J>(silo, holder, key, bytes.into()).await
+                delivery::attempt_encoded::<S, J>(silo, holder, (key, encoded), bytes.into()).await
             }
 
             /// [`hand`], on a silo that runs no grains of `J` and so decodes
@@ -541,8 +560,8 @@ attempts!(
     /// same, when the store answered late or its answer was lost: a further
     /// attempt finds out, and runs only what is not settled.
     ///
-    /// The grain may live on any silo. Only that one tells that it can never
-    /// run an entry, so one that this silo cannot decode may still run there.
+    /// The grain may live on any silo. Only that one tells that it does not know
+    /// an entry, so one that this silo cannot decode may still run there.
     ///
     /// Resolves to `None` when nobody can tell: the grain could not be reached
     /// or loaded, it had left the silo that the attempt was sent to, its
@@ -556,9 +575,10 @@ attempts!(
     /// grain takes, so whoever wants to try again sooner sets a limit of their
     /// own; for that of a grain on another, for a response timeout. An attempt
     /// that takes the grain longer goes on there all the same, and a further
-    /// one tells what it settled. One for another silo has to fit in a frame,
-    /// or resolves to `None`: see [`Attempt::added`]. Dropping the future does
-    /// not stop the attempt.
+    /// one tells what it settled. One for another silo has to fit in a frame:
+    /// see [`Attempt::added`]. If it does not, a single entry is
+    /// [held](Unrunnable::Oversized), and several resolve to `None`, as fewer
+    /// of them may fit. Dropping the future does not stop the attempt.
 );
 
 attempts!(

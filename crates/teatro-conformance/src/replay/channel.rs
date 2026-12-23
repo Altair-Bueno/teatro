@@ -24,6 +24,7 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::system::Append;
+use teatro::system::Attempt;
 use teatro::system::DEFAULT_FRAME_LIMIT;
 use teatro::system::ForgetEntries;
 use teatro::system::Identify;
@@ -924,6 +925,35 @@ pub async fn stored_messages_cross_small_frames<H: Harness>(binding: H::Binding)
     drop(relief);
     books.holds(0).await;
     assert_eq!(books.told(), ((1..=30).collect(), Vec::new()));
+}
+
+/// A message that fits in no frame any more, as its silo started again with a
+/// lower limit while its grain lives on another one, is held. Once it is
+/// deleted, those behind it run.
+pub async fn a_message_too_large_for_a_frame_is_held<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let limited = |payload, terms| Terms {
+        frame_limit: Attempt::<Vec<u8>>::added(1) + payload,
+        ..terms
+    };
+    let life = books.start::<H>(limited(8, Terms::of(LEFT)));
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let _relief = books.reading.pausing().await;
+    assert_eq!(life.send(KEY, Glance(2)).await, Ok(()));
+    life.crash().await;
+    assert_eq!(books.told(), (Vec::from([1]), Vec::new()));
+
+    let other = books.start::<H>(Terms {
+        channels: 0,
+        ..Terms::joining(RIGHT)
+    });
+    assert_eq!(other.numbers(KEY).await, Ok(Vec::new()));
+    let life = books.start::<H>(limited(4, Terms::joining(NEXT)));
+    assert_eq!(books.loss().await, (Loss::Held, Some(1)));
+    assert_eq!(life.delete(KEY, 1).await, Ok(true));
+    books.holds(0).await;
+    let lost = Vec::from([(Loss::Lost, Some(1))]);
+    assert_eq!(books.told(), (Vec::from([2]), lost));
 }
 
 /// A sender hears whether its message is stored also when the log fails: the
