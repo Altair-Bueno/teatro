@@ -45,7 +45,7 @@ Senders do not wait for room in the grain's mailbox, only for the channel to sto
 
 A message beyond either comes back to its sender, and never runs. It also comes back if the channel does not answer in time, and may then still run, as with a link that does not answer.
 
-An attempt that meets a full grain waits for room on that grain's silo, for a response timeout at most, and takes no place in the queue that [backpressure.md](backpressure.md) describes for calls. There is at most one per grain and channel.
+An attempt that meets a full grain waits for room on that grain's silo, for a response timeout at most, and takes no place in the queue that [backpressure.md](backpressure.md) describes. There is at most one per grain and channel.
 
 ## Panics
 
