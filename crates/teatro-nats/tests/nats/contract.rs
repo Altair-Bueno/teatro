@@ -17,8 +17,10 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
@@ -246,7 +248,7 @@ impl DirectoryMember for Member {
         interface: Fingerprint,
         version: u16,
         eligible: Eligible<Vec<u8>>,
-        lease: Duration,
+        hosting: Hosting,
     ) -> Result<(), NoReply> {
         let eligible = match eligible {
             Eligible::AnyKey => Eligible::AnyKey,
@@ -256,7 +258,7 @@ impl DirectoryMember for Member {
             interface,
             version,
             eligible,
-            lease,
+            hosting,
         })
         .await
     }
@@ -291,7 +293,7 @@ impl DirectoryMember for Member {
         interface: Fingerprint,
         version: u16,
         key: &[u8],
-    ) -> Result<Option<Peer>, NoReply> {
+    ) -> Result<Located<Peer>, NoReply> {
         self.ask(Locate::new(interface, version, Bytes::copy_from_slice(key)))
             .await
     }
@@ -322,15 +324,17 @@ async fn lookups_spread_among_advertisers(#[future(awt)] nats: Option<Server>) {
     let mut right = cluster.open(2).await;
     let tallies = Fingerprint::from(7);
     for member in [&mut left, &mut right] {
-        let advertised = member.advertise(tallies, 1, Eligible::AnyKey, LEASE).await;
+        let advertised = member
+            .advertise(tallies, 1, Eligible::AnyKey, Hosting::Open)
+            .await;
         assert_eq!(advertised, Ok(()));
     }
     let mut seen = Vec::new();
     for _ in 0..64 {
-        seen.push(left.locate(tallies, 1, b"k").await.unwrap().unwrap());
+        seen.push(left.locate(tallies, 1, b"k").await.unwrap());
     }
     assert!(
-        seen.contains(&left.peer()) && seen.contains(&right.peer()),
+        seen.contains(&Located::At(left.peer())) && seen.contains(&Located::At(right.peer())),
         "{seen:?}"
     );
 }

@@ -24,8 +24,10 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
@@ -168,7 +170,7 @@ impl Member {
             interface: Fingerprint::from(7),
             version: 1,
             eligible: Eligible::AnyKey,
-            lease: LEASE,
+            hosting: Hosting::Open,
         })
         .await
     }
@@ -188,7 +190,7 @@ impl Member {
         .await
     }
 
-    async fn locate(&mut self, key: &'static str) -> Result<Option<Peer>, NoReply> {
+    async fn locate(&mut self, key: &'static str) -> Result<Located<Peer>, NoReply> {
         self.ask(Locate::<Bytes, Peer>::new(
             Fingerprint::from(7),
             1,

@@ -1,18 +1,25 @@
 ---
 source: crates/teatro-nats/src/directory.rs
-expression: "format!(\"advertised\\n{advertised}one withdrawn\\n{withdrawn}\")"
+expression: "format!(\"advertised\\n{advertised}one draining\\n{draining}the other withdrawn\\n{withdrawn}\")"
 ---
 advertised
 teatro.directory.advert.00000000000000ab.<session>.any
   Nats-Expected-Last-Subject-Sequence: 0
-  0102<session>01
+  0102<session>0001
 teatro.directory.advert.00000000000000ab.<session>.kff00
   Nats-Expected-Last-Subject-Sequence: 0
-  0102<session>01
-one withdrawn
-teatro.directory.advert.00000000000000ab.<session>.any
+  0102<session>0001
+one draining
+teatro.directory.advert.00000000000000ab.<session>.kff00
   Nats-Expected-Last-Subject-Sequence: 0
-  0102<session>01
+  0102<session>0001
+teatro.directory.advert.00000000000000ab.<session>.any
+  Nats-Expected-Last-Subject-Sequence: <revision>
+  0102<session>0101
+the other withdrawn
+teatro.directory.advert.00000000000000ab.<session>.any
+  Nats-Expected-Last-Subject-Sequence: <revision>
+  0102<session>0101
 teatro.directory.advert.00000000000000ab.<session>.kff00
   KV-Operation: PURGE
   Nats-TTL: 60

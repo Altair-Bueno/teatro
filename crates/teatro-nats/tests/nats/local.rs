@@ -24,6 +24,7 @@ use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::ReminderApi;
 use teatro::system::Renew;
@@ -153,8 +154,8 @@ impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Everywhere {
         &mut self,
         _: Locate<Bytes, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Peer>, NoReply>> {
-        ready(Ok(Some(self.holder.clone())))
+    ) -> impl Future<Output = Result<Located<Peer>, NoReply>> {
+        ready(Ok(Located::At(self.holder.clone())))
     }
 }
 

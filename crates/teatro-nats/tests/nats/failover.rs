@@ -17,6 +17,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::DirectoryApi;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Schedule;
 use teatro_nats::DirectoryConfig;
 use teatro_nats::Peer;
@@ -124,7 +125,7 @@ async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl F
         let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, encoded(2));
         let view = GrainId::<DirectoryApi<Bytes, Peer>>::new(());
         let asked = left.client.request(&view, locate).await.unwrap();
-        asked.reply().await.unwrap().is_some()
+        matches!(asked.reply().await.unwrap(), Located::At(_))
     };
     let nap = Nap { millis: 2_000 };
     let napping = right.client.request(&GrainId::<TallyApi>::new(1), nap);

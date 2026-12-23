@@ -1,3 +1,4 @@
+use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use core::fmt;
 use core::future::Future;
@@ -25,8 +26,10 @@ use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
@@ -44,6 +47,8 @@ use crate::ledger::DirectoryError;
 use crate::ledger::Ledger;
 use crate::ledger::Outdated;
 use crate::ledger::SessionId;
+use crate::ledger::advert_of;
+use crate::ledger::advertised;
 use crate::ledger::claim_of;
 use crate::ledger::claimed;
 use crate::ledger::signature;
@@ -80,8 +85,8 @@ struct Running {
     /// with, until a [`Renew`] is answered: until then the silo may have
     /// started, and count its own lease from, any time since.
     opening: Option<Duration>,
-    /// The advertisements made in this session.
-    adverts: BTreeSet<String>,
+    /// The advertisements made in this session, and what each says.
+    adverts: BTreeMap<String, Bytes>,
 }
 
 /// What a silo without a session remembers of those it had.
@@ -570,7 +575,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             sequence,
             renewed,
             opening,
-            adverts: BTreeSet::new(),
+            adverts: BTreeMap::new(),
         });
         Ok(Ok(()))
     }
@@ -669,7 +674,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         Err(unconfirmed("the session keeps changing".into()))
     }
 
-    /// Advertise, or withdraw with a zero lease. A silo that left gets no
+    /// Advertise, or withdraw. A silo that left gets no
     /// reply, to either, nor does one whose session expired, until a renewal
     /// starts another.
     async fn advertise(&mut self, advert: Advertise<Bytes>) -> Result<(), NoReply>
@@ -687,7 +692,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 &format!("{interface:016x}.{:016x}.{eligible}", id.0),
             )
         };
-        if advert.lease.is_zero() {
+        if advert.hosting == Hosting::Withdrawn {
             let id = self.session.running()?.id;
             let stands = self
                 .ledger
@@ -715,16 +720,16 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         }
         let session = self.session.running_mut()?;
         let subject = subject(&self.ledger, session.id);
-        if !session.adverts.contains(&subject) {
-            let mut value = advert.version.to_be_bytes().to_vec();
-            value.extend_from_slice(&signed(session.id, &self.me));
+        let drains = advert.hosting == Hosting::Draining;
+        let value = advertised(advert.version, session.id, drains, &self.me);
+        if session.adverts.get(&subject) != Some(&value) {
             let found = self.ledger.read(&subject).await.map_err(unconfirmed)?;
             self.ledger
-                .write(&subject, found.sequence, value.into(), None)
+                .write(&subject, found.sequence, value.clone(), None)
                 .await
                 .map_err(unconfirmed)?
                 .map_err(|Outdated| unconfirmed("the advertisement changed meanwhile".into()))?;
-            session.adverts.insert(subject);
+            session.adverts.insert(subject, value);
         }
         Ok(())
     }
@@ -822,7 +827,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         Err(unconfirmed("the claim keeps changing".into()))
     }
 
-    async fn locate(&self, locate: Locate<Bytes, P>) -> Result<Option<P>, NoReply>
+    async fn locate(&self, locate: Locate<Bytes, P>) -> Result<Located<P>, NoReply>
     where
         C: Decode<P>,
     {
@@ -841,22 +846,18 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .first()
             .and_then(|(_, value)| claim_of(value))
             .map(|(session, _, peer)| (session, peer));
-        let offers: Vec<(u16, SessionId, &[u8])> = offers
+        let offers: Vec<_> = offers
             .iter()
-            .filter_map(|(_, value)| {
-                let (version, value) = value.split_first_chunk::<2>()?;
-                let (session, peer) = signature(value)?;
-                Some((u16::from_be_bytes(*version), session, peer))
-            })
+            .filter_map(|(_, value)| advert_of(value))
             .collect();
         let sessions: BTreeSet<String> = offers
             .iter()
-            .map(|&(_, session, _)| session)
+            .map(|&(_, session, ..)| session)
             .chain(holder.map(|(session, _)| session))
             .map(|session| self.ledger.session(session))
             .collect();
         if sessions.is_empty() {
-            return Ok(None);
+            return Ok(Located::Nowhere);
         }
         let sessions: Vec<String> = sessions.into_iter().collect();
         let alive: BTreeSet<String> = self
@@ -869,18 +870,19 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .collect();
         let lives = |session| alive.contains(&self.ledger.session(session));
         if let Some((_, peer)) = holder.filter(|&(session, _)| lives(session)) {
-            return self.decode(peer).map(Some);
+            return self.decode(peer).map(Located::At);
         }
-        let eligible: Vec<(u16, &[u8])> = offers
+        let advertisers = offers
             .iter()
-            .filter(|&&(_, session, _)| lives(session))
-            .map(|&(version, _, peer)| (version, peer))
-            .collect();
+            .filter(|&&(_, session, ..)| lives(session))
+            .map(|&(version, _, hosting, peer)| (version, hosting, peer));
         let inputs = [locate.interface.get(), nanos(self.ledger.now())];
         let draw = self.seed.mix_bytes(Domain::Locate, &inputs, &locate.key);
-        pick_advertiser(eligible, locate.version, draw)
-            .map(|peer| self.decode(peer))
-            .transpose()
+        match pick_advertiser(advertisers, locate.version, draw) {
+            Located::At(peer) => self.decode(peer).map(Located::At),
+            Located::Draining => Ok(Located::Draining),
+            Located::Nowhere => Ok(Located::Nowhere),
+        }
     }
 }
 
@@ -959,7 +961,7 @@ duplicate! {
         C: Decode<P> + 'static,
         shared_bounds
     {
-        async fn query(&self, locate: Locate<Bytes, P>, _: &mut X) -> Result<Option<P>, NoReply> {
+        async fn query(&self, locate: Locate<Bytes, P>, _: &mut X) -> Result<Located<P>, NoReply> {
             self.within(self.locate(locate)).await
         }
     }
@@ -978,6 +980,7 @@ mod tests {
     use teatro::system::Claim;
     use teatro::system::ClaimNumber;
     use teatro::system::Eligible;
+    use teatro::system::Hosting;
     use teatro::system::Release;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
@@ -1108,31 +1111,34 @@ mod tests {
 
     /// Advertisements say which silos host an interface. A version that
     /// lays them out otherwise does not find these hosts, or reads a wrong
-    /// version, session or address for them, until the advertising silo is
-    /// replaced too.
+    /// version, session, state or address for them, until the advertising silo
+    /// is replaced too.
     #[rstest]
     #[tokio::test]
     async fn advertisements_keep_their_records(#[future(awt)] nats: Option<Nats>) {
         let Some(server) = nats else { return };
         let mut directory = directory(&server).await;
-        let advert = |eligible, lease| Advertise {
+        let advert = |eligible, hosting| Advertise {
             interface: Fingerprint::from(0xab),
             version: 0x0102,
             eligible,
-            lease,
+            hosting,
         };
         let keyed = Eligible::Key(Bytes::from_static(b"\xff\x00"));
         for eligible in [Eligible::AnyKey, keyed.clone()] {
-            let advert = advert(eligible, Duration::from_secs(30));
+            let advert = advert(eligible, Hosting::Open);
             assert_eq!(directory.advertise(advert).await, Ok(()));
         }
         let advertised = kept(&server, &directory, "advert").await;
-        let withdraw = advert(keyed, Duration::ZERO);
+        let drain = advert(Eligible::AnyKey, Hosting::Draining);
+        assert_eq!(directory.advertise(drain).await, Ok(()));
+        let draining = kept(&server, &directory, "advert").await;
+        let withdraw = advert(keyed, Hosting::Withdrawn);
         assert_eq!(directory.advertise(withdraw).await, Ok(()));
         let withdrawn = kept(&server, &directory, "advert").await;
 
         insta::assert_snapshot!(format!(
-            "advertised\n{advertised}one withdrawn\n{withdrawn}"
+            "advertised\n{advertised}one draining\n{draining}the other withdrawn\n{withdrawn}"
         ));
     }
 }

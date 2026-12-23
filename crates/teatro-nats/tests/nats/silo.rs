@@ -17,8 +17,10 @@ use teatro::system::Advertise;
 use teatro::system::ClaimNumber;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::ReminderApi;
 use teatro::system::Silos;
@@ -608,7 +610,7 @@ async fn advertised<I: GrainInterface<Key = u32>>(client: Client<Node>, me: &Pee
             .request(&GrainId::<RegistryApi>::new(me.clone()), locate)
             .await;
         match asked {
-            Ok(awaiting) => matches!(awaiting.reply().await, Ok(Some(_))),
+            Ok(awaiting) => matches!(awaiting.reply().await, Ok(Located::At(_))),
             Err(_) => false,
         }
     })
@@ -631,7 +633,7 @@ pub(crate) async fn forget(client: Client<Node>, silo: Peer, key: u32) {
         interface,
         version: 1,
         eligible: Eligible::AnyKey,
-        lease: Duration::ZERO,
+        hosting: Hosting::Withdrawn,
     };
     let withdrawn = client.request(&registry, withdraw).await.unwrap();
     withdrawn.reply().await.unwrap();

@@ -19,6 +19,7 @@ use futures_util::StreamExt as _;
 use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::system::ClaimNumber;
+use teatro::system::Hosting;
 
 use crate::config::DirectoryConfig;
 use crate::server::OPERATION;
@@ -90,8 +91,7 @@ pub(crate) struct Record {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SessionId(pub(crate) u64);
 
-/// What an advertisement or a name says: the session that made it and the
-/// address of its silo, after a version for advertisements.
+/// What a name says: the session that made it and the address of its silo.
 pub(crate) fn signed(session: SessionId, peer: &[u8]) -> Bytes {
     let mut value = session.0.to_be_bytes().to_vec();
     value.extend_from_slice(peer);
@@ -102,6 +102,28 @@ pub(crate) fn signed(session: SessionId, peer: &[u8]) -> Bytes {
 pub(crate) fn signature(value: &[u8]) -> Option<(SessionId, &[u8])> {
     let (session, peer) = value.split_first_chunk::<8>()?;
     Some((SessionId(u64::from_be_bytes(*session)), peer))
+}
+
+/// What an advertisement says: the version it is made at, the session that
+/// made it, whether its silo drains, and the address of that silo.
+pub(crate) fn advertised(version: u16, session: SessionId, drains: bool, peer: &[u8]) -> Bytes {
+    let mut value = version.to_be_bytes().to_vec();
+    value.extend_from_slice(&session.0.to_be_bytes());
+    value.push(u8::from(drains));
+    value.extend_from_slice(peer);
+    value.into()
+}
+
+/// The version, session, state and address an [`advertised`] value carries.
+pub(crate) fn advert_of(value: &[u8]) -> Option<(u16, SessionId, Hosting, &[u8])> {
+    let (version, rest) = value.split_first_chunk::<2>()?;
+    let (session, rest) = signature(rest)?;
+    let (hosting, peer) = match rest.split_first()? {
+        (0, peer) => (Hosting::Open, peer),
+        (1, peer) => (Hosting::Draining, peer),
+        _ => return None,
+    };
+    Some((u16::from_be_bytes(*version), session, hosting, peer))
 }
 
 /// What a claim says: the session that made it, its number and the address
@@ -481,16 +503,47 @@ pub(crate) fn record(sequence: u64, headers: &HeaderMap, payload: Bytes) -> Reco
 
 #[cfg(test)]
 mod tests {
+    use core::pin::pin;
     use core::time::Duration;
 
+    use async_nats::HeaderMap;
+    use async_nats::jetstream;
+    use bytes::Bytes;
+    use futures_util::future::join_all;
+    use futures_util::future::select;
+    use rstest::rstest;
     use teatro::system::ClaimNumber;
+    use teatro::system::Hosting;
+    use teatro_fixtures::Nats;
+    use teatro_fixtures::nats;
+    use teatro_tokio::Tokio;
 
+    use super::Ledger;
     use super::SessionId;
+    use super::advert_of;
+    use super::advertised;
     use super::claim_of;
     use super::claimed;
     use super::seconds;
     use super::signature;
     use super::signed;
+    use crate::DirectoryConfig;
+    use crate::timer::Timer;
+
+    /// How many records the glances of the test gather, how many it takes, and
+    /// how many writers replace the records meanwhile.
+    const SUBJECTS: usize = 200;
+    const GLANCES: usize = 100;
+    const WRITERS: usize = 8;
+
+    /// Replace each of `subjects`, one after the other, over and over.
+    async fn replacing_all(ledger: &Ledger, subjects: &[String]) {
+        for subject in subjects.iter().cycle() {
+            let value = Bytes::from_static(b"draining");
+            let replaced = ledger.append(subject, None, HeaderMap::new(), value).await;
+            assert!(matches!(replaced, Ok(Ok(_))), "{replaced:?}");
+        }
+    }
 
     #[test]
     fn signatures_read_back_what_was_signed() {
@@ -509,6 +562,17 @@ mod tests {
     }
 
     #[test]
+    fn advertisements_read_back_what_was_advertised() {
+        let session = SessionId(u64::MAX - 1);
+        for (drains, hosting) in [(false, Hosting::Open), (true, Hosting::Draining)] {
+            let value = advertised(3, session, drains, b"\0silo");
+            let read = advert_of(&value);
+            assert_eq!(read, Some((3, session, hosting, &b"\0silo"[..])));
+        }
+        assert_eq!(advert_of(b"12session.\x02silo"), None);
+    }
+
+    #[test]
     fn values_too_short_carry_no_signature() {
         assert_eq!(signature(b"1234567"), None);
         assert_eq!(claim_of(b"123456781234567"), None);
@@ -521,5 +585,38 @@ mod tests {
         assert_eq!(seconds(Duration::from_millis(1_001)), "2");
         assert_eq!(seconds(Duration::from_secs(3)), "3");
         assert_eq!(seconds(Duration::MAX), u64::MAX.to_string());
+    }
+
+    /// A record replaced while a server gathers what it holds is seen as it was
+    /// or as it is, and never left out, nor does it end the list early: a
+    /// lookup that missed an advertisement would find nobody to host a grain.
+    #[rstest]
+    #[tokio::test]
+    async fn glances_miss_no_record_replaced_meanwhile(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let ledger = Ledger::open(
+            jetstream::new(server.connect().await),
+            &DirectoryConfig::default(),
+            Timer::new(&Tokio::current().unwrap()),
+        )
+        .await
+        .unwrap();
+        let subjects: Vec<_> = (0..SUBJECTS)
+            .map(|at| ledger.under("advert", &format!("a.{at}.any")))
+            .collect();
+        for subject in &subjects {
+            let value = Bytes::from_static(b"open");
+            let stored = ledger.append(subject, None, HeaderMap::new(), value).await;
+            assert!(matches!(stored, Ok(Ok(_))), "{stored:?}");
+        }
+        let glancing = async {
+            for time in 0..GLANCES {
+                let found = ledger.glance(&[ledger.under("advert", "a.*.any")]).await;
+                let found = found.unwrap().len();
+                assert_eq!(found, SUBJECTS, "glance {time}");
+            }
+        };
+        let writers = join_all((0..WRITERS).map(|_| replacing_all(&ledger, &subjects)));
+        select(pin!(glancing), pin!(writers)).await;
     }
 }

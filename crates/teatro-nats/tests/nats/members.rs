@@ -24,8 +24,10 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
@@ -98,7 +100,7 @@ impl Member {
         .await
     }
 
-    async fn locate(&mut self, version: u16, key: &[u8]) -> Result<Option<Peer>, NoReply> {
+    async fn locate(&mut self, version: u16, key: &[u8]) -> Result<Located<Peer>, NoReply> {
         self.ask(Locate::new(
             interface(),
             version,
@@ -111,13 +113,13 @@ impl Member {
         &mut self,
         version: u16,
         eligible: Eligible<Bytes>,
-        lease: Duration,
+        hosting: Hosting,
     ) -> Result<(), NoReply> {
         self.ask(Advertise {
             interface: interface(),
             version,
             eligible,
-            lease,
+            hosting,
         })
         .await
     }
@@ -326,14 +328,14 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
     );
     loop {
         let (sent, renewed_now, _) = renewal(&mut right).await;
-        let advertised = right.advertise(1, Eligible::AnyKey, LEASE).await;
+        let advertised = right.advertise(1, Eligible::AnyKey, Hosting::Open).await;
         let (here, other) = (left.locate(1, &[key]).await, left.locate(1, b"other").await);
         if renewed_now.is_ok()
             && advertised.is_ok()
             && let (Ok(here), Ok(other)) = (here, other)
             && Instant::now() < sent + session
         {
-            assert_eq!((here, other), (Some(RIGHT), Some(RIGHT)));
+            assert_eq!((here, other), (Located::At(RIGHT), Located::At(RIGHT)));
             break;
         }
         assert!(renewed.elapsed() < Duration::from_secs(120), "never found");
@@ -407,8 +409,8 @@ async fn ended_records_are_marked_with_purges(#[future(awt)] nats: Option<Server
     let mut left = join(server.connect().await, LEFT, &settings).await;
     assert_eq!(left.claim(b"k").await, Ok(Ok(())));
     assert_eq!(left.release(b"k").await, Ok(()));
-    for lease in [LEASE, Duration::ZERO] {
-        let advertised = left.advertise(1, Eligible::AnyKey, lease).await;
+    for hosting in [Hosting::Open, Hosting::Withdrawn] {
+        let advertised = left.advertise(1, Eligible::AnyKey, hosting).await;
         assert_eq!(advertised, Ok(()));
     }
     assert_eq!(left.ask(Leave).await, Ok(()));
@@ -556,9 +558,9 @@ async fn lookups_fail_among_more_silos_than_nats_hands_out(#[future(awt)] nats: 
     let Some(server) = nats else { return };
     let mut left = join(server.connect().await, LEFT, &lasting()).await;
     let any = Eligible::AnyKey;
-    assert_eq!(left.advertise(1, any, LEASE).await, Ok(()));
+    assert_eq!(left.advertise(1, any, Hosting::Open).await, Ok(()));
     let jetstream = jetstream::new(server.connect().await);
-    for (silos, found) in [(1_023, Ok(Some(LEFT))), (1_100, Err(NoReply))] {
+    for (silos, found) in [(1_023, Ok(Located::At(LEFT))), (1_100, Err(NoReply))] {
         for silo in 0..silos {
             let subject = format!("teatro.directory.advert.0000000000000007.{silo:016x}.any");
             let stored = jetstream.publish(subject, vec![0; 11].into()).await;
