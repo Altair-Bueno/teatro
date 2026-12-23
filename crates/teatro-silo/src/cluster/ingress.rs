@@ -2000,7 +2000,7 @@ macro_rules! flavor {
                             let continuation = frame.continuation.clone();
                             let hooks = self.undelivered;
                             let draining = self.reached.get(&header.interface).map(|reached| reached.draining);
-                            let declines = receipt.awaited().is_some() && !matches!(header.kind, Kind::Call(_));
+                            let declining = receipt.awaited().filter(|_| !matches!(header.kind, Kind::Call(_)));
                             let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, hooks, receipt, attempt, held.clone())), None),
@@ -2024,10 +2024,10 @@ macro_rules! flavor {
                             if started == Some(true) {
                                 return;
                             }
-                            let declined = loss == Loss::Refused && declines;
-                            if !declined {
-                                lose(silo, hooks, header, &origin, loss);
+                            if let Some(sender) = declining.filter(|_| started.is_some()) {
+                                return decline(Sink::<S>::awaiting(sender), crate::Declined::Busy);
                             }
+                            lose(silo, hooks, header, &origin, loss);
                             let error = CallError::from(loss);
                             if let Some(receipt) = receipt {
                                 took(receipt);
@@ -2043,7 +2043,7 @@ macro_rules! flavor {
                                         answering.await;
                                     }
                                 }
-                                (Kind::Send, Some(continuation)) if !declined => {
+                                (Kind::Send, Some(continuation)) => {
                                     let none = outcome_frame::<S>(continuation, Err(error), header.trace);
                                     let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held)));
                                 }

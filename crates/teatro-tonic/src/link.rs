@@ -487,6 +487,7 @@ where
                         let fate = match declined {
                             Declined::Fenced(lapse_in) => Fate::Fenced(lapse_in),
                             Declined::Busy => Fate::Declined,
+                            Declined::Unknown => Fate::Unknown,
                         };
                         silo.settle_method(to, reply, fate, Duration::ZERO).await;
                     }

@@ -1374,6 +1374,12 @@ pub enum Declined {
     /// [fenced](teatro::system::Fate::Fenced) and sends the frame again
     /// once the claims lapsed.
     Fenced(Duration),
+    /// Nobody can tell whether the silo took it: the task that was to
+    /// deliver it ended without a word, as when the silo's executor is gone,
+    /// so it may have reached its grain or another silo. The peer learns that
+    /// its fate is [unknown](teatro::system::Fate::Unknown), and never sends
+    /// it again.
+    Unknown,
 }
 
 /// The instant a frame with `header` received now on `silo` stops being
@@ -1386,19 +1392,25 @@ fn deadline_of_frame<S: Silo>(silo: &S, header: &teatro::system::Header) -> Opti
 
 /// Whether the sender of a frame waiting on `receipt`, a `call` or not,
 /// learnt that the silo took it. When the task delivering the frame ended
-/// without telling, a one-way frame counts as declined; a call may have
-/// reached its grain, so its caller must not hear that it was refused.
+/// without telling, and nobody else says why, it may have reached its grain:
+/// nobody can tell of a one-way frame, and the caller of a call hears that
+/// from the silo itself.
 pub(crate) async fn taken<S: Silo>(
     mut receipt: ReplyReceiver<S>,
     call: bool,
 ) -> Result<(), Declined> {
-    match ChannelsOf::<S>::recv(&mut receipt).await {
-        Some(Ok(reply)) => match reply.0.downcast::<Declined>() {
-            Ok(declined) => Err(*declined),
-            Err(_taken) => Ok(()),
-        },
-        Some(Err(_)) | None if call => Ok(()),
-        Some(Err(_)) | None => Err(Declined::Busy),
+    loop {
+        match ChannelsOf::<S>::recv(&mut receipt).await {
+            Some(Ok(reply)) => {
+                return reply
+                    .0
+                    .downcast::<Declined>()
+                    .map_or(Ok(()), |declined| Err(*declined));
+            }
+            Some(Err(_)) | None if call => return Ok(()),
+            Some(Err(_)) => {}
+            None => return Err(Declined::Unknown),
+        }
     }
 }
 
@@ -1428,6 +1440,8 @@ macro_rules! links_side {
             /// the reply or the outcome of a call that it never ran, which
             /// this silo does not, so a link that lost this answer must not
             /// say so itself.
+            /// [`Declined::Unknown`] when nobody can tell whether the silo
+            /// took a frame that is no call.
             /// [`Declined::Fenced`] when the silo is fenced and
             /// claims the grain no more: the peer then sends the frame
             /// again once the silo's claims lapsed. With a duration of zero,
@@ -1445,7 +1459,9 @@ macro_rules! links_side {
                 let silo = self.silo;
                 let deadline = deadline_of_frame(silo, &frame.header);
                 let call = matches!(frame.header.kind, teatro::system::Kind::Call(_));
-                let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::ONE);
+                // One for the task that drops its receipt, and one for the
+                // ingress, which then says why.
+                let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::from_const(2));
                 let until = $flavor::until(silo, deadline);
                 let queued = $flavor::admit(silo, from, frame, sender, until);
                 async move {

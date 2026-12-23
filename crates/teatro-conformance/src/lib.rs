@@ -4807,7 +4807,7 @@ async fn kit_fate<B: Binding>(mut answer: KitAnswer<B>) -> Fate {
         Some(Ok(())) => Fate::Arrived,
         Some(Err(Declined::Busy)) => Fate::Declined,
         Some(Err(Declined::Fenced(lapse_in))) => Fate::Fenced(lapse_in),
-        None => Fate::Unknown,
+        Some(Err(Declined::Unknown)) | None => Fate::Unknown,
     }
 }
 
@@ -14440,6 +14440,7 @@ macro_rules! conformance_tests {
             outcomes_reach_pinned_grains_without_a_task,
             calls_handed_back_have_no_outcome,
             calls_without_room_for_their_task_are_refused,
+            frames_whose_task_ends_unheard_may_have_been_taken,
             calls_the_executor_has_no_room_for_are_answered_later,
             drains_return_although_the_executor_is_gone,
             drivers_queue_waiting_tasks_or_hand_them_back,

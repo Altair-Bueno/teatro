@@ -1822,6 +1822,7 @@ macro_rules! delivery {
                 Err(match declined {
                     crate::Declined::Busy => Loss::Refused,
                     crate::Declined::Fenced(_) => Loss::Fenced,
+                    crate::Declined::Unknown => Loss::Lost,
                 })
             }
 

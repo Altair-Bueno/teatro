@@ -90,6 +90,8 @@ pub(crate) enum Receipt {
     /// It is fenced, and its claims lapse this long from now: written as
     /// `fenced:` and the nanoseconds.
     Fenced(Duration),
+    /// It cannot tell whether it took the frame.
+    Unknown,
     /// It could not read the parcel.
     Unreadable,
     /// The parcel named a sender other than its subject.
@@ -110,6 +112,7 @@ impl From<Receipt> for Bytes {
                 fenced.extend_from_slice(lapse_in.as_nanos().to_string().as_bytes());
                 Self::from(fenced)
             }
+            Receipt::Unknown => Self::from_static(b"unknown"),
             Receipt::Unreadable => Self::from_static(b"unreadable"),
             Receipt::Refused => Self::from_static(b"refused"),
         }
@@ -124,6 +127,7 @@ impl From<&[u8]> for Receipt {
             b"accepted" => Self::Accepted,
             b"busy" => Self::Busy,
             b"refused" => Self::Refused,
+            b"unknown" => Self::Unknown,
             _ => bytes
                 .strip_prefix(FENCED)
                 .and_then(|nanos| core::str::from_utf8(nanos).ok()?.parse().ok())
@@ -161,6 +165,7 @@ mod tests {
             Receipt::Accepted,
             Receipt::Busy,
             Receipt::Fenced(Duration::from_nanos(1_234_567_890)),
+            Receipt::Unknown,
             Receipt::Unreadable,
             Receipt::Refused,
         ];

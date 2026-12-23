@@ -43,6 +43,7 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
@@ -73,6 +74,7 @@ use super::Role;
 use super::SpawnGate;
 use super::Steer;
 use super::Survey;
+use super::THIRD;
 use super::Tallied;
 use super::TallyApi;
 use super::TickCounters;
@@ -87,6 +89,7 @@ use super::add_one;
 use super::advertised;
 use super::ask;
 use super::calling;
+use super::claim_as;
 use super::cluster;
 use super::count;
 use super::directory;
@@ -99,6 +102,7 @@ use super::reply_to;
 use super::spawned_at_once;
 use super::steered_cluster;
 use super::tick;
+use super::tuned_cluster;
 use super::watched_with;
 
 /// How many tasks a [`Narrow`] binding queues.
@@ -504,6 +508,41 @@ pub async fn calls_without_room_for_their_task_are_refused<H: Harness>(binding: 
         answered.map(|(answer, _)| answer.frame.header.kind),
         Some(Kind::NoReply(9, CallError::Refused))
     );
+    // Any other frame is declined, and its sender tells whoever waits.
+    let send = add_one(101, Kind::Send);
+    let received = Client::new(left).receive_local(RIGHT, send).await;
+    assert_eq!(received, Err(Declined::Busy));
+}
+
+/// A frame whose task ends with the executor, while it hands the frame on to
+/// another silo, may have been taken: its sender does not hear that the silo
+/// had no room, which would tell a caller that its call never ran.
+pub async fn frames_whose_task_ends_unheard_may_have_been_taken<H: Harness>(binding: H::Binding) {
+    let (gone, mut going) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::ONE);
+    let narrow = Narrow::until(binding, async move {
+        <H::Binding as Binding>::Channels::recv(&mut going).await;
+    });
+    let (hold, mut decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (left, _right, _running) = tuned_cluster::<Narrowed<H>>(
+        narrow.clone(),
+        (Role::Host, Role::Host),
+        None,
+        ClusterConfig::default(),
+        Tuning::LOOSE,
+        None,
+        Some(hold),
+    );
+    let client = Client::new(left);
+    claim_as(client, RIGHT, 102).await;
+    let receiving = client.receive_local(THIRD, add_one(102, Kind::Send));
+    let ending = async {
+        let decide = <H::Binding as Binding>::Channels::recv(&mut decisions).await;
+        assert!(decide.is_some(), "the frame never reached its link");
+        drop(gone);
+        decide
+    };
+    let (received, _undecided) = join(receiving, ending).await;
+    assert_eq!(received, Err(Declined::Unknown));
 }
 
 /// More calls from another silo than the executor has room for at once are

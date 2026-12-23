@@ -523,6 +523,7 @@ fn declined(declined: Declined) -> Status {
     match declined {
         Declined::Busy => busy(),
         Declined::Fenced(lapse_in) => wire::fenced(lapse_in),
+        Declined::Unknown => Status::unknown("the silo cannot tell whether it took the frame"),
     }
 }
 

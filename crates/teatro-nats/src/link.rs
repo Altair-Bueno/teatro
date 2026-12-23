@@ -107,7 +107,7 @@ impl Shipment {
                 Receipt::Accepted => Fate::Arrived,
                 Receipt::Busy => Fate::Declined,
                 Receipt::Fenced(lapse_in) => Fate::Fenced(lapse_in),
-                Receipt::Unreadable | Receipt::Refused => Fate::Unknown,
+                Receipt::Unknown | Receipt::Unreadable | Receipt::Refused => Fate::Unknown,
             },
             Err(error) => match error.kind() {
                 RequestErrorKind::NoResponders => Fate::Gone,
