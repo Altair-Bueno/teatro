@@ -75,6 +75,7 @@ pub use link::Wanted;
 pub use log::Append;
 pub use log::ForgetEntries;
 pub use log::Identify;
+pub use log::Identity;
 pub use log::Line;
 pub use log::LinePage;
 pub use log::Lines;

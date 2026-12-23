@@ -24,6 +24,11 @@ use teatro_core::runtime::Fingerprint;
 /// - **No position twice.** Positions rise over the whole log, across lines,
 ///   and none is ever given out again, not even after the newest entry was
 ///   forgotten and the log opened again.
+/// - **The newest position tells what was stored.** An answer to [`Identify`]
+///   counts every [`Append`] asked for before it, whether that turn ended,
+///   failed or was dropped, and one that is not stored by then never is. So if
+///   the newest position rose over a failed [`Append`], all of its messages
+///   were stored, at the positions that end there; otherwise none were.
 /// - **One identity.** [`Identify`] answers the same [`ChannelId`] for as long
 ///   as positions go on. A log that was restored from a backup, or copied, must
 ///   be given a new one before it is used: under the old one, positions that
@@ -31,8 +36,8 @@ use teatro_core::runtime::Fingerprint;
 ///
 /// A turn may fail, or never be answered. Then nothing is known:
 ///
-/// - of an [`Append`], whether its messages were stored, though not only some
-///   of them were;
+/// - of an [`Append`], whether its messages were stored, which [`Identify`]
+///   tells;
 /// - of a [`ForgetEntries`], which of its entries are gone, so it is sent
 ///   again;
 /// - [`Identify`], [`Lines`] and [`Read`] change nothing.
@@ -70,14 +75,24 @@ pub struct Line {
     pub key: Vec<u8>,
 }
 
-/// Ask for the identity of the log, drawn at random when it was created and
-/// kept in it.
+/// Ask which log this is and how far its positions got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identify;
 
 impl Message for Identify {
     const NAME: &'static str = "_teatro.log.identify";
-    type Reply = ChannelId;
+    type Reply = Identity;
+}
+
+/// The reply to [`Identify`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// The identity of the log, drawn at random when it was created and kept
+    /// in it.
+    pub channel: ChannelId,
+    /// The highest position the log ever gave out, also if its entry was
+    /// forgotten since, or `None` if it gave out none.
+    pub newest: Option<u64>,
 }
 
 /// A message to keep until it is forgotten.

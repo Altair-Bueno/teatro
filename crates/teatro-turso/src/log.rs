@@ -20,6 +20,7 @@ use teatro::runtime::Fingerprint;
 use teatro::system::Append;
 use teatro::system::ForgetEntries;
 use teatro::system::Identify;
+use teatro::system::Identity;
 use teatro::system::Line;
 use teatro::system::LinePage;
 use teatro::system::Lines;
@@ -114,7 +115,13 @@ impl Statements {
             append: format!(
                 "INSERT INTO {table} (interface, key, message, payload, expires) VALUES "
             ),
-            identify: format!("SELECT channel FROM {identity} WHERE id = 0"),
+            // `AUTOINCREMENT` keeps the highest position of a table there,
+            // under its name as SQL reads it, which ignores case.
+            identify: format!(
+                "SELECT channel, \
+                 (SELECT seq FROM sqlite_sequence WHERE name = ?1 COLLATE NOCASE) \
+                 FROM {identity} WHERE id = 0"
+            ),
             renew: format!(
                 "UPDATE {identity} SET channel = randomblob(16) WHERE id = 0 RETURNING channel"
             ),
@@ -179,6 +186,8 @@ impl Statements {
 pub struct MessageLog {
     connection: Connection,
     statements: Statements,
+    /// The name of the table of the entries, unquoted.
+    table: String,
 }
 
 impl fmt::Debug for MessageLog {
@@ -217,6 +226,11 @@ impl MessageLog {
     ///
     /// Fails if the database refuses a connection or the tables cannot be
     /// created.
+    ///
+    /// The database must do its I/O before the call that asks for it returns,
+    /// as turso's default one does. With one that completes it later, an
+    /// [`Append`] whose turn is dropped during its commit can be found stored
+    /// after the file is opened again, though [`Identify`] did not count it.
     pub async fn new(database: &turso::Database, config: &LogConfig) -> Result<Self, turso::Error> {
         let table = quote_identifier(config.table());
         let index = quote_identifier(&format!("{}_line", config.table()));
@@ -228,6 +242,7 @@ impl MessageLog {
         Ok(Self {
             connection,
             statements: Statements::new(&table, &identity),
+            table: config.table().into(),
         })
     }
 
@@ -275,9 +290,16 @@ impl MessageLog {
             err,
         )
     )]
-    async fn identify(&mut self, Identify: Identify) -> Result<ChannelId, DatabaseError> {
-        let found = self.query_one(|s| &s.identify, ()).await?;
-        channel_of(found.as_ref())
+    async fn identify(&mut self, Identify: Identify) -> Result<Identity, DatabaseError> {
+        let table = (self.table.clone(),);
+        let found = self.query_one(|s| &s.identify, table).await?;
+        let channel = channel_of(found.as_ref())?;
+        let newest = found.map(|row| row.get_value(1)).transpose()?;
+        let newest = match newest {
+            None | Some(Value::Null) => None,
+            Some(newest) => Some(unsigned(&newest)?),
+        };
+        Ok(Identity { channel, newest })
     }
 
     /// One statement, which stores all of its rows or none, also when the turn

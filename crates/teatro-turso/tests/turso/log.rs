@@ -7,8 +7,13 @@
     reason = "test fixtures fail loudly"
 )]
 
+use core::future::Future as _;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
+use core::pin::pin;
+use core::task::Context;
+use core::task::Poll;
+use core::task::Waker;
 use core::time::Duration;
 
 use teatro::ChannelId;
@@ -21,6 +26,7 @@ use teatro::runtime::LocalDispatch;
 use teatro::system::Append;
 use teatro::system::ForgetEntries;
 use teatro::system::Identify;
+use teatro::system::Identity;
 use teatro::system::Line;
 use teatro::system::LinePage;
 use teatro::system::Lines;
@@ -141,7 +147,11 @@ async fn page(log: &mut MessageLog, after: Option<Line>, limit: usize) -> LinePa
 }
 
 async fn identity(log: &mut MessageLog) -> ChannelId {
-    ask(log, Identify).await.unwrap()
+    ask(log, Identify).await.unwrap().channel
+}
+
+async fn newest(log: &mut MessageLog) -> Option<u64> {
+    ask(log, Identify).await.unwrap().newest
 }
 
 #[tokio::test]
@@ -321,6 +331,59 @@ async fn no_position_is_used_twice_after_all_were_forgotten_and_the_file_reopene
 }
 
 #[tokio::test]
+async fn the_newest_position_outlives_its_entry_the_file_and_the_identity() {
+    let files = files();
+    let file = path(&files, "log.db");
+    let lamp = line(b"lamp");
+    let mut log = open(&file).await;
+    let Identity {
+        channel,
+        newest: at,
+    } = ask(&mut log, Identify).await.unwrap();
+    assert_eq!(at, None);
+    let messages = vec![message(&lamp, b"1"), message(&lamp, b"2")];
+    let first = append(&mut log, messages).await.unwrap();
+    assert_eq!(newest(&mut log).await, Some(first + 1));
+    append(&mut log, Vec::new()).await;
+    assert_eq!(newest(&mut log).await, Some(first + 1));
+    forget(&mut log, &lamp, 0..=u64::MAX).await;
+    assert_eq!(newest(&mut log).await, Some(first + 1));
+    drop(log);
+    let mut log = open(&file).await;
+    assert_eq!(
+        ask(&mut log, Identify).await.unwrap(),
+        Identity {
+            channel,
+            newest: Some(first + 1),
+        }
+    );
+    log.renew_identity().await.unwrap();
+    assert_eq!(newest(&mut log).await, Some(first + 1));
+}
+
+/// A turn that is over at its first poll cannot be dropped half way, so no
+/// append is stored after a later turn said it was not. The large batch makes
+/// the database checkpoint.
+#[tokio::test]
+async fn an_append_is_over_at_the_first_poll_of_its_turn() {
+    let files = files();
+    let mut log = open(&path(&files, "log.db")).await;
+    let lamp = line(b"lamp");
+    let mut at = 0;
+    for count in [1, 20_000, 1] {
+        let messages = (0..count).map(|_| message(&lamp, &[0; 100])).collect();
+        let polled =
+            pin!(ask(&mut log, Append { messages })).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(polled, Poll::Ready(Ok(Some(_)))),
+            "{count}: {polled:?}"
+        );
+        at += count;
+        assert_eq!(newest(&mut log).await, Some(at));
+    }
+}
+
+#[tokio::test]
 async fn the_identity_is_kept_in_the_file_until_it_is_renewed() {
     let files = files();
     let (one, two) = (path(&files, "one.db"), path(&files, "two.db"));
@@ -361,9 +424,11 @@ async fn two_logs_of_one_database_keep_their_own_tables() {
     let database = turso::Builder::new_local(":memory:").build().await.unwrap();
     let lamp = line(b"lamp");
     let named = |name: &'static str| LogConfig::builder().table(name).build();
-    let mut one = MessageLog::new(&database, &named("a log")).await.unwrap();
+    let mut one = MessageLog::new(&database, &named("A Log")).await.unwrap();
     let mut two = MessageLog::new(&database, &named("another")).await.unwrap();
-    append(&mut one, vec![message(&lamp, b"1")]).await;
+    let first = append(&mut one, vec![message(&lamp, b"1")]).await;
+    assert_eq!(newest(&mut one).await, first);
+    assert_eq!(newest(&mut two).await, None);
     assert_eq!(read_all(&mut two, &lamp).await, []);
     assert_eq!(read_all(&mut one, &lamp).await.len(), 1);
     assert_ne!(identity(&mut one).await, identity(&mut two).await);
@@ -381,6 +446,7 @@ async fn an_append_that_fails_half_way_stores_nothing() {
         .await
         .unwrap();
     let lamp = line(b"lamp");
+    let before = append(&mut log, vec![message(&lamp, b"0")]).await;
     let messages = vec![
         message(&lamp, b"1"),
         message(&lamp, b"2"),
@@ -388,9 +454,11 @@ async fn an_append_that_fails_half_way_stores_nothing() {
         message(&lamp, b"3"),
     ];
     assert_eq!(ask(&mut log, Append { messages }).await, Err(NoReply));
-    assert_eq!(read_all(&mut log, &lamp).await, []);
-    let first = append(&mut log, vec![message(&lamp, b"1")]).await.unwrap();
-    assert_eq!(read_all(&mut log, &lamp).await, [(first, b"1".to_vec())]);
+    assert_eq!(newest(&mut log).await, before);
+    assert_eq!(read_all(&mut log, &lamp).await.len(), 1);
+    let next = append(&mut log, vec![message(&lamp, b"1")]).await.unwrap();
+    assert_eq!(newest(&mut log).await, Some(next));
+    assert_eq!(read_all(&mut log, &lamp).await[1], (next, b"1".to_vec()));
 }
 
 /// Far more parameters than the 32766 SQLite allows a statement.
