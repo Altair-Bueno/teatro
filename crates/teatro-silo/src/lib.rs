@@ -100,6 +100,11 @@
 //!   the process stops first.
 //! - [`unsaved`](Drained::unsaved): activations that lost deferred turns,
 //!   although their callers saw them succeed. No hook hears of these either.
+//! - [`unwoken`](Drained::unwoken): grains with [timers](Reminders) that no
+//!   silo could take, as when the last one drains, whose timers are lost with a
+//!   store that ends with this silo; a store that outlives it keeps them,
+//!   unfired until something touches their reminder grain, and leaves the drain
+//!   clean.
 //!
 //! No drain covers a message that a pinned or stateless grain accepts after
 //! the drain's last look, or that such a grain sends to another silo once the
