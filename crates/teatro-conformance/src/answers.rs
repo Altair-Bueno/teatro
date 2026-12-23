@@ -8,9 +8,12 @@ use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::num::NonZeroUsize;
+use core::pin::pin;
 use core::time::Duration;
 
+use futures_util::future::Either;
 use futures_util::future::join;
+use futures_util::future::select;
 use teatro::Anywhere;
 use teatro::CallError;
 use teatro::Grain;
@@ -32,7 +35,10 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -83,6 +89,7 @@ use super::raw;
 use super::reported_to;
 use super::steered_cluster;
 use super::watched;
+use super::watched_draining;
 use super::watched_with;
 
 /// The counter of [`THIRD`] that waits for the outcomes of the scenarios.
@@ -236,6 +243,51 @@ pub async fn silos_that_decline_a_call_give_no_outcome<H: Harness>(binding: H::B
         told.push(received.frame.header.kind);
     }
     assert_eq!(told, [], "the silo that declined the call answered it too");
+}
+
+/// A drain waits for the call made with `call_into` that a link carries, and
+/// once its peer declines it, for the word that it was refused to leave for
+/// the grain that waits, on another silo.
+pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::default();
+    let gates = (None, None, None);
+    let ((left, mut right, mut third), running) =
+        watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
+    let client = Client::new(left);
+    let other = 93;
+    claim_as(client, RIGHT, other).await;
+    claim_as(client, THIRD, ASKER).await;
+    let mut from = client;
+    let sent = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+        &mut from,
+        &GrainId::new(other),
+        Get,
+        &GrainId::new(ASKER),
+        other,
+    )
+    .await;
+    assert!(sent.is_ok(), "the call was handed back");
+    let Some((_, receipt)) = <H::Binding as Binding>::Channels::recv(&mut right).await else {
+        unreachable!("the silo outlives the scenario");
+    };
+    let mut drain = pin!(running.drain(DrainConfig::default()));
+    let soon = pin!(binding.sleep(SETTLE));
+    let waits = matches!(select(drain.as_mut(), soon).await, Either::Right(_));
+    assert!(waits, "the drain did not wait for the call");
+    let declined = Err(Declined::Busy);
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, declined);
+    assert_eq!(drain.await, Drained::default());
+    let mut told = Vec::new();
+    while let Some((received, _)) = <H::Binding as Binding>::Channels::try_recv(&mut third) {
+        told.push(received.frame.header.kind);
+    }
+    assert_eq!(
+        told,
+        [Kind::NoOutcome(CallError::Refused)],
+        "what had left as the drain returned"
+    );
 }
 
 /// What a fenced silo hands on to the silo that took the grain over, over a

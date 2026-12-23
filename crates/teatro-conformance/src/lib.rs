@@ -14463,6 +14463,7 @@ macro_rules! conformance_tests {
             outcomes_of_calls_given_up_come_once,
             grains_hear_what_became_of_calls_their_peer_did_not_take,
             silos_that_decline_a_call_give_no_outcome,
+            drains_wait_for_the_outcome_of_a_call_a_peer_declines,
             leftovers_their_link_never_confirmed_are_lost,
             expired_calls_are_refused_by_every_kind_of_grain,
         );
