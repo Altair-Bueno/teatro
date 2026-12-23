@@ -1919,8 +1919,9 @@ mod tests {
     }
 
     /// The presence key is how silos learn who joined and left, and how a
-    /// restarted silo finds its earlier run. A version with another key
-    /// neither hears of these silos nor revokes the earlier run's lease, so
+    /// restarted silo with a name finds its earlier run; one without a name
+    /// is known by its address and revokes nothing. A version with another
+    /// key neither hears of these silos nor revokes a named run's lease, so
     /// that run's claims stand until the lease ends; one with another value
     /// reads a wrong lease or address.
     #[rstest]
