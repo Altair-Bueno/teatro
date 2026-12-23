@@ -327,7 +327,7 @@ where
 ///
 /// An overflow of the stack is not held back like that. A type that contains
 /// itself recurses as deep as the bytes say under a codec without a limit on
-/// depth, such as [`Postcard`](teatro::runtime::Postcard), and that aborts
+/// depth, such as teatro's `Postcard` (feature `postcard`), and that aborts
 /// the process: one frame from a peer outside the domain ends the border.
 /// Such a type must bound its own depth while it is deserialized, or be
 /// exported with a codec that has a limit, such as one over `serde_json`,
