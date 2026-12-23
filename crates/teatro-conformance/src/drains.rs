@@ -1097,7 +1097,7 @@ pub async fn drains_past_their_window_keep_the_claims_of_running_turns<H: Harnes
 /// Another silo gets the grain of a turn that outlasted a drain once the
 /// drained silo's claims lapsed, and a caller there waits for that. The turn
 /// gets no reply when it ends after that, as the grain's next activation does
-/// not know of it.
+/// not know of it. Draining the silo again then ends cleanly.
 pub async fn grains_whose_turn_outlasts_a_drain_move_once_their_claim_lapsed<H: Harness>(
     binding: H::Binding,
 ) {
@@ -1116,6 +1116,7 @@ pub async fn grains_whose_turn_outlasts_a_drain_move_once_their_claim_lapsed<H: 
     let (counted, ended) = join(count(left, HELD), ending).await;
     assert_eq!(ended, Err(CallError::NoReply));
     assert_eq!(counted, Ok(1));
+    drain_fully(&running).await;
 }
 
 /// A directory that stops answering once a drain withdrew what its silo
@@ -1152,24 +1153,23 @@ pub async fn drains_past_their_window_fence_without_their_directory<H: Harness>(
     assert_eq!(reply(held).await, Err(CallError::NoReply));
 }
 
-/// A silo drained again, after a drain that a turn outlasted, waits for that
-/// turn, and its grain is free once the turn ended.
+/// A silo drained again while a turn runs that outlasted its last drain waits
+/// for that turn, and still keeps the claim of its grain when the turn
+/// outlasts this drain as well.
 pub async fn drains_after_one_that_a_turn_outlasted_wait_for_it<H: Harness>(binding: H::Binding) {
     let (lease, renew_every) = LONG_LEASE;
-    let ((left, silo, running), (mut entering, release)) =
-        leased_cluster::<H>(&binding, lease, renew_every).await;
+    let ((left, silo, running), _gate) = leased_cluster::<H>(&binding, lease, renew_every).await;
     let (left, right) = (Client::new(left), Client::new(silo));
-    let _held = held_turn(&binding, right, &mut entering).await;
-    let drained = running.drain(OUTLASTED).await;
-    assert!(drained.cut_short, "the drain ended {drained:?}");
-    let mut again = pin!(running.drain(DrainConfig::default()));
-    let early = select(&mut again, ready(())).await;
-    assert!(
-        matches!(early, Either::Right(_)),
-        "the drain did not wait for the turn"
-    );
-    drop(release);
-    let drained = again.await;
-    assert!(drained.is_clean(), "the drain ended {drained:?}");
-    super::let_go(&binding, left, HELD).await;
+    let busy = Busy { duration: lease };
+    let grain = GrainId::<CounterApi>::new(HELD);
+    assert!(right.post_local(&grain, busy).await.is_ok());
+    for time in 1..=2 {
+        let drained = running.drain(OUTLASTED).await;
+        assert!(drained.cut_short, "drain {time} ended {drained:?}");
+        assert_eq!(
+            claims_as(left, LEFT, HELD).await,
+            Ok(Err(Claimed(RIGHT))),
+            "another silo may claim the grain after drain {time}"
+        );
+    }
 }

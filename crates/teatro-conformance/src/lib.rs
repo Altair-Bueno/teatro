@@ -10232,10 +10232,11 @@ pub async fn drains_past_their_window_still_leave_the_directory<H: Harness>(bind
     );
 }
 
-/// A drain of a silo that runs no activation returns at its window while the
+/// A drain of a silo that runs no turn returns at its window while the
 /// directory does not answer, not once the drained silo gave up ending its
 /// lease; and once the directory answers again, the drained silo leaves
-/// it well before that lease runs out.
+/// it well before that lease runs out. That frees the claim of a grain that
+/// retired meanwhile, whose release the directory never took.
 pub async fn drains_during_a_directory_outage_leave_once_it_answers<H: Harness>(
     binding: H::Binding,
 ) {
@@ -10243,20 +10244,22 @@ pub async fn drains_during_a_directory_outage_leave_once_it_answers<H: Harness>(
         .lease(OUTAGE_LEASE)
         .renew_every(OUTAGE_LEASE / 10)
         .build();
-    let (left, _right, running) =
+    let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let left = Client::new(left);
+    let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
     let key = 59;
+    let window = RETIRING * 2;
+    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
     assert_eq!(directory(left, Outage(true)).await, Ok(()));
     let started = binding.now();
     let _cut_short_or_not = running
-        .drain(DrainConfig::builder().window(Some(RETIRING)).build())
+        .drain(DrainConfig::builder().window(Some(window)).build())
         .await;
     let took = binding.now().saturating_sub(started);
     assert_eq!(directory(left, Outage(false)).await, Ok(()));
     assert!(
-        took < RETIRING + OUTAGE_LEASE / 2,
+        took < window + OUTAGE_LEASE / 2,
         "the drain took {took:?}, past its window"
     );
     let interface = Fingerprint::interface::<CounterApi>();
@@ -10271,7 +10274,7 @@ pub async fn drains_during_a_directory_outage_leave_once_it_answers<H: Harness>(
         directory(left, Leases).await,
         directory(left, Locate::new(interface, 1, counter_key(key))).await,
     );
-    assert_eq!(ask::<_, CounterApi, _>(left, key, Add(4)).await, Ok(4));
+    assert!(settles_at(&binding, left, key, 4).await);
 }
 
 /// A silo that could not renew its lease for a whole lease retires its
