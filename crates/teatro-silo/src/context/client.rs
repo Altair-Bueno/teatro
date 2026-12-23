@@ -1,0 +1,405 @@
+//! The sending methods of [`Client`].
+
+use core::future::Future;
+use core::hash::Hash;
+use core::time::Duration;
+
+use teatro::CallError;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::Receives;
+use teatro::Undelivered;
+use teatro::runtime::DecodeMail;
+use teatro::runtime::Encode;
+use teatro::system::LinkApi;
+
+use crate::activator::ActivatorApi;
+use crate::binding::Binding;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
+use crate::binding::Route;
+use crate::binding::SendChannels;
+use crate::binding::Silo;
+use crate::cluster::Awaits;
+use crate::cluster::BufferOf;
+use crate::cluster::CallsApi;
+use crate::cluster::CodecOf;
+use crate::cluster::PeerOf;
+use crate::cluster::Sends;
+use crate::context::Awaiting;
+use crate::context::Client;
+use crate::context::deadline_of;
+use crate::delivery::local;
+use crate::delivery::shared;
+use crate::flavor::SharedRoute;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
+use crate::host::Mail;
+use crate::host::Mailbox;
+use crate::host::ReplyReceiver;
+use crate::host::ReplySender;
+use crate::host::Resolution;
+use crate::host::Resolver;
+use crate::host::Sink;
+
+/// Queue `msg` with `sink` for the grain `key` of `J`, only if it lives on
+/// this silo, waiting while its mailbox is full and `deadline` allows.
+macro_rules! to_this_silo {
+    ($flavor:ident, $grains:ty, $silo:ident, $key:ident, $msg:ident, $sink:expr, $deadline:ident) => {
+        $flavor::deliver::<$grains, S, _>(
+            $silo,
+            $key,
+            ($msg, $sink),
+            $deadline,
+            |key, (msg, sink)| Envelope::message(key, msg, sink, $deadline),
+        )
+        .await
+        .map_err(|(msg, _sink)| Undelivered::new(msg, CallError::Refused))
+    };
+}
+
+impl<S: Silo> Client<S> {
+    /// Send `msg` one way to `to`, waiting while its mailbox is full, as a
+    /// future that stays on the current thread.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it: no grain serves `to`
+    /// here, or its mailbox closed or stayed full until the response
+    /// timeout; and when the link to another silo never confirmed taking
+    /// it, although `msg` may then still arrive, which
+    /// [`Undelivered::error`] tells.
+    pub fn post_local<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + use<S, J, M>
+    where
+        S: Route<J>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
+        M: Message,
+    {
+        local::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
+    }
+
+    /// Queue an already built request for `to`, waiting while its mailbox
+    /// is full, as a future that stays on the current thread.
+    ///
+    /// # Errors
+    ///
+    /// Hands `request` back when the silo cannot take it.
+    pub fn deliver_local<J>(
+        &self,
+        to: &GrainId<J>,
+        request: J::Request,
+    ) -> impl Future<Output = Result<(), J::Request>> + use<S, J>
+    where
+        S: Route<J>,
+        J: GrainInterface<Key: Hash>,
+    {
+        local::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
+    }
+
+    /// [`deliver_local`](Self::deliver_local), for a call: hand `msg` to `to`
+    /// only if the grain lives on this silo, and never to another one. One
+    /// response timeout from when the future is first polled covers the wait
+    /// for room and the reply.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it, as when another silo
+    /// holds the grain: the call never runs.
+    pub fn deliver_call_local<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + use<S, J, M>
+    where
+        S: Route<J>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Awaits<S, J, M>>,
+        M: Message<Reply: Send>,
+    {
+        let (silo, key) = (self.silo, to.key().clone());
+        async move {
+            let (sink, awaiting, deadline) = calling::<S, J, M>(silo);
+            to_this_silo!(local, J, silo, key, msg, sink, deadline)?;
+            Ok(awaiting)
+        }
+    }
+
+    /// [`deliver_call_local`](Self::deliver_call_local), one way: it too
+    /// reaches only a grain on this silo. `msg` expires after its
+    /// [`TTL`](Message::TTL), which also bounds the wait for room.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it, as when another silo
+    /// holds the grain.
+    pub fn deliver_post_local<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + use<S, J, M>
+    where
+        S: Route<J>,
+        J: Receives<M> + GrainInterface<Key: Hash>,
+        M: Message,
+    {
+        let (silo, key) = (self.silo, to.key().clone());
+        async move {
+            let deadline = deadline_of::<S, M>(silo, None);
+            to_this_silo!(local, J, silo, key, msg, Sink::ignore(), deadline)
+        }
+    }
+
+    /// [`deliver_local`](Self::deliver_local), for a request already in
+    /// what grains of `J` take on this silo, such as a message of another
+    /// interface the grain implements.
+    ///
+    /// # Errors
+    ///
+    /// Hands `request` back when the silo cannot take it.
+    pub fn deliver_mail_local<J>(
+        &self,
+        to: &GrainId<J>,
+        request: Mail<J, S>,
+    ) -> impl Future<Output = Result<(), Mail<J, S>>> + use<S, J>
+    where
+        S: Route<J>,
+        J: GrainInterface<Key: Hash>,
+    {
+        local::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
+    }
+
+    /// Call `to` with `msg`, also reaching capabilities and other interfaces
+    /// grains cannot message directly, waiting while its mailbox is full, as
+    /// a future that stays on the current thread. The call is made when the
+    /// future is first polled, and from then on one response timeout covers
+    /// that wait and the reply.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it: the call never runs.
+    /// One that may have left resolves to [`CallError::NoReply`] instead.
+    pub fn request_local<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + use<S, J, M>
+    where
+        S: Route<J>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
+        M: Message<Reply: Send>,
+    {
+        local::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
+    }
+
+    /// [`post_local`](Self::post_local), as a future that moves between
+    /// threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it.
+    pub fn post<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send + use<S, J, M>
+    where
+        J: Receives<M>,
+        M: Message + Send,
+        S: SharedRoute<J>,
+        J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M>>,
+    {
+        shared::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
+    }
+
+    /// [`deliver_local`](Self::deliver_local), as a future that moves
+    /// between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `request` back when the silo cannot take it.
+    pub fn deliver<J>(
+        &self,
+        to: &GrainId<J>,
+        request: J::Request,
+    ) -> impl Future<Output = Result<(), J::Request>> + Send + use<S, J>
+    where
+        J::Request: Send,
+        S: SharedRoute<J>,
+        J: GrainInterface<Key: Hash + Send>,
+    {
+        shared::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
+    }
+
+    /// [`deliver_call_local`](Self::deliver_call_local), as a future that
+    /// moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it.
+    pub fn deliver_call<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + Send + use<S, J, M>
+    where
+        J: Receives<M>,
+        M: Message<Reply: Send> + Send,
+        S: SharedRoute<J>,
+        J: GrainInterface<Key: Hash + Send, Placement: Awaits<S, J, M>>,
+    {
+        let (silo, key) = (self.silo, to.key().clone());
+        async move {
+            let (sink, awaiting, deadline) = calling::<S, J, M>(silo);
+            to_this_silo!(shared, J, silo, key, msg, sink, deadline)?;
+            Ok(awaiting)
+        }
+    }
+
+    /// [`deliver_post_local`](Self::deliver_post_local), as a future that
+    /// moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it.
+    pub fn deliver_post<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send + use<S, J, M>
+    where
+        J: Receives<M>,
+        M: Message + Send,
+        S: SharedRoute<J>,
+        J: GrainInterface<Key: Hash + Send>,
+    {
+        let (silo, key) = (self.silo, to.key().clone());
+        async move {
+            let deadline = deadline_of::<S, M>(silo, None);
+            to_this_silo!(shared, J, silo, key, msg, Sink::ignore(), deadline)
+        }
+    }
+
+    /// [`deliver_mail_local`](Self::deliver_mail_local), as a future that
+    /// moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `request` back when the silo cannot take it.
+    pub fn deliver_mail<J>(
+        &self,
+        to: &GrainId<J>,
+        request: Mail<J, S>,
+    ) -> impl Future<Output = Result<(), Mail<J, S>>> + Send + use<S, J>
+    where
+        S: SharedRoute<J>,
+        J: GrainInterface<Key: Hash + Send>,
+    {
+        shared::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
+    }
+
+    /// [`request_local`](Self::request_local), as a future that moves
+    /// between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it.
+    pub fn request<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + Send + use<S, J, M>
+    where
+        J: Receives<M>,
+        M: Message<Reply: Send> + Send,
+        ReplyReceiver<S>: Send,
+        S: Route<J> + Sync,
+        J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
+        ChannelsOf<S>: SendChannels,
+        Envelope<J, S, Mail<J, S>>: Send,
+        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Mailbox<J, S, Mail<J, S>>: Send,
+        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Resolution<J, S, Mail<J, S>>: Send,
+        Resolver<J, S, Mail<J, S>>: Send,
+        <S::Binding as Binding>::Sleep: Send,
+        ReplySender<S>: Send,
+        Mailbox<CallsApi<S>, S>: Send,
+        Envelope<CallsApi<S>, S>: Send,
+        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    {
+        shared::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
+    }
+
+    /// Deliver message `M`, stored encoded as `payload`, to `to`. A silo
+    /// routing `J` to a grain that implements other interfaces too decodes it
+    /// into what the grain takes, so `M` may belong to any of them; the silo
+    /// that holds the grain receives it as stored. Resolves once the grain
+    /// answered, as a future that stays on the current thread.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Refused`] when this silo's route of `J` does not decode
+    /// `M`, or it reached no grain and never will. [`CallError::NoReply`]
+    /// when the turn failed, the response timeout elapsed first, or nobody
+    /// knows whether it reached the grain.
+    pub fn request_encoded_local<J, M>(
+        &self,
+        to: &GrainId<J>,
+        payload: BufferOf<S>,
+    ) -> impl Future<Output = Result<(), CallError>> + use<S, J, M>
+    where
+        S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
+        J: GrainInterface<Key: Hash>,
+        M: Message,
+        CodecOf<S>: Encode<J::Key>,
+    {
+        let called = local::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
+        async move { called.await?.answered().await }
+    }
+
+    /// [`request_encoded_local`](Self::request_encoded_local), as a future
+    /// that moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`request_encoded_local`](Self::request_encoded_local).
+    pub fn request_encoded<J, M>(
+        &self,
+        to: &GrainId<J>,
+        payload: BufferOf<S>,
+    ) -> impl Future<Output = Result<(), CallError>> + Send + use<S, J, M>
+    where
+        S: SharedRoute<J, Implements: DecodeMail<CodecOf<S>>>,
+        J: GrainInterface<Key: Hash + Send>,
+        M: Message,
+        CodecOf<S>: Encode<J::Key>,
+    {
+        let called = shared::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
+        async move { called.await?.answered().await }
+    }
+}
+
+/// Where the outcome of a call of `J` with `M` made now goes, its reply to
+/// await, and the instant the call expires, if it does.
+fn calling<S, J, M>(silo: &'static S) -> (Sink<S>, Awaiting<S, M::Reply>, Option<Duration>)
+where
+    S: Silo,
+    J: GrainInterface<Placement: Awaits<S, J, M>>,
+    M: Message<Reply: Send>,
+{
+    let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let ends = local::until(silo, None);
+    let sink = Sink::calling(sender, crate::cluster::decoder::<S, J, M>(), ends);
+    let awaiting = Awaiting::ending(silo, receiver, ends);
+    (sink, awaiting, deadline_of::<S, M>(silo, None))
+}
+
+/// A request nobody awaits the outcome of.
+fn ignored<I: GrainInterface, S: Silo>(key: I::Key, request: I::Request) -> Envelope<I, S> {
+    Envelope::request(key, request, None)
+}
