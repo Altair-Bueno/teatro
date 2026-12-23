@@ -113,12 +113,8 @@
 //! may be lost without the drain knowing. Where no other silo can stand in,
 //! senders see more than a pause: a standalone silo hands messages back, and
 //! senders to grains that cannot leave their silo wait until their deadline.
-//! Where no other silo hosts the grain, a one-way message taken in for a
-//! retiring activation is given up, at the latest a response timeout after
-//! that activation ended: [`Silo::undelivered`] hears of it, but the drain may
-//! still return clean. And a message that a link took and could not deliver,
-//! with nobody having told of a drain, may fail before its deadline once the
-//! drained silo left.
+//! And a message that a link took and could not deliver, with nobody having
+//! told of a drain, may fail before its deadline once the drained silo left.
 //!
 //! A [fence](Fencer::fence) does as much as it can: queued messages go to the
 //! grain's next activation, but one may fail at its deadline or the response

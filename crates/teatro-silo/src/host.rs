@@ -1045,7 +1045,10 @@ pub struct Drained {
     /// when one-way messages, or outcomes of a
     /// [`CallInto`](teatro::CallInto), were still on their way to other silos.
     /// Also when the silo gave up, since the drain began, such an outcome
-    /// that a task of it carried, as no grain here took it in time.
+    /// that a task of it carried, as no grain here took it in time. And when
+    /// the drain gave up a message it had taken in for a retiring grain, one
+    /// way or a call, whatever its deadline: no other silo took it in time, as
+    /// when none hosts the grain, or its link never told whether it did.
     ///
     /// Activations of virtual grains may still run then, which this does not
     /// tell apart: their silo is fenced and keeps their claims until its lease
@@ -1158,7 +1161,9 @@ impl<S: Silo> Running<S> {
     ///
     /// Resolves once every such activation ended, every message taken in
     /// for them was handed to the link of the silo holding the grain next,
-    /// or given up, every activation that had ended before, as when its
+    /// or given up, at the latest a response timeout after its activation
+    /// ended or the message before it left, which has the drain
+    /// [cut short](Drained::cut_short), every activation that had ended before, as when its
     /// store refused a save or the silo was fenced, was done handing on or
     /// giving up the requests it never ran, no sender waits for the directory
     /// to say where a grain lives, and every request that the silo's ingress
