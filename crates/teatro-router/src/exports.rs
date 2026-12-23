@@ -139,7 +139,8 @@ pub enum Refusal {
     /// or no authorisation plug answered.
     Denied,
     /// The session closed, as when its credentials expired without a
-    /// refresh.
+    /// refresh. Or it has to [authenticate again](crate::reauthenticate) and
+    /// the frame brought no credentials.
     Closed,
     /// A capacity of the router was reached.
     Busy,

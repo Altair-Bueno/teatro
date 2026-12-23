@@ -23,6 +23,7 @@ use teatro_router::Grant;
 use teatro_router::GrantTable;
 use teatro_router::GrantsFromSubject;
 use teatro_router::KeyRule;
+use teatro_router::Reauthenticate;
 use teatro_router::Refused;
 use teatro_router::RouterConfig;
 use teatro_router::TokenAuthenticator;
@@ -31,6 +32,7 @@ use teatro_router::TokenKey;
 use teatro_router::http::HttpConfig;
 use teatro_router::http::REFRESHES;
 use teatro_router::http::front;
+use teatro_router::reauthenticate;
 use teatro_silo::Capacity;
 use teatro_silo::DrainConfig;
 use teatro_silo::HostConfig;
@@ -590,4 +592,45 @@ async fn a_refresh_of_a_session_the_border_dropped_narrows_nothing() {
         border.seen(),
         [(7, Add::NAME), (7, Get::NAME), (7, Add::NAME)]
     );
+}
+
+/// The narrower token goes on, and the one it replaced never wins back what
+/// it grants, although it did not expire.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_token_ends_when_sessions_authenticate_again() {
+    let every = Duration::from_secs(20);
+    let router = RouterConfig::builder()
+        .reauthenticate_every(Some(every))
+        .build();
+    for told in [true, false] {
+        let (mut border, http) = border(router);
+        let wide = token("alice", "counter:add counter:read", 60);
+        let narrow = token("alice", "counter:read", 60);
+        assert_eq!(call(&http, 7, &Add { n: 1 }, &wide).await, ok(1));
+        let refresh = request("call", 7, &Get, Some(&narrow), Some(&wide));
+        assert_eq!(send(&http, refresh).await, ok(1));
+        if told {
+            let done = reauthenticate(border.silo, &router, Reauthenticate::Everyone).await;
+            assert_eq!(done, Ok(()));
+        } else {
+            tokio::time::advance(every).await;
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                call(&http, 7, &Add { n: 1 }, &wide).await,
+                status(StatusCode::UNAUTHORIZED),
+                "the replaced token was served, told: {told}"
+            );
+            assert_eq!(call(&http, 7, &Get, &narrow).await, ok(1));
+        }
+        assert_eq!(
+            border.seen(),
+            [
+                (7, Add::NAME),
+                (7, Get::NAME),
+                (7, Get::NAME),
+                (7, Get::NAME)
+            ]
+        );
+    }
 }

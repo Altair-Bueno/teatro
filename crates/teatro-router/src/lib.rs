@@ -17,8 +17,9 @@
 //!
 //! - **Authentication** turns the credentials into a [`Subject`]: an opaque
 //!   [`Identity`], [`Attributes`], and the [`Grant`]s the credential carries,
-//!   if any. The [`AuthenticateApi`] plug does it once per session and once per
-//!   refresh, never per message.
+//!   if any. The [`AuthenticateApi`] plug does it once per session, once per
+//!   refresh and once per [`RouterConfig::reauthenticate_every`], never per
+//!   message.
 //! - **Authorisation** decides what the subject may do. The [`AuthorizeApi`]
 //!   plug is asked the first time a session uses a message, and its
 //!   [`Decision`] is kept for the session; the [`KeyRule`] of a permit is
@@ -46,6 +47,12 @@
 //!   the session closes: what it admitted is still answered, nothing new is
 //!   admitted. A refresh replaces the subject and drops the session's
 //!   decisions, so narrower grants take effect at once.
+//! - **Revocation.** An operator who takes a peer's rights away in what the
+//!   plugs read then calls [`reauthenticate`] on each border silo. Once that
+//!   returned, the peer's sessions admit nothing before the plug accepted their
+//!   credentials again, with the rights the peer has now.
+//!   [`RouterConfig::reauthenticate_every`] does the same in time when nobody
+//!   calls it.
 //! - **Draining.** A drain of the border silo waits for the answers to what the
 //!   sessions took before they heard of it. From then on they refuse new
 //!   messages: see [`pin_sessions`].
@@ -192,12 +199,14 @@ pub use session::Border;
 pub use session::Close;
 pub use session::Inbound;
 pub use session::OutsideFrame;
+pub use session::Reauthenticate;
 pub use session::Refresh;
 pub use session::Report;
 pub use session::Reported;
 pub use session::SessionKey;
 pub use session::SessionsApi;
 pub use session::pin_sessions;
+pub use session::reauthenticate;
 pub use session::shard_of;
 #[cfg(feature = "token")]
 pub use token::ClaimAttribute;

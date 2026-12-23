@@ -73,7 +73,8 @@ pub struct Context {
     pub scheme: Scheme,
     /// Whether the transport verified the peer's credentials.
     pub transport_verified: bool,
-    /// How many times the session's subject was replaced by a refresh.
+    /// How many times the session's subject was replaced, by a refresh or by
+    /// [authenticating again](crate::reauthenticate).
     pub epoch: u64,
 }
 
@@ -118,7 +119,8 @@ impl KeyRule {
 /// How long the core may keep a [`Decision`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cache {
-    /// For as long as the session keeps its subject: a refresh drops it.
+    /// For as long as the session keeps its subject: a refresh drops it, and
+    /// so does [authenticating again](crate::reauthenticate).
     Session,
     /// Not at all: the plug is asked about every message, with its key.
     /// The core accepts this only when
@@ -227,8 +229,9 @@ impl Grant {
 /// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout) has
 /// denied.
 ///
-/// The router also stops waiting when the session closes, or a refresh drops
-/// its decisions and asks again. Nothing tells the plug that nobody waits any
+/// The router also stops waiting when the session closes, or when a refresh or
+/// [authenticating again](crate::reauthenticate) drops its decisions, and asks
+/// again. Nothing tells the plug that nobody waits any
 /// more: it has to bound its own work, as an
 /// [`AuthenticateApi`](crate::AuthenticateApi) does. A query it already took
 /// runs to its end. A

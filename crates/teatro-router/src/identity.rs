@@ -118,7 +118,12 @@ pub struct Subject {
 pub struct Refused;
 
 /// Establishes who a peer is from the [`Credentials`] its border binding
-/// hands over, once per session and once per refresh, never per message.
+/// hands over: once per session, once per refresh, and again whenever a session
+/// [has to](crate::RouterConfig::reauthenticate_every), never per message.
+///
+/// What it answers then decides whether a peer goes on: its new attributes
+/// and grants replace the old ones, and a peer it refuses is cut off. So a
+/// plug that can take a peer's rights away looks them up for each question.
 ///
 /// The router asks the grain this interface routes to on the border silo:
 /// a `TokenAuthenticator` (feature `token`), a `CertificateAuthenticator`
@@ -132,7 +137,8 @@ pub struct Refused;
 /// tells the plug: a query it already took runs to its end, and one still in
 /// its mailbox runs when its turn comes, for an answer nobody reads. As a
 /// pinned grain runs its queries alongside each other, more of them may be
-/// running than [`RouterConfig::authenticating_per_shard`] admits. A plug
+/// running than [`RouterConfig::authenticating_per_shard`] admits, which does
+/// not count open sessions that authenticate again either. A plug
 /// that asks another service therefore needs a timeout of its own, and a
 /// limit on how many requests it has open. A
 /// [drain](teatro_silo::Running::drain) of the border silo waits for such a

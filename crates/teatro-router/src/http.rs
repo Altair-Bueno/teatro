@@ -129,15 +129,21 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 ///
 /// The header is a service to honest clients, not a way to enforce
 /// narrower grants: a client that leaves it out keeps what the earlier
-/// token grants until that token expires. The router cannot revoke a token
-/// before then, so issue short-lived ones where that matters.
+/// token grants. To take that away before the token expires, have the
+/// authentication plug refuse the token, as `TokenAuthenticator` tells, and
+/// call [`reauthenticate`](crate::reauthenticate).
+///
+/// A replaced token is served, with the narrower grants, only until its
+/// session has to authenticate again, at the latest after
+/// [`RouterConfig::reauthenticate_every`]. From then on it answers `401`, so a
+/// client goes on with the new token.
 ///
 /// What else it answers:
 ///
 /// | Status | When |
 /// |---|---|
 /// | `400 Bad Request` | the key is not hexadecimal, or the key or payload does not decode |
-/// | `401 Unauthorized` | no bearer token, a token refused, or a session that closed when its token expired |
+/// | `401 Unauthorized` | no bearer token, a token refused, or a session that closed, as when its token expired or was replaced |
 /// | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
 /// | `425 Too Early` | the request came in TLS early data, as its `Early-Data` header says |
 /// | `502 Bad Gateway` | the message may have run: the turn of a call failed, the response timeout passed, or nobody knows whether the message, a one-way one included, reached the grain |

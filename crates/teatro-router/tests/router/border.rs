@@ -56,7 +56,7 @@ pub(crate) fn border(router: RouterConfig) -> Started {
 }
 
 /// A border whose authenticator the test answers for.
-fn steered(router: RouterConfig) -> (Started, mpsc::UnboundedReceiver<Asked>) {
+pub(crate) fn steered(router: RouterConfig) -> (Started, mpsc::UnboundedReceiver<Asked>) {
     let (asked, questions) = mpsc::unbounded_channel();
     let border = start(router, |boot| {
         (
@@ -81,7 +81,7 @@ fn crowded(places: usize) -> RouterConfig {
         .build()
 }
 
-fn refused(refusal: Refusal) -> Answer {
+pub(crate) fn refused(refusal: Refusal) -> Answer {
     Answer::Refused(refusal)
 }
 
@@ -1026,7 +1026,7 @@ async fn authenticated_sessions_go_on_while_no_other_can_authenticate() {
 
 /// Wait until the runtime runs `count` tasks, without letting time pass,
 /// and hand back how many it runs.
-async fn until_tasks(count: usize) -> usize {
+pub(crate) async fn until_tasks(count: usize) -> usize {
     let runtime = tokio::runtime::Handle::current().metrics();
     for _ in 0..1000 {
         if runtime.num_alive_tasks() == count {
@@ -1067,7 +1067,7 @@ async fn a_session_that_leaves_ends_its_authentication() {
 }
 
 /// How many tasks the runtime runs now.
-fn tasks() -> usize {
+pub(crate) fn tasks() -> usize {
     tokio::runtime::Handle::current()
         .metrics()
         .num_alive_tasks()

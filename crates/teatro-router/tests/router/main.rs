@@ -19,4 +19,5 @@ mod grpc;
 mod http;
 mod plugs;
 mod reports;
+mod revoke;
 mod silo;

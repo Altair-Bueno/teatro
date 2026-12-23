@@ -16,6 +16,7 @@ use hashbrown::HashMap;
 use hashbrown::HashSet;
 use hashbrown::hash_map::Entry;
 use teatro::Activation as _;
+use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
@@ -59,6 +60,7 @@ use crate::exports::Use;
 use crate::identity::Authenticate;
 use crate::identity::AuthenticateApi;
 use crate::identity::Credentials;
+use crate::identity::Identity;
 use crate::identity::Scheme;
 use crate::identity::Subject;
 
@@ -112,6 +114,9 @@ pub trait SessionsApi<K: Channels> {
     fn close(_: Close);
     #[accepts]
     #[local]
+    fn reauthenticate(_: Reauthenticate);
+    #[accepts]
+    #[local]
     fn reported(_: Reported);
 }
 
@@ -126,8 +131,10 @@ pub trait SessionsApi<K: Channels> {
 pub struct Inbound<K: Channels> {
     /// The session the frame belongs to.
     pub session: SessionKey,
-    /// What the peer presented, to open the session if it is not open. A
-    /// frame whose credentials are not
+    /// What the peer presented, to open the session if it is not open, and
+    /// to authenticate it again when it [has to](reauthenticate): a binding
+    /// whose frames bring none has the peer cut off then, with
+    /// [`Refusal::Closed`], until one does. A frame whose credentials are not
     /// [`replay_protected`](Credentials::replay_protected) is refused, also
     /// when the session is open. Without credentials nothing tells the
     /// router so: leave them out only for a frame a third party cannot
@@ -157,8 +164,9 @@ impl<K: Channels> Message for Inbound<K> {
 /// establish, which must have the same identity. Its decisions are
 /// dropped, so narrower grants take effect for every frame admitted after
 /// the answer, [`Answer::Taken`], comes back. A refused refresh leaves the
-/// session as it was; a session takes one refresh at a time, and refuses
-/// another meanwhile as busy.
+/// session as it was. A session asks the plug one thing at a time: it refuses
+/// a refresh as busy while another one is under way, or while it
+/// [authenticates again](reauthenticate).
 pub struct Refresh<K: Channels> {
     /// The session.
     pub session: SessionKey,
@@ -171,7 +179,9 @@ pub struct Refresh<K: Channels> {
     /// does over HTTP. Then the session admits frames until the earlier of
     /// the two expiries, so the old credentials never outlive their own,
     /// and is kept, refusing, until the old credentials expire, even when
-    /// idle, so they cannot open it again with what they granted.
+    /// idle, so they cannot open it again with what they granted. For the
+    /// same reason it closes, instead of asking the plug about them, when it
+    /// has to [authenticate again](reauthenticate).
     pub extends: bool,
     /// Where the answer goes.
     pub answer: K::Sender<Answer>,
@@ -203,6 +213,22 @@ pub struct Close {
 
 impl Message for Close {
     const NAME: &'static str = "teatro.router.sessions.close";
+    type Reply = ();
+}
+
+/// Have sessions of a shard authenticate again before they admit anything
+/// more. The reply comes once that holds. Use [`reauthenticate`], which tells
+/// every shard of a border.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reauthenticate {
+    /// Every session.
+    Everyone,
+    /// The sessions of the peer with this identity.
+    Peer(Identity),
+}
+
+impl Message for Reauthenticate {
+    const NAME: &'static str = "teatro.router.sessions.reauthenticate";
     type Reply = ();
 }
 
@@ -357,6 +383,9 @@ impl<S> Border for S where
 /// A frame held until its session can admit it.
 struct Held<K: Channels> {
     frame: OutsideFrame,
+    /// What it came with, for as long as it waits: the session may have to
+    /// authenticate again before it is admitted, and no other frame may come.
+    credentials: Option<Credentials>,
     answer: K::Sender<Answer>,
 }
 
@@ -389,14 +418,30 @@ struct Alone<K: Channels> {
     _task: K::Sender<Infallible>,
 }
 
-/// A refresh being authenticated.
-struct Refreshing<K: Channels> {
-    /// Whether it extends the session.
-    extends: bool,
-    /// Where its answer goes.
-    answer: K::Sender<Answer>,
-    /// Ends the task that authenticates the credentials when dropped.
+/// What an open session asked the authentication plug.
+struct Question<K: Channels> {
+    ticket: u64,
+    about: About,
+    purpose: Purpose<K>,
+    /// Ends the task that asks the plug when dropped.
     _task: K::Sender<Infallible>,
+}
+
+/// What the authentication plug was asked about, but for the secret.
+#[derive(Debug, Clone, Copy)]
+struct About {
+    /// When it was asked, on the binding's clock.
+    asked: Duration,
+    scheme: Scheme,
+    transport_verified: bool,
+}
+
+/// Why an open session asks the authentication plug.
+enum Purpose<K: Channels> {
+    /// It is stale, and frames wait.
+    Renew,
+    /// Its peer sent a [`Refresh`].
+    Refresh(Refresh<K>),
 }
 
 /// A session being authenticated.
@@ -407,6 +452,8 @@ struct Opening<K: Channels> {
     ticket: u64,
     /// When the authentication began, on the binding's clock.
     since: Duration,
+    /// When the plug was last asked, on the binding's clock.
+    asked: Duration,
     /// Frames held until the session opens.
     held: Vec<Held<K>>,
     /// Ends the task that authenticates the session when dropped.
@@ -427,14 +474,25 @@ struct Session<K: Channels> {
     scheme: Scheme,
     transport_verified: bool,
     subject: Subject,
-    /// The refresh being authenticated, by ticket.
-    refreshing: HashMap<u64, Refreshing<K>>,
+    /// What the authentication plug is being asked, one thing at a time.
+    question: Option<Question<K>>,
+    /// Frames held since the session is stale, until it authenticated
+    /// again. While there are any, the plug is being asked.
+    held: Vec<Held<K>>,
+    /// When the plug was asked for the answer the session goes by, on the
+    /// binding's clock. Not when it answered: what it read may have changed
+    /// in between. `None` once the shard was told that the session has to
+    /// authenticate again.
+    asked: Option<Duration>,
+    /// Whether the session closed although its credentials did not expire.
+    closed: bool,
     /// Whether credentials that do not extend the session replaced its
     /// own: it is then kept until its deadline even when idle, so that its
     /// own credentials cannot open it again with what they granted.
     retired: bool,
     /// When the credentials a retired session was opened with stop being
-    /// good, on the binding's clock: it is kept until then, refusing.
+    /// good, on the binding's clock: once closed it is kept until then,
+    /// refusing.
     kept_until: Option<Duration>,
     /// How many times the subject was replaced.
     epoch: u64,
@@ -457,7 +515,10 @@ impl<K: Channels> Session<K> {
         Self {
             scheme: opening.scheme,
             transport_verified: opening.transport_verified,
-            refreshing: HashMap::new(),
+            question: None,
+            held: Vec::new(),
+            asked: Some(opening.asked),
+            closed: false,
             retired: false,
             kept_until: None,
             epoch: 0,
@@ -470,11 +531,56 @@ impl<K: Channels> Session<K> {
         }
     }
 
-    /// Whether the session's credentials stopped being good, with the
-    /// grace a refresh has, at `now`.
-    fn expired(&self, now: Duration, grace: Duration) -> bool {
-        self.deadline
-            .is_some_and(|deadline| now >= deadline.saturating_add(grace))
+    /// Whether the session closed, or its credentials stopped being good,
+    /// with the grace a refresh has, at `now`.
+    fn over(&self, now: Duration, grace: Duration) -> bool {
+        self.closed
+            || self
+                .deadline
+                .is_some_and(|deadline| now >= deadline.saturating_add(grace))
+    }
+
+    /// Whether the session admits nothing at `now` before it authenticated
+    /// again, with one answer of the plug good for `every`.
+    fn stale(&self, now: Duration, every: Option<Duration>) -> bool {
+        self.asked
+            .is_none_or(|asked| every.is_some_and(|every| now >= asked.saturating_add(every)))
+    }
+
+    /// Go by `subject`, whom the credentials `about` established that name
+    /// the session from now on, until `deadline`.
+    fn renew(&mut self, about: About, subject: Subject, deadline: Option<Duration>) {
+        self.deadline = deadline;
+        self.asked = Some(about.asked);
+        self.replace(about, subject);
+    }
+
+    /// Go by `subject`, whom the credentials `about` established.
+    fn replace(&mut self, about: About, subject: Subject) {
+        self.scheme = about.scheme;
+        self.transport_verified = about.transport_verified;
+        self.subject = subject;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Hold the frames that wait for a decision until the session
+    /// authenticated again, as the decision is about the subject from before.
+    fn hold_undecided(&mut self) {
+        let mut held = self.undecided();
+        held.append(&mut self.held);
+        self.held = held;
+    }
+
+    /// Drop every decision, and hand back the frames that waited for one.
+    fn undecided(&mut self) -> Vec<Held<K>> {
+        let mut waiting = Vec::new();
+        for (_, known) in self.decisions.drain() {
+            if let Known::Asking { held, .. } = known {
+                waiting.extend(held);
+            }
+        }
+        waiting.extend(self.asking.drain().map(|(_, alone)| alone.held));
+        waiting
     }
 
     /// Whether the session is kept after it closed, at `now`: while the
@@ -489,24 +595,20 @@ impl<K: Channels> Session<K> {
     /// Whether a frame or a refresh of the session waits for a plug.
     fn waits(&self) -> bool {
         let undecided = |known: &Known<K>| matches!(known, Known::Asking { .. });
-        !self.asking.is_empty()
-            || !self.refreshing.is_empty()
-            || self.decisions.values().any(undecided)
+        !self.asking.is_empty() || self.question.is_some() || self.decisions.values().any(undecided)
     }
 
-    /// Refuse every frame the session holds.
+    /// Refuse every frame the session holds, and its refresh.
     fn refuse_held(&mut self, refusal: Refusal) {
-        for (_, known) in self.decisions.drain() {
-            if let Known::Asking { held, .. } = known {
-                for held in held {
-                    held.answer(Answer::Refused(refusal));
-                }
-            }
+        let held = core::mem::take(&mut self.held);
+        for held in held.into_iter().chain(self.undecided()) {
+            held.answer(Answer::Refused(refusal));
         }
-        for (_, alone) in self.asking.drain() {
-            alone.held.answer(Answer::Refused(refusal));
-        }
-        for (_, refresh) in self.refreshing.drain() {
+        if let Some(Question {
+            purpose: Purpose::Refresh(refresh),
+            ..
+        }) = self.question.take()
+        {
             let _peer_gone = K::try_send(&refresh.answer, Answer::Refused(refusal));
         }
     }
@@ -548,12 +650,16 @@ fn room(capacity: Capacity, used: usize) -> bool {
 /// query the plug took runs on: see [`AuthenticateApi`] and
 /// [`AuthorizeApi`].
 ///
+/// A session that has to authenticate again does so with the credentials of a
+/// frame, which the shard keeps only while that frame waits for a plug.
+///
 /// The tasks a shard spawns report on a channel of its own, which every turn
 /// reads before its message, so that a full mailbox loses no report. So does
 /// a drain of the silo.
 ///
 /// The credentials of a session expire on its shard's turns, not by a
-/// timer: no frame enters without a turn, which checks them first.
+/// timer, and so does the plug's answer about them: no frame enters without a
+/// turn, which checks them first.
 #[derive(Dispatch)]
 struct Sessions<S: Silo> {
     config: RouterConfig,
@@ -671,7 +777,8 @@ impl<S: Silo> Sessions<S> {
 /// A [drain](teatro_silo::Running::drain) of the silo waits until the shards
 /// answered everything they took before they heard of it: messages they
 /// admitted, frames that wait for a plug, which are still proxied if it lets
-/// them, and refreshes. A drain with a window may give up sooner, and then
+/// them, also those of a session that authenticates again, and refreshes. A
+/// drain with a window may give up sooner, and then
 /// says so. From the moment a shard hears of the drain, it refuses all else as
 /// [`Refusal::Draining`], also of open sessions and also what waited in its
 /// mailbox. It never goes back, even when the drain's future is dropped.
@@ -746,6 +853,57 @@ where
         }
     });
     shared::pin(boot, hosted, shards)
+}
+
+/// Have the sessions of `who` at the border silo `silo` authenticate again,
+/// each with the credentials of its next frame. `router` is the config its
+/// [`pin_sessions`] was given.
+///
+/// This is how an operator's code cuts a peer off, or changes what it may do,
+/// while the border runs. On each border silo of the domain:
+///
+/// 1. change what the plugs of that silo read, and wait until that holds;
+/// 2. then call this, and wait for it. The other way round, a session may
+///    authenticate in between, by what the plug still read.
+///
+/// Once it returned `Ok`, no session of `who` on this silo admits a frame
+/// before the authentication plug accepted its credentials anew, in answer to
+/// a question asked since. Then:
+///
+/// - The same identity accepted: the new subject replaces the old one, and the
+///   authorisation plug is asked anew about everything.
+/// - Refused, not answered within [`plug_timeout`](RouterConfig::plug_timeout),
+///   or another identity: the session closes, and the frames it held are
+///   refused. Later ones open a new session, if the plug accepts their
+///   credentials.
+/// - A session whose credentials a refresh replaced without
+///   [extending](Refresh::extends) it closes without a question.
+///
+/// Messages admitted before run on and are answered, as after any close. The
+/// frames that wait for a plug are asked about again with the credentials they
+/// came with, and those being authenticated for the first time are too,
+/// whoever they are from.
+///
+/// The peers of [`Reauthenticate::Everyone`] all have the plug asked as they
+/// send their next frame. One too slow for that closes sessions.
+///
+/// # Errors
+///
+/// When a shard did not answer. The others were told, but sessions of that
+/// shard may go on as before, so call it again. Until that succeeds, or when
+/// nobody calls it at all, a session goes by what the plugs said before for up
+/// to [`reauthenticate_every`](RouterConfig::reauthenticate_every).
+pub async fn reauthenticate<S>(
+    silo: &'static S,
+    router: &RouterConfig,
+    who: Reauthenticate,
+) -> Result<(), CallError>
+where
+    S: Reach<SessionsApi<ChannelsOf<S>>, Reauthenticate>,
+{
+    let told =
+        (0..router.session_shards.get()).map(|shard| silo.ask(GrainId::new(shard), who.clone()));
+    join_all(told).await.into_iter().collect()
 }
 
 /// Tell the shard `key` that the silo drains, through its channel for
@@ -875,11 +1033,11 @@ where
         for (key, session) in &mut self.shard.open {
             let quiet = session.pending.is_empty() && !session.waits();
             let idle = quiet && !session.retired && now >= session.used.saturating_add(idle);
-            let expired = session.expired(now, grace);
-            if expired {
+            let over = session.over(now, grace);
+            if over {
                 session.refuse_held(Refusal::Closed);
             }
-            if idle || expired && !session.kept(now, grace) {
+            if idle || over && !session.kept(now, grace) {
                 ended.push(key.clone());
             }
         }
@@ -892,16 +1050,17 @@ where
     /// credentials it was opened with cannot open it again.
     fn kept(&self, key: &SessionKey) -> bool {
         let grace = self.shard.config.refresh_grace;
-        self.shard.open.get(key).is_some_and(|session| {
-            session.expired(self.now, grace) && session.kept(self.now, grace)
-        })
+        self.shard
+            .open
+            .get(key)
+            .is_some_and(|session| session.over(self.now, grace) && session.kept(self.now, grace))
     }
 
     /// The open session `key`, closing it first if its credentials expired.
     fn live(&mut self, key: &SessionKey) -> Option<&mut Session<ChannelsOf<S>>> {
         let (now, grace) = (self.now, self.shard.config.refresh_grace);
         let session = self.shard.open.get_mut(key)?;
-        if !session.expired(now, grace) {
+        if !session.over(now, grace) {
             return self.shard.open.get_mut(key);
         }
         session.refuse_held(Refusal::Closed);
@@ -927,20 +1086,29 @@ where
             return;
         }
         self.sweep(false);
-        let now = self.now;
+        let (now, every) = (self.now, self.shard.config.reauthenticate_every);
         let Inbound {
             session,
             credentials,
             frame,
             answer,
         } = msg;
-        let held = Held { frame, answer };
+        let held = Held {
+            frame,
+            credentials,
+            answer,
+        };
         if self.kept(&session) {
             return held.answer(Answer::Refused(Refusal::Closed));
         }
         if let Some(open) = self.live(&session) {
             open.used = now;
-            return self.admit(&session, held);
+            if open.stale(now, every) {
+                self.hold(&session, held);
+            } else {
+                self.admit(&session, held);
+            }
+            return;
         }
         let backlog = self.shard.config.admission_backlog;
         if let Some(opening) = self.shard.opening.get_mut(&session) {
@@ -951,15 +1119,15 @@ where
             }
             return;
         }
-        match credentials {
-            Some(credentials) => self.open(session, credentials, held),
-            None => held.answer(Answer::Refused(Refusal::Closed)),
-        }
+        self.open(session, held);
     }
 
-    /// Authenticate the new session `key` with `credentials`, holding its
-    /// first frame `held`, if there is a place for it.
-    fn open(&mut self, key: SessionKey, credentials: Credentials, held: Held<ChannelsOf<S>>) {
+    /// Authenticate the new session `key` with the credentials of its first
+    /// frame `held`, if there is a place for it.
+    fn open(&mut self, key: SessionKey, held: Held<ChannelsOf<S>>) {
+        let Some(credentials) = held.credentials.clone() else {
+            return held.answer(Answer::Refused(Refusal::Closed));
+        };
         let config = self.shard.config;
         let yielding = if room(config.authenticating_per_shard, self.shard.opening.len()) {
             None
@@ -981,12 +1149,9 @@ where
             Some(oldest.clone())
         };
         let (scheme, transport_verified) = (credentials.scheme, credentials.transport_verified);
-        let ticket = self.shard.mint();
-        let asking = self.authenticate(key.clone(), ticket, credentials);
-        let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
-        if !self.spawn_asking(left, asking) {
+        let Some((ticket, task)) = self.authenticate(&key, credentials) else {
             return held.answer(Answer::Refused(Refusal::Unauthenticated));
-        }
+        };
         if let Some(oldest) = yielding.and_then(|oldest| self.shard.opening.remove(&oldest)) {
             oldest.refuse(Refusal::Busy);
         }
@@ -997,24 +1162,27 @@ where
                 transport_verified,
                 ticket,
                 since: self.now,
+                asked: self.now,
                 held: alloc::vec![held],
                 _task: task,
             },
         );
     }
 
-    /// Ask the authentication plug about `credentials` for `session`, and
-    /// report its answer to this shard.
+    /// Ask the authentication plug about `credentials` for `session`: the
+    /// ticket its answer comes under, and what ends the asking when dropped.
+    /// `None` when the binding takes no task.
     fn authenticate(
-        &self,
-        session: SessionKey,
-        ticket: u64,
+        &mut self,
+        session: &SessionKey,
         credentials: Credentials,
-    ) -> impl Future<Output = ()> + Send + use<S> {
-        let (silo, reporter) = (self.silo, self.reporter());
+    ) -> Option<(u64, <ChannelsOf<S> as Channels>::Sender<Infallible>)> {
+        let ticket = self.shard.mint();
+        let (silo, reporter, session) = (self.silo, self.reporter(), session.clone());
         let timeout = self.shard.config.plug_timeout;
         let max = self.shard.config.max_identity_len;
-        async move {
+        let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let asking = async move {
             let asked = silo.ask(GrainId::new(()), Authenticate { credentials });
             let subject = within(silo, timeout, asked)
                 .await
@@ -1028,7 +1196,8 @@ where
             };
             reporter.report(finding);
             reporter.wake().await;
-        }
+        };
+        self.spawn_asking(left, asking).then_some((ticket, task))
     }
 
     /// Open the session `key` as `subject`, or refuse the frames it held.
@@ -1057,7 +1226,6 @@ where
     }
 
     fn authenticated(&mut self, key: &SessionKey, ticket: u64, subject: Option<Subject>) {
-        let now = self.now;
         if let Entry::Occupied(opening) = self.shard.opening.entry(key.clone())
             && opening.get().ticket == ticket
         {
@@ -1067,44 +1235,207 @@ where
         let Some(session) = self.live(key) else {
             return;
         };
-        let Some(Refreshing {
-            extends, answer, ..
-        }) = session.refreshing.remove(&ticket)
+        let Some(question) = session
+            .question
+            .take_if(|question| question.ticket == ticket)
         else {
             return;
         };
-        let same = |fresh: &Subject| session.subject.identity == fresh.identity;
-        let Some(fresh) = subject.filter(same) else {
-            let _peer_gone =
-                ChannelsOf::<S>::try_send(&answer, Answer::Refused(Refusal::Unauthenticated));
+        self.answered(key, question.about, question.purpose, subject);
+    }
+
+    /// Act on the plug's answer to what the open session `key` asked for
+    /// `purpose`: the subject that the credentials `about` establish, if any.
+    fn answered(
+        &mut self,
+        key: &SessionKey,
+        about: About,
+        purpose: Purpose<ChannelsOf<S>>,
+        subject: Option<Subject>,
+    ) {
+        let (now, every) = (self.now, self.shard.config.reauthenticate_every);
+        let Some(session) = self.shard.open.get_mut(key) else {
             return;
         };
-        let deadline = fresh.renew_after.map(|left| now.saturating_add(left));
-        if extends {
-            session.deadline = deadline;
-        } else {
-            if !session.retired {
-                session.kept_until = session.deadline;
+        let same = |fresh: &Subject| session.subject.identity == fresh.identity;
+        let deadline = |fresh: &Subject| fresh.renew_after.map(|left| now.saturating_add(left));
+        match (purpose, subject.filter(same)) {
+            (Purpose::Renew, None) => return self.shut(key, Refusal::Unauthenticated),
+            (Purpose::Renew, Some(fresh)) => {
+                let deadline = deadline(&fresh);
+                session.renew(about, fresh, deadline);
             }
-            session.retired = true;
-            session.deadline = match (session.deadline, deadline) {
-                (Some(old), Some(new)) => Some(old.min(new)),
-                (old, new) => old.or(new),
-            };
-        }
-        session.subject = fresh;
-        session.epoch = session.epoch.wrapping_add(1);
-        let mut waiting = Vec::new();
-        for (_, known) in session.decisions.drain() {
-            if let Known::Asking { held, .. } = known {
-                waiting.extend(held);
+            (Purpose::Refresh(Refresh { answer, .. }), None) => {
+                let refusal = Answer::Refused(Refusal::Unauthenticated);
+                let _peer_gone = ChannelsOf::<S>::try_send(&answer, refusal);
+                if !session.held.is_empty() {
+                    self.renew(key);
+                }
+                return;
+            }
+            (
+                Purpose::Refresh(Refresh {
+                    extends, answer, ..
+                }),
+                Some(fresh),
+            ) => {
+                let deadline = deadline(&fresh);
+                if extends {
+                    session.renew(about, fresh, deadline);
+                } else {
+                    if !session.retired {
+                        session.kept_until = session.deadline;
+                    }
+                    session.retired = true;
+                    session.deadline = match (session.deadline, deadline) {
+                        (Some(old), Some(new)) => Some(old.min(new)),
+                        (old, new) => old.or(new),
+                    };
+                    session.replace(about, fresh);
+                }
+                let _peer_gone = ChannelsOf::<S>::try_send(&answer, Answer::Taken);
+                if !extends && session.stale(now, every) {
+                    return self.shut(key, Refusal::Closed);
+                }
             }
         }
-        waiting.extend(session.asking.drain().map(|(_, alone)| alone.held));
-        let _peer_gone = ChannelsOf::<S>::try_send(&answer, Answer::Taken);
-        for held in waiting {
+        session.hold_undecided();
+        for held in core::mem::take(&mut session.held) {
             self.admit(key, held);
         }
+    }
+
+    /// Close the open session `key`, which did not authenticate again, and
+    /// refuse with `refusal` what it holds. A retired one is kept.
+    fn shut(&mut self, key: &SessionKey, refusal: Refusal) {
+        if let Some(session) = self.shard.open.get_mut(key) {
+            session.refuse_held(refusal);
+            session.closed = true;
+            let _over = self.live(key);
+        }
+    }
+
+    /// Hold `held` for the stale session `key` until it authenticated again,
+    /// with the frame's credentials unless the plug is already being asked.
+    /// A retired session closes instead: its peer was given other credentials
+    /// to go on with, and those that name it would win back what they grant.
+    fn hold(&mut self, key: &SessionKey, held: Held<ChannelsOf<S>>) {
+        let backlog = self.shard.config.admission_backlog;
+        let Some(session) = self.shard.open.get_mut(key) else {
+            return held.answer(Answer::Refused(Refusal::Closed));
+        };
+        if session.retired {
+            held.answer(Answer::Refused(Refusal::Closed));
+            self.shut(key, Refusal::Closed);
+        } else if session.question.is_some() {
+            if room(backlog, session.held.len()) {
+                session.held.push(held);
+            } else {
+                held.answer(Answer::Refused(Refusal::Busy));
+            }
+        } else if held.credentials.is_none() {
+            held.answer(Answer::Refused(Refusal::Closed));
+        } else {
+            session.held.push(held);
+            self.renew(key);
+        }
+    }
+
+    /// Authenticate the stale session `key` again, with the credentials of a
+    /// frame that waits, if any does. When none brought credentials, they are
+    /// refused.
+    fn renew(&mut self, key: &SessionKey) {
+        let Some(session) = self.shard.open.get_mut(key) else {
+            return;
+        };
+        session.question = None;
+        session.hold_undecided();
+        let mut presented = session.held.iter().map(|held| &held.credentials);
+        match presented.find_map(Clone::clone) {
+            Some(credentials) => self.ask(key, credentials, Purpose::Renew),
+            None => session.refuse_held(Refusal::Closed),
+        }
+    }
+
+    /// Ask the authentication plug about `credentials` for the open session
+    /// `key`, instead of anything it is being asked.
+    fn ask(&mut self, key: &SessionKey, credentials: Credentials, purpose: Purpose<ChannelsOf<S>>) {
+        let about = About {
+            asked: self.now,
+            scheme: credentials.scheme,
+            transport_verified: credentials.transport_verified,
+        };
+        let Some((ticket, task)) = self.authenticate(key, credentials) else {
+            return self.answered(key, about, purpose, None);
+        };
+        if let Some(session) = self.shard.open.get_mut(key) {
+            session.question = Some(Question {
+                ticket,
+                about,
+                purpose,
+                _task: task,
+            });
+        }
+    }
+
+    /// Have the sessions of `who` authenticate again before they admit
+    /// anything. An answer the plug gives to an earlier question counts for
+    /// nothing: it may go by what the operator just replaced.
+    fn reauthenticate(&mut self, who: &Reauthenticate) {
+        // Whose they are is not known yet.
+        let opening: Vec<_> = self.shard.opening.keys().cloned().collect();
+        for key in opening {
+            self.open_anew(&key);
+        }
+        let whose = |session: &Session<_>| match who {
+            Reauthenticate::Everyone => true,
+            Reauthenticate::Peer(identity) => session.subject.identity == *identity,
+        };
+        let open = self.shard.open.iter();
+        let stale: Vec<_> = open
+            .filter(|(_, session)| whose(session))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            let Some(session) = self.live(&key) else {
+                continue;
+            };
+            session.asked = None;
+            if session.retired {
+                self.shut(&key, Refusal::Closed);
+                continue;
+            }
+            match session.question.take().map(|question| question.purpose) {
+                Some(Purpose::Refresh(refresh)) => {
+                    session.hold_undecided();
+                    let credentials = refresh.credentials.clone();
+                    self.ask(&key, credentials, Purpose::Refresh(refresh));
+                }
+                Some(Purpose::Renew) | None => self.renew(&key),
+            }
+        }
+    }
+
+    /// Ask the plug again about the session `key`, which is being
+    /// authenticated.
+    fn open_anew(&mut self, key: &SessionKey) {
+        let Some(opening) = self.shard.opening.remove(key) else {
+            return;
+        };
+        let mut presented = opening.held.iter().map(|held| &held.credentials);
+        let asked = presented
+            .find_map(Clone::clone)
+            .and_then(|credentials| self.authenticate(key, credentials));
+        let Some((ticket, task)) = asked else {
+            return opening.refuse(Refusal::Unauthenticated);
+        };
+        let opening = Opening {
+            ticket,
+            asked: self.now,
+            _task: task,
+            ..opening
+        };
+        self.shard.opening.insert(key.clone(), opening);
     }
 
     fn refresh(&mut self, msg: Refresh<ChannelsOf<S>>) {
@@ -1119,32 +1450,17 @@ where
             return;
         }
         self.sweep(false);
-        let Refresh {
-            session: key,
-            credentials,
-            extends,
-            answer,
-        } = msg;
-        let ticket = self.shard.mint();
+        let (key, credentials) = (msg.session.clone(), msg.credentials.clone());
         let Some(session) = self.live(&key) else {
-            let _peer_gone = ChannelsOf::<S>::try_send(&answer, Answer::Refused(Refusal::Closed));
+            let _peer_gone =
+                ChannelsOf::<S>::try_send(&msg.answer, Answer::Refused(Refusal::Closed));
             return;
         };
-        if !session.refreshing.is_empty() {
-            let _peer_gone = ChannelsOf::<S>::try_send(&answer, Answer::Refused(Refusal::Busy));
+        if session.question.is_some() {
+            let _peer_gone = ChannelsOf::<S>::try_send(&msg.answer, Answer::Refused(Refusal::Busy));
             return;
         }
-        let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
-        let refresh = Refreshing {
-            extends,
-            answer,
-            _task: task,
-        };
-        session.refreshing.insert(ticket, refresh);
-        let asking = self.authenticate(key.clone(), ticket, credentials);
-        if !self.spawn_asking(left, asking) {
-            self.authenticated(&key, ticket, None);
-        }
+        self.ask(&key, credentials, Purpose::Refresh(msg));
     }
 
     fn close(&mut self, msg: &Close) {
@@ -1333,7 +1649,7 @@ where
         }
         session.pending.insert(call);
         self.shard.answering += 1;
-        let Held { frame, answer } = held;
+        let Held { frame, answer, .. } = held;
         let admitted = Admitted(Some(Unanswered {
             reporter: self.reporter(),
             session: key.clone(),
@@ -1404,5 +1720,6 @@ handle! {
     Inbound<ChannelsOf> => |turn, msg| { turn.inbound(msg); }
     Refresh<ChannelsOf> => |turn, msg| { turn.refresh(msg); }
     Close => |turn, msg| { turn.close(&msg); }
+    Reauthenticate => |turn, msg| { turn.reauthenticate(&msg); }
     Reported => |turn, _woken| {}
 }

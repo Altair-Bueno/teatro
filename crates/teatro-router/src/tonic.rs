@@ -89,7 +89,10 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// The session is keyed by the digest of the client's own certificate
 /// ([`session_of`]). All connections with one certificate share it, and it does
 /// not close with any of them: it ends once it was idle for
-/// [`RouterConfig::session_idle`], or when the certificate expires. A peer that
+/// [`RouterConfig::session_idle`], when the certificate expires, or when the
+/// plug refuses it as the session has to
+/// [authenticate again](crate::reauthenticate), also over connections that stay
+/// open. A peer that
 /// renews its certificate gets another session as it connects with the new one,
 /// and calls it made under the old one are still answered.
 ///

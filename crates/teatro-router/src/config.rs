@@ -54,7 +54,8 @@ pub struct RouterConfig {
     #[builder(default = Capacity::from_const(64))]
     pub pending_per_session: Capacity,
     /// Frames of one session held while its credentials are being
-    /// authenticated. Beyond it, they are refused as busy. By default as many
+    /// authenticated, for the first time or
+    /// [again](Self::reauthenticate_every). Beyond it, they are refused as busy. By default as many
     /// as the one-way messages a silo outside sends at once
     /// ([`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight)), so
     /// that its first ones are not. `in_flight` does not bound calls: a peer
@@ -78,9 +79,32 @@ pub struct RouterConfig {
     /// How long a session stays open after its subject's
     /// [`renew_after`](crate::Subject::renew_after) passed without a
     /// refresh. Then it closes: messages it admitted are still answered,
-    /// new ones are refused.
+    /// new ones are refused. A session that has to
+    /// [authenticate again](Self::reauthenticate_every) meanwhile closes at
+    /// once, as the plug refuses credentials that expired.
     #[builder(default = Duration::ZERO)]
     pub refresh_grace: Duration,
+    /// How long a session goes by one answer of the authentication plug,
+    /// counted from when the plug was asked. Its first frame after that
+    /// brings the credentials the session authenticates again with, and
+    /// waits for the plug as the first frame of a new session does. If the
+    /// plug refuses them or does not answer, the session closes.
+    ///
+    /// So a peer whose rights an operator took away, in what the plugs of
+    /// this silo read, keeps them no longer than this, even when nobody
+    /// calls [`reauthenticate`](crate::reauthenticate) or that fails: no
+    /// frame that reaches its shard later is admitted by what a plug said
+    /// before. That is why it is on by default. The cost is one question to
+    /// the authentication plug per session and period, and one to the
+    /// authorisation plug for each message the session uses, both only while
+    /// it sends. With `None` only [`reauthenticate`](crate::reauthenticate)
+    /// and the end of the credentials cut a peer off that keeps sending.
+    ///
+    /// Set it well above what both plugs take to answer. Below that, a
+    /// session that sends all the time is asked about again before its
+    /// frames had their decision.
+    #[builder(required, default = Some(Duration::from_mins(5)))]
+    pub reauthenticate_every: Option<Duration>,
     /// How long a session that admitted nothing stays known to its shard.
     /// Shards drop idle and closed sessions at most this often, on the
     /// first turn after the period passed.
