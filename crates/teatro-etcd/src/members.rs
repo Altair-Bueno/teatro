@@ -191,6 +191,10 @@ impl Members {
 
     /// Opens a watch, which etcd forgets with its stream, so opening may be
     /// repeated.
+    ///
+    /// It reads `key` first: etcd does not refuse a watch asked for with an
+    /// expired token but cancels it, while it refuses the read, and the
+    /// client then logs in again.
     pub(crate) async fn watch(
         &self,
         key: String,
@@ -198,7 +202,11 @@ impl Members {
     ) -> Result<WatchStream, Error> {
         self.ask(Repeat::Unanswered, |mut client| {
             let (key, options) = (key.clone(), options.clone());
-            async move { client.watch(key, Some(options)).await }
+            async move {
+                let read = GetOptions::new().with_count_only();
+                client.get(key.clone(), Some(read)).await?;
+                client.watch(key, Some(options)).await
+            }
         })
         .await
     }

@@ -263,7 +263,9 @@ pub(crate) fn connect_options(config: &EtcdConfig) -> ConnectOptions {
         .with_keep_alive(config.keep_alive_interval, config.keep_alive_timeout)
         .with_keep_alive_while_idle(false);
     if let Some(credentials) = &config.credentials {
-        options = options.with_user(credentials.user(), credentials.password());
+        options = options
+            .with_user(credentials.user(), credentials.password())
+            .with_auto_token_refresh(true);
     }
     #[cfg(feature = "tls")]
     if let Some(tls) = &config.tls {
@@ -1194,6 +1196,10 @@ impl<P, C: Decode<P>> Presences<P, C> {
                 return Some(presence);
             }
             let response = self.stream.message().await.ok()??;
+            // etcd leaves the stream of a watch it cancelled open.
+            if response.canceled() {
+                return None;
+            }
             for event in response.events() {
                 if let Some(presence) = presence_of(event, &self.codec) {
                     self.pending.push_back(presence);
@@ -1620,6 +1626,7 @@ mod tests {
     use etcd_client::KeyValue;
     use etcd_client::LeaseStatus;
     use etcd_client::PutOptions;
+    use etcd_client::WatchOptions;
     use rstest::rstest;
     use teatro::NoReply;
     use teatro::runtime::Fingerprint;
@@ -1746,6 +1753,30 @@ mod tests {
             tokio::join!(directory.advertise(advert()), publisher.leading());
         assert_eq!(advertised, Err(NoReply));
         assert!(leading.is_err(), "{leading:?}");
+    }
+
+    /// etcd cancels a watch it cannot serve, such as one that lagged behind
+    /// its compaction, and leaves the stream open.
+    #[rstest]
+    #[tokio::test]
+    async fn presence_ends_when_etcd_cancels_its_watch(#[future(awt)] etcd: Option<Etcd>) {
+        let Some(server) = etcd else { return };
+        let directory = connect(1, &server).await;
+        let mut admin = server.client().await.unwrap();
+        let written = admin.put("unrelated", "", None).await.unwrap();
+        let head = written.header().unwrap().revision();
+        admin.compact(head, None).await.unwrap();
+        let mut presence = directory.presence().await.unwrap();
+        let options = WatchOptions::new().with_prefix().with_start_revision(1);
+        let prefix = directory.keys.silos();
+        presence.stream = directory
+            .lease
+            .members
+            .watch(prefix, options)
+            .await
+            .unwrap();
+        let heard = tokio::time::timeout(Duration::from_secs(10), presence.next()).await;
+        assert!(matches!(heard, Ok(None)), "{heard:?}");
     }
 
     #[test]

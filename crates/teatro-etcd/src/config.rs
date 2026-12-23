@@ -27,7 +27,8 @@ pub struct EtcdConfig {
     #[builder(into, default = String::from("default"))]
     pub cluster: String,
     /// User and password the directory authenticates to etcd with; none by
-    /// default.
+    /// default. It logs in again when etcd refuses its token, because it
+    /// expired or the member restarted.
     pub credentials: Option<Credentials>,
     /// TLS for `https://` endpoints; none by default.
     #[cfg(feature = "tls")]
@@ -157,6 +158,12 @@ impl EtcdConfig {
     /// [`credentials`](Self::credentials) and, with the `tls` feature,
     /// `tls`. As with the directory, a connection with no request or watch
     /// open is not pinged.
+    ///
+    /// With credentials the client logs in again and repeats a request that
+    /// etcd refused because the token expired or its member restarted. etcd
+    /// does not refuse a watch asked for with such a token, but opens and at
+    /// once [cancels](etcd_client::WatchResponse::canceled) it: send a
+    /// request before opening a watch.
     ///
     /// [`request_timeout`](Self::request_timeout) is not among them: the
     /// application limits its own requests.

@@ -13,5 +13,6 @@ mod hang;
 mod lapses;
 mod members;
 mod security;
+mod tokens;
 mod tonic;
 mod topics;

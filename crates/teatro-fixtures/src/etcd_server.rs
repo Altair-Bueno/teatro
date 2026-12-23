@@ -68,8 +68,9 @@ pub struct Etcd {
     endpoint: String,
     socket: PathBuf,
     poll_every: Duration,
+    command: Command,
     dir: Scratch,
-    _logs: Logs,
+    logs: Logs,
 }
 
 impl fmt::Debug for Etcd {
@@ -146,21 +147,20 @@ impl Etcd {
         let log = logs
             .open("etcd")
             .unwrap_or_else(|error| panic!("no log for etcd: {error}"));
-        let child = Server::spawn(
-            Command::new(binary)
-                .current_dir(dir.path())
-                .arg("--name=teatro")
-                .arg("--data-dir=data")
-                .arg(format!("--listen-client-urls={clients}"))
-                .arg(format!("--advertise-client-urls={clients}"))
-                .arg(format!("--listen-peer-urls={peers}"))
-                .arg(format!("--initial-advertise-peer-urls={peers}"))
-                .arg(format!("--initial-cluster=teatro={peers}"))
-                .arg("--unsafe-no-fsync")
-                .args(&setup.flags),
-            log,
-        )
-        .unwrap_or_else(|error| panic!("etcd did not spawn: {error}"));
+        let mut command = Command::new(binary);
+        command
+            .current_dir(dir.path())
+            .arg("--name=teatro")
+            .arg("--data-dir=data")
+            .arg(format!("--listen-client-urls={clients}"))
+            .arg(format!("--advertise-client-urls={clients}"))
+            .arg(format!("--listen-peer-urls={peers}"))
+            .arg(format!("--initial-advertise-peer-urls={peers}"))
+            .arg(format!("--initial-cluster=teatro={peers}"))
+            .arg("--unsafe-no-fsync")
+            .args(&setup.flags);
+        let child = Server::spawn(&mut command, log)
+            .unwrap_or_else(|error| panic!("etcd did not spawn: {error}"));
         let scheme = if setup.tls { "https" } else { "http" };
         let mut etcd = Self {
             child,
@@ -168,8 +168,9 @@ impl Etcd {
             endpoint: format!("{scheme}://127.0.0.1:{port}"),
             socket,
             poll_every: setup.poll_every,
+            command,
             dir,
-            _logs: logs,
+            logs,
         };
         let started = tokio::time::Instant::now();
         loop {
@@ -186,6 +187,25 @@ impl Etcd {
             );
             tokio::time::sleep(setup.poll_every).await;
         }
+    }
+
+    /// Kill etcd and start it again on the data it left, behind the same
+    /// endpoint, without waiting for it to answer.
+    ///
+    /// # Panics
+    ///
+    /// If etcd cannot be killed or spawned.
+    pub async fn restart(&mut self) {
+        self.child
+            .kill()
+            .await
+            .unwrap_or_else(|error| panic!("etcd could not be killed: {error}"));
+        let log = self
+            .logs
+            .open("etcd")
+            .unwrap_or_else(|error| panic!("no log for etcd: {error}"));
+        self.child = Server::spawn(&mut self.command, log)
+            .unwrap_or_else(|error| panic!("etcd did not spawn: {error}"));
     }
 
     /// Where clients reach etcd over TCP, as `http://127.0.0.1:{port}`, or

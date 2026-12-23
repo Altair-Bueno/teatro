@@ -265,7 +265,7 @@ async fn a_watch_opens_though_all_connections_hang(#[future(awt)] etcd: Option<E
 
 const INTERFACE: u64 = 7;
 
-async fn advertise(stage: &mut Stage<Etcd>, key: u8) -> Result<(), NoReply> {
+pub(crate) async fn advertise(stage: &mut Stage<Etcd>, key: u8) -> Result<(), NoReply> {
     let advert = Advertise {
         interface: Fingerprint::from(INTERFACE),
         eligible: Eligible::Key(vec![key]),
