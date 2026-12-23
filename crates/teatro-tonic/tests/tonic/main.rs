@@ -14,3 +14,4 @@ mod crash;
 mod gated;
 mod incarnation;
 mod local;
+mod panics;

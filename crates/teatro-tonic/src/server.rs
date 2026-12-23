@@ -5,6 +5,8 @@ use core::fmt;
 use core::future::Future;
 use core::net::SocketAddr;
 #[cfg(feature = "tls")]
+use core::panic::AssertUnwindSafe;
+#[cfg(feature = "tls")]
 use core::pin::pin;
 use core::time::Duration;
 use std::io;
@@ -36,6 +38,8 @@ use teatro_silo::Seed;
 use teatro_silo::SendChannels;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
+#[cfg(feature = "tls")]
+use teatro_silo::fatal;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc::UnboundedSender;
@@ -233,6 +237,10 @@ impl Listener {
     /// how long until its claims lapse when it is
     /// [fenced](teatro_silo::Declined::Fenced).
     ///
+    /// A panic while a frame is decoded does not end the process, as its
+    /// bytes come from a peer: it comes in a task of that frame's own, so the
+    /// peer is answered with `UNKNOWN` and other requests are served.
+    ///
     /// # Errors
     ///
     /// When the socket or the server fails.
@@ -258,7 +266,8 @@ impl Listener {
     /// [`serve`](Self::serve), for a silo keeping its grains on the current
     /// thread. The server itself may share its runtime or not: frames reach
     /// the silo over a channel, read by the returned future, which stays on
-    /// the thread of the silo.
+    /// the thread of the silo. A panic while a frame is decoded costs that
+    /// frame alone, as in [`serve`](Self::serve).
     ///
     /// # Errors
     ///
@@ -314,6 +323,10 @@ impl Listener {
     /// may keep the server from ending. How many connections there are is not
     /// bounded here: limit that in front of the server. When the future is
     /// dropped, so are the connections.
+    ///
+    /// A panic of `handler` does not end the process, as what it handles
+    /// comes from a peer: it ends that request alone, whose peer is answered
+    /// with `CANCELLED`, and other requests are served.
     ///
     /// # Errors
     ///
@@ -372,7 +385,8 @@ impl Listener {
     /// or not: frames cross to the returned future over a channel, which runs
     /// `handler` for all of them side by side and stays on the thread of the
     /// silo. A peer that disconnects or stops waiting drops the future of
-    /// `handler` here too.
+    /// `handler` here too. A panic of `handler` ends that request alone here
+    /// too, whose peer is answered with `UNKNOWN`.
     ///
     /// # Errors
     ///
@@ -399,25 +413,30 @@ impl Listener {
                 answered.await.unwrap_or(Err(NotTaken::Unknown))
             }
         };
+        let handler = &handler;
         let answering = async {
             let mut open = FuturesUnordered::new();
             loop {
                 tokio::select! {
                     Some(Knocking { outside, mut answer }) = arrived.recv() => {
-                        let handling = handler(outside);
-                        open.push(async move {
+                        let request = async move {
                             let told = tokio::select! {
-                                told = handling => told,
+                                told = handler(outside) => told,
                                 () = answer.closed() => return,
                             };
                             let _peer_gone = answer.send(told);
-                        });
+                        };
+                        // A panic ends this request alone, as one in the
+                        // task of its own that `serve_outside` gives it does:
+                        // dropping `answer` tells the peer so.
+                        open.push(AssertUnwindSafe(request).catch_unwind());
                     }
-                    Some(()) = open.next() => {}
+                    Some(_panicked_or_not) = open.next() => {}
                     else => return core::future::pending().await,
                 }
             }
         };
+        let answering = fatal("the border's handler loop", answering);
         let serving = self.serve_outside(forward, config, shutdown);
         // The server is the one that ends: by then it wrote every answer it
         // owed, or cut its connections.

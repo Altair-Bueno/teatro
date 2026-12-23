@@ -11,11 +11,14 @@ use core::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use duplicate::duplicate;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
@@ -91,7 +94,7 @@ impl<C> LocalQuery<Double, C> for Doubler {
 }
 
 /// A directory that names the same silo for every grain.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch, LocalDispatch)]
 #[dispatch(writes)]
 pub(super) struct Always(pub(super) Option<Peer>);
 
@@ -102,59 +105,66 @@ impl Grain for Always {
 
 impl Pinned for Always {}
 
-impl<C> LocalHandle<Renew, C> for Always {
-    fn handle(
-        &mut self,
-        _: Renew,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Result<Term, Superseded>, Infallible>> {
-        ready(Ok(Ok(Term::OPENING)))
+duplicate! {
+    [
+        handle_trait maybe_send;
+        [LocalHandle] [];
+        [Handle] [+ Send];
+    ]
+    impl<C> handle_trait<Renew, C> for Always {
+        fn handle(
+            &mut self,
+            _: Renew,
+            _: &mut C,
+        ) -> impl Future<Output = Result<Result<Term, Superseded>, Infallible>> maybe_send {
+            ready(Ok(Ok(Term::OPENING)))
+        }
     }
-}
 
-impl<C> LocalHandle<Leave, C> for Always {
-    fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
-        ready(Ok(()))
+    impl<C> handle_trait<Leave, C> for Always {
+        fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+            ready(Ok(()))
+        }
     }
-}
 
-impl<C> LocalHandle<Advertise<Bytes>, C> for Always {
-    fn handle(
-        &mut self,
-        _: Advertise<Bytes>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        ready(Ok(()))
+    impl<C> handle_trait<Advertise<Bytes>, C> for Always {
+        fn handle(
+            &mut self,
+            _: Advertise<Bytes>,
+            _: &mut C,
+        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+            ready(Ok(()))
+        }
     }
-}
 
-impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Always {
-    fn handle(
-        &mut self,
-        _: Claim<Bytes, Peer>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, Infallible>> {
-        ready(Ok(Ok(())))
+    impl<C> handle_trait<Claim<Bytes, Peer>, C> for Always {
+        fn handle(
+            &mut self,
+            _: Claim<Bytes, Peer>,
+            _: &mut C,
+        ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, Infallible>> maybe_send {
+            ready(Ok(Ok(())))
+        }
     }
-}
 
-impl<C> LocalHandle<Release<Bytes>, C> for Always {
-    fn handle(
-        &mut self,
-        _: Release<Bytes>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        ready(Ok(()))
+    impl<C> handle_trait<Release<Bytes>, C> for Always {
+        fn handle(
+            &mut self,
+            _: Release<Bytes>,
+            _: &mut C,
+        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+            ready(Ok(()))
+        }
     }
-}
 
-impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Always {
-    fn handle(
-        &mut self,
-        _: Locate<Bytes, Peer>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<Peer>, Infallible>> {
-        ready(Ok(self.0.clone()))
+    impl<C> handle_trait<Locate<Bytes, Peer>, C> for Always {
+        fn handle(
+            &mut self,
+            _: Locate<Bytes, Peer>,
+            _: &mut C,
+        ) -> impl Future<Output = Result<Option<Peer>, Infallible>> maybe_send {
+            ready(Ok(self.0.clone()))
+        }
     }
 }
 

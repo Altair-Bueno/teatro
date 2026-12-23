@@ -34,6 +34,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::task::LocalSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls;
@@ -1220,4 +1221,66 @@ async fn a_border_on_one_thread_answers_there_and_drops_what_nobody_waits_for() 
     };
     let (served, ()) = tokio::join!(timeout(PATIENCE, serving), scenario);
     assert!(served.unwrap().is_ok());
+}
+
+/// The tally key whose frame panics the handler of a border.
+const TRAP: u32 = 13;
+
+/// A border's handler that panics on a frame for [`TRAP`], and takes every
+/// other one.
+async fn trapped(outside: Outside) -> Verdict {
+    assert_ne!(
+        outside.frame.key,
+        encoded(TRAP),
+        "a handler panicked on purpose"
+    );
+    Ok(None)
+}
+
+/// Send `to` a frame that panics its handler, then a good one on another
+/// connection and one on the same: what the peers hear.
+async fn past_a_panic(to: &Peer, settings: &TonicConfig) -> [Result<(), Code>; 3] {
+    let mut first = client(to, settings);
+    let mut second = client(to, settings);
+    let mut heard = Vec::new();
+    for (peer, key) in [(0, TRAP), (1, 1), (0, 1)] {
+        let peer = if peer == 0 { &mut first } else { &mut second };
+        let told = timeout(PATIENCE, peer.deliver(bump(to, key)))
+            .await
+            .unwrap();
+        heard.push(told.map(drop).map_err(|status| status.code()));
+    }
+    <[_; 3]>::try_from(heard).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handler_that_panics_costs_its_request_alone() {
+    let trusted = authority();
+    let settings = settings(&trusted, &trusted);
+    let ear = Listener::bind(&settings, teatro_tokio::seed().unwrap()).unwrap();
+    let me = ear.me().clone();
+    let serving =
+        tokio::spawn(ear.serve_outside(trapped, OutsideConfig::default(), core::future::pending()));
+    let peer = settings_for(&trusted, &trusted, Some(&["peer.test"]));
+    let heard = past_a_panic(&me, &peer).await;
+    assert_eq!(heard, [Err(Code::Cancelled), Ok(()), Ok(())]);
+    assert!(!serving.is_finished());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handler_that_panics_costs_its_request_alone_on_one_thread() {
+    let trusted = authority();
+    let settings = settings(&trusted, &trusted);
+    let ear = Listener::bind(&settings, teatro_tokio::seed().unwrap()).unwrap();
+    let me = ear.me().clone();
+    let tasks = LocalSet::new();
+    let serving = tasks.spawn_local(ear.serve_outside_local(
+        trapped,
+        OutsideConfig::default(),
+        core::future::pending(),
+    ));
+    let peer = settings_for(&trusted, &trusted, Some(&["peer.test"]));
+    let heard = tasks.run_until(past_a_panic(&me, &peer)).await;
+    assert_eq!(heard, [Err(Code::Unknown), Ok(()), Ok(())]);
+    assert!(!serving.is_finished());
 }
