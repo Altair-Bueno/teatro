@@ -92,54 +92,29 @@ fn tight(hosting: Hosting) -> Plan {
     }
 }
 
-/// Whether a silo that hosts key 1 of an interface reaches key 2, which
-/// only another silo hosts, as a silo hosting neither does.
-async fn reaches_other_keys(hosting: Hosting) {
-    let (one, two) = match hosting {
-        Hosting::Kept => (
-            Plan {
-                keeps: &[1],
-                ..Plan::default()
-            },
-            Plan {
-                keeps: &[2],
-                ..Plan::default()
-            },
-        ),
-        Hosting::Pooled => (
-            Plan {
-                pools: &[1],
-                ..Plan::default()
-            },
-            Plan {
-                pools: &[2],
-                ..Plan::default()
-            },
-        ),
-        Hosting::Hired => return,
-    };
-    let (two, mut turns) = two.start();
-    let one = one.join(&two);
-    let neither = Plan::default().join(&two);
-    neither.caller.finds(hosting, 2).await;
-    let mut learnt = Vec::new();
-    for caller in [two.caller, neither.caller, one.caller] {
-        let called = turns.passing(caller.call(hosting, 2, 7)).await;
-        learnt.push((called, caller.post(hosting, 2, 8).await));
-    }
-    assert_eq!(learnt, [(Learnt::Told(Ok(7)), true); 3]);
-}
-
+/// A silo that pins or pools key 1 of an interface reaches key 2, which only
+/// another silo hosts, over a real link and across threads, as a silo hosting
+/// neither does. The conformance suite has the rest of it, with
+/// `LocalDispatch` alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a silo that pins an interface never asks the directory for a key it does not: `Host::target` refuses it"]
 async fn silos_pinning_a_grain_reach_those_pinned_elsewhere() {
-    reaches_other_keys(Hosting::Kept).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a silo that pools an interface never asks the directory for a key it does not: `Host::target` refuses it"]
-async fn silos_pooling_a_grain_reach_those_pooled_elsewhere() {
-    reaches_other_keys(Hosting::Pooled).await;
+    let pins = |keys: &'static [u32]| Plan {
+        keeps: keys,
+        pools: keys,
+        ..Plan::default()
+    };
+    let (two, mut turns) = pins(&[2]).start();
+    let one = pins(&[1]).join(&two);
+    let neither = Plan::default().join(&two);
+    for hosting in [Hosting::Kept, Hosting::Pooled] {
+        neither.caller.finds(hosting, 2).await;
+        let mut learnt = Vec::new();
+        for caller in [two.caller, neither.caller, one.caller] {
+            let called = turns.passing(caller.call(hosting, 2, 7)).await;
+            learnt.push((called, caller.post(hosting, 2, 8).await));
+        }
+        assert_eq!(learnt, [(Learnt::Told(Ok(7)), true); 3], "{hosting:?}");
+    }
 }
 
 /// One-way messages for a full grain wait for room, and all of them run.
