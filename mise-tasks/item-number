@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+#MISE description="Reserve the next free number for a backlog item and print it"
+set -euo pipefail
+
+common="$(git rev-parse --path-format=absolute --git-common-dir)"
+if [ -z "${NUMBER_LOCKED:-}" ]; then
+  export NUMBER_LOCKED=1
+  if command -v flock >/dev/null; then exec flock "$common/item-number.lock" "$0" "$@"; fi
+  exec lockf -k "$common/item-number.lock" "$0" "$@"
+fi
+
+last="$(cat "$common/item-number" 2>/dev/null || echo 0)"
+listed="$(git show sweep:docs/backlog.md | sed -nE 's/^- \*\*([0-9]+)\..*/\1/p' | sort -n | tail -n 1)"
+next=$(((last > ${listed:-0} ? last : ${listed:-0}) + 1))
+echo "$next" >"$common/item-number"
+echo "$next"

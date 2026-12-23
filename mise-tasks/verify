@@ -59,10 +59,11 @@ if git diff --quiet "$base" "$tip" -- . ':(exclude)docs' ':(exclude,glob)*.md' '
   builds=()
   tests=()
 fi
-for task in "${quick[@]}" ${builds[@]+"${builds[@]}"}; do
-  check "$task"
-  [ "${#failed[@]}" -eq 0 ] || not_verified
-done
+for task in "${quick[@]}"; do check "$task"; done
+[ "${#failed[@]}" -eq 0 ] || not_verified
+# All of them, so that one run tells every fault.
+for task in ${builds[@]+"${builds[@]}"}; do check "$task"; done
+[ "${#failed[@]}" -eq 0 ] || not_verified
 for task in ${tests[@]+"${tests[@]}"}; do
   check "$task"
 done

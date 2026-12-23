@@ -27,16 +27,45 @@ work="$(worktree_of "$branch")"
 git show-ref --quiet refs/heads/sweep || git branch sweep master
 git merge-base --is-ancestor master sweep || fail "master holds commits sweep does not"
 
+base="$(git merge-base sweep "$branch")"
+code=(-- '*.rs' '*.toml' Cargo.lock '*.proto')
+added() { git diff "$1" "$2" -- '*.md' | grep -E '^\+[^+]' | sort -u || true; }
+written="$(added "$base" "$branch")"
+moved=
+if ! git diff --quiet "$base" sweep "${code[@]}" && ! git diff --quiet "$base" "$branch" "${code[@]}"; then
+  moved=1
+fi
+
 cd "$work"
-git -c rebase.autoStash=false rebase --quiet sweep || {
+git -c rebase.autoStash=false -c rebase.updateRefs=false rebase --quiet sweep || {
   conflicts="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
   git rebase --abort
   fail "conflicts with sweep in $conflicts"
 }
 
+# docs/decisions.md merges by union, which brings back text the other side
+# replaced: a rebase that met no conflict must not add a line of its own.
+revived="$(comm -13 <(echo "$written") <(added sweep HEAD))"
+[ -z "$revived" ] || fail "the rebase brought back or doubled lines of documents:
+$revived"
+doubled="$(
+  sed -nE 's/^- \*\*([0-9]+)\..*/item \1/p' docs/backlog.md | sort | uniq -d
+  sed -nE 's/^- (\*\*[^*]+\*\*).*/\1/p' docs/decisions.md | sort | uniq -d
+)"
+[ -z "$doubled" ] || fail "listed twice in docs/backlog.md or docs/decisions.md:
+$doubled"
+
 for task in check-fmt typos; do
   output="$(mise run "$task" 2>&1)" || { echo "$output" | tail -n 40 >&2; fail "$task"; }
 done
+
+# Each side compiled alone; only together can they clash.
+if [ -n "$moved" ]; then
+  output="$(cargo check --quiet --workspace --all-targets --all-features 2>&1)" || {
+    echo "$output" | grep -A 12 -E '^error' | head -n 60 >&2
+    fail "does not compile on top of sweep"
+  }
+fi
 
 tip="$(git rev-parse HEAD)"
 at="$(worktree_of sweep)"
@@ -45,5 +74,6 @@ if [ -n "$at" ]; then
 else
   git branch --force sweep "$tip"
 fi
+if command -v mbx >/dev/null; then mbx clean >/dev/null || true; fi
 cargo clean --quiet
 echo "LANDED on sweep $tip"
