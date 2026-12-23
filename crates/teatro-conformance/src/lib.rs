@@ -4813,13 +4813,52 @@ where
     }
 }
 
-/// How the links of a silo hold frames until the test decides whether they
-/// take them.
+/// A [`KitLink`] that passes each one-way frame on to its peer and then fails
+/// its turn, so that its silo never hears whether it took the frame.
+#[derive(teatro::LocalDispatch)]
+struct FailingLink<B: Binding> {
+    link: KitLink<B>,
+    /// Told of each one-way frame the link is handed.
+    seen: <B::Channels as Channels>::Sender<()>,
+}
+
+impl<B: Binding> Grain for FailingLink<B> {
+    type Interface = LinkApi<Vec<u8>, KitPeer>;
+    type Error = NoReply;
+}
+
+impl<B: Binding> Pinned for FailingLink<B> {}
+
+impl<B, S> LocalHandle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>>
+    for FailingLink<B>
+where
+    B: Binding + SpawnLocal,
+    S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
+{
+    async fn handle(
+        &mut self,
+        Transmit(frame): Transmit<Vec<u8>, KitPeer>,
+        cx: &mut Cx<S, LinkApi<Vec<u8>, KitPeer>>,
+    ) -> Result<Result<(), Refused>, NoReply> {
+        let one_way = frame.header.kind == Kind::Send;
+        if one_way {
+            let _test_gone = B::Channels::try_send(&self.seen, ());
+        }
+        match LocalHandle::handle(&mut self.link, Transmit(frame), cx).await {
+            Ok(Ok(())) if one_way => Err(NoReply),
+            Ok(answer) => Ok(answer),
+        }
+    }
+}
+
+/// How the links of a silo treat the frames that a test follows.
 enum Holding<B: Binding> {
     /// One at a time, as [`KitLink::severing`] says.
     InTurn(KitHold<B>, bool),
     /// Any number at once, as [`WideLink`] does.
     Abreast(<B::Channels as Channels>::Sender<Held<B>>),
+    /// Passed on at once, as [`FailingLink`] does.
+    Failing(<B::Channels as Channels>::Sender<()>),
 }
 
 /// Whether a silo of the suite's cluster runs counters or reaches them on
@@ -5118,7 +5157,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         }
     }
 
-    /// The silo's links, holding its frames as `hold` says, when given.
+    /// The silo's links, treating its frames as `hold` says, when given.
     fn links(
         boot: &mut Boot<Self>,
         link: KitLink<B>,
@@ -5132,6 +5171,10 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             Some(Holding::Abreast(hold)) => {
                 let hold = hold.clone();
                 local::pin_all(boot, config, WideLink { link, hold })
+            }
+            Some(Holding::Failing(seen)) => {
+                let seen = seen.clone();
+                local::pin_all(boot, config, FailingLink { link, seen })
             }
             None => local::pin_all(boot, config, link),
         }
@@ -12966,6 +13009,57 @@ pub async fn one_way_messages_held_by_their_link_past_the_timeout_leave_once<H: 
     held_past_the_timeout::<H>(binding, 58, false).await;
 }
 
+/// A one-way message whose link fails after it passed the frame on, long
+/// before the response timeout, is handed back to its sender and never sent
+/// again, though the sender's message had time left for another attempt.
+pub async fn one_way_messages_whose_link_fails_after_taking_them_leave_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let (seen, mut frames) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let holds = (Some(Holding::Failing(seen)), None);
+    // A refused frame would be offered again within the post's time.
+    let config = ClusterConfig::builder().fenced_retry(FENCE_MARGIN).build();
+    let (left, right, _running) = linked_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        config,
+        Tuning::LOOSE,
+        (None, holds, None, None, None),
+        (None, |_| {}),
+    )
+    .0;
+    let (client, host) = (Client::new(left), Client::new(right));
+    advertised(&binding, client).await;
+    let counter = 59;
+    let started = binding.now();
+    let sent = client
+        .post_local(&GrainId::<CounterApi>::new(counter), Add(1))
+        .await;
+    let waited = binding.now().saturating_sub(started);
+    assert!(
+        eventually(&binding, || async { count(host, counter).await != Ok(0) }).await,
+        "the frame its link passed on was not handled"
+    );
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    let frames =
+        core::iter::from_fn(|| <H::Binding as Binding>::Channels::try_recv(&mut frames)).count();
+    assert_eq!(frames, 1, "a second frame of the message reached its link");
+    assert_eq!(
+        count(host, counter).await,
+        Ok(1),
+        "the message was handled more than once"
+    );
+    assert!(
+        sent.is_err(),
+        "the sender of a message its link never answered for was not told so"
+    );
+    assert!(
+        waited < RESPONSE_TIMEOUT / 2,
+        "no time was left for a second attempt after {waited:?}"
+    );
+}
+
 /// A one-way frame that came back from a silo the directory no longer
 /// names for its grain, and that [`LEFT`] in role `role` sends on through
 /// links that take it and never answer, is reported lost by [`LEFT`] and
@@ -14018,6 +14112,7 @@ macro_rules! conformance_tests {
             places_given_back_to_a_full_calls_grain_come_back,
             calls_held_by_their_link_past_the_timeout_leave_once,
             one_way_messages_held_by_their_link_past_the_timeout_leave_once,
+            one_way_messages_whose_link_fails_after_taking_them_leave_once,
             one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost,
             one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost_by_hosts,
             calls_their_link_never_confirmed_ask_the_directory_again,
