@@ -6,7 +6,7 @@ teatro explores how far one actor model stretches: the same virtual grains, writ
 
 - **One primitive.** Everything is a grain that exchanges messages. A feature that needs another primitive is the wrong design.
 - **Where a grain lives does not show.** Moves, drains and maintenance of silos do not affect grains or their callers, and remote grains feel local, across trust boundaries too.
-- **Nothing is lost or repeated in silence.** At a drain no message is lost, and none fails within its deadline. At a fence that is best effort. At a crash a message runs at most once, unless its sender asked for it to be sent again. Whoever sent a message can learn that it was not delivered.
+- **Nothing is lost or repeated in silence.** At a drain no message is lost, and none fails within its deadline. At a fence that is best effort. At a crash a message takes effect at most once, unless its sender asked for it to be sent again. What a crash undid may run again from a channel that keeps messages, as if it had never run. Whoever sent a message can learn that it was not delivered.
 - **The user chooses what no framework can guarantee for everyone**: stores, links, placement, identity. teatro says what each choice costs.
 
 ## What wins in a conflict
