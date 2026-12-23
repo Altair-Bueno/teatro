@@ -1,4 +1,3 @@
-use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
@@ -6,9 +5,9 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use duplicate::duplicate;
-use hashbrown::HashMap;
 use teatro::Dispatch;
 use teatro::Grain;
+use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::LocalDispatch;
@@ -17,9 +16,7 @@ use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
-use teatro::Remote;
 use teatro::runtime::Access;
-use teatro::runtime::Fingerprint;
 use teatro::runtime::Holds;
 use teatro::runtime::Respond;
 use teatro::system::Advertise;
@@ -32,123 +29,27 @@ use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro_silo::Binding as _;
+use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Domain;
+use teatro_silo::Route;
 use teatro_silo::Seed;
 use teatro_silo::Silo;
 
-/// The peers that serve the grains of one route.
-#[derive(Debug, Clone)]
-struct Peers<P> {
-    first: P,
-    others: Vec<P>,
-}
+use crate::exports::Reach;
+use crate::routes::FindRoute;
+use crate::routes::RoutesApi;
 
-impl<P> Peers<P> {
-    /// The one that `draw`, a random number, picks.
-    fn at(&self, draw: u64) -> &P {
-        let place = u64::try_from(self.others.len())
-            .ok()
-            .and_then(|others| draw.checked_rem(others.saturating_add(1)))
-            .and_then(|place| usize::try_from(place).ok());
-        place
-            .and_then(|place| place.checked_sub(1))
-            .and_then(|other| self.others.get(other))
-            .unwrap_or(&self.first)
-    }
-}
-
-/// The routes of one interface.
-#[derive(Debug, Clone)]
-struct Known<P> {
-    /// By encoded key.
-    keys: HashMap<Vec<u8>, Peers<P>>,
-    every: Option<Peers<P>>,
-}
-
-/// Which grains live beyond a silo's own domain, and at which peers: those of
-/// an interface under one key, or under every key. The operator's
-/// configuration, read by a [`Beyond`].
-///
-/// A route needs at least one peer. Several are borders of one domain, any of
-/// which reaches the grain.
-///
-/// ```ignore
-/// let routes = Routes::new()
-///     .every::<DepotApi>(border, [other_border])
-///     .key::<DeviceApi>(encoded_key, edge, []);
-/// ```
-#[derive(Debug, Clone)]
-pub struct Routes<P>(HashMap<Fingerprint, Known<P>>);
-
-impl<P> Default for Routes<P> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<P> Routes<P> {
-    /// No routes.
-    #[must_use]
-    pub fn new() -> Self {
-        Self(HashMap::new())
-    }
-
-    /// Also find every grain of `J` at `peer`, or at one of `others`, but for
-    /// the keys with a route of their own.
-    #[must_use]
-    pub fn every<J: GrainInterface<Placement: Remote>>(
-        mut self,
-        peer: P,
-        others: impl IntoIterator<Item = P>,
-    ) -> Self {
-        self.of::<J>().every = Some(Peers {
-            first: peer,
-            others: others.into_iter().collect(),
-        });
-        self
-    }
-
-    /// Also find the grain of `J` under `key` at `peer`, or at one of
-    /// `others`. The key is encoded in the codec of the silo's cluster.
-    #[must_use]
-    pub fn key<J: GrainInterface<Placement: Remote>>(
-        mut self,
-        key: impl Into<Vec<u8>>,
-        peer: P,
-        others: impl IntoIterator<Item = P>,
-    ) -> Self {
-        let peers = Peers {
-            first: peer,
-            others: others.into_iter().collect(),
-        };
-        self.of::<J>().keys.insert(key.into(), peers);
-        self
-    }
-
-    fn of<J: GrainInterface>(&mut self) -> &mut Known<P> {
-        self.0
-            .entry(Fingerprint::interface::<J>())
-            .or_insert_with(|| Known {
-                keys: HashMap::new(),
-                every: None,
-            })
-    }
-
-    fn peers(&self, interface: Fingerprint, key: &[u8]) -> Option<&Peers<P>> {
-        let known = self.0.get(&interface)?;
-        known.keys.get(key).or(known.every.as_ref())
-    }
-}
-
-/// A directory with routes beyond the domain: grains that `routes` names live
-/// at the peers it says, and everything else is up to the domain's own
-/// directory `D`.
+/// A directory with routes beyond the domain: grains that the silo's
+/// [`Routes`](crate::Routes) name live at the peers they say, and everything
+/// else is up to the domain's own directory `D`.
 ///
 /// It is how two domains reach each other without sharing a directory. Each
-/// silo pins one in place of `D`, and names in it the borders of the other
-/// domain: a cloud its edges, each for the keys of its devices, and an edge
-/// the borders of its cloud. The peers join nothing and advertise nothing.
+/// silo pins one in place of `D`, and next to it a
+/// [`RouteTable`](crate::RouteTable), which its routes make
+/// [`RoutesApi`](crate::RoutesApi) reach. The routes name the borders of the
+/// other domain: a cloud its edges, each for the keys of its devices, and an
+/// edge the borders of its cloud. The peers join nothing and advertise nothing.
 /// Nothing a peer sends changes a route, so none can claim, fence or forge a
 /// grain of another.
 ///
@@ -160,15 +61,30 @@ impl<P> Routes<P> {
 /// several tries, each [`ClusterConfig::fenced_retry`](teatro_silo::ClusterConfig::fenced_retry)
 /// apart at least. Renewals, advertisements and releases go to `D` as they are.
 ///
+/// # Changing routes
+///
+/// The table is asked for each lookup and claim, and the operator's code
+/// replaces it with [`ReplaceRoutes`](crate::ReplaceRoutes), sent to each silo
+/// of the domain. When the table gives no answer, neither does this grain, as a
+/// directory that is out of reach: asking `D` could activate a routed grain
+/// here.
+///
+/// The silos differ until the last one has answered. A silo that does not know
+/// a route yet finds nobody, or its own domain's grain if it still hosts the
+/// interface. So a grain that this domain still hosts can run in both domains:
+/// first stop hosting the key here, on every silo, and then add the route. A
+/// silo goes on using an address it remembers for
+/// [`HostConfig::location_ttl`](teatro_silo::HostConfig::location_ttl), so a
+/// route that was moved or taken out is used that long still, and for good
+/// without one, until the peer refuses a message.
+///
+/// A table is lost with its silo: give the current one as a silo starts.
+///
 /// Before routing an interface, know that:
 ///
 /// - **Every silo of the domain needs the same routes.** One without them
 ///   activates the grain itself, or sends its calls on through another silo,
 ///   where the reply finds no way back.
-/// - **Routes are fixed once the grain is pinned.** A new or moved key takes a
-///   restart of the domain's silos, one after the other. Until the last one has
-///   the route, a grain that this domain still hosts can run in both domains.
-///   So first stop hosting the key here, on every silo, and then add the route.
 /// - **No border of this domain may export to a peer what is routed back to
 ///   that peer.** A border sends each message anew, with new hops and a new
 ///   time to live. Between two domains that route a grain to each other, one
@@ -191,67 +107,97 @@ impl<P> Routes<P> {
 /// A border does not check the incarnation in a `Peer` of `teatro-tonic`, so a
 /// route may name any, and holds across restarts of the peer.
 #[derive(Debug)]
-pub struct Beyond<D, P> {
+pub struct Beyond<D> {
     seed: Seed,
-    routes: Routes<P>,
     inner: D,
 }
 
-impl<D, P> Beyond<D, P> {
-    /// `inner`, but for the grains that `routes` names. The silo's `seed`
-    /// spreads lookups among the peers of a route.
+impl<D> Beyond<D> {
+    /// `inner`, but for the grains that the silo's routes name. The silo's
+    /// `seed` spreads lookups among the peers of a route.
     #[must_use]
-    pub const fn new(seed: Seed, routes: Routes<P>, inner: D) -> Self {
-        Self {
-            seed,
-            routes,
-            inner,
+    pub const fn new(seed: Seed, inner: D) -> Self {
+        Self { seed, inner }
+    }
+
+    /// What to ask the table at `now` about `request`, a lookup or a claim,
+    /// and hand it back when it is neither.
+    fn asking<B, P, Q>(&self, now: Duration, request: Q) -> Result<(Asking<B, P>, FindRoute<P>), Q>
+    where
+        B: AsRef<[u8]> + 'static,
+        P: 'static,
+        Q: Holds<Locate<B, P>> + Holds<Claim<B, P>> + From<Locate<B, P>>,
+    {
+        let asking = match Holds::<Locate<B, P>>::take(request) {
+            Ok(locate) => Asking::Locate(locate),
+            Err(request) => Asking::Claim(Holds::<Claim<B, P>>::take(request)?),
+        };
+        let (interface, key) = match &asking {
+            Asking::Locate(locate) => (locate.interface, locate.key.as_ref()),
+            Asking::Claim(claim) => (claim.interface, claim.key.as_ref()),
+        };
+        let nanos = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        let inputs = [interface.get(), nanos];
+        let draw = self.seed.mix_bytes(Domain::Locate, &inputs, key);
+        let find = FindRoute::new(interface, key.to_vec(), draw);
+        Ok((asking, find))
+    }
+}
+
+/// A request that the routes may answer.
+enum Asking<B, P> {
+    Locate(Locate<B, P>),
+    Claim(Claim<B, P>),
+}
+
+impl<B: 'static, P: 'static> Asking<B, P> {
+    /// Answer that the grain lives at `peer`.
+    fn routed<R>(&self, peer: P, responder: &mut R)
+    where
+        R: Respond<Locate<B, P>> + Respond<Claim<B, P>>,
+    {
+        match self {
+            Self::Locate(_) => Respond::<Locate<B, P>>::respond(responder, Some(peer)),
+            Self::Claim(_) => Respond::<Claim<B, P>>::respond(responder, Err(Claimed(peer))),
         }
     }
 
-    /// Answer `request` at `now` when it asks about a grain with a route, and
-    /// hand it back otherwise.
-    fn routed<B, Q, R>(&self, now: Duration, request: Q, responder: &mut R) -> Result<(), Q>
-    where
-        B: AsRef<[u8]> + 'static,
-        P: Clone + 'static,
-        Q: Holds<Locate<B, P>> + Holds<Claim<B, P>> + From<Locate<B, P>> + From<Claim<B, P>>,
-        R: Respond<Locate<B, P>> + Respond<Claim<B, P>>,
-    {
-        let nanos = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
-        let peer = |interface: Fingerprint, key: &B| {
-            let peers = self.routes.peers(interface, key.as_ref())?;
-            let inputs = [interface.get(), nanos];
-            let draw = self.seed.mix_bytes(Domain::Locate, &inputs, key.as_ref());
-            Some(peers.at(draw).clone())
-        };
-        let request = match Holds::<Locate<B, P>>::take(request) {
-            Ok(locate) => match peer(locate.interface, &locate.key) {
-                Some(peer) => {
-                    Respond::<Locate<B, P>>::respond(responder, Some(peer));
-                    return Ok(());
-                }
-                None => return Err(locate.into()),
-            },
-            Err(request) => request,
-        };
-        let claim = Holds::<Claim<B, P>>::take(request)?;
-        match peer(claim.interface, &claim.key) {
-            Some(peer) => {
-                Respond::<Claim<B, P>>::respond(responder, Err(Claimed(peer)));
-                Ok(())
-            }
-            None => Err(claim.into()),
+    fn unrouted<Q: From<Locate<B, P>> + From<Claim<B, P>>>(self) -> Q {
+        match self {
+            Self::Locate(locate) => locate.into(),
+            Self::Claim(claim) => claim.into(),
         }
     }
 }
 
-impl<D: Grain, P: 'static> Grain for Beyond<D, P> {
+/// The peer that the table of `silo` names for `find`.
+async fn find_local<S, P>(silo: &'static S, find: FindRoute<P>) -> Result<Option<P>, NoReply>
+where
+    S: Silo + Route<RoutesApi<P>>,
+    P: Send + 'static,
+{
+    let table = GrainId::<RoutesApi<P>>::new(());
+    let asked = Client::new(silo).request_local(&table, find).await;
+    let asked = asked.map_err(|_undelivered| NoReply)?;
+    asked.reply().await.map_err(NoReply::from)
+}
+
+/// [`find_local`], as a future that moves between threads.
+async fn find_shared<S, P>(silo: &'static S, find: FindRoute<P>) -> Result<Option<P>, NoReply>
+where
+    S: Reach<RoutesApi<P>, FindRoute<P>>,
+    P: Send + 'static,
+{
+    let found = silo.ask(GrainId::new(()), find).await;
+    found.map_err(NoReply::from)
+}
+
+impl<D: Grain> Grain for Beyond<D> {
     type Interface = D::Interface;
     type Error = D::Error;
 }
 
-impl<D: Pinned, P: 'static> Pinned for Beyond<D, P> {}
+impl<D: Pinned> Pinned for Beyond<D> {}
 
 /// The requests of a directory.
 type Asked<B, P> = <DirectoryApi<B, P> as GrainInterface>::Request;
@@ -260,16 +206,16 @@ type Asked<B, P> = <DirectoryApi<B, P> as GrainInterface>::Request;
 // for the directory inside to say.
 duplicate! {
 [
-    dispatch_trait shared_bounds;
-    [teatro::runtime::LocalDispatch] [];
-    [teatro::runtime::Dispatch] [B: Send + Sync, P: Send + Sync, S: Sync, R: Send, Asked<B, P>: Send,];
+    dispatch_trait find shared_bounds;
+    [teatro::runtime::LocalDispatch] [find_local] [S: Route<RoutesApi<P>>,];
+    [teatro::runtime::Dispatch] [find_shared] [B: Send + Sync, P: Sync, S: Reach<RoutesApi<P>, FindRoute<P>>, R: Send, Asked<B, P>: Send,];
 ]
-impl<D, B, P, S, R> dispatch_trait<Cx<S, DirectoryApi<B, P>>, R> for Beyond<D, P>
+impl<D, B, P, S, R> dispatch_trait<Cx<S, DirectoryApi<B, P>>, R> for Beyond<D>
 where
     D: Grain<Interface = DirectoryApi<B, P>>
         + dispatch_trait<Cx<S, DirectoryApi<B, P>>, R, Mailbox = Asked<B, P>>,
     B: AsRef<[u8]> + 'static,
-    P: Clone + 'static,
+    P: Send + 'static,
     S: Silo,
     R: Respond<Locate<B, P>> + Respond<Claim<B, P>>,
     shared_bounds
@@ -291,10 +237,20 @@ where
         responder: &mut R,
     ) -> Result<(), D::Error> {
         let now = cx.silo().binding().now();
-        match self.routed::<B, _, _>(now, request, responder) {
-            Ok(()) => Ok(()),
-            Err(request) => self.inner.dispatch(request, cx, responder).await,
+        let (asking, sought) = match self.asking::<B, P, _>(now, request) {
+            Ok(asking) => asking,
+            Err(request) => return self.inner.dispatch(request, cx, responder).await,
+        };
+        match find(cx.silo(), sought).await {
+            Ok(Some(peer)) => asking.routed(peer, responder),
+            Ok(None) => {
+                let request = asking.unrouted();
+                return self.inner.dispatch(request, cx, responder).await;
+            }
+            // Left unanswered.
+            Err(NoReply) => {}
         }
+        Ok(())
     }
 
     async fn query(
@@ -304,11 +260,22 @@ where
         responder: &mut R,
     ) -> Result<Result<(), D::Error>, Self::Mailbox> {
         let now = cx.silo().binding().now();
-        match self.routed::<B, _, _>(now, request, responder) {
-            Ok(()) => Ok(Ok(())),
-            Err(request) => self.inner.query(request, cx, responder).await,
+        let (asking, sought) = match self.asking::<B, P, _>(now, request) {
+            Ok(asking) => asking,
+            Err(request) => return self.inner.query(request, cx, responder).await,
+        };
+        match find(cx.silo(), sought).await {
+            Ok(Some(peer)) => asking.routed(peer, responder),
+            Ok(None) => {
+                let request = asking.unrouted();
+                return self.inner.query(request, cx, responder).await;
+            }
+            // Left unanswered.
+            Err(NoReply) => {}
         }
+        Ok(Ok(()))
     }
+
 }
 }
 

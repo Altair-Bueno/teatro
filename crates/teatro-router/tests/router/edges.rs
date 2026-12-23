@@ -71,8 +71,11 @@ use teatro_router::LocalBorderConfig;
 use teatro_router::LocalExports;
 use teatro_router::OutsideFrame;
 use teatro_router::Refusal;
+use teatro_router::ReplaceRoutes;
+use teatro_router::RouteTable;
 use teatro_router::RouterConfig;
 use teatro_router::Routes;
+use teatro_router::RoutesApi;
 use teatro_router::Rule;
 use teatro_router::RulePolicy;
 use teatro_router::RulePolicyConfig;
@@ -338,6 +341,7 @@ struct Edge {
     publisher: Host<TopicApi<Reports>, Self>,
     streams: Host<StreamApi<Reports>, Self>,
     border: Host<LocalBorderApi<TokioChannels>, Self>,
+    table: Host<RoutesApi<Peer>, Self>,
     lost: mpsc::UnboundedSender<Undeliverable<Peer>>,
     network: Network<Self>,
 }
@@ -367,6 +371,7 @@ teatro_silo::routes!(Edge {
     TopicApi<Reports> => publisher,
     StreamApi<Reports> => streams,
     LocalBorderApi<TokioChannels> => border,
+    RoutesApi<Peer> => table,
 });
 
 /// A silo's socket, bound before its peers have to name it.
@@ -409,8 +414,8 @@ fn cluster() -> ClusterConfig {
     ClusterConfig::builder().fenced_retry(AGAIN).build()
 }
 
-fn beyond(routes: Routes<Peer>) -> Beyond<Alone<Bytes, Peer>, Peer> {
-    Beyond::new(teatro_tokio::seed().unwrap(), routes, Alone::new())
+fn beyond() -> Beyond<Alone<Bytes, Peer>> {
+    Beyond::new(teatro_tokio::seed().unwrap(), Alone::new())
 }
 
 fn reporting(timeout: Duration) -> SiloConfig {
@@ -480,7 +485,7 @@ impl StartedEdge {
             seed: teatro_tokio::seed().unwrap(),
             config: cluster(),
             links: local::pin_all(&mut boot, config(), TonicLink::new(me, &settings)),
-            directory: local::pin_all(&mut boot, config(), beyond(routes)),
+            directory: local::pin_all(&mut boot, config(), beyond()),
         };
         let exports = LocalExports::new()
             .call::<DeviceApi, Set, _>(Postcard)
@@ -509,6 +514,7 @@ impl StartedEdge {
             publisher: local::pin_all(&mut boot, config(), Publisher::<Reports>::default()),
             streams: local::host_remote(&mut boot, config()),
             border: pin_border(&mut boot, config(), border, exports),
+            table: local::pin_all(&mut boot, config(), RouteTable::new(routes)),
             lost,
             network: local::network(&mut boot, joining),
         }));
@@ -728,6 +734,7 @@ struct Cloud {
     telling: Telling,
     lost: mpsc::UnboundedSender<Undeliverable<Peer>>,
     network: Network<Self>,
+    table: Host<RoutesApi<Peer>, Self>,
 }
 
 impl Cloud {
@@ -772,6 +779,7 @@ teatro_silo::routes!(Cloud {
     AuthenticateApi => authenticate,
     AuthorizeApi => authorize,
     SessionsApi<TokioChannels> => sessions,
+    RoutesApi<Peer> => table,
 });
 
 /// Whether a cloud activates devices that no route names.
@@ -817,10 +825,17 @@ fn plugs() -> (CertificateAuthenticator, RulePolicy) {
 impl StartedCloud {
     /// Start the cloud listening at `socket`, which finds devices where
     /// `routes` say, and answers its callers within `timeout`.
-    fn start(
+    fn start(socket: Socket, routes: Routes<Peer>, twins: Twins, timeout: Duration) -> Self {
+        let remote = HostConfig::default();
+        Self::start_with(socket, routes, (twins, remote), timeout)
+    }
+
+    /// [`start`](Self::start), with `remote` for the devices it does not
+    /// host.
+    fn start_with(
         Socket { listener, settings }: Socket,
         routes: Routes<Peer>,
-        twins: Twins,
+        (twins, remote): (Twins, HostConfig),
         timeout: Duration,
     ) -> Self {
         let mut boot = Boot::new();
@@ -837,7 +852,7 @@ impl StartedCloud {
             seed: teatro_tokio::seed().unwrap(),
             config: cluster(),
             links: shared::pin_all(&mut boot, config(), TonicLink::new(me, &settings)),
-            directory: shared::pin_all(&mut boot, config(), beyond(routes)),
+            directory: shared::pin_all(&mut boot, config(), beyond()),
         };
         let (reports, listening) = shared::topic(&mut boot, TopicConfig::default(), MemoryStores)
             .subscriber::<ListenerApi, Heard>(StoredConfig::default())
@@ -855,7 +870,7 @@ impl StartedCloud {
             spawner: shared::spawner(&mut boot, config()),
             devices: match twins {
                 Twins::Hosted => shared::host_virtual::<Twin, _>(&mut boot, config()),
-                Twins::None => shared::host_remote(&mut boot, config()),
+                Twins::None => shared::host_remote(&mut boot, remote),
             },
             twins: shared::pin_all(&mut boot, config(), MemoryStore::<Twin>::default()),
             depots: shared::pin_all(&mut boot, config(), Depots),
@@ -865,6 +880,7 @@ impl StartedCloud {
             authenticate: shared::pin_all(&mut boot, config(), authenticator),
             authorize: shared::pin_all(&mut boot, config(), policy),
             sessions: pin_sessions(&mut boot, config(), sharding, &Arc::new(exports)),
+            table: shared::pin_all(&mut boot, config(), RouteTable::new(routes)),
             telling,
             lost,
             network: shared::network(&mut boot, joining),
@@ -883,6 +899,14 @@ impl StartedCloud {
             told,
             losses,
         }
+    }
+
+    /// Replace the routes of the cloud, as its operator's code would.
+    async fn replace(&self, routes: Routes<Peer>) {
+        let table = GrainId::<RoutesApi<Peer>>::new(());
+        let sent = Client::new(self.silo).request(&table, ReplaceRoutes(routes));
+        let replaced = sent.await.ok().unwrap();
+        assert_eq!(replaced.reply().await, Ok(()));
     }
 
     /// Call a grain of `J` with `msg`, as a grain of the cloud would.
@@ -1039,6 +1063,50 @@ async fn a_device_nobody_routes_is_undelivered_at_once() {
         assert_eq!(already(&mut edge.told), []);
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_routed_while_the_cloud_runs_is_reached_without_a_restart() {
+    let binding = TokioLocal::current().unwrap();
+    let trusted = authority();
+    let (cloud, edge) = (Socket::bind(&trusted, CLOUD), Socket::bind(&trusted, SEVEN));
+    let (address, routes) = (cloud.address(), device(7, &edge));
+    binding
+        .run_until(Box::pin(async {
+            let _edge = StartedEdge::start(&binding, edge, 70, ROOM, &address);
+            let cloud = StartedCloud::start(cloud, Routes::new(), Twins::None, DEADLINE);
+            let set = || cloud.call::<DeviceApi, _>(7, Set { target: 1 });
+            assert_eq!(set().await, Err(CallError::Refused));
+            cloud.replace(routes).await;
+            assert_eq!(set().await, Ok(70));
+        }))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_taken_out_is_not_used_once_the_remembered_location_ran_out() {
+    let binding = TokioLocal::current().unwrap();
+    let trusted = authority();
+    let (cloud, edge) = (Socket::bind(&trusted, CLOUD), Socket::bind(&trusted, SEVEN));
+    let (address, routes) = (cloud.address(), device(7, &edge));
+    let remembered = Duration::from_millis(20);
+    let remote = HostConfig::builder().location_ttl(Some(remembered)).build();
+    binding
+        .run_until(Box::pin(async {
+            let mut edge = StartedEdge::start(&binding, edge, 70, ROOM, &address);
+            let hosted = (Twins::None, remote);
+            let cloud = StartedCloud::start_with(cloud, routes, hosted, DEADLINE);
+            let set = || cloud.call::<DeviceApi, _>(7, Set { target: 1 });
+            assert_eq!(set().await, Ok(70));
+            assert_eq!(next(&mut edge.told).await, Told::Set(7, 1));
+            cloud.replace(Routes::new()).await;
+            // The location is trusted no longer than this, however slow the
+            // machine.
+            tokio::time::sleep(remembered * 2).await;
+            assert_eq!(set().await, Err(CallError::Refused));
+            assert_eq!(already(&mut edge.told), []);
+        }))
+        .await;
 }
 
 /// A cloud that hosts devices itself activates those without a route, and

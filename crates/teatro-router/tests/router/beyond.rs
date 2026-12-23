@@ -13,9 +13,11 @@ use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
@@ -30,7 +32,11 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro_router::Alone;
 use teatro_router::Beyond;
+use teatro_router::FindRoute;
+use teatro_router::ReplaceRoutes;
+use teatro_router::RouteTable;
 use teatro_router::Routes;
+use teatro_router::RoutesApi;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
@@ -112,12 +118,54 @@ fn claim<J: GrainInterface>(key: u8) -> Claim<Vec<u8>, Peer> {
     Claim::new(Fingerprint::interface::<J>(), vec![key], ClaimNumber(1))
 }
 
-fn routed(inner: Domain) -> Beyond<Domain, Peer> {
-    let routes = Routes::new()
+/// The routes a silo starts with.
+fn first_routes() -> Routes<Peer> {
+    Routes::new()
         .every::<DeviceApi>(FIRST, [SECOND, THIRD])
         .key::<DeviceApi>([7], KEYED, [])
-        .key::<OtherApi>([7], KEYED, []);
-    Beyond::new(Seed::from_bytes([7; 16]), routes, inner)
+        .key::<OtherApi>([7], KEYED, [])
+}
+
+fn routed<D>(inner: D) -> Beyond<D> {
+    Beyond::new(Seed::from_bytes([7; 16]), inner)
+}
+
+/// A table of routes that answers no lookup.
+#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+struct Mute;
+
+impl teatro::Grain for Mute {
+    type Interface = RoutesApi<Peer>;
+    type Error = NoReply;
+}
+
+impl Pinned for Mute {}
+
+duplicate! {
+[
+    handle_trait query_trait maybe_send;
+    [LocalHandle] [LocalQuery] [];
+    [Handle] [Query] [+ Send];
+]
+impl<C> handle_trait<ReplaceRoutes<Peer>, C> for Mute {
+    fn handle(
+        &mut self,
+        _: ReplaceRoutes<Peer>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+        ready(Err(NoReply))
+    }
+}
+
+impl<C> query_trait<FindRoute<Peer>, C> for Mute {
+    fn query(
+        &self,
+        _: FindRoute<Peer>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<Peer>, NoReply>> maybe_send {
+        ready(Err(NoReply))
+    }
+}
 }
 
 /// Runs a scenario where the grains of its silo run too.
@@ -146,6 +194,7 @@ macro_rules! scenarios {
                 binding: $binding,
                 config: SiloConfig,
                 directory: Host<Dir, Self>,
+                table: Host<RoutesApi<Peer>, Self>,
             }
 
             impl Silo for Node {
@@ -161,15 +210,30 @@ macro_rules! scenarios {
                 }
             }
 
-            teatro_silo::routes!(Node { Dir => directory });
+            teatro_silo::routes!(Node {
+                Dir => directory,
+                RoutesApi<Peer> => table,
+            });
 
             fn start(host: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>) -> &'static Node {
+                start_with(host, |boot| {
+                    let table = RouteTable::new(first_routes());
+                    $flavour::pin_all(boot, HostConfig::default(), table)
+                })
+            }
+
+            fn start_with(
+                directory: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>,
+                table: impl FnOnce(&mut Boot<Node>) -> Host<RoutesApi<Peer>, Node>,
+            ) -> &'static Node {
                 let mut boot = Boot::new();
-                let directory = host(&mut boot);
+                let directory = directory(&mut boot);
+                let table = table(&mut boot);
                 let silo: &'static Node = Box::leak(Box::new(Node {
                     binding: <$binding>::current().unwrap(),
                     config: SiloConfig::default(),
                     directory,
+                    table,
                 }));
                 let _running = boot.start(silo).unwrap();
                 silo
@@ -185,6 +249,54 @@ macro_rules! scenarios {
                     return Err(NoReply);
                 };
                 asked.reply().await.map_err(NoReply::from)
+            }
+
+            async fn replace(silo: &'static Node, routes: Routes<Peer>) {
+                let table = GrainId::<RoutesApi<Peer>>::new(());
+                let sent = Client::new(silo).$request(&table, ReplaceRoutes(routes));
+                let replaced = sent.await.ok().unwrap();
+                assert_eq!(replaced.reply().await, Ok(()));
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn lookups_and_claims_follow_the_table_that_replaced_the_first() {
+                let (told, _asked) = mpsc::unbounded_channel();
+                let silo = start(|boot| {
+                    $flavour::pin_all(boot, HostConfig::default(), routed(Domain(told)))
+                });
+                let scenario = async {
+                    let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
+                    assert_eq!(claimed, Err(Claimed(KEYED)));
+                    let routes = Routes::new().key::<DeviceApi>([7], SECOND, []);
+                    replace(silo, routes).await;
+                    let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
+                    assert_eq!(claimed, Err(Claimed(SECOND)));
+                    assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Some(SECOND)));
+                    // No route is left of the first table.
+                    assert_eq!(ask(silo, locate::<OtherApi>(7)).await, Ok(Some(HOLDER)));
+                    replace(silo, Routes::new()).await;
+                    let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
+                    assert_eq!(claimed, Err(Claimed(HOLDER)));
+                };
+                silo.binding.drive(scenario).await;
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_table_that_does_not_answer_lets_no_grain_be_claimed() {
+                let (told, mut asked) = mpsc::unbounded_channel();
+                let silo = start_with(
+                    |boot| $flavour::pin_all(boot, HostConfig::default(), routed(Domain(told))),
+                    |boot| $flavour::pin_all(boot, HostConfig::default(), Mute),
+                );
+                let scenario = async {
+                    // Whether the table has a route for it is not known.
+                    for key in [7, 8] {
+                        assert_eq!(ask(silo, claim::<OtherApi>(key)).await, Err(NoReply));
+                        assert_eq!(ask(silo, locate::<OtherApi>(key)).await, Err(NoReply));
+                    }
+                    assert!(asked.try_recv().is_err(), "the domain was asked");
+                };
+                silo.binding.drive(scenario).await;
             }
 
             #[tokio::test(start_paused = true)]

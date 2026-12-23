@@ -72,6 +72,9 @@
 //!   devices. An edge that keeps its grains on one thread has a `LocalBorder`
 //!   for that (feature `certificate`), which trusts whom it lets in.
 //!
+//! Each silo's routes are in its [`RouteTable`], which its operator's code
+//! replaces while the silo runs: see [`Beyond`](Beyond#changing-routes).
+//!
 //! Neither writes into the other's directory, so an edge can claim, fence or
 //! forge nothing in the cloud. In return, the cloud has to be able to dial the
 //! edge at an address it knows, and is not told whether an edge is there.
@@ -122,6 +125,7 @@ pub mod http;
 mod identity;
 #[cfg(feature = "certificate")]
 mod local;
+mod routes;
 mod rules;
 mod session;
 #[cfg(feature = "token")]
@@ -141,7 +145,6 @@ pub use authorize::KeyRule;
 pub use authorize::Resource;
 pub use beyond::Alone;
 pub use beyond::Beyond;
-pub use beyond::Routes;
 #[cfg(feature = "certificate")]
 pub use certificate::AttributeTable;
 #[cfg(feature = "certificate")]
@@ -175,6 +178,11 @@ pub use local::LocalBorderConfig;
 pub use local::LocalExports;
 #[cfg(feature = "certificate")]
 pub use local::pin_border;
+pub use routes::FindRoute;
+pub use routes::ReplaceRoutes;
+pub use routes::RouteTable;
+pub use routes::Routes;
+pub use routes::RoutesApi;
 pub use rules::Rule;
 pub use rules::RulePolicy;
 pub use rules::RulePolicyConfig;
