@@ -313,6 +313,29 @@ impl Ledger {
         Ok(())
     }
 
+    /// End `session`, whose first write as silo `me` was not confirmed, unless
+    /// another silo runs it. If nothing is there, a mark keeps the write out,
+    /// should it still arrive.
+    pub(crate) async fn disown(
+        &self,
+        session: SessionId,
+        me: &[u8],
+        attempts: u32,
+    ) -> Result<(), async_nats::Error> {
+        let subject = self.session(session);
+        for _ in 0..attempts {
+            let found = self.read(&subject).await?;
+            let ends = match &found.value {
+                Some(silo) => silo == me,
+                None => found.sequence == 0,
+            };
+            if !ends || self.erase(&subject, Some(found.sequence)).await?.is_ok() {
+                return Ok(());
+            }
+        }
+        Err("the session keeps changing".into())
+    }
+
     /// Every message written from now on to a subject under one of `kinds`.
     pub(crate) async fn watch(&self, kinds: &[&str]) -> Result<Ordered, async_nats::Error> {
         let consumer = self

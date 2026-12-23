@@ -343,6 +343,7 @@ pub(crate) fn nats_directory(replicas: usize) -> DirectoryConfig {
         .replicas(replicas)
         .ttl_margin(LEASE)
         .coalesce(LEASE / 20)
+        .start_allowance(LEASE)
         .marker_ttl(Duration::from_secs(1))
         .sweep_every(Duration::from_secs(1))
         .recheck_every(LEASE * 2)

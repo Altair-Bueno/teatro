@@ -544,6 +544,30 @@ pub async fn restarted_silos_supersede_their_earlier_incarnation<H: DirectoryHar
     );
 }
 
+/// A run of a silo that a later one superseded is told so by every renewal,
+/// and takes nothing from the later one. It may come back once that left.
+pub async fn superseded_silos_are_told_until_the_later_run_left<H: DirectoryHarness>(
+    mut cluster: H,
+) {
+    let mut earlier = cluster.open(1).await;
+    let mut later = cluster.open(1).await;
+    let mut other = cluster.open(2).await;
+    assert_eq!(later.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
+    for _ in 0..2 {
+        assert_eq!(earlier.renew(LEASE).await, Ok(Err(Superseded)));
+        assert_eq!(earlier.claim(tallies(), b"j", FIRST).await, Err(NoReply));
+        assert_leases(&mut cluster, 2).await;
+        assert_eq!(later.renew(LEASE).await, Ok(Ok(Term::OPENING)));
+        assert_eq!(
+            other.claim(tallies(), b"k", FIRST).await,
+            Ok(Err(Claimed(later.peer())))
+        );
+    }
+    assert_eq!(later.leave().await, Ok(()));
+    relapsed(&mut earlier, Term::OPENING).await;
+    assert_eq!(earlier.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
+}
+
 /// A silo keeps its claims for its lease and renewal period, at least,
 /// from when it asked for its last renewal that the directory confirmed:
 /// a silo fenced for want of renewals counts on them until then. When the
@@ -619,6 +643,7 @@ macro_rules! directory_scenarios {
             left_silos_stay_gone_when_their_identity_returns,
             lapsed_silos_only_release_and_look_up,
             restarted_silos_supersede_their_earlier_incarnation,
+            superseded_silos_are_told_until_the_later_run_left,
             claims_outlive_the_last_renewal,
             silos_with_an_identity_already_present_are_refused
         );

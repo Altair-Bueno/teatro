@@ -51,13 +51,17 @@ use crate::trace;
 use crate::upkeep::Upkeep;
 use crate::wire::encode;
 
-/// The silo's current session, or its last one if it left.
+/// What the silo has of a session: one at most, whatever became of those
+/// before.
 #[derive(Debug)]
 enum Session {
-    /// The silo runs it, and renews it.
+    /// The silo runs it.
     Running(Running),
-    /// The silo ended it to leave the cluster, for good.
-    Left { id: SessionId },
+    /// The silo gave its last one up, or is only starting its first, and has
+    /// no other yet. How old the last one was matters no more.
+    Between(Past),
+    /// The silo left the cluster, for good.
+    Left(Past),
 }
 
 /// A session the silo runs.
@@ -66,34 +70,92 @@ struct Running {
     id: SessionId,
     /// The last renewal confirmed.
     sequence: u64,
-    /// When that renewal was sent.
+    /// When the last renewal that counts was sent.
     renewed: Duration,
+    /// How much longer the session lasts, in the one the directory was opened
+    /// with, until a [`Renew`] is answered: until then the silo may have
+    /// started, and count its own lease from, any time since.
+    opening: Option<Duration>,
     /// The advertisements made in this session.
     adverts: BTreeSet<String>,
 }
 
-/// What a renewal does on finding the session ended.
+/// What a silo without a session remembers of those it had.
+#[derive(Debug, Clone, Copy)]
+struct Past {
+    /// The last session that could make claims.
+    last: Option<SessionId>,
+    /// The session still to be ended. There is one at most, as the silo
+    /// starts none before it ended the one before.
+    owed: Option<Owed>,
+}
+
+/// A session of which something may be left.
+#[derive(Debug, Clone, Copy)]
+enum Owed {
+    /// The silo wrote it.
+    Stored(SessionId),
+    /// The silo tried to write it and does not know whether it did, nor
+    /// whether another silo runs it.
+    Unconfirmed(SessionId),
+}
+
+/// How far a session is, by the silo's clock, since the last renewal that
+/// counts was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OnLapse {
-    /// Start another session, with the next [`Term`].
-    Restart,
-    /// Leave the session as it is, and get no reply.
-    Refuse,
+enum Age {
+    /// The last renewal does for another.
+    Fresh,
+    /// The session can be renewed.
+    Standing,
+    /// A renewal might arrive just as the session expires, and be erased by
+    /// the server after it was confirmed. Turns that ran as the silo fenced may
+    /// still count on the session, so it is not ended either.
+    Late,
+    /// Nothing counts on the session any more.
+    Over,
+}
+
+/// The ages at which a session changes.
+#[derive(Debug, Clone, Copy)]
+struct Ages {
+    coalesce: Duration,
+    late: Duration,
+    over: Duration,
+}
+
+/// Whether the session the silo runs is still its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Stands,
+    Lost,
+}
+
+/// How a session comes to be started.
+#[derive(Debug, Clone, Copy)]
+enum Start {
+    /// The directory is opened: the silo takes its name from whoever has it,
+    /// and its session lasts this much longer.
+    Opening(Duration),
+    /// A renewal replaces the session given up: the silo takes its name only
+    /// if its record is still the one with this sequence.
+    Again { name: u64 },
 }
 
 impl Session {
-    const fn id(&self) -> SessionId {
+    /// The session that made the silo's claims.
+    const fn id(&self) -> Option<SessionId> {
         match self {
-            Self::Running(running) => running.id,
-            Self::Left { id } => *id,
+            Self::Running(running) => Some(running.id),
+            Self::Between(past) | Self::Left(past) => past.last,
         }
     }
 
-    /// The session the silo runs; a silo that left gets no reply.
+    /// The session the silo runs; a silo without one gets no reply.
     const fn running(&self) -> Result<&Running, NoReply> {
         match self {
             Self::Running(running) => Ok(running),
-            Self::Left { .. } => Err(NoReply),
+            Self::Between(_) | Self::Left(_) => Err(NoReply),
         }
     }
 
@@ -101,8 +163,53 @@ impl Session {
     const fn running_mut(&mut self) -> Result<&mut Running, NoReply> {
         match self {
             Self::Running(running) => Ok(running),
-            Self::Left { .. } => Err(NoReply),
+            Self::Between(_) | Self::Left(_) => Err(NoReply),
         }
+    }
+
+    /// What is left of it once the silo runs it no more.
+    const fn past(&self) -> Past {
+        match self {
+            Self::Running(running) => Past {
+                last: Some(running.id),
+                owed: Some(Owed::Stored(running.id)),
+            },
+            Self::Between(past) | Self::Left(past) => *past,
+        }
+    }
+
+    /// Remember which session is still to be ended, if the silo runs none.
+    const fn owe(&mut self, session: Option<Owed>) {
+        match self {
+            Self::Running(_) => {}
+            Self::Between(past) | Self::Left(past) => past.owed = session,
+        }
+    }
+}
+
+impl Ages {
+    fn of(&self, session: &Running, now: Duration) -> Age {
+        let age = now.saturating_sub(session.renewed);
+        let longer = session.opening.unwrap_or_default();
+        if age < self.coalesce {
+            Age::Fresh
+        } else if age < self.late + longer {
+            Age::Standing
+        } else if age < self.over + longer {
+            Age::Late
+        } else {
+            Age::Over
+        }
+    }
+
+    /// Whether the silo may claim grains. One that started so late after
+    /// opening the directory that its own lease could outlast its session may
+    /// not, until a renewal was answered.
+    fn claims(&self, session: &Running, now: Duration) -> bool {
+        let age = now.saturating_sub(session.renewed);
+        session
+            .opening
+            .is_none_or(|longer| age < self.coalesce + longer)
     }
 }
 
@@ -115,13 +222,36 @@ impl Session {
 /// lasts. All records are written only if they are still what the writer
 /// believes, so of several silos claiming a grain one wins.
 ///
-/// A session that expired cannot be renewed. Its silo starts another one
+/// A session that ended cannot be renewed. Its silo starts another one
 /// with the next renewal, which answers another [`Term`] from then on, so the
 /// silo fences at once; until then claims fail, and advertisements and
 /// withdrawals get no reply, as only a renewal starts a session. Claims of the
 /// old session are void, even for the silo that made them. A session outlives
 /// the silo's own lease by a margin, so a silo cut off from NATS fences its
 /// activations before another silo may claim them.
+///
+/// What a renewal does depends on how long ago, by the silo's clock, the last
+/// one was sent that NATS confirmed in time:
+///
+/// - Within [`coalesce`](DirectoryConfig::coalesce) it writes nothing.
+/// - Until the silo's lease, a renewal period and `coalesce` have passed, 41
+///   seconds by default, it renews the session.
+/// - After that it gets no reply, for as long as
+///   [`ttl_margin`](DirectoryConfig::ttl_margin). NATS may erase what it
+///   confirms just as the session expires, and turns that still run count on
+///   the session. So a silo that could not renew in time, even if NATS came
+///   back a little before, stays fenced until the first renewal after the
+///   margin.
+/// - Then it ends the session, whatever NATS still holds of it, and starts
+///   another.
+///
+/// The session a directory is opened with lasts longer, by
+/// [`start_allowance`](DirectoryConfig::start_allowance), until the silo's
+/// first renewal is confirmed, as [`open`](Self::open) says.
+///
+/// While a later run of the silo's name has a session, renewals answer
+/// [`Superseded`] and start none; the silo comes back once that session ended.
+/// A silo without a name is never superseded.
 ///
 /// A silo that finished draining ends its session, instead of letting it
 /// expire, and its directory refuses claims and advertisements from then
@@ -163,8 +293,7 @@ pub struct NatsDirectory<P, C> {
     codec: C,
     seed: Seed,
     sessions: Draws,
-    ttl: Duration,
-    coalesce: Duration,
+    ages: Ages,
     sweep_every: Duration,
     retry_every: Duration,
     retry_max: Duration,
@@ -179,7 +308,7 @@ impl<P, C> fmt::Debug for NatsDirectory<P, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NatsDirectory")
             .field("session", &self.session)
-            .field("ttl", &self.ttl)
+            .field("ages", &self.ages)
             .finish_non_exhaustive()
     }
 }
@@ -199,32 +328,6 @@ fn nanos(time: Duration) -> u64 {
 fn unconfirmed(error: async_nats::Error) -> NoReply {
     trace::cluster("answering a directory request", error);
     NoReply
-}
-
-async fn start(
-    ledger: &Ledger,
-    sessions: &mut Draws,
-    me: &Bytes,
-    name: Option<&str>,
-    ttl: Duration,
-    attempts: u32,
-) -> Result<Running, async_nats::Error> {
-    let id = SessionId(sessions.draw());
-    let renewed = ledger.now();
-    let sequence = ledger
-        .write(&ledger.session(id), 0, me.clone(), Some(ttl))
-        .await?
-        .map_err(|Outdated| "the session exists already")?;
-    if let Some(name) = name {
-        take_name(ledger, name, id, attempts).await?;
-    }
-    enroll(ledger, id, me, attempts).await?;
-    Ok(Running {
-        id,
-        sequence,
-        renewed,
-        adverts: BTreeSet::new(),
-    })
 }
 
 /// Run `session` under `name`, ending the one that did before.
@@ -259,6 +362,16 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     /// lookups among the silos advertising a grain: two silos from one seed
     /// draw the same sessions, and the second fails to start.
     ///
+    /// Start the silo soon after: its session begins here, its own lease only
+    /// when it starts. If it starts more than
+    /// [`start_allowance`](DirectoryConfig::start_allowance) and
+    /// [`coalesce`](DirectoryConfig::coalesce) later, 16 seconds by default,
+    /// calls to grains it would have to claim fail until its first renewal is
+    /// confirmed. If by then the session is too old to be renewed, as
+    /// [`NatsDirectory`] says, they fail until it is over. A silo that dies
+    /// before that renewal keeps others from its grains for the allowance
+    /// longer than one that dies later.
+    ///
     /// Every nats-server that keeps the stream must be 2.14 or later. Older
     /// ones may lose what they confirmed: some 2.11 releases erase a claim
     /// made as the mark of a released one expires, so that two silos hold
@@ -272,7 +385,10 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     /// 2.14, or when `JetStream` cannot be reached, has no suitable stream or
     /// refuses to create it. A cluster that just created
     /// the stream, or lost the server leading it, fails for a moment: try
-    /// again.
+    /// again with another seed, since the session drawn from this one may have
+    /// been used up. A session that was begun is ended, if NATS can be reached.
+    /// Dropping the future instead ends nothing, and the session it may have
+    /// begun lasts until it expires.
     pub async fn open<B>(
         jetstream: JetStream,
         me: &P,
@@ -291,33 +407,43 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             .ok_or(DirectoryError::Encode)?
             .into();
         let ledger = Ledger::open(jetstream, settings, Timer::new(binding)).await?;
-        let ttl = cluster.lease + cluster.renew_every + settings.ttl_margin + settings.coalesce;
-        let name = cluster.name.clone();
-        let attempts = settings.claim_attempts;
-        let mut sessions = seed.draws(Domain::Session);
-        let session = start(&ledger, &mut sessions, &me, name.as_deref(), ttl, attempts)
-            .await
-            .map_err(DirectoryError::Session)?;
-        Ok(Self {
+        let late = cluster.lease + cluster.renew_every + settings.coalesce;
+        let mut directory = Self {
             ledger,
-            session: Session::Running(session),
+            session: Session::Between(Past {
+                last: None,
+                owed: None,
+            }),
             term: Term::OPENING,
             me,
-            name,
+            name: cluster.name.clone(),
             codec,
             seed,
-            sessions,
-            ttl,
-            coalesce: settings.coalesce,
+            sessions: seed.draws(Domain::Session),
+            ages: Ages {
+                coalesce: settings.coalesce,
+                late,
+                over: late + settings.ttl_margin,
+            },
             sweep_every: settings.sweep_every,
             retry_every: settings.retry_every,
             retry_max: settings.retry_max,
             retry_jitter: settings.retry_jitter,
             recheck_every: settings.recheck_every,
-            attempts,
+            attempts: settings.claim_attempts,
             max_key_len: settings.max_key_len,
             peer: PhantomData,
-        })
+        };
+        let begun = directory.begin(Start::Opening(settings.start_allowance));
+        let error = match begun.await {
+            Ok(Ok(())) => return Ok(directory),
+            Ok(Err(Outdated)) => "another silo took the name".into(),
+            Err(error) => error,
+        };
+        if let Err(error) = directory.settle().await {
+            trace::cluster("ending a session that failed to start", error);
+        }
+        Err(DirectoryError::Session(error))
     }
 
     /// The work this directory needs done besides answering its silo, for
@@ -364,56 +490,158 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         self.codec.decode(peer).map_err(|_undecodable| NoReply)
     }
 
-    /// End the session for good, as a silo that finished draining does.
+    /// End the session for good, as a silo that finished draining does, or
+    /// what an earlier attempt left of it.
     async fn leave(&mut self) -> Result<(), async_nats::Error> {
-        let id = self.session.id();
-        self.session = Session::Left { id };
-        self.ledger.end(id).await
+        self.session = Session::Left(self.session.past());
+        self.settle().await
     }
 
-    /// Renew the session. If it ended, start another one when `lapsed` says
-    /// to, or else get no reply. A silo that left gets no reply.
-    async fn renew(&mut self, lapsed: OnLapse) -> Result<Term, NoReply> {
-        let now = self.ledger.now();
-        let session = self.session.running_mut()?;
-        if now.saturating_sub(session.renewed) < self.coalesce {
-            return Ok(self.term);
+    /// End the session that the silo owes the cluster to end, if any.
+    ///
+    /// Of one whose first write was not confirmed, whatever NATS holds then
+    /// decides whose it is.
+    async fn settle(&mut self) -> Result<(), async_nats::Error> {
+        match self.session.past().owed {
+            Some(Owed::Stored(id)) => self.ledger.end(id).await?,
+            Some(Owed::Unconfirmed(id)) => {
+                self.ledger.disown(id, &self.me, self.attempts).await?;
+            }
+            None => {}
         }
+        self.session.owe(None);
+        Ok(())
+    }
+
+    /// Start a session, which the silo runs from then on. If the silo's name
+    /// went to somebody else meanwhile, or this fails, the silo owes to end
+    /// what was begun.
+    async fn begin(&mut self, start: Start) -> Result<Result<(), Outdated>, async_nats::Error> {
+        let id = SessionId(self.sessions.draw());
+        let opening = match start {
+            Start::Opening(longer) => Some(longer),
+            Start::Again { .. } => None,
+        };
+        let ttl = self.ages.over + opening.unwrap_or_default();
+        let subject = self.ledger.session(id);
+        self.session.owe(Some(Owed::Unconfirmed(id)));
+        let renewed = self.ledger.now();
+        let written = self.ledger.write(&subject, 0, self.me.clone(), Some(ttl));
+        let Ok(sequence) = written.await? else {
+            self.session.owe(None);
+            return Err("the session exists already".into());
+        };
+        self.session.owe(Some(Owed::Stored(id)));
+        if let Some(name) = &self.name {
+            match start {
+                Start::Opening(_) => take_name(&self.ledger, name, id, self.attempts).await?,
+                Start::Again { name: expected } => {
+                    let subject = self.ledger.name(name);
+                    let taken = self
+                        .ledger
+                        .write(&subject, expected, signed(id, &[]), None)
+                        .await?;
+                    if taken.is_err() {
+                        return Ok(Err(Outdated));
+                    }
+                }
+            }
+        }
+        enroll(&self.ledger, id, &self.me, self.attempts).await?;
+        self.session = Session::Running(Running {
+            id,
+            sequence,
+            renewed,
+            opening,
+            adverts: BTreeSet::new(),
+        });
+        Ok(Ok(()))
+    }
+
+    /// The sequence of the record of this silo's name, if the silo may take
+    /// it: nobody runs under it. The sessions of this silo all ended by now.
+    async fn vacancy(&self) -> Result<Option<u64>, async_nats::Error> {
+        let Some(name) = &self.name else {
+            return Ok(Some(0));
+        };
+        let found = self.ledger.read(&self.ledger.name(name)).await?;
+        let holder = found.value.as_deref().and_then(signature);
+        if let Some((holder, _)) = holder
+            && !self.ledger.ended(holder).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(found.sequence))
+    }
+
+    /// Start another session in place of the one given up, unless a later run
+    /// of the silo's name has one.
+    async fn restart(&mut self) -> Result<Result<Term, Superseded>, async_nats::Error> {
+        for _ in 0..self.attempts {
+            self.settle().await?;
+            let Some(name) = self.vacancy().await? else {
+                return Ok(Err(Superseded));
+            };
+            if self.begin(Start::Again { name }).await?.is_ok() {
+                return Ok(Ok(self.term));
+            }
+        }
+        Err("other silos keep starting under the same name".into())
+    }
+
+    /// Renew the session, or start another one if it ended. A silo that left
+    /// gets no reply.
+    async fn renew(&mut self) -> Result<Result<Term, Superseded>, NoReply> {
+        match self.session {
+            Session::Running(_) => {
+                if self.keep().await? == Kept::Stands {
+                    self.session.running_mut()?.opening = None;
+                    return Ok(Ok(self.term));
+                }
+                self.session = Session::Between(self.session.past());
+                self.term = Term(self.term.0 + 1);
+            }
+            Session::Between(_) => {}
+            Session::Left(_) => return Err(NoReply),
+        }
+        self.restart().await.map_err(unconfirmed)
+    }
+
+    /// Renew the session the silo runs if its [`Age`] asks for it, and tell
+    /// whether it stands. No reply means that this is not known, or that the
+    /// session can neither be renewed nor ended yet.
+    async fn keep(&mut self) -> Result<Kept, NoReply> {
+        let session = self.session.running_mut()?;
         let subject = self.ledger.session(session.id);
         for _ in 0..self.attempts {
             let sent = self.ledger.now();
+            match self.ages.of(session, sent) {
+                Age::Fresh => return Ok(Kept::Stands),
+                Age::Standing => {}
+                Age::Late => {
+                    return Err(unconfirmed("the session is too old to be renewed".into()));
+                }
+                Age::Over => return Ok(Kept::Lost),
+            }
+            let ttl = self.ages.over + session.opening.unwrap_or_default();
             let renewed = self
                 .ledger
-                .write(&subject, session.sequence, self.me.clone(), Some(self.ttl))
+                .write(&subject, session.sequence, self.me.clone(), Some(ttl))
                 .await
                 .map_err(unconfirmed)?;
             if let Ok(sequence) = renewed {
+                if self.ages.of(session, self.ledger.now()) == Age::Over {
+                    return Err(unconfirmed("the renewal was confirmed too late".into()));
+                }
                 session.sequence = sequence;
                 session.renewed = sent;
-                return Ok(self.term);
+                return Ok(Kept::Stands);
             }
             let found = self.ledger.read(&subject).await.map_err(unconfirmed)?;
-            if found.value.is_some() && found.sequence > session.sequence {
-                session.sequence = found.sequence;
-                continue;
+            if found.value.is_none() || found.sequence <= session.sequence {
+                return Ok(Kept::Lost);
             }
-            if lapsed == OnLapse::Refuse {
-                return Err(NoReply);
-            }
-            self.ledger.end(session.id).await.map_err(unconfirmed)?;
-            let started = start(
-                &self.ledger,
-                &mut self.sessions,
-                &self.me,
-                self.name.as_deref(),
-                self.ttl,
-                self.attempts,
-            )
-            .await
-            .map_err(unconfirmed)?;
-            self.session = Session::Running(started);
-            self.term = Term(self.term.0 + 1);
-            return Ok(self.term);
+            session.sequence = found.sequence;
         }
         Err(unconfirmed("the session keeps changing".into()))
     }
@@ -458,7 +686,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                 .ok();
             return Ok(());
         }
-        self.renew(OnLapse::Refuse).await?;
+        if self.keep().await? == Kept::Lost {
+            return Err(NoReply);
+        }
         let session = self.session.running_mut()?;
         let subject = subject(&self.ledger, session.id);
         if !session.adverts.contains(&subject) {
@@ -487,7 +717,11 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     where
         C: Decode<P>,
     {
-        let id = self.session.running()?.id;
+        let session = self.session.running()?;
+        if !self.ages.claims(session, self.ledger.now()) {
+            return Err(NoReply);
+        }
+        let id = session.id;
         let subject = self
             .ledger
             .under("claim", &self.suffix(claim.interface, &claim.key)?);
@@ -537,7 +771,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                     .as_deref()
                     .and_then(claim_of)
                     .is_some_and(|(session, number, _)| {
-                        session == self.session.id() && number <= release.number
+                        Some(session) == self.session.id() && number <= release.number
                     });
             if !covered {
                 return Ok(());
@@ -625,7 +859,7 @@ duplicate! {
         shared_bounds
     {
         async fn handle(&mut self, _: Renew, _: &mut X) -> Result<Result<Term, Superseded>, NoReply> {
-            self.renew(OnLapse::Restart).await.map(Ok)
+            self.renew().await
         }
     }
 

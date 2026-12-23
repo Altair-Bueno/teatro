@@ -159,13 +159,25 @@ pub struct DirectoryConfig {
     /// How much longer than the silo's lease and renewal period its session
     /// lasts. A silo out of reach of NATS fences when its lease ends; the
     /// margin must leave its grains time to finish the turns they are in,
-    /// and exceed how far apart the clocks of the NATS servers are.
+    /// and exceed how far apart the clocks of the NATS servers are. For as long
+    /// as the margin runs the session is neither renewed nor replaced, as
+    /// [`NatsDirectory`](crate::NatsDirectory) says, so a longer one keeps a
+    /// silo fenced for longer after NATS was out of reach.
     #[builder(default = Duration::from_secs(15))]
     pub ttl_margin: Duration,
     /// How long after a renewal of the session the next ones count on it
     /// instead of renewing it again. The session lasts this much longer.
     #[builder(default = Duration::from_secs(1))]
     pub coalesce: Duration,
+    /// How much later than [`NatsDirectory::open`](crate::NatsDirectory::open)
+    /// a silo may start, on top of [`coalesce`](Self::coalesce), and claim
+    /// grains before its first renewal is confirmed. Until then its session
+    /// lasts this much longer, as the silo counts its own lease from when it
+    /// starts. A silo that dies before its first confirmed renewal keeps
+    /// others from its grains for this much longer too. One that takes longer
+    /// to start claims nothing until that renewal.
+    #[builder(default = Duration::from_secs(15))]
+    pub start_allowance: Duration,
     /// How long the traces of ended sessions and released claims stay in the
     /// stream, at least a second.
     #[builder(default = Duration::from_secs(60))]

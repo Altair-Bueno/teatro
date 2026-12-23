@@ -28,6 +28,7 @@ mod presence;
 mod reminders;
 mod senders;
 mod server;
+mod sessions;
 mod silo;
 mod store;
 mod tally;

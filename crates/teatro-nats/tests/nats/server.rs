@@ -5,6 +5,7 @@ pub(crate) use teatro_fixtures::NatsCluster as Trio;
 pub(crate) use teatro_fixtures::nats;
 pub(crate) use teatro_fixtures::nats_cluster;
 use tokio::io::AsyncBufReadExt as _;
+use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 use tokio::io::BufReader;
@@ -12,7 +13,6 @@ use tokio::io::copy;
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
-use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -94,16 +94,18 @@ pub(crate) struct Withheld {
     pub(crate) pass: oneshot::Sender<()>,
 }
 
-/// The next line a client sent, with its payload if it publishes one.
-async fn command(from_client: &mut BufReader<OwnedReadHalf>) -> Option<Vec<u8>> {
+/// The next line a client or a server sent, with its payload if it carries a
+/// message.
+async fn command(from: &mut BufReader<impl AsyncRead + Unpin>) -> Option<Vec<u8>> {
     let mut command = Vec::new();
-    let read = from_client.read_until(b'\n', &mut command).await;
+    let read = from.read_until(b'\n', &mut command).await;
     read.ok().filter(|n| *n > 0)?;
-    if command.starts_with(b"PUB ") || command.starts_with(b"HPUB ") {
+    let carries = [&b"PUB "[..], b"HPUB ", b"MSG ", b"HMSG "];
+    if carries.iter().any(|verb| command.starts_with(verb)) {
         let line = String::from_utf8_lossy(&command);
         let len: usize = line.split_whitespace().last()?.parse().unwrap();
         let mut payload = vec![0; len + 2];
-        from_client.read_exact(&mut payload).await.ok()?;
+        from.read_exact(&mut payload).await.ok()?;
         command.extend(payload);
     }
     Some(command)
@@ -153,4 +155,142 @@ pub(crate) async fn withholding(
         }
     });
     (address, Withheld { kept, pass })
+}
+
+/// What becomes of a write sent through [`meddling`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// It never reaches the server, and fails.
+    Unsent,
+    /// The server stores it, and it fails for its writer all the same.
+    Unanswered,
+}
+
+/// What a [`Meddler`] does with the answer to a write.
+enum Answer {
+    Fail,
+    Hold(oneshot::Sender<()>, oneshot::Receiver<()>),
+}
+
+/// The next message to meddle with.
+struct Meddling {
+    chosen: fn(&str) -> bool,
+    /// Whether the server gets it.
+    sent: bool,
+    answer: Answer,
+}
+
+/// Meddles with writes on the way from [`meddling`].
+pub(crate) struct Meddler {
+    asks: mpsc::UnboundedSender<Meddling>,
+}
+
+impl Meddler {
+    /// Have the next write that `chosen` picks fail. Writers are told of an
+    /// error, as nothing then waits for a timeout.
+    pub(crate) fn fail(&self, fate: Fate, chosen: fn(&str) -> bool) {
+        let asked = self.asks.send(Meddling {
+            chosen,
+            sent: fate == Fate::Unanswered,
+            answer: Answer::Fail,
+        });
+        assert!(asked.is_ok(), "the connection ended");
+    }
+
+    /// Keep back the answer to the next write that `chosen` picks, and all
+    /// that the server says after it.
+    pub(crate) fn hold(&self, chosen: fn(&str) -> bool) -> Withheld {
+        let (keeps, kept) = oneshot::channel();
+        let (pass, passed) = oneshot::channel();
+        let asked = self.asks.send(Meddling {
+            chosen,
+            sent: true,
+            answer: Answer::Hold(keeps, passed),
+        });
+        assert!(asked.is_ok(), "the connection ended");
+        Withheld { kept, pass }
+    }
+}
+
+/// The answer of a server that could not store a message.
+fn failure(inbox: &str, subscription: &str) -> Vec<u8> {
+    let error = r#"{"error":{"code":503,"err_code":10008,"description":"meddled with"}}"#;
+    format!("MSG {inbox} {subscription} {}\r\n{error}\r\n", error.len()).into_bytes()
+}
+
+/// A way to `server` for one connection whose writes can be meddled with.
+pub(crate) async fn meddling(server: &Server) -> (String, Meddler) {
+    let target = server.address();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = format!("nats://{}", listener.local_addr().unwrap());
+    let (asks, mut asked) = mpsc::unbounded_channel::<Meddling>();
+    tokio::spawn(async move {
+        let (inbound, _) = listener.accept().await.unwrap();
+        let outbound = TcpStream::connect(target.trim_start_matches("nats://"));
+        let (from_server, mut to_server) = outbound.await.unwrap().into_split();
+        let (from_client, mut to_client) = inbound.into_split();
+        let (sender, mut sent) = mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Some(command) = sent.recv().await {
+                if to_client.write_all(&command).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (expects, mut expected) = mpsc::unbounded_channel::<(String, Answer)>();
+        let answers = sender.clone();
+        tokio::spawn(async move {
+            let mut from_server = BufReader::new(from_server);
+            let mut awaited = None;
+            while let Some(mut message) = command(&mut from_server).await {
+                while let Ok(next) = expected.try_recv() {
+                    awaited = Some(next);
+                }
+                let line = String::from_utf8_lossy(&message).into_owned();
+                let mut words = line.split_whitespace().skip(1);
+                let (subject, subscription) = (words.next(), words.next());
+                let answers_it = |(inbox, _): &mut (String, _)| subject == Some(inbox.as_str());
+                match awaited.take_if(answers_it) {
+                    Some((inbox, Answer::Fail)) => {
+                        message = failure(&inbox, subscription.unwrap());
+                    }
+                    Some((_, Answer::Hold(keeps, passed))) => {
+                        let _test_gone = keeps.send(());
+                        let _dropped = passed.await;
+                    }
+                    None => {}
+                }
+                if answers.send(message).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut from_client = BufReader::new(from_client);
+        let mut inboxes = Vec::new();
+        let mut next = None;
+        while let Some(command) = command(&mut from_client).await {
+            let text = String::from_utf8_lossy(&command).into_owned();
+            let words: Vec<&str> = text.split_whitespace().collect();
+            if let ["SUB", inbox, .., subscription] = words.as_slice() {
+                let inbox = inbox.trim_end_matches('*').to_owned();
+                inboxes.push((inbox, (*subscription).to_owned()));
+            }
+            next = next.or_else(|| asked.try_recv().ok());
+            let writes = text.starts_with("HPUB ");
+            if let Some(meddled) = next.take_if(|next| writes && (next.chosen)(&text)) {
+                let inbox = words.get(2).copied().unwrap();
+                if !meddled.sent {
+                    let subscribed = |(to, _): &&(String, _)| inbox.starts_with(to.as_str());
+                    let (_, subscription) = inboxes.iter().rfind(subscribed).unwrap();
+                    let _client_gone = sender.send(failure(inbox, subscription));
+                    continue;
+                }
+                let _server_gone = expects.send((inbox.to_owned(), meddled.answer));
+            }
+            if to_server.write_all(&command).await.is_err() {
+                return;
+            }
+        }
+    });
+    (address, Meddler { asks })
 }
