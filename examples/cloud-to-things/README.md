@@ -64,7 +64,14 @@ mise run example-edge --device 2 --listen 127.0.0.1:7102 \
 A cloud is told each edge as `NAME,URI,DEVICE...`: the name its certificate
 carries, where its border listens, and its devices, each as `NUMBER` or
 `NUMBER@INSTALLATION` (installation 1 by default). It has the installations
-follow those devices and support attend to them.
+follow those devices and support attend to them. A name is letters, digits, `-`
+and `_`, and neither `ca` nor `cloud`. A cloud silo does not start with a name
+given twice or a device of two edges.
+
+On more than one computer, a cloud silo needs two addresses the others can
+reach: `--listen`, advertised with `--advertise`, for the other cloud silos,
+and `--edge-listen`, advertised with `--edge-advertise`, for the edges. An edge
+has `--listen` and `--advertise`.
 
 A silo first starts, in the background as
 [mise daemons](https://mise.jdx.dev/daemons.html), what it needs: etcd, where
@@ -110,6 +117,16 @@ tell each. What an edge may publish changes at once, even on connections that
 are open; where the silo looks for a device changes within `--location-ms`,
 half a second. Neither is kept: change the command line of the cloud silos too.
 
+A silo records the edge before it changes anything else. If it answers that the
+edge is recorded but something was not taken, type the command again; any later
+`edge` or `remove-edge` completes it as well.
+
+`remove-edge` revokes the **name**, not a certificate, and only until `edge`
+adds that name again or the silo restarts, after which the certificate may
+still connect but publish nothing. Adding the name again lets every certificate
+of that name in, the old ones too. So replace a stolen key under a **new
+name**.
+
 ## What protects what
 
 **An edge** holds no login to etcd and is no member of the cluster, so it
@@ -126,11 +143,15 @@ its sensor, and start and stop its sampling.
 
 **Certificates** are good for a year, or for `--days` of `provision`, and a
 cloud silo ends an edge's session with its certificate. Silos read them as they
-start: to renew them, run `provision` again, which keeps the authority, and
-restart. An edge checks the cloud's dates only as a connection opens. Whoever
-has the authority's key, `.data/certificates/ca.key`, decides who anybody is.
-`provision` puts every key into that one directory, readable by you only; give
-each machine its own key and `ca.pem`, and nothing else.
+start: to renew them, run `provision` again and restart. It keeps the authority
+and every certificate it is not told to renew: `--renew-cloud` renews the
+cloud's, for `--cloud-host`, and `--edge NAME=HOST` that edge's, whether or not
+it has one. An edge checks the cloud's dates only as a connection opens.
+
+Whoever has the authority's key, `.data/certificates/ca.key`, decides who
+anybody is. `provision` puts every key into that one directory, readable by you
+only. Give each machine its own certificate (`cloud.pem`, or `NAME.pem` for an
+edge), that certificate's key and `ca.pem`, and nothing else.
 
 A silo checks that a server's certificate names **the host** it dialled, not
 who it is. Give each edge and each cloud silo a host of its own. On one
@@ -154,7 +175,8 @@ mise run example-provision --edge edge-1=127.0.0.1 --edge edge-2=127.0.0.1
 
 From then on every cloud silo needs `HVAC_CLOUD_ETCD_USER` and
 `HVAC_CLOUD_ETCD_PASSWORD` in its environment. That user may do anything within
-the cluster's keys. `rm -r .data/etcd` while etcd is stopped starts over
+the cluster's keys. The logins travel over plain `http` here, so whoever can
+read that network learns them: a real cluster needs TLS to etcd. `rm -r .data/etcd` while etcd is stopped starts over
 without logins.
 
 ## Reading a trace
