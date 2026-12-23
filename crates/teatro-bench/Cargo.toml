@@ -33,9 +33,11 @@ dhat = { workspace = true }
 hdrhistogram = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro-nats = { workspace = true }
+teatro-router = { workspace = true }
 teatro-silo = { workspace = true, features = ["serde"] }
 teatro-tonic = { workspace = true }
 teatro-turso = { workspace = true }
+duplicate = { workspace = true }
 async-nats = { workspace = true, features = ["jetstream"] }
 rustix = { workspace = true, features = ["std", "time"] }
 turso = { workspace = true }
@@ -69,6 +71,10 @@ harness = false
 
 [[bench]]
 name = "codec"
+harness = false
+
+[[bench]]
+name = "replay"
 harness = false
 
 [[bench]]

@@ -204,6 +204,28 @@ channels.
   task spawned on the silos' thread, which resumes in the same pass, and the
   difference is what those waits cost.
 
+### `benches/replay.rs`
+
+- `persistent_channel/tokio_multi_thread/<direct|channel>/<target>/<n>_senders`:
+  `n` tasks each send one-way messages and await that one was taken before
+  they send the next. `direct` puts them in the grain's mailbox. `channel`
+  sends them through a persistent channel over teatro-turso's `MessageLog`, so
+  a message counts as taken once it is stored. Per message, total across
+  senders, from the first message until the grains have run the last.
+  - `target`: `one_grain` is sent to by all senders, `a_grain_each` gives every
+    sender a grain of its own. The messages that several senders store at the
+    same time share a commit either way, but the channel hands them out and
+    forgets them grain by grain.
+  - Durability: the log is a file in cargo's target directory, with turso's
+    defaults, so each commit ends with an `fsync` of the write-ahead log. On
+    macOS that leaves the data in the drive's cache, which a loss of power may
+    lose; on Linux it depends on the file system and the drive. Compare
+    numbers of the same machine and disk only.
+  - The grains are saved to memory in both, so that the log's file is the only
+    one written. The channel has no limit on what waits for a grain
+    (`ReplayConfig::line` and `room`), as it refuses a message beyond it;
+    its other settings are the defaults.
+
 ### `benches/codec.rs`
 
 - `codec/postcard/...`: postcard through `Encode`/`Decode`: a small message,
@@ -295,4 +317,5 @@ server spends is not counted.
 - New groups on alternative channel adapters: those are covered by `delivery`
   and `fanout` in `silo.rs` only.
 - Stateless one-way messages: stateless grains are read-only.
-- The cost of tracing, and of turso and other stores outside `bench-scans`.
+- The cost of tracing, and of turso and other stores outside `bench-scans` and
+  the log of `replay.rs`.
