@@ -886,13 +886,9 @@ macro_rules! flavor {
                         sink.complete(reply);
                         return Some((grain, expected));
                     }
-                    Persistence::Clear => {
-                        let cleared = match expected {
-                            Some(tag) => clear::<G, S>(silo, id, Some(tag)).await,
-                            None => true,
-                        };
-                        cleared.then_some((grain, None))
-                    }
+                    Persistence::Clear => clear::<G, S>(silo, id, expected)
+                        .await
+                        .then_some((grain, None)),
                     Persistence::Defer if deferral.defers() && !fence.heard() => {
                         sink.complete(reply);
                         unsaved.turns = unsaved.turns.saturating_add(1);

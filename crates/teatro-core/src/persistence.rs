@@ -34,12 +34,15 @@ pub enum Persistence {
     /// unstored must therefore not save that turn.
     ///
     /// The clear supersedes the deferred turns before it, which are never
-    /// saved. Clearing a grain the store does not hold, never stored or
-    /// cleared since, asks nothing of the store. A clear the store refuses
-    /// fails as a refused save does: the caller gets no reply and the
-    /// activation ends, leaving the stored grain as it was. A turn that
-    /// fails is saved regardless, and a read turn, which is never saved,
-    /// never clears either.
+    /// saved. Clearing a grain that was never stored, or cleared since,
+    /// asks the store too, which refuses if it holds the grain after all: an
+    /// older activation that stalled may have saved it meanwhile. A clear the
+    /// store refuses fails as a refused save does: the caller gets no reply
+    /// and the activation ends, leaving the stored grain as it was. Such
+    /// a save may still undo a clear that succeeded, if it lands after it and
+    /// was to be the first of its grain. A turn that fails is saved
+    /// regardless, and a read turn, which is never saved, never clears
+    /// either.
     Clear,
 }
 

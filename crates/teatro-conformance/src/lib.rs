@@ -2546,8 +2546,8 @@ pub async fn cleared_grains_leave_no_stored_value<B: Binding + SpawnLocal>(bindi
     assert_eq!(count(client, 1).await, Ok(0));
 }
 
-/// Clearing a grain the store no longer holds asks nothing of the store,
-/// and replies.
+/// Clearing a grain the store no longer holds succeeds, and the activation
+/// stays.
 pub async fn clearing_cleared_grains_again_replies<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(3));
@@ -12299,8 +12299,12 @@ type Stalled<B> = (
     Option<<<B as Binding>::Channels as Channels>::Sender<bool>>,
 );
 
-/// The turn of a [`Stalled`] silo saves 5 over the 4 the store holds.
-async fn stalled_before_its_save<H: Harness>(binding: &H::Binding) -> Stalled<H::Binding> {
+/// The turn of a [`Stalled`] silo saves one more than `stored`, over what the
+/// store holds: `stored`, or nothing when that is zero.
+async fn stalled_before_its_save<H: Harness>(
+    binding: &H::Binding,
+    stored: u32,
+) -> Stalled<H::Binding> {
     let (hold, mut frames) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let gates = (None, (None, Some(hold)), None, None, None);
     let (left, right, _running) = steered_cluster::<H>(
@@ -12314,10 +12318,13 @@ async fn stalled_before_its_save<H: Harness>(binding: &H::Binding) -> Stalled<H:
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(binding, left).await;
     assert_eq!(count(left, ELSEWHERE).await, Ok(0));
-    assert_eq!(ask::<_, CounterApi, _>(right, QUIET, Add(4)).await, Ok(4));
+    if stored > 0 {
+        let added = ask::<_, CounterApi, _>(right, QUIET, Add(stored)).await;
+        assert_eq!(added, Ok(stored));
+    }
     assert_eq!(
         ask::<_, CounterApi, _>(right, QUIET, Stash { n: 1 }).await,
-        Ok(5)
+        Ok(stored + 1)
     );
     let poking = right
         .request_local(
@@ -12338,7 +12345,7 @@ async fn stalled_before_its_save<H: Harness>(binding: &H::Binding) -> Stalled<H:
 pub async fn late_saves_after_the_next_activation_saved_are_refused<H: Harness>(
     binding: H::Binding,
 ) {
-    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding).await;
+    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 4).await;
     assert_eq!(ask::<_, CounterApi, _>(left, QUIET, Add(10)).await, Ok(14));
     let _link_gone =
         sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
@@ -12353,7 +12360,7 @@ pub async fn late_saves_after_the_next_activation_saved_are_refused<H: Harness>(
 /// save conflicts, whose caller hears no success; the grain is loaded again,
 /// with the late change.
 pub async fn late_saves_before_the_next_activation_saves_are_kept<H: Harness>(binding: H::Binding) {
-    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding).await;
+    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 4).await;
     assert_eq!(count(left, QUIET).await, Ok(4));
     let _link_gone =
         sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
@@ -12366,6 +12373,24 @@ pub async fn late_saves_before_the_next_activation_saves_are_kept<H: Harness>(bi
     assert_eq!(count(left, QUIET).await, Ok(5));
     assert_eq!(ask::<_, CounterApi, _>(left, QUIET, Add(10)).await, Ok(15));
     assert_eq!(stored(left, QUIET).await, Some(15));
+}
+
+/// A clear on an activation that found nothing stored is refused once such a
+/// late save stored the grain: its caller hears no success. The grain is
+/// loaded again with the late change, and a clear then deletes it.
+pub async fn clears_after_a_late_first_save_are_refused<H: Harness>(binding: H::Binding) {
+    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 0).await;
+    assert_eq!(count(left, QUIET).await, Ok(0));
+    let _link_gone =
+        sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
+    assert_eq!(reply(poking).await, Ok(()));
+    assert_eq!(
+        ask::<_, CounterApi, _>(left, QUIET, Erase).await,
+        Err(CallError::NoReply)
+    );
+    assert_eq!(count(left, QUIET).await, Ok(1));
+    assert_eq!(ask::<_, CounterApi, _>(left, QUIET, Erase).await, Ok(1));
+    assert_eq!(stored(left, QUIET).await, None);
 }
 
 /// A write turn whose clear the store answers only after the silo's claims
@@ -15140,6 +15165,7 @@ macro_rules! conformance_tests {
             write_turns_saved_within_the_fence_margin_are_answered,
             late_saves_after_the_next_activation_saved_are_refused,
             late_saves_before_the_next_activation_saves_are_kept,
+            clears_after_a_late_first_save_are_refused,
             fenced_activations_defer_no_more_turns,
             drains_report_deferred_turns_saved_after_the_claims_lapsed,
             leftovers_reach_the_next_activation_on_another_silo,

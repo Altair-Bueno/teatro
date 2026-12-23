@@ -129,10 +129,10 @@
 //! keeps the saves that callers heard succeed: it refuses the late save once
 //! the next activation saved and has not cleared the grain since. A late save
 //! before that is taken, and the next activation reads what it had loaded until
-//! its own save conflicts, which fails that turn and reloads the grain. A
-//! conflicting save loses the turns either activation deferred. A clear is not
-//! kept so: a cleared grain has no tag, like one never stored, so a late save
-//! that expects nothing stored may undo a clear that succeeded meanwhile.
+//! its own save or clear conflicts, which fails that turn and reloads the
+//! grain. A conflict loses the turns either activation deferred. One case stays
+//! open: a late save that expects nothing stored, and lands after a clear that
+//! succeeded, undoes it, as a cleared grain has no tag, like one never stored.
 //! [`ClusterConfig::fence_margin`] must outlast slow turns, reads included.
 //!
 //! A crash, which a panic in any grain is too, hands nothing over: what the
