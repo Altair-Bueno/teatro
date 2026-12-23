@@ -944,12 +944,18 @@ fn next_due(pacing: Pacing, due: TableTime, now: TableTime, period: Duration) ->
     }
 }
 
+/// The number of a start or a firing at `now`, after `last`: no earlier one
+/// of a timer of this grain had it, not even one that the grain no longer
+/// knows of, as it was cleared once its table was empty, or its last save
+/// never happened.
+fn number_after(last: u64, now: TableTime) -> u64 {
+    last.wrapping_add(1).max(now.nanos())
+}
+
 impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
-    /// The number for a start at `now`: no earlier start of a timer of this
-    /// grain had it, not even one that the grain, cleared once its table was
-    /// empty, no longer knows of.
+    /// The number for a start at `now`, as [`number_after`] gives it.
     fn number(&mut self, now: TableTime) -> u64 {
-        self.numbered = self.numbered.wrapping_add(1).max(now.nanos());
+        self.numbered = number_after(self.numbered, now);
         self.numbered
     }
 
@@ -1023,7 +1029,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
                 entry.unsent(now);
                 return false;
             };
-            numbered = numbered.wrapping_add(1);
+            numbered = number_after(numbered, now);
             entry.flight = Some(Flight {
                 firing: numbered,
                 until: now.saturating_after(entry.firings.ack_wait),
@@ -2335,6 +2341,19 @@ mod tests {
             reminders.fired(Fired { firing, outcome }, Some(at(1)));
         }
         assert!(reminders.table.entries.is_empty(), "the timer goes on");
+    }
+
+    #[test]
+    fn a_copy_saved_before_a_firing_does_not_give_its_number_again() {
+        let at = |ms| TableTime::at(Duration::from_millis(ms));
+        let mut reminders = due_at_once();
+        let mut saved = reminders.clone();
+        let sent = reminders.fire(at(1), Duration::ZERO, true, typed).firings;
+        let later = saved.fire(at(2), Duration::ZERO, true, typed).firings;
+        let ([sent], [later]) = (&sent[..], &later[..]) else {
+            unreachable!("the timer is due");
+        };
+        assert_ne!(sent.firing.number, later.firing.number);
     }
 
     #[test]
