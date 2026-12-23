@@ -906,11 +906,15 @@ pub async fn a_message_that_is_never_saved_holds_up_its_grain_alone<H: Harness>(
 }
 
 /// Messages that are too many for one frame reach a grain on another silo in
-/// several.
+/// several, none of which has to be sent again.
 pub async fn stored_messages_cross_small_frames<H: Harness>(binding: H::Binding) {
     let mut books = Books::open(binding);
     let small = |me| Terms {
         frame_limit: SMALL,
+        replay: ReplayConfig::builder()
+            .retry_every(PATIENCE * 2)
+            .retry_max(PATIENCE * 2)
+            .build(),
         ..Terms::joining(me)
     };
     let life = books.start::<H>(small(LEFT));
