@@ -249,6 +249,10 @@ impl<S: Silo> Client<S> {
     pub const fn new(silo: &'static S) -> Self {
         Self { silo }
     }
+
+    pub(crate) const fn silo(self) -> &'static S {
+        self.silo
+    }
 }
 
 /// The earlier of `inherited` and the expiry of a message of type `M` sent

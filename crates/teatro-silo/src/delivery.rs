@@ -528,7 +528,7 @@ macro_rules! delivery {
             /// The mailbox of the activation of `key`, as its activator
             /// answers before `until`, asked as [`Resolve`] says with
             /// `fresh` and `crosses`.
-            async fn resolve<J, S, R>(
+            pub(crate) async fn resolve<J, S, R>(
                 silo: &'static S,
                 activator: crate::host::Mailbox<crate::ActivatorApi<J, S, R>, S>,
                 key: J::Key,

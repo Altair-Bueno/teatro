@@ -270,11 +270,12 @@ macro_rules! flavor {
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
             use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
-            use teatro::system::{Clear, ETag, Load, Save, Saved, SpawnApi, StoreApi};
-            use teatro::{Anywhere, CallError, GrainId, GrainInterface, NextTo, NoReply, Persistence, Pinned, Stateless, Virtual, Worker};
+            use teatro::system::{Clear, ETag, Held, Load, Progress, Save, Saved, SpawnApi, StoreApi, Unrunnable};
+            use teatro::{Anywhere, CallError, ChannelId, GrainId, GrainInterface, NextTo, NoReply, Persistence, Pinned, Settled, Stateless, Virtual, Worker};
 
             use super::{ACTIVATED, Backlog, Batch, Ending, Fenceable, Fenced, Fencing, Source};
             use crate::activator::{Activator, Drain, DrainReport, Handing, Mode, Overdue, Retired};
+            use crate::attempt::{Attempted, Work, held};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::cluster::{CodecOf, DrainingApi, Loss, Seeks, Serves};
             use crate::config::{Deferral, HostConfig, Locating, PoolConfig};
@@ -581,8 +582,8 @@ macro_rules! flavor {
             }
 
             /// Run every read request that arrives while reads are running,
-            /// alongside each other. Returns the write request that ended
-            /// the batch, if any, with its ticket. Once `source` tells that
+            /// alongside each other. Returns the write request or attempt that
+            /// ended the batch, if any, with its ticket. Once `source` tells that
             /// the silo was fenced, it takes no more requests; once the
             /// fence's deadline
             /// passed, no more join, and the reads still running finish,
@@ -635,7 +636,7 @@ macro_rules! flavor {
                             if envelope.expired(silo) {
                                 refuse(silo, envelope);
                                 source.finish(ticket);
-                            } else if G::access(&envelope.request) == Access::Write {
+                            } else if envelope.attempt.is_some() || G::access(&envelope.request) == Access::Write {
                                 running.finish(source).await;
                                 return Some((ticket, envelope));
                             } else {
@@ -806,6 +807,43 @@ macro_rules! flavor {
                 }
             }
 
+            /// Have `grain` keep `settled`, which was taken out of it or of
+            /// another state of the same grain.
+            fn restore<G: Virtual>(grain: &mut G, settled: Option<Settled>) {
+                if let (Some(settled), Some(kept)) = (settled, grain.settled()) {
+                    *kept = settled;
+                }
+            }
+
+            /// Clear the stored grain `id`, or, once `grain` settled messages
+            /// of persistent channels, store its default with what it settled
+            /// instead, as they would run again otherwise. Returns the grain
+            /// as it is and its new tag, or `None` when the store refused and
+            /// the activation must end.
+            async fn wipe<G, S>(
+                silo: &'static S,
+                id: &GrainId<Of<G>>,
+                mut grain: G,
+                expected: Option<ETag>,
+            ) -> Option<(G, Option<ETag>)>
+            where
+                G: Virtual,
+                S: Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                let settled = grain.settled().filter(|settled| !settled.is_empty()).map(core::mem::take);
+                if settled.is_none() {
+                    return clear::<G, S>(silo, id, expected).await.then_some((grain, None));
+                }
+                let mut blank = fatal_call(Of::<G>::NAME, G::default);
+                restore(&mut blank, settled);
+                let (mut blank, tag) = Box::pin(save::<G, S>(silo, id, blank, expected)).await?;
+                restore(&mut grain, blank.settled().map(core::mem::take));
+                Some((grain, Some(tag)))
+            }
+
             /// Save the deferred turns of an activation. Returns the grain
             /// and its new tag, or `None` when they could not be saved and
             /// the activation must end. Those saved only after the silo's
@@ -885,17 +923,17 @@ macro_rules! flavor {
                 $($stored)*
             {
                 let Envelope { request, sink, deadline, .. } = envelope;
+                let settled = grain.settled().map(core::mem::take);
                 let (handled, reply) =
                     handle(silo, &mut grain, id.clone(), request, deadline, &sink).await;
+                restore(&mut grain, settled);
                 let deferral = Route::<Of<G>>::host(silo).deferral();
                 let kept = match handled.unwrap_or(Persistence::Save) {
                     Persistence::Skip => {
                         sink.complete(reply);
                         return Some((grain, expected));
                     }
-                    Persistence::Clear => clear::<G, S>(silo, id, expected)
-                        .await
-                        .then_some((grain, None)),
+                    Persistence::Clear => wipe::<G, S>(silo, id, grain, expected).await,
                     Persistence::Defer if deferral.defers() && !fence.heard() => {
                         sink.complete(reply);
                         unsaved.turns = unsaved.turns.saturating_add(1);
@@ -923,6 +961,178 @@ macro_rules! flavor {
                     sink.complete(reply);
                 }
                 kept
+            }
+
+            /// Run the turn of an entry at `position` of `channel`, and note
+            /// in `grain` that it ran. Tells what the turn asked for: a read,
+            /// which may be repeated no more than a write, waits for a later
+            /// save.
+            async fn entry_turn<G, S>(
+                silo: &'static S,
+                grain: &mut G,
+                (channel, position): (ChannelId, u64),
+                envelope: Turn<G, S>,
+            ) -> Persistence
+            where
+                G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+                S: Silo,
+            {
+                let asked = if G::access(&envelope.request) == Access::Read {
+                    query_turn(silo, grain, envelope).await;
+                    Persistence::Defer
+                } else {
+                    let Envelope { key, request, sink, deadline, .. } = envelope;
+                    let settled = grain.settled().map(core::mem::take);
+                    let (handled, reply) =
+                        handle(silo, grain, GrainId::new(key), request, deadline, &sink).await;
+                    restore(grain, settled);
+                    sink.complete(reply);
+                    handled.unwrap_or(Persistence::Save)
+                };
+                if let Some(settled) = grain.settled() {
+                    settled.settle(channel, position);
+                }
+                asked
+            }
+
+            /// Save `grain`, or clear it when `asked` to, with the position
+            /// of the entry that ran last, `ran`, and those before it, which
+            /// `progress` then tells, unless the silo's claims lapsed by the
+            /// time the store answered. Returns as [`flush`] does.
+            async fn settle<G, S>(
+                silo: &'static S,
+                id: &GrainId<Of<G>>,
+                (grain, expected): (G, Option<ETag>),
+                unsaved: &mut Unsaved,
+                fence: &mut Fencing<S>,
+                (progress, ran): (&mut Progress, Option<u64>),
+                asked: Persistence,
+            ) -> Option<(G, Option<ETag>)>
+            where
+                G: Virtual,
+                S: Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                let kept = if asked == Persistence::Clear {
+                    wipe::<G, S>(silo, id, grain, expected).await?
+                } else {
+                    let (grain, tag) = save::<G, S>(silo, id, grain, expected).await?;
+                    (grain, Some(tag))
+                };
+                let late = fence.claims_lapsed(silo);
+                unsaved.settle(late);
+                if !late {
+                    progress.settled = ran;
+                }
+                Some(kept)
+            }
+
+            /// Run the entries of `attempt` one after the other, the first
+            /// that could be decoded being `request`, and note in `progress`
+            /// how far a save settled them. See
+            /// [`Client::attempt_local`](crate::Client::attempt_local) for when
+            /// they are saved and when it ends early. Tells whether any entry
+            /// ran, and returns the grain and its tag, or `None` when it could
+            /// not be saved and the activation must end.
+            async fn run_entries<G, S>(
+                silo: &'static S,
+                id: &GrainId<Of<G>>,
+                mut kept: (G, Option<ETag>),
+                unsaved: &mut Unsaved,
+                fence: &mut Fencing<S>,
+                progress: &mut Progress,
+                (attempt, request): (Attempted<G::Mailbox>, G::Mailbox),
+            ) -> (bool, Option<(G, Option<ETag>)>)
+            where
+                G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
+                S: Route<Of<G>> + Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                let Some(settled) = kept.0.settled() else {
+                    *progress = held(attempt.first, Unrunnable::Unsettled);
+                    return (false, Some(kept));
+                };
+                progress.settled = settled.position(attempt.channel);
+                let mut ran = progress.settled;
+                let mut carried = Some(request);
+                let mut began = None;
+                let mut waiting = false;
+                for entry in attempt.entries {
+                    let position = entry.position;
+                    let request = match entry.work {
+                        Work::Carried => carried.take(),
+                        Work::Here(request) => Some(request),
+                        Work::Undecodable => None,
+                    };
+                    if ran.is_some_and(|ran| position <= ran) {
+                        continue;
+                    }
+                    let now = silo.binding().now();
+                    let spent = began.is_some_and(|began| now.saturating_sub(began) >= attempt.limit);
+                    if spent || fence.heard() {
+                        break;
+                    }
+                    if entry.deadline.is_some_and(|deadline| now >= deadline) {
+                        progress.expired.push(position);
+                        continue;
+                    }
+                    let Some(request) = request else {
+                        progress.held = Some(Held { position, why: Unrunnable::Undecodable });
+                        break;
+                    };
+                    began.get_or_insert(now);
+                    let envelope = Envelope::new(id.key().clone(), request, Sink::ignore(), entry.deadline)
+                        .caused(entry.message);
+                    let at = (attempt.channel, position);
+                    let asked = turn!(silo, envelope, entry_turn(silo, &mut kept.0, at, envelope)).await;
+                    ran = Some(position);
+                    waiting = true;
+                    if matches!(asked, Persistence::Save | Persistence::Clear) || unsaved.due(silo) {
+                        let settling = (&mut *progress, ran);
+                        match settle::<G, S>(silo, id, kept, unsaved, fence, settling, asked).await {
+                            Some(saved) => kept = saved,
+                            None => return (true, None),
+                        }
+                        waiting = false;
+                    }
+                }
+                if !waiting {
+                    return (began.is_some(), Some(kept));
+                }
+                let settling = (progress, ran);
+                let last = Persistence::Save;
+                (true, settle::<G, S>(silo, id, kept, unsaved, fence, settling, last).await)
+            }
+
+            /// Run the attempt that `envelope` is, whose entries were taken
+            /// out of it as `attempt`, and answer how far they are settled.
+            /// Returns as [`run_entries`] does.
+            async fn attempt_turn<G, S>(
+                silo: &'static S,
+                id: &GrainId<Of<G>>,
+                kept: (G, Option<ETag>),
+                unsaved: &mut Unsaved,
+                fence: &mut Fencing<S>,
+                attempt: Box<Attempted<G::Mailbox>>,
+                envelope: Turn<G, S>,
+            ) -> (bool, Option<(G, Option<ETag>)>)
+            where
+                G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
+                S: Route<Of<G>> + Route<StoreApi<G>>,
+                Key<G>: Hash,
+                GrainId<Of<G>>: Hash,
+                $($stored)*
+            {
+                let Envelope { request, sink, .. } = envelope;
+                let mut progress = Progress::default();
+                let entries = (*attempt, request);
+                let ended = run_entries(silo, id, kept, unsaved, fence, &mut progress, entries).await;
+                sink.complete(Ok(Reply(Box::new(progress))));
+                ended
             }
 
             /// What an activation does next.
@@ -1074,7 +1284,9 @@ macro_rules! flavor {
 
             /// What an activation that ends never ran: `held`, then every
             /// request queued in `inbox`, which takes no more, including
-            /// those a sender had room reserved for.
+            /// those a sender had room reserved for. An attempt among them
+            /// goes unanswered, as whoever keeps its messages tries again: it
+            /// is neither handed on, which could run it twice, nor lost.
             async fn leftovers<I, S>(
                 inbox: &mut Inbox<I, S, Mail<I, S>>,
                 held: Option<Envelope<I, S, Mail<I, S>>>,
@@ -1088,6 +1300,7 @@ macro_rules! flavor {
                 while let Some(envelope) = ChannelsOf::<S>::recv(inbox).await {
                     leftovers.push(envelope);
                 }
+                leftovers.retain(|envelope| envelope.attempt.is_none());
                 leftovers
             }
 
@@ -1118,6 +1331,32 @@ macro_rules! flavor {
                     delivery::give_up_queued::<I, S>(silo, key, envelope, Loss::Refused);
                 }
                 Vec::new()
+            }
+
+            /// [`end`] an activation that was loaded, and trace it.
+            fn retire<I, S>(
+                silo: &'static S,
+                key: I::Key,
+                done: Done<S>,
+                generation: u64,
+                leftovers: Vec<Envelope<I, S, Mail<I, S>>>,
+                unsaved: bool,
+            ) -> impl Future<Output = ()>
+            where
+                I: GrainInterface<Key: Hash>,
+                S: Route<I>,
+                $($reach)*
+                $($handback)*
+            {
+                #[cfg(feature = "tracing")]
+                tracing::debug!(
+                    target: crate::trace::GRAIN,
+                    grain = I::NAME,
+                    ?key,
+                    handed_back = leftovers.len(),
+                    "grain retired"
+                );
+                end::<I, S>(silo, key, done, generation, leftovers, unsaved)
             }
 
             async fn run_virtual<G, S>(
@@ -1181,7 +1420,7 @@ macro_rules! flavor {
                         )
                         .await
                     };
-                    let envelope = match next {
+                    let mut envelope = match next {
                         Next::Request(envelope) => envelope,
                         Next::Flush => match flush::<G, S>(silo, &id, grain, tag, &mut unsaved, &mut fence).await {
                             Some((saved, new_tag)) => {
@@ -1196,6 +1435,17 @@ macro_rules! flavor {
                             break save_deferred::<G, S>(silo, &id, grain, tag, unsaved, &mut fence).await;
                         }
                     };
+                    if let Some(attempt) = envelope.attempt.take() {
+                        let kept = (grain, tag);
+                        let attempting = attempt_turn(silo, &id, kept, &mut unsaved, &mut fence, attempt, envelope);
+                        let (ran, kept) = Box::pin(attempting).await;
+                        served |= ran;
+                        match kept {
+                            Some(kept) => (grain, tag) = kept,
+                            None => break unsaved.lost(),
+                        }
+                        continue;
+                    }
                     served |= !starting;
                     if envelope.expired(silo) {
                         refuse(silo, envelope);
@@ -1213,24 +1463,13 @@ macro_rules! flavor {
                         write_turn(silo, &id, grain, tag, &mut unsaved, &mut fence, envelope)
                     );
                     match turn.await {
-                        Some((kept, new_tag)) => {
-                            grain = kept;
-                            tag = new_tag;
-                        }
+                        Some(kept) => (grain, tag) = kept,
                         None => break unsaved.lost(),
                     }
                 };
                 let leftovers =
                     unserved::<Of<G>, S>(silo, &key, inbox, held, served, fence.heard()).await;
-                #[cfg(feature = "tracing")]
-                tracing::debug!(
-                    target: crate::trace::GRAIN,
-                    grain = Of::<G>::NAME,
-                    ?key,
-                    handed_back = leftovers.len(),
-                    "grain retired"
-                );
-                end::<Of<G>, S>(silo, key, done, generation, leftovers, lost).await;
+                retire::<Of<G>, S>(silo, key, done, generation, leftovers, lost).await;
                 drop(retiring);
             }
 
@@ -1615,6 +1854,9 @@ macro_rules! flavor {
                     return;
                 };
                 let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(ending);
+                if envelope.attempt.is_some() {
+                    return envelope.decline_attempt(Unrunnable::Unsaved);
+                }
                 let envelope: Turn<G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
                     refuse(silo, envelope);
@@ -1694,6 +1936,11 @@ macro_rules! flavor {
                             None => return,
                         },
                     };
+                    if envelope.attempt.is_some() {
+                        envelope.decline_attempt(Unrunnable::Unsaved);
+                        backlog.finish(ticket);
+                        continue;
+                    }
                     if envelope.expired(silo) {
                         refuse(silo, envelope);
                         backlog.finish(ticket);
@@ -1955,6 +2202,11 @@ macro_rules! flavor {
                         }
                         Either::Right(None) => open = false,
                         Either::Right(Some((ticket, envelope))) => {
+                            if envelope.attempt.is_some() {
+                                envelope.decline_attempt(Unrunnable::Unsaved);
+                                backlog.finish(ticket);
+                                continue;
+                            }
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
                                 refuse(silo, envelope);

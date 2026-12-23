@@ -24,8 +24,11 @@ use teatro::runtime::Mailboxes;
 use teatro::system::Continuation;
 use teatro::system::Eligible;
 use teatro::system::Wanted;
+use teatro::system::Unrunnable;
 
 use crate::activator::ActivatorApi;
+use crate::attempt::Attempted;
+use crate::attempt::held;
 use crate::binding::Binding;
 use crate::binding::Capacity;
 use crate::binding::Channels;
@@ -429,6 +432,9 @@ pub struct Envelope<I: GrainInterface, S: Silo, R = <I as GrainInterface>::Reque
     /// Ends once the task ended that this request asks its grain to start,
     /// when the silo's drains wait for that task.
     pub(crate) outlasted: Option<Released<S>>,
+    /// The messages of a persistent channel that `request` is one of, when
+    /// this is an attempt to run them.
+    pub(crate) attempt: Option<Box<Attempted<R>>>,
     #[cfg(feature = "tracing")]
     cause: Option<Cause>,
 }
@@ -474,6 +480,7 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
             sink,
             deadline,
             outlasted: None,
+            attempt: None,
             #[cfg(feature = "tracing")]
             cause: None,
         }
@@ -492,6 +499,21 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
         self
     }
 
+    /// This request, one of those of `attempt`.
+    pub(crate) fn attempting(mut self, attempt: Box<Attempted<R>>) -> Self {
+        self.attempt = Some(attempt);
+        self
+    }
+
+    /// Answer an attempt that its grain can never run, for `why`. A request
+    /// that is none is dropped.
+    pub(crate) fn decline_attempt(self, why: Unrunnable) {
+        if let Some(attempt) = self.attempt {
+            let progress = held(attempt.first, why);
+            self.sink.complete(Ok(Reply(Box::new(progress))));
+        }
+    }
+
     /// A request already built that nobody awaits, whose turn descends from
     /// the span that is current now, like [`message`](Self::message). `name`
     /// is its message, if known.
@@ -508,6 +530,7 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
             sink: self.sink,
             deadline: self.deadline,
             outlasted: self.outlasted,
+            attempt: self.attempt.map(|attempt| Box::new(attempt.into_mailbox())),
             #[cfg(feature = "tracing")]
             cause: self.cause,
         }
