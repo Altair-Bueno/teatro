@@ -107,13 +107,15 @@
 //!   unfired until something touches their reminder grain, and leaves the drain
 //!   clean.
 //!
-//! No drain covers a message that a pinned or stateless grain accepts after
-//! the drain's last look, or that such a grain sends to another silo once the
-//! drain found nothing on its way there. And a drain may return clean although
-//! a one-way message was given up: when two drains ran at once; when a store
-//! refused a save during the drain and no silo took what that activation had
-//! queued; or when an activation started just before the drain could not load
-//! its grain, or its `Activated` turn was refused. [`Silo::undelivered`]
+//! No drain covers a message that the silo itself sends to a pinned or
+//! stateless grain of its own after the drain's last look, or that such a grain
+//! sends to another silo once the drain found nothing on its way there. Peers
+//! add none by then, as the silo [declines](Running::drain) their one-way
+//! messages and outcomes for those grains. And a drain may return clean
+//! although a one-way message was given up: when two drains ran at once; when a
+//! store refused a save during the drain and no silo took what that activation
+//! had queued; or when an activation started just before the drain could not
+//! load its grain, or its `Activated` turn was refused. [`Silo::undelivered`]
 //! hears of these one-way messages. Where channels are bounded, as on embassy,
 //! a drain may not know either of a burst of peers' one-way messages or of the
 //! silo's own outcomes that was lost, nor, once it was sent more reports of
