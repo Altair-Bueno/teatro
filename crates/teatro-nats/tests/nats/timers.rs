@@ -1,0 +1,107 @@
+//! Timers whose tables are kept in NATS, for all silos.
+
+use core::time::Duration;
+use std::time::Instant;
+
+use rstest::rstest;
+use teatro::GrainId;
+use teatro::Interfaces as _;
+use teatro::system::Start;
+use teatro::system::TimerApi;
+use teatro_silo::ScanConfig;
+use teatro_silo::TimersConfig;
+use tokio::sync::oneshot;
+
+use crate::server::Server;
+use crate::server::connect;
+use crate::server::nats;
+use crate::silo::Plan;
+use crate::silo::Shares;
+use crate::silo::ask;
+use crate::silo::eventually;
+use crate::silo::start;
+use crate::silo::start_on;
+use crate::tally::Bump;
+use crate::tally::Read;
+use crate::tally::Tally;
+use crate::tally::TallyApi;
+use crate::tally::TallyMail;
+
+/// How often the silos look for timers that no clock wakes.
+const EVERY: Duration = Duration::from_millis(500);
+
+fn plan() -> Plan {
+    let scan = ScanConfig::builder().every(Some(EVERY)).build();
+    Plan {
+        hosts: true,
+        shares: Shares::Nats(1),
+        timers: Some(TimersConfig::builder().scan(scan).build()),
+        ..Plan::default()
+    }
+}
+
+/// Run a silo in a runtime of its own that arms a timer for each of `keys`,
+/// due after `due`, and end that runtime on `die`: the silo drains nothing
+/// and withdraws nothing. Returns once no task of it runs any more.
+fn doomed(
+    nats: String,
+    keys: &[u32],
+    due: Duration,
+    armed: oneshot::Sender<()>,
+    die: oneshot::Receiver<()>,
+) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let silo = Box::pin(start_on(connect(nats).await, plan())).await;
+        for key in keys {
+            let timer = GrainId::<TimerApi<TallyApi, TallyMail>>::new((GrainId::new(*key), "late"));
+            let arm = || async {
+                let bump = Bump { by: 1, failures: 0 };
+                let start = Start::new(due, None, Tally::mail(bump));
+                match silo.client.request(&timer, start).await {
+                    Ok(arming) => arming.reply().await.is_ok(),
+                    Err(_undelivered) => false,
+                }
+            };
+            assert!(eventually(arm).await, "timer {key} was not armed");
+        }
+        armed.send(()).unwrap();
+        die.await.unwrap();
+    });
+    drop(runtime);
+}
+
+/// The timers of a silo that died fire on one that was running already,
+/// although nothing asks for them there.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timers_of_a_silo_that_died_fire_on_another(#[future(awt)] nats: Option<Server>) {
+    const KEYS: [u32; 3] = [70, 71, 72];
+    let Some(server) = nats else { return };
+    let survivor = Box::pin(start(&server, plan())).await;
+    let (armed, arming) = oneshot::channel();
+    let (kill, die) = oneshot::channel();
+    let address = server.address();
+    let due = Duration::from_secs(5);
+    let before = Instant::now();
+    let dying = std::thread::spawn(move || doomed(address, &KEYS, due, armed, die));
+    arming.await.unwrap();
+    kill.send(()).unwrap();
+    tokio::task::spawn_blocking(|| dying.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        before.elapsed() < due,
+        "a timer may have fired before its silo died"
+    );
+    for key in KEYS {
+        let fired = eventually(|| async {
+            matches!(ask(survivor.client, key, Read {}).await, Ok((count, _)) if count > 0)
+        });
+        assert!(fired.await, "the timer of tally {key} did not fire");
+    }
+}

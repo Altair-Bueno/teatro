@@ -389,21 +389,30 @@ async fn open_store(nats: &async_nats::Client, replicas: usize) -> NatsStore<Pos
     .unwrap()
 }
 
-/// The host of the tallies' store: `kept` in NATS, or in the memory of
-/// `shared`.
-fn store(
+/// The hosts of the tallies' store and timers: both kept in NATS, or the store
+/// in the memory of `shared` and no timers.
+async fn tables(
     boot: &mut Boot<Node>,
-    kept: Option<&NatsStore<Postcard>>,
+    nats: &async_nats::Client,
+    among: &Shares,
     shared: Option<&'static Node>,
-) -> Host<StoreApi<Tally>, Node> {
-    if let Some(kept) = kept {
-        return shared::pin_all(boot, HostConfig::default(), kept.grain::<Tally>());
-    }
-    shared
-        .and_then(|other| other.store.share())
-        .unwrap_or_else(|| {
-            shared::pin_all(boot, HostConfig::default(), MemoryStore::<Tally>::default())
-        })
+    timers: Option<&TimersConfig>,
+) -> (Host<StoreApi<Tally>, Node>, TimerHosts<TallyApi, Node>) {
+    let Some(replicas) = among.replicas() else {
+        assert!(timers.is_none(), "timers need a store in NATS");
+        let store = shared
+            .and_then(|other| other.store.share())
+            .unwrap_or_else(|| {
+                shared::pin_all(boot, HostConfig::default(), MemoryStore::<Tally>::default())
+            });
+        return (store, TimerHosts::nothing());
+    };
+    let kept = open_store(nats, replicas).await;
+    let store = shared::pin_all(boot, HostConfig::default(), kept.grain::<Tally>());
+    let timers = timers.map_or_else(TimerHosts::nothing, |timers| {
+        shared::host_timers(boot, *timers, &kept)
+    });
+    (store, timers)
 }
 
 /// Wait until the registry learnt of what the silo `me` hosts.
@@ -463,7 +472,7 @@ fn known() -> Known<TallyApi, Node, SendDelivery> {
 }
 
 pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
-    start_on(server.connect().await, plan).await
+    Box::pin(start_on(server.connect().await, plan)).await
 }
 
 /// Write teatro's warnings and errors to stderr, which the test harness keeps
@@ -517,14 +526,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    let kept = match shares.replicas() {
-        Some(replicas) => Some(open_store(&nats, replicas).await),
-        None => None,
-    };
-    let store = store(&mut boot, kept.as_ref(), shared);
-    let timers = timers.map_or_else(TimerHosts::nothing, |timers| {
-        shared::host_timers(&mut boot, timers, kept.as_ref().unwrap())
-    });
+    let (store, timers) = tables(&mut boot, &nats, &shares, shared, timers.as_ref()).await;
     let registry = shared
         .and_then(|other| other.registry.share())
         .unwrap_or_else(|| shared::pin_all(&mut boot, config(), Registry::default()));
