@@ -10720,53 +10720,74 @@ pub async fn fenced_activations_finish_the_reads_they_run<H: Harness>(binding: H
     assert!(eventually(&binding, || async move { count(right, 12).await == Ok(1) }).await);
 }
 
-/// A claim the directory answers once the silo was fenced may predate the
-/// fence: the silo lets go of it, and claims the grain again once its fence
-/// is lifted, before an activation serves it.
+/// A claim whose answer reaches a silo after it was fenced may predate the
+/// fence, even once the silo renewed its lease: the silo claims the grain
+/// again before an activation serves it.
 pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H::Binding) {
-    let config = ClusterConfig::builder()
-        .lease(Duration::from_secs(60))
-        .renew_every(Duration::from_millis(10))
-        .fence_margin(FENCE_MARGIN)
-        .fenced_retry(FENCE_MARGIN)
-        .build();
     let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let claims = SaveGate {
         entered,
         release: released,
     };
-    let gates = (None, (None, None), None, Some(claims), None);
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (spawn_entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (unhold, spawn_released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered: spawn_entered,
+        release: spawn_released,
+    };
+    let gates = (None, (None, None), None, Some(claims), Some(spawns));
     let roles = (Role::Host, Role::Host);
-    let (left, silo, running) =
-        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
+    let (left, silo, running) = steered_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        fenced_config(FENCE_MARGIN),
+        Tuning::LOOSE,
+        gates,
+    );
     let right = Client::new(silo);
     advertised(&binding, Client::new(left)).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
-    let (added, claimed_again) = join(
-        ask::<_, CounterApi, _>(right, CLAIMED, Add(1)),
-        async move {
+    // The next task of the silo is the one that reads the claim's answer.
+    assert!(<H::Binding as Binding>::Channels::try_send(&holds, ()).is_ok());
+    let fenced = async {
+        assert_eq!(
+            <H::Binding as Binding>::Channels::recv(&mut entering).await,
+            Some(CLAIMED),
+            "the grain was never claimed"
+        );
+        assert_eq!(
+            <H::Binding as Binding>::Channels::recv(&mut held).await,
+            Some(()),
+            "the claim's answer was not held"
+        );
+        let _claim_answered = <H::Binding as Binding>::Channels::try_send(&release, ());
+        running.fencer().fence();
+        // A fenced silo claims nothing: a claim of another grain tells that
+        // the lease was renewed.
+        let (_stalled, ()) = join(ask::<_, CounterApi, _>(right, STALLED, Add(1)), async {
             assert_eq!(
                 <H::Binding as Binding>::Channels::recv(&mut entering).await,
-                Some(CLAIMED),
-                "the grain was never claimed"
+                Some(STALLED),
+                "the fence was never lifted"
             );
-            running.fencer().fence();
-            binding.sleep(RESPONSE_TIMEOUT / 10).await;
-            let _first_claim_answered = <H::Binding as Binding>::Channels::try_send(&release, ());
-            let wait = RESPONSE_TIMEOUT / 4;
-            let again = recv_within(&binding, &mut entering, wait).await;
             drop(release);
-            again
-        },
-    )
-    .await;
-    assert_eq!(
-        claimed_again,
-        Some(CLAIMED),
+            drop(unhold);
+        })
+        .await;
+    };
+    let (added, ()) = join(ask::<_, CounterApi, _>(right, CLAIMED, Add(1)), fenced).await;
+    assert_eq!(added, Ok(1));
+    let claimed =
+        core::iter::from_fn(|| <H::Binding as Binding>::Channels::try_recv(&mut entering))
+            .any(|counter| counter == CLAIMED);
+    assert!(
+        claimed,
         "a claim answered after the fence was not made again"
     );
-    assert_eq!(added, Ok(1));
 }
 
 /// The suite's two hosts, with a lease that outlasts the scenario, renewed
