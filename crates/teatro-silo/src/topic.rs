@@ -108,7 +108,6 @@ use crate::cluster::Awaits;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::Loss;
-use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::cluster::encode;
 use crate::config::HostConfig;
@@ -116,10 +115,11 @@ use crate::config::SiloConfig;
 use crate::context::Awaiting;
 use crate::context::Cx;
 use crate::delivery::report;
+use crate::flavor::SharedRoute;
+use crate::flavor::SharedSilo;
 use crate::host::Boot;
 use crate::host::Envelope;
 use crate::host::Host;
-use crate::host::Mail;
 use crate::host::Target;
 use crate::pace::Pace;
 use crate::stored::Stored;
@@ -1127,60 +1127,18 @@ flavor!(
         T::Item: Send,
     ],
     [
-        S: Sync,
-        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        <S::Binding as crate::binding::Binding>::Sleep: Send,
-        crate::host::ReplySender<S>: Send,
-        crate::host::ReplyReceiver<S>: Send,
-        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
-        Envelope<crate::CallsApi<S>, S>: Send,
-        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        S: SharedSilo,
     ],
     [
+        S: SharedRoute<SubscribersApi<T, J, R>>,
         T::Item: Sync,
-        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>: Send,
-        Envelope<crate::ActivatorApi<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>, S>: Send,
-        crate::host::Mailbox<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>, S>: Send,
-        crate::host::Resolution<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>: Send,
-        crate::host::Resolver<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>: Send,
-        <S::Binding as crate::binding::Binding>::Sleep: Send,
-        crate::host::ReplySender<S>: Send,
-        crate::host::ReplyReceiver<S>: Send,
-        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
-        Envelope<crate::CallsApi<S>, S>: Send,
-        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
+        S: SharedRoute<J>,
         T::Item: Sync,
         J::Key: Send + Sync,
         M: Send,
         M::Context: Send + Sync,
-        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        crate::host::Mailbox<J, S, Mail<J, S>>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        crate::host::Resolution<J, S, Mail<J, S>>: Send,
-        crate::host::Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as crate::binding::Binding>::Sleep: Send,
-        crate::host::ReplySender<S>: Send,
-        crate::host::ReplyReceiver<S>: Send,
-        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
-        Envelope<crate::CallsApi<S>, S>: Send,
-        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
         S: Sync,
@@ -1190,26 +1148,14 @@ flavor!(
         Self: Send,
     ],
     [
-        S: Sync,
-        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
-        crate::host::Mailbox<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
-        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        S: SharedRoute<SpawnApi<SendTask>>,
     ],
     [
-        S: Sync,
+        S: SharedRoute<SpawnApi<F>>,
         F: Send,
-        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<SpawnApi<F>, S, Mail<SpawnApi<F>, S>>: Send,
-        crate::host::Mailbox<SpawnApi<F>, S, Mail<SpawnApi<F>, S>>: Send,
-        <S::Binding as crate::binding::Binding>::Sleep: Send,
     ],
     [
-        S: Sync,
-        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
-        crate::host::Mailbox<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
-        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        S: SharedRoute<SpawnApi<SendTask>>,
     ]
 );
 

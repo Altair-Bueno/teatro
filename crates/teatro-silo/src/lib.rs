@@ -209,6 +209,7 @@ mod context;
 mod crash;
 mod delivery;
 mod driver;
+mod flavor;
 mod growing;
 mod host;
 #[doc(hidden)]
@@ -334,6 +335,8 @@ pub use crash::Fatal;
 pub use crash::fatal;
 pub use driver::LocalDriver;
 pub use driver::LocalTasks;
+pub use flavor::SharedRoute;
+pub use flavor::SharedSilo;
 pub use growing::encode_growing;
 pub use host::Ask;
 pub use host::Asker;
