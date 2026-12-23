@@ -84,6 +84,7 @@ use super::Role;
 use super::SaveGate;
 use super::Sense;
 use super::SpawnGate;
+use super::TIGHT_SPAWNER;
 use super::Tight;
 use super::Total;
 use super::Tuning;
@@ -104,6 +105,7 @@ use super::held_turn;
 use super::hold_the_spawner;
 use super::leased_cluster;
 use super::reply;
+use super::spawn_gate;
 use super::steered_cluster;
 use super::tick;
 use super::time;
@@ -958,28 +960,14 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
 /// The reply to a call from another silo that finds its silo's spawner full as
 /// a drain runs leaves before that drain returns, which then ends cleanly.
 pub async fn drains_wait_for_replies_the_spawner_had_no_room_for<H: Harness>(binding: H::Binding) {
-    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (unhold, release) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let spawns = SpawnGate {
-        holds: held_next,
-        entered,
-        release,
-    };
+    let (spawns, (holds, mut held, unhold)) = spawn_gate::<H::Binding>();
     let (save_entered, mut saving) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let (finish, finished) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let saves = SaveGate {
         entered: save_entered,
         release: finished,
     };
-    let tuning = Tuning {
-        tight: Tight {
-            spawner: Capacity::ONE,
-            ..Tight::LOOSE
-        },
-        ..Tuning::LOOSE
-    };
-    let config = ClusterConfig::default();
+    let (config, tuning) = (ClusterConfig::default(), TIGHT_SPAWNER);
     let gates = (Some(saves), None, Some(spawns));
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding, Role::Host, config, tuning, gates);

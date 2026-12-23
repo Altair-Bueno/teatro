@@ -2184,6 +2184,18 @@ macro_rules! flavor {
                 }
             }
 
+            /// Wait for `work` and drive the `responding` sends meanwhile. A
+            /// channel gives room to whoever waited longest, polled or not, so a
+            /// send left alone would keep what `work` waits for behind it.
+            async fn beside<W: Future>(responding: &mut FuturesUnordered<$task>, work: W) -> W::Output {
+                let mut work = pin!(work);
+                poll_fn(|cx| {
+                    while !responding.is_empty() && responding.poll_next_unpin(cx).is_ready() {}
+                    work.as_mut().poll(cx)
+                })
+                .await
+            }
+
             /// File `answer` with the silo's calls grain, for the caller
             /// awaiting it.
             async fn file<S>(silo: &'static S, answer: Answer<BufferOf<S>>)
@@ -2209,15 +2221,13 @@ macro_rules! flavor {
                 /// the frame once its grain's mailbox holds it, rather than
                 /// once its turn here ends. A frame that found no room in the
                 /// ingress's mailbox, and whose deadline passed since, is
-                /// declined. The answers that found no task wait for room at
-                /// their links beside the requests, and hold up none.
+                /// declined. The replies that found no task wait for room at
+                /// their links [beside] all of this, and hold up none
+                /// of it.
                 async fn run(self, silo: &'static S, mut requests: Requests<S>) {
                     let mut responding = FuturesUnordered::<$task>::new();
-                    while let Some((envelope, held)) = poll_fn(|cx| {
-                        while !responding.is_empty() && responding.poll_next_unpin(cx).is_ready() {}
-                        requests.poll_next(cx)
-                    })
-                    .await
+                    while let Some((envelope, held)) =
+                        beside(&mut responding, poll_fn(|cx| requests.poll_next(cx))).await
                     {
                         let expired = envelope.expired(silo);
                         let Envelope { request, sink, .. } = envelope;
@@ -2227,11 +2237,13 @@ macro_rules! flavor {
                         }
                         match request {
                             teatro::system::IngressApiRequest::Receive(Receive { from, frame }) => {
-                                self.receive(silo, from, frame, sink, Attempt::First, held).await;
+                                let receiving = self.receive(silo, from, frame, sink, Attempt::First, held);
+                                beside(&mut responding, receiving).await;
                             }
                             teatro::system::IngressApiRequest::Retry(teatro::system::Retry { from, frame, wait, loss }) => {
                                 let attempt = Attempt::Again { wait, loss };
-                                self.receive(silo, from, frame, sink, attempt, held).await;
+                                let receiving = self.receive(silo, from, frame, sink, attempt, held);
+                                beside(&mut responding, receiving).await;
                             }
                             teatro::system::IngressApiRequest::Respond(Respond { to, frame }) => {
                                 responding.push(send_frame(silo, to, frame, sink));

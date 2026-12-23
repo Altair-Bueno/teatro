@@ -5034,6 +5034,8 @@ struct Tuning {
     per_silo_stores: bool,
     /// The mailbox of the silos' views of the directory.
     directory: Capacity,
+    /// Each link's mailbox.
+    links: Capacity,
     /// Each reminder grain's mailbox.
     reminders: Capacity,
     /// How many times a one-shot timer's firing is delivered.
@@ -5060,6 +5062,7 @@ impl Tuning {
         deliveries: (Capacity::from_const(16), Duration::from_secs(30)),
         per_silo_stores: false,
         directory: Capacity::Unbounded,
+        links: Capacity::Unbounded,
         clock: Capacity::Unbounded,
         prefer_local: true,
         reminders: Capacity::Unbounded,
@@ -5192,7 +5195,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let mut peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
         peers.extend(wires.third.clone().map(|third| (THIRD, third)));
         let link = KitLink::<B>::new(me, peers);
-        let links = Self::links(&mut boot, link, hold.as_ref());
+        let links = Self::links(&mut boot, link, hold.as_ref(), tuning.links);
         let views = tuning.views();
         let directory = local::pin_all(&mut boot, views, HeldDirectory::<B>::new(me, claiming));
         let view = shared_or(Some(&directory), Host::nothing);
@@ -5287,8 +5290,9 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         boot: &mut Boot<Self>,
         link: KitLink<B>,
         hold: Option<&Holding<B>>,
+        mailbox: Capacity,
     ) -> Host<LinkApi<Vec<u8>, KitPeer>, Self> {
-        let config = HostConfig::default();
+        let config = HostConfig::builder().mailbox(mailbox).build();
         match hold {
             Some(Holding::InTurn(hold, every)) => {
                 local::pin_all(boot, config, link.severing(hold.clone(), *every))
@@ -12818,6 +12822,19 @@ fn watched_draining<H: Harness>(
     tuning: Tuning,
     gates: MemberGates<H::Binding>,
 ) -> (Watched<H::Binding>, Running<Kit<H::Binding>>) {
+    watched_holding::<H>(binding, role, config, tuning, gates, None)
+}
+
+/// [`watched_draining`], the links of [`LEFT`] holding frames as `hold` says,
+/// when given.
+fn watched_holding<H: Harness>(
+    binding: H::Binding,
+    role: Role,
+    config: ClusterConfig,
+    tuning: Tuning,
+    gates: MemberGates<H::Binding>,
+    hold: Option<Holding<H::Binding>>,
+) -> (Watched<H::Binding>, Running<Kit<H::Binding>>) {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -12834,7 +12851,7 @@ fn watched_draining<H: Harness>(
         seed: H::seed(),
         config,
         tuning,
-        hold: None,
+        hold,
     };
     let (left, boot) = Kit::member(binding, LEFT, role, None, None, &joint, gates);
     let started = boot.start(left);
@@ -14494,28 +14511,132 @@ pub async fn outcomes_answered_while_the_spawner_is_full_are_not_lost<H: Harness
     );
 }
 
+/// A gate for the spawner of a silo, and the test's ends of it: where it asks
+/// the spawner to hold its next task, learns that it holds one, and lets it go.
+fn spawn_gate<B: Binding>() -> (SpawnGate<B>, SpawnHold<B>) {
+    let (holds, held_next) = B::Channels::channel(Capacity::Unbounded);
+    let (entered, held) = B::Channels::channel(Capacity::Unbounded);
+    let (unhold, release) = B::Channels::channel(Capacity::Unbounded);
+    let gate = SpawnGate {
+        holds: held_next,
+        entered,
+        release,
+    };
+    (gate, (holds, held, unhold))
+}
+
+/// The test's ends of a [`spawn_gate`].
+type SpawnHold<B> = (
+    <<B as Binding>::Channels as Channels>::Sender<()>,
+    <<B as Binding>::Channels as Channels>::Receiver<()>,
+    <<B as Binding>::Channels as Channels>::Sender<()>,
+);
+
+/// Silos whose spawner's mailbox holds one task.
+const TIGHT_SPAWNER: Tuning = Tuning {
+    tight: Tight {
+        spawner: Capacity::ONE,
+        ..Tight::LOOSE
+    },
+    ..Tuning::LOOSE
+};
+
 /// A call from another silo is answered while the spawner of the silo
 /// holding its grain has no room.
 pub async fn replies_to_other_silos_while_the_spawner_is_full_are_answered<H: Harness>(
     binding: H::Binding,
 ) {
-    let capacities = (Capacity::ONE, Capacity::Unbounded);
-    let mut succession = succession::<H>(binding.clone(), capacities).await;
-    let (left, right) = (Client::new(succession.left), Client::new(succession.right));
+    let (spawns, (holds, mut held, unhold)) = spawn_gate::<H::Binding>();
+    let (left, right, _running) = steered_cluster::<H>(
+        binding,
+        (Role::Host, Role::Host),
+        None,
+        ClusterConfig::default(),
+        TIGHT_SPAWNER,
+        (None, (None, None), None, None, Some(spawns)),
+    );
     let key = 74;
-    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
-    let busy = Busy { duration: HOLDING };
-    let posted = right
-        .post_local(&GrainId::<CounterApi>::new(key), busy)
-        .await;
-    assert!(posted.is_ok(), "the counter took no busy turn");
-    succession.hold_the_spawner().await;
-    let (added, _running) = join(ask::<_, CounterApi, _>(left, key, Add(1)), async {
-        binding.sleep(HOLDING * 2).await;
-        succession.release()
-    })
-    .await;
+    let added = ask::<_, CounterApi, _>(Client::new(right), key, Add(1)).await;
+    assert_eq!(added, Ok(1));
+    hold_the_spawner(right, &holds, &mut held).await;
+    let added = ask::<_, CounterApi, _>(Client::new(left), key, Add(1)).await;
+    drop(unhold);
     assert_eq!(added, Ok(2), "the call from another silo was not answered");
+}
+
+/// A reply that found its silo's spawner full, and waits for room at a full
+/// link, holds up none of the frames its silo takes in: the refusal of a call
+/// that waits behind it at the same link leaves as soon as the link has room,
+/// as the reply does.
+pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(binding: H::Binding) {
+    let (spawns, (holds, mut held, unhold)) = spawn_gate::<H::Binding>();
+    let (offer, mut handed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tuning = Tuning {
+        links: Capacity::ONE,
+        ..TIGHT_SPAWNER
+    };
+    let ((left, mut to_right, _third), _running) = watched_holding::<H>(
+        binding.clone(),
+        Role::Host,
+        ClusterConfig::default(),
+        tuning,
+        (None, None, Some(spawns)),
+        Some(Holding::InTurn(offer, true)),
+    );
+    let client = Client::new(left);
+    let key = 75;
+    // No grain needs the spawner once it is held, not even the counter that
+    // hears of the refused calls.
+    for counter in [key, UNSERVED] {
+        assert_eq!(count(client, counter).await, Ok(0));
+    }
+    hold_the_spawner(left, &holds, &mut held).await;
+    let refused = |id| {
+        let get = Fingerprint::message::<Get>();
+        from_right(left, raw::<NobodyApi>(1, get, Kind::Call(id), Vec::new()))
+    };
+    // The ingress reads the queue of its peers and the silo's own in turn, so
+    // the second frame it takes in finds everything queued before both done.
+    let settled = || async {
+        for _ in 0..2 {
+            from_right(left, add_one(key, Kind::Reply(u64::MAX))).await;
+        }
+    };
+    // The link holds the first refusal, and the second fills its mailbox.
+    refused(1).await;
+    let first = <H::Binding as Binding>::Channels::recv(&mut handed).await;
+    assert!(first.is_some(), "the link was handed no frame");
+    refused(2).await;
+    settled().await;
+    // The reply waits for room at the link, and the refusal behind it.
+    from_right(left, add_one(key, Kind::Call(3))).await;
+    assert_eq!(count(client, key).await, Ok(1), "the call never ran");
+    settled().await;
+    refused(4).await;
+    let mut answers = Vec::new();
+    let answered = async {
+        let mut next = first;
+        while let Some(decide) = next {
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, true);
+            let sent = <H::Binding as Binding>::Channels::recv(&mut to_right).await;
+            let Some((Receive { frame, .. }, receipt)) = sent else {
+                return;
+            };
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+            answers.push(frame.header.kind);
+            if answers.len() == 4 {
+                return;
+            }
+            next = <H::Binding as Binding>::Channels::recv(&mut handed).await;
+        }
+    };
+    let _gave_up = select(pin!(answered), pin!(binding.sleep(RESPONSE_TIMEOUT * 4))).await;
+    drop(unhold);
+    let refusal = |id| Kind::NoReply(id, CallError::Refused);
+    assert_eq!(
+        answers,
+        [refusal(1), refusal(2), Kind::Reply(3), refusal(4)]
+    );
 }
 
 /// A call from another silo to an interface this silo does not serve is
@@ -14839,6 +14960,7 @@ macro_rules! conformance_tests {
             claims_answered_while_the_spawner_is_full_are_not_lost,
             outcomes_answered_while_the_spawner_is_full_are_not_lost,
             replies_to_other_silos_while_the_spawner_is_full_are_answered,
+            replies_waiting_at_a_full_link_hold_up_no_refusal,
             calls_refused_while_the_spawner_is_full_are_answered,
         );
         $crate::conformance_tests!(@executor $harness;
