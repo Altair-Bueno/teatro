@@ -309,10 +309,11 @@ impl<T: ClockFlavor> Message for Ended<T> {
     type Reply = ();
 }
 
-/// Tell `told`, once a flushed clock holds no grain any more, how many it
+/// Tell `told`, once a flushed clock tells no grain any more, how many it
 /// gave up whose state ends with the silo, since it last told a drain that
-/// still listened. A drain sends it once every activation retired, as
-/// those may ask the clock for deadlines until then.
+/// still listened, leaving out those that asked for no deadline since. A drain
+/// sends it once every activation retired, as those may ask the clock for
+/// deadlines until then.
 pub struct Settle<T: ClockFlavor> {
     /// Takes the count, within a turn of the clock.
     pub told: Box<T::Settled>,
@@ -384,6 +385,8 @@ struct Entry<T: ClockFlavor> {
     /// Its deadline; `None` once it was told and has not asked again.
     at: Option<Duration>,
     wake: Box<T::Wake>,
+    /// Whether the grain was given up with its state as its silo drains.
+    lost: bool,
 }
 
 /// The grain behind [`ClockApi`]: one per silo, holding one entry per grain
@@ -411,12 +414,13 @@ struct Entry<T: ClockFlavor> {
 /// When its silo drains, the clock is sent [`Flush`]: it ends its sleeper and
 /// hands back a task telling every grain it holds an entry for that it is
 /// due, again after each `retry` until the grain answered or was given up,
-/// when the task sends [`Ended`] and the clock lets the entry go. Each grain
+/// when the task sends [`Ended`] and the clock lets the entry go, or keeps
+/// that of a grain lost with its state until a drain heard of it. Each grain
 /// told so is then activated where it lives next, through the draining
 /// silo's activators, and asks the clock of that silo for its deadline. From
 /// then on a grain that asks this clock for a deadline, as one still retiring
 /// may, is told at once in the same way, unless it is being told already.
-/// Drains wait until no entry is left, as [`Settle`] says, a later drain
+/// Drains wait until no grain is being told, as [`Settle`] says, a later drain
 /// also for those an earlier one left.
 ///
 /// It goes on telling a grain for as long as some silo may take it: one that
@@ -446,11 +450,12 @@ pub struct Clock<T: ClockFlavor, C: Channels> {
     poked: bool,
     told: Option<Duration>,
     /// Whether the clock was flushed, as its silo drains: from then on it
-    /// holds an entry, without a deadline, for each grain being told.
+    /// holds an entry, without a deadline, for each grain being told, and
+    /// for each it [lost](Entry::lost) until a drain heard of it.
     flushed: bool,
-    /// How many grains were given up with their state, and no drain heard of.
+    /// How many of the entries are of lost grains.
     lost: usize,
-    /// The drains waiting for the last entry to go.
+    /// The drains waiting until no grain is being told.
     settling: Vec<Box<T::Settled>>,
 }
 
@@ -532,7 +537,8 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
             found.remove();
         }
         if let Some(held) = self.slots.get_mut(slot) {
-            *held = None;
+            let lost = held.take().is_some_and(|entry| entry.lost);
+            self.lost -= usize::from(lost);
             self.free.push(slot);
         }
     }
@@ -550,7 +556,11 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         {
             return Err(ClockFull);
         }
-        let entry = Entry { at, wake };
+        let entry = Entry {
+            at,
+            wake,
+            lost: false,
+        };
         let slot = if let Some(slot) = self.free.pop()
             && let Some(held) = self.slots.get_mut(slot)
         {
@@ -596,11 +606,15 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         earlier
     }
 
-    /// Take [`Missed`] at `now`: tell the grain of `wake` again after the
+    /// Take [`Missed`] at `now`, unless the clock was flushed, as every grain
+    /// is being told then: tell the grain of `wake` again after the
     /// retry, unless it asked for a deadline since it was told, or forgot
     /// its entry; `true` when the sleeper must wake up to learn of an
     /// earlier deadline.
     fn missed(&mut self, now: Duration, wake: &T::Wake) -> bool {
+        if self.flushed {
+            return false;
+        }
         let hash = Self::hash(&self.hasher, wake);
         let Some(slot) = self.find(hash, wake) else {
             return false;
@@ -694,6 +708,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         self.flushed = true;
         let entries = self.slots.iter_mut().flatten();
         let due = entries
+            .filter(|entry| !entry.lost)
             .map(|entry| {
                 entry.at = None;
                 entry.wake.another()
@@ -708,7 +723,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
 
     /// Take [`WakeAt`] once flushed: have `tell` start the task telling a
     /// grain not told yet that it is due, and forget one that asks for
-    /// nothing any more.
+    /// nothing any more, which then lost nothing either.
     fn wake_flushed(
         &mut self,
         WakeAt { at, wake }: WakeAt<T>,
@@ -735,20 +750,28 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         Ok(())
     }
 
-    /// Take [`Ended`]. A grain that forgot its entry meanwhile, or that an
-    /// earlier task told of, counts no more.
+    /// Take [`Ended`]: let the entry go, or keep it as lost when the grain was
+    /// given up with its state, so that it counts once however often it asks
+    /// again. A grain that forgot its entry meanwhile does not count.
     fn ended(&mut self, Ended { wake, told }: &Ended<T>) {
         let hash = Self::hash(&self.hasher, wake);
         if let Some(slot) = self.find(hash, wake) {
-            self.forget(hash, slot);
-            self.lost += usize::from(*told == Told::Nowhere { kept: false });
+            if *told != (Told::Nowhere { kept: false }) {
+                self.forget(hash, slot);
+            } else if let Some(Some(entry)) = self.slots.get_mut(slot)
+                && !entry.lost
+            {
+                entry.lost = true;
+                self.lost += 1;
+            }
         }
         self.settle();
     }
 
-    /// Tell the drains that wait, once no grain is left to be told.
+    /// Tell the drains that wait how many grains were lost, once no other is
+    /// left, and let those go when a drain heard.
     fn settle(&mut self) {
-        if !self.index.is_empty() {
+        if self.index.len() > self.lost {
             return;
         }
         let mut heard = false;
@@ -756,6 +779,9 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
             heard |= told(self.lost);
         }
         if heard {
+            self.slots.clear();
+            self.free.clear();
+            self.index.clear();
             self.lost = 0;
         }
     }
@@ -1019,21 +1045,33 @@ duplicate::duplicate! {
             let settle = Settle::<kind> {
                 told: Box::new(move |lost| C::<S>::try_send(&tells, Ok(Reply(Box::new(lost)))).is_ok()),
             };
-            let settling = async move {
+            let settling = async {
                 let clock = GrainId::<ClockApi<kind>>::new(());
                 let _clock_gone = Client::new(silo).post_fn(&clock, settle).await;
-                let lost = C::<S>::recv(&mut heard).await.and_then(Result::ok);
-                let lost = lost.and_then(|lost| crate::context::downcast::<usize>(lost).ok());
-                Drained { unwoken: lost.unwrap_or_default(), ..Drained::default() }
+                C::<S>::recv(&mut heard).await
             };
-            let Some(until) = until else {
-                return settling.await;
+            let told = match until {
+                None => Some(settling.await),
+                Some(until) => {
+                    let lapsed = silo.binding().sleep(until.saturating_sub(silo.binding().now()));
+                    match select(core::pin::pin!(settling), core::pin::pin!(lapsed)).await {
+                        Either::Left((told, _)) => Some(told),
+                        Either::Right(_) => None,
+                    }
+                }
             };
-            let lapsed = silo.binding().sleep(until.saturating_sub(silo.binding().now()));
-            match select(core::pin::pin!(settling), core::pin::pin!(lapsed)).await {
-                Either::Left((drained, _)) => drained,
-                Either::Right(_) => Drained { cut_short: true, ..Drained::default() },
-            }
+            // The clock forgets a count that it could send, so one sent just
+            // as the window passed is read, and later ones are refused.
+            let told = told.or_else(|| {
+                C::<S>::close(&mut heard);
+                C::<S>::try_recv(&mut heard).map(Some)
+            });
+            let Some(told) = told else {
+                return Drained { cut_short: true, ..Drained::default() };
+            };
+            let lost = told.and_then(Result::ok);
+            let lost = lost.and_then(|lost| crate::context::downcast::<usize>(lost).ok());
+            Drained { unwoken: lost.unwrap_or_default(), ..Drained::default() }
         }
 
         /// Flush the silo's clock, have every grain it woke told, each as

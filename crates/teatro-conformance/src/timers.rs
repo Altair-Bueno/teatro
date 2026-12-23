@@ -68,6 +68,7 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::Due;
+use teatro_silo::Ended;
 use teatro_silo::FiringConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
@@ -75,11 +76,13 @@ use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
+use teatro_silo::Missed;
 use teatro_silo::Reminders;
 use teatro_silo::RemindersApi;
 use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::Sleeping;
 use teatro_silo::Slots;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
@@ -1654,13 +1657,28 @@ async fn scripted<B: Binding + SpawnLocal>(
         at: Some(silo.binding.now() + RESPONSE_TIMEOUT * 100),
         wake: Box::new(Scripted::<B>(grain, asks)),
     };
-    let clock = GrainId::<ClockApi<Local>>::new(());
-    let taken = match Client::new(silo).request_local(&clock, wake).await {
-        Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
-    };
+    let taken = ask_clock(silo, wake).await;
     assert_eq!(taken, Ok(Ok(())), "the clock took no deadline");
     asked
+}
+
+/// Another [`Wake`] of the [`Scripted`] grain `grain`, which asks nobody.
+fn namesake<B: Binding>(grain: u32) -> Box<dyn Wake<Local>> {
+    Box::new(Scripted::<B>(grain, B::Channels::channel(Capacity::ONE).0))
+}
+
+/// Ask the clock of `silo` with `msg`.
+async fn ask_clock<B, M>(silo: &'static Tower<B>, msg: M) -> Result<M::Reply, CallError>
+where
+    B: Binding + SpawnLocal,
+    M: Message<Reply: Send>,
+    ClockApi<Local>: Accepts<M>,
+{
+    let clock = GrainId::<ClockApi<Local>>::new(());
+    match Client::new(silo).request_local(&clock, msg).await {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(CallError::Refused),
+    }
 }
 
 /// Answer the next telling of the grain behind `asked` with `told`.
@@ -1727,6 +1745,75 @@ pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: TimerHarness>(bi
         };
         assert_eq!(drained, expected, "{told:?}");
     }
+}
+
+/// A grain given up while the drain still waits for another counts once,
+/// although it asks the clock for a deadline again, and not at all once it
+/// asks for none any more.
+pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadline<
+    H: TimerHarness,
+>(
+    binding: H::Binding,
+) {
+    let nowhere = Told::Nowhere { kept: false };
+    for (forgets, unwoken) in [(false, 1), (true, 0)] {
+        let (silo, running) = drainable(binding.clone());
+        let mut first = scripted(silo, 1).await;
+        let mut other = scripted(silo, 2).await;
+        let answering = async {
+            let telling = <H::Binding as Binding>::Channels::recv(&mut first).await;
+            assert!(telling.is_some(), "the drain told the first grain nothing");
+            let ended = Ended::<Local> {
+                wake: namesake::<H::Binding>(1),
+                told: nowhere,
+            };
+            assert_eq!(ask_clock(silo, ended).await, Ok(()));
+            let _asked = scripted(silo, 1).await;
+            let again = Ended::<Local> {
+                wake: namesake::<H::Binding>(1),
+                told: nowhere,
+            };
+            assert_eq!(ask_clock(silo, again).await, Ok(()));
+            if forgets {
+                let forget = WakeAt::<Local> {
+                    at: None,
+                    wake: namesake::<H::Binding>(1),
+                };
+                assert_eq!(ask_clock(silo, forget).await, Ok(Ok(())));
+            }
+            answer::<H::Binding>(&mut other, Told::Answered).await;
+        };
+        let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
+        let expected = Drained {
+            unwoken,
+            ..Drained::default()
+        };
+        assert_eq!(drained, expected, "forgets: {forgets}");
+    }
+}
+
+/// A clock that hears, once its silo drains, that a grain missed what it was
+/// told before starts no sleeper, which nothing would end.
+pub async fn draining_clocks_start_no_sleeper_for_a_late_miss<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let (silo, running) = drainable(binding);
+    let mut asked = scripted(silo, 1).await;
+    let answering = async {
+        let telling = <H::Binding as Binding>::Channels::recv(&mut asked).await;
+        let missed = Missed::<Local> {
+            wake: namesake::<H::Binding>(1),
+        };
+        assert_eq!(ask_clock(silo, missed).await, Ok(()));
+        assert_eq!(ask_clock(silo, Sleeping).await, Ok(false));
+        let sent = telling.map(|telling| {
+            <H::Binding as Binding>::Channels::try_send(&telling, Told::Answered).is_ok()
+        });
+        assert_eq!(sent, Some(true), "the drain told the grain nothing");
+    };
+    let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
+    assert_eq!(drained, Drained::default());
+    assert_eq!(ask_clock(silo, Sleeping).await, Ok(false));
 }
 
 /// A drain after one that its window cut short waits for the grains the clock
@@ -1842,6 +1929,8 @@ macro_rules! timer_tests {
             draining_clocks_tell_grains_until_no_silo_can_host_them,
             drains_hear_of_grains_that_ask_a_draining_clock,
             later_drains_report_the_timers_an_earlier_one_left,
+            drains_count_grains_given_up_once_and_only_while_they_want_a_deadline,
+            draining_clocks_start_no_sleeper_for_a_late_miss,
             silos_without_a_network_drain_while_timers_are_armed,
             silos_without_a_network_tell_of_the_timers_that_end_with_them,
         );

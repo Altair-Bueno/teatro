@@ -1097,8 +1097,9 @@ pub struct Drained {
     /// How many grains with [timers](crate::Reminders) were given up, losing
     /// every timer of each: for a whole response timeout the directory named
     /// no silo that could host the grain that keeps them, and their table is
-    /// in a store that [ends with this silo](crate::Stores::outlives_silo). It
-    /// counts grains, not timers.
+    /// in a store that [ends with this silo](crate::Stores::outlives_silo). A
+    /// silo without a network, which no other silo can stand in for, gives
+    /// them up at once. It counts grains, not timers.
     ///
     /// Not counted are those whose table outlives the silo, as nothing is
     /// lost: nobody wakes them until something touches their
