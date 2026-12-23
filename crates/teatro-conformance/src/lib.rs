@@ -15686,6 +15686,7 @@ macro_rules! conformance_tests {
             drains_wait_for_sends_their_links_still_have,
             outcomes_for_a_full_grain_wait_there,
             calls_into_a_grain_that_stays_full_end_refused,
+            offers_answered_with_an_outcome_give_their_turn_back,
             sends_wait_one_response_timeout_in_all,
             sends_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them,
             sends_given_up_as_room_appears_never_arrive,

@@ -14,6 +14,7 @@ use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::LocalCallInto;
+use teatro::runtime::Fingerprint;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
@@ -522,7 +523,7 @@ pub async fn outcomes_for_a_full_grain_wait_there<H: Harness>(binding: H::Bindin
     let right = full.right;
     let mut outcome = add_one(HELD, Kind::Outcome);
     outcome.continuation = Some(reported_to(HELD, 5));
-    outcome.header.message = teatro::runtime::Fingerprint::message::<Reported>();
+    outcome.header.message = Fingerprint::message::<Reported>();
     let mut handed = Box::pin(right.receive_local(LEFT, outcome));
     let waits = pin!(binding.sleep(SETTLE));
     let waits = matches!(select(&mut handed, waits).await, Either::Right(_));
@@ -572,6 +573,51 @@ pub async fn calls_into_a_grain_that_stays_full_end_refused<H: Harness>(binding:
     let reported = eventually(&binding, || async { count(left, REFUSED).await == Ok(1) });
     assert!(reported.await, "the silo never heard of it");
     assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+}
+
+/// The turn of a call made with `call_into`, which was offered to a full grain,
+/// goes to the next message once its outcome came with the answer to its
+/// request, and no drain waits for it after that.
+pub async fn offers_answered_with_an_outcome_give_their_turn_back<H: Harness>(binding: H::Binding) {
+    let key = 175;
+    let gates = (None, None, None, None);
+    let ((left, mut right, _third), running) = watched_draining::<H>(
+        binding.clone(),
+        Role::Host,
+        offering(1),
+        Tuning::LOOSE,
+        gates,
+    );
+    let left = Client::new(left);
+    claim_as(left, RIGHT, key).await;
+    let mut from = left;
+    let (to, reply_to) = (GrainId::new(key), GrainId::new(ASKER));
+    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+        &mut from, &to, Get, &reply_to, key,
+    );
+    assert!(called.await.is_ok(), "the call was handed back");
+    told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+    let offer = comes(&binding, &mut right).await;
+    offered::<H::Binding>(&offer);
+    // Its own link never hears more, as the test answers in its place.
+    let (request, _receipt) = offer;
+    let mut outcome = add_one(ASKER, Kind::Outcome);
+    outcome.header.message = Fingerprint::message::<Reported>();
+    outcome.continuation = request.continuation.clone();
+    let playing = async {
+        assert!(stays_quiet(&binding, &mut right).await, "it had no turn");
+        let settling = left.settle_answered_local(RIGHT, request, outcome);
+        in_time(&binding, "the outcome", settling).await;
+        let next = comes(&binding, &mut right).await;
+        assert_eq!(offered::<H::Binding>(&next), 2_u32.to_le_bytes());
+        told::<H::Binding>(next, Ok(()));
+    };
+    let (sent, ()) = join(sends(left, key, 2), playing).await;
+    assert!(sent, "the next message came back");
+    let reported = ask::<_, CounterApi, _>(left, ASKER, LastReport).await;
+    assert_eq!(reported, Ok(Some(Ok(1))));
+    let drained = in_time(&binding, "the drain", running.drain(DrainConfig::default())).await;
+    assert!(drained.is_clean(), "{drained:?}");
 }
 
 /// A one-way message without a time to live that waits for a place, and then
