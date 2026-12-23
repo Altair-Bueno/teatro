@@ -135,7 +135,6 @@ impl CloudSilo {
         let listener = Listener::bind(&deployment.tonic, seed)?;
         let me = listener.me().clone();
         let mut boot = Boot::new();
-        boot.on_undelivered(Cloud::report);
         listener.report_drains(&mut boot);
         let config = HostConfig::default;
         let rows = EtcdRows::connect(&deployment.etcd)

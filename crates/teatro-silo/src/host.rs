@@ -29,7 +29,6 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::Berth;
 use crate::cluster::BufferOf;
-use crate::cluster::OnUndelivered;
 use crate::cluster::PeerOf;
 use crate::cluster::Served;
 use crate::config::Deferral;
@@ -718,7 +717,6 @@ pub(crate) type Fence<S> = fn(&'static S, Standing);
 pub(crate) struct Hooks<S: Silo> {
     pub(crate) reached: Vec<(Fingerprint, Reached<S>)>,
     pub(crate) fences: Vec<Fence<S>>,
-    pub(crate) undelivered: Vec<OnUndelivered<S>>,
     pub(crate) served: Vec<Served<S>>,
 }
 
@@ -778,7 +776,6 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("drained", &self.waits.left.len())
             .field("reached", &self.hooks.reached.len())
             .field("fences", &self.hooks.fences.len())
-            .field("undelivered", &self.hooks.undelivered.len())
             .field("served", &self.hooks.served.len())
             .field("networked", &self.join.is_some())
             .finish()
@@ -810,7 +807,6 @@ impl<S: Silo> Boot<S> {
             hooks: Hooks {
                 reached: Vec::new(),
                 fences: Vec::new(),
-                undelivered: Vec::new(),
                 served: Vec::new(),
             },
             join: None,
@@ -839,20 +835,6 @@ impl<S: Silo> Boot<S> {
         if !served_already {
             self.hooks.served.push(served);
         }
-    }
-
-    /// Call `hook` with every frame the silo's network drops: a request
-    /// forwarded too often, one no grain here serves or could take, one it
-    /// could not decode, or one no link would carry on; and with every
-    /// message the silo itself gives up, such as a topic item offered as
-    /// often as [`delivery_attempts`](crate::SiloConfig::delivery_attempts)
-    /// allows. The hooks belong to the silo's network: one without a
-    /// network never calls them, and only traces what it gives up.
-    ///
-    /// A hook that panics ends the process, as [a grain does](Self::start),
-    /// whether the silo's ingress calls it or a task delivering a message.
-    pub fn on_undelivered(&mut self, hook: OnUndelivered<S>) {
-        self.hooks.undelivered.push(hook);
     }
 
     /// Start the silo's network with `join`, after every grain started.
@@ -998,8 +980,8 @@ impl<S: Silo> Boot<S> {
     /// A panic that the grain catches itself, or a future dropped halfway
     /// through a turn, is no such panic. Neither is one in a task beside the
     /// grains, such as those that decode what a peer sent, or one the
-    /// application spawned: on tokio it ends only that task. An
-    /// [undelivered hook](Self::on_undelivered) is the exception, as is a
+    /// application spawned: on tokio it ends only that task. A panic in
+    /// [`Silo::undelivered`] is the exception, as is a
     /// loop that runs under [`fatal`](crate::fatal), such as the listener,
     /// the firings, the upkeep and the presence publisher of teatro-nats, the
     /// lease watch and the presence publisher of teatro-etcd, and the firings
@@ -1086,7 +1068,7 @@ pub struct Drained {
     /// grain.
     ///
     /// They still run while the process goes on, and are lost if it stops
-    /// first; the silo's [undelivered](Boot::on_undelivered) hooks do not hear
+    /// first; the [silo](Silo::undelivered) does not hear
     /// of them. To have them run, keep the process up, or drain again, which
     /// waits for them anew. A message accepted after the drain looked is not
     /// counted.
@@ -1382,8 +1364,8 @@ impl<S: Silo> Fencer<S> {
     /// directory names it: on the silo that took the grain over, or here
     /// once this silo claimed it again. A message whose own deadline, or
     /// the response timeout, passes first is given up: its caller gets no
-    /// reply, and the silo's [undelivered](crate::Boot::on_undelivered)
-    /// hooks hear of a one-way message.
+    /// reply, and the [silo](Silo::undelivered)
+    /// hears of a one-way message.
     /// [What is promised](crate#what-is-promised) says what a fence may still
     /// let through.
     ///

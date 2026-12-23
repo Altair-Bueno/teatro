@@ -127,6 +127,13 @@ impl Silo for Node {
     fn network(&self) -> Option<&Network<Self>> {
         self.network.as_ref()
     }
+
+    /// Tell the test of a frame the silo reports undelivered.
+    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
+        if let Some(lost) = &self.lost {
+            let _test_gone = lost.send(undeliverable.clone());
+        }
+    }
 }
 
 teatro_silo::routes!(Node {
@@ -140,13 +147,6 @@ teatro_silo::routes!(Node {
     TopicApi<Silos<Peer>> => feed,
     GateApi => gate,
 });
-
-/// Tell the test of a frame the silo reports undelivered.
-fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
-    if let Some(lost) = &silo.lost {
-        let _test_gone = lost.send(undeliverable.clone());
-    }
-}
 
 /// How to start a [`Started`] silo.
 #[derive(Default)]
@@ -467,7 +467,6 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     .await
     .unwrap();
     let mut boot = Boot::new();
-    boot.on_undelivered(report);
     let config = HostConfig::default;
     let store = store(&mut boot, &nats, shares.replicas(), shared).await;
     let registry = shared

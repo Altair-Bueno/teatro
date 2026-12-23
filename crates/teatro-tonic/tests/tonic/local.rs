@@ -200,16 +200,16 @@ impl Silo for Node {
     fn network(&self) -> Option<&Network<Self>> {
         Some(&self.network)
     }
+
+    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
+        let _test_gone = self.lost.send(undeliverable.clone());
+    }
 }
 
 teatro_silo::routes!(Node {
     SpawnApi<LocalTask> => spawner,
     DoublerApi => doublers,
 });
-
-fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
-    let _test_gone = silo.lost.send(undeliverable.clone());
-}
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -226,7 +226,6 @@ fn start(
     let me = listener.me().clone();
     let config = HostConfig::default;
     let mut boot = Boot::new();
-    boot.on_undelivered(report);
     let doublers = if elsewhere.is_some() {
         local::host_remote(&mut boot, config())
     } else {
@@ -347,7 +346,7 @@ async fn one_way_messages_links_could_not_carry_are_reported() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(lost.origin, me);
+            assert_eq!(lost.origin, Some(me));
             assert_eq!(lost.header.message, Fingerprint::message::<Double>());
         })
         .await;

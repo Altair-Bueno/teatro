@@ -161,6 +161,30 @@ pub(crate) fn took(outcome: &Result<crate::host::Reply, CallError>) -> bool {
     })
 }
 
+/// Tell the silo that it gave up a one-way message to the grain of
+/// interface, version and message `to`, for `loss`.
+pub(crate) fn report<S: crate::binding::Silo>(
+    silo: &'static S,
+    (interface, version, message): (
+        teatro::runtime::Fingerprint,
+        u16,
+        teatro::runtime::Fingerprint,
+    ),
+    loss: crate::cluster::Loss,
+) {
+    let header = teatro::system::Header {
+        interface,
+        version,
+        message,
+        kind: teatro::system::Kind::Send,
+        ttl: None,
+        hops: 0,
+        trace: crate::cluster::sender(silo),
+    };
+    let origin = silo.network().map(|network| network.me.clone());
+    crate::cluster::lose(silo, header, origin, loss);
+}
+
 macro_rules! delivery {
     (
         $doc:literal,
@@ -187,7 +211,7 @@ macro_rules! delivery {
             use futures_util::TryFutureExt as _;
             use futures_util::future::{Either, select};
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
-            use teatro::system::{Frame, Header, Kind, Receive, Refused, Retry, Transmit, Undeliverable};
+            use teatro::system::{Frame, Header, Kind, Receive, Refused, Retry, Transmit};
             use teatro::{CallError, GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
@@ -876,26 +900,22 @@ macro_rules! delivery {
                         (Err(refusal), _) => (refusal.into_value(), Loss::Refused),
                     };
                     if nowhere || !wait_out(silo, Duration::ZERO, until).await {
-                        let until = self::until(silo, None);
-                        give_up_queued::<J, S>(silo, &key, envelope, loss, until).await;
+                        give_up_queued::<J, S>(silo, &key, envelope, loss);
                         return;
                     }
                 }
             }
 
             /// [`give_up`] on `envelope`, queued for the grain `key`, naming
-            /// its message if it can cross to another silo, and waiting
-            /// until `until` for room to tell the hooks.
-            pub(crate) async fn give_up_queued<J, S>(
+            /// its message if it can cross to another silo.
+            pub(crate) fn give_up_queued<J, S>(
                 silo: &'static S,
                 key: &J::Key,
                 mut envelope: Envelope<J, S, Mail<J, S>>,
                 loss: Loss,
-                until: Duration,
             ) where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
-                $($aside)*
             {
                 let message = match Route::<J>::host(silo).handover() {
                     Some(handover) => {
@@ -905,24 +925,7 @@ macro_rules! delivery {
                     }
                     None => None,
                 };
-                #[cfg(feature = "tracing")]
-                crate::trace::undelivered::<J>(&envelope.key, None);
-                let interface = Fingerprint::interface::<J>();
-                let to = (interface, J::VERSION, message.unwrap_or(interface));
-                let unheard = envelope.sink.ignored();
-                envelope.sink.fail(loss.into());
-                let Some(lost) = unheard.then(|| undeliverable(silo, to, loss)).flatten() else {
-                    return;
-                };
-                #[cfg(feature = "tracing")]
-                let (header, origin) = (lost.header, lost.origin.clone());
-                let reported = aside(silo, Some(until), lost, internal).await;
-                #[cfg(feature = "tracing")]
-                if reported.is_err() {
-                    crate::trace::lost(&header, &origin, loss);
-                }
-                #[cfg(not(feature = "tracing"))]
-                let _no_room = reported;
+                give_up::<J, S>(silo, envelope, message, loss);
             }
 
             /// What became of a request handed to another silo.
@@ -1013,30 +1016,21 @@ macro_rules! delivery {
 
             /// Give up on `envelope`, sent a message `message` when known,
             /// for `loss`, which tells its caller, or the grain its outcome
-            /// goes to, whether it may have run; the silo's undelivered
-            /// hooks hear of a one-way message, as a frame from this silo.
+            /// goes to, whether it may have run; the silo
+            /// [hears](Silo::undelivered) of a one-way message, as a frame
+            /// from itself.
             pub(crate) fn give_up<J, S>(silo: &'static S, envelope: Envelope<J, S, Mail<J, S>>, message: Option<Fingerprint>, loss: Loss)
             where
                 J: GrainInterface,
                 S: Route<J>,
             {
-                #[cfg(feature = "tracing")]
-                crate::trace::undelivered::<J>(&envelope.key, None);
                 let interface = Fingerprint::interface::<J>();
                 let to = (interface, J::VERSION, message.unwrap_or(interface));
-                if envelope.sink.ignored()
-                    && let Some(network) = silo.network()
-                    && let Some(lost) = undeliverable(silo, to, loss)
-                {
+                if envelope.sink.ignored() {
+                    super::report(silo, to, loss);
+                } else {
                     #[cfg(feature = "tracing")]
-                    let (header, origin) = (lost.header, lost.origin.clone());
-                    let reported = ChannelsOf::<S>::try_send(&network.aside, internal(lost));
-                    #[cfg(feature = "tracing")]
-                    if reported.is_err() {
-                        crate::trace::lost(&header, &origin, loss);
-                    }
-                    #[cfg(not(feature = "tracing"))]
-                    let _no_room = reported;
+                    crate::trace::undelivered::<J>(&envelope.key, None);
                 }
                 envelope.sink.fail(loss.into());
             }
@@ -1915,40 +1909,6 @@ macro_rules! delivery {
                 })
             }
 
-            /// Tell the silo's undelivered hooks that this silo gave up a
-            /// message to a grain, for `loss`. `to` is as for [`transmit_encoded`]. A silo without
-            /// a network has no such hooks.
-            pub(crate) async fn report<S>(silo: &'static S, to: (Fingerprint, u16, Fingerprint), loss: Loss)
-            where
-                S: Silo,
-                $($remote)*
-                $($ingress)*
-            {
-                if let Some(lost) = undeliverable(silo, to, loss) {
-                    let _ingress_gone = aside(silo, None, lost, internal).await;
-                }
-            }
-
-            /// The report that this silo gave up a one-way message to a
-            /// grain, for `loss`; `None` without a network.
-            fn undeliverable<S: Silo>(
-                silo: &'static S,
-                (interface, version, message): (Fingerprint, u16, Fingerprint),
-                loss: Loss,
-            ) -> Option<Undeliverable<PeerOf<S>>> {
-                let header = Header {
-                    interface,
-                    version,
-                    message,
-                    kind: Kind::Send,
-                    ttl: None,
-                    hops: 0,
-                    trace: crate::cluster::sender(silo),
-                };
-                let origin = silo.network()?.me.clone();
-                Some(Undeliverable { header, origin, loss })
-            }
-
             /// Deliver `frame` again, a request that the peer `from` refused,
             /// being fenced or, when `wait` is zero, because of a drain, or
             /// that never reached it, once `wait` passed, or the silo's
@@ -1956,7 +1916,7 @@ macro_rules! delivery {
             /// longer: through the silo's ingress, wherever its grain lives
             /// then. The ingress has it from now on, so that a drain waits for
             /// it. A frame whose time runs out first is given up: a call learns
-            /// it has no reply, and the silo's undelivered hooks hear of it as
+            /// it has no reply, and the silo [hears](Silo::undelivered) of it as
             /// `loss`.
             pub(crate) async fn retry<S>(
                 silo: &'static S,
@@ -1969,19 +1929,6 @@ macro_rules! delivery {
                 $($aside)*
             {
                 let _ingress_gone = aside(silo, None, Retry { from, frame, wait, loss }, internal).await;
-            }
-
-            /// Tell the silo's undelivered hooks of a frame `lost`; hands it
-            /// back when the silo has no network.
-            pub(crate) async fn tell_lost<S>(
-                silo: &'static S,
-                lost: Undeliverable<PeerOf<S>>,
-            ) -> Result<(), Undeliverable<PeerOf<S>>>
-            where
-                S: Silo,
-                $($aside)*
-            {
-                aside(silo, None, lost, internal).await
             }
 
             /// Hand `frame`, which says that a call has no reply or no

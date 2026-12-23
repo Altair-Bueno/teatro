@@ -14,6 +14,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Eligible;
+use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Loss;
@@ -94,6 +95,10 @@ impl Silo for LocalNode {
     fn network(&self) -> Option<&Network<Self>> {
         Some(&self.network)
     }
+
+    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
+        self.lost.try_send(undeliverable.clone()).unwrap();
+    }
 }
 
 teatro_silo::routes!(LocalNode {
@@ -121,17 +126,12 @@ impl LocalHandle<Fleeting, Cx<LocalNode, KeptApi>> for Kept {
     }
 }
 
-fn report(silo: &'static LocalNode, undeliverable: &Undeliverable<Peer>) {
-    silo.lost.try_send(undeliverable.clone()).unwrap();
-}
-
 /// Start a [`LocalNode`] on `binding`, served by
 /// [`Listener::serve_local`](teatro_tonic::Listener::serve_local).
 fn start_local(binding: &TokioLocal) -> Receiver {
     let ear = listener();
     let me = ear.me().clone();
     let mut boot = Boot::new();
-    boot.on_undelivered(report);
     let config = HostConfig::default;
     let tight = HostConfig::builder().mailbox(Capacity::ONE).build();
     let joining = Joining {
@@ -249,7 +249,7 @@ async fn full_grains_refuse(mut host: Receiver) {
     let lost = sender.losses.next().await;
     assert_eq!((lost.loss, lost.header.kind), (Loss::Refused, Kind::Send));
     assert_eq!(lost.header.message, Fingerprint::message::<Pass>());
-    assert_eq!(lost.origin, sender.me);
+    assert_eq!(lost.origin, Some(sender.me));
     running.pass();
     assert_eq!(host.turns.next().await.pass(), 2);
     assert!(sender.caller.post(InKept, KEY, 4).await);
@@ -359,20 +359,32 @@ async fn stopping_servers_of_local_grains_lose_no_frame_unseen() {
     binding.run_until(servers_stop(host)).await;
 }
 
-/// A loss nobody asked about, for the hooks of a silo.
-fn loss(origin: &Peer) -> Undeliverable<Peer> {
+/// A call of an interface that nobody serves, which the ingress refuses in
+/// its own turn.
+fn unserved() -> Frame<Bytes, Peer> {
     let header = Header {
-        interface: Fingerprint::interface::<KeptApi>(),
+        interface: Fingerprint::message::<Pass>(),
         version: 1,
         message: Fingerprint::message::<Pass>(),
-        kind: Kind::Send,
+        kind: Kind::Call(0),
         ttl: None,
         hops: 0,
         trace: None,
     };
-    Undeliverable {
+    Frame {
         header,
-        origin: origin.clone(),
+        key: Bytes::new(),
+        payload: Bytes::new(),
+        continuation: None,
+        peer: None,
+    }
+}
+
+/// What the silo at `origin` reports of an [`unserved`] call of its own.
+fn loss(origin: &Peer) -> Undeliverable<Peer> {
+    Undeliverable {
+        header: unserved().header,
+        origin: Some(origin.clone()),
         loss: Loss::Unserved,
     }
 }
@@ -396,10 +408,10 @@ async fn one_way_frames_wait_unacknowledged_for_a_full_ingress() {
     let caller = site.caller;
     let mut one = sender_to(&site.me).await;
     let mut other = sender_to(&site.me).await;
-    for _filling_the_hook_then_blocking_it in 0..2 {
-        let told = caller.0.undelivered(loss(&site.me)).await;
-        assert_eq!(told, Ok(()));
-    }
+    // The first call fills the hook's room, and the second blocks it.
+    let filled = caller.0.receive(site.me.clone(), unserved()).await;
+    assert_eq!(filled, Ok(()));
+    let blocking = tokio::spawn(caller.0.receive(site.me.clone(), unserved()));
     assert_eq!(timeout(PATIENCE, site.blocked.recv()).await, Ok(Some(())));
     let mut host = Receiver::from((site, turns));
     let firsts = [
@@ -431,6 +443,7 @@ async fn one_way_frames_wait_unacknowledged_for_a_full_ingress() {
     }
     assert_eq!(next.join_all().await, [true; 2]);
     assert_eq!((one.losses.rest(), other.losses.rest()), (vec![], vec![]));
+    assert_eq!(blocking.await.unwrap(), Ok(()));
 }
 
 /// A one-way message is not acknowledged once the grains of the silo

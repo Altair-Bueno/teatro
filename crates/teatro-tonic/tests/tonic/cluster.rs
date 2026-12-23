@@ -686,13 +686,6 @@ impl Route<LinkApi<Bytes, Peer>> for Node {
     }
 }
 
-/// Tell the test of a frame the silo reports undelivered.
-fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
-    if let Some(lost) = &silo.lost {
-        let _test_gone = lost.send(undeliverable.clone());
-    }
-}
-
 impl Silo for Node {
     type Binding = Tokio;
     type Cluster = Grpc;
@@ -707,6 +700,13 @@ impl Silo for Node {
 
     fn network(&self) -> Option<&Network<Self>> {
         self.network.as_ref()
+    }
+
+    /// Tell the test of a frame the silo reports undelivered.
+    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
+        if let Some(lost) = &self.lost {
+            let _test_gone = lost.send(undeliverable.clone());
+        }
     }
 }
 
@@ -786,7 +786,6 @@ fn build_with(
     cluster: ClusterConfig,
 ) -> (&'static Node, Boot<Node>) {
     let mut boot = Boot::new();
-    boot.on_undelivered(report);
     let config = HostConfig::default;
     let store = shared
         .and_then(|other| other.store.share())
@@ -1297,7 +1296,10 @@ async fn frames_links_could_not_carry_are_reported() {
         .unwrap();
     assert_eq!(lost.header, header);
     assert_eq!(lost.loss, Loss::Lost);
-    assert_eq!(&lost.origin, silo.network.as_ref().unwrap().me());
+    assert_eq!(
+        lost.origin.as_ref(),
+        Some(silo.network.as_ref().unwrap().me())
+    );
 }
 
 /// One-way messages posted at once in [`burst`], more than the link, the

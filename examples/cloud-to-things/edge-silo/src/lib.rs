@@ -142,7 +142,6 @@ impl EdgeSilo {
         let listener = Listener::bind(&deployment.tonic, seed)?;
         let me = listener.me().clone();
         let mut boot = Boot::new();
-        boot.on_undelivered(Edge::report);
         listener.report_drains(&mut boot);
         let stores = Stores {
             grains: Database::open(database, &DatabaseConfig::default()).await?,

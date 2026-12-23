@@ -257,6 +257,8 @@ pub mod timeouts;
 pub mod timers;
 pub mod topics;
 
+use refusals::in_time;
+
 /// Suite message `kit.counter.add`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "kit.counter.add", reply = u32)]
@@ -1372,6 +1374,21 @@ pub struct Kit<B: Binding> {
     tick_counters: Host<TickCounters, Self>,
     tick_counter_store: Host<StoreApi<Subscribers<Ticks, CounterApi, Heard>>, Self>,
     network: Option<Network<Self>>,
+    /// Counts the messages the silo gave up, as the suite's cluster does.
+    lost: Option<Hook<B>>,
+    /// Who else hears of them, as the test asked for.
+    ear: Option<Ear<B>>,
+}
+
+/// Hears of a message a suite silo gave up.
+type Hook<B> = fn(&'static Kit<B>, &Undeliverable<KitPeer>);
+
+/// Who hears of the messages a suite silo gave up, besides its counts.
+enum Ear<B: Binding> {
+    /// A hook of the scenario.
+    Hook(Hook<B>),
+    /// The test, over this channel.
+    Told(<B::Channels as Channels>::Sender<Undeliverable<KitPeer>>),
 }
 
 impl<B: Binding> fmt::Debug for Kit<B> {
@@ -1503,6 +1520,19 @@ impl<B: Binding> Silo for Kit<B> {
         self.network.as_ref()
     }
 
+    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
+        if let Some(count) = self.lost {
+            count(self, lost);
+        }
+        match &self.ear {
+            Some(Ear::Hook(hook)) => hook(self, lost),
+            Some(Ear::Told(told)) => {
+                let _test_gone = <B::Channels as Channels>::try_send(told, lost.clone());
+            }
+            None => {}
+        }
+    }
+
     /// Every silo of the kit shares the subscriber of its test, so a span's
     /// own identity tells it apart on all of them.
     #[cfg(feature = "tracing")]
@@ -1592,7 +1622,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             counters,
             counter_store,
             spawner,
-            (None, kit_config()),
+            (None, kit_config(), None),
         )
         .0
     }
@@ -1615,18 +1645,19 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             counters,
             counter_store,
             spawner,
-            (None, kit_config()),
+            (None, kit_config(), None),
         )
     }
 
     /// [`running`](Self::running), with `spawner` for the spawner, the
-    /// counters' store holding at `gate`, and the silo set as `config` says.
+    /// counters' store holding at `gate`, the silo set as `config` says, and
+    /// `ear` hearing of the messages it gives up.
     fn assembled(
         binding: B,
         counters: HostConfig,
         counter_store: HostConfig,
         spawner: HostConfig,
-        (gate, config): (Option<SaveGate<B>>, SiloConfig),
+        (gate, config, ear): (Option<SaveGate<B>>, SiloConfig, Option<Ear<B>>),
     ) -> (&'static Self, Running<Self>) {
         let mut boot = Boot::new();
         let tick_hosts = TickHosts::new(&mut boot);
@@ -1672,6 +1703,8 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             tick_counters: tick_hosts.tick_counters,
             tick_counter_store,
             network: None,
+            lost: None,
+            ear,
         }));
         let started = boot.start(silo);
         assert!(started.is_ok(), "the binding refused a suite grain");
@@ -4629,11 +4662,13 @@ where
 
 /// The gates of one silo of the suite's cluster: where its counters'
 /// store holds saves, where its view of the directory holds claims, and
-/// where its spawner holds tasks, each when given.
+/// where its spawner holds tasks, each when given, and who else hears of the
+/// messages it gives up.
 type MemberGates<B> = (
     Option<SaveGate<B>>,
     Option<SaveGate<B>>,
     Option<SpawnGate<B>>,
+    Option<Ear<B>>,
 );
 
 /// Where a [`HeldSpawner`] is told to hold the next task it is handed,
@@ -5155,7 +5190,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         idle: Option<Duration>,
         shared: Option<&'static Self>,
         joint: &Joint<'_, B>,
-        (saves, claiming, spawns): MemberGates<B>,
+        (saves, claiming, spawns, ear): MemberGates<B>,
     ) -> (&'static Self, Boot<Self>) {
         let Joint {
             wires,
@@ -5213,7 +5248,6 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             links,
             directory,
         };
-        boot.on_undelivered(lost::<B>);
         let network = local::network(&mut boot, joining);
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -5247,6 +5281,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             tick_counters: tick_hosts.tick_counters,
             tick_counter_store,
             network: Some(network),
+            lost: Some(lost::<B>),
+            ear,
         }));
         (silo, boot)
     }
@@ -5502,11 +5538,25 @@ fn steered_cluster<H: Harness>(
     tuning: Tuning,
     gates: Gates<H::Binding>,
 ) -> Pair<H::Binding> {
-    wired_cluster::<H>(binding, roles, idle, config, tuning, gates, (None, |_| {})).0
+    wired_cluster::<H>(
+        binding,
+        roles,
+        idle,
+        config,
+        tuning,
+        gates,
+        (None, None, |_| {}),
+    )
+    .0
 }
 
+/// What comes with a [`wired_cluster`]: the wires to [`THIRD`], who else
+/// hears of what [`RIGHT`] gives up, and what else is registered with it.
+type Beside<B, P> = (Option<KitFrames<B>>, Option<Ear<B>>, P);
+
 /// [`steered_cluster`], its silos also reaching [`THIRD`] through `third`,
-/// when given, `prepare` registering what else runs with [`RIGHT`], and the
+/// when given, `ear` hearing of what [`RIGHT`] gives up, `prepare`
+/// registering what else runs with it, and the
 /// wires another silo reaches them through.
 fn wired_cluster<H: Harness>(
     binding: H::Binding,
@@ -5515,10 +5565,7 @@ fn wired_cluster<H: Harness>(
     config: ClusterConfig,
     tuning: Tuning,
     (saves, (hold, right_hold), steer, claims, spawns): Gates<H::Binding>,
-    joining: (
-        Option<KitFrames<H::Binding>>,
-        impl FnOnce(&mut Boot<Kit<H::Binding>>),
-    ),
+    joining: Beside<H::Binding, impl FnOnce(&mut Boot<Kit<H::Binding>>)>,
 ) -> (Pair<H::Binding>, Wires<H::Binding>) {
     let holds = (
         hold.map(|hold| Holding::InTurn(hold, false)),
@@ -5536,10 +5583,7 @@ fn linked_cluster<H: Harness>(
     config: ClusterConfig,
     tuning: Tuning,
     (saves, (hold, right_hold), steer, claims, spawns): Gates<H::Binding, Holding<H::Binding>>,
-    (third, prepare): (
-        Option<KitFrames<H::Binding>>,
-        impl FnOnce(&mut Boot<Kit<H::Binding>>),
-    ),
+    (third, ear, prepare): Beside<H::Binding, impl FnOnce(&mut Boot<Kit<H::Binding>>)>,
 ) -> (Pair<H::Binding>, Wires<H::Binding>) {
     let (to_left, left_frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
@@ -5564,13 +5608,13 @@ fn linked_cluster<H: Harness>(
         idle,
         None,
         &joint,
-        (saves, None, None),
+        (saves, None, None, None),
     );
     let joint = Joint {
         hold: right_hold,
         ..joint
     };
-    let gates = (None, claims, spawns);
+    let gates = (None, claims, spawns, ear);
     let (r, mut right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, gates);
     prepare(&mut right_boot);
     assert!(
@@ -5636,7 +5680,7 @@ fn lone_silo<H: Harness>(
         },
         hold: None,
     };
-    let gates = || (None, None, None);
+    let gates = || (None, None, None, None);
     let host = Role::Host;
     let (right, right_boot) =
         Kit::member(binding.clone(), RIGHT, host, None, None, &joint, gates());
@@ -5716,7 +5760,7 @@ fn laned_cluster<H: Harness>(
         config,
         Tuning::LOOSE,
         (None, holds, None, None, None),
-        (None, |_| {}),
+        (None, None, |_| {}),
     )
     .0;
     let from = Client::new(if from_right { pair.1 } else { pair.0 });
@@ -6334,23 +6378,23 @@ fn severable_cluster<H: Harness>(
     impl Future<Output = ()>,
 ) {
     let config = ClusterConfig::default();
-    severable_cluster_with::<H>(binding, cut, config, Tuning::LOOSE, |_| {})
+    severable_cluster_with::<H>(binding, cut, config, Tuning::LOOSE, None)
 }
 
 /// [`severable_cluster`], joined as `config` says, tuned by `tuning` and
-/// prepared by `prepare`, as in [`wired_cluster`].
+/// [`RIGHT`] heard by `ear`, as in [`wired_cluster`].
 fn severable_cluster_with<H: Harness>(
     binding: H::Binding,
     cut: Cut,
     config: ClusterConfig,
     tuning: Tuning,
-    prepare: impl FnOnce(&mut Boot<Kit<H::Binding>>),
+    ear: Option<Ear<H::Binding>>,
 ) -> (
     Pair<H::Binding>,
     Sever<H::Binding>,
     impl Future<Output = ()>,
 ) {
-    severable_cluster_steered::<H>(binding, cut, config, tuning, None, prepare)
+    severable_cluster_steered::<H>(binding, cut, config, tuning, None, (ear, |_| {}))
 }
 
 /// [`severable_cluster_with`], [`RIGHT`] reading the frames from [`LEFT`]
@@ -6361,7 +6405,10 @@ fn severable_cluster_steered<H: Harness>(
     config: ClusterConfig,
     tuning: Tuning,
     steer: Option<Steer<H::Binding>>,
-    prepare: impl FnOnce(&mut Boot<Kit<H::Binding>>),
+    (ear, prepare): (
+        Option<Ear<H::Binding>>,
+        impl FnOnce(&mut Boot<Kit<H::Binding>>),
+    ),
 ) -> (
     Pair<H::Binding>,
     Sever<H::Binding>,
@@ -6371,7 +6418,16 @@ fn severable_cluster_steered<H: Harness>(
     let (sever, mut severed) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let gates = (None, (None, Some(hold)), steer, None, None);
     let roles = (Role::Host, Role::Host);
-    let pair = wired_cluster::<H>(binding, roles, None, config, tuning, gates, (None, prepare)).0;
+    let pair = wired_cluster::<H>(
+        binding,
+        roles,
+        None,
+        config,
+        tuning,
+        gates,
+        (None, ear, prepare),
+    )
+    .0;
     let deciding = async move {
         let mut off = false;
         let mut unanswered = Vec::new();
@@ -6613,13 +6669,8 @@ pub async fn replies_of_activations_fenced_before_a_drain_leave_before_it_return
         .fence_margin(FENCE_MARGIN)
         .fenced_retry(FENCE_MARGIN)
         .build();
-    let ((left, right, running), sever, deciding) = severable_cluster_with::<H>(
-        binding.clone(),
-        Cut::Refusing,
-        config,
-        Tuning::LOOSE,
-        |_| {},
-    );
+    let ((left, right, running), sever, deciding) =
+        severable_cluster_with::<H>(binding.clone(), Cut::Refusing, config, Tuning::LOOSE, None);
     let (left, right) = (Client::new(left), Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
@@ -6875,7 +6926,7 @@ fn hooked_cluster_steered<H: Harness>(
         });
     };
     let (cut, tuning) = (Cut::Refusing, Tuning::LOOSE);
-    severable_cluster_steered::<H>(binding, cut, config, tuning, steer, prepare)
+    severable_cluster_steered::<H>(binding, cut, config, tuning, steer, (None, prepare))
 }
 
 /// Run the drain of `right`, which waits at its hook and hosts no counter,
@@ -7118,7 +7169,7 @@ pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H
         Cut::Refusing,
         one_frame(),
         Tuning::LOOSE,
-        |boot| boot.on_undelivered(flood),
+        Some(Ear::Hook(flood)),
     );
     let scenario = async {
         let (left, right) = (Client::new(left), Client::new(right));
@@ -7136,6 +7187,73 @@ pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H
         assert!(heard.await, "the grain never heard that its request failed");
     };
     alongside(scenario, deciding).await;
+}
+
+/// The messages a suite silo gives up, as it tells the test of them.
+type Told<B> = <<B as Binding>::Channels as Channels>::Receiver<Undeliverable<KitPeer>>;
+
+/// What a silo tells of the next message it gives up.
+async fn told<B: Binding>(binding: &B, hearing: &mut Told<B>) -> Undeliverable<KitPeer> {
+    let next = <B::Channels as Channels>::recv(hearing);
+    let lost = in_time(binding, "hearing of the message given up", next).await;
+    let Some(lost) = lost else {
+        unreachable!("the silo keeps the sender");
+    };
+    lost
+}
+
+/// How long the busy turn of [`fill_up`] runs: several times as long as
+/// anything waits for room behind it.
+const BUSY_FOR: Duration = RESPONSE_TIMEOUT.saturating_mul(8);
+
+/// Keep counter [`HELD`] in a turn that runs for [`BUSY_FOR`], with its
+/// mailbox of one full.
+async fn fill_up<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
+    let held = GrainId::<CounterApi>::new(HELD);
+    let busy = Busy { duration: BUSY_FOR };
+    assert!(client.post_local(&held, busy).await.is_ok());
+    // Queued once the grain took the busy message out of its mailbox.
+    assert!(client.post_local(&held, Add(1)).await.is_ok());
+}
+
+/// A silo without a network, telling the test what it gives up, whose
+/// counters' mailboxes hold one message and whose items are offered once.
+fn lone_hearing<B: Binding + SpawnLocal>(binding: B) -> (&'static Kit<B>, Told<B>) {
+    let (ear, hearing) = <B::Channels as Channels>::channel(Capacity::Unbounded);
+    let config = SiloConfig::builder()
+        .response_timeout(RESPONSE_TIMEOUT)
+        .delivery_retry_every(Duration::from_millis(10))
+        .delivery_attempts(Capacity::ONE)
+        .build();
+    let (silo, _running) = Kit::assembled(
+        binding,
+        HostConfig::builder().mailbox(Capacity::ONE).build(),
+        HostConfig::default(),
+        HostConfig::default(),
+        (None, config, Some(Ear::Told(ear))),
+    );
+    (silo, hearing)
+}
+
+/// A silo without a network tells of a topic item it gave up, as the
+/// mailbox of the subscriber stayed full.
+pub async fn lone_silos_hear_of_items_they_give_up<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, mut hearing) = lone_hearing(binding);
+    let client = Client::new(silo);
+    let listen = Listen { stream: 30 };
+    assert_eq!(
+        ask::<B, CounterApi, _>(client, HELD, listen).await,
+        Ok(true)
+    );
+    fill_up(client).await;
+    tick(client, 30, 3).await;
+    let lost = told(silo.binding(), &mut hearing).await;
+    assert_eq!(
+        lost.header.interface,
+        Fingerprint::interface::<CounterApi>()
+    );
+    assert_eq!(lost.header.kind, Kind::Send);
+    assert_eq!(lost.loss, Loss::Refused);
 }
 
 /// A drain waits for the requests its silo received but did not look at
@@ -7218,7 +7336,7 @@ pub async fn writes_behind_a_failed_save_are_answered_before_the_drain_returns<H
         Cut::Refusing,
         ClusterConfig::default(),
         tuning,
-        |_| {},
+        None,
     );
     let (left, right) = (Client::new(left), Client::new(right));
     let scenario = async {
@@ -7907,7 +8025,7 @@ fn last_host<H: Harness>(binding: H::Binding) -> LastHost<H::Binding> {
         config.clone(),
         Tuning::LOOSE,
         (Some(gate), (None, None), None, None, None),
-        (Some(to_third), |_| {}),
+        (Some(to_third), None, |_| {}),
     );
     LastHost {
         pair,
@@ -8028,7 +8146,7 @@ pub async fn messages_waiting_out_a_drain_reach_the_next_host_once<H: Harness>(
             tuning: Tuning::LOOSE,
             hold: None,
         };
-        let gates = (None, None, None);
+        let gates = (None, None, None, None);
         let (next, boot) = Kit::member(
             binding.clone(),
             THIRD,
@@ -8082,7 +8200,7 @@ async fn declined_by_a_host_that_left<H: Harness>(
         role,
         config,
         Tuning::LOOSE,
-        (None, None, None),
+        (None, None, None, None),
     );
     let left = Client::new(silo);
     let (interface, draining, key) = match role {
@@ -8537,12 +8655,17 @@ pub async fn drains_past_their_window_give_up_what_they_still_hand_on<H: Harness
 /// draining silo is reported undelivered, rather than either waiting for
 /// the activation or being dropped unseen.
 pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding: H::Binding) {
-    let (left, right, running) = draining_cluster::<H>(
+    // The test hears of the loss itself: a hook that hands it on to a grain
+    // as the window passes may meet the fence that the outlasting turn brings.
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let ((left, right, running), _wires) = wired_cluster::<H>(
         binding.clone(),
-        Role::Host,
-        Role::Host,
+        (Role::Host, Role::Host),
         None,
         ClusterConfig::default(),
+        Tuning::LOOSE,
+        (None, (None, None), None, None, None),
+        (None, Some(Ear::Told(ear)), |_| {}),
     );
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -8589,13 +8712,13 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
         answered < WINDOW * 2,
         "the caller waited {answered:?} for its answer"
     );
-    assert!(
-        eventually(&binding, || async { count(left, REFUSED).await == Ok(1) }).await,
-        "the one-way message given up was not reported"
-    );
+    let lost = told::<H::Binding>(&binding, &mut hearing).await;
+    assert_eq!((lost.header.kind, lost.loss), (Kind::Send, Loss::Refused));
     assert_eq!(reply(busy).await, Ok(()));
     assert!(settles_at(&binding, left, key, 5).await);
     assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+    let again = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    assert!(again.is_none(), "heard of {again:?} too");
 }
 
 /// Messages to a grain retiring from a draining silo beyond what its
@@ -8755,7 +8878,7 @@ pub async fn calls_leave_a_hung_holder_once_its_location_lapsed<H: Harness>(bind
         Role::Host,
         ClusterConfig::default(),
         tuning,
-        (None, None, None),
+        (None, None, None, None),
     );
     let left = Client::new(silo);
     advertised(&binding, left).await;
@@ -12781,7 +12904,7 @@ type Watched<B> = (&'static Kit<B>, KitInbox<B>, KitInbox<B>);
 /// [`lone`], also reaching [`THIRD`]: the frames [`LEFT`] sends to
 /// [`RIGHT`], then those it sends to [`THIRD`], which no silo reads either.
 fn watched<H: Harness>(binding: H::Binding) -> Watched<H::Binding> {
-    watched_with::<H>(binding, Tuning::LOOSE, (None, None, None))
+    watched_with::<H>(binding, Tuning::LOOSE, (None, None, None, None))
 }
 
 /// [`watched`], [`LEFT`] tuned as `tuning` says and holding at `gates`.
@@ -13261,7 +13384,7 @@ pub async fn moved_notices_do_not_make_a_location_trusted_longer<H: Harness>(bin
         binding.clone(),
         ClusterConfig::default(),
         tuning,
-        (None, None, None),
+        (None, None, None, None),
     );
     located_on_right(&binding, left, (&mut right, &mut third), 64).await;
     binding.sleep(ttl * 3 / 4).await;
@@ -13735,7 +13858,7 @@ pub async fn one_way_messages_whose_link_fails_after_taking_them_leave_once<H: H
         config,
         Tuning::LOOSE,
         (None, holds, None, None, None),
-        (None, |_| {}),
+        (None, None, |_| {}),
     )
     .0;
     let (client, host) = (Client::new(left), Client::new(right));
@@ -14173,8 +14296,12 @@ pub async fn calls_refused_once_sent_again_are_refused<H: Harness>(binding: H::B
     let config = ClusterConfig::builder()
         .fenced_retry(Duration::from_millis(10))
         .build();
-    let (left, mut right, _third) =
-        watched_in::<H>(binding.clone(), config, Tuning::LOOSE, (None, None, None));
+    let (left, mut right, _third) = watched_in::<H>(
+        binding.clone(),
+        config,
+        Tuning::LOOSE,
+        (None, None, None, None),
+    );
     let client = Client::new(left);
     claim_as(client, RIGHT, 81).await;
     let asked = ask::<_, CounterApi, _>(client, 81, Add(1));
@@ -14580,7 +14707,7 @@ pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(bindi
         Role::Host,
         ClusterConfig::default(),
         tuning,
-        (None, None, Some(spawns)),
+        (None, None, Some(spawns), None),
         Some(Holding::InTurn(offer, true)),
     );
     let client = Client::new(left);
@@ -14659,7 +14786,7 @@ pub async fn calls_refused_while_the_spawner_is_full_are_answered<H: Harness>(bi
         release: spawn_released,
     };
     let (left, mut to_right, _) =
-        watched_with::<H>(binding.clone(), tuning, (None, None, Some(spawns)));
+        watched_with::<H>(binding.clone(), tuning, (None, None, Some(spawns), None));
     hold_the_spawner(left, &holds, &mut held).await;
     let get = Fingerprint::message::<Get>();
     from_right(left, raw::<NobodyApi>(1, get, Kind::Call(9), Vec::new())).await;
@@ -14722,6 +14849,7 @@ macro_rules! conformance_tests {
             replies_time_out,
             one_way_messages_arrive,
             outcomes_arrive_as_messages,
+            lone_silos_hear_of_items_they_give_up,
             subscribers_hear_what_is_published,
             items_published_at_once_keep_to_their_stream,
             subscribing_twice_delivers_once,

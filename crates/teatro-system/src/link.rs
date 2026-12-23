@@ -366,7 +366,7 @@ impl Fate {
         }
         aftermath.lost = Some(Undeliverable {
             header,
-            origin,
+            origin: Some(origin),
             loss,
         });
         aftermath
@@ -467,9 +467,6 @@ pub trait IngressApi<B: 'static, P: 'static> {
     fn receive(_: Receive<B, P>);
     #[accepts]
     #[local]
-    fn undelivered(_: Undeliverable<P>);
-    #[accepts]
-    #[local]
     fn retry(_: Retry<B, P>);
     #[accepts]
     #[local]
@@ -523,22 +520,18 @@ impl From<Loss> for CallError {
     }
 }
 
-/// A frame that never reached its grain. The silo's network reports the
-/// frames it drops itself; links report the frames they took but could not
-/// carry, by sending this to the silo's ingress.
+/// A message that never reached its grain, as the silo that gave it up
+/// hears of it. Links report the frames they took but could not carry with
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Undeliverable<P> {
     /// Routing information of the frame.
     pub header: Header,
-    /// The silo that sent the frame first.
-    pub origin: P,
+    /// The silo that sent the message first; `None` when a silo without a
+    /// network, which has no address, gave it up.
+    pub origin: Option<P>,
     /// Why it was dropped.
     pub loss: Loss,
-}
-
-impl<P: 'static> Message for Undeliverable<P> {
-    const NAME: &'static str = "_teatro.ingress.undelivered";
-    type Reply = ();
 }
 
 /// A request this silo sent that a fenced peer refused, or that never
@@ -624,7 +617,7 @@ mod tests {
         Header {
             interface: Fingerprint::message::<Receive<&'static [u8], u8>>(),
             version: 1,
-            message: Fingerprint::message::<Undeliverable<u8>>(),
+            message: Fingerprint::message::<crate::link::Retry<&'static [u8], u8>>(),
             kind,
             ttl,
             hops: 0,
@@ -699,7 +692,7 @@ mod tests {
             lost,
             Some(Undeliverable {
                 header: header(Kind::Send, Some(Duration::from_secs(1))),
-                origin: ORIGIN,
+                origin: Some(ORIGIN),
                 loss: Loss::Unreachable,
             })
         );
@@ -721,7 +714,7 @@ mod tests {
             lost,
             Some(Undeliverable {
                 header: header(Kind::Send, None),
-                origin: ORIGIN,
+                origin: Some(ORIGIN),
                 loss: Loss::Refused,
             })
         );
@@ -763,7 +756,7 @@ mod tests {
     fn outcomes_of_calls_given_up_leave_from_this_silo() {
         let ttl = Some(Duration::from_secs(1));
         let continuation = Continuation {
-            interface: Fingerprint::message::<Undeliverable<u8>>(),
+            interface: Fingerprint::message::<crate::link::Retry<&'static [u8], u8>>(),
             version: 3,
             key: &b"asker"[..],
             message: Fingerprint::message::<Receive<&'static [u8], u8>>(),
@@ -796,7 +789,7 @@ mod tests {
         for kind in [Kind::Outcome, Kind::NoOutcome(CallError::Refused)] {
             let sent = Frame::outcome(
                 Continuation {
-                    interface: Fingerprint::message::<Undeliverable<u8>>(),
+                    interface: Fingerprint::message::<crate::link::Retry<&'static [u8], u8>>(),
                     version: 3,
                     key: &b"asker"[..],
                     message: Fingerprint::message::<Receive<&'static [u8], u8>>(),
@@ -830,7 +823,7 @@ mod tests {
         assert_eq!(unanswered, None);
         assert_eq!(
             lost.map(|lost| (lost.origin, lost.loss)),
-            Some((ME, Loss::Lost))
+            Some((Some(ME), Loss::Lost))
         );
     }
 

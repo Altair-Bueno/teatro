@@ -186,7 +186,7 @@ async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
     );
     assert_eq!(lost.header.kind, Kind::Send);
     assert_eq!(lost.loss, Loss::Unreachable);
-    assert_eq!(lost.origin, left.me);
+    assert_eq!(lost.origin, Some(left.me));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rx.try_recv().is_err(), "the message was reported twice");
 }
@@ -275,7 +275,7 @@ async fn frames_links_could_not_carry_are_reported(#[future(awt)] nats: Option<S
         .unwrap();
     assert_eq!(lost.header, header);
     assert_eq!(lost.loss, Loss::Lost);
-    assert_eq!(lost.origin, only.me);
+    assert_eq!(lost.origin, Some(only.me));
 }
 
 #[rstest]

@@ -683,7 +683,7 @@ async fn outbound<H: Harness>(binding: &H::Binding, in_flight: Capacity) -> Outb
         .in_flight(in_flight)
         .fenced_retry(Duration::from_millis(5))
         .build();
-    let gates = (None, None, None);
+    let gates = (None, None, None, None);
     let role = Role::Host;
     let ((left, right, third), running) =
         watched_draining::<H>(binding.clone(), role, config, Tuning::LOOSE, gates);
@@ -931,7 +931,7 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
         ..Tuning::LOOSE
     };
     let config = ClusterConfig::default();
-    let gates = (None, None, Some(spawns));
+    let gates = (None, None, Some(spawns), None);
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding, Role::Host, config, tuning, gates);
     let client = Client::new(left);
@@ -968,7 +968,7 @@ pub async fn drains_wait_for_replies_the_spawner_had_no_room_for<H: Harness>(bin
         release: finished,
     };
     let (config, tuning) = (ClusterConfig::default(), TIGHT_SPAWNER);
-    let gates = (Some(saves), None, Some(spawns));
+    let gates = (Some(saves), None, Some(spawns), None);
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding, Role::Host, config, tuning, gates);
     assert_eq!(count(Client::new(left), HELD).await, Ok(0));

@@ -361,6 +361,10 @@ impl Silo for Edge {
     fn network(&self) -> Option<&Network<Self>> {
         Some(&self.network)
     }
+
+    fn undelivered(&'static self, lost_frame: &Undeliverable<Peer>) {
+        let _test_gone = self.lost.send(lost_frame.clone());
+    }
 }
 
 teatro_silo::routes!(Edge {
@@ -464,9 +468,6 @@ impl StartedEdge {
         (cloud, wired): (&Peer, Wired),
     ) -> Self {
         let mut boot = Boot::new();
-        boot.on_undelivered(|silo: &'static Edge, lost| {
-            let _test_gone = silo.lost.send(lost.clone());
-        });
         let config = HostConfig::default;
         let me = listener.me().clone();
         let (telling, told) = mpsc::unbounded_channel();
@@ -759,6 +760,10 @@ impl Silo for Cloud {
     fn network(&self) -> Option<&Network<Self>> {
         Some(&self.network)
     }
+
+    fn undelivered(&'static self, lost_frame: &Undeliverable<Peer>) {
+        let _test_gone = self.lost.send(lost_frame.clone());
+    }
 }
 
 impl Clock for Cloud {
@@ -838,9 +843,6 @@ impl StartedCloud {
         timeout: Duration,
     ) -> Self {
         let mut boot = Boot::new();
-        boot.on_undelivered(|silo: &'static Cloud, lost| {
-            let _test_gone = silo.lost.send(lost.clone());
-        });
         let config = HostConfig::default;
         let me = listener.me().clone();
         let (telling, told) = mpsc::unbounded_channel();

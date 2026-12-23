@@ -44,6 +44,7 @@ use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
+use teatro::runtime::Fingerprint;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -74,6 +75,7 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
+use teatro_silo::Loss;
 use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
 use teatro_silo::Missed;
@@ -90,6 +92,7 @@ use teatro_silo::Stores;
 use teatro_silo::TimerHosts;
 use teatro_silo::TimersConfig;
 use teatro_silo::Told;
+use teatro_silo::Undeliverable;
 use teatro_silo::Wake;
 use teatro_silo::WakeAt;
 use teatro_silo::local;
@@ -528,6 +531,8 @@ pub struct Tower<B: Binding> {
     store: Host<StoreApi<Bell>, Self>,
     clock: Host<ClockApi<Local>, Self>,
     timers: TimerHosts<BellApi, Self>,
+    /// Where the test hears of the messages the silo gave up, when it asked.
+    told: Option<<B::Channels as Channels>::Sender<Undeliverable<Infallible>>>,
 }
 
 /// The reminder grains keeping the timers of bells.
@@ -549,6 +554,12 @@ impl<B: Binding> Silo for Tower<B> {
 
     fn config(&self) -> &SiloConfig {
         &self.config
+    }
+
+    fn undelivered(&'static self, lost: &Undeliverable<Infallible>) {
+        if let Some(told) = &self.told {
+            let _test_gone = B::Channels::try_send(told, lost.clone());
+        }
     }
 }
 
@@ -681,10 +692,29 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         P: Stores<BellReminders, Grain = G>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
     {
+        Self::hearing(binding, bells, timers, clock, config, stores, None)
+    }
+
+    /// [`draining`](Self::draining), telling `told` of the messages the silo
+    /// gives up, when given.
+    fn hearing<P, G>(
+        binding: B,
+        bells: HostConfig,
+        timers: &TimersConfig,
+        clock: ClockConfig,
+        config: SiloConfig,
+        stores: P,
+        told: Option<<B::Channels as Channels>::Sender<Undeliverable<Infallible>>>,
+    ) -> (&'static Self, Running<Self>)
+    where
+        P: Stores<BellReminders, Grain = G>,
+        G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
+    {
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config,
+            told,
             spawner: local::spawner(&mut boot, HostConfig::default()),
             bells: local::host_virtual::<Bell, _>(&mut boot, bells),
             store: local::pin_all(
@@ -1276,10 +1306,15 @@ const RETRIED: Duration = Duration::from_millis(2_500);
 /// A tower whose bells' mailboxes hold one request, and whose senders wait
 /// [`BUSY_RESPONSE`] for room, with the timers `timers`.
 fn busy_tower<B: Binding + SpawnLocal>(binding: B, timers: &TimersConfig) -> &'static Tower<B> {
-    let silo = SiloConfig::builder()
+    let clock = ClockConfig::default();
+    Tower::start_full(binding, Capacity::ONE, timers, clock, busy_config())
+}
+
+/// The settings of a tower whose bells are busy.
+fn busy_config() -> SiloConfig {
+    SiloConfig::builder()
         .response_timeout(BUSY_RESPONSE)
-        .build();
-    Tower::start_full(binding, Capacity::ONE, timers, ClockConfig::default(), silo)
+        .build()
 }
 
 /// A one-shot timer whose grain has no room for its firing until the
@@ -1359,7 +1394,17 @@ fn firing_timers(attempts: Capacity, ack_wait: Duration) -> TimersConfig {
 /// leaves nothing behind, and its firing never arrives.
 pub async fn one_shots_whose_attempts_run_out_are_given_up<H: TimerHarness>(binding: H::Binding) {
     let timers = firing_timers(Capacity::from_const(2), SETTLED * 100);
-    let silo = busy_tower(binding, &timers);
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let bells = HostConfig::builder().mailbox(Capacity::ONE).build();
+    let (silo, _running) = Tower::hearing(
+        binding,
+        bells,
+        &timers,
+        ClockConfig::default(),
+        busy_config(),
+        LastingStores,
+        Some(ear),
+    );
     let plod = BUSY_RESPONSE * 3;
     let busy = silo.binding.now() + plod;
     silo.busy(BELL, plod).await;
@@ -1368,6 +1413,10 @@ pub async fn one_shots_whose_attempts_run_out_are_given_up<H: TimerHarness>(bind
     assert_eq!(silo.silent(BELL).await, 0, "the given-up firing arrived");
     silo.slots_reach(0).await;
     assert!(!silo.stored(BELL).await, "the given-up timer stayed stored");
+    let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    let lost = lost.map(|lost| (lost.header.interface, lost.loss));
+    let bell = Fingerprint::interface::<BellApi>();
+    assert_eq!(lost, Some((bell, Loss::Refused)));
 }
 
 /// A firing whose outcome its reminder grain did not hear of within its

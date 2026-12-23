@@ -23,8 +23,6 @@ pub(crate) const MESSAGE: &str = "teatro::message";
 pub(crate) const GRAIN: &str = "teatro::grain";
 /// The silo, its peers and its directory.
 pub(crate) const CLUSTER: &str = "teatro::cluster";
-/// Items published on topics.
-pub(crate) const TOPIC: &str = "teatro::topic";
 
 /// How a turn's span relates to the span its message was sent from.
 enum Origin {
@@ -154,8 +152,8 @@ pub(crate) fn undelivered<I: GrainInterface>(key: &I::Key, request: Option<&'sta
     tracing::warn!(target: MESSAGE, grain = I::NAME, ?key, request, "message undelivered");
 }
 
-/// The frame that `header` describes, sent first by `origin`, was dropped.
-pub(crate) fn lost(header: &Header, origin: &impl fmt::Debug, loss: Loss) {
+/// The message that `header` describes, sent first by `origin`, was dropped.
+pub(crate) fn lost(header: &Header, origin: Option<&impl fmt::Debug>, loss: Loss) {
     tracing::warn!(
         target: CLUSTER,
         grain = %format_args!("{:#018x}", header.interface.get()),
@@ -163,7 +161,7 @@ pub(crate) fn lost(header: &Header, origin: &impl fmt::Debug, loss: Loss) {
         trace = header.trace.map(display),
         kind = ?header.kind,
         hops = header.hops,
-        from = ?origin,
+        from = origin.map(tracing::field::debug),
         loss = ?loss,
         "frame lost"
     );

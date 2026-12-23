@@ -17,9 +17,8 @@
 //! [`delivery_attempts`](crate::SiloConfig::delivery_attempts) says, whether
 //! it lives on this silo or another, and whether this silo knows its type or
 //! not: an attempt succeeds once its reply arrives. The attempts live in the
-//! memory of the silo making them. An item given up on is reported to the
-//! [undelivered](crate::Boot::on_undelivered) hooks of that silo, once for
-//! each grain that missed it.
+//! memory of the silo making them. That silo [hears](Silo::undelivered) of
+//! an item given up on, once for each grain that missed it.
 //!
 //! A [`Subscribers`] grain takes an item by handing it, for all its
 //! subscribers, to one task, which shares it out among more. It refuses an
@@ -116,6 +115,7 @@ use crate::config::HostConfig;
 use crate::config::SiloConfig;
 use crate::context::Awaiting;
 use crate::context::Cx;
+use crate::delivery::report;
 use crate::host::Boot;
 use crate::host::Envelope;
 use crate::host::Host;
@@ -483,8 +483,7 @@ macro_rules! flavor {
         [$($subscriber:tt)*],
         [$($spawn:tt)*],
         [$($spawning:tt)*],
-        [$($sharing:tt)*],
-        [$($reporting:tt)*]
+        [$($sharing:tt)*]
     ) => {
         impl<T: Topic, S: Silo> Fanout<T, S, $task> {
             /// Also know the subscribers of interface `J` that receive items
@@ -668,7 +667,7 @@ macro_rules! flavor {
                         Some(forward) => {
                             let forwarding = forward(silo, stream.clone(), item.clone());
                             if $flavor::spawn(silo, silo.config().spawn_timeout, forwarding).await.is_err() {
-                                $flavor::give_up(silo, publishing(subscribers), Loss::Refused).await;
+                                report(silo, publishing(subscribers), Loss::Refused);
                             }
                         }
                         None => unknown.push(subscribers),
@@ -679,7 +678,7 @@ macro_rules! flavor {
                 }
                 let Some((key, payload)) = encoded(silo, &stream, &Publish(item)) else {
                     for subscribers in unknown {
-                        $flavor::give_up(silo, publishing(subscribers), Loss::Undecodable).await;
+                        report(silo, publishing(subscribers), Loss::Undecodable);
                     }
                     return Ok(());
                 };
@@ -692,7 +691,7 @@ macro_rules! flavor {
                     );
                     let handing: $task = Box::pin(handing);
                     if $flavor::spawn(silo, silo.config().spawn_timeout, handing).await.is_err() {
-                        $flavor::give_up(silo, publishing(subscribers), Loss::Refused).await;
+                        report(silo, publishing(subscribers), Loss::Refused);
                     }
                 }
                 Ok(())
@@ -987,7 +986,6 @@ macro_rules! flavor {
             where
                 S: Silo,
                 F: Future<Output = Result<(), Loss>>,
-                $($reporting)*
             {
                 let now = silo.binding().now().as_nanos();
                 let now = u64::try_from(now).unwrap_or(u64::MAX);
@@ -996,21 +994,8 @@ macro_rules! flavor {
                 });
                 let sleep = |wait| silo.binding().sleep(wait);
                 if let Err(loss) = retry(silo.config(), seed, sleep, offer).await {
-                    give_up(silo, to, loss).await;
+                    report(silo, to, loss);
                 }
-            }
-
-            /// Tell the silo's undelivered hooks that the grain of `to`
-            /// missed an item, for `loss`. A silo without a network has no
-            /// such hooks, and only traces it.
-            pub(crate) async fn give_up<S>(silo: &'static S, to: Addressee, loss: Loss)
-            where
-                S: Silo,
-                $($reporting)*
-            {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(target: crate::trace::TOPIC, ?loss, "topic item given up on");
-                crate::delivery::$flavor::report(silo, to, loss).await;
             }
 
             /// Host the publisher and the streams of topic `T`, storing
@@ -1123,7 +1108,6 @@ flavor!(
     [],
     [],
     [],
-    [],
     []
 );
 
@@ -1226,19 +1210,6 @@ flavor!(
         Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
         crate::host::Mailbox<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
-    ],
-    [
-        S: Sync,
-        crate::host::ChannelsOf<S>: crate::binding::SendChannels,
-        <S::Binding as crate::binding::Binding>::Sleep: Send,
-        crate::host::ReplySender<S>: Send,
-        crate::host::ReplyReceiver<S>: Send,
-        crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
-        Envelope<crate::CallsApi<S>, S>: Send,
-        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ]
 );
 

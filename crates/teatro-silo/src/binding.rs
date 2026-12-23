@@ -14,6 +14,8 @@ use teatro::system::TraceContext;
 
 use crate::cluster::Cluster;
 use crate::cluster::Network;
+use crate::cluster::PeerOf;
+use crate::cluster::Undeliverable;
 use crate::config::SiloConfig;
 use crate::host::Host;
 
@@ -253,6 +255,25 @@ pub trait Silo: Sized + 'static {
     /// whose messages to grains it does not host are handed back.
     fn network(&self) -> Option<&Network<Self>> {
         None
+    }
+
+    /// Hear of a message the silo gave up: a frame its network drops, as it
+    /// was forwarded too often, no grain here serves or could take it, it
+    /// could not be decoded, or no link would carry it on; a frame a link
+    /// took but could not carry, which it reports through
+    /// [`Client::undelivered`](crate::Client::undelivered); and every
+    /// message the silo itself gives up, such as a topic item offered as
+    /// often as [`delivery_attempts`](crate::SiloConfig::delivery_attempts)
+    /// allows, or a timer's firing. Every silo calls it, one without a
+    /// network too.
+    ///
+    /// It runs in whatever task or turn gave the message up, so it must not
+    /// block: hand any work to a grain or a task. A panic in it ends the
+    /// process, as [a grain's does](crate::Boot::start).
+    ///
+    /// By default, it does nothing.
+    fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
+        let _ = lost;
     }
 
     /// The distributed trace `span` is part of, for the messages sent from it

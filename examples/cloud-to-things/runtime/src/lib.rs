@@ -297,16 +297,13 @@ macro_rules! silo {
             fn network(&self) -> Option<&$crate::reexports::teatro_silo::Network<Self>> {
                 Some(&self.network)
             }
-        }
 
-        impl $name {
-            /// Tell whoever started the silo of a frame that reached no
-            /// grain.
-            fn report(
-                silo: &'static Self,
+            /// Tell whoever started the silo of a message it gave up.
+            fn undelivered(
+                &'static self,
                 lost: &$crate::reexports::teatro_silo::Undeliverable<$crate::reexports::teatro_tonic::Peer>,
             ) {
-                let _nobody_listens = silo.undelivered.send(lost.clone());
+                let _nobody_listens = self.undelivered.send(lost.clone());
             }
         }
 

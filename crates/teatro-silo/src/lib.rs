@@ -89,17 +89,17 @@
 //! One that is not clean tells what is left:
 //!
 //! - [`cut_short`](Drained::cut_short): something was given up or is still
-//!   under way. The undelivered hooks hear of the one-way messages given up
+//!   under way. [`Silo::undelivered`] hears of the one-way messages given up
 //!   while they waited for a retiring grain, and not of what may still be
 //!   delivered while the process runs. Turns that outlast the window are fenced
 //!   and their silo keeps their claims until its lease lapses, so no other silo
 //!   runs those grains meanwhile.
 //! - [`unfinished`](Drained::unfinished): the one-way messages, calls whose
 //!   outcome becomes a message included, that pinned and stateless grains
-//!   accepted and did not finish. No hook hears of them, and they are lost if
-//!   the process stops first.
+//!   accepted and did not finish. The silo is not told of them, and they are
+//!   lost if the process stops first.
 //! - [`unsaved`](Drained::unsaved): activations that lost deferred turns,
-//!   although their callers saw them succeed. No hook hears of these either.
+//!   although their callers saw them succeed. Nor is it told of these.
 //! - [`unwoken`](Drained::unwoken): grains with [timers](Reminders) that no
 //!   silo could take, as when the last one drains, whose timers are lost with a
 //!   store that ends with this silo; a store that outlives it keeps them,
@@ -115,7 +115,7 @@
 //! senders to grains that cannot leave their silo wait until their deadline.
 //! Where no other silo hosts the grain, a one-way message taken in for a
 //! retiring activation is given up, at the latest a response timeout after
-//! that activation ended: the undelivered hooks hear of it, but the drain may
+//! that activation ended: [`Silo::undelivered`] hears of it, but the drain may
 //! still return clean. And a message that a link took and could not deliver,
 //! with nobody having told of a drain, may fail before its deadline once the
 //! drained silo left.
@@ -140,11 +140,9 @@
 //! once, unless its sender asked for it to be sent again.
 //!
 //! Whoever sent a message can learn that it was not delivered, by the error of
-//! its call or from the [undelivered](Boot::on_undelivered) hooks, except for
-//! what a crash took and what is said above. Some losses are still only
-//! traced: those of a silo without a network, a one-way message that expired
-//! in a queue, and a [`CallInto`](teatro::CallInto) outcome that its grain's
-//! mailbox did not take in time.
+//! its call or from [`Silo::undelivered`], except for what a crash took and
+//! what is said above. Some losses are still only traced, such as a one-way
+//! message that expired in a queue.
 //!
 //! A virtual grain has one activation at a time in the cluster, while turns
 //! end before their silo's claims lapse. One that runs longer, having
@@ -303,7 +301,6 @@ pub use cluster::Links;
 pub use cluster::Load;
 pub use cluster::Loss;
 pub use cluster::Network;
-pub use cluster::OnUndelivered;
 pub use cluster::PeerOf;
 pub use cluster::Replies;
 pub use cluster::Sends;

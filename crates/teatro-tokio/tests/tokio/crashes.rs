@@ -42,7 +42,6 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Load;
-use teatro::system::Loss;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::SpawnApi;
@@ -517,6 +516,10 @@ impl Silo for Hooked {
     fn network(&self) -> Option<&Network<Self>> {
         Some(&self.network)
     }
+
+    fn undelivered(&'static self, _: &Undeliverable<KitPeer>) {
+        panic!("{PANIC}");
+    }
 }
 
 teatro_silo::routes!(Hooked {
@@ -529,7 +532,6 @@ fn hooked() -> Client<Hooked> {
     const ME: KitPeer = 1;
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    boot.on_undelivered(|_, _| panic!("{PANIC}"));
     let claims = shared::pin_all(&mut boot, config(), KitClaims::default());
     let joining = Joining {
         me: ME,
@@ -564,14 +566,20 @@ fn unhosted() -> Header {
     }
 }
 
-/// Report a message lost, so that the silo's ingress calls the hook.
-async fn lose() {
-    let lost = Undeliverable {
-        header: unhosted(),
-        origin: 1,
-        loss: Loss::Lost,
+/// Hand the silo a call to a grain that no silo here hosts, which its ingress
+/// refuses, calling the hook once the caller yields.
+fn lose() {
+    let frame = Frame {
+        header: Header {
+            kind: Kind::Call(1),
+            ..unhosted()
+        },
+        key: Vec::new(),
+        payload: Vec::new(),
+        continuation: None,
+        peer: None,
     };
-    assert!(hooked().undelivered(lost).await.is_ok());
+    tokio::spawn(hooked().receive(2, frame));
 }
 
 /// Hand the silo a message it cannot send on, so that the task relaying it
@@ -689,7 +697,7 @@ async fn play(part: &str) {
             behind.unwrap().reply().await
         }
         "undelivered hook" => {
-            lose().await;
+            lose();
             Ok(0)
         }
         "undelivered hook in a task" => {

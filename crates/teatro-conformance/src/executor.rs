@@ -499,7 +499,7 @@ pub async fn calls_without_room_for_their_task_are_refused<H: Harness>(binding: 
         },
         ..Tuning::LOOSE
     };
-    let gates = (None, None, Some(spawns));
+    let gates = (None, None, Some(spawns), None);
     let (left, mut to_right, _) = watched_with::<Narrowed<H>>(narrow.clone(), tuning, gates);
     hold_the_spawner(left, &holds, &mut held).await;
     drop(gone);
@@ -720,7 +720,7 @@ pub async fn replies_nobody_has_room_to_decode_arrive<H: Harness>(binding: H::Bi
         release,
     };
     let (left, mut right, mut third) =
-        watched_with::<Shuttable<H>>(binding.clone(), tuning, (None, None, Some(spawns)));
+        watched_with::<Shuttable<H>>(binding.clone(), tuning, (None, None, Some(spawns), None));
     located_on_right(&binding, left, (&mut right, &mut third), 82).await;
     // The suite's links start a task per frame, so the call leaves first.
     let (awaiting, call) = calling(&binding, left, (&mut right, &mut third), 82).await;

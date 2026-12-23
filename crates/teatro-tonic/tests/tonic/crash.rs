@@ -152,6 +152,11 @@ impl Silo for Node {
     fn network(&self) -> Option<&Network<Self>> {
         self.network.as_ref()
     }
+
+    /// Tell the test of a frame the silo reports undelivered.
+    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
+        let _test_gone = self.lost.send(undeliverable.clone());
+    }
 }
 
 teatro_silo::routes!(Node {
@@ -170,11 +175,6 @@ const POLL_EVERY: Duration = Duration::from_millis(20);
 
 /// The name the silo that crashes and its next incarnation share.
 const EDGE: &str = "edge-0";
-
-/// Tell the test of a frame the silo reports undelivered.
-fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
-    let _test_gone = silo.lost.send(undeliverable.clone());
-}
 
 /// What a silo of the test is made of.
 struct Plan {
@@ -229,7 +229,6 @@ async fn start(plan: Plan) -> Started {
     }
     .unwrap();
     let mut boot = Boot::new();
-    boot.on_undelivered(report);
     let host = HostConfig::default;
     let hosts = plan.name.is_some();
     let links = shared::pin_all(
@@ -420,7 +419,7 @@ async fn commands_to_a_crashed_silo_nobody_replaces_are_reported_unreachable(
     assert_eq!(loss.header.interface, Fingerprint::interface::<TallyApi>());
     assert_eq!(loss.header.message, Fingerprint::message::<Bump>());
     assert_eq!(loss.header.kind, Kind::Send);
-    assert_eq!(loss.origin, cloud.me);
+    assert_eq!(loss.origin, Some(cloud.me));
     assert_eq!(loss.loss, Loss::Unreachable);
 }
 
@@ -462,7 +461,7 @@ async fn commands_from_a_host_to_a_crashed_silo_nobody_replaces_are_reported_unr
     assert!(reported.is_ok(), "the command was not reported undelivered");
     let loss = reported.unwrap().unwrap();
     assert_eq!(loss.header.kind, Kind::Send);
-    assert_eq!(loss.origin, host.me);
+    assert_eq!(loss.origin, Some(host.me));
     assert_eq!(loss.loss, Loss::Unreachable);
     tokio::time::sleep(POLL_EVERY * 10).await;
     assert!(losses.try_recv().is_err(), "the command was reported twice");

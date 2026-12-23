@@ -33,8 +33,8 @@ pub struct SiloConfig {
     /// hand it a task that delivers an item; `None` waits without limit.
     ///
     /// When it lapses, a topic's fanout gives the item up for the
-    /// subscribers of that type, and tells the silo's
-    /// [undelivered](crate::Boot::on_undelivered) hooks. The grain keeping
+    /// subscribers of that type, and [the silo
+    /// hears](crate::Silo::undelivered) of it. The grain keeping
     /// those subscribers, which waits no longer than the fanout waits for
     /// its reply, but for the time the item took to reach another silo,
     /// refuses the item instead, and is offered it again as
@@ -62,14 +62,13 @@ pub struct SiloConfig {
     /// before it gives the item up for them; [`Capacity::Unbounded`] tries
     /// until they take it.
     ///
-    /// The silo's [undelivered](crate::Boot::on_undelivered) hooks hear once
+    /// The [silo](crate::Silo::undelivered) hears once
     /// of each grain that missed an item: lost for
     /// [`Loss::Lost`](teatro::system::Loss::Lost) when an attempt may have
     /// delivered it, and for what stopped the last attempt otherwise. That
     /// includes an item the grain keeping the subscribers refused because
     /// the spawner took no task: no subscriber heard it, but its silo cannot
-    /// tell the one offering it so. A silo without a network has no such
-    /// hooks, and only traces it.
+    /// tell the one offering it so.
     ///
     /// More than one attempt may deliver an item twice, when its subscriber
     /// took it but the reply did not arrive in time.
@@ -182,10 +181,9 @@ pub struct FiringConfig {
     #[builder(default = Duration::from_secs(90))]
     pub ack_wait: Duration,
     /// How many times a one-shot timer's firing is delivered before the
-    /// reminder grain gives it up, drops the timer and reports the firing
-    /// to the silo's undelivered hooks as a one-way message lost for
-    /// [`Loss::Refused`](teatro::system::Loss::Refused); a silo outside a
-    /// cluster has no such hooks, and only traces it. Finding the grain's
+    /// reminder grain gives it up, drops the timer, and [the silo
+    /// hears](crate::Silo::undelivered) of the firing as a one-way message
+    /// lost for [`Loss::Refused`](teatro::system::Loss::Refused). Finding the grain's
     /// mailbox full counts as one. A firing whose outcome did not come in
     /// time counts as not delivered, and may still arrive, even once given
     /// up. [`Capacity::Unbounded`] delivers it until it is delivered, or
@@ -475,7 +473,7 @@ pub struct DrainConfig {
     /// Once it passed, the drain gives up what still waits for a retiring
     /// grain: the messages taken in for it, and the senders waiting for
     /// the directory to say where it lives. Their calls are refused, the
-    /// silo's [undelivered](crate::Boot::on_undelivered) hooks hear of the
+    /// [silo](crate::Silo::undelivered) hears of the
     /// one-way messages, and later senders to a grain still retiring from a
     /// silo in a cluster wait, as [`Running::drain`](crate::Running::drain)
     /// tells. The drain then returns, reporting that it

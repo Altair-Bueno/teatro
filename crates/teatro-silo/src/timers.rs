@@ -613,11 +613,10 @@ enum Told {
 ///   `retry_every`. One that was lost, or whose turn failed, is too, and after
 ///   twice as long each further time, up to `retry_max`. There is no limit to
 ///   how often unless `attempts` sets one; past it, the timer is dropped and
-///   the firing reported to the silo's undelivered hooks, or only traced on a
-///   silo outside a cluster, or nowhere when the silo can no longer decode it.
-///   A firing whose outcome did not come within `ack_wait` counts as lost, and
-///   may still arrive, so a firing may arrive more than once: firings are at
-///   least once.
+///   the silo [hears](Silo::undelivered) of the firing, unless it can no longer
+///   decode it. A firing whose outcome did not come within `ack_wait` counts as
+///   lost, and may still arrive, so a firing may arrive more than once: firings
+///   are at least once.
 /// - A firing holds no place in line for a full mailbox, as it could not be
 ///   taken back from there, and a stop must win over it. A grain on the
 ///   reminder grain's silo whose mailbox is full whenever the reminder grain
@@ -1500,7 +1499,7 @@ macro_rules! flavor {
             }
 
             /// Report `request`, which a one-shot timer of the grain `key`
-            /// gave up delivering, to the silo's undelivered hooks.
+            /// gave up delivering, to the silo.
             fn give_up<S, I, Q>(silo: &'static S, key: &I::Key, request: &Request<Q>)
             where
                 S: Route<I, Implements: DecodeMail<CodecOf<S>>>,

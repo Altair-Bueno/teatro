@@ -1106,9 +1106,8 @@ macro_rules! flavor {
                 if fenced || served {
                     return leftovers;
                 }
-                let until = delivery::until(silo, None);
                 for envelope in leftovers {
-                    delivery::give_up_queued::<I, S>(silo, key, envelope, Loss::Refused, until).await;
+                    delivery::give_up_queued::<I, S>(silo, key, envelope, Loss::Refused);
                 }
                 Vec::new()
             }

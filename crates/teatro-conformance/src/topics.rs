@@ -18,6 +18,7 @@ use teatro_silo::SpawnLocal;
 
 use super::Bump;
 use super::CounterApi;
+use super::Ear;
 use super::Harness;
 use super::Heard;
 use super::Kit;
@@ -101,7 +102,7 @@ pub async fn delisted_types_cost_items_nothing<H: Harness>(binding: H::Binding) 
         ClusterConfig::default(),
         tuning,
         (None, (None, None), None, None, None),
-        (None, |boot| boot.on_undelivered(missed::<H::Binding>)),
+        (None, Some(Ear::Hook(missed::<H::Binding>)), |_| {}),
     );
     let right = Client::new(right);
     advertised(&binding, right).await;

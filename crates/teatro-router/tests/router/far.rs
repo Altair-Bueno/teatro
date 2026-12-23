@@ -293,6 +293,10 @@ impl Silo for Far {
     fn network(&self) -> Option<&Network<Self>> {
         Some(&self.network)
     }
+
+    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
+        let _test_gone = self.lost.send(undeliverable.clone());
+    }
 }
 
 impl Route<LinkApi<Bytes, Peer>> for Far {
@@ -321,10 +325,6 @@ teatro_silo::routes!(Far {
     AskerApi => askers,
 });
 
-fn report(silo: &'static Far, undeliverable: &Undeliverable<Peer>) {
-    let _test_gone = silo.lost.send(undeliverable.clone());
-}
-
 /// A started silo outside.
 pub(crate) struct Outsider {
     silo: &'static Far,
@@ -349,7 +349,6 @@ impl Outsider {
             incarnation: 1,
         };
         let mut boot = Boot::new();
-        boot.on_undelivered(report);
         let config = HostConfig::default;
         let (located, asked) = mpsc::unbounded_channel();
         let (lost, losses) = mpsc::unbounded_channel();

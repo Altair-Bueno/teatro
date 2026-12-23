@@ -143,7 +143,7 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// so that an outcome made after the message's time to live still finds its
 /// way. When a connection breaks, or a status is not the router's, the grain
 /// hears that there is [no reply](teatro::CallError::NoReply), and the peer
-/// silo's [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
+/// [silo](teatro_silo::Silo::undelivered) hears of the
 /// message. When the peer's silo itself drains while the request is open, its
 /// drain waits for the outcome, and is
 /// [cut short](teatro_silo::Drained::cut_short) if none came in time: if that

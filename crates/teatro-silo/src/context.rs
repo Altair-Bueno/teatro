@@ -1439,7 +1439,7 @@ pub(crate) async fn taken<S: Silo>(
 
 macro_rules! links_side {
     (
-        $receive:ident, $undelivered:ident, $settle:ident, $settle_answered:ident, $flavor:ident,
+        $receive:ident, $settle:ident, $settle_answered:ident, $flavor:ident,
         [$($send:tt)*], [$($bounds:tt)*], [$($settles:tt)*]
     ) => {
         impl<S: Silo> Client<S> {
@@ -1493,24 +1493,6 @@ macro_rules! links_side {
                     }
                     taken::<S>(receipt, call).await
                 }
-            }
-
-            /// Tell the silo's [`on_undelivered`](crate::Boot::on_undelivered)
-            /// hooks of a frame a link took but could not carry, through the
-            /// silo's ingress grain.
-            ///
-            /// # Errors
-            ///
-            /// Hands the report back when the silo has no network, or its
-            /// ingress is gone.
-            pub fn $undelivered(
-                &self,
-                undeliverable: Undeliverable<PeerOf<S>>,
-            ) -> impl Future<Output = Result<(), Undeliverable<PeerOf<S>>>> $($send)* + use<S>
-            where
-                $($bounds)*
-            {
-                $flavor::tell_lost(self.silo, undeliverable)
             }
 
             /// Tell the silo how `frame`, which its link to `to` took
@@ -1577,7 +1559,7 @@ macro_rules! links_side {
                         $flavor::unanswered(silo, origin, frame).await;
                     }
                     if let Some(lost) = lost {
-                        let _ingress_gone = $flavor::tell_lost(silo, lost).await;
+                        crate::cluster::lose(silo, lost.header, lost.origin, lost.loss);
                     }
                 }
             }
@@ -1621,7 +1603,6 @@ macro_rules! links_side {
 
 links_side!(
     receive_local,
-    undelivered_local,
     settle_local,
     settle_answered_local,
     local,
@@ -1632,7 +1613,6 @@ links_side!(
 
 links_side!(
     receive,
-    undelivered,
     settle,
     settle_answered,
     shared,
@@ -1653,6 +1633,19 @@ links_side!(
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ]
 );
+
+impl<S: Silo> Client<S> {
+    /// Tell the silo of a frame a link took but could not carry, as
+    /// [`Silo::undelivered`] hears of it.
+    pub fn undelivered(&self, undeliverable: &Undeliverable<PeerOf<S>>) {
+        let Undeliverable {
+            header,
+            origin,
+            loss,
+        } = undeliverable;
+        crate::cluster::lose(self.silo, *header, origin.clone(), *loss);
+    }
+}
 
 /// Where the outcome of a call of `J` with `M` made now goes, its reply to
 /// await, and the instant the call expires, if it does.

@@ -235,6 +235,17 @@ impl Silo for Node {
     fn network(&self) -> Option<&Network<Self>> {
         Some(&self.network)
     }
+
+    /// Tell the test of a message the silo gave up. While the test leaves no
+    /// room for it, whatever gave it up stands still, which the test hears
+    /// first.
+    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
+        if let Err(TrySendError::Full(undeliverable)) = self.lost.try_send(undeliverable.clone()) {
+            let _test_gone = self.blocking.send(());
+            let _test_listens =
+                tokio::task::block_in_place(|| self.lost.blocking_send(undeliverable).is_ok());
+        }
+    }
 }
 
 teatro_silo::routes!(Node {
@@ -244,17 +255,6 @@ teatro_silo::routes!(Node {
     HiredApi => hired,
     RegistryApi => registry,
 });
-
-/// Tell the test of a frame the silo reports undelivered. While the test
-/// leaves no room for it, the silo's ingress stands still, which the test
-/// hears first.
-fn report(silo: &'static Node, undeliverable: &Undeliverable<Peer>) {
-    if let Err(TrySendError::Full(undeliverable)) = silo.lost.try_send(undeliverable.clone()) {
-        let _test_gone = silo.blocking.send(());
-        let _test_listens =
-            tokio::task::block_in_place(|| silo.lost.blocking_send(undeliverable).is_ok());
-    }
-}
 
 /// What a silo hosts, and how.
 #[derive(Debug, Clone)]
@@ -438,7 +438,6 @@ impl Plan {
         let ear = listener();
         let me = ear.me().clone();
         let mut boot = Boot::new();
-        boot.on_undelivered(report);
         let config = HostConfig::default;
         let bounded = HostConfig::builder().mailbox(self.mailbox).build();
         let registry = other

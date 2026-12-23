@@ -17,7 +17,6 @@ use teatro::GrainId;
 use teatro::system::Loss;
 use teatro::system::Undeliverable;
 use teatro_silo::Binding;
-use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
@@ -37,6 +36,7 @@ use super::Bump;
 use super::Busy;
 use super::CONFLICTING;
 use super::CounterApi;
+use super::Ear;
 use super::Erase;
 use super::FENCE_MARGIN;
 use super::FENCED;
@@ -334,7 +334,11 @@ async fn while_taking<B: Binding, T>(
 
 /// What `future` resolves to, which fails the scenario when it takes longer
 /// than several response timeouts, rather than hanging it.
-async fn in_time<B: Binding, T>(binding: &B, what: &str, future: impl Future<Output = T>) -> T {
+pub(super) async fn in_time<B: Binding, T>(
+    binding: &B,
+    what: &str,
+    future: impl Future<Output = T>,
+) -> T {
     let limit = binding.sleep(RESPONSE_TIMEOUT * 4);
     match select(pin!(future), pin!(limit)).await {
         Either::Left((done, _)) => done,
@@ -603,7 +607,7 @@ pub async fn requests_behind_a_refused_save_outlast_activations_that_never_start
         counters,
         HostConfig::default(),
         HostConfig::default(),
-        (Some(gate), config),
+        (Some(gate), config, None),
     );
     let client = Client::new(silo);
     assert!(<H::Binding as Binding>::Channels::try_send(&release, ()).is_ok());
@@ -650,13 +654,13 @@ fn tally_refused<B: Binding + SpawnLocal>(
     }
 }
 
-/// How many messages wait for each grain of a burst: two such queues hold
-/// more than any binding of the suite holds in an unbounded channel, and one
-/// fits a mailbox.
-const QUEUE: u32 = 40;
+/// How many messages wait for each grain of a burst. The silo tells of both
+/// queues at once, and its hook does not wait, so both together fit what any
+/// binding of the suite holds in an unbounded channel.
+const QUEUE: u32 = 30;
 
 /// The messages queued for two grains that fail to start together are all
-/// reported, however little room there is to report them at once.
+/// reported.
 pub async fn bursts_for_grains_that_cannot_be_loaded_are_all_reported<H: Harness>(
     binding: H::Binding,
 ) {
@@ -668,11 +672,7 @@ pub async fn bursts_for_grains_that_cannot_be_loaded_are_all_reported<H: Harness
     };
     let gates: Gates<H::Binding> = (Some(gate), (None, None), None, None, None);
     let roles = (Role::Host, Role::Host);
-    let prepare = |boot: &mut Boot<Kit<H::Binding>>| {
-        boot.on_undelivered(tally_refused::<H::Binding>);
-    };
     let config = ClusterConfig::default();
-    let joining = (None, prepare);
     let ((left, right, _running), _wires) = wired_cluster::<H>(
         binding.clone(),
         roles,
@@ -680,7 +680,7 @@ pub async fn bursts_for_grains_that_cannot_be_loaded_are_all_reported<H: Harness
         config,
         Tuning::LOOSE,
         gates,
-        joining,
+        (None, Some(Ear::Hook(tally_refused::<H::Binding>)), |_| {}),
     );
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;

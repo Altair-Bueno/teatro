@@ -140,7 +140,7 @@ struct Reach {
 /// answers holds its place. When a connection breaks, or a status is not
 /// the router's, the grain hears that there is
 /// [no reply](teatro::CallError::NoReply), and the
-/// [undelivered](teatro_silo::Boot::on_undelivered) hooks hear of the
+/// [silo](teatro_silo::Silo::undelivered) hears of the
 /// message. A [drain](teatro_silo::Running::drain) of this silo waits for a
 /// request that is still open, and is
 /// [cut short](teatro_silo::Drained::cut_short) if no answer came in time: if
@@ -440,9 +440,9 @@ fn never_connected(status: &Status) -> bool {
 
 duplicate! {
 [
-    handle_trait spawn_trait spawn_method settle_method answered_method receive_method undelivered_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [settle_answered_local] [receive_local] [undelivered_local] [] [];
-    [Handle] [Spawn] [spawn] [settle] [settle_answered] [receive] [undelivered] [+ Send] [
+    handle_trait spawn_trait spawn_method settle_method answered_method receive_method maybe_send shared_bounds;
+    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [settle_answered_local] [receive_local] [] [];
+    [Handle] [Spawn] [spawn] [settle] [settle_answered] [receive] [+ Send] [
         S: Sync,
         S::Binding: Sync,
         <S::Binding as Binding>::Channels: SendChannels,
@@ -487,8 +487,8 @@ where
                 };
                 let header = reply.header;
                 if silo.receive_method(to.clone(), reply).await.is_err() {
-                    let undeliverable = Undeliverable { header, origin: to, loss: Loss::Refused };
-                    let _ingress_gone = silo.undelivered_method(undeliverable).await;
+                    let undeliverable = Undeliverable { header, origin: Some(to), loss: Loss::Refused };
+                    silo.undelivered(&undeliverable);
                 }
             });
             silo.binding().spawn_method(task).is_ok()
