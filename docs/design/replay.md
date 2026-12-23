@@ -48,7 +48,7 @@ An attempt that meets a full grain waits for room there as [backpressure.md](bac
 
 ## Panics
 
-A grain that panics crashes its silo (item 103), so its entry is not settled and runs again, on the restarted silo or on the next one that hosts the grain. **A message that always panics therefore takes down each silo that runs it, until the operator deploys a mend or deletes the entry.** That is loud and loses nothing.
+A grain that panics ends the process of its silo (see `Boot::start`), so its entry is not settled and runs again, on the restarted silo or on the next one that hosts the grain. **A message that always panics therefore takes down each silo that runs it, until the operator deploys a mend or deletes the entry.** That is loud and loses nothing.
 
 ## Drains
 
@@ -76,7 +76,7 @@ Left to who builds one; the plan only has to leave room for it. A consumer commi
 
 ## Left to build, in order
 
-Names not in the code are proposed. Wait for item 103, which changes the same turns.
+Names not in the code are proposed.
 
 1. **Settling**, in teatro-core, teatro-system and teatro-silo: `Settled`; the variants of `Kind` for an attempt and its answer; running one in `activation.rs` (`run_virtual`, `write_turn`); `inbound` and `decoded` in `cluster/ingress.rs`; the leftovers of an activation in `delivery.rs` (`hand_on`, `cross`).
 2. **The channel**, in teatro-system and teatro-silo: `LogApi`; the way in, in `send` of `delivery.rs`; the way out, on `Client`, whose answer comes back to the channel as a message; the route and its line in `routes!`; the step of the drain; and the order per grain with its pauses, as a plain type that every channel can use. The scenarios run on a channel in memory that outlives its silo.
