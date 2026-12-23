@@ -60,6 +60,7 @@ const GAVE_UP: Drained = Drained {
     unsaved: 0,
     unfinished: 0,
     unwoken: 0,
+    kept: 0,
 };
 
 /// A silo that drains while the counters' store holds the saves of counter

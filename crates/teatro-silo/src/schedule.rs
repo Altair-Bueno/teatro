@@ -728,6 +728,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
     }
 
     /// Whether nothing is left to do, not even to forget what is over.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }

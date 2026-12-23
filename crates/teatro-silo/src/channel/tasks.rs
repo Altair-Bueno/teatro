@@ -345,7 +345,7 @@ duplicate::duplicate! {
         {
             let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
             let channel = mailbox.clone();
-            boot.channel(move |silo, routed| {
+            boot.channel(mailbox.clone(), move |silo, routed| {
                 let network = silo.network().ok_or(Refused)?;
                 let mut config = config;
                 let added = Attempt::<Vec<u8>>::added(config.entries.get());

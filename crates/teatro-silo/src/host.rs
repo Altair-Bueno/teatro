@@ -36,6 +36,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::channel::ChannelApi;
 use crate::channel::Routed;
 use crate::channel::Routing;
 use crate::cluster::Berth;
@@ -1003,6 +1004,8 @@ struct Waits<S: Silo> {
     activators: Vec<Asker<S>>,
     /// What the other pinned grains have queued.
     pinned: Vec<Asker<S>>,
+    /// The persistent channel, which goes on with what it stored.
+    channels: Vec<Mailbox<ChannelApi<S>, S>>,
     /// The one-way requests and outcomes on their way to other silos.
     landed: Vec<RetireHook<S>>,
     /// Where the silo's ingress hears that it takes something from peers no
@@ -1071,6 +1074,7 @@ impl<S: Silo> Boot<S> {
                 replied: Vec::new(),
                 activators: Vec::new(),
                 pinned: Vec::new(),
+                channels: Vec::new(),
                 landed: Vec::new(),
                 shutters: Vec::new(),
                 left: Vec::new(),
@@ -1124,12 +1128,14 @@ impl<S: Silo> Boot<S> {
         self.routing.push(routing);
     }
 
-    /// Start a persistent channel with `start`, once the silo joined its
-    /// cluster.
+    /// Start the persistent channel behind `mailbox` with `start`, once the
+    /// silo joined its cluster.
     pub(crate) fn channel(
         &mut self,
+        mailbox: Mailbox<ChannelApi<S>, S>,
         start: impl FnOnce(&'static S, Vec<Routed<S>>) -> Result<(), Refused> + 'static,
     ) {
+        self.waits.channels.push(mailbox);
         self.channels.push(Box::new(start));
     }
 
@@ -1469,12 +1475,28 @@ pub struct Drained {
     /// at once, only those that wait for the grains as the last is given up
     /// count them.
     pub unwoken: usize,
+    /// How many messages the silo's [persistent channel](crate::local::channel)
+    /// still kept in its log as the drain returned, at most: a grain may have
+    /// settled some of them already without the channel having heard of it.
+    /// They are not lost, but they run only while this silo's process goes on,
+    /// or once this silo starts again on its log: no other silo runs them
+    /// meanwhile. Until then a drain with some of them is
+    /// [clean](Self::is_clean) all the same.
+    ///
+    /// Those that are held for their grain count, until they are
+    /// [deleted](crate::Client::delete_entry). Not counted are those the log
+    /// did not tell of yet, so that a silo that starts on a log that does not
+    /// answer tells of none, and those a sender did not hear `Ok` for yet that
+    /// wait to be stored.
+    pub kept: usize,
 }
 
 impl Drained {
     /// Whether the drain did all it had to, lost no deferred turn, left no
     /// one-way message it saw [unfinished](Self::unfinished), and gave up no
-    /// timers that [end with the silo](Self::unwoken).
+    /// timers that [end with the silo](Self::unwoken). A clean drain may still
+    /// have [kept](Self::kept) messages that run only once this silo starts
+    /// again on its log.
     #[must_use]
     pub const fn is_clean(&self) -> bool {
         !self.cut_short && self.unsaved == 0 && self.unfinished == 0 && self.unwoken == 0
@@ -1487,6 +1509,7 @@ impl Drained {
             unsaved: self.unsaved.saturating_add(other.unsaved),
             unfinished: self.unfinished.saturating_add(other.unfinished),
             unwoken: self.unwoken.saturating_add(other.unwoken),
+            kept: self.kept.saturating_add(other.kept),
         }
     }
 }
@@ -1595,6 +1618,15 @@ impl<S: Silo> Running<S> {
     /// a drain keeps refusing those messages for good**, also when the window
     /// passed, and when the future was dropped once the silo had begun to.
     ///
+    /// After these three, it waits for what the silo's
+    /// [persistent channel](crate::local::channel) had stored by then, as the
+    /// grains that messages are for may live on other silos: as long as grains
+    /// settle some of that within each response timeout, and for at most half
+    /// of what is left of the window. The rest stays in the log and is counted
+    /// as [`kept`](Drained::kept), which does not cut the drain short. So the last
+    /// silo of a cluster, with messages for grains that no silo hosts any more,
+    /// waits one response timeout for them.
+    ///
     /// Last, it waits until the peers took the one-way messages and the
     /// outcomes that the silo's links carry to them, and until what came back
     /// was sent again or reported lost. That takes until no message is on its
@@ -1684,6 +1716,7 @@ impl<S: Silo> Running<S> {
         let activators = self.waits.activators.clone();
         let pinned = self.waits.pinned.clone();
         let shutters = self.waits.shutters.clone();
+        let channels = self.waits.channels.clone();
         let landed = call(&self.waits.landed, silo, until);
         let left = call(&self.waits.left, silo, until);
         async move {
@@ -1730,6 +1763,9 @@ impl<S: Silo> Running<S> {
                 for (asked, ask) in waits {
                     settled = settled.and(crate::backlog::settle(silo, asked, ask, until).await);
                 }
+                for channel in &channels {
+                    crate::channel::settle(silo, channel, until).await;
+                }
                 if until.is_some() || !settled.cut_short {
                     settled = settled.and(landed.await);
                 }
@@ -1744,7 +1780,10 @@ impl<S: Silo> Running<S> {
             let activators = activators.into_iter().zip(firsts.into_iter().map(Some));
             let looks = activators.chain(pinned.into_iter().map(|asked| (asked, None)));
             let looks = looks.map(|(asked, first)| crate::backlog::look(silo, asked, first, began));
-            let report = join_all(looks).await.into_iter().fold(report, Drained::and);
+            let keeping = channels.iter().map(|it| crate::channel::kept(silo, it));
+            let (looks, kept) = join(join_all(looks), join_all(keeping)).await;
+            let mut report = looks.into_iter().fold(report, Drained::and);
+            report.kept = kept.into_iter().sum();
             #[cfg(feature = "tracing")]
             if report.is_clean() {
                 tracing::info!(target: crate::trace::CLUSTER, "silo drained");

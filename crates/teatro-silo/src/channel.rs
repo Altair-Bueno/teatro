@@ -23,16 +23,25 @@ pub use self::messages::ChannelApi;
 pub use self::messages::Delete;
 pub use self::messages::Keep;
 pub use self::messages::Turn;
+pub use self::messages::Watch;
 pub(crate) use self::tasks::Carry;
 pub(crate) use self::tasks::Routed;
 pub(crate) use self::tasks::Routing;
 pub(crate) use self::tasks::local;
 pub(crate) use self::tasks::shared;
 use crate::binding::Binding as _;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::Sends;
+use crate::context::downcast;
+use crate::delivery::local as delivery;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
 use crate::host::Host;
 use crate::host::Mailbox;
+use crate::host::ReplyReceiver;
+use crate::host::recv_within;
 
 /// The persistent channel that a silo sends the one-way messages for grains of
 /// `I` through, as [`Route::channel`](crate::Route::channel) tells. Only an
@@ -93,6 +102,57 @@ impl<I, S: Silo> fmt::Debug for Through<'_, I, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Through").finish_non_exhaustive()
     }
+}
+
+/// Have `channel` tell of what it keeps, as [`Watch`] says; `None` when its
+/// mailbox had no room by `until`, nor for the response timeout.
+async fn watch<S: Silo>(
+    silo: &'static S,
+    channel: &Mailbox<ChannelApi<S>, S>,
+    until: Option<Duration>,
+) -> Option<ReplyReceiver<S>> {
+    let (told, hearing) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let until = delivery::until(silo, until);
+    let watch = |watch: Watch<S>| Envelope::internal((), watch.into());
+    let asked = delivery::offer(silo, channel.clone(), until, Watch { told }, watch);
+    asked.await.is_ok().then_some(hearing)
+}
+
+/// Wait until none of the entries that `channel` has stored by now is left, or
+/// until none of them settled for the response timeout. With `until`, the end
+/// of a drain's window, it takes at most half of the time until then: an entry
+/// that is held would otherwise leave the drain none for what comes after.
+pub(crate) async fn settle<S: Silo>(
+    silo: &'static S,
+    channel: &Mailbox<ChannelApi<S>, S>,
+    until: Option<Duration>,
+) {
+    let now = silo.binding().now();
+    let until = until.map(|until| now.saturating_add(until.saturating_sub(now) / 2));
+    let Some(mut told) = watch(silo, channel, until).await else {
+        return;
+    };
+    loop {
+        let timeout = silo.config().response_timeout;
+        let wait = until.map_or(timeout, |until| {
+            timeout.min(until.saturating_sub(silo.binding().now()))
+        });
+        if recv_within::<S, _>(silo, &mut told, wait).await.is_none() {
+            return;
+        }
+    }
+}
+
+/// How many entries `channel` keeps, as far as it knows and says within the
+/// response timeout.
+pub(crate) async fn kept<S: Silo>(silo: &'static S, channel: &Mailbox<ChannelApi<S>, S>) -> usize {
+    let Some(mut told) = watch(silo, channel, None).await else {
+        return 0;
+    };
+    let timeout = silo.config().response_timeout;
+    let kept = recv_within::<S, _>(silo, &mut told, timeout).await;
+    let kept = kept.and_then(Result::ok);
+    kept.and_then(|kept| downcast(kept).ok()).unwrap_or(0)
 }
 
 /// `msg` for the grain `key`, as a persistent channel stores it, unless it is

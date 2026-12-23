@@ -29,6 +29,7 @@ use super::messages::Keep;
 use super::messages::Order;
 use super::messages::Todo;
 use super::messages::Turn;
+use super::messages::Watch;
 use super::tasks::Routed;
 use crate::binding::Binding as _;
 use crate::binding::Channels as _;
@@ -52,6 +53,10 @@ pub struct Channel<S: Silo> {
     wake_at: Option<Duration>,
     /// Has the runner come before that.
     poke: ReplySender<S>,
+    /// The drains that wait, by the number the machine knows each by.
+    watches: Vec<(u64, ReplySender<S>)>,
+    /// The number of the next one.
+    next: u64,
 }
 
 impl<S: Silo> fmt::Debug for Channel<S> {
@@ -89,11 +94,23 @@ impl<S: Silo> Channel<S> {
             orders: Vec::new(),
             wake_at: None,
             poke,
+            watches: Vec::new(),
+            next: 0,
+        }
+    }
+
+    /// Let go of the drains that stopped waiting, which no answer of the log
+    /// may ever end.
+    fn forget_watches(&mut self) {
+        let gone = |(_, told): &mut (u64, ReplySender<S>)| ChannelsOf::<S>::room(told).is_none();
+        for (id, _) in self.watches.extract_if(.., gone) {
+            self.machine.unwatch(id);
         }
     }
 
     /// Have everything done that is to be done now.
     fn advance(&mut self, silo: &'static S) {
+        self.forget_watches();
         let now = silo.binding().now();
         while let Some(step) = self.machine.next(now) {
             let order = match step {
@@ -124,7 +141,16 @@ impl<S: Silo> Channel<S> {
                     self.report(silo, &line, message, loss);
                     continue;
                 }
-                Step::Settled(_) | Step::Over(_) => continue,
+                Step::Settled(id) => {
+                    if let Some((_, told)) = self.watches.iter().find(|(it, _)| *it == id) {
+                        answer::<S>(told, self.machine.kept());
+                    }
+                    continue;
+                }
+                Step::Over(id) => {
+                    self.watches.retain(|(it, _)| *it != id);
+                    continue;
+                }
             };
             self.orders.push(order);
         }
@@ -245,6 +271,25 @@ duplicate::duplicate! {
             cx: &mut Cx<S, ChannelApi<S>>,
         ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
             self.machine.delete(line, position, until, answer);
+            self.advance_and_poke(cx.silo());
+            ready(Ok(()))
+        }
+    }
+
+    impl<S: Silo> handle_trait<Watch<S>, Cx<S, ChannelApi<S>>> for Channel<S>
+    where
+        send_bounds
+    {
+        fn handle(
+            &mut self,
+            Watch { told }: Watch<S>,
+            cx: &mut Cx<S, ChannelApi<S>>,
+        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+            answer::<S>(&told, self.machine.kept());
+            let id = self.next;
+            self.next += 1;
+            self.watches.push((id, told));
+            self.machine.watch(id);
             self.advance_and_poke(cx.silo());
             ready(Ok(()))
         }

@@ -7,12 +7,14 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
+use core::future::pending;
 use core::future::ready;
 use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::time::Duration;
 
 use derive_where::derive_where;
+use futures_util::future::join;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::ChannelId;
@@ -45,6 +47,8 @@ use teatro_silo::ChannelApi;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -150,6 +154,8 @@ enum Storing {
     Fail,
     /// It stores the messages, but fails before it answers.
     Unheard,
+    /// It never answers this, nor anything after it.
+    Hang,
 }
 
 /// A log in memory, which outlives the silos that use it.
@@ -184,14 +190,12 @@ impl<B: Binding, C> LocalHandle<Identify, C> for Journal<B> {
 }
 
 impl<B: Binding, C> LocalHandle<Append, C> for Journal<B> {
-    fn handle(
-        &mut self,
-        Append { messages }: Append,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<u64>, ()>> {
+    async fn handle(&mut self, Append { messages }: Append, _: &mut C) -> Result<Option<u64>, ()> {
         let order = B::Channels::try_recv(&mut self.orders);
-        if order == Some(Storing::Fail) {
-            return ready(Err(()));
+        match order {
+            Some(Storing::Fail) => return Err(()),
+            Some(Storing::Hang) => pending().await,
+            Some(Storing::Unheard) | None => {}
         }
         let first = self.newest.map_or(1, |newest| newest + 1);
         let stored = !messages.is_empty();
@@ -199,10 +203,10 @@ impl<B: Binding, C> LocalHandle<Append, C> for Journal<B> {
             self.entries.insert(position, message);
             self.newest = Some(position);
         }
-        ready(match order {
+        match order {
             Some(Storing::Unheard) => Err(()),
             _ => Ok(stored.then_some(first)),
-        })
+        }
     }
 }
 
@@ -336,6 +340,9 @@ const JOURNAL: ChannelId = ChannelId::from_bytes([9; 16]);
 /// The silos of a scenario after [`LEFT`] is gone.
 const NEXT: KitPeer = 5;
 const LAST: KitPeer = 6;
+
+/// The response timeout of a silo whose drain runs into it.
+const BRIEF: Duration = Duration::from_millis(300);
 
 /// How a silo of a scenario is set up.
 #[derive(Debug, Clone)]
@@ -808,6 +815,113 @@ pub async fn a_held_message_waits_until_it_is_deleted<H: Harness>(binding: H::Bi
     assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 3])));
     let (_, lost) = books.told();
     assert_eq!(lost, [Loss::Lost], "it is told once that it is held");
+}
+
+/// A drain in which nothing went wrong, with `kept` messages left in the log.
+fn keeping(kept: usize) -> Drained {
+    Drained {
+        kept,
+        ..Drained::default()
+    }
+}
+
+/// A silo that drains has what it stored run on another one before it leaves.
+/// Only then is its channel idle, which holds up no drain.
+pub async fn a_drained_silo_has_its_messages_run_elsewhere<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::joining(LEFT));
+    let other = books.start::<H>(Terms {
+        channels: 0,
+        ..Terms::joining(RIGHT)
+    });
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    life.enter(2..=4).await;
+    let drain = life.running.drain(DrainConfig::default());
+    let (drained, ()) = join(drain, async { drop(relief) }).await;
+    assert_eq!(drained, keeping(0));
+    assert_eq!(other.numbers(KEY).await, Ok((1..=4).collect()));
+
+    let again = life.running.drain(DrainConfig::default()).await;
+    assert_eq!(again, keeping(0));
+}
+
+/// A drain waits for a message that a grain on another silo is still busy with.
+pub async fn a_drain_waits_for_messages_run_elsewhere<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding.clone());
+    let life = books.start::<H>(Terms::joining(LEFT));
+    let other = books.start::<H>(Terms {
+        channels: 0,
+        ..Terms::joining(RIGHT)
+    });
+    assert_eq!(other.numbers(KEY).await, Ok(Vec::new()));
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    life.enter([2]).await;
+    let drain = life.running.drain(DrainConfig::default());
+    let releasing = async {
+        binding.sleep(BRIEF).await;
+        drop(relief);
+    };
+    let (drained, ()) = join(drain, releasing).await;
+    assert_eq!(drained, keeping(0));
+    assert_eq!(other.numbers(KEY).await, Ok(Vec::from([1, 2])));
+}
+
+/// What no other silo can run stays in the log when a silo drains, which tells
+/// how much that is, and runs once a silo starts on that log again.
+pub async fn a_drained_silo_keeps_what_no_other_can_run<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms {
+        patience: BRIEF,
+        ..Terms::of(LEFT)
+    });
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    life.enter(2..=4).await;
+    let drain = life.running.drain(DrainConfig::default());
+    let (drained, ()) = join(drain, async { drop(relief) }).await;
+    assert!(drained.is_clean(), "{drained:?}");
+    assert!((3..=4).contains(&drained.kept), "{drained:?}");
+    life.crash().await;
+
+    let life = books.start::<H>(Terms::of(NEXT));
+    books.holds(0).await;
+    assert_eq!(life.numbers(KEY).await, Ok((1..=4).collect()));
+}
+
+/// A message that is held leaves a drain the time to end cleanly within its
+/// window, however many drains there are.
+pub async fn a_held_message_cuts_no_drain_short<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms {
+        version: Version::Older,
+        ..Terms::of(LEFT)
+    });
+    assert_eq!(life.send(KEY, Glance(1)).await, Ok(()));
+    life.enter([2]).await;
+    assert!(matches!(books.loss().await, Loss::Held { .. }));
+    let window = DrainConfig::builder().window(Some(PATIENCE / 5)).build();
+    let drains = join(life.running.drain(window), life.running.drain(window));
+    assert_eq!(drains.await, (keeping(2), keeping(2)));
+}
+
+/// A drain ends although the log does not answer any more, and counts the
+/// message that may or may not be stored.
+pub async fn a_silent_log_holds_up_no_drain<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms {
+        patience: BRIEF,
+        ..Terms::of(LEFT)
+    });
+    books.store([Storing::Hang]);
+    let sent = life.send(KEY, Enter(1, How::Save)).await;
+    assert_eq!(sent, Err(CallError::from(Loss::Lost)));
+    for _ in 0..2 {
+        let drained = life.running.drain(DrainConfig::default());
+        let drained = in_time_for(&books.reading.binding, "the drain", drained);
+        assert_eq!(drained.await, keeping(1));
+    }
 }
 
 /// A silo whose channel could not keep its promise does not start, and says

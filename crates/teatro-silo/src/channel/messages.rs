@@ -41,6 +41,9 @@ pub trait ChannelApi<S: Silo> {
     fn delete(_: Delete<S>);
     #[accepts]
     #[local]
+    fn watch(_: Watch<S>);
+    #[accepts]
+    #[local]
     fn turn(_: Turn<S>);
 }
 
@@ -79,6 +82,22 @@ impl<S: Silo> fmt::Debug for Delete<S> {
             .field("line", &self.line)
             .field("position", &self.position)
             .finish_non_exhaustive()
+    }
+}
+
+/// Tell of the entries stored by now, or in doubt. `told` hears at once how
+/// many the channel keeps, again when a grain settled some of those, unless it
+/// did not read the last number yet, and is let go of once none of them is
+/// left.
+#[derive(Message)]
+#[message(name = "_teatro.channel.watch", reply = ())]
+pub struct Watch<S: Silo> {
+    pub(crate) told: ReplySender<S>,
+}
+
+impl<S: Silo> fmt::Debug for Watch<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Watch").finish_non_exhaustive()
     }
 }
 

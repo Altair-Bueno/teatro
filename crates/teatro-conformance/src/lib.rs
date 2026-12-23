@@ -2816,6 +2816,7 @@ pub async fn drains_report_failed_final_saves<H: Harness>(binding: H::Binding) {
             unsaved: 1,
             unfinished: 0,
             unwoken: 0,
+            kept: 0,
         },
         "the lost turns went unreported"
     );
@@ -7025,6 +7026,7 @@ pub async fn drains_give_up_replies_their_link_never_answers_for<H: Harness>(bin
             unsaved: 0,
             unfinished: 0,
             unwoken: 0,
+            kept: 0,
         }
     );
     assert!(
@@ -7049,6 +7051,7 @@ pub async fn drains_past_their_window_leave_unanswered_replies<H: Harness>(bindi
             unsaved: 0,
             unfinished: 0,
             unwoken: 0,
+            kept: 0,
         }
     );
     assert!(took >= window, "the drain ended after {took:?}");
@@ -7070,6 +7073,7 @@ pub async fn drains_report_replies_their_link_refused<H: Harness>(binding: H::Bi
             unsaved: 0,
             unfinished: 0,
             unwoken: 0,
+            kept: 0,
         }
     );
     assert!(
@@ -7801,6 +7805,7 @@ pub async fn writes_behind_a_failed_save_are_answered_before_the_drain_returns<H
                 unsaved: 1,
                 unfinished: 0,
                 unwoken: 0,
+                kept: 0,
             }
         );
         assert_eq!(added, Ok(1));
@@ -9113,6 +9118,7 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
             unsaved: 0,
             unfinished: 0,
             unwoken: 0,
+            kept: 0,
         }
     );
     assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
@@ -15783,6 +15789,11 @@ macro_rules! conformance_tests {
             refused_saves_run_stored_messages_again,
             a_next_life_runs_what_a_crash_left,
             a_held_message_waits_until_it_is_deleted,
+            a_drained_silo_has_its_messages_run_elsewhere,
+            a_drain_waits_for_messages_run_elsewhere,
+            a_drained_silo_keeps_what_no_other_can_run,
+            a_held_message_cuts_no_drain_short,
+            a_silent_log_holds_up_no_drain,
             channels_that_cannot_work_start_no_silo,
         );
         $crate::conformance_tests!(@topics $harness;

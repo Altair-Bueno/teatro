@@ -273,6 +273,7 @@ pub use channel::Delete;
 pub use channel::Keep;
 pub use channel::Through;
 pub use channel::Turn;
+pub use channel::Watch;
 pub use clock::Asking;
 pub use clock::Clock;
 pub use clock::ClockApi;
