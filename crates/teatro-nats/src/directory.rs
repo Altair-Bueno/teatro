@@ -289,6 +289,10 @@ pub struct NatsDirectory<P, C> {
     /// Goes up with each session given up for another.
     term: Term,
     me: Bytes,
+    /// What the silo's session records say: its address, and a mark that
+    /// tells this directory from one that another silo opened from the same
+    /// seed, which often has the same address too.
+    record: Bytes,
     name: Option<String>,
     codec: C,
     seed: Seed,
@@ -388,7 +392,10 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     /// again with another seed, since the session drawn from this one may have
     /// been used up. A session that was begun is ended, if NATS can be reached.
     /// Dropping the future instead ends nothing, and the session it may have
-    /// begun lasts until it expires.
+    /// begun lasts until it expires. One that took the silo's name and could
+    /// not end its session keeps a former run of the silo
+    /// [`Superseded`] until that session expires, unless the directory is
+    /// opened again.
     pub async fn open<B>(
         jetstream: JetStream,
         me: &P,
@@ -403,9 +410,11 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         B: Binding + Clone + Send + Sync,
         B::Sleep: Send + 'static,
     {
-        let me = encode(&codec, me, settings.initial_buffer_len, cluster.frame_limit)
+        let me: Bytes = encode(&codec, me, settings.initial_buffer_len, cluster.frame_limit)
             .ok_or(DirectoryError::Encode)?
             .into();
+        let mark = jetstream.client().new_inbox();
+        let record = [&me[..], mark.as_bytes()].concat().into();
         let ledger = Ledger::open(jetstream, settings, Timer::new(binding)).await?;
         let late = cluster.lease + cluster.renew_every + settings.coalesce;
         let mut directory = Self {
@@ -416,6 +425,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             }),
             term: Term::OPENING,
             me,
+            record,
             name: cluster.name.clone(),
             codec,
             seed,
@@ -505,7 +515,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         match self.session.past().owed {
             Some(Owed::Stored(id)) => self.ledger.end(id).await?,
             Some(Owed::Unconfirmed(id)) => {
-                self.ledger.disown(id, &self.me, self.attempts).await?;
+                self.ledger.disown(id, &self.record, self.attempts).await?;
             }
             None => {}
         }
@@ -526,7 +536,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let subject = self.ledger.session(id);
         self.session.owe(Some(Owed::Unconfirmed(id)));
         let renewed = self.ledger.now();
-        let written = self.ledger.write(&subject, 0, self.me.clone(), Some(ttl));
+        let written = self
+            .ledger
+            .write(&subject, 0, self.record.clone(), Some(ttl));
         let Ok(sequence) = written.await? else {
             self.session.owe(None);
             return Err("the session exists already".into());
@@ -589,6 +601,13 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         Err("other silos keep starting under the same name".into())
     }
 
+    /// Run the session no more, as it ended. The next renewal starts another
+    /// one, with the next [`Term`].
+    fn give_up(&mut self) {
+        self.session = Session::Between(self.session.past());
+        self.term = Term(self.term.0 + 1);
+    }
+
     /// Renew the session, or start another one if it ended. A silo that left
     /// gets no reply.
     async fn renew(&mut self) -> Result<Result<Term, Superseded>, NoReply> {
@@ -598,8 +617,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
                     self.session.running_mut()?.opening = None;
                     return Ok(Ok(self.term));
                 }
-                self.session = Session::Between(self.session.past());
-                self.term = Term(self.term.0 + 1);
+                self.give_up();
             }
             Session::Between(_) => {}
             Session::Left(_) => return Err(NoReply),
@@ -626,7 +644,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             let ttl = self.ages.over + session.opening.unwrap_or_default();
             let renewed = self
                 .ledger
-                .write(&subject, session.sequence, self.me.clone(), Some(ttl))
+                .write(&subject, session.sequence, self.record.clone(), Some(ttl))
                 .await
                 .map_err(unconfirmed)?;
             if let Ok(sequence) = renewed {
@@ -687,6 +705,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
             return Ok(());
         }
         if self.keep().await? == Kept::Lost {
+            self.give_up();
             return Err(NoReply);
         }
         let session = self.session.running_mut()?;

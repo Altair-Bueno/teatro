@@ -563,6 +563,22 @@ async fn sessions_lost_early_are_never_late(#[future(awt)] nats: Option<Server>)
     assert!(restarted(renewed), "{renewed:?}");
 }
 
+/// An advertisement may be the first to find the session lost.
+#[rstest]
+#[tokio::test]
+async fn sessions_an_advertisement_finds_lost_are_never_late(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let mut left = Member::join(server.connect().await, LEFT).await;
+    let ledger = Ledger::of(&server).await;
+    let sessions = ledger.stream.purge().filter("teatro.directory.session.>");
+    sessions.await.unwrap();
+    left.clock.step(COALESCE);
+    assert_eq!(left.advertise().await, Err(NoReply));
+    left.clock.step(RENEWABLE);
+    let renewed = left.renew().await;
+    assert!(restarted(renewed), "{renewed:?}");
+}
+
 /// Asked to leave again, a silo ends what it could not end before.
 #[rstest]
 #[tokio::test]
@@ -587,24 +603,26 @@ async fn silos_leave_once_all_their_sessions_ended(
     assert_eq!(left.leave().await, Ok(()));
 }
 
-/// Silos started from one seed draw the same session. It belongs to the first,
-/// also when the second was not told that it exists.
+/// Silos started from one seed draw the same session, and often the same
+/// address. It belongs to the first, also when the second was not told that it
+/// exists.
 #[rstest]
 #[tokio::test]
 async fn sessions_of_another_silo_from_the_same_seed_are_left_alone(
     #[future(awt)] nats: Option<Server>,
     #[values(None, Some(Fate::Unsent), Some(Fate::Unanswered))] fate: Option<Fate>,
+    #[values(LEFT, RIGHT)] address: Peer,
 ) {
     let Some(server) = nats else { return };
     let seed = teatro_tokio::seed().unwrap();
     let first = Member::try_open(server.connect().await, LEFT, Some("left"), seed);
     let mut first = first.await.unwrap();
     assert_eq!(first.claim("k").await, Ok(Ok(())));
-    let (address, meddler) = meddling(&server).await;
+    let (way, meddler) = meddling(&server).await;
     if let Some(fate) = fate {
         Write::Session.fails(&meddler, fate);
     }
-    let second = Member::try_open(connect(address).await, RIGHT, Some("right"), seed).await;
+    let second = Member::try_open(connect(way).await, address, Some("second"), seed).await;
     assert!(matches!(second, Err(DirectoryError::Session(_))));
     let ledger = Ledger::of(&server).await;
     assert_eq!(ledger.counted().await, (1, 0));

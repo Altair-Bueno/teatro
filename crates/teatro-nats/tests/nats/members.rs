@@ -530,7 +530,7 @@ async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
     let mut buf = [0; 16];
     let written = Postcard.encode(&LEFT, &mut buf).unwrap();
     while let Some(Ok(session)) = sessions.next().await {
-        if session.payload.as_ref() == &buf[..written] {
+        if session.payload.starts_with(&buf[..written]) {
             let sequence = session.info().unwrap().stream_sequence;
             ledger.delete_message(sequence).await.unwrap();
             break;
